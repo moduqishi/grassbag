@@ -9,6 +9,7 @@ import vm from 'node:vm';
 
 import {
   MODELS_DEV_CACHE_FILENAME,
+  MODELS_DEV_MAX_REDIRECTS,
   MODELS_DEV_MAX_RESPONSE_BYTES,
   MODELS_DEV_MEMORY_TTL_MS,
   buildIndexedCatalog,
@@ -20,6 +21,7 @@ import {
   resetModelsDevCatalogForTest,
   searchModelSuggestionsFromCatalog,
   seedModelsDevCatalogForTest,
+  validateModelsDevRedirectUrl,
 } from '../lib/models-dev.js';
 import {
   MODELS_DEV_API_PATH,
@@ -905,5 +907,221 @@ test('models-dev remote fetch rejects non-JSON Content-Type and oversized stream
   } finally {
     resetModelsDevCatalogForTest();
     rmSync(tempHome, { recursive: true, force: true });
+  }
+});
+
+test('models-dev redirect validation enforces HTTPS, default port, no userinfo, and blocks SSRF hosts', () => {
+  // Valid redirects
+  assert.deepEqual(
+    validateModelsDevRedirectUrl('https://cdn.models.dev/api.json'),
+    { ok: true, url: 'https://cdn.models.dev/api.json' },
+  );
+  assert.deepEqual(
+    validateModelsDevRedirectUrl('/v2/api.json', 'https://models.dev/api.json'),
+    { ok: true, url: 'https://models.dev/v2/api.json' },
+  );
+  assert.deepEqual(
+    validateModelsDevRedirectUrl('https://models.dev:443/api.json'),
+    { ok: true, url: 'https://models.dev/api.json' },
+  );
+
+  // Invalid / blocked redirects
+  const blockedCases = [
+    ['', /missing redirect Location/i],
+    [null, /missing redirect Location/i],
+    ['http://models.dev/api.json', /non-HTTPS/i],
+    ['file:///etc/passwd', /non-HTTPS/i],
+    ['https://user:pass@models.dev/api.json', /credentials/i],
+    ['https://user@models.dev/api.json', /credentials/i],
+    ['https://:secret@models.dev/api.json', /credentials/i],
+    ['https://models.dev:8443/api.json', /non-default port/i],
+    ['https://models.dev:80/api.json', /non-default port/i],
+    ['https://127.0.0.1/api.json', /blocked/i],
+    ['https://10.0.0.1/api.json', /blocked/i],
+    ['https://172.16.5.4/api.json', /blocked/i],
+    ['https://192.168.1.10/api.json', /blocked/i],
+    ['https://169.254.169.254/latest/meta-data/', /blocked/i],
+    ['https://100.64.0.1/api.json', /blocked/i],
+    ['https://0.0.0.0/api.json', /blocked/i],
+    ['https://[::]/api.json', /blocked/i],
+    ['https://[::1]/api.json', /blocked/i],
+    ['https://[fe80::1]/api.json', /blocked/i],
+    ['https://[fc00::1]/api.json', /blocked/i],
+    ['https://[fd12:3456::1]/api.json', /blocked/i],
+    ['https://[::ffff:127.0.0.1]/api.json', /blocked/i],
+    ['https://[::ffff:169.254.169.254]/latest/meta-data/', /blocked/i],
+    ['https://[::ffff:10.0.0.1]/api.json', /blocked/i],
+    ['https://localhost/api.json', /blocked/i],
+    ['https://sub.localhost./api.json', /blocked/i],
+    ['https://printer.local/api.json', /blocked/i],
+    ['https://local./api.json', /blocked/i],
+    ['//127.0.0.1/api.json', /blocked/i],
+  ];
+
+  for (const [loc, pattern] of blockedCases) {
+    const res = validateModelsDevRedirectUrl(loc, 'https://models.dev/api.json');
+    assert.equal(res.ok, false, `expected redirect target ${String(loc)} to be blocked`);
+    assert.match(res.reason, pattern, `unexpected reason for ${String(loc)}: ${res.reason}`);
+  }
+});
+
+test('models-dev remote fetch follows safe HTTPS redirects up to 3 hops and degrades safely on blocked redirects', async () => {
+  resetModelsDevCatalogForTest();
+  const tempHome = mkdtempSync(join(tmpdir(), 'gbridge-models-redir-'));
+  const emptyHome = mkdtempSync(join(tmpdir(), 'gbridge-models-redir-empty-'));
+
+  const makeCancelTrackingStream = (onCancel) =>
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('redirect body'));
+      },
+      cancel() {
+        onCancel();
+      },
+    });
+
+  try {
+    // 1. Valid 3-hop HTTPS redirect chain succeeds, uses redirect: 'manual', cancels intermediate bodies, and seeds disk cache
+    const seenRequests = [];
+    let cancelledHops = 0;
+    const catOk = await ensureModelsDevCatalog({
+      forceRefresh: true,
+      dshHome: tempHome,
+      fetcher: async (url, opts) => {
+        assert.equal(opts?.redirect, 'manual', 'outbound fetch must set redirect: manual');
+        seenRequests.push(url);
+        if (seenRequests.length === 1) {
+          return {
+            ok: false,
+            status: 301,
+            headers: new Headers({ location: '/v1/api.json' }),
+            body: makeCancelTrackingStream(() => { cancelledHops += 1; }),
+          };
+        }
+        if (seenRequests.length === 2) {
+          return {
+            ok: false,
+            status: 302,
+            headers: new Headers({ location: 'https://cdn.models.dev:443/v2/api.json' }),
+            body: makeCancelTrackingStream(() => { cancelledHops += 1; }),
+          };
+        }
+        if (seenRequests.length === 3) {
+          return {
+            ok: false,
+            status: 307,
+            headers: new Headers({ location: 'https://edge.models.dev/catalog.json' }),
+            body: makeCancelTrackingStream(() => { cancelledHops += 1; }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => SAMPLE_MODELS_DEV_JSON,
+        };
+      },
+    });
+
+    assert.equal(catOk.source, 'models.dev');
+    assert.ok(lookupModelSpecFromCatalog(catOk, 'super-coder-x1'));
+    assert.equal(cancelledHops, MODELS_DEV_MAX_REDIRECTS);
+    assert.deepEqual(seenRequests, [
+      'https://models.dev/api.json',
+      'https://models.dev/v1/api.json',
+      'https://cdn.models.dev/v2/api.json',
+      'https://edge.models.dev/catalog.json',
+    ]);
+
+    // 2. Blocked redirects (HTTP downgrade, loopback/private/metadata SSRF, userinfo, non-standard port, missing Location)
+    //    must cancel response stream, never follow the target, and degrade to disk cache when present or builtin fallback otherwise.
+    const maliciousLocations = [
+      { label: 'HTTP downgrade', location: 'http://models.dev/api.json' },
+      { label: 'loopback IPv4', location: 'https://127.0.0.1/api.json' },
+      { label: 'private IPv4', location: 'https://10.0.0.5/api.json' },
+      { label: 'cloud metadata IP', location: 'https://169.254.169.254/latest/meta-data/' },
+      { label: 'IPv4-mapped IPv6 metadata', location: 'https://[::ffff:169.254.169.254]/api.json' },
+      { label: 'userinfo', location: 'https://alice:secret@models.dev/api.json' },
+      { label: 'non-standard port', location: 'https://models.dev:8443/api.json' },
+      { label: 'missing Location', location: null },
+    ];
+
+    for (const { label, location } of maliciousLocations) {
+      // With disk cache available -> degrades to disk-cache
+      resetModelsDevCatalogForTest();
+      let calls = 0;
+      let bodyCancelled = false;
+      const catDisk = await ensureModelsDevCatalog({
+        forceRefresh: true,
+        dshHome: tempHome,
+        fetcher: async (_url, opts) => {
+          assert.equal(opts?.redirect, 'manual');
+          calls += 1;
+          const headers = new Headers();
+          if (location !== null) headers.set('location', location);
+          return {
+            ok: false,
+            status: 302,
+            headers,
+            body: makeCancelTrackingStream(() => { bodyCancelled = true; }),
+          };
+        },
+      });
+      assert.equal(calls, 1, `${label}: must not follow blocked redirect`);
+      assert.equal(bodyCancelled, true, `${label}: must cancel redirect response body`);
+      assert.equal(catDisk.source, 'disk-cache', `${label}: must fall back to disk cache`);
+      assert.ok(lookupModelSpecFromCatalog(catDisk, 'super-coder-x1'));
+
+      // Without disk cache -> degrades to builtin-fallback
+      resetModelsDevCatalogForTest();
+      let emptyCalls = 0;
+      let emptyCancelled = false;
+      const catFallback = await ensureModelsDevCatalog({
+        forceRefresh: true,
+        dshHome: emptyHome,
+        fetcher: async (_url, opts) => {
+          assert.equal(opts?.redirect, 'manual');
+          emptyCalls += 1;
+          const headers = new Headers();
+          if (location !== null) headers.set('location', location);
+          return {
+            ok: false,
+            status: 308,
+            headers,
+            body: makeCancelTrackingStream(() => { emptyCancelled = true; }),
+          };
+        },
+      });
+      assert.equal(emptyCalls, 1, `${label} (empty): must not follow blocked redirect`);
+      assert.equal(emptyCancelled, true, `${label} (empty): must cancel redirect response body`);
+      assert.equal(catFallback.source, 'builtin-fallback', `${label} (empty): must fall back to builtin catalog`);
+      assert.ok(lookupModelSpecFromCatalog(catFallback, 'gemini-2.5-pro'));
+    }
+
+    // 3. Exceeding max redirect hops (> 3) cancels body stream and falls back cleanly
+    resetModelsDevCatalogForTest();
+    let hopCalls = 0;
+    let hopCancelled = 0;
+    const catTooMany = await ensureModelsDevCatalog({
+      forceRefresh: true,
+      dshHome: emptyHome,
+      fetcher: async (_url, opts) => {
+        assert.equal(opts?.redirect, 'manual');
+        hopCalls += 1;
+        return {
+          ok: false,
+          status: 302,
+          headers: new Headers({ location: `https://cdn.models.dev/hop-${hopCalls}.json` }),
+          body: makeCancelTrackingStream(() => { hopCancelled += 1; }),
+        };
+      },
+    });
+    assert.equal(hopCalls, MODELS_DEV_MAX_REDIRECTS + 1, 'should stop after initial request + 3 redirects');
+    assert.equal(hopCancelled, MODELS_DEV_MAX_REDIRECTS + 1, 'all redirect response bodies must be cancelled');
+    assert.equal(catTooMany.source, 'builtin-fallback');
+  } finally {
+    resetModelsDevCatalogForTest();
+    rmSync(tempHome, { recursive: true, force: true });
+    rmSync(emptyHome, { recursive: true, force: true });
   }
 });

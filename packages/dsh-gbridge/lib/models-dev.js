@@ -11,6 +11,8 @@ export const MODELS_DEV_DISK_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000; // 14 days o
 export const MODELS_DEV_FAILURE_BACKOFF_MS = 2 * 60 * 1000; // 2 min offline negative-cache backoff
 export const MODELS_DEV_CACHE_FILENAME = '.gbridge-models-dev-cache-v1.json';
 export const MODELS_DEV_MAX_RESPONSE_BYTES = 16 * 1024 * 1024; // 16 MiB
+export const MODELS_DEV_MAX_REDIRECTS = 3;
+const MODELS_DEV_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 /**
  * Every thinking level accepted by `@deepseek-ai/dsh-llm-pi-ai` (`THINKING_LEVELS`).
@@ -1463,6 +1465,139 @@ function getResponseHeader(res, name) {
   return null;
 }
 
+function isBlockedIpv4Octets(a, b, c, d) {
+  if (
+    !Number.isInteger(a) || !Number.isInteger(b) || !Number.isInteger(c) || !Number.isInteger(d) ||
+    a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255
+  ) {
+    return false;
+  }
+  if (a === 0) return true; // 0.0.0.0/8 (unspecified)
+  if (a === 10) return true; // 10.0.0.0/8 (private)
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
+  if (a === 127) return true; // 127.0.0.0/8 (loopback)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / cloud metadata)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (private)
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 (private)
+  if (a >= 224) return true; // multicast / reserved / broadcast
+  return false;
+}
+
+function parseIpv6Hextets(rawAddr) {
+  let addr = rawAddr.toLowerCase();
+  if (addr.includes('.')) {
+    const lastColon = addr.lastIndexOf(':');
+    if (lastColon === -1) return null;
+    const v4Part = addr.slice(lastColon + 1);
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(v4Part);
+    if (!m) return null;
+    const octets = m.slice(1).map(Number);
+    if (octets.some((n) => n < 0 || n > 255)) return null;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const doubleColonParts = addr.split('::');
+  if (doubleColonParts.length > 2) return null;
+  let groups;
+  if (doubleColonParts.length === 2) {
+    const left = doubleColonParts[0] ? doubleColonParts[0].split(':') : [];
+    const right = doubleColonParts[1] ? doubleColonParts[1].split(':') : [];
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    groups = [...left, ...Array(missing).fill('0'), ...right];
+  } else {
+    groups = addr.split(':');
+    if (groups.length !== 8) return null;
+  }
+  const hextets = [];
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    hextets.push(parseInt(g, 16));
+  }
+  return hextets;
+}
+
+function isBlockedModelsDevHost(hostname) {
+  const normalized = String(hostname || '').trim().toLowerCase().replace(/\.+$/, '');
+  if (!normalized) return true;
+  if (
+    normalized === 'localhost' ||
+    normalized.endsWith('.localhost') ||
+    normalized === 'local' ||
+    normalized.endsWith('.local')
+  ) {
+    return true;
+  }
+
+  const v4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(normalized);
+  if (v4Match) {
+    return isBlockedIpv4Octets(
+      Number(v4Match[1]),
+      Number(v4Match[2]),
+      Number(v4Match[3]),
+      Number(v4Match[4]),
+    );
+  }
+
+  const unbracketed = normalized.startsWith('[') && normalized.endsWith(']')
+    ? normalized.slice(1, -1)
+    : normalized;
+  if (unbracketed.includes(':')) {
+    const zoneStripped = unbracketed.split('%')[0];
+    const hextets = parseIpv6Hextets(zoneStripped);
+    if (!hextets) return true; // Malformed IPv6 literal -> fail closed
+    const [g0, g1, g2, g3, g4, g5, g6, g7] = hextets;
+    const allZeroPrefix6 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0;
+    if (allZeroPrefix6 && g6 === 0 && (g7 === 0 || g7 === 1)) return true; // :: or ::1
+    if ((g0 & 0xffc0) === 0xfe80) return true; // fe80::/10 (link-local)
+    if ((g0 & 0xfe00) === 0xfc00) return true; // fc00::/7 (ULA / private)
+    if ((g0 & 0xff00) === 0xff00) return true; // ff00::/8 (multicast)
+    // IPv4-mapped IPv6 (::ffff:0:0/96) or IPv4-compatible IPv6 (::/96)
+    const isIpv4Mapped = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff;
+    if (isIpv4Mapped || allZeroPrefix6) {
+      const a = (g6 >> 8) & 0xff;
+      const b = g6 & 0xff;
+      const c = (g7 >> 8) & 0xff;
+      const d = g7 & 0xff;
+      if (isBlockedIpv4Octets(a, b, c, d)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Validate a 3xx `Location` header for outbound `models.dev` catalog fetches:
+ * requires `https:`, no userinfo, default port (empty or 443), and blocks
+ * loopback / private / link-local / cloud metadata IPs and `.localhost`/`.local` hosts.
+ */
+export function validateModelsDevRedirectUrl(rawLocation, baseUrl = MODELS_DEV_URL) {
+  const raw = String(rawLocation ?? '').trim();
+  if (!raw) {
+    return { ok: false, reason: 'missing redirect Location header' };
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw, baseUrl);
+  } catch {
+    return { ok: false, reason: 'malformed redirect URL' };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, reason: `non-HTTPS redirect protocol (${parsed.protocol})` };
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    return { ok: false, reason: 'redirect URL must not contain credentials' };
+  }
+  if (parsed.port !== '' && parsed.port !== '443') {
+    return { ok: false, reason: `non-default port in redirect URL (${parsed.port})` };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (isBlockedModelsDevHost(host)) {
+    return { ok: false, reason: `blocked loopback/private/link-local redirect host (${host})` };
+  }
+  return { ok: true, url: parsed.href };
+}
+
 /**
  * Read a JSON fetch response with Content-Type validation and a streaming byte-size ceiling.
  * Preserves backward compatibility for mock fetchers that omit `headers` or only provide `res.json()`.
@@ -1659,11 +1794,31 @@ export async function ensureModelsDevCatalog({
       const abortTimer = setTimeout(() => controller.abort(), Math.max(1500, maxWaitMs + 2500));
       abortTimer.unref?.();
       try {
-        const res = await effectiveFetcher(MODELS_DEV_URL, {
-          method: 'GET',
-          headers: { accept: 'application/json' },
-          signal: controller.signal,
-        });
+        let currentUrl = MODELS_DEV_URL;
+        let res = null;
+        for (let redirectCount = 0; ; redirectCount += 1) {
+          res = await effectiveFetcher(currentUrl, {
+            method: 'GET',
+            headers: { accept: 'application/json' },
+            redirect: 'manual',
+            signal: controller.signal,
+          });
+          const status = Number(res?.status);
+          if (MODELS_DEV_REDIRECT_STATUSES.has(status)) {
+            try { await res?.body?.cancel?.(); } catch (err) { ignoreCleanupError(err); }
+            if (redirectCount >= MODELS_DEV_MAX_REDIRECTS) {
+              throw new Error(`models.dev exceeded max redirects (${MODELS_DEV_MAX_REDIRECTS})`);
+            }
+            const location = getResponseHeader(res, 'location');
+            const check = validateModelsDevRedirectUrl(location, currentUrl);
+            if (!check.ok) {
+              throw new Error(`models.dev blocked redirect from ${currentUrl}: ${check.reason}`);
+            }
+            currentUrl = check.url;
+            continue;
+          }
+          break;
+        }
         if (!res || !res.ok) {
           try { await res?.body?.cancel?.(); } catch (err) { ignoreCleanupError(err); }
           throw new Error(`models.dev HTTP ${res ? res.status : 'ERR'}`);

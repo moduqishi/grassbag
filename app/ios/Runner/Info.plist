@@ -101,8 +101,16 @@
 		<string>_dsh-gbridge._tcp</string>
 		<string>_http._tcp</string>
 	</array>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>小程序经你授权后可读取或创建日历日程。</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>小程序经你授权后可读取或创建日历日程。</string>
 	<key>NSCameraUsageDescription</key>
 	<string>用于扫描配对二维码或拍摄对话图片。</string>
+	<key>NSContactsUsageDescription</key>
+	<string>小程序经你授权后可查询通讯录联系人信息。</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>用于通过面容 ID 验证身份以保护敏感操作。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>用于发现并连接局域网内的 GrassBag 主机服务。</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
@@ -113,6 +121,10 @@
 	<string>用于将导出的图片保存到相册。</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>用于选择对话图片或识别配对二维码。</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>小程序经你授权后可读取或创建提醒事项。</string>
+	<key>NSRemindersUsageDescription</key>
+	<string>小程序经你授权后可读取或创建提醒事项。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>用于将语音实时转写为对话文字。</string>
 	<key>UIApplicationSceneManifest</key>

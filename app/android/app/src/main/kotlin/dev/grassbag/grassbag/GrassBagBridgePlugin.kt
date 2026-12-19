@@ -125,6 +125,9 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     private val mainHandler = Handler(Looper.getMainLooper())
     private val bgPool = Executors.newCachedThreadPool()
     private val privateCamera = TemporaryCamera(activity, bgPool)
+    private val miniAppSystemBridge by lazy {
+        MiniAppSystemBridge(activity, bgPool) { res, block -> replySafe(res, block) }
+    }
 
     fun stopTemporaryCapture() = privateCamera.stop()
     // Ordered, lazy and off the UI thread; the launcher ledger uses a short
@@ -2206,7 +2209,11 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             "device.getLocation" -> {
                 getCurrentLocationAndroid(result)
             }
-            else -> replySafe(result) { it.notImplemented() }
+            else -> {
+                if (!miniAppSystemBridge.tryHandle(call, result)) {
+                    replySafe(result) { it.notImplemented() }
+                }
+            }
         }
     }
 

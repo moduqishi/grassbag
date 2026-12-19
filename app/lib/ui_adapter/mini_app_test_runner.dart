@@ -6,6 +6,7 @@ import 'dart:math' as math;
 import 'package:flutter/widgets.dart';
 
 import '../state/app_state.dart';
+import '../ui/features/mini_app_import_diagnostics.dart';
 import 'mini_app_capabilities.dart';
 import 'mini_app_permissions.dart';
 import 'mini_app_registry.dart';
@@ -17,6 +18,15 @@ import 'scripting_modules.dart';
 import 'scripting_parser.dart';
 import 'scripting_runtime.dart';
 import 'ui_protocol.dart';
+
+export '../ui/features/mini_app_import_diagnostics.dart'
+    show
+        MiniAppHotRepairCategory,
+        MiniAppHotRepairDiagnostics,
+        MiniAppHotRepairFrame,
+        MiniAppHotRepairIssue,
+        MiniAppHotRepairSeverity,
+        MiniAppHotRepairSnapshot;
 
 /// Single automated test check item produced by [GbMiniAppTestRunner].
 @immutable
@@ -82,6 +92,7 @@ class GbMiniAppTestReport {
     required this.discoveredSkills,
     required this.elapsedMs,
     required this.testedAtMs,
+    this.hotRepair,
   });
 
   final String appId;
@@ -98,6 +109,7 @@ class GbMiniAppTestReport {
   final List<GbMiniAppSkillSpec> discoveredSkills;
   final int elapsedMs;
   final int testedAtMs;
+  final MiniAppHotRepairSnapshot? hotRepair;
 
   int get failCount => checks.where((c) => c.isFail).length;
   int get warnCount => checks.where((c) => c.isWarn).length;
@@ -123,6 +135,7 @@ class GbMiniAppTestReport {
         'discoveredSkills': [for (final s in discoveredSkills) s.toJson()],
         'elapsedMs': elapsedMs,
         'testedAtMs': testedAtMs,
+        if (hotRepair != null) 'hotRepair': hotRepair!.toJson(),
       };
 
   /// Formats a crisp, token-efficient feedback block for AI self-healing / auto-fix loops.
@@ -163,6 +176,19 @@ class GbMiniAppTestReport {
       sb.writeln('```text');
       sb.writeln(uiOutline.trim());
       sb.writeln('```');
+    }
+    final repair = hotRepair;
+    if (repair != null && !repair.healthy && repair.suggestedFixes.isNotEmpty) {
+      sb.writeln('\n#### GrassBag.hotRepair 兼容修复建议');
+      if (repair.missingSymbols.isNotEmpty) {
+        sb.writeln('- 缺失符号：${repair.missingSymbols.map((s) => '`$s`').join('、')}');
+      }
+      if (repair.missingApis.isNotEmpty) {
+        sb.writeln('- 缺失/不兼容 API：${repair.missingApis.map((s) => '`$s`').join('、')}');
+      }
+      for (final fix in repair.suggestedFixes.take(6)) {
+        sb.writeln('- $fix');
+      }
     }
     return sb.toString().trim();
   }
@@ -634,21 +660,44 @@ class GbMiniAppTestRunner {
       String uiOutline = '',
       int renderedNodeCount = 0,
       int interactiveCount = 0,
-    }) =>
-        <String, dynamic>{
-          'ok': false,
-          if (code != null) 'code': code,
-          'previewSessionId': sessionId,
-          'renderMs': sw.elapsedMilliseconds,
-          'consoleLogs': consoleLogs,
-          'layoutWarnings': layoutWarnings,
-          'uiOutline': uiOutline,
-          'errors': errors,
-          'renderedNodeCount': renderedNodeCount,
-          'interactiveCount': interactiveCount,
-          'previewActive': false,
-          'transient': true,
-        };
+      Map<String, String> sourceFiles = const <String, String>{},
+      String entryFile = 'index.tsx',
+      String appName = '瞬态热预览',
+    }) {
+      final snapshot = MiniAppHotRepairDiagnostics.analyze(
+        appId: '__transient_preview__$sessionId',
+        appName: appName,
+        entryFile: entryFile,
+        files: sourceFiles,
+        syntaxErrors: code == 'syntax_error' || code == 'invalid_manifest'
+            ? errors
+            : const <String>[],
+        runtimeErrors: code == 'syntax_error' || code == 'invalid_manifest'
+            ? const <String>[]
+            : errors,
+        consoleErrors: <String>[
+          for (final log in consoleLogs)
+            if (log['level'] == 'error' && log['message'] != null)
+              log['message'].toString(),
+        ],
+        uiOutline: uiOutline,
+      );
+      return <String, dynamic>{
+        'ok': false,
+        if (code != null) 'code': code,
+        'previewSessionId': sessionId,
+        'renderMs': sw.elapsedMilliseconds,
+        'consoleLogs': consoleLogs,
+        'layoutWarnings': layoutWarnings,
+        'uiOutline': uiOutline,
+        'errors': errors,
+        'renderedNodeCount': renderedNodeCount,
+        'interactiveCount': interactiveCount,
+        'previewActive': false,
+        'transient': true,
+        'hotRepair': snapshot.toJson(),
+      };
+    }
 
     final rawFiles = payload['files'];
     if (rawFiles is! Map || rawFiles.isEmpty || rawFiles.length > 256) {
@@ -731,7 +780,10 @@ class GbMiniAppTestRunner {
       if (src.startsWith('data:') && src.length > 256) continue;
       if (lower.endsWith('.json') && lower != 'script.json') {
         try {
-          jsonDecode(src);
+          final jsonText = (lower == 'tsconfig.json' || lower == 'jsconfig.json')
+              ? _stripJsoncComments(src)
+              : src;
+          jsonDecode(jsonText);
         } catch (e) {
           errors.add('$path: JSON 语法错误 ($e)');
         }
@@ -755,7 +807,12 @@ class GbMiniAppTestRunner {
       }
     }
     if (errors.isNotEmpty) {
-      return failResult(errors, code: 'syntax_error');
+      return failResult(
+        errors,
+        code: 'syntax_error',
+        sourceFiles: files,
+        entryFile: resolvedEntry,
+      );
     }
 
     final captureTelemetry = payload['captureTelemetry'] != false;
@@ -839,7 +896,7 @@ class GbMiniAppTestRunner {
         }
         bindings['Storage'] = transientStorageApi;
         bindings['localStorage'] = transientStorageApi;
-        return bindings;
+        return _augmentBindingsWithHotRepair(bindings, eng, transientPkg, files);
       },
     );
 
@@ -907,6 +964,19 @@ class GbMiniAppTestRunner {
     }
 
     final ok = errors.isEmpty && tree != null;
+    final previewHotRepair = MiniAppHotRepairDiagnostics.analyze(
+      appId: transientPkg.id,
+      appName: transientPkg.name,
+      entryFile: resolvedEntry,
+      files: files,
+      runtimeErrors: errors,
+      consoleErrors: <String>[
+        for (final log in consoleLogs)
+          if (log['level'] == 'error' && log['message'] != null)
+            log['message'].toString(),
+      ],
+      uiOutline: uiOutline,
+    );
     return <String, dynamic>{
       'ok': ok,
       'previewSessionId': sessionId,
@@ -919,8 +989,148 @@ class GbMiniAppTestRunner {
       'interactiveCount': interactiveCount,
       'previewActive': ok,
       'transient': true,
+      'hotRepair': previewHotRepair.toJson(),
     };
   }
+
+  static Map<String, Object?> _augmentBindingsWithHotRepair(
+    Map<String, Object?> bindings,
+    ScriptingEngine engine,
+    GbMiniAppPackage pkg,
+    Map<String, String> files,
+  ) {
+    final existingGb = bindings['GrassBag'];
+    final gbMap = existingGb is Map<String, Object?>
+        ? Map<String, Object?>.of(existingGb)
+        : <String, Object?>{};
+
+    MiniAppHotRepairSnapshot buildLiveSnapshot(Map<Object?, Object?>? opts) {
+      final extraRuntime = <String>[];
+      final rawErr = opts?['error']?.toString().trim();
+      if (rawErr != null && rawErr.isNotEmpty) {
+        extraRuntime.add(rawErr);
+      }
+      final engineErr = engine.lastError?.trim();
+      if (engineErr != null && engineErr.isNotEmpty && !extraRuntime.contains(engineErr)) {
+        extraRuntime.add(engineErr);
+      }
+      final extraConsole = <String>[
+        for (final entry in engine.consoleEntries)
+          if (entry.level == 'error' && entry.message.trim().isNotEmpty)
+            entry.message.trim(),
+      ];
+      final rawConsole = opts?['consoleErrors'];
+      if (rawConsole is List) {
+        for (final item in rawConsole) {
+          final text = item?.toString().trim() ?? '';
+          if (text.isNotEmpty && !extraConsole.contains(text)) {
+            extraConsole.add(text);
+          }
+        }
+      }
+      return MiniAppHotRepairDiagnostics.analyze(
+        appId: pkg.id,
+        appName: pkg.name,
+        entryFile: pkg.entryFile,
+        files: files,
+        runtimeErrors: extraRuntime,
+        consoleErrors: extraConsole,
+      );
+    }
+
+    gbMap['hotRepair'] = <String, Object?>{
+      'analyze': ScriptingHostFunction.sync((args) {
+        final raw = args.isNotEmpty ? args[0] : '';
+        final message = raw is Map
+            ? (raw['stack'] ?? raw['message'] ?? raw.toString()).toString()
+            : (raw?.toString() ?? '');
+        final opts = args.length > 1 && args[1] is Map ? args[1] as Map : null;
+        final file = opts?['file']?.toString() ?? pkg.entryFile;
+        final stage = opts?['stage']?.toString();
+        final issue = MiniAppHotRepairDiagnostics.diagnoseError(
+          message,
+          defaultFile: file,
+          stage: stage,
+          files: files,
+        );
+        return issue.toJson();
+      }),
+      'suggestFix': ScriptingHostFunction.sync((args) {
+        final message = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        final issue = MiniAppHotRepairDiagnostics.diagnoseError(
+          message,
+          defaultFile: pkg.entryFile,
+          files: files,
+        );
+        return issue.suggestion ?? '';
+      }),
+      'snapshot': ScriptingHostFunction.sync((args) {
+        final opts = args.isNotEmpty && args[0] is Map ? args[0] as Map : null;
+        return buildLiveSnapshot(opts).toJson();
+      }),
+      'buildPrompt': ScriptingHostFunction.sync((args) {
+        final opts = args.isNotEmpty && args[0] is Map ? args[0] as Map : null;
+        final instruction = opts?['instruction']?.toString();
+        return buildLiveSnapshot(opts).toAiRepairPrompt(
+          userInstruction: instruction,
+        );
+      }),
+    };
+    bindings['GrassBag'] = gbMap;
+    return bindings;
+  }
+
+  /// Captures a complete [MiniAppHotRepairSnapshot] for one-click「AI 修报错」
+  /// and hot-reload self-healing loops.
+  static Future<MiniAppHotRepairSnapshot> captureHotRepairSnapshot(
+    GbMiniAppPackage package, {
+    Map<String, String>? overrideFiles,
+    String? runtimeError,
+    List<String> extraConsoleErrors = const <String>[],
+    GrassBagAppState? appState,
+    Duration runtimeTimeout = const Duration(seconds: 6),
+  }) async {
+    final report = await runFullSuite(
+      package,
+      overrideFiles: overrideFiles,
+      appState: appState,
+      runtimeTimeout: runtimeTimeout,
+    );
+    final files = overrideFiles ?? package.files;
+    final mergedRuntime = <String>[
+      ...report.runtimeErrors,
+      if (runtimeError != null &&
+          runtimeError.trim().isNotEmpty &&
+          !report.runtimeErrors.contains(runtimeError.trim()))
+        runtimeError.trim(),
+    ];
+    final mergedConsole = <String>[
+      ...report.consoleErrors,
+      for (final err in extraConsoleErrors)
+        if (err.trim().isNotEmpty && !report.consoleErrors.contains(err.trim()))
+          err.trim(),
+    ];
+    return MiniAppHotRepairDiagnostics.analyze(
+      appId: package.id,
+      appName: package.name,
+      entryFile: package.entryFile,
+      files: files,
+      syntaxErrors: report.syntaxErrors,
+      runtimeErrors: mergedRuntime,
+      consoleErrors: mergedConsole,
+      checkMaps: <Map<String, dynamic>>[
+        for (final c in report.checks) c.toJson(),
+      ],
+      uiOutline: report.uiOutline,
+    );
+  }
+
+  /// Builds the AI hot-repair markdown context from a [MiniAppHotRepairSnapshot].
+  static String buildHotRepairContext(
+    MiniAppHotRepairSnapshot snapshot, {
+    String? userInstruction,
+  }) =>
+      snapshot.toAiRepairPrompt(userInstruction: userInstruction);
 
   /// Executes the full 3-stage headless test suite on [package] (optionally overriding [files]).
   static Future<GbMiniAppTestReport> runFullSuite(
@@ -1021,7 +1231,10 @@ class GbMiniAppTestRunner {
 
       if (lower.endsWith('.json')) {
         try {
-          jsonDecode(src);
+          final jsonText = (lower == 'tsconfig.json' || lower == 'jsconfig.json')
+              ? _stripJsoncComments(src)
+              : src;
+          jsonDecode(jsonText);
         } catch (e) {
           final msg = '$path: JSON 语法错误 ($e)';
           syntaxErrors.add(msg);
@@ -1125,7 +1338,12 @@ class GbMiniAppTestRunner {
       final engine = ScriptingEngine(
         files: files,
         entryFile: effectivePkg.entryFile,
-        hostBindingsBuilder: bridge.buildBindings,
+        hostBindingsBuilder: (eng) => _augmentBindingsWithHotRepair(
+          Map<String, Object?>.of(bridge.buildBindings(eng)),
+          eng,
+          effectivePkg,
+          files,
+        ),
       );
       try {
         await bridge.hydrate();
@@ -1579,6 +1797,19 @@ class GbMiniAppTestRunner {
     final passed = fails == 0 && syntaxErrors.isEmpty && runtimeErrors.isEmpty;
     final rawScore = 100 - fails * 28 - warns * 8;
     final score = rawScore.clamp(0, 100);
+    final hotRepair = MiniAppHotRepairDiagnostics.analyze(
+      appId: pkg.id,
+      appName: pkg.name,
+      entryFile: pkg.entryFile,
+      files: pkg.files,
+      syntaxErrors: syntaxErrors,
+      runtimeErrors: runtimeErrors,
+      consoleErrors: consoleErrors,
+      checkMaps: <Map<String, dynamic>>[
+        for (final c in checks) c.toJson(),
+      ],
+      uiOutline: uiOutline,
+    );
     return GbMiniAppTestReport(
       appId: pkg.id,
       appName: pkg.name,
@@ -1594,6 +1825,7 @@ class GbMiniAppTestRunner {
       discoveredSkills: List<GbMiniAppSkillSpec>.unmodifiable(discoveredSkills),
       elapsedMs: elapsedMs,
       testedAtMs: DateTime.now().millisecondsSinceEpoch,
+      hotRepair: hotRepair,
     );
   }
 
@@ -1667,6 +1899,35 @@ class GbMiniAppTestRunner {
           'ok': report.passed,
           'report': report.toJson(),
           'markdown': report.toAiFeedbackMarkdown(),
+          if (report.hotRepair != null) 'hotRepair': report.hotRepair!.toJson(),
+          if (report.hotRepair != null)
+            'repairPrompt': report.hotRepair!.toAiRepairPrompt(),
+        };
+
+      case 'hot_repair':
+      case 'hotRepair':
+        final appId = (payload['appId'] ?? '').toString().trim();
+        final pkg = GbMiniAppRegistry.instance.findById(appId);
+        if (pkg == null) {
+          return <String, dynamic>{'ok': false, 'error': '未找到小程序 "$appId"'};
+        }
+        final extraErr = payload['runtimeError']?.toString();
+        final rawExtraConsole = payload['consoleErrors'];
+        final extraConsole = rawExtraConsole is List
+            ? rawExtraConsole.whereType<String>().toList()
+            : const <String>[];
+        final snapshot = await captureHotRepairSnapshot(
+          pkg,
+          runtimeError: extraErr,
+          extraConsoleErrors: extraConsole,
+          appState: appState,
+        );
+        final instruction = payload['instruction']?.toString();
+        return <String, dynamic>{
+          'ok': true,
+          'healthy': snapshot.healthy,
+          'snapshot': snapshot.toJson(),
+          'repairPrompt': snapshot.toAiRepairPrompt(userInstruction: instruction),
         };
 
       case 'inspect':
@@ -1799,6 +2060,56 @@ class GbMiniAppTestRunner {
   }
 
   static bool _lowSurrogate(int c) => c >= 0xdc00 && c <= 0xdfff;
+
+  /// Strips `//` line comments, `/* ... */` block comments, and trailing commas
+  /// from JSONC files such as `tsconfig.json` / `jsconfig.json` while
+  /// preserving string literals intact.
+  static String _stripJsoncComments(String src) {
+    final out = StringBuffer();
+    var inStr = false;
+    var escaped = false;
+    for (var i = 0; i < src.length; i++) {
+      final ch = src[i];
+      if (inStr) {
+        out.write(ch);
+        if (escaped) {
+          escaped = false;
+        } else if (ch == r'\') {
+          escaped = true;
+        } else if (ch == '"') {
+          inStr = false;
+        }
+        continue;
+      }
+      if (ch == '"') {
+        inStr = true;
+        out.write(ch);
+        continue;
+      }
+      if (ch == '/' && i + 1 < src.length) {
+        final next = src[i + 1];
+        if (next == '/') {
+          i += 2;
+          while (i < src.length && src[i] != '\n') {
+            i++;
+          }
+          if (i < src.length) out.write('\n');
+          continue;
+        }
+        if (next == '*') {
+          i += 2;
+          while (i + 1 < src.length && !(src[i] == '*' && src[i + 1] == '/')) {
+            if (src[i] == '\n') out.write('\n');
+            i++;
+          }
+          i++; // skip closing '/'
+          continue;
+        }
+      }
+      out.write(ch);
+    }
+    return out.toString().replaceAll(RegExp(r',(\s*[}\]])'), r'$1');
+  }
 
   /// The only suggested recovery is a read of the same installed project.
   /// Do not send a new revision number by itself: swapping it into an old

@@ -213,12 +213,6 @@ Future<void> _pumpOnboarding(
   await _settle(tester);
 }
 
-bool _isVerticalGradient(Gradient? gradient) {
-  if (gradient is! LinearGradient) return false;
-  return gradient.begin == Alignment.topCenter &&
-      gradient.end == Alignment.bottomCenter;
-}
-
 void _expectNoHeavyColoredOrDiagonalDecoration(WidgetTester tester) {
   final stepIndicatorCapsules = tester
       .widgetList<Container>(find.byType(Container))
@@ -287,8 +281,8 @@ void main() {
           );
           final prefix = Platform.environment['GB_SCREENSHOT_PREFIX'] ?? 'current';
 
-          // Step 0: Hero brand icon squircle keeps logo intact, uses 0.5px Fresnel rim,
-          // vertical glass gradient, single light neutral contact shadow, no 1.15px border.
+          // Step 0: Hero brand icon squircle keeps logo intact, uses 3-tier iOS 27
+          // liquid glass surface with Fresnel rim, zero LinearGradient, zero BoxShadow.
           expect(find.byType(GrassBagAnimatedLogo), findsOneWidget);
           final logoBoxFinder = find
               .ancestor(
@@ -305,24 +299,14 @@ void main() {
           final logoDec = logoBox.decoration as ShapeDecoration;
           final logoShape = logoDec.shape as RoundedSuperellipseBorder;
           expect(logoShape.side, BorderSide.none);
-          expect(logoDec.shadows, hasLength(1));
-          expect(logoDec.shadows!.single.color.a, lessThanOrEqualTo(0.20));
-          expect(logoDec.shadows!.single.blurRadius, lessThanOrEqualTo(14));
+          expect(logoDec.shadows, isNull);
 
-          final heroTileGradBox = tester
-              .widgetList<DecoratedBox>(find.descendant(
-                of: logoBoxFinder,
-                matching: find.byType(DecoratedBox),
-              ))
-              .where((d) =>
-                  d.decoration is BoxDecoration &&
-                  (d.decoration as BoxDecoration).gradient is LinearGradient)
-              .first;
-          expect(
-            _isVerticalGradient(
-                (heroTileGradBox.decoration as BoxDecoration).gradient),
-            isTrue,
+          final heroTileSurface = tester.widget<DecoratedBox>(
+            find.byKey(const ValueKey('onboarding-hero-tile-surface')),
           );
+          final heroTileDec = heroTileSurface.decoration as BoxDecoration;
+          expect(heroTileDec.gradient, isNull);
+          expect(heroTileDec.color, isNotNull);
 
           final heroRim = tester
               .widgetList<CustomPaint>(find.descendant(
@@ -332,14 +316,16 @@ void main() {
               .map((cp) => cp.foregroundPainter)
               .whereType<GrassBagFresnelRimPainter>()
               .single;
-          expect(heroRim.strokeWidth, 0.5);
+          expect(heroRim.frosted, isTrue);
+          expect(heroRim.paintTopSheen, isFalse);
+          expect(heroRim.strokeWidth, 0.55);
           expect(heroRim.borderRadius, 26);
 
           _expectNoHeavyColoredOrDiagonalDecoration(tester);
           await _maybeSaveScreenshot(tester, key, '${prefix}_${mode}_step0.png');
 
-          // Step 1: Mode choice cards use vertical glass gradient, no light hard border,
-          // 0.5px Fresnel rim, and preserve keyboard focus anchor & tap switching.
+          // Step 1: Mode choice cards use unified 3-tier glass fill (no LinearGradient),
+          // no hard border, Fresnel rim, and preserve tap switching.
           await tester.tap(find.bySemanticsLabel('第 2 步'));
           await _settle(tester);
 
@@ -355,7 +341,8 @@ void main() {
           for (final card in modeCardContainers) {
             final dec = card.decoration as ShapeDecoration;
             final shape = dec.shape as RoundedSuperellipseBorder;
-            expect(_isVerticalGradient(dec.gradient), isTrue);
+            expect(dec.gradient, isNull);
+            expect(dec.color, isNotNull);
             expect(shape.side, BorderSide.none);
           }
 
@@ -367,14 +354,15 @@ void main() {
               .toList();
           expect(modeRims, hasLength(2));
           for (final rim in modeRims) {
-            expect(rim.strokeWidth, 0.5);
+            expect(rim.frosted, isTrue);
+            expect(rim.strokeWidth, rim.tinted ? 0.65 : 0.5);
           }
 
           _expectNoHeavyColoredOrDiagonalDecoration(tester);
           await _maybeSaveScreenshot(tester, key, '${prefix}_${mode}_step1.png');
 
-          // Step 2: 78px ready badge uses vertical translucent glass gradient,
-          // 0.5px circular Fresnel rim, and restrained neutral contact shadow.
+          // Step 2: 78px ready badge uses clean 3-tier translucent glass fill,
+          // circular Fresnel rim, zero LinearGradient, and zero BoxShadow.
           await tester.tap(find.bySemanticsLabel('第 3 步'));
           await _settle(tester);
 
@@ -388,10 +376,10 @@ void main() {
               .first;
           final badge = tester.widget<Container>(badgeFinder);
           final badgeDec = badge.decoration as BoxDecoration;
-          expect(_isVerticalGradient(badgeDec.gradient), isTrue);
-          expect(badgeDec.boxShadow, hasLength(1));
-          expect(badgeDec.boxShadow!.single.color.a, lessThanOrEqualTo(0.20));
-          expect(badgeDec.boxShadow!.single.blurRadius, lessThanOrEqualTo(12));
+          expect(badgeDec.gradient, isNull);
+          expect(badgeDec.color, isNotNull);
+          expect(badgeDec.border, isNull);
+          expect(badgeDec.boxShadow, isNull);
 
           final badgeRimPaint = tester
               .widgetList<CustomPaint>(find.ancestor(
@@ -401,7 +389,9 @@ void main() {
               .map((cp) => cp.foregroundPainter)
               .whereType<GrassBagFresnelRimPainter>()
               .singleWhere((p) => p.isCircle);
-          expect(badgeRimPaint.strokeWidth, 0.5);
+          expect(badgeRimPaint.frosted, isTrue);
+          expect(badgeRimPaint.paintTopSheen, isFalse);
+          expect(badgeRimPaint.strokeWidth, 0.55);
           expect(badgeRimPaint.tinted, isTrue);
 
           _expectNoHeavyColoredOrDiagonalDecoration(tester);
@@ -445,7 +435,7 @@ void main() {
         final logoDec =
             tester.widget<Container>(logoBoxFinder).decoration as ShapeDecoration;
         expect(logoDec.shadows, isNull);
-        expect((logoDec.shape as RoundedSuperellipseBorder).side.width, 0.75);
+        expect((logoDec.shape as RoundedSuperellipseBorder).side, BorderSide.none);
         expect(
           tester
               .widgetList<CustomPaint>(find.descendant(
@@ -485,6 +475,7 @@ void main() {
             tester.widget<Container>(badgeFinder).decoration as BoxDecoration;
         expect(badgeDec.gradient, isNull);
         expect(badgeDec.color, isNotNull);
+        expect(badgeDec.border, isNull);
         expect(badgeDec.boxShadow, isNull);
         expect(
           tester

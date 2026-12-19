@@ -98,18 +98,22 @@ struct IosContainerStandaloneTests {
     return out
   }
 
-  static func writeTarGz(rawTar: Data, to url: URL) throws {
-    var full = rawTar
-    full.append(Data(count: 1024)) // EOF two 512-byte zero blocks
+  static func writeRawTarGz(rawTar: Data, to url: URL) throws {
     guard let gz = gzopen(url.path, "wb") else {
       throw NSError(domain: "Test", code: 1, userInfo: [NSLocalizedDescriptionKey: "gzopen failed"])
     }
-    let written: Int32 = full.withUnsafeBytes { ptr in
+    let written: Int32 = rawTar.withUnsafeBytes { ptr in
       guard let base = ptr.baseAddress else { return 0 }
-      return gzwrite(gz, base, UInt32(full.count))
+      return gzwrite(gz, base, UInt32(rawTar.count))
     }
     gzclose(gz)
-    check(Int(written) == full.count, "gzwrite wrote full tar stream")
+    check(Int(written) == rawTar.count, "gzwrite wrote exact raw tar stream")
+  }
+
+  static func writeTarGz(rawTar: Data, to url: URL) throws {
+    var full = rawTar
+    full.append(Data(count: 1024)) // EOF two 512-byte zero blocks
+    try writeRawTarGz(rawTar: full, to: url)
   }
 
   static func makeLegacyV1Backup(plainJsonData: Data, passphrase: String) throws -> Data {
@@ -866,6 +870,252 @@ struct IosContainerStandaloneTests {
       )
       check(multiHopStripped.value(forHTTPHeaderField: "Authorization") == nil, "multi-hop cross-origin from initialURL strips Authorization")
       check(multiHopStripped.value(forHTTPHeaderField: "Cookie") == nil, "multi-hop cross-origin from initialURL strips Cookie")
+    }
+
+    // 14. Truncated TAR header rejected with decompressionFailed
+    run("Truncated TAR header throws decompressionFailed instead of silent success") {
+      let okContent = Data("hello\n".utf8)
+      var tar = Data()
+      tar.append(makeTarHeader(name: "ok.txt", typeFlag: UInt8(ascii: "0"), size: Int64(okContent.count)))
+      tar.append(padTo512(okContent))
+      // Append a non-empty truncated 200-byte TAR header (0 < count < 512)
+      let partialHdr = makeTarHeader(name: "cut.txt", typeFlag: UInt8(ascii: "0"), size: 10).prefix(200)
+      tar.append(partialHdr)
+
+      let archiveURL = workDir.appendingPathComponent("truncated-header.tar.gz")
+      let destURL = workDir.appendingPathComponent("out-trunc-hdr", isDirectory: true)
+      try writeRawTarGz(rawTar: tar, to: archiveURL)
+
+      var rejected = false
+      do {
+        try IosTarGzExtractor.extractTarGz(from: archiveURL, to: destURL)
+      } catch IosArchiveError.decompressionFailed {
+        rejected = true
+      }
+      check(rejected, "truncated TAR header must throw decompressionFailed")
+    }
+
+    // 15. Truncated PAX & GNU LongName metadata payloads and truncated file padding rejected
+    run("Truncated PAX/LongName metadata payloads and padding blocks throw decompressionFailed") {
+      // Case A: Truncated PAX payload
+      let paxPayload = encodePaxRecord(key: "path", value: "deep/very_long_name_for_pax_truncation_test.txt")
+      var paxTar = Data()
+      paxTar.append(makeTarHeader(name: "PaxHeader/x", typeFlag: UInt8(ascii: "x"), size: Int64(paxPayload.count)))
+      // Only write half of the 512-byte padded metadata block
+      paxTar.append(paxPayload.prefix(max(1, paxPayload.count / 2)))
+      let paxArchive = workDir.appendingPathComponent("truncated-pax.tar.gz")
+      let paxDest = workDir.appendingPathComponent("out-trunc-pax", isDirectory: true)
+      try writeRawTarGz(rawTar: paxTar, to: paxArchive)
+
+      var paxRejected = false
+      do {
+        try IosTarGzExtractor.extractTarGz(from: paxArchive, to: paxDest)
+      } catch IosArchiveError.decompressionFailed {
+        paxRejected = true
+      }
+      check(paxRejected, "truncated PAX metadata payload must throw decompressionFailed")
+
+      // Case B: Truncated GNU LongName ('L') payload
+      let longNameBytes = Data("dir/gnu_long_name_truncated_test_file.txt\0".utf8)
+      var gnuTar = Data()
+      gnuTar.append(makeTarHeader(name: "././@LongLink", typeFlag: UInt8(ascii: "L"), size: Int64(longNameBytes.count)))
+      gnuTar.append(longNameBytes.prefix(10))
+      let gnuArchive = workDir.appendingPathComponent("truncated-gnu-longname.tar.gz")
+      let gnuDest = workDir.appendingPathComponent("out-trunc-gnu", isDirectory: true)
+      try writeRawTarGz(rawTar: gnuTar, to: gnuArchive)
+
+      var gnuRejected = false
+      do {
+        try IosTarGzExtractor.extractTarGz(from: gnuArchive, to: gnuDest)
+      } catch IosArchiveError.decompressionFailed {
+        gnuRejected = true
+      }
+      check(gnuRejected, "truncated GNU LongName metadata payload must throw decompressionFailed")
+
+      // Case C: Truncated regular file padding block
+      let body = Data("abc".utf8)
+      var padTar = Data()
+      padTar.append(makeTarHeader(name: "short-pad.txt", typeFlag: UInt8(ascii: "0"), size: Int64(body.count)))
+      padTar.append(body)
+      padTar.append(Data(count: 100)) // Missing remaining 409 padding bytes
+      let padArchive = workDir.appendingPathComponent("truncated-pad.tar.gz")
+      let padDest = workDir.appendingPathComponent("out-trunc-pad", isDirectory: true)
+      try writeRawTarGz(rawTar: padTar, to: padArchive)
+
+      var padRejected = false
+      do {
+        try IosTarGzExtractor.extractTarGz(from: padArchive, to: padDest)
+      } catch IosArchiveError.decompressionFailed {
+        padRejected = true
+      }
+      check(padRejected, "truncated file padding block must throw decompressionFailed")
+    }
+
+    // 16. Corrupted gzip trailer (CRC32/ISIZE) rejected with decompressionFailed
+    run("Corrupted gzip trailer CRC32/ISIZE throws decompressionFailed") {
+      let body = Data("gzip integrity check payload\n".utf8)
+      var tar = Data()
+      tar.append(makeTarHeader(name: "data.txt", typeFlag: UInt8(ascii: "0"), size: Int64(body.count)))
+      tar.append(padTo512(body))
+
+      let archiveURL = workDir.appendingPathComponent("corrupt-trailer.tar.gz")
+      let destURL = workDir.appendingPathComponent("out-corrupt-gz", isDirectory: true)
+      try writeTarGz(rawTar: tar, to: archiveURL)
+
+      // Flip a bit in the last 8 bytes (gzip CRC32/ISIZE trailer)
+      var gzData = try Data(contentsOf: archiveURL)
+      check(gzData.count > 18, "valid gzip file has header + trailer")
+      gzData[gzData.count - 5] ^= 0xFF
+      try gzData.write(to: archiveURL)
+
+      var rejected = false
+      do {
+        try IosTarGzExtractor.extractTarGz(from: archiveURL, to: destURL)
+      } catch IosArchiveError.decompressionFailed {
+        rejected = true
+      }
+      check(rejected, "corrupted gzip trailer must throw decompressionFailed")
+    }
+
+    // 17. Deferred forward-referenced hardlink resolves cleanly after archive extraction
+    run("Deferred forward-referenced hardlink resolves to regular file with shared inode") {
+      let content = Data("forward hardlink target content\n".utf8)
+      var tar = Data()
+      // Hardlink appears BEFORE its target regular file
+      tar.append(makeTarHeader(name: "links/alias.txt", typeFlag: UInt8(ascii: "1"), size: 0, linkName: "real/source.txt"))
+      tar.append(makeTarHeader(name: "real/source.txt", typeFlag: UInt8(ascii: "0"), size: Int64(content.count), mode: 0o755))
+      tar.append(padTo512(content))
+
+      let archiveURL = workDir.appendingPathComponent("forward-hardlink.tar.gz")
+      let destURL = workDir.appendingPathComponent("out-forward-hl", isDirectory: true)
+      try writeTarGz(rawTar: tar, to: archiveURL)
+      try IosTarGzExtractor.extractTarGz(from: archiveURL, to: destURL)
+
+      let srcURL = destURL.appendingPathComponent("real/source.txt")
+      let dstURL = destURL.appendingPathComponent("links/alias.txt")
+      check(try Data(contentsOf: dstURL) == content, "deferred hardlink has matching content")
+
+      var stSrc = stat()
+      var stDst = stat()
+      check(lstat(srcURL.path, &stSrc) == 0 && lstat(dstURL.path, &stDst) == 0, "lstat succeeded for both source and hardlink")
+      check(stSrc.st_ino == stDst.st_ino, "deferred hardlink shares inode with source file")
+      check((stSrc.st_mode & 0o777) == 0o755, "fchmod preserved executable 0755 mode on source file")
+    }
+
+    // 18. Hardlinks pointing to symlinks, directories, or escaping paths are blocked
+    run("Hardlinks targeting symlink, directory, or escaping path are rejected") {
+      // Case A: Hardlink targeting a symlink inside destination (both immediate and forward)
+      do {
+        let payload = Data("real".utf8)
+        var tar = Data()
+        tar.append(makeTarHeader(name: "real.txt", typeFlag: UInt8(ascii: "0"), size: Int64(payload.count)))
+        tar.append(padTo512(payload))
+        tar.append(makeTarHeader(name: "sym.txt", typeFlag: UInt8(ascii: "2"), size: 0, linkName: "real.txt"))
+        tar.append(makeTarHeader(name: "hl-to-sym.txt", typeFlag: UInt8(ascii: "1"), size: 0, linkName: "sym.txt"))
+
+        let archiveURL = workDir.appendingPathComponent("hl-sym.tar.gz")
+        let destURL = workDir.appendingPathComponent("out-hl-sym", isDirectory: true)
+        try writeTarGz(rawTar: tar, to: archiveURL)
+
+        var rejected = false
+        do {
+          try IosTarGzExtractor.extractTarGz(from: archiveURL, to: destURL)
+        } catch IosArchiveError.unsafeArchivePath {
+          rejected = true
+        }
+        check(rejected, "hardlink targeting symlink must throw unsafeArchivePath")
+      }
+
+      // Case B: Hardlink targeting a directory (must fail S_IFREG check)
+      do {
+        var tar = Data()
+        tar.append(makeTarHeader(name: "subdir/", typeFlag: UInt8(ascii: "5"), size: 0, mode: 0o755))
+        tar.append(makeTarHeader(name: "hl-to-dir", typeFlag: UInt8(ascii: "1"), size: 0, linkName: "subdir"))
+
+        let archiveURL = workDir.appendingPathComponent("hl-dir.tar.gz")
+        let destURL = workDir.appendingPathComponent("out-hl-dir", isDirectory: true)
+        try writeTarGz(rawTar: tar, to: archiveURL)
+
+        var rejected = false
+        do {
+          try IosTarGzExtractor.extractTarGz(from: archiveURL, to: destURL)
+        } catch IosArchiveError.unsafeArchivePath {
+          rejected = true
+        }
+        check(rejected, "hardlink targeting directory must throw unsafeArchivePath")
+      }
+
+      // Case C: Hardlink with escaping relative path (../) or absolute path (/etc/passwd)
+      for badLink in ["../../outside.txt", "/etc/passwd"] {
+        var tar = Data()
+        tar.append(makeTarHeader(name: "hl-escape.txt", typeFlag: UInt8(ascii: "1"), size: 0, linkName: badLink))
+        let archiveURL = workDir.appendingPathComponent("hl-escape-\(UUID().uuidString).tar.gz")
+        let destURL = workDir.appendingPathComponent("out-hl-escape-\(UUID().uuidString)", isDirectory: true)
+        try writeTarGz(rawTar: tar, to: archiveURL)
+
+        var rejected = false
+        do {
+          try IosTarGzExtractor.extractTarGz(from: archiveURL, to: destURL)
+        } catch IosArchiveError.unsafeArchivePath {
+          rejected = true
+        }
+        check(rejected, "hardlink with escaping path \(badLink) must throw unsafeArchivePath")
+      }
+
+      // Case D: Hardlink targeting file through pre-existing escaping intermediate symlink
+      do {
+        let outsideDir = workDir.appendingPathComponent("hl-outside-zone", isDirectory: true)
+        try fm.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        let outsideFile = outsideDir.appendingPathComponent("secret.txt")
+        try Data("top-secret".utf8).write(to: outsideFile)
+
+        let destURL = workDir.appendingPathComponent("out-hl-hop", isDirectory: true)
+        try fm.createDirectory(at: destURL, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: destURL.appendingPathComponent("hop").path, withDestinationPath: outsideDir.path)
+
+        var tar = Data()
+        tar.append(makeTarHeader(name: "stolen.txt", typeFlag: UInt8(ascii: "1"), size: 0, linkName: "hop/secret.txt"))
+        let archiveURL = workDir.appendingPathComponent("hl-hop.tar.gz")
+        try writeTarGz(rawTar: tar, to: archiveURL)
+
+        var rejected = false
+        do {
+          try IosTarGzExtractor.extractTarGz(from: archiveURL, to: destURL)
+        } catch IosArchiveError.unsafeArchivePath {
+          rejected = true
+        }
+        check(rejected, "hardlink through escaping intermediate symlink must throw unsafeArchivePath")
+        check(!fm.fileExists(atPath: destURL.appendingPathComponent("stolen.txt").path), "stolen hardlink must not exist")
+      }
+    }
+
+    // 19. Directory entry overwriting pre-existing symlink cleans symlink safely without following
+    run("Directory entry overwriting pre-existing symlink removes symlink safely without penetrating target") {
+      let outsideDir = workDir.appendingPathComponent("dir-overwrite-outside", isDirectory: true)
+      try fm.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+      let sentinel = outsideDir.appendingPathComponent("sentinel.txt")
+      try Data("keep-me".utf8).write(to: sentinel)
+
+      let destURL = workDir.appendingPathComponent("out-dir-overwrite", isDirectory: true)
+      try fm.createDirectory(at: destURL, withIntermediateDirectories: true)
+      let subPath = destURL.appendingPathComponent("sub")
+      try fm.createSymbolicLink(atPath: subPath.path, withDestinationPath: outsideDir.path)
+
+      let insidePayload = Data("inside-only".utf8)
+      var tar = Data()
+      tar.append(makeTarHeader(name: "sub/", typeFlag: UInt8(ascii: "5"), size: 0, mode: 0o755))
+      tar.append(makeTarHeader(name: "sub/child.txt", typeFlag: UInt8(ascii: "0"), size: Int64(insidePayload.count)))
+      tar.append(padTo512(insidePayload))
+
+      let archiveURL = workDir.appendingPathComponent("dir-overwrite-sym.tar.gz")
+      try writeTarGz(rawTar: tar, to: archiveURL)
+      try IosTarGzExtractor.extractTarGz(from: archiveURL, to: destURL)
+
+      var st = stat()
+      check(lstat(subPath.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR, "sub must now be a real directory, not a symlink")
+      check(try Data(contentsOf: subPath.appendingPathComponent("child.txt")) == insidePayload, "child.txt extracted inside real sub/")
+      check(!fm.fileExists(atPath: outsideDir.appendingPathComponent("child.txt").path), "child.txt must never penetrate into outsideDir")
+      check(try Data(contentsOf: sentinel) == Data("keep-me".utf8), "outsideDir contents must remain untouched")
     }
 
     print("ALL \(passed) STANDALONE SWIFT TESTS PASSED")

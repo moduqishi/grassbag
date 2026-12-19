@@ -29,8 +29,12 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
   Uint8List? bodyBytes,
   Duration timeout = const Duration(seconds: 20),
   int maxRedirects = 5,
+  MiniAppAbortSignal? signal,
   bool treatInitialHostAsExternalForTest = false,
 }) async {
+  if (signal != null && signal.aborted) {
+    throw signal.reason ?? StateError('AbortError: 请求已中止');
+  }
   throw UnsupportedError('当前 Web 运行环境暂不支持原生 Socket 直连 fetch，请通过宿主网络接口访问。');
 }
 

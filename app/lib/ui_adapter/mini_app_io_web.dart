@@ -35,8 +35,12 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
   Uint8List? bodyBytes,
   Duration timeout = const Duration(seconds: 20),
   int maxRedirects = 5,
+  MiniAppAbortSignal? signal,
   bool treatInitialHostAsExternalForTest = false,
 }) async {
+  if (signal != null && signal.aborted) {
+    throw signal.reason ?? StateError('AbortError: 请求已中止');
+  }
   final uri = Uri.tryParse(url.trim());
   if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
     throw ArgumentError('仅支持 http:// 或 https:// 网络请求: $url');
@@ -62,67 +66,123 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
     init.setProperty('body'.toJS, bodyBytes.toJS);
   }
 
-  final resp = await _window
-      .callMethod<JSPromise<JSObject>>('fetch'.toJS, uri.toString().toJS, init)
-      .toDart
-      .timeout(timeout);
+  JSObject? abortController;
+  try {
+    final ctor = _window.getProperty<JSFunction?>('AbortController'.toJS);
+    if (ctor != null) {
+      abortController = ctor.callAsConstructor<JSObject>();
+      final jsSignal = abortController.getProperty<JSAny?>('signal'.toJS);
+      if (jsSignal != null) {
+        init.setProperty('signal'.toJS, jsSignal);
+      }
+    }
+  } catch (_) {}
 
-  final status = (resp.getProperty<JSNumber?>('status'.toJS)?.toDartInt) ?? 200;
-  final statusText = resp.getProperty<JSAny?>('statusText'.toJS)?.dartify()?.toString() ?? '';
-  final finalUrl = resp.getProperty<JSAny?>('url'.toJS)?.dartify()?.toString() ?? uri.toString();
+  final abortCompleter = Completer<Never>();
+  abortCompleter.future.ignore();
 
-  final respHeaders = <String, String>{};
-  final rawHeaders = resp.getProperty<JSObject?>('headers'.toJS);
-  if (rawHeaders != null) {
-    try {
-      rawHeaders.callMethod<JSAny?>(
-        'forEach'.toJS,
-        ((JSAny? value, JSAny? key) {
-          final k = key?.dartify()?.toString().toLowerCase() ?? '';
-          final v = value?.dartify()?.toString() ?? '';
-          if (k.isNotEmpty) respHeaders[k] = v;
-        }).toJS,
+  void abortBrowserRequest(Object? reason) {
+    if (!abortCompleter.isCompleted) {
+      abortCompleter.completeError(
+        reason ?? StateError('AbortError: 请求已中止'),
       );
+    }
+    try {
+      abortController?.callMethod<JSAny?>('abort'.toJS);
     } catch (_) {}
   }
 
-  if (scriptImport) {
-    const limit = 16 * 1024 * 1024;
-    final body = resp.getProperty<JSObject?>('body'.toJS);
-    if (body == null) throw StateError('下载响应为空');
-    final reader = body.callMethod<JSObject>('getReader'.toJS);
-    final output = BytesBuilder(copy: false);
-    final elapsed = Stopwatch()..start();
-    try {
-      while (true) {
-        final remaining = timeout - elapsed.elapsed;
-        if (remaining <= Duration.zero) throw TimeoutException('下载超时');
-        final next =
-            await reader.callMethod<JSPromise<JSObject>>('read'.toJS).toDart.timeout(remaining);
-        if (next.getProperty<JSBoolean>('done'.toJS).toDart) break;
-        final chunk = next.getProperty<JSUint8Array>('value'.toJS).toDart;
-        if (output.length + chunk.length > limit) throw StateError('下载超过 16 MiB');
-        output.add(chunk);
-      }
-    } finally {
-      reader.callMethod<JSAny?>('cancel'.toJS);
+  Future<T> raceAbort<T>(Future<T> future) {
+    if (signal == null) return future;
+    if (signal.aborted) {
+      return Future<T>.error(signal.reason ?? StateError('AbortError: 请求已中止'));
     }
-    return MiniAppHttpResponse(
+    return Future.any<T>(<Future<T>>[future, abortCompleter.future]);
+  }
+
+  signal?.addListener(abortBrowserRequest);
+
+  try {
+    final resp = await raceAbort(
+      _window
+          .callMethod<JSPromise<JSObject>>('fetch'.toJS, uri.toString().toJS, init)
+          .toDart
+          .timeout(timeout),
+    );
+
+    final status = (resp.getProperty<JSNumber?>('status'.toJS)?.toDartInt) ?? 200;
+    final statusText = resp.getProperty<JSAny?>('statusText'.toJS)?.dartify()?.toString() ?? '';
+    final finalUrl = resp.getProperty<JSAny?>('url'.toJS)?.dartify()?.toString() ?? uri.toString();
+
+    final respHeaders = <String, String>{};
+    final rawHeaders = resp.getProperty<JSObject?>('headers'.toJS);
+    if (rawHeaders != null) {
+      try {
+        rawHeaders.callMethod<JSAny?>(
+          'forEach'.toJS,
+          ((JSAny? value, JSAny? key) {
+            final k = key?.dartify()?.toString().toLowerCase() ?? '';
+            final v = value?.dartify()?.toString() ?? '';
+            if (k.isNotEmpty) respHeaders[k] = v;
+          }).toJS,
+        );
+      } catch (_) {}
+    }
+
+    if (scriptImport) {
+      const limit = 16 * 1024 * 1024;
+      final body = resp.getProperty<JSObject?>('body'.toJS);
+      if (body == null) throw StateError('下载响应为空');
+      final reader = body.callMethod<JSObject>('getReader'.toJS);
+      final output = BytesBuilder(copy: false);
+      final elapsed = Stopwatch()..start();
+      try {
+        while (true) {
+          if (signal != null && signal.aborted) {
+            throw signal.reason ?? StateError('AbortError: 请求已中止');
+          }
+          final remaining = timeout - elapsed.elapsed;
+          if (remaining <= Duration.zero) throw TimeoutException('下载超时');
+          final next = await raceAbort(
+            reader.callMethod<JSPromise<JSObject>>('read'.toJS).toDart.timeout(remaining),
+          );
+          if (next.getProperty<JSBoolean>('done'.toJS).toDart) break;
+          final chunk = next.getProperty<JSUint8Array>('value'.toJS).toDart;
+          if (output.length + chunk.length > limit) throw StateError('下载超过 16 MiB');
+          output.add(chunk);
+        }
+      } finally {
+        try {
+          reader.callMethod<JSAny?>('cancel'.toJS);
+        } catch (_) {}
+      }
+      return MiniAppHttpResponse(
         status: status,
         statusText: statusText,
         url: finalUrl,
         headers: respHeaders,
-        bodyBytes: output.takeBytes());
+        bodyBytes: output.takeBytes(),
+      );
+    }
+    final buf = await raceAbort(
+      resp.callMethod<JSPromise<JSArrayBuffer>>('arrayBuffer'.toJS).toDart.timeout(timeout),
+    );
+    final bytes = Uint8List.fromList(buf.toDart.asUint8List());
+    return MiniAppHttpResponse(
+      status: status,
+      statusText: statusText,
+      url: finalUrl,
+      headers: respHeaders,
+      bodyBytes: bytes,
+    );
+  } catch (e) {
+    if (signal != null && signal.aborted) {
+      throw signal.reason ?? StateError('AbortError: 请求已中止');
+    }
+    rethrow;
+  } finally {
+    signal?.removeListener(abortBrowserRequest);
   }
-  final buf = await resp.callMethod<JSPromise<JSArrayBuffer>>('arrayBuffer'.toJS).toDart.timeout(timeout);
-  final bytes = Uint8List.fromList(buf.toDart.asUint8List());
-  return MiniAppHttpResponse(
-    status: status,
-    statusText: statusText,
-    url: finalUrl,
-    headers: respHeaders,
-    bodyBytes: bytes,
-  );
 }
 
 /// Default maximum total bytes permitted for a streaming HTTP response (64 MiB).

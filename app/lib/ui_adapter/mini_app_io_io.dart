@@ -686,10 +686,15 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
   Uint8List? bodyBytes,
   Duration timeout = const Duration(seconds: 20),
   int maxRedirects = 5,
+  MiniAppAbortSignal? signal,
   bool treatInitialHostAsExternalForTest = false,
   MiniAppHostResolver? hostResolver,
   HttpClient Function()? httpClientFactory,
 }) async {
+  Object abortReason() => signal?.reason ?? StateError('AbortError: 请求已中止');
+  if (signal != null && signal.aborted) {
+    throw abortReason();
+  }
   final initialUri = Uri.tryParse(url.trim());
   if (initialUri == null ||
       (initialUri.scheme != 'http' && initialUri.scheme != 'https') ||
@@ -699,7 +704,43 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
   final effectiveMaxRedirects = maxRedirects.clamp(0, _kMiniAppHttpMaxRedirectsHardCap);
   final stopwatch = Stopwatch()..start();
 
+  final abortCompleter = Completer<Never>();
+  abortCompleter.future.ignore();
+  HttpClient? client;
+  HttpClientRequest? activeReq;
+  StreamIterator<List<int>>? activeIterator;
+
+  void onAbort(Object? reason) {
+    final err = reason ?? StateError('AbortError: 请求已中止');
+    if (!abortCompleter.isCompleted) {
+      abortCompleter.completeError(err);
+    }
+    try {
+      activeReq?.abort(err);
+    } catch (_) {}
+    final iter = activeIterator;
+    if (iter != null) {
+      unawaited(iter.cancel().catchError((_) {}));
+    }
+    try {
+      client?.close(force: true);
+    } catch (_) {}
+  }
+
+  Future<T> raceAbort<T>(Future<T> future) {
+    if (signal == null) return future;
+    if (signal.aborted) {
+      return Future<T>.error(abortReason());
+    }
+    // Swallow late errors from the losing future when abort wins.
+    future.ignore();
+    return Future.any<T>(<Future<T>>[future, abortCompleter.future]);
+  }
+
   Duration remainingBudget() {
+    if (signal != null && signal.aborted) {
+      throw abortReason();
+    }
     final left = timeout - stopwatch.elapsed;
     if (left <= Duration.zero) {
       throw TimeoutException('HTTP 请求超过总超时时间 (${timeout.inMilliseconds}ms)', timeout);
@@ -707,35 +748,43 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
     return left;
   }
 
-  final initialLabel = scriptImport ? '远程脚本导入' : 'HTTP 请求';
-  // Syntactic SSRF check on initial target (always blocks link-local/metadata;
-  // also blocks loopback/localhost for remote script imports).
-  validateMiniAppInitialTarget(
-    targetUri: initialUri,
-    blockLoopback: scriptImport,
-    targetLabel: initialLabel,
-  );
-  // DNS-level SSRF check (fail-closed) on initial target before opening socket.
-  await _validateMiniAppHostWithDnsFailClosed(
-    targetUri: initialUri,
-    remainingBudget: remainingBudget,
-    targetLabel: initialLabel,
-    hostResolver: hostResolver,
-    validateResolved: (resolved) {
-      validateMiniAppInitialTarget(
-        targetUri: initialUri,
-        blockLoopback: scriptImport,
-        resolvedTargetAddresses: resolved,
-        targetLabel: initialLabel,
-      );
-    },
-  );
-
-  final client = httpClientFactory != null
-      ? httpClientFactory()
-      : (HttpClient()..findProxy = resolveMiniAppProxyForUri);
-  client.connectionTimeout = timeout;
+  signal?.addListener(onAbort);
   try {
+    final initialLabel = scriptImport ? '远程脚本导入' : 'HTTP 请求';
+    // Syntactic SSRF check on initial target (always blocks link-local/metadata;
+    // also blocks loopback/localhost for remote script imports).
+    validateMiniAppInitialTarget(
+      targetUri: initialUri,
+      blockLoopback: scriptImport,
+      targetLabel: initialLabel,
+    );
+    // DNS-level SSRF check (fail-closed) on initial target before opening socket.
+    await raceAbort(
+      _validateMiniAppHostWithDnsFailClosed(
+        targetUri: initialUri,
+        remainingBudget: remainingBudget,
+        targetLabel: initialLabel,
+        hostResolver: hostResolver,
+        validateResolved: (resolved) {
+          validateMiniAppInitialTarget(
+            targetUri: initialUri,
+            blockLoopback: scriptImport,
+            resolvedTargetAddresses: resolved,
+            targetLabel: initialLabel,
+          );
+        },
+      ),
+    );
+    if (signal != null && signal.aborted) {
+      throw abortReason();
+    }
+
+    final httpClient = httpClientFactory != null
+        ? httpClientFactory()
+        : (HttpClient()..findProxy = resolveMiniAppProxyForUri);
+    client = httpClient;
+    httpClient.connectionTimeout = timeout;
+
     var currentUri = initialUri;
     var currentMethod = method.toUpperCase();
     var currentBody = bodyBytes;
@@ -743,8 +792,17 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
     var redirectCount = 0;
 
     while (true) {
-      client.connectionTimeout = remainingBudget();
-      final req = await client.openUrl(currentMethod, currentUri).timeout(remainingBudget());
+      httpClient.connectionTimeout = remainingBudget();
+      final req = await raceAbort(
+        httpClient.openUrl(currentMethod, currentUri).timeout(remainingBudget()),
+      );
+      activeReq = req;
+      if (signal != null && signal.aborted) {
+        try {
+          req.abort(abortReason());
+        } catch (_) {}
+        throw abortReason();
+      }
       req.followRedirects = false;
       currentHeaders.forEach((k, v) {
         req.headers.set(k, v);
@@ -756,7 +814,8 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
         req.contentLength = currentBody.length;
         req.add(currentBody);
       }
-      final resp = await req.close().timeout(remainingBudget());
+      final resp = await raceAbort(req.close().timeout(remainingBudget()));
+      activeReq = null;
 
       final isRedirectStatus = resp.statusCode == 301 ||
           resp.statusCode == 302 ||
@@ -767,8 +826,10 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
 
       if (!scriptImport && isRedirectStatus && location != null && location.trim().isNotEmpty) {
         try {
-          await resp.drain<void>().timeout(remainingBudget());
-        } catch (_) {}
+          await raceAbort(resp.drain<void>().timeout(remainingBudget()));
+        } catch (_) {
+          if (signal != null && signal.aborted) rethrow;
+        }
         redirectCount++;
         if (redirectCount > effectiveMaxRedirects) {
           throw StateError('HTTP 重定向次数超过安全上限 ($effectiveMaxRedirects 次)');
@@ -783,19 +844,21 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
         );
 
         // DNS-level SSRF check (fail-closed) for domain names to block DNS-rebinding/localtest redirects
-        await _validateMiniAppHostWithDnsFailClosed(
-          targetUri: nextUri,
-          remainingBudget: remainingBudget,
-          targetLabel: 'HTTP 重定向',
-          hostResolver: hostResolver,
-          validateResolved: (resolved) {
-            validateMiniAppHttpRedirectTarget(
-              initialUri: initialUri,
-              targetUri: nextUri,
-              resolvedTargetAddresses: resolved,
-              treatInitialHostAsExternalForTest: treatInitialHostAsExternalForTest,
-            );
-          },
+        await raceAbort(
+          _validateMiniAppHostWithDnsFailClosed(
+            targetUri: nextUri,
+            remainingBudget: remainingBudget,
+            targetLabel: 'HTTP 重定向',
+            hostResolver: hostResolver,
+            validateResolved: (resolved) {
+              validateMiniAppHttpRedirectTarget(
+                initialUri: initialUri,
+                targetUri: nextUri,
+                resolvedTargetAddresses: resolved,
+                treatInitialHostAsExternalForTest: treatInitialHostAsExternalForTest,
+              );
+            },
+          ),
         );
 
         if (!_isSameOrigin(currentUri, nextUri)) {
@@ -823,8 +886,9 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
 
       final bodyBuilder = BytesBuilder(copy: false);
       final iterator = StreamIterator<List<int>>(resp);
+      activeIterator = iterator;
       try {
-        while (await iterator.moveNext().timeout(remainingBudget())) {
+        while (await raceAbort(iterator.moveNext().timeout(remainingBudget()))) {
           final part = iterator.current;
           if (bodyBuilder.length + part.length > _kMiniAppHttpMaxBodyBytes) {
             throw StateError('响应体积超过 16 MB 安全上限');
@@ -832,7 +896,12 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
           bodyBuilder.add(part);
         }
       } finally {
+        activeIterator = null;
         unawaited(iterator.cancel().catchError((_) {}));
+      }
+
+      if (signal != null && signal.aborted) {
+        throw abortReason();
       }
 
       final respHeaders = <String, String>{};
@@ -847,8 +916,16 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
         bodyBytes: bodyBuilder.takeBytes(),
       );
     }
+  } catch (e) {
+    if (signal != null && signal.aborted) {
+      throw abortReason();
+    }
+    rethrow;
   } finally {
-    client.close(force: true);
+    signal?.removeListener(onAbort);
+    try {
+      client?.close(force: true);
+    } catch (_) {}
   }
 }
 

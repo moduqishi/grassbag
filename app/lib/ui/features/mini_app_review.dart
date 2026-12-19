@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
+import '../../theme/grassbag_ios27_primitives.dart';
 import '../../theme/grassbag_theme.dart';
 import '../../ui_adapter/ui_adapter.dart';
 import '../common/grassbag_sheets.dart';
@@ -338,9 +339,8 @@ class _PackageReview extends StatelessWidget {
     // without repeating a warning or implying any existing grant carries over.
     final remaining = permissions.where((p) => !added.contains(p)).toList();
     final warn = remaining.any((p) => p.risk != GbPermissionRisk.low);
-    return Container(
-      decoration: BoxDecoration(
-          color: t.primary.withValues(alpha: .06), borderRadius: BorderRadius.circular(18)),
+    return GrassBagNeutralGlassCard(
+      borderRadius: 20,
       padding: const EdgeInsets.all(16),
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         Row(children: [
@@ -348,7 +348,11 @@ class _PackageReview extends StatelessWidget {
               child: Text(pkg.name,
                   maxLines: 3,
                   overflow: TextOverflow.ellipsis,
-                  style: TextStyle(color: t.text, fontWeight: FontWeight.w700, fontSize: 17))),
+                  style: TextStyle(
+                      color: t.text,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: -0.25,
+                      fontSize: 17))),
           if (selected != null)
             Checkbox.adaptive(
                 value: selected,
@@ -356,23 +360,29 @@ class _PackageReview extends StatelessWidget {
                 semanticLabel: '选择 ${item?.localName ?? pkg.name}'),
         ]),
         const SizedBox(height: 6),
-        Text('${_description(pkg)} · ${pkg.files.length} 个文件', style: TextStyle(color: t.text2)),
-        if (pkg.isScripting) Text(pkg.entryFile, style: TextStyle(color: t.text3, fontSize: 12)),
+        Text('${_description(pkg)} · ${pkg.files.length} 个文件',
+            style: TextStyle(color: t.text2, fontSize: 13.5, height: 1.35)),
+        if (pkg.isScripting) ...[
+          const SizedBox(height: 2),
+          Text(pkg.entryFile, style: TextStyle(color: t.text3, fontSize: 12)),
+        ],
         if (item != null && openDetails != null) ...[
-          const SizedBox(height: 4),
+          const SizedBox(height: 6),
           MiniAppImportComparison(item: item!, added: added, openDetails: openDetails!),
         ],
         if (added.isEmpty || remaining.isNotEmpty) ...[
-          const SizedBox(height: 12),
+          Divider(color: t.sep, height: 22, thickness: 0.5),
           Text(added.isEmpty ? '可能用到的权限' : '其他可能用到的权限',
-              style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
+              style: TextStyle(fontWeight: FontWeight.w600, color: t.text, fontSize: 14)),
           const SizedBox(height: 4),
           Text(remaining.isEmpty ? '未识别到特殊权限' : remaining.map((p) => p.label).join('、'),
               style: TextStyle(color: warn ? t.warn : t.text2, height: 1.45, fontSize: 13)),
         ],
-        if (skills.isNotEmpty)
+        if (skills.isNotEmpty) ...[
+          const SizedBox(height: 6),
           Text('AI 技能：${skills.map((s) => s.name).take(6).join('、')}（未启用）',
-              style: TextStyle(color: t.text2, fontSize: 13)),
+              style: TextStyle(color: t.text2, fontSize: 13, height: 1.4)),
+        ],
       ]),
     );
   }
@@ -446,42 +456,142 @@ Future<bool> reviewMiniAppBuild(BuildContext context, WidgetRef ref, MiniAppBuil
                 style: TextStyle(color: t.text2, height: 1.4, fontSize: 12)),
               const SizedBox(height: 12),
             ],
-            Text('文件改动 · ${proposal.changed.length + proposal.deleted.length} 个',
-                style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: t.text)),
-            if (added.isNotEmpty)
-              Text('新增能力：${added.map((p) => p.label).join('、')}', style: TextStyle(color: t.warn)),
-            for (final key in [...proposal.deleted, ...proposal.changed])
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                minTileHeight: 50,
-                title: Text(
-                  '${!pkg.files.containsKey(key) ? '删除' : proposal.previous?.files.containsKey(key) == true ? '修改' : '新增'}：$key',
-                  style: TextStyle(fontSize: 14, color: pkg.files.containsKey(key) ? t.text : t.warn),
-                ),
-                trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-                  if (MediaQuery.sizeOf(ctx).width >= MediaQuery.textScalerOf(ctx).scale(13) * 23)
-                    Text('查看改动', style: TextStyle(fontSize: 13, color: t.text2)),
-                  const SizedBox(width: 4),
-                  Icon(CupertinoIcons.chevron_right, size: 15, color: t.text2),
-                ]),
-                onTap: () async {
-                  if (expired || detail != null || route?.isCurrent != true) return;
-                  final page = MaterialPageRoute<void>(
-                    settings: const RouteSettings(name: '/chat/mini-app-changes'),
-                    builder: (_) => MiniAppChangesPage(
-                      path: key,
-                      before: proposal.previous?.files[key],
-                      after: pkg.files[key],
-                    ),
-                  );
-                  detail = page;
-                  try {
-                    await Navigator.of(ctx, rootNavigator: true).push(page);
-                  } finally {
-                    detail = null;
-                  }
-                },
+            Padding(
+              padding: const EdgeInsets.fromLTRB(4, 2, 4, 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text('文件改动 · ${proposal.changed.length + proposal.deleted.length} 个',
+                      style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: t.text)),
+                  if (added.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    Text('新增能力：${added.map((p) => p.label).join('、')}',
+                        style: TextStyle(color: t.warn, fontSize: 13, height: 1.4)),
+                  ],
+                ],
               ),
+            ),
+            if (proposal.deleted.isNotEmpty || proposal.changed.isNotEmpty)
+              Builder(builder: (listCtx) {
+                final changeKeys = [...proposal.deleted, ...proposal.changed];
+                final showTrailingLabel = MediaQuery.sizeOf(listCtx).width >=
+                    MediaQuery.textScalerOf(listCtx).scale(13) * 23;
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: GrassBagNeutralGlassCard(
+                    borderRadius: 20,
+                    padding: EdgeInsets.zero,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        for (var i = 0; i < changeKeys.length; i++) ...[
+                          if (i > 0)
+                            Padding(
+                              padding: const EdgeInsets.only(left: 56, right: 14),
+                              child: ColoredBox(
+                                color: t.sep,
+                                child: const SizedBox(height: 0.5, width: double.infinity),
+                              ),
+                            ),
+                          () {
+                            final key = changeKeys[i];
+                            final existsNext = pkg.files.containsKey(key);
+                            final existsPrev = proposal.previous?.files.containsKey(key) == true;
+                            final isDeleted = !existsNext;
+                            final isModified = existsNext && existsPrev;
+                            final actionLabel = isDeleted
+                                ? '删除'
+                                : isModified
+                                    ? '修改'
+                                    : '新增';
+                            final badgeColor = isDeleted
+                                ? t.err
+                                : isModified
+                                    ? t.warn
+                                    : t.ok;
+                            final badgeBg = isDeleted
+                                ? t.errSoft
+                                : isModified
+                                    ? t.warnSoft
+                                    : t.okSoft;
+                            final badgeIcon = isDeleted
+                                ? CupertinoIcons.minus
+                                : isModified
+                                    ? CupertinoIcons.pencil
+                                    : CupertinoIcons.plus;
+                            return Semantics(
+                              button: true,
+                              child: GrassBagSpringTap(
+                                pressedScale: 0.985,
+                                minHitHeight: 52,
+                                onTap: () async {
+                                  if (expired || detail != null || route?.isCurrent != true) return;
+                                  final page = MaterialPageRoute<void>(
+                                    settings: const RouteSettings(name: '/chat/mini-app-changes'),
+                                    builder: (_) => MiniAppChangesPage(
+                                      path: key,
+                                      before: proposal.previous?.files[key],
+                                      after: pkg.files[key],
+                                    ),
+                                  );
+                                  detail = page;
+                                  try {
+                                    await Navigator.of(ctx, rootNavigator: true).push(page);
+                                  } finally {
+                                    detail = null;
+                                  }
+                                },
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                                  child: Row(
+                                    children: [
+                                      ExcludeSemantics(
+                                        child: DecoratedBox(
+                                          decoration: ShapeDecoration(
+                                            color: badgeBg,
+                                            shape: RoundedSuperellipseBorder(
+                                              borderRadius: BorderRadius.circular(9),
+                                            ),
+                                          ),
+                                          child: SizedBox(
+                                            width: 28,
+                                            height: 28,
+                                            child: Icon(badgeIcon, size: 14, color: badgeColor),
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 14),
+                                      Expanded(
+                                        child: Text(
+                                          '$actionLabel：$key',
+                                          style: TextStyle(
+                                            fontSize: 14,
+                                            fontWeight: FontWeight.w500,
+                                            color: isDeleted ? t.err : t.text,
+                                            height: 1.35,
+                                          ),
+                                        ),
+                                      ),
+                                      if (showTrailingLabel) ...[
+                                        const SizedBox(width: 8),
+                                        Text('查看改动',
+                                            style: TextStyle(fontSize: 12.5, color: t.text2)),
+                                      ],
+                                      const SizedBox(width: 4),
+                                      Icon(CupertinoIcons.chevron_right, size: 15, color: t.text3),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            );
+                          }(),
+                        ],
+                      ],
+                    ),
+                  ),
+                );
+              }),
             if (proposal.report.checks.any((c) => c.isWarn))
               Text(proposal.report.checks.where((c) => c.isWarn).take(4).map((c) => c.detail).join('\n'),
                   style: TextStyle(color: t.warn)),
@@ -589,29 +699,76 @@ class _ChatMiniAppTrialState extends ConsumerState<_ChatMiniAppTrial> {
     super.dispose();
   }
 
-  Widget _canvas(BuildContext context, Widget? _) {
+  Widget _canvas(
+    BuildContext context,
+    Widget? _,
+    double topClearance,
+    EdgeInsets viewPad,
+    double bottomInset,
+  ) {
+    final t = GrassBagTokens.of(context);
     if (_failed) {
-      return Center(child: Text(widget.link != null
-          ? '试用失败，请在工坊检查项目入口与依赖。' : '试用失败，返回对话让 AI 调整。'));
+      return Padding(
+        padding: EdgeInsets.fromLTRB(24, topClearance, 24, 24 + bottomInset),
+        child: Center(
+          child: Text(
+            widget.link != null
+                ? '试用失败，请在工坊检查项目入口与依赖。'
+                : '试用失败，返回对话让 AI 调整。',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: t.text2, fontSize: 14, height: 1.45),
+          ),
+        ),
+      );
     }
-    if (!_ready) return const Center(child: GrassBagActivityIndicator());
+    if (!_ready) {
+      return Padding(
+        padding: EdgeInsets.only(top: topClearance, bottom: bottomInset),
+        child: const Center(child: GrassBagActivityIndicator()),
+      );
+    }
     final tree = _engine.renderResolvedTree();
     if (tree == null || _engine.lastError != null) {
-      return Center(child: Text(widget.link != null
-          ? '未得到可显示的界面，请在工坊运行自测。' : '暂时无法显示这个页面，请让 AI 检查。'));
+      return Padding(
+        padding: EdgeInsets.fromLTRB(24, topClearance, 24, 24 + bottomInset),
+        child: Center(
+          child: Text(
+            widget.link != null
+                ? '未得到可显示的界面，请在工坊运行自测。'
+                : '暂时无法显示这个页面，请让 AI 检查。',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: t.text2, fontSize: 14, height: 1.45),
+          ),
+        ),
+      );
     }
     final surface = ScriptingSurface.compile(tree, _engine);
-    const padding = EdgeInsets.fromLTRB(16, 12, 16, 24);
+    final padding = EdgeInsets.fromLTRB(
+      16 + viewPad.left,
+      topClearance,
+      16 + viewPad.right,
+      24 + bottomInset,
+    );
     Widget fallback(BuildContext context) {
       final view = ScriptingVNodeRenderer(
         node: surface == null ? tree : ScriptingSurface.grassBagNode(surface),
         engine: _engine,
         tier: widget.tier,
       );
-      if (ScriptingVNodeRenderer.prefersFullBleedViewport(tree)) return view;
+      if (ScriptingVNodeRenderer.prefersFullBleedViewport(tree)) {
+        return Padding(
+          padding: EdgeInsets.only(top: topClearance),
+          child: view,
+        );
+      }
       return SingleChildScrollView(
         padding: padding,
-        child: Center(child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 760), child: view)),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 760),
+            child: view,
+          ),
+        ),
       );
     }
 
@@ -624,39 +781,74 @@ class _ChatMiniAppTrialState extends ConsumerState<_ChatMiniAppTrial> {
   Widget build(BuildContext context) {
     if (!_started) return const SizedBox.shrink();
     final t = GrassBagTokens.of(context);
+    final metrics = GbViewportMetrics.of(context);
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+    final clampedActionScaler =
+        MediaQuery.textScalerOf(context).clamp(maxScaleFactor: 1.15);
     ref.listen(appProvider.select((s) => (s.activeHostId, s.activeSessionId, s.isTemporaryChat)), (_, next) {
       final route = ModalRoute.of(context);
       if (route != null && route.isActive) route.navigator?.removeRoute(route);
     });
-    return Scaffold(
-      key: const ValueKey('chat-miniapp-preview'),
-      backgroundColor: t.bgSolid,
-      body: SafeArea(
-        child: Column(children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 2, 8, 0),
-            child: Row(children: [
-              Expanded(
-                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Text(widget.package.name, style: TextStyle(color: t.text, fontSize: 17, fontWeight: FontWeight.w700),
-                    maxLines: 1, overflow: TextOverflow.ellipsis),
-                  Text(widget.link != null ? '链接试用 · 不保存数据' :
-                      widget.draft ? '草稿预览 · 未保存' : '项目预览 · 试用数据不会保留',
-                    maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12, color: t.text2)),
-                ]),
+    return GrassBagGlassPage(
+      child: Scaffold(
+        key: const ValueKey('chat-miniapp-preview'),
+        backgroundColor: Colors.transparent,
+        body: GrassBagScrollProgressHost(
+          builder: (context, progress) => Stack(
+            children: [
+              Positioned.fill(
+                child: KeyedSubtree(
+                  key: const ValueKey('miniapp-trial-viewport'),
+                  child: ListenableBuilder(
+                    listenable: _engine,
+                    builder: (ctx, w) => _canvas(
+                      ctx,
+                      w,
+                      metrics.contentTopClearance,
+                      metrics.viewPadding,
+                      metrics.bottomSafeInset,
+                    ),
+                  ),
+                ),
               ),
-              TextButton(
-                onPressed: () => Navigator.of(context).maybePop(),
-                style: TextButton.styleFrom(minimumSize: const Size(64, 48), foregroundColor: t.primary),
-                child: const Text('结束试用'),
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: GrassBagUnifiedHeader(
+                  title: widget.package.name,
+                  subtitle: widget.link != null
+                      ? '链接试用 · 不保存数据'
+                      : widget.draft
+                          ? '草稿预览 · 未保存'
+                          : '项目预览 · 试用数据不会保留',
+                  tier: widget.tier,
+                  scrollProgressListenable: progress,
+                  onBack: () => Navigator.of(context).maybePop(),
+                  trailing: GrassBagGlassPillButton(
+                    tier: widget.tier,
+                    height: 44,
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                    useOwnLayer: false,
+                    onTap: () => Navigator.of(context).maybePop(),
+                    child: Text(
+                      '结束试用',
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.ellipsis,
+                      textScaler: clampedActionScaler,
+                      style: TextStyle(
+                        color: highContrast ? t.text : t.primary,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
               ),
-            ]),
+            ],
           ),
-          Expanded(
-            key: const ValueKey('miniapp-trial-viewport'),
-            child: ListenableBuilder(listenable: _engine, builder: _canvas),
-          ),
-        ]),
+        ),
       ),
     );
   }

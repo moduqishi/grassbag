@@ -957,7 +957,10 @@ class IosIctrlClient {
         safetyGate = safetyGate ?? IosPhoneSafetyGate(),
         _httpClient = httpClient ?? HttpClient(),
         _ownsHttpClient = httpClient == null {
-    _httpClient.connectionTimeout = config.timeout;
+    if (_ownsHttpClient) {
+      _httpClient.connectionTimeout = config.timeout;
+      _httpClient.findProxy = _resolveProxyForUri;
+    }
   }
 
   static const String notRunningGuidance =
@@ -979,7 +982,9 @@ class IosIctrlClient {
 
   void updateConfig(IosIctrlConfig next) {
     _config = next;
-    _httpClient.connectionTimeout = next.timeout;
+    if (_ownsHttpClient) {
+      _httpClient.connectionTimeout = next.timeout;
+    }
   }
 
   void close({bool force = false}) {
@@ -988,9 +993,66 @@ class IosIctrlClient {
     }
   }
 
+  static String _resolveProxyForUri(Uri uri) {
+    if (_isLoopbackProxyHost(uri.host)) {
+      return 'DIRECT';
+    }
+    return HttpClient.findProxyFromEnvironment(uri);
+  }
+
+  static bool _isLoopbackProxyHost(String rawHost) {
+    var host = rawHost.trim().toLowerCase();
+    if (host.isEmpty) {
+      return false;
+    }
+    if (host.startsWith('[') && host.endsWith(']') && host.length >= 2) {
+      host = host.substring(1, host.length - 1).trim();
+    }
+    while (host.endsWith('.')) {
+      host = host.substring(0, host.length - 1);
+    }
+    if (host.isEmpty) {
+      return false;
+    }
+    if (host == 'localhost' || host.endsWith('.localhost')) {
+      return true;
+    }
+
+    final zoneIndex = host.indexOf('%');
+    final addrCandidate = zoneIndex >= 0 ? host.substring(0, zoneIndex) : host;
+    final parsed = InternetAddress.tryParse(addrCandidate);
+    if (parsed == null) {
+      return false;
+    }
+
+    final raw = parsed.rawAddress;
+    if (parsed.type == InternetAddressType.IPv4 && raw.length == 4) {
+      return raw[0] == 127 ||
+          (raw[0] == 0 && raw[1] == 0 && raw[2] == 0 && raw[3] == 0);
+    }
+    if (parsed.type == InternetAddressType.IPv6 && raw.length == 16) {
+      if (parsed.isLoopback) {
+        return true;
+      }
+      var isIpv4Mapped = raw[10] == 0xFF && raw[11] == 0xFF;
+      for (var i = 0; i < 10 && isIpv4Mapped; i++) {
+        if (raw[i] != 0) {
+          isIpv4Mapped = false;
+        }
+      }
+      if (isIpv4Mapped && raw[12] == 127) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   Uri? _resolveEndpointUri(String path) {
     final base = Uri.tryParse(_config.baseUrl.trim());
     if (base == null || (base.scheme != 'http' && base.scheme != 'https')) {
+      return null;
+    }
+    if (base.host.trim().isEmpty || base.userInfo.isNotEmpty) {
       return null;
     }
     final host = base.host.trim().toLowerCase();

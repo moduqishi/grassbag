@@ -4,6 +4,41 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:grassbag/services/ios_ictrl_client.dart';
 
+class _SpyHttpClient implements HttpClient {
+  _SpyHttpClient(this._inner);
+
+  final HttpClient _inner;
+  int connectionTimeoutSetCount = 0;
+  int findProxySetCount = 0;
+  int closeCount = 0;
+  String Function(Uri url)? capturedFindProxy;
+
+  @override
+  Duration? get connectionTimeout => _inner.connectionTimeout;
+
+  @override
+  set connectionTimeout(Duration? value) {
+    connectionTimeoutSetCount++;
+    _inner.connectionTimeout = value;
+  }
+
+  @override
+  set findProxy(String Function(Uri url)? f) {
+    findProxySetCount++;
+    capturedFindProxy = f;
+    _inner.findProxy = f;
+  }
+
+  @override
+  void close({bool force = false}) {
+    closeCount++;
+    _inner.close(force: force);
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 class _MockIctrlServer {
   _MockIctrlServer._(this.server);
 
@@ -270,6 +305,39 @@ void main() {
       final res = await client.health();
       expect(res.ok, isFalse);
       expect(res.errorCode, 'invalid_endpoint');
+    });
+
+    test('rejects empty-host and userInfo endpoint URLs fail-closed', () async {
+      final invalidCases = <IosIctrlConfig>[
+        const IosIctrlConfig(baseUrl: 'http:///rpc'),
+        const IosIctrlConfig(baseUrl: 'https:///rpc', allowNonLoopback: true),
+        const IosIctrlConfig(baseUrl: 'http://:8200', allowNonLoopback: true),
+        const IosIctrlConfig(baseUrl: 'https://', allowNonLoopback: true),
+        const IosIctrlConfig(baseUrl: 'http://user:pass@127.0.0.1:8200'),
+        const IosIctrlConfig(baseUrl: 'http://token@localhost:8200'),
+        const IosIctrlConfig(baseUrl: 'http://user:pass@[::1]:8200'),
+        const IosIctrlConfig(
+          baseUrl: 'https://admin:secret@192.168.1.50:8200',
+          allowNonLoopback: true,
+        ),
+      ];
+
+      for (final cfg in invalidCases) {
+        final client = IosIctrlClient(config: cfg);
+        addTearDown(() => client.close(force: true));
+
+        final res = await client.health();
+        expect(
+          res.ok,
+          isFalse,
+          reason: 'Expected ${cfg.baseUrl} to be rejected',
+        );
+        expect(
+          res.errorCode,
+          'invalid_endpoint',
+          reason: 'Expected invalid_endpoint for ${cfg.baseUrl}',
+        );
+      }
     });
   });
 
@@ -574,6 +642,82 @@ void main() {
       expect(stallRes.ok, isFalse);
       expect(stallRes.errorCode, 'ictrl_timeout');
       expect(stallSw.elapsedMilliseconds, lessThan(450));
+    });
+
+    test('configures DIRECT loopback proxy policy and timeout on owned HttpClient', () {
+      final rawInner = HttpClient();
+      final ownedSpy = _SpyHttpClient(rawInner);
+      final client = HttpOverrides.runZoned(
+        () => IosIctrlClient(
+          config: const IosIctrlConfig(timeout: Duration(seconds: 7)),
+        ),
+        createHttpClient: (_) => ownedSpy,
+      );
+      addTearDown(() => client.close(force: true));
+
+      expect(ownedSpy.connectionTimeout, const Duration(seconds: 7));
+      expect(ownedSpy.connectionTimeoutSetCount, 1);
+      expect(ownedSpy.findProxySetCount, 1);
+      final findProxy = ownedSpy.capturedFindProxy;
+      expect(findProxy, isNotNull);
+
+      for (final loopbackUri in <Uri>[
+        Uri.parse('http://127.0.0.1:8200/rpc'),
+        Uri.parse('http://127.42.1.9:8200/rpc'),
+        Uri.parse('http://localhost:8200/rpc'),
+        Uri.parse('http://ictrl.localhost:8200/rpc'),
+        Uri.parse('http://sub.ictrl.localhost.:8200/rpc'),
+        Uri.parse('http://[::1]:8200/rpc'),
+        Uri.parse('http://0.0.0.0:8200/rpc'),
+        Uri.parse('http://[::ffff:127.0.0.1]:8200/rpc'),
+        Uri.parse('http://[::ffff:127.2.3.4]:8200/rpc'),
+      ]) {
+        expect(
+          findProxy!(loopbackUri),
+          'DIRECT',
+          reason: 'Expected DIRECT for loopback URI $loopbackUri',
+        );
+      }
+
+      for (final nonLoopbackUri in <Uri>[
+        Uri.parse('http://192.168.1.50:8200/rpc'),
+        Uri.parse('https://example.com/rpc'),
+        Uri.parse('http://notlocalhost:8200/rpc'),
+        Uri.parse('http://[::ffff:192.168.1.1]:8200/rpc'),
+      ]) {
+        expect(
+          findProxy!(nonLoopbackUri),
+          HttpClient.findProxyFromEnvironment(nonLoopbackUri),
+          reason: 'Expected environment proxy resolution for $nonLoopbackUri',
+        );
+      }
+
+      client.updateConfig(const IosIctrlConfig(timeout: Duration(seconds: 21)));
+      expect(ownedSpy.connectionTimeout, const Duration(seconds: 21));
+      expect(ownedSpy.connectionTimeoutSetCount, 2);
+    });
+
+    test('does not mutate externally injected HttpClient timeout or findProxy on init or updateConfig', () {
+      final rawExternal = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 33);
+      addTearDown(() => rawExternal.close(force: true));
+      final externalSpy = _SpyHttpClient(rawExternal);
+
+      final client = IosIctrlClient(
+        config: const IosIctrlConfig(timeout: Duration(seconds: 5)),
+        httpClient: externalSpy,
+      );
+
+      expect(externalSpy.connectionTimeout, const Duration(seconds: 33));
+      expect(externalSpy.connectionTimeoutSetCount, 0);
+      expect(externalSpy.findProxySetCount, 0);
+
+      client.updateConfig(const IosIctrlConfig(timeout: Duration(seconds: 9)));
+      expect(externalSpy.connectionTimeout, const Duration(seconds: 33));
+      expect(externalSpy.connectionTimeoutSetCount, 0);
+
+      client.close(force: true);
+      expect(externalSpy.closeCount, 0);
     });
   });
 

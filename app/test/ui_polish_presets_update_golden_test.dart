@@ -135,14 +135,22 @@ class _StaticController extends GrassBagController {
   _StaticController(
     GrassBagAppState Function(GrassBagAppState base) configure, {
     AgentKernelPort? kernel,
+    GrassBagGlassTier glassTier = GrassBagGlassTier.frosted,
+    this.presetDetails = const {},
   }) : super() {
-    setGlassTier(GrassBagGlassTier.frosted);
+    setGlassTier(glassTier);
     final base = kernel != null ? state.copyWith(kernel: kernel) : state;
     state = configure(base);
   }
 
+  final Map<String, PresetDetail> presetDetails;
+
   @override
   Future<void> refreshPresets({bool silent = true}) async {}
+
+  @override
+  Future<PresetDetail?> readPresetDetail(String presetId) async =>
+      presetDetails[presetId];
 
   @override
   Future<List<AppUpdateMirrorProbeResult>> probeAppUpdateMirrors({
@@ -354,6 +362,37 @@ final _sampleMirrorResults = <AppUpdateMirrorProbeResult>[
     bytesSampled: 256 * 1024,
   ),
 ];
+
+const _samplePresetDetail = PresetDetail(
+  id: 'xiaoma',
+  name: '小码酱',
+  desc: '专注架构设计、代码重构与回归验证的工程搭档',
+  isDefault: true,
+  source: 'local',
+  managedByGrassbag: true,
+  editable: true,
+  removable: true,
+  personaPrefix: '你是一名严谨务实的系统架构师与全栈工程搭档。\n'
+      '在修改代码前先核查上下文、边界条件与现有约定；\n'
+      '优先给出最小、无副作用、易维护的实现，并在完成后主动执行相关验证与回归测试。',
+  rawPatchYaml: 'preset:\n'
+      '  id: xiaoma\n'
+      '  name: 小码酱\n'
+      '  order: 10\n'
+      'plugins:\n'
+      '  - id: core-tools\n'
+      '    enabled: true\n'
+      '  - id: git-workflow\n'
+      '    enabled: true\n'
+      '  - id: legacy-search\n'
+      '    enabled: false\n',
+  plugins: [
+    PresetPluginRef(id: 'core-tools', name: '核心工具'),
+    PresetPluginRef(id: 'git-workflow', name: 'Git 工作流'),
+    PresetPluginRef(id: 'code-review', name: '代码审查'),
+    PresetPluginRef(id: 'legacy-search', name: '旧版检索', disabled: true),
+  ],
+);
 
 const _samplePresets = <PresetOption>[
   PresetOption(
@@ -1065,6 +1104,276 @@ void main() {
         expect(find.textContaining('nova-bridge'), findsOneWidget);
         expect(find.textContaining('dsh-gbridge'), findsNothing);
         await tester.pump(const Duration(seconds: 4));
+      },
+    );
+  });
+
+  group('R23-B2 Presets Manager Detail & Import/Edit Liquid Glass Upgrade', () {
+    void expectNoRawBorderBoxDecoration(
+      WidgetTester tester,
+      Finder scope,
+    ) {
+      final containers = tester.widgetList<Container>(
+        find.descendant(of: scope, matching: find.byType(Container)),
+      );
+      for (final c in containers) {
+        final dec = c.decoration;
+        if (dec is BoxDecoration) {
+          expect(
+            dec.border,
+            isNull,
+            reason: 'Expected zero raw BoxDecoration borders inside $scope',
+          );
+        }
+      }
+      final decoratedBoxes = tester.widgetList<DecoratedBox>(
+        find.descendant(of: scope, matching: find.byType(DecoratedBox)),
+      );
+      for (final b in decoratedBoxes) {
+        final dec = b.decoration;
+        if (dec is BoxDecoration) {
+          expect(
+            dec.border,
+            isNull,
+            reason: 'Expected zero raw BoxDecoration borders inside $scope',
+          );
+        }
+      }
+    }
+
+    Future<void> pumpPresetsPage(
+      WidgetTester tester, {
+      required Brightness brightness,
+      required GrassBagGlassTier tier,
+      required GlobalKey key,
+    }) async {
+      _configureViewport(tester, const Size(390, 844));
+      final remoteHost = ManagedHost(
+        id: 'desk',
+        name: 'Mac Studio',
+        isLocal: false,
+        address: 'https://studio.local:3080',
+        online: true,
+        bridged: true,
+        latency: '14ms',
+      );
+      final ctrl = _StaticController(
+        (s) => s.copyWith(
+          glassTier: tier,
+          hosts: [s.localHost, remoteHost],
+          activeHostId: remoteHost.id,
+          connectionPhase: ConnectionPhase.connected,
+          activePresetId: 'xiaoma',
+          presets: _cleanConnectedPresets,
+        ),
+        glassTier: tier,
+        presetDetails: const {'xiaoma': _samplePresetDetail},
+      );
+      final container = ProviderContainer(
+        overrides: [appProvider.overrideWith((_) => ctrl)],
+      );
+      addTearDown(container.dispose);
+
+      await tester.pumpWidget(
+        _wrapPage(
+          const PresetsManagerPage(),
+          container: container,
+          boundaryKey: key,
+          brightness: brightness,
+          tier: tier,
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(tester.takeException(), isNull);
+    }
+
+    testWidgets(
+      'detail & import sheets render cleanly in Light & Dark modes with recessed Fresnel wells and StadiumBorder module pills',
+      (tester) async {
+        for (final brightness in [Brightness.light, Brightness.dark]) {
+          final mode = brightness == Brightness.light ? 'light' : 'dark';
+          final key = GlobalKey();
+          await pumpPresetsPage(
+            tester,
+            brightness: brightness,
+            tier: GrassBagGlassTier.frosted,
+            key: key,
+          );
+
+          // Open preset detail sheet
+          await tester.tap(find.text('小码酱'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 420));
+          expect(tester.takeException(), isNull);
+
+          // Expand YAML preview
+          final yamlToggle = find.textContaining('原始 YAML 配置');
+          await tester.ensureVisible(yamlToggle);
+          await tester.pump(const Duration(milliseconds: 120));
+          await tester.tap(yamlToggle);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 360));
+          expect(tester.takeException(), isNull);
+
+          if (!captureBefore) {
+            // Unified floating liquid glass header remains intact on the page behind the sheet.
+            expect(find.byType(GrassBagUnifiedHeader), findsOneWidget);
+
+            // Persona & YAML wells use GrassBagFresnelGlassSurface(innerWell: true) with zero raw BoxDecoration borders.
+            final personaWell = find.byKey(const ValueKey('preset-detail-persona-well'));
+            final yamlWell = find.byKey(const ValueKey('preset-detail-yaml-well'));
+            expect(personaWell, findsOneWidget);
+            expect(yamlWell, findsOneWidget);
+
+            final personaSurface = tester.widget<GrassBagFresnelGlassSurface>(personaWell);
+            final yamlSurface = tester.widget<GrassBagFresnelGlassSurface>(yamlWell);
+            expect(personaSurface.innerWell, isTrue);
+            expect(personaSurface.elevated, isFalse);
+            expect(personaSurface.paintTopSheen, isFalse);
+            expect(yamlSurface.innerWell, isTrue);
+            expect(yamlSurface.elevated, isFalse);
+            expect(yamlSurface.paintTopSheen, isFalse);
+
+            expectNoRawBorderBoxDecoration(tester, personaWell);
+            expectNoRawBorderBoxDecoration(tester, yamlWell);
+            // Both recessed wells stretch cleanly across the sheet instead of shrink-wrapping.
+            expect(tester.getSize(personaWell).width, greaterThan(300));
+            expect(tester.getSize(yamlWell).width, greaterThan(300));
+
+            // Built-in module chips use StadiumBorder capsule instead of rigid BorderRadius.circular(8).
+            for (final id in ['core-tools', 'git-workflow', 'legacy-search']) {
+              final chipFinder = find.byKey(ValueKey('preset-detail-plugin-chip-$id'));
+              expect(chipFinder, findsOneWidget);
+              final container = tester.widget<Container>(chipFinder);
+              expect(container.decoration, isA<ShapeDecoration>());
+              final shapeDec = container.decoration! as ShapeDecoration;
+              expect(shapeDec.shape, isA<StadiumBorder>());
+            }
+          }
+
+          await _maybeSaveScreenshot(tester, key, '${tag}_presets_detail_$mode.png');
+
+          // Re-mount a fresh connected page before opening the import sheet so the
+          // background async bootstrap doesn't flip the test controller offline.
+          final importKey = GlobalKey();
+          await pumpPresetsPage(
+            tester,
+            brightness: brightness,
+            tier: GrassBagGlassTier.frosted,
+            key: importKey,
+          );
+
+          await tester.tap(find.text('导入本地预设'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 420));
+          expect(tester.takeException(), isNull);
+
+          if (!captureBefore) {
+            final pickerWell = find.byKey(const ValueKey('preset-import-picker-well'));
+            expect(pickerWell, findsOneWidget);
+            final pickerSurface = tester.widget<GrassBagFresnelGlassSurface>(pickerWell);
+            expect(pickerSurface.innerWell, isTrue);
+            expect(pickerSurface.elevated, isFalse);
+            expect(pickerSurface.paintTopSheen, isFalse);
+            expectNoRawBorderBoxDecoration(tester, pickerWell);
+            expect(find.textContaining('DSH'), findsNothing);
+          }
+
+          await _maybeSaveScreenshot(tester, importKey, '${tag}_presets_import_$mode.png');
+
+          await tester.binding.handlePopRoute();
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 300));
+        }
+      },
+    );
+
+    testWidgets(
+      'Liquid, Frosted, and Solid glass tiers keep recessed wells borderless in glass modes and single-hairline in Solid without double-border leaks',
+      (tester) async {
+        if (captureBefore) return;
+        for (final tier in GrassBagGlassTier.values) {
+          final key = GlobalKey();
+          await pumpPresetsPage(
+            tester,
+            brightness: Brightness.dark,
+            tier: tier,
+            key: key,
+          );
+
+          await tester.tap(find.text('小码酱'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 420));
+          final yamlToggle = find.textContaining('原始 YAML 配置');
+          await tester.ensureVisible(yamlToggle);
+          await tester.pump(const Duration(milliseconds: 100));
+          await tester.tap(yamlToggle);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 360));
+          expect(tester.takeException(), isNull);
+
+          for (final wellKey in const [
+            ValueKey('preset-detail-persona-well'),
+            ValueKey('preset-detail-yaml-well'),
+          ]) {
+            final wellFinder = find.byKey(wellKey);
+            expect(wellFinder, findsOneWidget);
+            final box = tester.widget<DecoratedBox>(
+              find.descendant(of: wellFinder, matching: find.byType(DecoratedBox)).first,
+            );
+            final shapeDec = box.decoration as ShapeDecoration;
+            expect(shapeDec.shape, isA<RoundedSuperellipseBorder>());
+            final superShape = shapeDec.shape as RoundedSuperellipseBorder;
+            final rimPaint = tester.widget<CustomPaint>(
+              find.descendant(of: wellFinder, matching: find.byType(CustomPaint)).first,
+            );
+
+            if (tier == GrassBagGlassTier.solid) {
+              // Solid mode: single crisp hairline border, zero Fresnel rim painter (no double border).
+              expect(superShape.side, isNot(BorderSide.none));
+              expect(superShape.side.width, lessThanOrEqualTo(0.6));
+              expect(rimPaint.foregroundPainter, isNull);
+            } else {
+              // Liquid & Frosted: borderless inner well with unified Fresnel rim painter.
+              expect(superShape.side, BorderSide.none);
+              expect(rimPaint.foregroundPainter, isA<GrassBagFresnelRimPainter>());
+            }
+          }
+
+          await tester.binding.handlePopRoute();
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 380));
+
+          // Also verify the import file picker recessed well across all 3 tiers.
+          await tester.tap(find.text('导入本地预设'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 420));
+          expect(tester.takeException(), isNull);
+
+          final pickerFinder = find.byKey(const ValueKey('preset-import-picker-well'));
+          expect(pickerFinder, findsOneWidget);
+          final pickerBox = tester.widget<DecoratedBox>(
+            find.descendant(of: pickerFinder, matching: find.byType(DecoratedBox)).first,
+          );
+          final pickerShape = (pickerBox.decoration as ShapeDecoration).shape as RoundedSuperellipseBorder;
+          final pickerRim = tester.widget<CustomPaint>(
+            find.descendant(of: pickerFinder, matching: find.byType(CustomPaint)).first,
+          );
+
+          if (tier == GrassBagGlassTier.solid) {
+            expect(pickerShape.side, isNot(BorderSide.none));
+            expect(pickerShape.side.width, lessThanOrEqualTo(0.6));
+            expect(pickerRim.foregroundPainter, isNull);
+          } else {
+            expect(pickerShape.side, BorderSide.none);
+            expect(pickerRim.foregroundPainter, isA<GrassBagFresnelRimPainter>());
+          }
+
+          await tester.binding.handlePopRoute();
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 300));
+        }
       },
     );
   });

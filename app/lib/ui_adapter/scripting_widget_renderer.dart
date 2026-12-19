@@ -3274,9 +3274,13 @@ class _ScNodeWidget extends StatelessWidget {
     }
 
     // Check local sandbox / bundled package assets (`filePath` or relative `url`)
+    final trimmedUrl = url.trim();
+    final lowerUrl = trimmedUrl.toLowerCase();
+    final isHttpScheme =
+        lowerUrl.startsWith('http://') || lowerUrl.startsWith('https://');
     final localRef = filePath.isNotEmpty
         ? filePath
-        : ((!url.startsWith('http://') && !url.startsWith('https://')) ? url : '');
+        : (!isHttpScheme ? trimmedUrl : '');
     if (localRef.isNotEmpty) {
       final norm = localRef.replaceAll('\\', '/');
       for (final entry in engine.files.entries) {
@@ -3314,11 +3318,17 @@ class _ScNodeWidget extends StatelessWidget {
       }
     }
 
-    if (url.startsWith('http://') || url.startsWith('https://')) {
+    if (isHttpScheme) {
+      if (!isSafeScriptingNetworkUrl(trimmedUrl)) {
+        return ClipRRect(
+          borderRadius: BorderRadius.circular(radius),
+          child: _imageFallbackBox(t, w, h),
+        );
+      }
       return ClipRRect(
         borderRadius: BorderRadius.circular(radius),
         child: Image.network(
-          url,
+          trimmedUrl,
           width: w,
           height: h,
           fit: fit,
@@ -9967,7 +9977,7 @@ class _ScriptingImplicitAnimationBoxState
     extends State<_ScriptingImplicitAnimationBox>
     with SingleTickerProviderStateMixin {
   late AnimationController _controller;
-  late Animation<double> _curved;
+  late CurvedAnimation _curved;
   Timer? _delayTimer;
 
   late double _fromOpacity;
@@ -10079,6 +10089,7 @@ class _ScriptingImplicitAnimationBoxState
     _fromRadius = _curRadius;
 
     _controller.duration = widget.spec.duration;
+    _curved.dispose();
     _curved = CurvedAnimation(parent: _controller, curve: widget.spec.curve);
     _delayTimer?.cancel();
     if (widget.spec.delay > Duration.zero) {
@@ -10093,6 +10104,8 @@ class _ScriptingImplicitAnimationBoxState
   @override
   void dispose() {
     _delayTimer?.cancel();
+    _controller.removeListener(_tick);
+    _curved.dispose();
     _controller.dispose();
     super.dispose();
   }
@@ -10466,10 +10479,11 @@ class _ScriptingTimelineView extends StatefulWidget {
 }
 
 class _ScriptingTimelineViewState extends State<_ScriptingTimelineView>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   DateTime _now = DateTime.now();
   Timer? _timer;
   Ticker? _ticker;
+  int _minIntervalMs = 0;
   Duration _lastTickerElapsed = Duration.zero;
 
   @override
@@ -10490,9 +10504,9 @@ class _ScriptingTimelineViewState extends State<_ScriptingTimelineView>
   void _stopSchedule() {
     _timer?.cancel();
     _timer = null;
-    _ticker?.stop();
-    _ticker?.dispose();
-    _ticker = null;
+    if (_ticker?.isActive ?? false) {
+      _ticker!.stop();
+    }
   }
 
   void _configureSchedule() {
@@ -10509,11 +10523,11 @@ class _ScriptingTimelineViewState extends State<_ScriptingTimelineView>
           .trim()
           .toLowerCase();
       final byVal = raw['by'] ?? raw['interval'] ?? raw['every'] ?? raw['minimumInterval'];
-      if (byVal is num && byVal > 0) {
+      if (byVal is num && byVal.isFinite && byVal > 0) {
         intervalSec = byVal.toDouble();
       }
       if (raw['paused'] == true) paused = true;
-    } else if (raw is num && raw > 0) {
+    } else if (raw is num && raw.isFinite && raw > 0) {
       kind = 'periodic';
       intervalSec = raw.toDouble();
     }
@@ -10521,20 +10535,28 @@ class _ScriptingTimelineViewState extends State<_ScriptingTimelineView>
     if (paused) return;
 
     if (kind == 'animation') {
-      final minIntervalMs = raw is Map && raw['minimumInterval'] is num
-          ? ((raw['minimumInterval'] as num).toDouble() * 1000.0).round().clamp(0, 60000)
-          : 0;
+      int minIntervalMs = 0;
+      if (raw is Map && raw['minimumInterval'] is num) {
+        final rawMin = (raw['minimumInterval'] as num).toDouble();
+        if (rawMin.isFinite && rawMin > 0) {
+          final scaled = rawMin * 1000.0;
+          minIntervalMs = scaled.isFinite ? scaled.round().clamp(0, 60000) : 60000;
+        }
+      }
+      _minIntervalMs = minIntervalMs;
       _lastTickerElapsed = Duration.zero;
-      _ticker = createTicker((elapsed) {
+      _ticker ??= createTicker((elapsed) {
         if (!mounted) return;
-        if (minIntervalMs > 0 &&
-            (elapsed - _lastTickerElapsed).inMilliseconds < minIntervalMs) {
+        if (_minIntervalMs > 0 &&
+            (elapsed - _lastTickerElapsed).inMilliseconds < _minIntervalMs) {
           return;
         }
         _lastTickerElapsed = elapsed;
         setState(() => _now = DateTime.now());
-      })
-        ..start();
+      });
+      if (!_ticker!.isActive) {
+        _ticker!.start();
+      }
     } else if (kind == 'everyminute' || kind == 'every_minute' || kind == 'minute') {
       final now = DateTime.now();
       final nextMinute = DateTime(now.year, now.month, now.day, now.hour, now.minute + 1);
@@ -10548,7 +10570,8 @@ class _ScriptingTimelineViewState extends State<_ScriptingTimelineView>
         });
       });
     } else {
-      final ms = (intervalSec * 1000.0).round().clamp(16, 3600000);
+      final scaledMs = intervalSec * 1000.0;
+      final ms = scaledMs.isFinite ? scaledMs.round().clamp(16, 3600000) : 3600000;
       _timer = Timer.periodic(Duration(milliseconds: ms), (_) {
         if (!mounted) return;
         setState(() => _now = DateTime.now());
@@ -10559,6 +10582,8 @@ class _ScriptingTimelineViewState extends State<_ScriptingTimelineView>
   @override
   void dispose() {
     _stopSchedule();
+    _ticker?.dispose();
+    _ticker = null;
     super.dispose();
   }
 

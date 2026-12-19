@@ -13,7 +13,31 @@ import '../theme/grassbag_glass.dart';
 import '../theme/grassbag_ios27_primitives.dart';
 import '../theme/grassbag_theme.dart';
 import '../ui/common/grassbag_sheets.dart';
+import 'mini_app_registry.dart';
 import 'mini_app_theme.dart';
+
+/// Returns `true` if [rawUrl] is a syntactically valid `http` or `https` URL
+/// targeting a public host (blocking loopback, RFC1918 private, CGNAT,
+/// link-local/metadata, multicast, ULA, and embedded-credential URLs).
+///
+/// Reuses [MiniAppEntrypointRegistry.isPrivateOrLoopbackHost] as the single
+/// SSRF guard across Scripting renderer images, map tiles, video streams,
+/// video posters, media cards, and avatars.
+bool isSafeScriptingNetworkUrl(String? rawUrl) {
+  if (rawUrl == null) return false;
+  final trimmed = rawUrl.trim();
+  if (trimmed.isEmpty) return false;
+  final uri = Uri.tryParse(trimmed);
+  if (uri == null || !uri.hasScheme) return false;
+  final scheme = uri.scheme.toLowerCase();
+  if (scheme != 'http' && scheme != 'https') return false;
+  if (uri.host.trim().isEmpty) return false;
+  if (uri.userInfo.isNotEmpty) return false;
+  if (MiniAppEntrypointRegistry.isPrivateOrLoopbackHost(uri.host)) {
+    return false;
+  }
+  return true;
+}
 
 /// Signals that descendant controls are already placed inside an iOS grouped section/card
 /// container so rows (`GbDisclosureGroup`, `GbPickerControl`, etc.) omit redundant nested
@@ -614,58 +638,21 @@ class GbPickerControl extends StatelessWidget {
     if (options.isEmpty || onChanged == null) return;
     HapticFeedback.selectionClick();
     if (style == 'wheel') {
-      var tempIdx = options.indexWhere((o) => o.value == selectedValue);
-      if (tempIdx < 0) tempIdx = 0;
+      var initialIdx = options.indexWhere((o) => o.value == selectedValue);
+      if (initialIdx < 0) initialIdx = 0;
       await showGrassBagSheet<void>(
         context,
         title: title?.isNotEmpty == true ? title! : '选择选项',
         icon: CupertinoIcons.chevron_up_chevron_down,
-        bodyBuilder: (sheetCtx) {
-          final st = GrassBagTokens.of(sheetCtx);
-          return Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              SizedBox(
-                height: 196,
-                child: CupertinoTheme(
-                  data: CupertinoThemeData(
-                    brightness: st.isDark ? Brightness.dark : Brightness.light,
-                  ),
-                  child: CupertinoPicker(
-                    scrollController: FixedExtentScrollController(initialItem: tempIdx),
-                    itemExtent: 38,
-                    magnification: 1.08,
-                    useMagnifier: true,
-                    onSelectedItemChanged: (idx) {
-                      HapticFeedback.selectionClick();
-                      tempIdx = idx;
-                    },
-                    children: [
-                      for (final o in options)
-                        Center(
-                          child: Text(
-                            o.label,
-                            style: TextStyle(fontSize: 17, color: st.text),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-              ),
-              const SizedBox(height: 10),
-              GrassBagPrimaryGlassButton(
-                label: '完成',
-                height: 42,
-                tier: tier,
-                onTap: () {
-                  Navigator.of(sheetCtx).pop();
-                  onChanged?.call(options[tempIdx].value);
-                },
-              ),
-            ],
-          );
-        },
+        bodyBuilder: (sheetCtx) => _GbWheelPickerSheetBody(
+          options: options,
+          initialIndex: initialIdx,
+          tier: tier,
+          onConfirm: (value) {
+            Navigator.of(sheetCtx).pop();
+            onChanged?.call(value);
+          },
+        ),
       );
       return;
     }
@@ -743,36 +730,10 @@ class GbPickerControl extends StatelessWidget {
     final inCard = GbGroupedCardScope.isInside(context);
 
     if (style == 'wheel' && !inCard) {
-      return SizedBox(
-        height: 160,
-        child: CupertinoTheme(
-          data: CupertinoThemeData(
-            brightness: iosStyle.isDark ? Brightness.dark : Brightness.light,
-          ),
-          child: CupertinoPicker(
-            scrollController: FixedExtentScrollController(
-              initialItem: selectedIdx >= 0 ? selectedIdx : 0,
-            ),
-            itemExtent: 36,
-            magnification: 1.06,
-            useMagnifier: true,
-            onSelectedItemChanged: onChanged != null
-                ? (idx) {
-                    HapticFeedback.selectionClick();
-                    onChanged!(options[idx].value);
-                  }
-                : null,
-            children: [
-              for (final o in options)
-                Center(
-                  child: Text(
-                    o.label,
-                    style: iosStyle.textStyle(fontSize: 16, color: iosStyle.text),
-                  ),
-                ),
-            ],
-          ),
-        ),
+      return _GbInlineWheelPicker(
+        options: options,
+        selectedValue: selectedValue,
+        onChanged: onChanged,
       );
     }
 
@@ -895,6 +856,193 @@ class GbPickerControl extends StatelessWidget {
         ],
       ),
       onTap: onChanged != null ? () => unawaited(_openPicker(context)) : null,
+    );
+  }
+}
+
+class _GbWheelPickerSheetBody extends StatefulWidget {
+  const _GbWheelPickerSheetBody({
+    required this.options,
+    required this.initialIndex,
+    required this.tier,
+    required this.onConfirm,
+  });
+
+  final List<GbPickerOption> options;
+  final int initialIndex;
+  final GrassBagGlassTier tier;
+  final ValueChanged<String> onConfirm;
+
+  @override
+  State<_GbWheelPickerSheetBody> createState() => _GbWheelPickerSheetBodyState();
+}
+
+class _GbWheelPickerSheetBodyState extends State<_GbWheelPickerSheetBody> {
+  late final FixedExtentScrollController _controller;
+  late int _selectedIdx;
+
+  @override
+  void initState() {
+    super.initState();
+    _selectedIdx = widget.options.isEmpty
+        ? 0
+        : widget.initialIndex.clamp(0, widget.options.length - 1);
+    _controller = FixedExtentScrollController(initialItem: _selectedIdx);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final st = GrassBagTokens.of(context);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SizedBox(
+          height: 196,
+          child: CupertinoTheme(
+            data: CupertinoThemeData(
+              brightness: st.isDark ? Brightness.dark : Brightness.light,
+            ),
+            child: CupertinoPicker(
+              scrollController: _controller,
+              itemExtent: 38,
+              magnification: 1.08,
+              useMagnifier: true,
+              onSelectedItemChanged: (idx) {
+                HapticFeedback.selectionClick();
+                _selectedIdx = idx;
+              },
+              children: [
+                for (final o in widget.options)
+                  Center(
+                    child: Text(
+                      o.label,
+                      style: TextStyle(fontSize: 17, color: st.text),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 10),
+        GrassBagPrimaryGlassButton(
+          label: '完成',
+          height: 42,
+          tier: widget.tier,
+          onTap: () {
+            if (widget.options.isEmpty) return;
+            final safeIdx = _selectedIdx.clamp(0, widget.options.length - 1);
+            widget.onConfirm(widget.options[safeIdx].value);
+          },
+        ),
+      ],
+    );
+  }
+}
+
+class _GbInlineWheelPicker extends StatefulWidget {
+  const _GbInlineWheelPicker({
+    required this.options,
+    required this.selectedValue,
+    required this.onChanged,
+  });
+
+  final List<GbPickerOption> options;
+  final String selectedValue;
+  final ValueChanged<String>? onChanged;
+
+  @override
+  State<_GbInlineWheelPicker> createState() => _GbInlineWheelPickerState();
+}
+
+class _GbInlineWheelPickerState extends State<_GbInlineWheelPicker> {
+  late final FixedExtentScrollController _controller;
+  bool _suppressChangeCallback = false;
+
+  static int _resolveIndex(List<GbPickerOption> options, String selectedValue) {
+    if (options.isEmpty) return 0;
+    final idx = options.indexWhere((o) => o.value == selectedValue);
+    return idx >= 0 ? idx : 0;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = FixedExtentScrollController(
+      initialItem: _resolveIndex(widget.options, widget.selectedValue),
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant _GbInlineWheelPicker oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final nextIdx = _resolveIndex(widget.options, widget.selectedValue);
+    final selectionOrOptionsChanged =
+        oldWidget.selectedValue != widget.selectedValue ||
+            oldWidget.options.length != widget.options.length;
+    if (selectionOrOptionsChanged &&
+        _controller.hasClients &&
+        _controller.selectedItem != nextIdx) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_controller.hasClients) return;
+        final targetIdx = _resolveIndex(widget.options, widget.selectedValue);
+        if (_controller.selectedItem != targetIdx) {
+          _suppressChangeCallback = true;
+          try {
+            _controller.jumpToItem(targetIdx);
+          } finally {
+            _suppressChangeCallback = false;
+          }
+        }
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final iosStyle = GrassBagIos27Style.of(context);
+    return SizedBox(
+      height: 160,
+      child: CupertinoTheme(
+        data: CupertinoThemeData(
+          brightness: iosStyle.isDark ? Brightness.dark : Brightness.light,
+        ),
+        child: CupertinoPicker(
+          scrollController: _controller,
+          itemExtent: 36,
+          magnification: 1.06,
+          useMagnifier: true,
+          onSelectedItemChanged: widget.onChanged != null
+              ? (idx) {
+                  if (_suppressChangeCallback) return;
+                  if (idx < 0 || idx >= widget.options.length) return;
+                  HapticFeedback.selectionClick();
+                  widget.onChanged!(widget.options[idx].value);
+                }
+              : null,
+          children: [
+            for (final o in widget.options)
+              Center(
+                child: Text(
+                  o.label,
+                  style: iosStyle.textStyle(fontSize: 16, color: iosStyle.text),
+                ),
+              ),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -3957,7 +4105,7 @@ class GbAvatarBadge extends StatelessWidget {
               ),
             ),
             clipBehavior: Clip.antiAlias,
-            child: (imageUrl != null && imageUrl!.trim().isNotEmpty)
+            child: (imageUrl != null && isSafeScriptingNetworkUrl(imageUrl))
                 ? Image.network(
                     imageUrl!.trim(),
                     fit: BoxFit.cover,

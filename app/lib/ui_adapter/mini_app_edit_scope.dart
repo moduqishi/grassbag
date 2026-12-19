@@ -34,6 +34,12 @@ class MiniAppEditScope {
   bool allowsTarget(GbMiniAppPackage? original) =>
       !firstReview || (original != null && _matches(original));
 
+  /// Whether this foreground turn was explicitly authorized (via user-initiated
+  /// Studio/Runner handoff or an existing reviewed chat link) to inspect, test,
+  /// and propose reviewed edits for the given externally imported Mini-App.
+  bool allowsImportedTarget(String appId) =>
+      project != null && project!.importedCopy && project!.id == appId;
+
   static final _noSave = RegExp(
     r'(?:不|别|禁止|无需|勿|不要|不能|不许|先别|暂缓)(?:要|再|自动|直接|地|进行|做|先|实际|真的|任何|立刻|马上|\s)*'
     r'(?:保存|写入|写文件|落盘|修改|覆盖|安装|应用|更改|改|动代码|部署|提交)|'
@@ -139,6 +145,7 @@ class MiniAppStudioTarget {
     required GbMiniAppPackage? package,
   })  : id = package?.id,
         revision = package?.updatedAtMs,
+        importedCopy = package?.importedCopy == true,
         _digest = _hash(prompt);
 
   final String host;
@@ -146,6 +153,7 @@ class MiniAppStudioTarget {
   final int lifetime;
   final String? id;
   final int? revision;
+  final bool importedCopy;
   final String _digest;
   final _expires = DateTime.now().add(const Duration(minutes: 15));
 
@@ -157,6 +165,19 @@ class MiniAppStudioTarget {
       lifetime == epoch &&
       DateTime.now().isBefore(_expires) &&
       _digest == _hash(text);
+
+  /// For an externally imported package that the user explicitly handed off to
+  /// Main Chat (e.g. tapping "AI 修报错"), allow matching even if the user
+  /// tweaked the prefilled prompt before sending. Imported packages never get
+  /// silent `direct` overwrite or auto-run (`localOnly` is always false), so
+  /// this only keeps the user's explicit repair target alive for this session.
+  bool matchesImportedSession(String hostId, String? sessionId, int epoch) =>
+      importedCopy &&
+      id != null &&
+      host == hostId &&
+      session == sessionId &&
+      lifetime == epoch &&
+      DateTime.now().isBefore(_expires);
 
   GbMiniAppPackage? resolve(GbMiniAppPackage? current) =>
       current != null && current.id == id && current.updatedAtMs == revision ? current : null;

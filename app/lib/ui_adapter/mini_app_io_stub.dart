@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -31,6 +32,402 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
   bool treatInitialHostAsExternalForTest = false,
 }) async {
   throw UnsupportedError('当前 Web 运行环境暂不支持原生 Socket 直连 fetch，请通过宿主网络接口访问。');
+}
+
+/// Default maximum total bytes permitted for a streaming HTTP response (64 MiB).
+const int kMiniAppHttpMaxStreamBytes = 64 * 1024 * 1024;
+
+/// Maximum buffered bytes permitted for a single SSE event frame (2 MiB).
+const int kMiniAppSseMaxEventBytes = 2 * 1024 * 1024;
+
+/// Default maximum total bytes permitted for a single SSE connection (64 MiB).
+const int kMiniAppSseMaxStreamBytes = 64 * 1024 * 1024;
+
+/// Lightweight Web-compatible abort signal for cancelling streaming HTTP & SSE requests.
+class MiniAppAbortSignal {
+  bool _aborted = false;
+  Object? _reason;
+  final List<void Function(Object? reason)> _listeners =
+      <void Function(Object? reason)>[];
+
+  bool get aborted => _aborted;
+  Object? get reason => _reason;
+
+  void addListener(void Function(Object? reason) listener) {
+    if (_aborted) {
+      listener(_reason);
+      return;
+    }
+    _listeners.add(listener);
+  }
+
+  void removeListener(void Function(Object? reason) listener) {
+    _listeners.remove(listener);
+  }
+
+  void abort([Object? reason]) {
+    if (_aborted) return;
+    _aborted = true;
+    _reason = reason ?? StateError('AbortError: 请求已中止');
+    final copy = List<void Function(Object? reason)>.of(_listeners);
+    _listeners.clear();
+    for (final fn in copy) {
+      try {
+        fn(_reason);
+      } catch (_) {}
+    }
+  }
+}
+
+/// Progressive chunked HTTP response handle.
+class MiniAppStreamingHttpResponse {
+  MiniAppStreamingHttpResponse({
+    required this.status,
+    required this.statusText,
+    required this.url,
+    required this.headers,
+    required this.bodyStream,
+    required Future<void> Function() onCancel,
+    required bool Function() isClosed,
+  })  : _onCancel = onCancel,
+        _isClosed = isClosed;
+
+  final int status;
+  final String statusText;
+  final String url;
+  final Map<String, String> headers;
+  final Stream<Uint8List> bodyStream;
+  final Future<void> Function() _onCancel;
+  final bool Function() _isClosed;
+
+  bool get ok => status >= 200 && status < 300;
+  bool get isClosed => _isClosed();
+
+  Future<void> cancel() => _onCancel();
+
+  void close() {
+    unawaited(cancel());
+  }
+
+  Future<Uint8List> collectBytes({
+    int maxBytes = 16 * 1024 * 1024,
+  }) async {
+    final limit = maxBytes < 1 ? 1 : maxBytes;
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in bodyStream) {
+      if (builder.length + chunk.length > limit) {
+        await cancel();
+        throw StateError('响应体积超过 $limit bytes 安全上限');
+      }
+      builder.add(chunk);
+    }
+    return builder.takeBytes();
+  }
+}
+
+/// Standard WHATWG Server-Sent Event frame.
+class MiniAppSseEvent {
+  const MiniAppSseEvent({
+    required this.type,
+    required this.data,
+    this.id,
+    this.lastEventId = '',
+    this.retryMs,
+    this.origin,
+  });
+
+  final String type;
+  final String data;
+  final String? id;
+  final String lastEventId;
+  final int? retryMs;
+  final String? origin;
+}
+
+class _StubSseStringSink implements Sink<String> {
+  _StubSseStringSink(this._onChunk);
+  final void Function(String chunk) _onChunk;
+
+  @override
+  void add(String data) {
+    if (data.isNotEmpty) _onChunk(data);
+  }
+
+  @override
+  void close() {}
+}
+
+/// Incremental WHATWG-compliant Server-Sent Events (SSE) frame parser.
+class MiniAppSseParser {
+  MiniAppSseParser({
+    required this.onEvent,
+    this.onComment,
+    this.onRetryChanged,
+    this.origin,
+    String initialLastEventId = '',
+    this.maxEventBytes = kMiniAppSseMaxEventBytes,
+  }) : _lastEventId = initialLastEventId {
+    _utf8Sink = utf8.decoder.startChunkedConversion(
+      StringConversionSink.from(_StubSseStringSink(_onDecodedText)),
+    );
+  }
+
+  final void Function(MiniAppSseEvent event) onEvent;
+  final void Function(String comment)? onComment;
+  final void Function(int retryMs)? onRetryChanged;
+  final String? origin;
+  final int maxEventBytes;
+
+  late final ByteConversionSink _utf8Sink;
+  final StringBuffer _lineBuffer = StringBuffer();
+  final List<String> _dataLines = <String>[];
+  String _eventType = '';
+  String _lastEventId;
+  int? _retryMs;
+  bool _hasData = false;
+  bool _seenFirstChar = false;
+  bool _pendingCr = false;
+  int _bufferedEventBytes = 0;
+  int _currentLineBytes = 0;
+
+  String get lastEventId => _lastEventId;
+  int? get retryMs => _retryMs;
+
+  void addBytes(List<int> bytes) {
+    if (bytes.isEmpty) return;
+    _utf8Sink.add(bytes);
+  }
+
+  void addText(String text) {
+    if (text.isEmpty) return;
+    _onDecodedText(text);
+  }
+
+  void close() {
+    _utf8Sink.close();
+  }
+
+  void _checkFrameLimit(int additionalBytes) {
+    final limit = maxEventBytes < 1 ? 1 : maxEventBytes;
+    if (_bufferedEventBytes + _currentLineBytes + additionalBytes > limit) {
+      throw StateError('SSE 单帧事件体积超过 $limit bytes 安全上限');
+    }
+  }
+
+  void _onDecodedText(String chunk) {
+    var start = 0;
+    if (!_seenFirstChar && chunk.isNotEmpty) {
+      _seenFirstChar = true;
+      if (chunk.codeUnitAt(0) == 0xFEFF) {
+        start = 1;
+      }
+    }
+    var segmentStart = start;
+    for (var i = start; i < chunk.length; i++) {
+      final code = chunk.codeUnitAt(i);
+      if (_pendingCr) {
+        _pendingCr = false;
+        if (code == 0x0A) {
+          segmentStart = i + 1;
+          continue;
+        }
+      }
+      if (code == 0x0D || code == 0x0A) {
+        if (i > segmentStart) {
+          final slice = chunk.substring(segmentStart, i);
+          final sliceBytes = utf8.encode(slice).length;
+          _checkFrameLimit(sliceBytes);
+          _currentLineBytes += sliceBytes;
+          _lineBuffer.write(slice);
+        }
+        final line = _lineBuffer.toString();
+        _lineBuffer.clear();
+        _currentLineBytes = 0;
+        _processLine(line);
+        _pendingCr = code == 0x0D;
+        segmentStart = i + 1;
+      }
+    }
+    if (segmentStart < chunk.length) {
+      final tail = chunk.substring(segmentStart);
+      final tailBytes = utf8.encode(tail).length;
+      _checkFrameLimit(tailBytes);
+      _currentLineBytes += tailBytes;
+      _lineBuffer.write(tail);
+    }
+  }
+
+  void _processLine(String line) {
+    if (line.isEmpty) {
+      _dispatchEvent();
+      return;
+    }
+    if (line.startsWith(':')) {
+      onComment?.call(line.substring(1));
+      return;
+    }
+    final colonIdx = line.indexOf(':');
+    final String field;
+    String value;
+    if (colonIdx == -1) {
+      field = line;
+      value = '';
+    } else {
+      field = line.substring(0, colonIdx);
+      value = line.substring(colonIdx + 1);
+      if (value.startsWith(' ')) {
+        value = value.substring(1);
+      }
+    }
+
+    switch (field) {
+      case 'event':
+        _eventType = value;
+      case 'data':
+        final bytesLen = utf8.encode(value).length + (_dataLines.isEmpty ? 0 : 1);
+        _checkFrameLimit(bytesLen);
+        _bufferedEventBytes += bytesLen;
+        _dataLines.add(value);
+        _hasData = true;
+      case 'id':
+        if (!value.contains('\u0000')) {
+          _lastEventId = value;
+        }
+      case 'retry':
+        if (value.isNotEmpty && RegExp(r'^[0-9]+$').hasMatch(value)) {
+          final parsed = int.tryParse(value);
+          if (parsed != null && parsed >= 0) {
+            _retryMs = parsed;
+            onRetryChanged?.call(parsed);
+          }
+        }
+      default:
+        break;
+    }
+  }
+
+  void _dispatchEvent() {
+    if (!_hasData) {
+      _eventType = '';
+      _bufferedEventBytes = 0;
+      return;
+    }
+    final eventType = _eventType.isEmpty ? 'message' : _eventType;
+    final payload = _dataLines.join('\n');
+    final id = _lastEventId.isEmpty ? null : _lastEventId;
+    final lastId = _lastEventId;
+    final retry = _retryMs;
+
+    _dataLines.clear();
+    _eventType = '';
+    _hasData = false;
+    _bufferedEventBytes = 0;
+
+    onEvent(
+      MiniAppSseEvent(
+        type: eventType,
+        data: payload,
+        id: id,
+        lastEventId: lastId,
+        retryMs: retry,
+        origin: origin,
+      ),
+    );
+  }
+}
+
+Future<MiniAppStreamingHttpResponse> openStreamingRequest(
+  String url, {
+  String method = 'GET',
+  bool scriptImport = false,
+  Map<String, String> headers = const {},
+  Uint8List? bodyBytes,
+  Duration timeout = const Duration(seconds: 20),
+  Duration? idleTimeout,
+  int maxRedirects = 5,
+  int maxTotalBytes = kMiniAppHttpMaxStreamBytes,
+  MiniAppAbortSignal? signal,
+  void Function(Uint8List chunk)? onChunk,
+  bool treatInitialHostAsExternalForTest = false,
+}) async {
+  throw UnsupportedError('当前运行环境暂不支持流式 HTTP 请求，请通过宿主网络接口访问。');
+}
+
+Future<MiniAppStreamingHttpResponse> fetchStream(
+  String url, {
+  String method = 'GET',
+  bool scriptImport = false,
+  Map<String, String> headers = const {},
+  Uint8List? bodyBytes,
+  Duration timeout = const Duration(seconds: 20),
+  Duration? idleTimeout,
+  int maxRedirects = 5,
+  int maxTotalBytes = kMiniAppHttpMaxStreamBytes,
+  MiniAppAbortSignal? signal,
+  void Function(Uint8List chunk)? onChunk,
+  bool treatInitialHostAsExternalForTest = false,
+}) {
+  return openStreamingRequest(
+    url,
+    method: method,
+    scriptImport: scriptImport,
+    headers: headers,
+    bodyBytes: bodyBytes,
+    timeout: timeout,
+    idleTimeout: idleTimeout,
+    maxRedirects: maxRedirects,
+    maxTotalBytes: maxTotalBytes,
+    signal: signal,
+    onChunk: onChunk,
+    treatInitialHostAsExternalForTest: treatInitialHostAsExternalForTest,
+  );
+}
+
+class MiniAppEventSourceHandle {
+  static const int connecting = 0;
+  static const int open = 1;
+  static const int closed = 2;
+
+  MiniAppEventSourceHandle.connect(
+    this.url, {
+    Map<String, String> headers = const {},
+    this.withCredentials = false,
+    String? lastEventId,
+    Duration connectTimeout = const Duration(seconds: 20),
+    Duration? idleTimeout,
+    int maxRedirects = 5,
+    int maxEventBytes = kMiniAppSseMaxEventBytes,
+    int maxTotalBytes = kMiniAppSseMaxStreamBytes,
+    MiniAppAbortSignal? signal,
+    this.onOpen,
+    this.onEvent,
+    this.onComment,
+    this.onError,
+    this.onClose,
+    bool treatInitialHostAsExternalForTest = false,
+  }) : _lastEventId = lastEventId ?? '' {
+    Future<void>.microtask(() {
+      onError?.call('当前平台未提供 EventSource (SSE) 传输通道');
+      onClose?.call();
+    });
+  }
+
+  final String url;
+  final bool withCredentials;
+  final void Function()? onOpen;
+  final void Function(MiniAppSseEvent event)? onEvent;
+  final void Function(String comment)? onComment;
+  final void Function(String error)? onError;
+  final void Function()? onClose;
+  final String _lastEventId;
+
+  int get readyState => closed;
+  String get lastEventId => _lastEventId;
+  int? get retryMs => null;
+  int get statusCode => 0;
+  Map<String, String> get responseHeaders => const <String, String>{};
+  Stream<MiniAppSseEvent> get events => const Stream<MiniAppSseEvent>.empty();
+  void close() {}
 }
 
 String _sandboxIdHash(String input) {

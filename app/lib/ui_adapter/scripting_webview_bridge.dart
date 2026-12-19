@@ -10,6 +10,15 @@ import '../theme/grassbag_theme.dart';
 import '../ui/common/preview_webview_pane.dart';
 import 'scripting_runtime.dart';
 
+/// Native WebView cookie bridge callbacks matching `NativeBridge`'s
+/// `webview.getCookies` / `webview.setCookies` / `webview.clearCookies` protocol.
+typedef GbWebViewNativeGetCookies = Future<String?> Function(String url);
+typedef GbWebViewNativeSetCookies = Future<bool> Function(
+  String url,
+  String cookieHeader,
+);
+typedef GbWebViewNativeClearCookies = Future<bool> Function();
+
 /// Live stateful session backing an official iOS Scripting `new WebViewController(options?)`
 /// instance — bridging BOTH mounted interactive `webview_flutter` WebViews (iOS/macOS/Android)
 /// AND deterministic headless execution in tests!
@@ -19,14 +28,32 @@ class GbScriptingWebViewSession extends ChangeNotifier {
     Map<String, Object?>? options,
     Future<String?> Function(String path)? readSandboxFile,
     Iterable<String>? allowedBridgeOrigins,
+    GbWebViewNativeGetCookies? nativeGetCookies,
+    GbWebViewNativeSetCookies? nativeSetCookies,
+    GbWebViewNativeClearCookies? nativeClearCookies,
   })  : configuration = Map<String, Object?>.unmodifiable(options ?? const <String, Object?>{}),
         _readSandboxFile = readSandboxFile,
-        _allowedBridgeOrigins = _buildAllowedOriginSet(options, allowedBridgeOrigins);
+        _allowedBridgeOrigins = _buildAllowedOriginSet(options, allowedBridgeOrigins),
+        _nativeGetCookies = nativeGetCookies,
+        _nativeSetCookies = nativeSetCookies,
+        _nativeClearCookies = nativeClearCookies {
+    final initUa = (options?['customUserAgent'] ?? options?['userAgent'])?.toString().trim();
+    if (initUa != null && initUa.isNotEmpty) {
+      customUserAgent = _sanitizeHeaderValue(initUa);
+    }
+    final rawHeaders = options?['customHeaders'] ?? options?['headers'];
+    if (rawHeaders is Map) {
+      customHeaders.addAll(sanitizeRequestHeaders(rawHeaders));
+    }
+  }
 
   final ScriptingEngine engine;
   final Map<String, Object?> configuration;
   final Future<String?> Function(String path)? _readSandboxFile;
   final Set<String> _allowedBridgeOrigins;
+  final GbWebViewNativeGetCookies? _nativeGetCookies;
+  final GbWebViewNativeSetCookies? _nativeSetCookies;
+  final GbWebViewNativeClearCookies? _nativeClearCookies;
 
   String? url;
   String? html;
@@ -40,6 +67,7 @@ class GbScriptingWebViewSession extends ChangeNotifier {
   bool isDisposed = false;
   bool isAttached = false;
   String? customUserAgent;
+  final Map<String, String> customHeaders = <String, String>{};
 
   final Map<String, Object?> settings = <String, Object?>{
     'javaScriptEnabled': true,
@@ -64,6 +92,133 @@ class GbScriptingWebViewSession extends ChangeNotifier {
   static const int maxJsonSafeDepth = 32;
 
   static final RegExp _jsIdentifierPattern = RegExp(r'^[A-Za-z_$][A-Za-z0-9_$]*$');
+  static final RegExp _httpHeaderNamePattern = RegExp(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$");
+  static final RegExp _jsonNumberPattern =
+      RegExp(r'^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$');
+
+  static String _sanitizeHeaderValue(String raw) {
+    return raw.replaceAll(RegExp(r'[\r\n\u0000]'), '').trim();
+  }
+
+  /// Sanitizes HTTP request headers by rejecting invalid RFC 7230 header names
+  /// and stripping CR/LF/NUL control characters from values to prevent header injection.
+  static Map<String, String> sanitizeRequestHeaders(Map<Object?, Object?>? raw) {
+    if (raw == null || raw.isEmpty) return const <String, String>{};
+    final out = <String, String>{};
+    raw.forEach((key, value) {
+      final k = key?.toString().trim() ?? '';
+      if (k.isEmpty || !_httpHeaderNamePattern.hasMatch(k)) return;
+      final v = _sanitizeHeaderValue(value?.toString() ?? '');
+      out[k] = v;
+    });
+    return out;
+  }
+
+  /// Decodes raw platform WebView `runJavaScriptReturningResult` values into
+  /// structured Dart values (`null`, `bool`, `num`, `String`, `List`, `Map`).
+  static Object? decodeJavaScriptResult(Object? raw) {
+    if (raw == null || raw is bool) return raw;
+    if (raw is num) return raw.isFinite ? raw : raw.toString();
+    if (raw is List || raw is Map) return _toJsonSafe(raw);
+    if (raw is String) {
+      final trimmed = raw.trim();
+      if (trimmed == 'undefined' || trimmed == 'null') return null;
+      if (trimmed == 'true') return true;
+      if (trimmed == 'false') return false;
+      if (_jsonNumberPattern.hasMatch(trimmed)) {
+        final parsedNum = num.tryParse(trimmed);
+        if (parsedNum != null) return parsedNum;
+      }
+      if ((trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+          (trimmed.startsWith('[') && trimmed.endsWith(']')) ||
+          (trimmed.startsWith('"') && trimmed.endsWith('"'))) {
+        try {
+          return jsonDecode(trimmed);
+        } catch (_) {}
+      }
+      return raw;
+    }
+    return raw;
+  }
+
+  /// Parses a native `Cookie` header string (`"a=1; b=2"`) returned by
+  /// `webview.getCookies` into structured cookie maps.
+  static List<Map<String, Object?>> parseCookieHeader(
+    String cookieHeader, {
+    String? url,
+  }) {
+    final clean = cookieHeader.trim();
+    if (clean.isEmpty) return const <Map<String, Object?>>[];
+    final parsedUri = url != null ? Uri.tryParse(url.trim()) : null;
+    final defaultDomain = (parsedUri != null && parsedUri.host.isNotEmpty)
+        ? parsedUri.host.toLowerCase()
+        : '';
+    final isSecure = parsedUri?.scheme.toLowerCase() == 'https';
+    final result = <Map<String, Object?>>[];
+    for (final segment in clean.split(';')) {
+      final pair = segment.trim();
+      if (pair.isEmpty) continue;
+      final eq = pair.indexOf('=');
+      if (eq <= 0) continue;
+      final name = _sanitizeHeaderValue(pair.substring(0, eq));
+      final value = _sanitizeHeaderValue(pair.substring(eq + 1));
+      if (name.isEmpty) continue;
+      result.add(<String, Object?>{
+        'name': name,
+        'value': value,
+        if (defaultDomain.isNotEmpty) 'domain': defaultDomain,
+        'path': '/',
+        'secure': isSecure,
+      });
+    }
+    return result;
+  }
+
+  /// Formats structured cookie maps into a `Cookie` header string (`"a=1; b=2"`)
+  /// compatible with native `webview.setCookies`.
+  static String formatCookieHeader(Iterable<Map<String, Object?>> cookieList) {
+    final parts = <String>[];
+    for (final c in cookieList) {
+      final name = _sanitizeHeaderValue(c['name']?.toString() ?? '')
+          .replaceAll(';', '')
+          .replaceAll('=', '');
+      if (name.isEmpty) continue;
+      final value =
+          _sanitizeHeaderValue(c['value']?.toString() ?? '').replaceAll(';', '');
+      parts.add('$name=$value');
+    }
+    return parts.join('; ');
+  }
+
+  /// Formats a single cookie map into a `Set-Cookie` style header string
+  /// (`"name=value; Path=/; Domain=...; Secure; HttpOnly; SameSite=Lax"`).
+  static String formatSetCookieHeader(Map<String, Object?> cookie) {
+    final name = _sanitizeHeaderValue(cookie['name']?.toString() ?? '')
+        .replaceAll(';', '')
+        .replaceAll('=', '');
+    if (name.isEmpty) return '';
+    final value = _sanitizeHeaderValue(cookie['value']?.toString() ?? '')
+        .replaceAll(';', '');
+    final parts = <String>['$name=$value'];
+    final path = _sanitizeHeaderValue(cookie['path']?.toString() ?? '')
+        .replaceAll(';', '');
+    if (path.isNotEmpty) parts.add('Path=$path');
+    final domain = _sanitizeHeaderValue(cookie['domain']?.toString() ?? '')
+        .replaceAll(';', '');
+    if (domain.isNotEmpty) parts.add('Domain=$domain');
+    if (cookie['maxAge'] is num) {
+      parts.add('Max-Age=${(cookie['maxAge'] as num).round()}');
+    }
+    final expires = _sanitizeHeaderValue(cookie['expires']?.toString() ?? '')
+        .replaceAll(';', '');
+    if (expires.isNotEmpty) parts.add('Expires=$expires');
+    if (cookie['secure'] == true) parts.add('Secure');
+    if (cookie['httpOnly'] == true) parts.add('HttpOnly');
+    final sameSite = _sanitizeHeaderValue(cookie['sameSite']?.toString() ?? '')
+        .replaceAll(';', '');
+    if (sameSite.isNotEmpty) parts.add('SameSite=$sameSite');
+    return parts.join('; ');
+  }
   static const Set<String> _disallowedJsIdentifiers = <String>{
     '__proto__',
     'arguments',
@@ -402,6 +557,7 @@ class GbScriptingWebViewSession extends ChangeNotifier {
     userScripts.clear();
     contentRuleLists.clear();
     cookies.clear();
+    customHeaders.clear();
     history.clear();
     historyIndex = -1;
     canNavigateBack = false;
@@ -503,6 +659,34 @@ class GbScriptingWebViewSession extends ChangeNotifier {
       });
     })(names[i]);
   }
+  window.__gbWvHostListeners = window.__gbWvHostListeners || [];
+  window.__gbWvDispatchHostMessage = function(payload, channel, origin) {
+    var list = window.__gbWvHostListeners.slice();
+    for (var j = 0; j < list.length; j++) {
+      try { list[j](payload, { channel: channel || 'default', origin: origin || '' }); } catch (_) {}
+    }
+    try {
+      if (typeof MessageEvent === 'function') {
+        window.dispatchEvent(new MessageEvent('message', { data: payload, origin: origin || '' }));
+      }
+    } catch (_) {}
+  };
+  window.grassbagBridge = {
+    postMessage: function(name, payload) {
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers[name]) {
+        return window.webkit.messageHandlers[name].postMessage(payload);
+      }
+      return Promise.resolve(null);
+    },
+    onMessage: function(cb) {
+      if (typeof cb !== 'function') return function() {};
+      window.__gbWvHostListeners.push(cb);
+      return function() {
+        var idx = window.__gbWvHostListeners.indexOf(cb);
+        if (idx >= 0) window.__gbWvHostListeners.splice(idx, 1);
+      };
+    }
+  };
 $userScriptBlock
 })();
 ''';
@@ -535,7 +719,14 @@ $userScriptBlock
       if (url != null &&
           isAllowedNavigationUrl(url!) &&
           (url!.startsWith('http://') || url!.startsWith('https://'))) {
-        await ctrl.loadRequest(Uri.parse(url!));
+        if (customHeaders.isNotEmpty) {
+          await ctrl.loadRequest(
+            Uri.parse(url!),
+            headers: Map<String, String>.from(customHeaders),
+          );
+        } else {
+          await ctrl.loadRequest(Uri.parse(url!));
+        }
       } else if (html != null) {
         await ctrl.loadHtmlString(html!, baseUrl: _sanitizeBaseUrl(baseUrl));
       }
@@ -706,10 +897,29 @@ $userScriptBlock
     canNavigateForward = false;
   }
 
-  Future<bool> loadURL(String rawUrl) async {
+  void setCustomHeaders(Map<Object?, Object?> headers) {
+    if (isDisposed) return;
+    customHeaders
+      ..clear()
+      ..addAll(sanitizeRequestHeaders(headers));
+    notifyListeners();
+  }
+
+  Map<String, String> getCustomHeaders() => Map<String, String>.from(customHeaders);
+
+  Future<bool> loadURL(
+    String rawUrl, {
+    Map<String, String>? headers,
+    wv.LoadRequestMethod method = wv.LoadRequestMethod.get,
+    Uint8List? body,
+  }) async {
     if (isDisposed) return false;
     final clean = rawUrl.trim();
     if (!isAllowedNavigationUrl(clean)) return false;
+    final mergedHeaders = <String, String>{
+      ...customHeaders,
+      if (headers != null) ...sanitizeRequestHeaders(headers),
+    };
     url = clean;
     html = null;
     baseUrl = null;
@@ -724,7 +934,18 @@ $userScriptBlock
     final ctrl = _platformController;
     if (ctrl != null) {
       try {
-        await ctrl.loadRequest(Uri.parse(clean));
+        if (mergedHeaders.isNotEmpty ||
+            method != wv.LoadRequestMethod.get ||
+            body != null) {
+          await ctrl.loadRequest(
+            Uri.parse(clean),
+            method: method,
+            headers: mergedHeaders,
+            body: body,
+          );
+        } else {
+          await ctrl.loadRequest(Uri.parse(clean));
+        }
       } catch (_) {
         if (identical(_loadCompleter, currentLoad)) {
           isLoading = false;
@@ -741,6 +962,175 @@ $userScriptBlock
       _completeLoad(true);
     }
     notifyListeners();
+    return true;
+  }
+
+  /// Sends a structured message from the host runtime to the mounted WebView
+  /// page, enforcing cross-origin isolation and optional [targetOrigin] matching.
+  Future<bool> postMessage(
+    Object? message, {
+    String? channel,
+    String? targetOrigin,
+  }) async {
+    if (isDisposed) return false;
+    final currentUrl = url;
+    if (currentUrl != null && !isTrustedBridgeOrigin(currentUrl)) {
+      return false;
+    }
+    if (targetOrigin != null) {
+      final cleanTarget = targetOrigin.trim();
+      if (cleanTarget.isNotEmpty && cleanTarget != '*') {
+        final expectedOrigin = normalizeOrigin(cleanTarget);
+        final actualOrigin = normalizeOrigin(currentUrl);
+        if (expectedOrigin == null || expectedOrigin != actualOrigin) {
+          return false;
+        }
+      }
+    }
+    final safePayload = _toJsonSafe(message);
+    final effectiveChannel =
+        (channel != null && channel.trim().isNotEmpty) ? channel.trim() : 'default';
+    final effectiveOrigin = normalizeOrigin(currentUrl) ?? '';
+    final ctrl = _platformController;
+    if (ctrl != null) {
+      final payloadJson = jsonEncode(safePayload)
+          .replaceAll('\u2028', r'\u2028')
+          .replaceAll('\u2029', r'\u2029');
+      final channelJson = jsonEncode(effectiveChannel);
+      final originJson = jsonEncode(effectiveOrigin);
+      try {
+        await ctrl.runJavaScript(
+          '''
+(function() {
+  var payload = $payloadJson;
+  var channel = $channelJson;
+  var origin = $originJson;
+  if (typeof window.__gbWvDispatchHostMessage === 'function') {
+    window.__gbWvDispatchHostMessage(payload, channel, origin);
+  } else if (typeof MessageEvent === 'function') {
+    window.dispatchEvent(new MessageEvent('message', { data: payload, origin: origin }));
+  }
+})();
+''',
+        );
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+    _emitEvent('message', <String, Object?>{
+      'data': safePayload,
+      'channel': effectiveChannel,
+      'origin': effectiveOrigin,
+    });
+    return true;
+  }
+
+  /// Queries cookies for [targetUrl] (defaulting to current [url]), synchronizing
+  /// with native `webview.getCookies` when the native callback is wired and the
+  /// URL passes WebView navigation safety checks.
+  Future<List<Map<String, Object?>>> getCookies({String? targetUrl}) async {
+    if (isDisposed) return const <Map<String, Object?>>[];
+    final rawTarget = (targetUrl ?? url ?? '').trim();
+    final nativeGetter = _nativeGetCookies;
+    if (nativeGetter != null &&
+        rawTarget.isNotEmpty &&
+        isAllowedWebViewNavigationRequest(rawTarget) &&
+        (rawTarget.startsWith('http://') || rawTarget.startsWith('https://'))) {
+      try {
+        final header = await nativeGetter(rawTarget);
+        if (header != null && header.trim().isNotEmpty) {
+          final parsed = parseCookieHeader(header, url: rawTarget);
+          for (final item in parsed) {
+            cookies.removeWhere(
+              (c) => c['name'] == item['name'] && c['domain'] == item['domain'],
+            );
+            cookies.add(item);
+          }
+        }
+      } catch (_) {}
+    }
+    final filterTarget = (targetUrl ?? '').trim().toLowerCase();
+    if (filterTarget.isEmpty) {
+      return List<Map<String, Object?>>.from(cookies);
+    }
+    final parsedTarget = Uri.tryParse(filterTarget);
+    final filterHost = (parsedTarget != null && parsedTarget.host.isNotEmpty)
+        ? parsedTarget.host.toLowerCase()
+        : filterTarget;
+    return cookies.where((c) {
+      final dom = (c['domain']?.toString() ?? '').trim().toLowerCase();
+      if (dom.isEmpty) return true;
+      final normalizedDom = dom.startsWith('.') ? dom.substring(1) : dom;
+      return filterHost == normalizedDom ||
+          filterHost.endsWith('.$normalizedDom') ||
+          filterTarget.contains(normalizedDom);
+    }).toList(growable: false);
+  }
+
+  /// Sets one or more cookies (from a cookie map, list of maps, or raw `Cookie`
+  /// header string) and mirrors them to native `webview.setCookies` when available.
+  Future<bool> setCookies(Object? cookiesOrHeader, {String? targetUrl}) async {
+    if (isDisposed || cookiesOrHeader == null) return false;
+    final rawTarget = (targetUrl ?? url ?? '').trim();
+    final incoming = <Map<String, Object?>>[];
+    String headerToSync = '';
+
+    if (cookiesOrHeader is String) {
+      headerToSync = cookiesOrHeader.trim();
+      incoming.addAll(parseCookieHeader(headerToSync, url: rawTarget));
+    } else if (cookiesOrHeader is Map) {
+      final next = <String, Object?>{
+        for (final e in cookiesOrHeader.entries) e.key.toString(): e.value,
+      };
+      incoming.add(next);
+      headerToSync = formatSetCookieHeader(next);
+    } else if (cookiesOrHeader is Iterable) {
+      for (final item in cookiesOrHeader) {
+        if (item is Map) {
+          incoming.add(<String, Object?>{
+            for (final e in item.entries) e.key.toString(): e.value,
+          });
+        }
+      }
+      headerToSync = formatCookieHeader(incoming);
+    }
+
+    if (incoming.isEmpty && headerToSync.isEmpty) return false;
+    for (final next in incoming) {
+      final name = next['name']?.toString() ?? '';
+      if (name.isEmpty) continue;
+      cookies.removeWhere((c) => c['name'] == name && c['domain'] == next['domain']);
+      cookies.add(next);
+    }
+
+    final nativeSetter = _nativeSetCookies;
+    if (nativeSetter != null &&
+        headerToSync.isNotEmpty &&
+        rawTarget.isNotEmpty &&
+        isAllowedWebViewNavigationRequest(rawTarget) &&
+        (rawTarget.startsWith('http://') || rawTarget.startsWith('https://'))) {
+      try {
+        return await nativeSetter(rawTarget, headerToSync);
+      } catch (_) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// Clears all cookies from the session and mirrors to native `webview.clearCookies`.
+  Future<bool> clearCookies() async {
+    if (isDisposed) return false;
+    cookies.clear();
+    final nativeClear = _nativeClearCookies;
+    if (nativeClear != null) {
+      try {
+        return await nativeClear();
+      } catch (_) {
+        return false;
+      }
+    }
     return true;
   }
 
@@ -818,17 +1208,7 @@ $userScriptBlock
     if (ctrl != null) {
       try {
         final raw = await ctrl.runJavaScriptReturningResult(js);
-        if (raw is String) {
-          final trimmed = raw.trim();
-          if ((trimmed.startsWith('{') && trimmed.endsWith('}')) ||
-              (trimmed.startsWith('[') && trimmed.endsWith(']')) ||
-              (trimmed.startsWith('"') && trimmed.endsWith('"'))) {
-            try {
-              return jsonDecode(trimmed);
-            } catch (_) {}
-          }
-        }
-        return raw;
+        return decodeJavaScriptResult(raw);
       } catch (_) {
         return null;
       }
@@ -861,6 +1241,29 @@ $userScriptBlock
           <String, Object?>{'name': hName, 'url': url ?? '', 'isMainFrame': true},
         ]);
       }
+    }
+    final trimmed = js.trim();
+    if (trimmed == 'document.title') return title ?? '';
+    if (trimmed == 'window.location.href' || trimmed == 'location.href') {
+      return url ?? 'about:blank';
+    }
+    if (trimmed == 'navigator.userAgent') return customUserAgent ?? '';
+    final jsonStringifyMatch =
+        RegExp(r'^JSON\.stringify\(([\s\S]+)\);?$').firstMatch(trimmed);
+    if (jsonStringifyMatch != null) {
+      final inner = jsonStringifyMatch.group(1)?.trim() ?? '';
+      try {
+        return jsonDecode(inner);
+      } catch (_) {}
+    }
+    if (trimmed == 'true' ||
+        trimmed == 'false' ||
+        trimmed == 'null' ||
+        _jsonNumberPattern.hasMatch(trimmed) ||
+        (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+        (trimmed.startsWith('[') && trimmed.endsWith(']')) ||
+        (trimmed.startsWith('"') && trimmed.endsWith('"'))) {
+      return decodeJavaScriptResult(trimmed);
     }
     return null;
   }
@@ -1009,7 +1412,12 @@ $userScriptBlock
         return null;
       }),
       'loadURL': ScriptingHostFunction.async((args) async {
-        return loadURL(args.firstOrNull?.toString() ?? '');
+        final rawUrl = args.firstOrNull?.toString() ?? '';
+        Map<String, String>? hdrs;
+        if (args.length > 1 && args[1] is Map) {
+          hdrs = sanitizeRequestHeaders(args[1] as Map);
+        }
+        return loadURL(rawUrl, headers: hdrs);
       }),
       'loadHTML': ScriptingHostFunction.async((args) async {
         final rawHtml = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
@@ -1022,9 +1430,43 @@ $userScriptBlock
       'loadRequest': ScriptingHostFunction.async((args) async {
         if (args.isNotEmpty && args[0] is Map) {
           final req = args[0] as Map;
-          return loadURL(req['url']?.toString() ?? '');
+          final rawUrl = req['url']?.toString() ?? '';
+          final hdrs = req['headers'] is Map
+              ? sanitizeRequestHeaders(req['headers'] as Map)
+              : null;
+          final methodStr = (req['method']?.toString() ?? 'GET').toUpperCase();
+          final method = methodStr == 'POST'
+              ? wv.LoadRequestMethod.post
+              : wv.LoadRequestMethod.get;
+          Uint8List? body;
+          final rawBody = req['body'];
+          if (rawBody is Uint8List) {
+            body = rawBody;
+          } else if (rawBody is String && rawBody.isNotEmpty) {
+            body = Uint8List.fromList(utf8.encode(rawBody));
+          }
+          return loadURL(rawUrl, headers: hdrs, method: method, body: body);
         }
         return loadURL(args.firstOrNull?.toString() ?? '');
+      }),
+      'postMessage': ScriptingHostFunction.async((args) async {
+        final payload = args.isNotEmpty ? args[0] : null;
+        String? channel;
+        String? targetOrigin;
+        if (args.length > 1) {
+          final second = args[1];
+          if (second is String) {
+            targetOrigin = second;
+          } else if (second is Map) {
+            channel = second['channel']?.toString();
+            targetOrigin = second['targetOrigin']?.toString();
+          }
+        }
+        return postMessage(
+          payload,
+          channel: channel,
+          targetOrigin: targetOrigin,
+        );
       }),
       'loadData': ScriptingHostFunction.async((args) async {
         final raw = args.isNotEmpty ? args[0] : null;
@@ -1096,15 +1538,27 @@ $userScriptBlock
             'userScripts': true,
             'evaluateJavaScript': true,
             'callAsyncJavaScript': true,
+            'postMessage': true,
+            'customHeaders': true,
             'cookies': true,
+            'nativeCookies': true,
           }),
       'getCustomUserAgent': ScriptingHostFunction.sync((_) => customUserAgent),
       'setCustomUserAgent': ScriptingHostFunction.sync((args) {
-        customUserAgent = args.firstOrNull?.toString();
-        if (_platformController != null) {
+        final raw = args.firstOrNull?.toString();
+        customUserAgent = raw == null ? null : _sanitizeHeaderValue(raw);
+        if (_platformController != null && !isDisposed) {
           unawaited(_platformController!.setUserAgent(customUserAgent));
         }
         return true;
+      }),
+      'getCustomHeaders': ScriptingHostFunction.sync((_) => getCustomHeaders()),
+      'setCustomHeaders': ScriptingHostFunction.sync((args) {
+        if (args.isNotEmpty && args[0] is Map) {
+          setCustomHeaders(args[0] as Map);
+          return true;
+        }
+        return false;
       }),
       'canGoBack': ScriptingHostFunction.sync((_) => canNavigateBack),
       'canGoForward': ScriptingHostFunction.sync((_) => canNavigateForward),
@@ -1172,24 +1626,26 @@ $userScriptBlock
         notifyListeners();
         return null;
       }),
-      'getAllCookies': ScriptingHostFunction.async((_) async => List<Map<String, Object?>>.from(cookies)),
+      'getAllCookies': ScriptingHostFunction.async((_) async => getCookies()),
       'getCookies': ScriptingHostFunction.async((args) async {
-        final target = args.firstOrNull?.toString().toLowerCase() ?? '';
-        if (target.isEmpty) return List<Map<String, Object?>>.from(cookies);
-        return cookies.where((c) {
-          final dom = (c['domain']?.toString() ?? '').toLowerCase();
-          return dom.isEmpty || target.contains(dom);
-        }).toList(growable: false);
+        final target = args.firstOrNull?.toString();
+        return getCookies(targetUrl: target);
       }),
       'setCookie': ScriptingHostFunction.async((args) async {
         if (args.isNotEmpty && args[0] is Map) {
-          final next = Map<String, Object?>.from(args[0] as Map);
-          final name = next['name']?.toString() ?? '';
-          cookies.removeWhere((c) => c['name'] == name && c['domain'] == next['domain']);
-          cookies.add(next);
-          return true;
+          final target = args.length > 1 ? args[1]?.toString() : null;
+          return setCookies(args[0], targetUrl: target);
         }
         return false;
+      }),
+      'setCookies': ScriptingHostFunction.async((args) async {
+        if (args.isEmpty) return false;
+        if (args.length > 1 && args[0] is String && args[1] is String) {
+          // Support native-aligned signature: setCookies(url, cookieHeader)
+          return setCookies(args[1], targetUrl: args[0] as String);
+        }
+        final target = args.length > 1 ? args[1]?.toString() : null;
+        return setCookies(args[0], targetUrl: target);
       }),
       'deleteCookie': ScriptingHostFunction.async((args) async {
         if (args.isNotEmpty && args[0] is Map) {
@@ -1199,8 +1655,9 @@ $userScriptBlock
         }
         return false;
       }),
+      'clearCookies': ScriptingHostFunction.async((_) async => clearCookies()),
       'clearAllCookies': ScriptingHostFunction.async((_) async {
-        cookies.clear();
+        await clearCookies();
         return null;
       }),
       'takeSnapshot': ScriptingHostFunction.async((_) async => null),

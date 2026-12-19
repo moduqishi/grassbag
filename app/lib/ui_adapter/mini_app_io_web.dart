@@ -125,6 +125,785 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
   );
 }
 
+/// Default maximum total bytes permitted for a streaming HTTP response (64 MiB).
+const int kMiniAppHttpMaxStreamBytes = 64 * 1024 * 1024;
+
+/// Maximum buffered bytes permitted for a single SSE event frame (2 MiB).
+const int kMiniAppSseMaxEventBytes = 2 * 1024 * 1024;
+
+/// Default maximum total bytes permitted for a single SSE connection (64 MiB).
+const int kMiniAppSseMaxStreamBytes = 64 * 1024 * 1024;
+
+/// Lightweight Web-compatible abort signal for cancelling streaming HTTP & SSE requests.
+class MiniAppAbortSignal {
+  bool _aborted = false;
+  Object? _reason;
+  final List<void Function(Object? reason)> _listeners =
+      <void Function(Object? reason)>[];
+
+  bool get aborted => _aborted;
+  Object? get reason => _reason;
+
+  void addListener(void Function(Object? reason) listener) {
+    if (_aborted) {
+      listener(_reason);
+      return;
+    }
+    _listeners.add(listener);
+  }
+
+  void removeListener(void Function(Object? reason) listener) {
+    _listeners.remove(listener);
+  }
+
+  void abort([Object? reason]) {
+    if (_aborted) return;
+    _aborted = true;
+    _reason = reason ?? StateError('AbortError: 请求已中止');
+    final copy = List<void Function(Object? reason)>.of(_listeners);
+    _listeners.clear();
+    for (final fn in copy) {
+      try {
+        fn(_reason);
+      } catch (_) {}
+    }
+  }
+}
+
+/// Progressive chunked HTTP response handle backed by browser `ReadableStream`.
+class MiniAppStreamingHttpResponse {
+  MiniAppStreamingHttpResponse({
+    required this.status,
+    required this.statusText,
+    required this.url,
+    required this.headers,
+    required this.bodyStream,
+    required Future<void> Function() onCancel,
+    required bool Function() isClosed,
+  })  : _onCancel = onCancel,
+        _isClosed = isClosed;
+
+  final int status;
+  final String statusText;
+  final String url;
+  final Map<String, String> headers;
+  final Stream<Uint8List> bodyStream;
+  final Future<void> Function() _onCancel;
+  final bool Function() _isClosed;
+
+  bool get ok => status >= 200 && status < 300;
+  bool get isClosed => _isClosed();
+
+  Future<void> cancel() => _onCancel();
+
+  void close() {
+    unawaited(cancel());
+  }
+
+  Future<Uint8List> collectBytes({
+    int maxBytes = 16 * 1024 * 1024,
+  }) async {
+    final limit = maxBytes < 1 ? 1 : maxBytes;
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in bodyStream) {
+      if (builder.length + chunk.length > limit) {
+        await cancel();
+        throw StateError('响应体积超过 $limit bytes 安全上限');
+      }
+      builder.add(chunk);
+    }
+    return builder.takeBytes();
+  }
+}
+
+/// Standard WHATWG Server-Sent Event frame.
+class MiniAppSseEvent {
+  const MiniAppSseEvent({
+    required this.type,
+    required this.data,
+    this.id,
+    this.lastEventId = '',
+    this.retryMs,
+    this.origin,
+  });
+
+  final String type;
+  final String data;
+  final String? id;
+  final String lastEventId;
+  final int? retryMs;
+  final String? origin;
+}
+
+class _WebSseStringSink implements Sink<String> {
+  _WebSseStringSink(this._onChunk);
+  final void Function(String chunk) _onChunk;
+
+  @override
+  void add(String data) {
+    if (data.isNotEmpty) _onChunk(data);
+  }
+
+  @override
+  void close() {}
+}
+
+/// Incremental WHATWG-compliant Server-Sent Events (SSE) frame parser.
+class MiniAppSseParser {
+  MiniAppSseParser({
+    required this.onEvent,
+    this.onComment,
+    this.onRetryChanged,
+    this.origin,
+    String initialLastEventId = '',
+    this.maxEventBytes = kMiniAppSseMaxEventBytes,
+  }) : _lastEventId = initialLastEventId {
+    _utf8Sink = utf8.decoder.startChunkedConversion(
+      StringConversionSink.from(_WebSseStringSink(_onDecodedText)),
+    );
+  }
+
+  final void Function(MiniAppSseEvent event) onEvent;
+  final void Function(String comment)? onComment;
+  final void Function(int retryMs)? onRetryChanged;
+  final String? origin;
+  final int maxEventBytes;
+
+  late final ByteConversionSink _utf8Sink;
+  final StringBuffer _lineBuffer = StringBuffer();
+  final List<String> _dataLines = <String>[];
+  String _eventType = '';
+  String _lastEventId;
+  int? _retryMs;
+  bool _hasData = false;
+  bool _seenFirstChar = false;
+  bool _pendingCr = false;
+  int _bufferedEventBytes = 0;
+  int _currentLineBytes = 0;
+
+  String get lastEventId => _lastEventId;
+  int? get retryMs => _retryMs;
+
+  void addBytes(List<int> bytes) {
+    if (bytes.isEmpty) return;
+    _utf8Sink.add(bytes);
+  }
+
+  void addText(String text) {
+    if (text.isEmpty) return;
+    _onDecodedText(text);
+  }
+
+  void close() {
+    _utf8Sink.close();
+  }
+
+  void _checkFrameLimit(int additionalBytes) {
+    final limit = maxEventBytes < 1 ? 1 : maxEventBytes;
+    if (_bufferedEventBytes + _currentLineBytes + additionalBytes > limit) {
+      throw StateError('SSE 单帧事件体积超过 $limit bytes 安全上限');
+    }
+  }
+
+  void _onDecodedText(String chunk) {
+    var start = 0;
+    if (!_seenFirstChar && chunk.isNotEmpty) {
+      _seenFirstChar = true;
+      if (chunk.codeUnitAt(0) == 0xFEFF) {
+        start = 1;
+      }
+    }
+    var segmentStart = start;
+    for (var i = start; i < chunk.length; i++) {
+      final code = chunk.codeUnitAt(i);
+      if (_pendingCr) {
+        _pendingCr = false;
+        if (code == 0x0A) {
+          segmentStart = i + 1;
+          continue;
+        }
+      }
+      if (code == 0x0D || code == 0x0A) {
+        if (i > segmentStart) {
+          final slice = chunk.substring(segmentStart, i);
+          final sliceBytes = utf8.encode(slice).length;
+          _checkFrameLimit(sliceBytes);
+          _currentLineBytes += sliceBytes;
+          _lineBuffer.write(slice);
+        }
+        final line = _lineBuffer.toString();
+        _lineBuffer.clear();
+        _currentLineBytes = 0;
+        _processLine(line);
+        _pendingCr = code == 0x0D;
+        segmentStart = i + 1;
+      }
+    }
+    if (segmentStart < chunk.length) {
+      final tail = chunk.substring(segmentStart);
+      final tailBytes = utf8.encode(tail).length;
+      _checkFrameLimit(tailBytes);
+      _currentLineBytes += tailBytes;
+      _lineBuffer.write(tail);
+    }
+  }
+
+  void _processLine(String line) {
+    if (line.isEmpty) {
+      _dispatchEvent();
+      return;
+    }
+    if (line.startsWith(':')) {
+      onComment?.call(line.substring(1));
+      return;
+    }
+    final colonIdx = line.indexOf(':');
+    final String field;
+    String value;
+    if (colonIdx == -1) {
+      field = line;
+      value = '';
+    } else {
+      field = line.substring(0, colonIdx);
+      value = line.substring(colonIdx + 1);
+      if (value.startsWith(' ')) {
+        value = value.substring(1);
+      }
+    }
+
+    switch (field) {
+      case 'event':
+        _eventType = value;
+      case 'data':
+        final bytesLen = utf8.encode(value).length + (_dataLines.isEmpty ? 0 : 1);
+        _checkFrameLimit(bytesLen);
+        _bufferedEventBytes += bytesLen;
+        _dataLines.add(value);
+        _hasData = true;
+      case 'id':
+        if (!value.contains('\u0000')) {
+          _lastEventId = value;
+        }
+      case 'retry':
+        if (value.isNotEmpty && RegExp(r'^[0-9]+$').hasMatch(value)) {
+          final parsed = int.tryParse(value);
+          if (parsed != null && parsed >= 0) {
+            _retryMs = parsed;
+            onRetryChanged?.call(parsed);
+          }
+        }
+      default:
+        break;
+    }
+  }
+
+  void _dispatchEvent() {
+    if (!_hasData) {
+      _eventType = '';
+      _bufferedEventBytes = 0;
+      return;
+    }
+    final eventType = _eventType.isEmpty ? 'message' : _eventType;
+    final payload = _dataLines.join('\n');
+    final id = _lastEventId.isEmpty ? null : _lastEventId;
+    final lastId = _lastEventId;
+    final retry = _retryMs;
+
+    _dataLines.clear();
+    _eventType = '';
+    _hasData = false;
+    _bufferedEventBytes = 0;
+
+    onEvent(
+      MiniAppSseEvent(
+        type: eventType,
+        data: payload,
+        id: id,
+        lastEventId: lastId,
+        retryMs: retry,
+        origin: origin,
+      ),
+    );
+  }
+}
+
+/// Real browser `window.fetch` + `ReadableStream.getReader()` chunked streaming request.
+Future<MiniAppStreamingHttpResponse> openStreamingRequest(
+  String url, {
+  String method = 'GET',
+  bool scriptImport = false,
+  Map<String, String> headers = const {},
+  Uint8List? bodyBytes,
+  Duration timeout = const Duration(seconds: 20),
+  Duration? idleTimeout,
+  int maxRedirects = 5,
+  int maxTotalBytes = kMiniAppHttpMaxStreamBytes,
+  MiniAppAbortSignal? signal,
+  void Function(Uint8List chunk)? onChunk,
+  bool treatInitialHostAsExternalForTest = false,
+  bool withCredentials = false,
+}) async {
+  if (signal != null && signal.aborted) {
+    throw signal.reason ?? StateError('AbortError: 请求已中止');
+  }
+  final uri = Uri.tryParse(url.trim());
+  if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
+    throw ArgumentError('仅支持 http:// 或 https:// 网络请求: $url');
+  }
+  final hardCap = scriptImport ? 16 * 1024 * 1024 : kMiniAppHttpMaxStreamBytes;
+  final effectiveMaxBytes = maxTotalBytes.clamp(1, hardCap);
+
+  final init = JSObject();
+  if (scriptImport) {
+    init.setProperty('redirect'.toJS, 'error'.toJS);
+    init.setProperty('credentials'.toJS, 'omit'.toJS);
+    init.setProperty('referrerPolicy'.toJS, 'no-referrer'.toJS);
+  } else if (withCredentials) {
+    init.setProperty('credentials'.toJS, 'include'.toJS);
+  }
+  init.setProperty('method'.toJS, method.toUpperCase().toJS);
+  if (headers.isNotEmpty) {
+    final hdrs = JSObject();
+    headers.forEach((k, v) {
+      hdrs.setProperty(k.toJS, v.toJS);
+    });
+    init.setProperty('headers'.toJS, hdrs);
+  }
+  if (bodyBytes != null &&
+      bodyBytes.isNotEmpty &&
+      method.toUpperCase() != 'GET' &&
+      method.toUpperCase() != 'HEAD') {
+    init.setProperty('body'.toJS, bodyBytes.toJS);
+  }
+
+  JSObject? abortController;
+  try {
+    final ctor = _window.getProperty<JSFunction?>('AbortController'.toJS);
+    if (ctor != null) {
+      abortController = ctor.callAsConstructor<JSObject>();
+      final jsSignal = abortController.getProperty<JSAny?>('signal'.toJS);
+      if (jsSignal != null) {
+        init.setProperty('signal'.toJS, jsSignal);
+      }
+    }
+  } catch (_) {}
+
+  void abortBrowserRequest(Object? _) {
+    try {
+      abortController?.callMethod<JSAny?>('abort'.toJS);
+    } catch (_) {}
+  }
+
+  signal?.addListener(abortBrowserRequest);
+
+  final JSObject resp;
+  try {
+    resp = await _window
+        .callMethod<JSPromise<JSObject>>('fetch'.toJS, uri.toString().toJS, init)
+        .toDart
+        .timeout(timeout);
+  } catch (e) {
+    signal?.removeListener(abortBrowserRequest);
+    rethrow;
+  }
+
+  final status = (resp.getProperty<JSNumber?>('status'.toJS)?.toDartInt) ?? 200;
+  final statusText =
+      resp.getProperty<JSAny?>('statusText'.toJS)?.dartify()?.toString() ?? '';
+  final finalUrl =
+      resp.getProperty<JSAny?>('url'.toJS)?.dartify()?.toString() ?? uri.toString();
+
+  final respHeaders = <String, String>{};
+  final rawHeaders = resp.getProperty<JSObject?>('headers'.toJS);
+  if (rawHeaders != null) {
+    try {
+      rawHeaders.callMethod<JSAny?>(
+        'forEach'.toJS,
+        ((JSAny? value, JSAny? key) {
+          final k = key?.dartify()?.toString().toLowerCase() ?? '';
+          final v = value?.dartify()?.toString() ?? '';
+          if (k.isNotEmpty) respHeaders[k] = v;
+        }).toJS,
+      );
+    } catch (_) {}
+  }
+
+  final body = resp.getProperty<JSObject?>('body'.toJS);
+  final reader = body?.callMethod<JSObject>('getReader'.toJS);
+  var closed = false;
+  var started = false;
+  var totalBytes = 0;
+
+  late final StreamController<Uint8List> controller;
+  late final void Function(Object? reason) onStreamAbort;
+
+  Future<void> cleanup({Object? error}) async {
+    if (closed) return;
+    closed = true;
+    signal?.removeListener(abortBrowserRequest);
+    signal?.removeListener(onStreamAbort);
+    try {
+      reader?.callMethod<JSAny?>('cancel'.toJS);
+    } catch (_) {}
+    abortBrowserRequest(null);
+    if (!controller.isClosed) {
+      if (error != null && controller.hasListener) {
+        controller.addError(error);
+      }
+      unawaited(controller.close());
+    }
+  }
+
+  onStreamAbort = (Object? reason) {
+    unawaited(cleanup(error: reason ?? StateError('AbortError: 请求已中止')));
+  };
+
+  Future<void> pumpReader() async {
+    if (started || closed) return;
+    started = true;
+    if (reader == null) {
+      try {
+        final buf = await resp
+            .callMethod<JSPromise<JSArrayBuffer>>('arrayBuffer'.toJS)
+            .toDart
+            .timeout(timeout);
+        if (!closed) {
+          final bytes = Uint8List.fromList(buf.toDart.asUint8List());
+          if (bytes.length > effectiveMaxBytes) {
+            await cleanup(error: StateError('流式响应体积超过 $effectiveMaxBytes bytes 安全上限'));
+            return;
+          }
+          if (bytes.isNotEmpty) {
+            onChunk?.call(bytes);
+            if (!controller.isClosed && (onChunk == null || controller.hasListener)) {
+              controller.add(bytes);
+            }
+          }
+          await cleanup();
+        }
+      } catch (err) {
+        await cleanup(error: err);
+      }
+      return;
+    }
+
+    try {
+      while (!closed) {
+        final readFuture =
+            reader.callMethod<JSPromise<JSObject>>('read'.toJS).toDart;
+        final next = idleTimeout != null
+            ? await readFuture.timeout(idleTimeout)
+            : await readFuture;
+        if (closed) break;
+        if (next.getProperty<JSBoolean>('done'.toJS).toDart) {
+          await cleanup();
+          break;
+        }
+        final value = next.getProperty<JSUint8Array?>('value'.toJS);
+        if (value == null) continue;
+        final chunk = Uint8List.fromList(value.toDart);
+        if (chunk.isEmpty) continue;
+        if (totalBytes + chunk.length > effectiveMaxBytes) {
+          await cleanup(error: StateError('流式响应体积超过 $effectiveMaxBytes bytes 安全上限'));
+          break;
+        }
+        totalBytes += chunk.length;
+        onChunk?.call(chunk);
+        if (!controller.isClosed && (onChunk == null || controller.hasListener)) {
+          controller.add(chunk);
+        }
+      }
+    } catch (err) {
+      await cleanup(error: err);
+    }
+  }
+
+  controller = StreamController<Uint8List>(
+    onListen: () => unawaited(pumpReader()),
+    onCancel: () => cleanup(),
+  );
+
+  signal?.addListener(onStreamAbort);
+  if (onChunk != null) {
+    unawaited(pumpReader());
+  }
+
+  return MiniAppStreamingHttpResponse(
+    status: status,
+    statusText: statusText,
+    url: finalUrl,
+    headers: respHeaders,
+    bodyStream: controller.stream,
+    onCancel: () => cleanup(),
+    isClosed: () => closed,
+  );
+}
+
+/// Alias for [openStreamingRequest] matching Fetch streaming semantics.
+Future<MiniAppStreamingHttpResponse> fetchStream(
+  String url, {
+  String method = 'GET',
+  bool scriptImport = false,
+  Map<String, String> headers = const {},
+  Uint8List? bodyBytes,
+  Duration timeout = const Duration(seconds: 20),
+  Duration? idleTimeout,
+  int maxRedirects = 5,
+  int maxTotalBytes = kMiniAppHttpMaxStreamBytes,
+  MiniAppAbortSignal? signal,
+  void Function(Uint8List chunk)? onChunk,
+  bool treatInitialHostAsExternalForTest = false,
+}) {
+  return openStreamingRequest(
+    url,
+    method: method,
+    scriptImport: scriptImport,
+    headers: headers,
+    bodyBytes: bodyBytes,
+    timeout: timeout,
+    idleTimeout: idleTimeout,
+    maxRedirects: maxRedirects,
+    maxTotalBytes: maxTotalBytes,
+    signal: signal,
+    onChunk: onChunk,
+    treatInitialHostAsExternalForTest: treatInitialHostAsExternalForTest,
+  );
+}
+
+/// Real browser streaming `EventSource` handle supporting custom headers,
+/// `withCredentials`, `Last-Event-ID`, standard SSE parsing, and `AbortSignal`.
+class MiniAppEventSourceHandle {
+  static const int connecting = 0;
+  static const int open = 1;
+  static const int closed = 2;
+
+  MiniAppEventSourceHandle.connect(
+    this.url, {
+    Map<String, String> headers = const {},
+    this.withCredentials = false,
+    String? lastEventId,
+    Duration connectTimeout = const Duration(seconds: 20),
+    Duration? idleTimeout,
+    int maxRedirects = 5,
+    int maxEventBytes = kMiniAppSseMaxEventBytes,
+    int maxTotalBytes = kMiniAppSseMaxStreamBytes,
+    MiniAppAbortSignal? signal,
+    this.onOpen,
+    this.onEvent,
+    this.onComment,
+    this.onError,
+    this.onClose,
+    bool treatInitialHostAsExternalForTest = false,
+  }) : _lastEventId = lastEventId ?? '' {
+    _externalSignal = signal;
+    if (signal != null) {
+      if (signal.aborted) {
+        _internalSignal.abort(signal.reason);
+      } else {
+        _externalAbortListener = (Object? _) {
+          close();
+        };
+        signal.addListener(_externalAbortListener!);
+      }
+    }
+    unawaited(
+      _start(
+        headers: headers,
+        connectTimeout: connectTimeout,
+        idleTimeout: idleTimeout,
+        maxRedirects: maxRedirects,
+        maxEventBytes: maxEventBytes,
+        maxTotalBytes: maxTotalBytes,
+      ),
+    );
+  }
+
+  final String url;
+  final bool withCredentials;
+  final void Function()? onOpen;
+  final void Function(MiniAppSseEvent event)? onEvent;
+  final void Function(String comment)? onComment;
+  final void Function(String error)? onError;
+  final void Function()? onClose;
+
+  final MiniAppAbortSignal _internalSignal = MiniAppAbortSignal();
+  final StreamController<MiniAppSseEvent> _eventController =
+      StreamController<MiniAppSseEvent>.broadcast();
+
+  MiniAppAbortSignal? _externalSignal;
+  void Function(Object? reason)? _externalAbortListener;
+  MiniAppStreamingHttpResponse? _response;
+  StreamSubscription<Uint8List>? _bodySub;
+
+  int _readyState = connecting;
+  String _lastEventId;
+  int? _retryMs;
+  int _statusCode = 0;
+  Map<String, String> _responseHeaders = const <String, String>{};
+  bool _closeNotified = false;
+
+  int get readyState => _readyState;
+  String get lastEventId => _lastEventId;
+  int? get retryMs => _retryMs;
+  int get statusCode => _statusCode;
+  Map<String, String> get responseHeaders => _responseHeaders;
+  Stream<MiniAppSseEvent> get events => _eventController.stream;
+
+  void _finishClosed() {
+    if (_closeNotified) return;
+    _closeNotified = true;
+    _readyState = closed;
+    if (_externalSignal != null && _externalAbortListener != null) {
+      _externalSignal!.removeListener(_externalAbortListener!);
+      _externalAbortListener = null;
+    }
+    if (!_eventController.isClosed) {
+      unawaited(_eventController.close());
+    }
+    onClose?.call();
+  }
+
+  Future<void> _start({
+    required Map<String, String> headers,
+    required Duration connectTimeout,
+    required Duration? idleTimeout,
+    required int maxRedirects,
+    required int maxEventBytes,
+    required int maxTotalBytes,
+  }) async {
+    if (_internalSignal.aborted || _readyState == closed) {
+      _finishClosed();
+      return;
+    }
+    final reqHeaders = <String, String>{};
+    var hasAccept = false;
+    var hasCacheControl = false;
+    var hasLastEventId = false;
+    headers.forEach((k, v) {
+      final lower = k.toLowerCase();
+      if (lower == 'accept') hasAccept = true;
+      if (lower == 'cache-control') hasCacheControl = true;
+      if (lower == 'last-event-id') hasLastEventId = true;
+      reqHeaders[k] = v;
+    });
+    if (!hasAccept) reqHeaders['Accept'] = 'text/event-stream';
+    if (!hasCacheControl) reqHeaders['Cache-Control'] = 'no-cache';
+    if (!hasLastEventId && _lastEventId.isNotEmpty) {
+      reqHeaders['Last-Event-ID'] = _lastEventId;
+    }
+
+    try {
+      final resp = await openStreamingRequest(
+        url,
+        method: 'GET',
+        headers: reqHeaders,
+        timeout: connectTimeout,
+        idleTimeout: idleTimeout,
+        maxRedirects: maxRedirects,
+        maxTotalBytes: maxTotalBytes,
+        signal: _internalSignal,
+        withCredentials: withCredentials,
+      );
+
+      if (_internalSignal.aborted || _readyState == closed) {
+        await resp.cancel();
+        _finishClosed();
+        return;
+      }
+
+      _response = resp;
+      _statusCode = resp.status;
+      _responseHeaders = Map<String, String>.unmodifiable(resp.headers);
+
+      if (resp.status == 204) {
+        await resp.cancel();
+        _finishClosed();
+        return;
+      }
+      if (!resp.ok) {
+        await resp.cancel();
+        onError?.call('EventSource 连接失败：HTTP ${resp.status} ${resp.statusText}'.trim());
+        _finishClosed();
+        return;
+      }
+
+      final parsedUri = Uri.tryParse(resp.url);
+      final origin = parsedUri != null && parsedUri.hasScheme && parsedUri.host.isNotEmpty
+          ? '${parsedUri.scheme}://${parsedUri.host}${parsedUri.hasPort ? ':${parsedUri.port}' : ''}'
+          : null;
+
+      final parser = MiniAppSseParser(
+        origin: origin,
+        initialLastEventId: _lastEventId,
+        maxEventBytes: maxEventBytes,
+        onComment: onComment,
+        onRetryChanged: (ms) => _retryMs = ms,
+        onEvent: (MiniAppSseEvent event) {
+          if (_readyState == closed) return;
+          _lastEventId = event.lastEventId;
+          if (event.retryMs != null) _retryMs = event.retryMs;
+          onEvent?.call(event);
+          if (!_eventController.isClosed) {
+            _eventController.add(event);
+          }
+        },
+      );
+
+      _readyState = open;
+      onOpen?.call();
+
+      _bodySub = resp.bodyStream.listen(
+        (Uint8List chunk) {
+          if (_readyState == closed) return;
+          try {
+            parser.addBytes(chunk);
+          } catch (err) {
+            if (_readyState != closed) {
+              onError?.call(err.toString());
+              close();
+            }
+          }
+        },
+        onError: (Object err) {
+          if (_readyState != closed && !_internalSignal.aborted) {
+            onError?.call(err.toString());
+          }
+          close();
+        },
+        onDone: () {
+          try {
+            parser.close();
+          } catch (_) {}
+          _finishClosed();
+        },
+        cancelOnError: true,
+      );
+    } catch (err) {
+      if (!_internalSignal.aborted && _readyState != closed) {
+        onError?.call(err.toString());
+      }
+      _finishClosed();
+    }
+  }
+
+  void close() {
+    if (_readyState == closed && _closeNotified) return;
+    _readyState = closed;
+    _internalSignal.abort(StateError('EventSource closed'));
+    final sub = _bodySub;
+    _bodySub = null;
+    if (sub != null) {
+      unawaited(sub.cancel().catchError((_) {}));
+    }
+    final resp = _response;
+    _response = null;
+    if (resp != null) {
+      unawaited(resp.cancel().catchError((_) {}));
+    }
+    _finishClosed();
+  }
+}
+
 /// Real browser `window.WebSocket` handle for Web Mini-Apps.
 class MiniAppWebSocketHandle {
   MiniAppWebSocketHandle.connect(

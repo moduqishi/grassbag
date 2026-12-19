@@ -2155,62 +2155,66 @@ class _UserMessageBlockState extends State<_UserMessageBlock> {
 
     final ambientTier = resolveAmbientGlassTier(context);
     final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
     const bubbleRadius = BorderRadius.only(
       topLeft: Radius.circular(21),
       topRight: Radius.circular(21),
       bottomLeft: Radius.circular(21),
       bottomRight: Radius.circular(6),
     );
-    final bubbleBox = Container(
+    final bubbleSurface = Container(
       key: _headerKey,
       padding: const EdgeInsets.symmetric(horizontal: 15.5, vertical: 11.5),
       decoration: ShapeDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: t.isDark
-              ? [
-                  Color.lerp(
-                    Color.lerp(t.userBubble, t.primary, 0.12)!,
-                    Colors.white,
-                    0.13,
-                  )!.withValues(alpha: isSolid ? 1.0 : 0.95),
-                  Color.lerp(t.userBubble, Colors.white, 0.04)!
-                      .withValues(alpha: isSolid ? 1.0 : 0.90),
-                ]
-              : [
-                  Color.lerp(t.userBubble, Colors.white, 0.24)!
-                      .withValues(alpha: isSolid ? 1.0 : 0.92),
-                  t.userBubble.withValues(alpha: isSolid ? 1.0 : 0.84),
-                ],
-        ),
+        color: isSolid ? t.userBubble : null,
+        gradient: isSolid
+            ? null
+            : LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: t.isDark
+                    ? [
+                        Color.lerp(
+                          Color.lerp(t.userBubble, t.primary, 0.08)!,
+                          Colors.white,
+                          0.07,
+                        )!.withValues(alpha: 0.86),
+                        Color.lerp(t.userBubble, Colors.white, 0.01)!
+                            .withValues(alpha: 0.78),
+                      ]
+                    : [
+                        Color.lerp(t.userBubble, Colors.white, 0.22)!
+                            .withValues(alpha: 0.88),
+                        t.userBubble.withValues(alpha: 0.76),
+                      ],
+              ),
         shape: RoundedSuperellipseBorder(
           borderRadius: bubbleRadius,
-          side: BorderSide(
-            color: widget.isSteer
-                ? (t.isDark
-                    ? t.primaryHi.withValues(alpha: 0.42)
-                    : t.primary.withValues(alpha: 0.24))
-                : (t.isDark
-                    ? Color.lerp(Colors.white, t.primaryHi, 0.24)!
-                        .withValues(alpha: isSolid ? 0.22 : 0.18)
-                    : (isSolid ? t.sep : t.primary.withValues(alpha: 0.10))),
-            width: widget.isSteer ? 0.85 : (t.isDark ? 0.72 : 0.55),
-          ),
+          side: highContrast
+              ? BorderSide(
+                  color: widget.isSteer ? t.primary : t.sepStrong,
+                  width: widget.isSteer ? 1.1 : 0.9,
+                )
+              : (isSolid
+                  ? BorderSide(
+                      color: widget.isSteer
+                          ? (t.isDark
+                              ? t.primaryHi.withValues(alpha: 0.42)
+                              : t.primary.withValues(alpha: 0.28))
+                          : t.sep,
+                      width: widget.isSteer ? 0.75 : 0.6,
+                    )
+                  : BorderSide.none),
         ),
-        shadows: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: t.isDark ? 0.24 : 0.045),
-            blurRadius: t.isDark ? 16 : 12,
-            offset: Offset(0, t.isDark ? 4 : 3),
-          ),
-          if (t.isDark)
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.14),
-              blurRadius: 3,
-              offset: const Offset(0, 1),
-            ),
-        ],
+        shadows: isSolid
+            ? const []
+            : [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: t.isDark ? 0.10 : 0.03),
+                  blurRadius: t.isDark ? 10 : 8,
+                  offset: const Offset(0, 2),
+                ),
+              ],
       ),
       child: _UserMessageContent(
         msg: widget.msg,
@@ -2231,6 +2235,20 @@ class _UserMessageBlockState extends State<_UserMessageBlock> {
         },
       ),
     );
+    final bubbleBox = (isSolid || highContrast)
+        ? bubbleSurface
+        : CustomPaint(
+            foregroundPainter: GrassBagFresnelRimPainter(
+              isDark: t.isDark,
+              customBorderRadius: bubbleRadius,
+              accent: widget.isSteer ? (t.isDark ? t.primaryHi : t.primary) : null,
+              tinted: true,
+              frosted: ambientTier == GrassBagGlassTier.frosted,
+              paintTopSheen: false,
+              strokeWidth: widget.isSteer ? 0.65 : 0.5,
+            ),
+            child: bubbleSurface,
+          );
     void openUserBubbleMenu(Offset globalPos, Rect? targetRect) {
       unawaited(
         showGrassBagGlassContextMenu(
@@ -6125,16 +6143,18 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
                   gradient: thinkSolid
                       ? null
                       : LinearGradient(
-                          begin: Alignment.topLeft,
-                          end: Alignment.bottomRight,
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
                           colors: t.isDark
                               ? [
-                                  const Color(0xFF162233).withValues(alpha: 0.62),
-                                  const Color(0xFF0D1521).withValues(alpha: 0.50),
+                                  Color.lerp(t.cardSolid, Colors.white, 0.04)!
+                                      .withValues(alpha: 0.68),
+                                  t.bgGrouped.withValues(alpha: 0.56),
                                 ]
                               : [
-                                  Colors.white.withValues(alpha: 0.80),
-                                  const Color(0xFFF3F7FC).withValues(alpha: 0.66),
+                                  t.cardSolid.withValues(alpha: 0.84),
+                                  Color.lerp(t.cardSolid, t.bgGrouped, 0.55)!
+                                      .withValues(alpha: 0.70),
                                 ],
                         ),
                   shape: RoundedSuperellipseBorder(
@@ -6512,7 +6532,7 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
                           innerWell: true,
                           frosted: thinkTier == GrassBagGlassTier.frosted,
                           paintTopSheen: false,
-                          strokeWidth: 0.78,
+                          strokeWidth: isLiveThinking ? 0.65 : 0.5,
                         ),
                         child: cardSurface,
                       ),
@@ -7162,7 +7182,7 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                   : isErr
                       ? t.err.withValues(alpha: t.isDark ? 0.095 : 0.052)
                       : isCancelled
-                          ? t.fill1.withValues(alpha: t.isDark ? 0.55 : 0.65)
+                          ? t.fill1.withValues(alpha: t.fill1.a * (t.isDark ? 0.78 : 0.85))
                           : (t.isDark
                               ? Colors.white.withValues(alpha: 0.036)
                               : Colors.white.withValues(alpha: 0.64));
@@ -7251,16 +7271,11 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                       : null;
 
               final Widget? statusBadge = isCancelled
-                  ? Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                      decoration: BoxDecoration(
-                        color: t.fill2,
-                        borderRadius: BorderRadius.circular(99),
-                        border: Border.all(
-                          color: t.isDark ? Colors.white.withValues(alpha: 0.12) : t.sep,
-                          width: 0.6,
-                        ),
-                      ),
+                  ? GrassBagFresnelGlassSurface(
+                      isPill: true,
+                      innerWell: true,
+                      tintColor: t.fill2,
+                      padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 2),
                       child: Text(
                         '已中断',
                         style: TextStyle(
@@ -7271,16 +7286,11 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                       ),
                     )
                   : (isErr
-                      ? Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: t.errSoft,
-                            borderRadius: BorderRadius.circular(99),
-                            border: Border.all(
-                              color: t.err.withValues(alpha: t.isDark ? 0.36 : 0.26),
-                              width: 0.65,
-                            ),
-                          ),
+                      ? GrassBagFresnelGlassSurface(
+                          isPill: true,
+                          innerWell: true,
+                          tintColor: t.errSoft,
+                          padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 2),
                           child: Text(
                             '失败',
                             style: TextStyle(
@@ -7335,14 +7345,6 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                         decoration: BoxDecoration(
                           color: railColor,
                           borderRadius: BorderRadius.circular(99),
-                          boxShadow: [
-                            BoxShadow(
-                              color: railColor.withValues(
-                                alpha: isRunning ? 0.45 : (t.isDark ? 0.24 : 0.14),
-                              ),
-                              blurRadius: isRunning ? 6 : 3,
-                            ),
-                          ],
                         ),
                       ),
                     ),
@@ -8721,23 +8723,25 @@ class _TurnErrorCardState extends State<_TurnErrorCard> {
         gradient: isSolid
             ? null
             : LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
                 colors: [
                   Color.lerp(
                     blendedErrBg,
                     Colors.white,
-                    t.isDark ? 0.045 : 0.35,
-                  )!.withValues(alpha: t.isDark ? 0.94 : 0.97),
-                  blendedErrBg.withValues(alpha: t.isDark ? 0.90 : 0.95),
+                    t.isDark ? 0.04 : 0.28,
+                  )!.withValues(alpha: t.isDark ? 0.84 : 0.90),
+                  blendedErrBg.withValues(alpha: t.isDark ? 0.74 : 0.82),
                 ],
               ),
         shape: RoundedSuperellipseBorder(
           borderRadius: BorderRadius.circular(20),
-          side: BorderSide(
-            color: t.err.withValues(alpha: t.isDark ? 0.34 : 0.24),
-            width: 0.75,
-          ),
+          side: isSolid
+              ? BorderSide(
+                  color: t.err.withValues(alpha: t.isDark ? 0.30 : 0.22),
+                  width: 0.65,
+                )
+              : BorderSide.none,
         ),
       ),
       child: Column(
@@ -9122,7 +9126,7 @@ class _TurnErrorCardState extends State<_TurnErrorCard> {
         innerWell: true,
         frosted: widget.tier == GrassBagGlassTier.frosted,
         paintTopSheen: false,
-        strokeWidth: 0.85,
+        strokeWidth: 0.55,
       ),
       child: errBody,
     );
@@ -11969,27 +11973,31 @@ class _AssistantBodyState extends State<_AssistantBody>
             (nestedBlocks.length > 1 ||
                 (nestedBlocks.length == 1 && nestedBlocks.first.kind != _MdBlockKind.paragraph));
         final quoteTier = resolveAmbientGlassTier(context);
-        final quoteBox = ClipRSuperellipse(
+        final quoteSolid = quoteTier == GrassBagGlassTier.solid;
+        final quoteContent = ClipRSuperellipse(
           borderRadius: BorderRadius.circular(13),
           child: DecoratedBox(
             decoration: BoxDecoration(
-              color: quoteTier == GrassBagGlassTier.solid ? bgColor : null,
-              gradient: quoteTier == GrassBagGlassTier.solid
+              color: quoteSolid ? bgColor : null,
+              gradient: quoteSolid
                   ? null
                   : LinearGradient(
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
                       colors: [
                         Color.lerp(
                           bgColor,
                           Colors.white.withValues(alpha: bgColor.a),
-                          t.isDark ? 0.08 : 0.24,
+                          t.isDark ? 0.06 : 0.22,
                         )!,
                         bgColor,
                       ],
                     ),
               border: Border(
-                left: BorderSide(color: accentColor, width: 3.5),
+                left: BorderSide(
+                  color: accentColor.withValues(alpha: t.isDark ? 0.86 : 0.76),
+                  width: 3.0,
+                ),
               ),
             ),
             child: Padding(
@@ -12053,6 +12061,20 @@ class _AssistantBodyState extends State<_AssistantBody>
             ),
           ),
         );
+        final quoteBox = quoteSolid
+            ? quoteContent
+            : CustomPaint(
+                foregroundPainter: GrassBagFresnelRimPainter(
+                  isDark: t.isDark,
+                  borderRadius: 13,
+                  accent: calloutKind != null ? accentColor : null,
+                  innerWell: true,
+                  frosted: quoteTier == GrassBagGlassTier.frosted,
+                  paintTopSheen: false,
+                  strokeWidth: 0.5,
+                ),
+                child: quoteContent,
+              );
         return Padding(
           key: key,
           padding: const EdgeInsets.only(bottom: 9),

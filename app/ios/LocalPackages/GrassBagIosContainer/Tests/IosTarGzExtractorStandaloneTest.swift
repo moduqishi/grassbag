@@ -616,6 +616,258 @@ struct IosContainerStandaloneTests {
       }
     }
 
+    // 10. Host classification: loopback, unspecified, link-local/metadata, private LAN/ULA/CGNAT, IPv4-mapped IPv6
+    run("IosRuntimeDownloadPolicy classifies loopback, unspecified, link-local/metadata, private LAN, ULA, CGNAT and IPv4-mapped IPv6") {
+      for h in [
+        "127.0.0.1", "127.0.1.1", "127.255.255.254", "127.1",
+        "0177.0.0.1", "0x7f.0.0.1", "2130706433",
+        "localhost", "LOCALHOST.", "sub.localhost", "a.b.localhost.",
+        "::1", "[::1]", "::ffff:127.0.0.1", "[::ffff:127.0.0.1]", "::ffff:7f00:1",
+      ] {
+        check(IosRuntimeDownloadPolicy.isLoopbackHost(h), "expected loopback host: \(h)")
+      }
+      for h in ["192.168.1.1", "10.0.0.1", "169.254.169.254", "0.0.0.0", "::", "github.com", "notlocalhost"] {
+        check(!IosRuntimeDownloadPolicy.isLoopbackHost(h), "expected non-loopback host: \(h)")
+      }
+
+      for h in ["0.0.0.0", "0.1.2.3", "0", "::", "[::]", "::ffff:0.0.0.0", "[::ffff:0.0.0.0]"] {
+        check(IosRuntimeDownloadPolicy.isUnspecifiedHost(h), "expected unspecified host: \(h)")
+      }
+      for h in ["127.0.0.1", "::1", "8.8.8.8", "github.com"] {
+        check(!IosRuntimeDownloadPolicy.isUnspecifiedHost(h), "expected non-unspecified host: \(h)")
+      }
+
+      for h in [
+        "169.254.169.254", "169.254.0.1", "169.254.255.254",
+        "fe80::1", "[fe80::1]", "[fe80::1%en0]", "[fe80::1%25en0]", "febf::1",
+        "::ffff:169.254.169.254", "[::ffff:169.254.169.254]", "::ffff:a9fe:a9fe",
+        "metadata.google.internal", "metadata.google.internal.", "metadata.goog", "metadata.azure.internal",
+      ] {
+        check(IosRuntimeDownloadPolicy.isLinkLocalOrMetadataHost(h), "expected link-local/metadata host: \(h)")
+      }
+      for h in ["169.253.0.1", "169.255.0.1", "fe00::1", "fec0::1", "127.0.0.1", "github.com"] {
+        check(!IosRuntimeDownloadPolicy.isLinkLocalOrMetadataHost(h), "expected non-link-local/metadata host: \(h)")
+      }
+
+      for h in [
+        "10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.1.50",
+        "100.64.0.1", "100.127.255.254",
+        "fc00::1", "[fc00::1]", "fd12:3456:789a::1",
+        "::ffff:10.0.0.8", "[::ffff:192.168.1.50]", "::ffff:100.64.0.1",
+        "macbook.local", "dev.local.",
+      ] {
+        check(IosRuntimeDownloadPolicy.isPrivateLanHost(h), "expected private/ULA/CGNAT host: \(h)")
+      }
+      for h in ["8.8.8.8", "1.1.1.1", "172.15.0.1", "172.32.0.1", "100.63.255.255", "100.128.0.1", "2606:4700::1111", "github.com"] {
+        check(!IosRuntimeDownloadPolicy.isPrivateLanHost(h), "expected public host: \(h)")
+      }
+    }
+
+    // 11. Redirect SSRF, userinfo, protocol downgrade, metadata, and multi-hop initialURL boundary checks
+    run("IosRuntimeDownloadPolicy.isSafeRedirect blocks SSRF, userinfo, downgrade, metadata and IPv4-mapped IPv6") {
+      let publicHttps = URL(string: "https://github.com/moduqishi/grassbag/releases/download/r2/a.gbag")!
+      let publicHttpsCdn = URL(string: "https://release-assets.githubusercontent.com/file.gbag")!
+      let publicHttp = URL(string: "http://release-assets.githubusercontent.com/file.gbag")!
+      let lanHttp = URL(string: "http://192.168.1.10:8080/a.gbag")!
+      let lanHttpNext = URL(string: "http://192.168.1.10:8080/files/a.gbag")!
+      let loopbackHttp = URL(string: "http://127.0.0.1:8080/a.gbag")!
+
+      // Allowed redirects
+      check(
+        IosRuntimeDownloadPolicy.isSafeRedirect(from: publicHttps, to: publicHttpsCdn, initialURL: publicHttps),
+        "public HTTPS -> public HTTPS allowed"
+      )
+      check(
+        IosRuntimeDownloadPolicy.isSafeRedirect(from: lanHttp, to: lanHttpNext, initialURL: lanHttp),
+        "LAN HTTP -> LAN HTTP allowed"
+      )
+      check(
+        IosRuntimeDownloadPolicy.isSafeRedirect(from: lanHttp, to: publicHttpsCdn, initialURL: lanHttp),
+        "LAN HTTP -> public HTTPS allowed"
+      )
+
+      // Blocked: protocol downgrade & non-HTTP(S) schemes
+      check(!IosRuntimeDownloadPolicy.isSafeRedirect(from: publicHttps, to: publicHttp, initialURL: publicHttps), "HTTPS -> HTTP public downgrade blocked")
+      check(!IosRuntimeDownloadPolicy.isSafeRedirect(from: publicHttps, to: loopbackHttp, initialURL: publicHttps), "HTTPS -> HTTP loopback downgrade blocked")
+      check(!IosRuntimeDownloadPolicy.isSafeRedirect(from: lanHttp, to: publicHttp, initialURL: lanHttp), "LAN HTTP -> public HTTP blocked")
+      check(!IosRuntimeDownloadPolicy.isSafeRedirect(from: publicHttps, to: URL(string: "file:///etc/passwd")!, initialURL: publicHttps), "file:// redirect blocked")
+      check(!IosRuntimeDownloadPolicy.isSafeRedirect(from: publicHttps, to: URL(string: "ftp://example.com/a.gbag")!, initialURL: publicHttps), "ftp:// redirect blocked")
+
+      // Blocked: embedded userinfo
+      for credUrl in [
+        "https://user:pass@release-assets.githubusercontent.com/a.gbag",
+        "https://user@release-assets.githubusercontent.com/a.gbag",
+        "https://@release-assets.githubusercontent.com/a.gbag",
+      ] {
+        check(
+          !IosRuntimeDownloadPolicy.isSafeRedirect(from: publicHttps, to: URL(string: credUrl)!, initialURL: publicHttps),
+          "userinfo redirect must be blocked: \(credUrl)"
+        )
+      }
+
+      // Blocked: link-local / cloud metadata and unspecified in ALL scenarios (even from loopback/LAN)
+      for forbiddenTarget in [
+        "https://169.254.169.254/latest/meta-data/",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://[fe80::1]/meta",
+        "https://[::ffff:169.254.169.254]/latest/meta-data/",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "https://0.0.0.0/a.gbag",
+        "http://0.0.0.0:8080/a.gbag",
+        "https://[::]/a.gbag",
+        "https://[::ffff:0.0.0.0]/a.gbag",
+      ] {
+        let target = URL(string: forbiddenTarget)!
+        check(!IosRuntimeDownloadPolicy.isSafeRedirect(from: publicHttps, to: target, initialURL: publicHttps), "public -> metadata/unspecified blocked: \(forbiddenTarget)")
+        check(!IosRuntimeDownloadPolicy.isSafeRedirect(from: lanHttp, to: target, initialURL: lanHttp), "LAN -> metadata/unspecified blocked: \(forbiddenTarget)")
+        check(!IosRuntimeDownloadPolicy.isSafeRedirect(from: loopbackHttp, to: target, initialURL: loopbackHttp), "loopback -> metadata/unspecified blocked: \(forbiddenTarget)")
+      }
+
+      // Blocked: public origin -> loopback / private LAN / ULA / CGNAT / IPv4-mapped IPv6 SSRF
+      for ssrfTarget in [
+        "https://127.0.0.1/secret",
+        "https://127.0.1.1/secret",
+        "https://localhost/secret",
+        "https://admin.localhost/secret",
+        "https://[::1]/secret",
+        "https://[::ffff:127.0.0.1]/secret",
+        "https://[::ffff:7f00:1]/secret",
+        "https://0177.0.0.1/secret",
+        "https://192.168.1.1/router",
+        "https://10.0.0.1/internal",
+        "https://172.16.0.1/internal",
+        "https://100.64.0.1/cgnat",
+        "https://[fc00::1]/ula",
+        "https://[fd12:3456:789a::1]/ula",
+        "https://[::ffff:10.0.0.1]/mapped-private",
+        "https://macbook.local/internal",
+      ] {
+        let target = URL(string: ssrfTarget)!
+        check(
+          !IosRuntimeDownloadPolicy.isSafeRedirect(from: publicHttps, to: target, initialURL: publicHttps),
+          "public -> private/loopback SSRF blocked: \(ssrfTarget)"
+        )
+      }
+
+      // Multi-hop boundary: LAN -> public HTTPS -> private/loopback must be blocked because current hop is public
+      check(
+        !IosRuntimeDownloadPolicy.isSafeRedirect(
+          from: publicHttpsCdn,
+          to: URL(string: "https://127.0.0.1/secret")!,
+          initialURL: lanHttp
+        ),
+        "LAN -> public -> loopback bounce blocked"
+      )
+      // Multi-hop boundary: public initialURL -> HTTPS downgrade blocked even if current hop were somehow http
+      check(
+        !IosRuntimeDownloadPolicy.isSafeRedirect(
+          from: lanHttp,
+          to: lanHttpNext,
+          initialURL: publicHttps
+        ),
+        "public HTTPS initialURL -> LAN HTTP target blocked"
+      )
+    }
+
+    // 12. Custom mirror URL validation blocks link-local/metadata, unspecified and userinfo
+    run("Custom mirror URL validation blocks link-local/metadata, unspecified and userinfo") {
+      for badMirror in [
+        "http://169.254.169.254/latest",
+        "https://169.254.169.254/latest",
+        "http://[fe80::1]:8080",
+        "https://[fe80::1]/mirror",
+        "https://[::ffff:169.254.169.254]/mirror",
+        "https://metadata.google.internal",
+        "http://0.0.0.0:8080",
+        "https://[::]/mirror",
+        "https://user:pass@mirror.example.com",
+        "http://user@127.0.0.1:8080",
+      ] {
+        if case .success(let v) = IosRuntimeDownloadPolicy.validateAndNormalizeCustomMirrorUrl(badMirror) {
+          check(false, "validateAndNormalizeCustomMirrorUrl must reject \(badMirror), got \(v)")
+        }
+        if let u = URL(string: badMirror) {
+          check(!IosRuntimeDownloadPolicy.isAllowedCustomMirrorURL(u), "isAllowedCustomMirrorURL must reject \(badMirror)")
+        }
+      }
+
+      for goodMirror in [
+        "http://127.0.1.1:8080/rt",
+        "http://dev.localhost:8080/rt",
+        "http://[::1]:8080/rt",
+        "http://192.168.1.20:8080/rt",
+        "http://100.64.1.2:8080/rt",
+        "http://[fd00::1]:8080/rt",
+        "https://gh-proxy.org",
+      ] {
+        if case .failure(let err) = IosRuntimeDownloadPolicy.validateAndNormalizeCustomMirrorUrl(goodMirror) {
+          check(false, "expected valid custom mirror \(goodMirror), got \(err.localizedDescription)")
+        }
+        if let u = URL(string: goodMirror) {
+          check(IosRuntimeDownloadPolicy.isAllowedCustomMirrorURL(u), "isAllowedCustomMirrorURL must allow \(goodMirror)")
+        }
+      }
+    }
+
+    // 13. Cross-origin detection and sensitive request header stripping
+    run("Cross-origin redirect strips Authorization, Cookie, Proxy-Authorization while preserving same-origin headers") {
+      let origin = URL(string: "https://github.com/moduqishi/grassbag/releases/download/r2/a.gbag")!
+      let sameOriginExplicitPort = URL(string: "https://github.com:443/other/path.gbag")!
+      let crossHost = URL(string: "https://release-assets.githubusercontent.com/file.gbag")!
+      let crossPort = URL(string: "https://github.com:8443/other/path.gbag")!
+
+      check(IosRuntimeDownloadPolicy.isSameOrigin(origin, sameOriginExplicitPort), "same host + default port 443 is same-origin")
+      check(!IosRuntimeDownloadPolicy.isSameOrigin(origin, crossHost), "different host is cross-origin")
+      check(!IosRuntimeDownloadPolicy.isSameOrigin(origin, crossPort), "different port is cross-origin")
+
+      var req = URLRequest(url: crossHost)
+      req.setValue("Bearer secret-token", forHTTPHeaderField: "Authorization")
+      req.setValue("session=abc123", forHTTPHeaderField: "Cookie")
+      req.setValue("Basic cHJveHk6cGFzcw==", forHTTPHeaderField: "Proxy-Authorization")
+      req.setValue("api-key-999", forHTTPHeaderField: "X-Api-Key")
+      req.setValue("GrassBag-iOS/1.0", forHTTPHeaderField: "User-Agent")
+      req.setValue("bytes=1024-", forHTTPHeaderField: "Range")
+      req.httpShouldHandleCookies = true
+
+      // Cross-origin redirect must strip sensitive headers and disable cookies
+      let stripped = IosRuntimeDownloadPolicy.sanitizedRedirectRequest(
+        req,
+        from: origin,
+        to: crossHost,
+        initialURL: origin
+      )
+      check(stripped.value(forHTTPHeaderField: "Authorization") == nil, "Authorization stripped on cross-origin redirect")
+      check(stripped.value(forHTTPHeaderField: "Cookie") == nil, "Cookie stripped on cross-origin redirect")
+      check(stripped.value(forHTTPHeaderField: "Proxy-Authorization") == nil, "Proxy-Authorization stripped on cross-origin redirect")
+      check(stripped.value(forHTTPHeaderField: "X-Api-Key") == nil, "X-Api-Key stripped on cross-origin redirect")
+      check(!stripped.httpShouldHandleCookies, "httpShouldHandleCookies disabled on cross-origin redirect")
+      check(stripped.value(forHTTPHeaderField: "User-Agent") == "GrassBag-iOS/1.0", "User-Agent preserved")
+      check(stripped.value(forHTTPHeaderField: "Range") == "bytes=1024-", "Range preserved")
+
+      // Same-origin redirect keeps headers intact
+      var sameReq = req
+      sameReq.url = sameOriginExplicitPort
+      let preserved = IosRuntimeDownloadPolicy.sanitizedRedirectRequest(
+        sameReq,
+        from: origin,
+        to: sameOriginExplicitPort,
+        initialURL: origin
+      )
+      check(preserved.value(forHTTPHeaderField: "Authorization") == "Bearer secret-token", "same-origin preserves Authorization")
+      check(preserved.value(forHTTPHeaderField: "Cookie") == "session=abc123", "same-origin preserves Cookie")
+      check(preserved.httpShouldHandleCookies, "same-origin preserves httpShouldHandleCookies")
+
+      // Multi-hop: currentURL == nextURL (same host) but initialURL was different origin -> still strips
+      let multiHopStripped = IosRuntimeDownloadPolicy.sanitizedRedirectRequest(
+        req,
+        from: crossHost,
+        to: crossHost,
+        initialURL: origin
+      )
+      check(multiHopStripped.value(forHTTPHeaderField: "Authorization") == nil, "multi-hop cross-origin from initialURL strips Authorization")
+      check(multiHopStripped.value(forHTTPHeaderField: "Cookie") == nil, "multi-hop cross-origin from initialURL strips Cookie")
+    }
+
     print("ALL \(passed) STANDALONE SWIFT TESTS PASSED")
   }
 }

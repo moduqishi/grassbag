@@ -1292,6 +1292,7 @@ public final class IosRuntimeController {
       var wroteToRestartFile = false
 
       final class StreamDelegate: NSObject, URLSessionDataDelegate {
+        let initialURL: URL
         let partFile: URL
         let restartFile: URL
         let useRestartStaging: Bool
@@ -1316,6 +1317,7 @@ public final class IosRuntimeController {
         var received416 = false
 
         init(
+          initialURL: URL,
           partFile: URL,
           restartFile: URL,
           useRestartStaging: Bool,
@@ -1328,6 +1330,7 @@ public final class IosRuntimeController {
           onProgress: @escaping (Int64, Int64) -> Void,
           onFinish: @escaping (Error?, Bool, Bool) -> Void
         ) {
+          self.initialURL = initialURL
           self.partFile = partFile
           self.restartFile = restartFile
           self.useRestartStaging = useRestartStaging
@@ -1356,12 +1359,24 @@ public final class IosRuntimeController {
           }
           guard let currentURL = response.url ?? task.currentRequest?.url,
                 let nextURL = request.url,
-                IosRuntimeDownloadPolicy.isSafeRedirect(from: currentURL, to: nextURL) else {
-            failed = IosDownloadError.invalidResponse(host: host, reason: "拒绝不安全的降级或跨协议重定向")
+                IosRuntimeDownloadPolicy.isSafeRedirect(
+                  from: currentURL,
+                  to: nextURL,
+                  initialURL: initialURL
+                ) else {
+            failed = IosDownloadError.invalidResponse(
+              host: host,
+              reason: "拒绝不安全的重定向目标（禁止协议降级、凭据注入、云元数据或公网跳私网）"
+            )
             completionHandler(nil)
             return
           }
-          var forwarded = request
+          var forwarded = IosRuntimeDownloadPolicy.sanitizedRedirectRequest(
+            request,
+            from: currentURL,
+            to: nextURL,
+            initialURL: initialURL
+          )
           forwarded.setValue("GrassBag-iOS/1.0", forHTTPHeaderField: "User-Agent")
           forwarded.setValue("application/octet-stream, */*", forHTTPHeaderField: "Accept")
           forwarded.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
@@ -1528,6 +1543,7 @@ public final class IosRuntimeController {
 
       var lastReportTime = Date.distantPast
       let delegate = StreamDelegate(
+        initialURL: url,
         partFile: partFile,
         restartFile: restartFile,
         useRestartStaging: useRestartStaging,

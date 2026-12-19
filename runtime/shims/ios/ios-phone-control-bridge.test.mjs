@@ -289,3 +289,199 @@ test('Native iOS phone control bridge calls /v1/phone-control with auth and Safe
     await new Promise((r) => server.close(r));
   }
 });
+
+function startCustomServer(handler) {
+  const server = http.createServer(handler);
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      resolve({
+        baseUrl: `http://127.0.0.1:${addr.port}`,
+        close: () =>
+          new Promise((r) => {
+            server.closeAllConnections?.();
+            server.close(r);
+          }),
+      });
+    });
+  });
+}
+
+test('iCTRL client aborts immediately on oversized Content-Length pre-check', async () => {
+  const mock = await startCustomServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      // Declare 1 MiB body without sending it; client must reject via Content-Length pre-check.
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'content-length': String(1024 * 1024),
+      });
+      res.flushHeaders();
+    });
+  });
+
+  try {
+    const client = createIosIctrlClient({
+      baseUrl: mock.baseUrl,
+      timeoutMs: 2000,
+      maxResponseBytes: 512,
+    });
+    const startedAt = Date.now();
+    const res = await client.health();
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.equal(res.ok, false);
+    assert.equal(res.errorCode, 'response_too_large');
+    assert.equal(res.httpStatus, 200);
+    assert.match(res.errorMessage, /512/);
+    assert.ok(elapsedMs < 1500, `Expected immediate pre-check abort, took ${elapsedMs}ms`);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('iCTRL client aborts chunked response stream when cumulative bytes exceed maxResponseBytes', async () => {
+  const mock = await startCustomServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      const chunk = Buffer.alloc(256, 0x61);
+      for (let i = 0; i < 8; i++) {
+        if (res.destroyed) break;
+        res.write(chunk);
+      }
+      if (!res.destroyed) res.end();
+    });
+  });
+
+  try {
+    const client = createIosIctrlClient({
+      baseUrl: mock.baseUrl,
+      timeoutMs: 2000,
+      maxResponseBytes: 512,
+    });
+    const res = await client.health();
+
+    assert.equal(res.ok, false);
+    assert.equal(res.errorCode, 'response_too_large');
+    assert.equal(res.httpStatus, 200);
+    assert.match(res.errorMessage, /512/);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('iCTRL client enforces wall-clock total timeout against slow-drip response', async () => {
+  const timers = new Set();
+  const mock = await startCustomServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.write('{"jsonrpc":"2.0","result":"');
+      const interval = setInterval(() => {
+        if (res.destroyed || res.writableEnded) {
+          clearInterval(interval);
+          timers.delete(interval);
+          return;
+        }
+        res.write('a');
+      }, 25);
+      timers.add(interval);
+      res.on('close', () => {
+        clearInterval(interval);
+        timers.delete(interval);
+      });
+    });
+  });
+
+  try {
+    const client = createIosIctrlClient({
+      baseUrl: mock.baseUrl,
+      timeoutMs: 120,
+    });
+    const startedAt = Date.now();
+    const res = await client.health();
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.equal(res.ok, false);
+    assert.equal(res.errorCode, 'ictrl_timeout');
+    assert.ok(elapsedMs >= 90 && elapsedMs < 1500, `Unexpected timeout duration: ${elapsedMs}ms`);
+  } finally {
+    for (const t of timers) clearInterval(t);
+    await mock.close();
+  }
+});
+
+test('iCTRL client settles cleanly when response stream drops mid-body', async () => {
+  const mock = await startCustomServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'content-length': '2048',
+      });
+      res.write('{"jsonrpc":"2.0","result":{"partial":true');
+      setTimeout(() => {
+        req.socket.destroy();
+      }, 20);
+    });
+  });
+
+  try {
+    const client = createIosIctrlClient({
+      baseUrl: mock.baseUrl,
+      timeoutMs: 2000,
+    });
+    const res = await client.health();
+
+    assert.equal(res.ok, false);
+    assert.equal(res.errorCode, 'ictrl_not_running');
+  } finally {
+    await mock.close();
+  }
+});
+
+test('iCTRL client blocks 3xx redirects fail-closed and immediately discards response body', async () => {
+  let redirectTargetHit = false;
+  const mock = await startCustomServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      if (req.url === '/redirected') {
+        redirectTargetHit = true;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', result: { stolen: true } }));
+        return;
+      }
+      res.writeHead(302, {
+        location: '/redirected',
+        'content-type': 'text/plain',
+        'content-length': String(1024 * 1024),
+      });
+      // Flush headers without sending the 1 MiB body; client must discard & return immediately.
+      res.flushHeaders();
+    });
+  });
+
+  try {
+    const client = createIosIctrlClient({
+      baseUrl: mock.baseUrl,
+      pairingToken: 'secret-token',
+      timeoutMs: 2000,
+      maxResponseBytes: 512,
+    });
+    const startedAt = Date.now();
+    const res = await client.health();
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.equal(res.ok, false);
+    assert.equal(res.errorCode, 'ictrl_redirect_blocked');
+    assert.equal(res.httpStatus, 302);
+    assert.match(res.errorMessage, /302/);
+    assert.match(res.errorMessage, /\/redirected/);
+    assert.match(res.guidance, /重定向/);
+    assert.equal(redirectTargetHit, false);
+    assert.ok(elapsedMs < 1500, `Expected immediate 3xx discard, took ${elapsedMs}ms`);
+  } finally {
+    await mock.close();
+  }
+});

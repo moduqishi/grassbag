@@ -13,6 +13,7 @@ import { URL } from 'node:url';
 export const DEFAULT_ICTRL_BASE_URL = 'http://127.0.0.1:8200';
 export const DEFAULT_ICTRL_RPC_PATH = '/rpc';
 export const DEFAULT_ICTRL_TIMEOUT_MS = 15_000;
+export const DEFAULT_ICTRL_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 export const MAX_SHORTCUT_NAME_LENGTH = 200;
 export const MAX_SHORTCUT_INPUT_LENGTH = 8192;
 
@@ -508,10 +509,49 @@ export function createIosPhoneSafetyGate({
   };
 }
 
-function postJsonHttp(urlObj, bodyObj, { headers = {}, timeoutMs = DEFAULT_ICTRL_TIMEOUT_MS } = {}) {
+function postJsonHttp(
+  urlObj,
+  bodyObj,
+  {
+    headers = {},
+    timeoutMs = DEFAULT_ICTRL_TIMEOUT_MS,
+    maxResponseBytes = DEFAULT_ICTRL_MAX_RESPONSE_BYTES,
+  } = {},
+) {
   const payload = Buffer.from(JSON.stringify(bodyObj), 'utf8');
   const transport = urlObj.protocol === 'https:' ? https : http;
+  const effectiveTimeoutMs =
+    Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_ICTRL_TIMEOUT_MS;
+  const effectiveMaxBytes =
+    Number.isFinite(maxResponseBytes) && maxResponseBytes > 0
+      ? Math.floor(maxResponseBytes)
+      : DEFAULT_ICTRL_MAX_RESPONSE_BYTES;
+
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let totalTimer = null;
+
+    const cleanup = () => {
+      if (totalTimer !== null) {
+        clearTimeout(totalTimer);
+        totalTimer = null;
+      }
+    };
+
+    const finishResolve = (value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(value);
+    };
+
+    const finishReject = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
     const req = transport.request(
       {
         protocol: urlObj.protocol,
@@ -519,7 +559,7 @@ function postJsonHttp(urlObj, bodyObj, { headers = {}, timeoutMs = DEFAULT_ICTRL
         port: urlObj.port || (urlObj.protocol === 'https:' ? 443 : 80),
         path: `${urlObj.pathname}${urlObj.search}`,
         method: 'POST',
-        timeout: timeoutMs,
+        timeout: effectiveTimeoutMs,
         headers: {
           'content-type': 'application/json; charset=utf-8',
           accept: 'application/json',
@@ -528,22 +568,115 @@ function postJsonHttp(urlObj, bodyObj, { headers = {}, timeoutMs = DEFAULT_ICTRL
         },
       },
       (res) => {
+        const statusCode = res.statusCode || 500;
+
+        res.on('error', (err) => {
+          finishReject(err);
+          req.destroy();
+        });
+
+        res.on('close', () => {
+          if (!settled && !res.complete) {
+            const err = new Error('Response stream closed before completion');
+            err.code = 'ECONNRESET';
+            finishReject(err);
+            req.destroy();
+          }
+        });
+
+        // Never buffer 3xx redirect bodies: discard immediately for fail-closed handling.
+        if (statusCode >= 300 && statusCode < 400) {
+          const rawLocation = res.headers?.location;
+          const location = Array.isArray(rawLocation)
+            ? String(rawLocation[0] || '')
+            : String(rawLocation || '');
+          finishResolve({
+            statusCode,
+            text: '',
+            location,
+          });
+          res.resume();
+          req.destroy();
+          return;
+        }
+
+        // Content-Length pre-check before buffering any body chunks.
+        const rawContentLength = res.headers?.['content-length'];
+        const contentLengthStr = Array.isArray(rawContentLength)
+          ? rawContentLength[0]
+          : rawContentLength;
+        if (contentLengthStr !== undefined) {
+          const declaredBytes = Number.parseInt(String(contentLengthStr).trim(), 10);
+          if (Number.isFinite(declaredBytes) && declaredBytes > effectiveMaxBytes) {
+            const err = new Error(
+              `Response content-length ${declaredBytes} exceeds limit of ${effectiveMaxBytes} bytes`,
+            );
+            err.code = 'ERESPONSE_TOO_LARGE';
+            err.limitBytes = effectiveMaxBytes;
+            err.observedBytes = declaredBytes;
+            err.httpStatus = statusCode;
+            finishReject(err);
+            res.resume();
+            req.destroy();
+            return;
+          }
+        }
+
         const chunks = [];
-        res.on('data', (c) => chunks.push(c));
+        let totalBytes = 0;
+
+        res.on('data', (chunk) => {
+          if (settled) return;
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          totalBytes += buf.length;
+          if (totalBytes > effectiveMaxBytes) {
+            const err = new Error(
+              `Response body exceeded limit of ${effectiveMaxBytes} bytes`,
+            );
+            err.code = 'ERESPONSE_TOO_LARGE';
+            err.limitBytes = effectiveMaxBytes;
+            err.observedBytes = totalBytes;
+            err.httpStatus = statusCode;
+            finishReject(err);
+            res.resume();
+            req.destroy();
+            return;
+          }
+          chunks.push(buf);
+        });
+
         res.on('end', () => {
-          resolve({
-            statusCode: res.statusCode || 500,
-            text: Buffer.concat(chunks).toString('utf8'),
+          if (settled) return;
+          if (!res.complete) {
+            const err = new Error('Response stream ended before completion');
+            err.code = 'ECONNRESET';
+            finishReject(err);
+            return;
+          }
+          finishResolve({
+            statusCode,
+            text: Buffer.concat(chunks, totalBytes).toString('utf8'),
           });
         });
       },
     );
-    req.on('timeout', () => {
-      const err = new Error(`Request timed out after ${timeoutMs}ms`);
+
+    totalTimer = setTimeout(() => {
+      const err = new Error(`Request exceeded total timeout of ${effectiveTimeoutMs}ms`);
       err.code = 'ETIMEDOUT';
-      req.destroy(err);
+      finishReject(err);
+      req.destroy();
+    }, effectiveTimeoutMs);
+
+    req.on('timeout', () => {
+      const err = new Error(`Request timed out after ${effectiveTimeoutMs}ms`);
+      err.code = 'ETIMEDOUT';
+      finishReject(err);
+      req.destroy();
     });
-    req.on('error', reject);
+    req.on('error', (err) => {
+      finishReject(err);
+    });
     req.end(payload);
   });
 }
@@ -556,6 +689,7 @@ export function createIosIctrlClient({
   rpcPath = DEFAULT_ICTRL_RPC_PATH,
   pairingToken = '',
   timeoutMs = DEFAULT_ICTRL_TIMEOUT_MS,
+  maxResponseBytes = DEFAULT_ICTRL_MAX_RESPONSE_BYTES,
   allowNonLoopback = false,
   safetyGate = createIosPhoneSafetyGate(),
 } = {}) {
@@ -597,13 +731,31 @@ export function createIosIctrlClient({
       headers['x-ictrl-token'] = token;
     }
 
+    const effectiveMaxBytes =
+      Number.isFinite(maxResponseBytes) && maxResponseBytes > 0
+        ? Math.floor(maxResponseBytes)
+        : DEFAULT_ICTRL_MAX_RESPONSE_BYTES;
+
     try {
       const res = await postJsonHttp(
         endpoint,
         { jsonrpc: '2.0', id, method, params },
-        { headers, timeoutMs },
+        { headers, timeoutMs, maxResponseBytes: effectiveMaxBytes },
       );
 
+      if (res.statusCode >= 300 && res.statusCode < 400) {
+        const location = String(res.location || '').trim();
+        return {
+          ok: false,
+          errorCode: 'ictrl_redirect_blocked',
+          errorMessage: location
+            ? `iCTRL 返回了重定向响应（HTTP ${res.statusCode} -> ${location}），已按 fail-closed 原则拦截`
+            : `iCTRL 返回了重定向响应（HTTP ${res.statusCode}），已按 fail-closed 原则拦截`,
+          guidance: '为防止绕过回环隔离或泄漏配对令牌，客户端禁止自动跟随 HTTP 重定向，请核查 iCTRL 服务地址。',
+          httpStatus: res.statusCode,
+          rpcId: id,
+        };
+      }
       if (res.statusCode === 401 || res.statusCode === 403) {
         return {
           ok: false,
@@ -660,6 +812,17 @@ export function createIosIctrlClient({
       };
     } catch (err) {
       const code = err?.code || '';
+      if (code === 'ERESPONSE_TOO_LARGE') {
+        const limit = Number.isFinite(err?.limitBytes) ? err.limitBytes : effectiveMaxBytes;
+        return {
+          ok: false,
+          errorCode: 'response_too_large',
+          errorMessage: `iCTRL 响应体超过安全上限（${limit} 字节），已中止读取`,
+          guidance: '请检查 iCTRL 返回数据是否异常过大（如未压缩截图或异常响应流）。',
+          ...(Number.isInteger(err?.httpStatus) ? { httpStatus: err.httpStatus } : {}),
+          rpcId: id,
+        };
+      }
       if (code === 'ETIMEDOUT') {
         return {
           ok: false,
@@ -888,6 +1051,7 @@ export function createIosNativePhoneBridge({
   port = Number(process.env.IOS_NATIVE_RPC_PORT || 0),
   token = process.env.IOS_NATIVE_RPC_TOKEN || '',
   timeoutMs = 12_000,
+  maxResponseBytes = DEFAULT_ICTRL_MAX_RESPONSE_BYTES,
   safetyGate = createIosPhoneSafetyGate(),
 } = {}) {
   async function invoke(action, params = {}) {
@@ -903,7 +1067,7 @@ export function createIosNativePhoneBridge({
       const res = await postJsonHttp(
         urlObj,
         { action, params },
-        { headers: { authorization: `Bearer ${token}` }, timeoutMs },
+        { headers: { authorization: `Bearer ${token}` }, timeoutMs, maxResponseBytes },
       );
       const parsed = res.text.trim() ? JSON.parse(res.text) : {};
       if (res.statusCode >= 200 && res.statusCode < 300 && parsed.ok !== false) {

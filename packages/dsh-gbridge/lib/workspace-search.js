@@ -181,6 +181,578 @@ function validateQuery(rawQuery) {
   return rawQuery;
 }
 
+const ASCII_ALL_MASK = (1n << 128n) - 1n;
+
+function buildAsciiMask(predicate) {
+  let mask = 0n;
+  for (let code = 0; code < 128; code++) {
+    if (predicate(code)) mask |= 1n << BigInt(code);
+  }
+  return mask;
+}
+
+const DIGIT_MASK = buildAsciiMask((c) => c >= 48 && c <= 57);
+const WORD_MASK = buildAsciiMask(
+  (c) => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95,
+);
+const SPACE_MASK = buildAsciiMask(
+  (c) => c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11,
+);
+const DOT_MASK = ASCII_ALL_MASK & ~(1n << 10n) & ~(1n << 13n);
+
+function createEmptyCharSet() {
+  return { asciiMask: 0n, nonAscii: new Set(), anyNonAscii: false };
+}
+
+function createAnyCharSet() {
+  return { asciiMask: ASCII_ALL_MASK, nonAscii: new Set(), anyNonAscii: true };
+}
+
+function addCharCodeToSet(set, code, caseSensitive) {
+  if (code < 128) {
+    set.asciiMask |= 1n << BigInt(code);
+    if (!caseSensitive) {
+      if (code >= 65 && code <= 90) {
+        set.asciiMask |= 1n << BigInt(code + 32);
+      } else if (code >= 97 && code <= 122) {
+        set.asciiMask |= 1n << BigInt(code - 32);
+      }
+    }
+  } else {
+    const ch = String.fromCodePoint(code);
+    if (caseSensitive) {
+      set.nonAscii.add(ch);
+    } else {
+      set.nonAscii.add(ch.toLowerCase());
+      set.nonAscii.add(ch.toUpperCase());
+    }
+  }
+}
+
+function unionCharSets(target, source) {
+  target.asciiMask |= source.asciiMask;
+  if (source.anyNonAscii) {
+    target.anyNonAscii = true;
+  } else if (!target.anyNonAscii && source.nonAscii.size > 0) {
+    for (const ch of source.nonAscii) target.nonAscii.add(ch);
+  }
+}
+
+function charSetsOverlap(a, b) {
+  if ((a.asciiMask & b.asciiMask) !== 0n) return true;
+  if (a.anyNonAscii && b.anyNonAscii) return true;
+  if (a.anyNonAscii && b.nonAscii.size > 0) return true;
+  if (b.anyNonAscii && a.nonAscii.size > 0) return true;
+  if (a.nonAscii.size > 0 && b.nonAscii.size > 0) {
+    const [smaller, larger] = a.nonAscii.size <= b.nonAscii.size ? [a.nonAscii, b.nonAscii] : [b.nonAscii, a.nonAscii];
+    for (const ch of smaller) {
+      if (larger.has(ch)) return true;
+    }
+  }
+  return false;
+}
+
+function shorthandCharSet(ch) {
+  switch (ch) {
+    case 'd':
+      return { asciiMask: DIGIT_MASK, nonAscii: new Set(), anyNonAscii: false };
+    case 'D':
+      return { asciiMask: ASCII_ALL_MASK & ~DIGIT_MASK, nonAscii: new Set(), anyNonAscii: true };
+    case 'w':
+      return { asciiMask: WORD_MASK, nonAscii: new Set(), anyNonAscii: false };
+    case 'W':
+      return { asciiMask: ASCII_ALL_MASK & ~WORD_MASK, nonAscii: new Set(), anyNonAscii: true };
+    case 's':
+      return { asciiMask: SPACE_MASK, nonAscii: new Set(['\u00a0']), anyNonAscii: true };
+    case 'S':
+      return { asciiMask: ASCII_ALL_MASK & ~SPACE_MASK, nonAscii: new Set(), anyNonAscii: true };
+    default:
+      return null;
+  }
+}
+
+/**
+ * Static ReDoS guard for user-supplied search regular expressions.
+ * Properly skips character classes `[...]` and escapes `\x`, then rejects:
+ * - backreferences (`\1`..`\9`, `\k<...>`)
+ * - lookaround assertions (`(?=...)`, `(?!...)`, `(?<=...)`, `(?<!...)`)
+ * - nested repeating quantifiers (groups containing `+`/`*`/`{m,}` or variable `{m,n}` under an outer repeating quantifier)
+ * - overlapping alternation under repetition (e.g. `(a|a)+`, `(a|aa)+`, `(\w|\d)+`, `(a|)+`)
+ */
+export function assertSafeSearchRegex(pattern, { caseSensitive = false } = {}) {
+  if (typeof pattern !== 'string') {
+    throw new GbridgeError(400, 'gbridge/invalid_regex', 'regular expression must be a string');
+  }
+
+  let pos = 0;
+  const len = pattern.length;
+
+  function parseEscapeInClass() {
+    // Assumes pattern[pos] === '\\'
+    pos += 1;
+    if (pos >= len) return { kind: 'char', code: 92 };
+    const ch = pattern[pos];
+    pos += 1;
+    const shorthand = shorthandCharSet(ch);
+    if (shorthand) return { kind: 'set', set: shorthand };
+    if (ch === 'p' || ch === 'P') {
+      if (pattern[pos] === '{') {
+        const close = pattern.indexOf('}', pos + 1);
+        if (close !== -1) pos = close + 1;
+      }
+      return { kind: 'set', set: createAnyCharSet() };
+    }
+    if (ch === 'n') return { kind: 'char', code: 10 };
+    if (ch === 'r') return { kind: 'char', code: 13 };
+    if (ch === 't') return { kind: 'char', code: 9 };
+    if (ch === 'f') return { kind: 'char', code: 12 };
+    if (ch === 'v') return { kind: 'char', code: 11 };
+    if (ch === '0') return { kind: 'char', code: 0 };
+    if (ch === 'b') return { kind: 'char', code: 8 };
+    if (ch === 'x' && pos + 2 <= len && /^[0-9a-fA-F]{2}$/.test(pattern.slice(pos, pos + 2))) {
+      const code = parseInt(pattern.slice(pos, pos + 2), 16);
+      pos += 2;
+      return { kind: 'char', code };
+    }
+    if (ch === 'u') {
+      if (pattern[pos] === '{') {
+        const close = pattern.indexOf('}', pos + 1);
+        if (close !== -1) {
+          const hex = pattern.slice(pos + 1, close);
+          if (/^[0-9a-fA-F]+$/.test(hex)) {
+            const code = parseInt(hex, 16);
+            pos = close + 1;
+            if (code <= 0x10ffff) return { kind: 'char', code };
+          }
+        }
+      } else if (pos + 4 <= len && /^[0-9a-fA-F]{4}$/.test(pattern.slice(pos, pos + 4))) {
+        const code = parseInt(pattern.slice(pos, pos + 4), 16);
+        pos += 4;
+        return { kind: 'char', code };
+      }
+    }
+    if (ch === 'c' && pos < len && /[a-zA-Z]/.test(pattern[pos])) {
+      const code = pattern.charCodeAt(pos) % 32;
+      pos += 1;
+      return { kind: 'char', code };
+    }
+    return { kind: 'char', code: ch.codePointAt(0) };
+  }
+
+  function parseCharClass() {
+    // Assumes pattern[pos] === '['
+    pos += 1;
+    const set = createEmptyCharSet();
+    let negated = false;
+    if (pos < len && pattern[pos] === '^') {
+      negated = true;
+      pos += 1;
+    }
+    while (pos < len && pattern[pos] !== ']') {
+      let item;
+      if (pattern[pos] === '\\') {
+        item = parseEscapeInClass();
+      } else {
+        const code = pattern.codePointAt(pos);
+        pos += code > 0xffff ? 2 : 1;
+        item = { kind: 'char', code };
+      }
+
+      if (
+        item.kind === 'char' &&
+        pos + 1 < len &&
+        pattern[pos] === '-' &&
+        pattern[pos + 1] !== ']'
+      ) {
+        pos += 1; // skip '-'
+        let endItem;
+        if (pattern[pos] === '\\') {
+          endItem = parseEscapeInClass();
+        } else {
+          const code = pattern.codePointAt(pos);
+          pos += code > 0xffff ? 2 : 1;
+          endItem = { kind: 'char', code };
+        }
+        if (endItem.kind === 'char' && endItem.code >= item.code) {
+          const startCode = item.code;
+          const endCode = endItem.code;
+          if (endCode < 128) {
+            for (let c = startCode; c <= endCode; c++) {
+              addCharCodeToSet(set, c, caseSensitive);
+            }
+          } else {
+            const asciiEnd = Math.min(endCode, 127);
+            for (let c = startCode; c <= asciiEnd; c++) {
+              addCharCodeToSet(set, c, caseSensitive);
+            }
+            set.anyNonAscii = true;
+          }
+        } else if (endItem.kind === 'set') {
+          addCharCodeToSet(set, item.code, caseSensitive);
+          addCharCodeToSet(set, 45, caseSensitive);
+          unionCharSets(set, endItem.set);
+        }
+      } else if (item.kind === 'char') {
+        addCharCodeToSet(set, item.code, caseSensitive);
+      } else {
+        unionCharSets(set, item.set);
+      }
+    }
+    if (pos < len && pattern[pos] === ']') {
+      pos += 1;
+    }
+    if (negated) {
+      return {
+        kind: 'atom',
+        firstSet: {
+          asciiMask: ASCII_ALL_MASK & ~set.asciiMask,
+          nonAscii: new Set(),
+          anyNonAscii: true,
+        },
+        nullable: false,
+        isZeroWidth: false,
+        hasUnboundedQuantifier: false,
+        hasVariableRepeatQuantifier: false,
+        hasOverlappingAlt: false,
+      };
+    }
+    return {
+      kind: 'atom',
+      firstSet: set,
+      nullable: false,
+      isZeroWidth: false,
+      hasUnboundedQuantifier: false,
+      hasVariableRepeatQuantifier: false,
+      hasOverlappingAlt: false,
+    };
+  }
+
+  function parseEscapeAtom() {
+    // Assumes pattern[pos] === '\\'
+    pos += 1;
+    if (pos >= len) {
+      const set = createEmptyCharSet();
+      addCharCodeToSet(set, 92, caseSensitive);
+      return {
+        kind: 'atom',
+        firstSet: set,
+        nullable: false,
+        isZeroWidth: false,
+        hasUnboundedQuantifier: false,
+        hasVariableRepeatQuantifier: false,
+        hasOverlappingAlt: false,
+      };
+    }
+    const ch = pattern[pos];
+    if (ch >= '1' && ch <= '9') {
+      throw new GbridgeError(
+        400,
+        'gbridge/invalid_regex',
+        'unsafe regular expression: backreferences are not allowed',
+      );
+    }
+    if (ch === 'k' && pattern[pos + 1] === '<') {
+      throw new GbridgeError(
+        400,
+        'gbridge/invalid_regex',
+        'unsafe regular expression: named backreferences are not allowed',
+      );
+    }
+    if (ch === 'b' || ch === 'B') {
+      pos += 1;
+      return {
+        kind: 'atom',
+        firstSet: createEmptyCharSet(),
+        nullable: true,
+        isZeroWidth: true,
+        hasUnboundedQuantifier: false,
+        hasVariableRepeatQuantifier: false,
+        hasOverlappingAlt: false,
+      };
+    }
+    // Rewind one char and reuse escape decoding.
+    pos -= 1;
+    const item = parseEscapeInClass();
+    let firstSet;
+    if (item.kind === 'set') {
+      firstSet = item.set;
+    } else {
+      firstSet = createEmptyCharSet();
+      addCharCodeToSet(firstSet, item.code, caseSensitive);
+    }
+    return {
+      kind: 'atom',
+      firstSet,
+      nullable: false,
+      isZeroWidth: false,
+      hasUnboundedQuantifier: false,
+      hasVariableRepeatQuantifier: false,
+      hasOverlappingAlt: false,
+    };
+  }
+
+  function parseQuantifier() {
+    if (pos >= len) return null;
+    const ch = pattern[pos];
+    if (ch === '*') {
+      pos += 1;
+      if (pos < len && pattern[pos] === '?') pos += 1;
+      return { min: 0, max: Infinity };
+    }
+    if (ch === '+') {
+      pos += 1;
+      if (pos < len && pattern[pos] === '?') pos += 1;
+      return { min: 1, max: Infinity };
+    }
+    if (ch === '?') {
+      pos += 1;
+      if (pos < len && pattern[pos] === '?') pos += 1;
+      return { min: 0, max: 1 };
+    }
+    if (ch === '{') {
+      const m = /^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(pos));
+      if (m) {
+        const min = Number(m[1]);
+        const max = m[2] === undefined ? min : (m[2] === '' ? Infinity : Number(m[2]));
+        pos += m[0].length;
+        if (pos < len && pattern[pos] === '?') pos += 1;
+        return { min, max };
+      }
+    }
+    return null;
+  }
+
+  function parseGroup() {
+    // Assumes pattern[pos] === '('
+    pos += 1;
+    if (pos < len && pattern[pos] === '?') {
+      const next = pattern[pos + 1];
+      if (next === '=' || next === '!') {
+        throw new GbridgeError(
+          400,
+          'gbridge/invalid_regex',
+          'unsafe regular expression: lookaround assertions are not allowed',
+        );
+      }
+      if (next === '<') {
+        const afterLt = pattern[pos + 2];
+        if (afterLt === '=' || afterLt === '!') {
+          throw new GbridgeError(
+            400,
+            'gbridge/invalid_regex',
+            'unsafe regular expression: lookaround assertions are not allowed',
+          );
+        }
+        const closeGt = pattern.indexOf('>', pos + 2);
+        if (closeGt !== -1) {
+          pos = closeGt + 1;
+        } else {
+          pos += 2;
+        }
+      } else if (next === ':') {
+        pos += 2;
+      } else {
+        // Other group header (e.g. inline modifiers); advance past '?'
+        pos += 1;
+      }
+    }
+    const inner = parseAlternation(true);
+    if (pos < len && pattern[pos] === ')') {
+      pos += 1;
+    }
+    return inner;
+  }
+
+  function parseBranch(stopAtParen) {
+    let branchNullable = true;
+    const branchFirst = createEmptyCharSet();
+    const prefixSets = [];
+    let prefixOpen = true;
+    let hasUnboundedQuantifier = false;
+    let hasVariableRepeatQuantifier = false;
+    let hasOverlappingAlt = false;
+
+    while (pos < len) {
+      const ch = pattern[pos];
+      if (ch === '|' || (stopAtParen && ch === ')')) break;
+
+      let node;
+      if (ch === '\\') {
+        node = parseEscapeAtom();
+      } else if (ch === '[') {
+        node = parseCharClass();
+      } else if (ch === '(') {
+        node = parseGroup();
+      } else if (ch === '.') {
+        pos += 1;
+        node = {
+          kind: 'atom',
+          firstSet: { asciiMask: DOT_MASK, nonAscii: new Set(), anyNonAscii: true },
+          nullable: false,
+          isZeroWidth: false,
+          hasUnboundedQuantifier: false,
+          hasVariableRepeatQuantifier: false,
+          hasOverlappingAlt: false,
+        };
+      } else if (ch === '^' || ch === '$') {
+        pos += 1;
+        node = {
+          kind: 'atom',
+          firstSet: createEmptyCharSet(),
+          nullable: true,
+          isZeroWidth: true,
+          hasUnboundedQuantifier: false,
+          hasVariableRepeatQuantifier: false,
+          hasOverlappingAlt: false,
+        };
+      } else {
+        const code = pattern.codePointAt(pos);
+        pos += code > 0xffff ? 2 : 1;
+        const set = createEmptyCharSet();
+        addCharCodeToSet(set, code, caseSensitive);
+        node = {
+          kind: 'atom',
+          firstSet: set,
+          nullable: false,
+          isZeroWidth: false,
+          hasUnboundedQuantifier: false,
+          hasVariableRepeatQuantifier: false,
+          hasOverlappingAlt: false,
+        };
+      }
+
+      const quant = parseQuantifier();
+      if (quant) {
+        const isUnbounded = quant.max === Infinity;
+        const isRepeating = quant.max > 1;
+        const isVariableRepeat = !isUnbounded && quant.max > 1 && quant.max > quant.min;
+
+        if (node.kind === 'group' && isRepeating) {
+          if (node.hasUnboundedQuantifier) {
+            throw new GbridgeError(
+              400,
+              'gbridge/invalid_regex',
+              'unsafe regular expression: nested repeating quantifiers are not allowed',
+            );
+          }
+          if (node.hasVariableRepeatQuantifier && (isUnbounded || quant.max > 4)) {
+            throw new GbridgeError(
+              400,
+              'gbridge/invalid_regex',
+              'unsafe regular expression: nested repeating quantifiers are not allowed',
+            );
+          }
+          if (node.hasOverlappingAlt) {
+            throw new GbridgeError(
+              400,
+              'gbridge/invalid_regex',
+              'unsafe regular expression: overlapping alternation with repetition is not allowed',
+            );
+          }
+        }
+
+        if (isUnbounded) hasUnboundedQuantifier = true;
+        if (isVariableRepeat) hasVariableRepeatQuantifier = true;
+      }
+
+      if (node.hasUnboundedQuantifier) hasUnboundedQuantifier = true;
+      if (node.hasVariableRepeatQuantifier) hasVariableRepeatQuantifier = true;
+      if (node.hasOverlappingAlt) hasOverlappingAlt = true;
+
+      if (prefixOpen && !node.isZeroWidth) {
+        const isSingleFixedAtom =
+          node.kind === 'atom' && (!quant || (quant.min === 1 && quant.max === 1));
+        if (isSingleFixedAtom) {
+          prefixSets.push(node.firstSet);
+        } else {
+          prefixOpen = false;
+        }
+      }
+
+      if (branchNullable) {
+        if (!node.isZeroWidth) {
+          unionCharSets(branchFirst, node.firstSet);
+        }
+        const termNullable = node.nullable || (quant !== null && quant.min === 0);
+        if (!termNullable) {
+          branchNullable = false;
+        }
+      }
+    }
+
+    return {
+      firstSet: branchFirst,
+      prefixSets: prefixSets.length > 0 ? prefixSets : [branchFirst],
+      nullable: branchNullable,
+      hasUnboundedQuantifier,
+      hasVariableRepeatQuantifier,
+      hasOverlappingAlt,
+    };
+  }
+
+  function branchesOverlap(a, b) {
+    if (a.nullable || b.nullable) return true;
+    const minLen = Math.min(a.prefixSets.length, b.prefixSets.length);
+    if (minLen === 0) return true;
+    for (let k = 0; k < minLen; k++) {
+      if (!charSetsOverlap(a.prefixSets[k], b.prefixSets[k])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function parseAlternation(stopAtParen) {
+    const branches = [parseBranch(stopAtParen)];
+    while (pos < len && pattern[pos] === '|') {
+      pos += 1;
+      branches.push(parseBranch(stopAtParen));
+    }
+
+    const firstSet = createEmptyCharSet();
+    let nullable = false;
+    let hasUnboundedQuantifier = false;
+    let hasVariableRepeatQuantifier = false;
+    let hasOverlappingAlt = false;
+
+    for (const b of branches) {
+      unionCharSets(firstSet, b.firstSet);
+      if (b.nullable) nullable = true;
+      if (b.hasUnboundedQuantifier) hasUnboundedQuantifier = true;
+      if (b.hasVariableRepeatQuantifier) hasVariableRepeatQuantifier = true;
+      if (b.hasOverlappingAlt) hasOverlappingAlt = true;
+    }
+
+    if (branches.length > 1 && !hasOverlappingAlt) {
+      if (nullable) {
+        hasOverlappingAlt = true;
+      } else {
+        for (let i = 0; i < branches.length && !hasOverlappingAlt; i++) {
+          for (let j = i + 1; j < branches.length; j++) {
+            if (branchesOverlap(branches[i], branches[j])) {
+              hasOverlappingAlt = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    return {
+      kind: 'group',
+      branches,
+      firstSet,
+      nullable,
+      isZeroWidth: false,
+      hasUnboundedQuantifier,
+      hasVariableRepeatQuantifier,
+      hasOverlappingAlt,
+    };
+  }
+
+  parseAlternation(false);
+}
+
 function compileSearchRegExp(query, { regex, caseSensitive }) {
   const flags = caseSensitive ? 'g' : 'gi';
   if (!regex) {
@@ -193,6 +765,7 @@ function compileSearchRegExp(query, { regex, caseSensitive }) {
       `regular expression exceeds maximum length of ${MAX_REGEX_LENGTH}`,
     );
   }
+  assertSafeSearchRegex(query, { caseSensitive });
   try {
     return new RegExp(query, flags);
   } catch (err) {
@@ -238,94 +811,323 @@ export function validateGlobs(rawGlob) {
   return normalized;
 }
 
-function globBodyToRegExp(pattern) {
-  // Collapse consecutive wildcards to avoid exponential backtracking.
+const GLOB_OP_MATCH = 0;
+const GLOB_OP_EPS = 1;
+const GLOB_OP_CHAR = 2;
+const GLOB_OP_ANY_NO_SLASH = 3;
+const GLOB_OP_ANY = 4;
+const GLOB_OP_CLASS = 5;
+const MAX_GLOB_BRACE_DEPTH = 8;
+
+function compileGlobCharClass(cls) {
+  let idx = 0;
+  let negated = false;
+  if (cls[0] === '!' || cls[0] === '^') {
+    negated = true;
+    idx = 1;
+  }
+  if (idx >= cls.length) {
+    throw new GbridgeError(400, 'gbridge/invalid_glob', 'empty character class in glob pattern');
+  }
+  const singles = new Set();
+  const ranges = [];
+  while (idx < cls.length) {
+    const startCode = cls.charCodeAt(idx);
+    if (idx + 2 < cls.length && cls[idx + 1] === '-') {
+      const endCode = cls.charCodeAt(idx + 2);
+      if (startCode > endCode) {
+        throw new GbridgeError(400, 'gbridge/invalid_glob', 'invalid character range in glob pattern');
+      }
+      ranges.push([startCode, endCode]);
+      idx += 3;
+    } else {
+      singles.add(startCode);
+      idx += 1;
+    }
+  }
+  return (ch) => {
+    // Strictly forbid [...] character classes from matching path separator '/'.
+    if (ch === '/') return false;
+    const code = ch.charCodeAt(0);
+    let hit = singles.has(code);
+    if (!hit) {
+      for (let r = 0; r < ranges.length; r++) {
+        if (code >= ranges[r][0] && code <= ranges[r][1]) {
+          hit = true;
+          break;
+        }
+      }
+    }
+    return negated ? !hit : hit;
+  };
+}
+
+function findMatchingBraceClose(str, openIdx) {
+  let depth = 0;
+  let inClass = false;
+  for (let i = openIdx; i < str.length; i++) {
+    const ch = str[i];
+    if (inClass) {
+      if (ch === ']') inClass = false;
+      continue;
+    }
+    if (ch === '[') {
+      inClass = true;
+      continue;
+    }
+    if (ch === '{') {
+      depth += 1;
+      if (depth > MAX_GLOB_BRACE_DEPTH) return -1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function splitTopLevelBraceAlts(inner) {
+  const alts = [];
+  let depth = 0;
+  let inClass = false;
+  let start = 0;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (inClass) {
+      if (ch === ']') inClass = false;
+      continue;
+    }
+    if (ch === '[') {
+      inClass = true;
+      continue;
+    }
+    if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+    } else if (ch === ',' && depth === 0) {
+      alts.push(inner.slice(start, i));
+      start = i + 1;
+    }
+  }
+  alts.push(inner.slice(start));
+  return alts;
+}
+
+/**
+ * Compiles a single glob pattern body into a Thompson NFA state machine.
+ * Runs in strictly O(N * M) time (linear in path length N, linear in pattern
+ * length M) with zero backtracking.
+ */
+function compileGlobBodyNfa(pattern) {
   const collapsed = pattern.replace(/\*{3,}/g, '**');
   const hasSlash = collapsed.includes('/');
   const clean = collapsed.replace(/^\.\//, '');
 
-  let out = '';
-  let i = 0;
-  while (i < clean.length) {
-    const ch = clean[i];
-    if (ch === '*') {
-      if (clean[i + 1] === '*') {
-        // Consume '**' and optional trailing '/'
-        if (clean[i + 2] === '/') {
-          out += '(?:.*/)?';
-          i += 3;
+  const states = [];
+  const addStateNode = (type, out1 = -1, out2 = -1, ch = '', test = null) => {
+    const id = states.length;
+    states.push({ type, out1, out2, ch, test });
+    return id;
+  };
+
+  function buildSegment(seg, braceDepth) {
+    const start = addStateNode(GLOB_OP_EPS);
+    let tail = start;
+
+    const appendFrag = (fragStart, fragEnd) => {
+      states[tail].out1 = fragStart;
+      tail = fragEnd;
+    };
+
+    let i = 0;
+    while (i < seg.length) {
+      const ch = seg[i];
+      if (ch === '*') {
+        if (seg[i + 1] === '*') {
+          if (seg[i + 2] === '/') {
+            // '**/' matches either empty string or any prefix ending with '/'
+            const split = addStateNode(GLOB_OP_EPS);
+            const loop = addStateNode(GLOB_OP_EPS);
+            const any = addStateNode(GLOB_OP_ANY, loop);
+            const slash = addStateNode(GLOB_OP_CHAR, -1, -1, '/');
+            const end = addStateNode(GLOB_OP_EPS);
+            states[loop].out1 = any;
+            states[loop].out2 = slash;
+            states[slash].out1 = end;
+            states[split].out1 = loop;
+            states[split].out2 = end;
+            appendFrag(split, end);
+            i += 3;
+          } else {
+            // '**' matches zero or more of any char including '/'
+            const loop = addStateNode(GLOB_OP_EPS);
+            const any = addStateNode(GLOB_OP_ANY, loop);
+            const end = addStateNode(GLOB_OP_EPS);
+            states[loop].out1 = any;
+            states[loop].out2 = end;
+            appendFrag(loop, end);
+            i += 2;
+          }
         } else {
-          out += '.*';
-          i += 2;
+          // '*' matches zero or more non-slash chars
+          const loop = addStateNode(GLOB_OP_EPS);
+          const anyNonSlash = addStateNode(GLOB_OP_ANY_NO_SLASH, loop);
+          const end = addStateNode(GLOB_OP_EPS);
+          states[loop].out1 = anyNonSlash;
+          states[loop].out2 = end;
+          appendFrag(loop, end);
+          i += 1;
         }
-      } else {
-        out += '[^/]*';
+        continue;
+      }
+
+      if (ch === '?') {
+        const node = addStateNode(GLOB_OP_ANY_NO_SLASH);
+        const end = addStateNode(GLOB_OP_EPS);
+        states[node].out1 = end;
+        appendFrag(node, end);
         i += 1;
+        continue;
       }
-      continue;
-    }
-    if (ch === '?') {
-      out += '[^/]';
+
+      if (ch === '{' && braceDepth < MAX_GLOB_BRACE_DEPTH) {
+        const close = findMatchingBraceClose(seg, i);
+        if (close > i + 1) {
+          const alts = splitTopLevelBraceAlts(seg.slice(i + 1, close));
+          const end = addStateNode(GLOB_OP_EPS);
+          let branchHead = -1;
+          for (let a = alts.length - 1; a >= 0; a--) {
+            const frag = buildSegment(alts[a], braceDepth + 1);
+            states[frag.end].out1 = end;
+            if (branchHead === -1) {
+              branchHead = frag.start;
+            } else {
+              branchHead = addStateNode(GLOB_OP_EPS, frag.start, branchHead);
+            }
+          }
+          appendFrag(branchHead, end);
+          i = close + 1;
+          continue;
+        }
+      }
+
+      if (ch === '[') {
+        const close = seg.indexOf(']', i + 1);
+        if (close > i + 1) {
+          const cls = seg.slice(i + 1, close);
+          const test = compileGlobCharClass(cls);
+          const node = addStateNode(GLOB_OP_CLASS, -1, -1, '', test);
+          const end = addStateNode(GLOB_OP_EPS);
+          states[node].out1 = end;
+          appendFrag(node, end);
+          i = close + 1;
+          continue;
+        }
+      }
+
+      const node = addStateNode(GLOB_OP_CHAR, -1, -1, ch);
+      const end = addStateNode(GLOB_OP_EPS);
+      states[node].out1 = end;
+      appendFrag(node, end);
       i += 1;
-      continue;
     }
-    if (ch === '{') {
-      const close = clean.indexOf('}', i + 1);
-      if (close > i + 1 && !clean.slice(i + 1, close).includes('{')) {
-        const alts = clean
-          .slice(i + 1, close)
-          .split(',')
-          .map((part) => escapeRegExp(part))
-          .join('|');
-        out += `(?:${alts})`;
-        i = close + 1;
-        continue;
-      }
-    }
-    if (ch === '[') {
-      const close = clean.indexOf(']', i + 1);
-      if (close > i + 1) {
-        let cls = clean.slice(i + 1, close);
-        if (cls.startsWith('!')) cls = `^${cls.slice(1)}`;
-        // Disallow path separator inside char class for safety.
-        out += `[${cls.replace(/\\/g, '\\\\')}]`;
-        i = close + 1;
-        continue;
-      }
-    }
-    out += escapeRegExp(ch);
-    i += 1;
+
+    return { start, end: tail };
   }
 
-  try {
-    return {
-      matchBasename: !hasSlash,
-      regex: new RegExp(`^${out}$`),
-    };
-  } catch (err) {
-    throw new GbridgeError(400, 'gbridge/invalid_glob', `invalid glob pattern: ${err?.message || 'syntax error'}`);
-  }
+  const root = buildSegment(clean, 0);
+  const acceptState = addStateNode(GLOB_OP_MATCH);
+  states[root.end].out1 = acceptState;
+
+  const numStates = states.length;
+  const seen = new Int32Array(numStates);
+  let gen = 0;
+  let current = [];
+  let next = [];
+  const stack = [];
+
+  const nextGen = () => {
+    gen += 1;
+    if (gen >= 0x7fffffff) {
+      seen.fill(0);
+      gen = 1;
+    }
+  };
+
+  const addEpsilonClosure = (list, stateId) => {
+    stack.push(stateId);
+    while (stack.length > 0) {
+      const id = stack.pop();
+      if (id === -1 || seen[id] === gen) continue;
+      seen[id] = gen;
+      const st = states[id];
+      if (st.type === GLOB_OP_EPS) {
+        if (st.out2 !== -1) stack.push(st.out2);
+        if (st.out1 !== -1) stack.push(st.out1);
+      } else {
+        list.push(id);
+      }
+    }
+  };
+
+  const test = (input) => {
+    nextGen();
+    current.length = 0;
+    addEpsilonClosure(current, root.start);
+
+    for (let i = 0; i < input.length; i++) {
+      if (current.length === 0) return false;
+      const ch = input[i];
+      nextGen();
+      next.length = 0;
+      for (let j = 0; j < current.length; j++) {
+        const st = states[current[j]];
+        if (
+          (st.type === GLOB_OP_CHAR && st.ch === ch) ||
+          st.type === GLOB_OP_ANY ||
+          (st.type === GLOB_OP_ANY_NO_SLASH && ch !== '/') ||
+          (st.type === GLOB_OP_CLASS && ch !== '/' && st.test(ch))
+        ) {
+          addEpsilonClosure(next, st.out1);
+        }
+      }
+      const tmp = current;
+      current = next;
+      next = tmp;
+    }
+
+    for (let j = 0; j < current.length; j++) {
+      if (states[current[j]].type === GLOB_OP_MATCH) return true;
+    }
+    return false;
+  };
+
+  return {
+    matchBasename: !hasSlash,
+    test,
+  };
 }
 
-function compileGlobMatcher(globs) {
+export function compileGlobMatcher(globs) {
   if (!globs || globs.length === 0) return () => true;
   const rules = globs.map((g) => {
     const negated = g.startsWith('!');
     const body = negated ? g.slice(1) : g;
-    const { matchBasename, regex } = globBodyToRegExp(body);
-    return { negated, matchBasename, regex };
+    const { matchBasename, test } = compileGlobBodyNfa(body);
+    return { negated, matchBasename, test };
   });
   const hasPositive = rules.some((r) => !r.negated);
   return (relPosixPath, fileBaseName, relFromTargetPosix = null) => {
     let included = !hasPositive;
     for (const rule of rules) {
       if (rule.matchBasename) {
-        if (rule.regex.test(fileBaseName)) {
+        if (rule.test(fileBaseName)) {
           included = !rule.negated;
         }
       } else if (
-        rule.regex.test(relPosixPath) ||
-        (relFromTargetPosix && relFromTargetPosix !== relPosixPath && rule.regex.test(relFromTargetPosix))
+        rule.test(relPosixPath) ||
+        (relFromTargetPosix && relFromTargetPosix !== relPosixPath && rule.test(relFromTargetPosix))
       ) {
         included = !rule.negated;
       }

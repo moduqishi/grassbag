@@ -30,6 +30,9 @@ import {
 export const IOS_ISH_DISABLED_MESSAGE =
   '当前版本为轻量化模式（已默认关闭 iSH），如需终端命令请连接远程主机';
 
+export const MAX_STDIN_BYTES = 16 * 1024 * 1024;
+export const MAX_NDJSON_LINE_BYTES = 2 * 1024 * 1024;
+
 export function isIshDisabled(env = process.env) {
   return (
     env?.GRASSBAG_IOS_ISH_AVAILABLE === '0' ||
@@ -89,18 +92,74 @@ function createOutputSink(mode, inheritStream) {
   return { collector, write: (b) => collector.push(b), end() {} };
 }
 
-function collectStdin(mode) {
+function collectStdin(mode, { signal, maxBytes = MAX_STDIN_BYTES } = {}) {
+  const limit = Math.max(0, Number.isFinite(maxBytes) ? maxBytes : MAX_STDIN_BYTES);
   if (!mode || mode === 'ignore') return { stream: undefined, textPromise: Promise.resolve(Buffer.alloc(0)) };
   if (typeof mode === 'object' && mode.data !== undefined) {
     const buf = Buffer.isBuffer(mode.data) ? mode.data : Buffer.from(String(mode.data), 'utf8');
+    if (buf.length > limit) {
+      return {
+        stream: undefined,
+        textPromise: Promise.reject(new RangeError(`stdin exceeded maximum size of ${limit} bytes`)),
+      };
+    }
     return { stream: undefined, textPromise: Promise.resolve(buf) };
   }
   const stream = new PassThrough();
   const parts = [];
-  stream.on('data', (c) => parts.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-  const textPromise = new Promise((resolve) => {
-    stream.once('end', () => resolve(Buffer.concat(parts)));
-    stream.once('error', () => resolve(Buffer.concat(parts)));
+  let totalBytes = 0;
+  let settled = false;
+
+  const textPromise = new Promise((resolve, reject) => {
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const settleResolve = (buf) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(buf);
+    };
+    const settleReject = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    const onAbort = () => {
+      parts.length = 0;
+      settleResolve(Buffer.alloc(0));
+      if (!stream.destroyed) {
+        stream.destroy();
+      }
+    };
+
+    // Keep an error listener attached so writes after destroy() never raise unhandled 'error' events.
+    stream.on('error', () => settleResolve(Buffer.concat(parts)));
+
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    stream.on('data', (c) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+      totalBytes += buf.length;
+      if (totalBytes > limit) {
+        parts.length = 0;
+        settleReject(new RangeError(`stdin exceeded maximum size of ${limit} bytes`));
+        if (!stream.destroyed) {
+          stream.destroy();
+        }
+        return;
+      }
+      parts.push(buf);
+    });
+    stream.once('end', () => settleResolve(Buffer.concat(parts)));
+    stream.once('close', () => settleResolve(Buffer.concat(parts)));
   });
   return { stream, textPromise };
 }
@@ -166,23 +225,37 @@ export class GrassBagIosIshSubprocessRuntime extends SubprocessRuntime {
     // the Alpine wrapper handles `/bin/bash` if installed or falls back to BusyBox `/bin/sh`!
     const argv = [...rawArgv];
     const env = { ...scrubbedParentEnv(), ...(spec.env || {}) };
-    const stdin = collectStdin(spec.stdio?.stdin ?? 'ignore');
-    const out = createOutputSink(spec.stdio?.stdout ?? { maxBytes: 256 * 1024 }, process.stdout);
-    const err = createOutputSink(spec.stdio?.stderr ?? { maxBytes: 256 * 1024 }, process.stderr);
-
     const abort = new AbortController();
     const onParentAbort = () => abort.abort();
     spec.signal?.addEventListener('abort', onParentAbort, { once: true });
 
+    const stdin = collectStdin(spec.stdio?.stdin ?? 'ignore', {
+      signal: abort.signal,
+      maxBytes: MAX_STDIN_BYTES,
+    });
+    const out = createOutputSink(spec.stdio?.stdout ?? { maxBytes: 256 * 1024 }, process.stdout);
+    const err = createOutputSink(spec.stdio?.stderr ?? { maxBytes: 256 * 1024 }, process.stderr);
+
     let remoteHandle = null;
+    let killSignal = null;
     const startedAt = Date.now();
 
     const done = (async () => {
       let releaseSlot = null;
       try {
-        const stdinBuf = await stdin.textPromise;
+        let stdinBuf;
+        try {
+          stdinBuf = await stdin.textPromise;
+        } catch (stdinErr) {
+          const msg =
+            stdinErr instanceof Error && stdinErr.message
+              ? stdinErr.message
+              : 'stdin stream error';
+          err.write(Buffer.from(`${msg}\n`, 'utf8'));
+          return { exitCode: 1, signal: null };
+        }
         if (abort.signal.aborted) {
-          return { exitCode: null, signal: 'SIGTERM' };
+          return { exitCode: null, signal: killSignal || 'SIGTERM' };
         }
         if (isNativeRgCommand(argv[0])) {
           const child = createNativeRgChildProcess(argv.slice(1).map(String), {
@@ -230,10 +303,10 @@ export class GrassBagIosIshSubprocessRuntime extends SubprocessRuntime {
         try {
           releaseSlot = await acquireIshSlot(abort.signal);
         } catch {
-          return { exitCode: null, signal: 'SIGTERM' };
+          return { exitCode: null, signal: killSignal || 'SIGTERM' };
         }
         if (abort.signal.aborted) {
-          return { exitCode: null, signal: 'SIGTERM' };
+          return { exitCode: null, signal: killSignal || 'SIGTERM' };
         }
         try {
           remoteHandle = spawnIshCommand({
@@ -271,10 +344,12 @@ export class GrassBagIosIshSubprocessRuntime extends SubprocessRuntime {
       readStderr: err.collector ? (offset = 0) => err.collector.readFrom(offset) : undefined,
       done,
       kill(sig = 'SIGTERM') {
+        killSignal = sig;
         if (remoteHandle) remoteHandle.kill(sig);
         abort.abort();
       },
       async terminate() {
+        killSignal = 'SIGTERM';
         if (remoteHandle) remoteHandle.kill('SIGTERM');
         abort.abort();
         await done;
@@ -299,20 +374,39 @@ export class GrassBagIosIshSubprocessRuntime extends SubprocessRuntime {
 
     let closed = false;
     let revision = 0;
+    let req = null;
+    let resStream = null;
     let resolveDone;
     const done = new Promise((r) => {
       resolveDone = r;
     });
 
+    const ishDisabled = isIshDisabled(process.env);
+
+    const onAbort = () => {
+      if (!closed && !ishDisabled) {
+        postNativeJson('/v1/ish/pty-close', { tabId }, 3_000).catch(() => {});
+      }
+      finish({ exitCode: null, signal: 'SIGHUP' });
+    };
+
     const finish = (outcome) => {
       if (closed) return;
       closed = true;
+      spec.signal?.removeEventListener('abort', onAbort);
+      if (resStream && !resStream.destroyed) {
+        resStream.destroy();
+      }
+      if (req && !req.destroyed) {
+        req.destroy();
+      }
       output.end();
       resolveDone(outcome);
     };
 
-    const ishDisabled = isIshDisabled(process.env);
-    if (ishDisabled) {
+    if (spec.signal?.aborted) {
+      finish({ exitCode: null, signal: 'SIGHUP' });
+    } else if (ishDisabled) {
       output.write(`${IOS_ISH_DISABLED_MESSAGE}\r\n`);
       finish({ exitCode: 127, signal: null });
     } else if (port && token) {
@@ -320,7 +414,7 @@ export class GrassBagIosIshSubprocessRuntime extends SubprocessRuntime {
         JSON.stringify({ tabId, cwd: guestCwd, cols, rows, env: guestEnv }),
         'utf8',
       );
-      const req = http.request(
+      req = http.request(
         {
           host: '127.0.0.1',
           port,
@@ -333,14 +427,33 @@ export class GrassBagIosIshSubprocessRuntime extends SubprocessRuntime {
           },
         },
         (res) => {
+          resStream = res;
+          if (closed) {
+            res.destroy();
+            return;
+          }
+          const statusCode = res.statusCode ?? 0;
+          if (statusCode < 200 || statusCode >= 300) {
+            output.write(`iSH terminal stream HTTP error: ${statusCode}\r\n`);
+            finish({ exitCode: 1, signal: null });
+            return;
+          }
           let buf = '';
           res.setEncoding('utf8');
           res.on('data', (chunk) => {
+            if (closed) return;
             buf += chunk;
             let idx;
             while ((idx = buf.indexOf('\n')) >= 0) {
-              const line = buf.slice(0, idx).trim();
+              const rawLine = buf.slice(0, idx);
               buf = buf.slice(idx + 1);
+              if (Buffer.byteLength(rawLine, 'utf8') > MAX_NDJSON_LINE_BYTES) {
+                buf = '';
+                output.write(`iSH terminal stream NDJSON line buffer exceeded ${MAX_NDJSON_LINE_BYTES} bytes\r\n`);
+                finish({ exitCode: 1, signal: null });
+                return;
+              }
+              const line = rawLine.trim();
               if (!line) continue;
               try {
                 const evt = JSON.parse(line);
@@ -358,6 +471,12 @@ export class GrassBagIosIshSubprocessRuntime extends SubprocessRuntime {
                   finish({ exitCode: evt.exitCode ?? 0, signal: null });
                 }
               } catch {}
+              if (closed) return;
+            }
+            if (!closed && Buffer.byteLength(buf, 'utf8') > MAX_NDJSON_LINE_BYTES) {
+              buf = '';
+              output.write(`iSH terminal stream NDJSON line buffer exceeded ${MAX_NDJSON_LINE_BYTES} bytes\r\n`);
+              finish({ exitCode: 1, signal: null });
             }
           });
           res.on('end', () => finish({ exitCode: 0, signal: null }));
@@ -365,6 +484,7 @@ export class GrassBagIosIshSubprocessRuntime extends SubprocessRuntime {
         },
       );
       req.on('error', (err) => {
+        if (closed) return;
         output.write(`iSH terminal stream error: ${err.message}\r\n`);
         finish({ exitCode: 1, signal: null });
       });
@@ -374,16 +494,9 @@ export class GrassBagIosIshSubprocessRuntime extends SubprocessRuntime {
       finish({ exitCode: 127, signal: null });
     }
 
-    spec.signal?.addEventListener(
-      'abort',
-      () => {
-        if (!closed && !ishDisabled) {
-          postNativeJson('/v1/ish/pty-close', { tabId }, 3_000).catch(() => {});
-        }
-        finish({ exitCode: null, signal: 'SIGHUP' });
-      },
-      { once: true },
-    );
+    if (!closed) {
+      spec.signal?.addEventListener('abort', onAbort, { once: true });
+    }
 
     const handle = {
       pid: 1,

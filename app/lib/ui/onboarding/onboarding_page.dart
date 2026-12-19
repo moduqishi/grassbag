@@ -1469,44 +1469,77 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
               const SizedBox(height: 6),
               // Celebration Emblem
               Center(
-                child: CustomPaint(
-                  foregroundPainter: tier == GrassBagGlassTier.solid
-                      ? null
-                      : GrassBagFresnelRimPainter(
-                          isDark: t.isDark,
-                          isCircle: true,
-                          tinted: true,
-                          accent: allReady ? t.ok : t.primaryHi,
-                          frosted: tier == GrassBagGlassTier.frosted,
-                          strokeWidth: 1.0,
-                        ),
-                  child: Container(
-                    width: 78,
-                    height: 78,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      gradient: LinearGradient(
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                        colors: allReady
-                            ? [t.ok, t.primary]
-                            : [t.primaryHi, t.primary],
+                child: Builder(
+                  builder: (context) {
+                    final isSolid = tier == GrassBagGlassTier.solid;
+                    final emblemAccent = allReady ? t.ok : t.primary;
+                    final emblemFill = isSolid
+                        ? (allReady ? t.okSoft : t.primarySoft)
+                        : null;
+                    final emblemGradient = isSolid
+                        ? null
+                        : LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            colors: t.isDark
+                                ? [
+                                    emblemAccent.withValues(alpha: 0.24),
+                                    emblemAccent.withValues(alpha: 0.12),
+                                  ]
+                                : [
+                                    emblemAccent.withValues(alpha: 0.20),
+                                    emblemAccent.withValues(alpha: 0.09),
+                                  ],
+                          );
+                    final emblemFg = t.isDark
+                        ? Color.lerp(emblemAccent, Colors.white, 0.14)!
+                        : emblemAccent;
+                    final circle = Container(
+                      width: 78,
+                      height: 78,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: emblemFill,
+                        gradient: emblemGradient,
+                        border: isSolid
+                            ? Border.all(
+                                color: emblemAccent.withValues(alpha: 0.28),
+                                width: 0.75,
+                              )
+                            : null,
+                        boxShadow: isSolid
+                            ? null
+                            : [
+                                BoxShadow(
+                                  color: Colors.black
+                                      .withValues(alpha: t.isDark ? 0.16 : 0.05),
+                                  blurRadius: 10,
+                                  offset: const Offset(0, 2),
+                                ),
+                              ],
                       ),
-                      boxShadow: [
-                        BoxShadow(
-                          color: (allReady ? t.ok : t.primary)
-                              .withValues(alpha: t.isDark ? 0.34 : 0.24),
-                          blurRadius: 24,
-                          offset: const Offset(0, 8),
-                        ),
-                      ],
-                    ),
-                    child: Icon(
-                      allReady ? CupertinoIcons.checkmark_alt : CupertinoIcons.sparkles,
-                      size: 36,
-                      color: t.onPrimary,
-                    ),
-                  ),
+                      child: Icon(
+                        allReady
+                            ? CupertinoIcons.checkmark_alt
+                            : CupertinoIcons.sparkles,
+                        size: 36,
+                        color: emblemFg,
+                      ),
+                    );
+                    if (isSolid) return circle;
+                    return CustomPaint(
+                      foregroundPainter: GrassBagFresnelRimPainter(
+                        isDark: t.isDark,
+                        isCircle: true,
+                        tinted: true,
+                        accent: emblemAccent,
+                        frosted: tier == GrassBagGlassTier.frosted,
+                        paintTopSheen: false,
+                        strokeWidth: 0.5,
+                      ),
+                      child: circle,
+                    );
+                  },
                 ),
               ),
               const SizedBox(height: 16),
@@ -1875,26 +1908,64 @@ class _OnboardingHeroAppIcon extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final isDark = t.isDark;
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
     const double iconBox = 96;
     const double cornerRadius = 26;
 
     final tileGradient = LinearGradient(
-      begin: const Alignment(-0.75, -0.9),
-      end: const Alignment(0.75, 0.9),
+      begin: Alignment.topCenter,
+      end: Alignment.bottomCenter,
       colors: isDark
           ? [
-              Color.lerp(t.cardSolid, t.primary, 0.24)!,
-              Color.lerp(t.bgSolid, Colors.black, 0.12)!,
+              Color.lerp(t.cardSolid, Colors.white, 0.08)!
+                  .withValues(alpha: isSolid ? 1.0 : 0.88),
+              t.cardSolid.withValues(alpha: isSolid ? 1.0 : 0.74),
             ]
           : [
-              const Color(0xFFFFFFFF),
-              Color.lerp(const Color(0xFFF3F8FD), t.primary, 0.08)!,
+              Colors.white.withValues(alpha: isSolid ? 1.0 : 0.96),
+              const Color(0xFFF5F8FC).withValues(alpha: isSolid ? 1.0 : 0.86),
             ],
     );
 
-    final rimColor = isDark
-        ? Colors.white.withValues(alpha: 0.22)
-        : Colors.white.withValues(alpha: 0.96);
+    final innerTile = ClipRSuperellipse(
+      borderRadius: BorderRadius.circular(cornerRadius),
+      child: DecoratedBox(
+        decoration: BoxDecoration(gradient: tileGradient),
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            // Subtle centered top glass specular sheen inside the squircle
+            Positioned(
+              top: -28,
+              left: -18,
+              right: -18,
+              height: 60,
+              child: IgnorePointer(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: RadialGradient(
+                      center: const Alignment(0.0, -0.7),
+                      radius: 0.95,
+                      colors: [
+                        Colors.white.withValues(alpha: isDark ? 0.10 : 0.56),
+                        Colors.white.withValues(alpha: 0.0),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            // Crisp vector GrassBag emblem rendered immediately (never blank at frame 0)
+            const GrassBagAnimatedLogo(
+              size: 78,
+              autoPlay: false,
+              ambientFloat: false,
+            ),
+          ],
+        ),
+      ),
+    );
 
     return SizedBox(
       width: 148,
@@ -1902,7 +1973,7 @@ class _OnboardingHeroAppIcon extends StatelessWidget {
       child: Stack(
         alignment: Alignment.center,
         children: [
-          // Soft restrained radial ambient glow behind the squircle
+          // Whisper-soft ambient lift behind the squircle
           Positioned.fill(
             child: IgnorePointer(
               child: DecoratedBox(
@@ -1910,8 +1981,8 @@ class _OnboardingHeroAppIcon extends StatelessWidget {
                   shape: BoxShape.circle,
                   gradient: RadialGradient(
                     colors: [
-                      t.primaryHi.withValues(alpha: isDark ? 0.30 : 0.22),
-                      t.primary.withValues(alpha: isDark ? 0.11 : 0.08),
+                      t.primaryHi.withValues(alpha: isDark ? 0.10 : 0.08),
+                      t.primary.withValues(alpha: isDark ? 0.04 : 0.03),
                       t.primary.withValues(alpha: 0.0),
                     ],
                     stops: const [0.0, 0.54, 1.0],
@@ -1920,78 +1991,40 @@ class _OnboardingHeroAppIcon extends StatelessWidget {
               ),
             ),
           ),
-          // Smooth Gaussian elevation shadow (clean soft diffusion with zero hard lip)
+          // Restrained neutral contact micro-shadow + 0.5px 135° Fresnel glass rim
           Container(
             width: iconBox,
             height: iconBox,
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(cornerRadius),
-              boxShadow: [
-                BoxShadow(
-                  color: t.primary.withValues(alpha: isDark ? 0.26 : 0.18),
-                  blurRadius: 28,
-                  spreadRadius: -4,
-                  offset: const Offset(0, 10),
-                ),
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: isDark ? 0.38 : 0.08),
-                  blurRadius: 14,
-                  spreadRadius: -2,
-                  offset: const Offset(0, 5),
-                ),
-              ],
-            ),
-            child: ClipRSuperellipse(
-              borderRadius: BorderRadius.circular(cornerRadius),
-              child: DecoratedBox(
-                decoration: BoxDecoration(gradient: tileGradient),
-                child: Stack(
-                  alignment: Alignment.center,
-                  children: [
-                    // Subtle top-left glass specular sheen inside the squircle
-                    Positioned(
-                      top: -28,
-                      left: -18,
-                      right: -18,
-                      height: 64,
-                      child: IgnorePointer(
-                        child: DecoratedBox(
-                          decoration: BoxDecoration(
-                            gradient: RadialGradient(
-                              center: const Alignment(-0.2, -0.3),
-                              radius: 0.95,
-                              colors: [
-                                Colors.white.withValues(alpha: isDark ? 0.18 : 0.76),
-                                Colors.white.withValues(alpha: 0.0),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    // Crisp vector GrassBag emblem rendered immediately (never blank at frame 0)
-                    const GrassBagAnimatedLogo(
-                      size: 78,
-                      autoPlay: false,
-                      ambientFloat: false,
-                    ),
-                    // Fine outer glass highlight rim
-                    Positioned.fill(
-                      child: IgnorePointer(
-                        child: DecoratedBox(
-                          decoration: ShapeDecoration(
-                            shape: RoundedSuperellipseBorder(
-                              borderRadius: BorderRadius.circular(cornerRadius),
-                              side: BorderSide(color: rimColor, width: 1.15),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
+            decoration: ShapeDecoration(
+              shape: RoundedSuperellipseBorder(
+                borderRadius: BorderRadius.circular(cornerRadius),
+                side: isSolid
+                    ? BorderSide(color: t.sep, width: 0.75)
+                    : BorderSide.none,
               ),
+              shadows: isSolid
+                  ? null
+                  : [
+                      BoxShadow(
+                        color: Colors.black
+                            .withValues(alpha: isDark ? 0.16 : 0.05),
+                        blurRadius: 12,
+                        offset: const Offset(0, 3),
+                      ),
+                    ],
             ),
+            child: isSolid
+                ? innerTile
+                : CustomPaint(
+                    foregroundPainter: GrassBagFresnelRimPainter(
+                      isDark: isDark,
+                      borderRadius: cornerRadius,
+                      frosted: ambientTier == GrassBagGlassTier.frosted,
+                      paintTopSheen: false,
+                      strokeWidth: 0.5,
+                    ),
+                    child: innerTile,
+                  ),
           ),
         ],
       ),
@@ -2060,14 +2093,6 @@ class _MorphingStepIndicator extends StatelessWidget {
                             decoration: BoxDecoration(
                               color: color,
                               borderRadius: BorderRadius.circular(4),
-                              boxShadow: active > 0.5
-                                  ? [
-                                      BoxShadow(
-                                        color: t.primary.withValues(alpha: 0.36 * active),
-                                        blurRadius: 6,
-                                      ),
-                                    ]
-                                  : null,
                             ),
                           ),
                         ),
@@ -2119,26 +2144,29 @@ class _ModeChoiceCard extends StatelessWidget {
         gradient: isSolid
             ? null
             : LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
                 colors: selected
                     ? (t.isDark
                         ? [
-                            t.primaryHi.withValues(alpha: 0.26),
-                            t.primary.withValues(alpha: 0.13),
+                            t.primary.withValues(alpha: 0.18),
+                            t.primary.withValues(alpha: 0.09),
                           ]
                         : [
-                            Color.lerp(Colors.white, t.primaryHi, 0.22)!.withValues(alpha: 0.90),
-                            Color.lerp(Colors.white, t.primaryHi, 0.10)!.withValues(alpha: 0.76),
+                            Color.lerp(Colors.white, t.primary, 0.10)!
+                                .withValues(alpha: 0.88),
+                            Color.lerp(Colors.white, t.primary, 0.05)!
+                                .withValues(alpha: 0.74),
                           ])
                     : (t.isDark
                         ? [
-                            Color.lerp(t.cardSolid, Colors.white, 0.09)!.withValues(alpha: 0.78),
-                            t.cardSolid.withValues(alpha: 0.64),
+                            Color.lerp(t.cardSolid, Colors.white, 0.05)!
+                                .withValues(alpha: 0.72),
+                            t.cardSolid.withValues(alpha: 0.58),
                           ]
                         : [
-                            Colors.white.withValues(alpha: 0.80),
-                            Colors.white.withValues(alpha: 0.56),
+                            Colors.white.withValues(alpha: 0.78),
+                            Colors.white.withValues(alpha: 0.62),
                           ]),
               ),
         shape: RoundedSuperellipseBorder(
@@ -2146,11 +2174,9 @@ class _ModeChoiceCard extends StatelessWidget {
           side: isSolid
               ? BorderSide(
                   color: selected ? t.primary : t.sep,
-                  width: selected ? 1.3 : 0.7,
+                  width: selected ? 1.2 : 0.7,
                 )
-              : (selected && !t.isDark
-                  ? BorderSide(color: t.primaryHi.withValues(alpha: 0.38), width: 0.85)
-                  : BorderSide.none),
+              : BorderSide.none,
         ),
       ),
       child: Column(
@@ -2216,10 +2242,11 @@ class _ModeChoiceCard extends StatelessWidget {
                 foregroundPainter: GrassBagFresnelRimPainter(
                   isDark: t.isDark,
                   borderRadius: 20,
-                  accent: selected ? t.primary : t.primaryHi,
+                  accent: selected ? t.primary : null,
                   tinted: selected,
                   frosted: ambientTier == GrassBagGlassTier.frosted,
-                  strokeWidth: selected ? 1.1 : 0.85,
+                  paintTopSheen: false,
+                  strokeWidth: 0.5,
                 ),
                 child: card,
               ),

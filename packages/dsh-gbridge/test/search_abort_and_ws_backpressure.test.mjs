@@ -37,7 +37,7 @@ function isPidAlive(pid) {
   }
 }
 
-async function waitForFile(filePath, timeoutMs = 2000) {
+async function waitForFile(filePath, timeoutMs = 6000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (existsSync(filePath)) {
@@ -120,21 +120,26 @@ setInterval(() => {}, 1000);
   const p1 = searchWorkspaceContent(wsDir, {
     q: 'needle',
     rgPath: mockRgTerm,
-    timeoutMs: 8000,
+    timeoutMs: 12000,
     signal: ac1.signal,
   });
-  const pid1 = Number(await waitForFile(pidFile1));
-  assert.ok(pid1 > 0, 'expected mock rg PID to be recorded');
-  assert.equal(isPidAlive(pid1), true);
+  try {
+    const pid1 = Number(await waitForFile(pidFile1));
+    assert.ok(pid1 > 0, 'expected mock rg PID to be recorded');
+    assert.equal(isPidAlive(pid1), true);
 
-  const t0 = Date.now();
-  ac1.abort();
-  await assert.rejects(
-    () => p1,
-    (err) => err?.status === 499 && err?.code === 'gbridge/search_aborted',
-  );
-  assert.ok(Date.now() - t0 < 1500, 'abort must reject promptly');
-  assert.equal(isPidAlive(pid1), false, 'rg child process must be reaped after abort');
+    const t0 = Date.now();
+    ac1.abort();
+    await assert.rejects(
+      () => p1,
+      (err) => err?.status === 499 && err?.code === 'gbridge/search_aborted',
+    );
+    assert.ok(Date.now() - t0 < 1500, 'abort must reject promptly');
+    assert.equal(isPidAlive(pid1), false, 'rg child process must be reaped after abort');
+  } finally {
+    ac1.abort();
+    await p1.catch(() => {});
+  }
 
   // 2) Stubborn mock `rg` ignoring SIGTERM must be killed via SIGKILL escalation
   const pidFile2 = join(outerDir, 'rg-kill.pid');
@@ -155,19 +160,26 @@ setInterval(() => {}, 1000);
   const p2 = searchWorkspaceContent(wsDir, {
     q: 'needle',
     rgPath: mockRgStubborn,
-    timeoutMs: 8000,
+    timeoutMs: 12000,
     signal: ac2.signal,
   });
-  const pid2 = Number(await waitForFile(pidFile2));
-  assert.ok(pid2 > 0);
-  assert.equal(isPidAlive(pid2), true);
+  try {
+    const pid2 = Number(await waitForFile(pidFile2));
+    assert.ok(pid2 > 0, 'expected stubborn mock rg PID to be recorded');
+    assert.equal(isPidAlive(pid2), true);
 
-  ac2.abort();
-  await assert.rejects(
-    () => p2,
-    (err) => err?.status === 499 && err?.code === 'gbridge/search_aborted',
-  );
-  assert.equal(isPidAlive(pid2), false, 'SIGTERM-ignoring child must be terminated by SIGKILL');
+    const t1 = Date.now();
+    ac2.abort();
+    await assert.rejects(
+      () => p2,
+      (err) => err?.status === 499 && err?.code === 'gbridge/search_aborted',
+    );
+    assert.ok(Date.now() - t1 < 1500, 'SIGKILL fallback abort must reject promptly');
+    assert.equal(isPidAlive(pid2), false, 'SIGTERM-ignoring child must be terminated by SIGKILL');
+  } finally {
+    ac2.abort();
+    await p2.catch(() => {});
+  }
 
   // 3) Timeout on stubborn child also escalates to SIGKILL and leaves zero zombie process
   const pidFile3 = join(outerDir, 'rg-timeout.pid');

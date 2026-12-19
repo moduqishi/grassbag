@@ -215,6 +215,117 @@ public struct GbIosDisplayMetrics: Equatable {
   }
 }
 
+/// Platform-independent EventKit calendar authorization state.
+///
+/// Splits read vs write permissions so iOS 17+ `.writeOnly` grants `canWrite`
+/// without falsely granting `canRead`, while preserving backward-compatible `authorized`.
+public struct GbIosCalendarAuthorizationState: Equatable {
+  public let statusName: String
+  public let canRead: Bool
+  public let canWrite: Bool
+
+  /// Backward-compatible summary flag (`true` when read or write access is granted).
+  public var authorized: Bool { canRead || canWrite }
+
+  public init(statusName: String, canRead: Bool, canWrite: Bool) {
+    self.statusName = statusName
+    self.canRead = canRead
+    self.canWrite = canWrite
+  }
+
+  public static func fromStatusName(_ statusName: String) -> GbIosCalendarAuthorizationState {
+    switch statusName {
+    case "fullAccess", "authorized":
+      return GbIosCalendarAuthorizationState(statusName: statusName, canRead: true, canWrite: true)
+    case "writeOnly":
+      return GbIosCalendarAuthorizationState(statusName: "writeOnly", canRead: false, canWrite: true)
+    case "denied":
+      return GbIosCalendarAuthorizationState(statusName: "denied", canRead: false, canWrite: false)
+    case "restricted":
+      return GbIosCalendarAuthorizationState(statusName: "restricted", canRead: false, canWrite: false)
+    case "notDetermined":
+      return GbIosCalendarAuthorizationState(statusName: "notDetermined", canRead: false, canWrite: false)
+    default:
+      return GbIosCalendarAuthorizationState(statusName: "unknown", canRead: false, canWrite: false)
+    }
+  }
+
+  public var guidance: String {
+    if canRead && canWrite {
+      return "日历权限已就绪"
+    }
+    if canWrite && !canRead {
+      return "当前仅授予日历「仅添加事件」只写权限，无法读取日程；请在 iOS「设置 -> 隐私与安全性 -> 日历」中切换为「完全访问」。"
+    }
+    return "尚未授予日历访问权限，请在 iOS「设置 -> 隐私与安全性 -> 日历」中允许访问。"
+  }
+
+  public var readDeniedError: String {
+    if canWrite && !canRead {
+      return "当前仅获得日历只写权限，未获得日历读取权限"
+    }
+    return "未获得日历读取权限"
+  }
+
+  public func toStatusDictionary() -> [String: Any] {
+    [
+      "ok": true,
+      "authorized": authorized,
+      "canRead": canRead,
+      "canWrite": canWrite,
+      "status": statusName,
+      "guidance": guidance,
+    ]
+  }
+}
+
+/// Outcome of an asynchronous open operation awaited synchronously with a timeout.
+public enum GbIosAsyncOpenOutcome: Equatable {
+  case completed(opened: Bool, errorMessage: String?)
+  case timedOut
+}
+
+/// Thread-safe, one-shot result box protected by `NSLock` to eliminate data races
+/// when a late main-thread completion callback arrives after `DispatchSemaphore.wait(timeout:)` expires.
+public final class GbIosThreadSafeOpenResultBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private let semaphore = DispatchSemaphore(value: 0)
+  private var settled = false
+  private var outcome: GbIosAsyncOpenOutcome?
+
+  public init() {}
+
+  /// Records the completion result if not already settled (e.g. by timeout).
+  /// Returns `true` if this call settled the box, or `false` if it was already settled.
+  @discardableResult
+  public func complete(opened: Bool, errorMessage: String?) -> Bool {
+    lock.lock()
+    if settled {
+      lock.unlock()
+      return false
+    }
+    settled = true
+    outcome = .completed(opened: opened, errorMessage: errorMessage)
+    lock.unlock()
+    semaphore.signal()
+    return true
+  }
+
+  /// Waits up to `timeoutSeconds` for completion, then atomically reads or settles as `.timedOut`.
+  public func wait(timeoutSeconds: TimeInterval) -> GbIosAsyncOpenOutcome {
+    let clamped = max(0.0, timeoutSeconds)
+    _ = semaphore.wait(timeout: .now() + clamped)
+    lock.lock()
+    defer { lock.unlock() }
+    if let existing = outcome {
+      return existing
+    }
+    settled = true
+    outcome = .timedOut
+    return .timedOut
+  }
+}
+
 // MARK: - iOS Runtime Native Bridge (Zero-Config Direct Bridges + Shortcuts)
 
 #if canImport(UIKit)
@@ -266,6 +377,14 @@ public final class GbIosPhoneControlBridge {
         completion?(success, success ? nil : "系统无法打开该链接，请确认目标应用或快捷指令已安装")
       }
     }
+  }
+
+  private func openUrlSynchronously(_ url: URL, timeoutSeconds: TimeInterval = 5.0) -> GbIosAsyncOpenOutcome {
+    let box = GbIosThreadSafeOpenResultBox()
+    openValidatedUrl(url) { ok, msg in
+      box.complete(opened: ok, errorMessage: msg)
+    }
+    return box.wait(timeoutSeconds: timeoutSeconds)
   }
 
   /// Reads current plain-text string from `UIPasteboard.general`.
@@ -346,72 +465,61 @@ public final class GbIosPhoneControlBridge {
   }
 
   #if canImport(EventKit)
-  /// Checks EventKit Calendar authorization status without crashing or blocking.
-  public func calendarStatus() -> [String: Any] {
+  private func calendarAuthorizationState() -> GbIosCalendarAuthorizationState {
     let status = EKEventStore.authorizationStatus(for: .event)
-    let authorized: Bool
     let statusName: String
     if #available(iOS 17.0, *) {
       switch status {
       case .fullAccess:
-        authorized = true
         statusName = "fullAccess"
       case .writeOnly:
-        authorized = true
         statusName = "writeOnly"
       case .authorized:
-        authorized = true
         statusName = "authorized"
       case .denied:
-        authorized = false
         statusName = "denied"
       case .restricted:
-        authorized = false
         statusName = "restricted"
       case .notDetermined:
-        authorized = false
         statusName = "notDetermined"
       @unknown default:
-        authorized = false
         statusName = "unknown"
       }
     } else {
       switch status {
       case .authorized:
-        authorized = true
         statusName = "authorized"
       case .denied:
-        authorized = false
         statusName = "denied"
       case .restricted:
-        authorized = false
         statusName = "restricted"
       case .notDetermined:
-        authorized = false
         statusName = "notDetermined"
       default:
-        authorized = false
         statusName = "unknown"
       }
     }
-    return [
-      "ok": true,
-      "authorized": authorized,
-      "status": statusName,
-      "guidance": authorized ? "日历权限已就绪" : "尚未授予日历访问权限，请在 iOS「设置 -> 隐私与安全性 -> 日历」中允许访问。",
-    ]
+    return GbIosCalendarAuthorizationState.fromStatusName(statusName)
   }
 
-  /// Lists upcoming calendar events within [daysAhead] days; gracefully returns unauthorized guidance if denied.
+  /// Checks EventKit Calendar authorization status without crashing or blocking.
+  public func calendarStatus() -> [String: Any] {
+    calendarAuthorizationState().toStatusDictionary()
+  }
+
+  /// Lists upcoming calendar events within [daysAhead] days; gracefully returns unauthorized guidance if denied or write-only.
   public func listCalendarEvents(daysAhead: Int = 7) -> [String: Any] {
-    let st = calendarStatus()
-    guard (st["authorized"] as? Bool) == true else {
+    let state = calendarAuthorizationState()
+    guard state.canRead else {
       return [
         "ok": false,
-        "authorized": false,
+        "authorized": state.authorized,
+        "canRead": false,
+        "canWrite": state.canWrite,
+        "status": state.statusName,
         "errorCode": "calendar_unauthorized",
-        "error": "未获得日历读取权限",
-        "guidance": st["guidance"] ?? "",
+        "error": state.readDeniedError,
+        "guidance": state.guidance,
       ]
     }
     let store = EKEventStore()
@@ -430,7 +538,13 @@ public final class GbIosPhoneControlBridge {
         "location": ev.location ?? "",
       ]
     }
-    return ["ok": true, "authorized": true, "events": events]
+    return [
+      "ok": true,
+      "authorized": true,
+      "canRead": true,
+      "canWrite": state.canWrite,
+      "events": events,
+    ]
   }
 
   /// Creates a calendar event if EventKit write access is already authorized.
@@ -444,14 +558,17 @@ public final class GbIosPhoneControlBridge {
     guard !trimmedTitle.isEmpty else {
       return ["ok": false, "errorCode": "invalid_title", "error": "日历事件标题不能为空"]
     }
-    let st = calendarStatus()
-    guard (st["authorized"] as? Bool) == true else {
+    let state = calendarAuthorizationState()
+    guard state.canWrite else {
       return [
         "ok": false,
-        "authorized": false,
+        "authorized": state.authorized,
+        "canRead": state.canRead,
+        "canWrite": false,
+        "status": state.statusName,
         "errorCode": "calendar_unauthorized",
         "error": "未获得日历写入权限",
-        "guidance": st["guidance"] ?? "",
+        "guidance": state.guidance,
       ]
     }
     let iso = ISO8601DateFormatter()
@@ -554,19 +671,14 @@ public final class GbIosPhoneControlBridge {
       let input = params["input"] as? String
       do {
         let url = try GbIosShortcutUrlBuilder.build(name: name, input: input)
-        let sem = DispatchSemaphore(value: 0)
-        var opened = false
-        var errMsg: String?
-        openValidatedUrl(url) { ok, msg in
-          opened = ok
-          errMsg = msg
-          sem.signal()
-        }
-        _ = sem.wait(timeout: .now() + 5.0)
-        if opened {
+        switch openUrlSynchronously(url, timeoutSeconds: 5.0) {
+        case .completed(opened: true, _):
           return (200, ["ok": true, "url": url.absoluteString])
+        case .completed(opened: false, let errMsg):
+          return (400, ["ok": false, "errorCode": "shortcut_open_failed", "error": errMsg ?? "无法唤起快捷指令"])
+        case .timedOut:
+          return (504, ["ok": false, "errorCode": "shortcut_open_timeout", "error": "唤起快捷指令超时，请确认系统未弹窗阻塞后重试"])
         }
-        return (400, ["ok": false, "errorCode": "shortcut_open_failed", "error": errMsg ?? "无法唤起快捷指令"])
       } catch {
         return (400, ["ok": false, "errorCode": "invalid_shortcut_params", "error": "\(error)"])
       }
@@ -577,26 +689,21 @@ public final class GbIosPhoneControlBridge {
       case .blocked(let code, let reason):
         return (403, ["ok": false, "errorCode": code, "error": reason])
       case .allowed(let url):
-        let sem = DispatchSemaphore(value: 0)
-        var opened = false
-        var errMsg: String?
-        openValidatedUrl(url) { ok, msg in
-          opened = ok
-          errMsg = msg
-          sem.signal()
-        }
-        _ = sem.wait(timeout: .now() + 5.0)
-        if opened {
+        switch openUrlSynchronously(url, timeoutSeconds: 5.0) {
+        case .completed(opened: true, _):
           return (200, ["ok": true, "url": url.absoluteString])
+        case .completed(opened: false, let errMsg):
+          return (400, ["ok": false, "errorCode": "deep_link_open_failed", "error": errMsg ?? "无法打开链接"])
+        case .timedOut:
+          return (504, ["ok": false, "errorCode": "deep_link_open_timeout", "error": "打开链接超时，请确认目标应用响应正常后重试"])
         }
-        return (400, ["ok": false, "errorCode": "deep_link_open_failed", "error": errMsg ?? "无法打开链接"])
       }
 
     case "calendar_status":
       #if canImport(EventKit)
       return (200, calendarStatus())
       #else
-      return (200, ["ok": false, "authorized": false, "errorCode": "eventkit_unavailable"])
+      return (200, ["ok": false, "authorized": false, "canRead": false, "canWrite": false, "errorCode": "eventkit_unavailable"])
       #endif
 
     case "calendar_list":

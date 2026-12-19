@@ -370,6 +370,29 @@ void main() {
       expect(uri.queryParameters['input'], 'text');
       expect(uri.queryParameters['text'], 'a=1&input=clipboard&text=evil#frag');
       expect(uri.toString(), isNot(contains('&input=clipboard')));
+      expect(uri.toString(), isNot(contains('+')));
+    });
+
+    test('encodes spaces as %20 (RFC-3986) instead of + and encodes reserved delimiters', () {
+      final uri = IosShortcutUrlBuilder.build(
+        name: 'Daily Brief + Weather',
+        inputText: 'hello world + a&b=c#d',
+      );
+      final raw = uri.toString();
+      expect(raw, contains('name=Daily%20Brief%20%2B%20Weather'));
+      expect(raw, contains('text=hello%20world%20%2B%20a%26b%3Dc%23d'));
+      expect(raw, isNot(contains('+')));
+      expect(uri.queryParameters['name'], 'Daily Brief + Weather');
+      expect(uri.queryParameters['text'], 'hello world + a&b=c#d');
+
+      expect(
+        IosShortcutUrlBuilder.percentEncodeQueryValue('AZaz09-._~'),
+        'AZaz09-._~',
+      );
+      expect(
+        IosShortcutUrlBuilder.percentEncodeQueryValue('a b+c&d=e#f'),
+        'a%20b%2Bc%26d%3De%23f',
+      );
     });
 
     test('rejects empty name, control chars, and scheme prefixes', () {

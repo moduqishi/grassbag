@@ -181,6 +181,37 @@ class IosShortcutUrlBuilder {
   static const int maxInputLength = 8192;
   static final RegExp _controlChars = RegExp(r'[\x00-\x1F\x7F]');
 
+  /// Encodes a query parameter value using strict RFC-3986 unreserved characters
+  /// (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`), matching Swift's
+  /// `GbIosShortcutUrlBuilder.percentEncodeQueryValue`.
+  ///
+  /// Spaces are encoded as `%20` (never `+`), and delimiters such as `&`, `=`, `#`, `+`
+  /// are always percent-encoded so iOS Shortcuts decodes them accurately.
+  static String percentEncodeQueryValue(String value) {
+    final bytes = utf8.encode(value);
+    final buffer = StringBuffer();
+    for (final byte in bytes) {
+      if (_isRfc3986Unreserved(byte)) {
+        buffer.writeCharCode(byte);
+      } else {
+        buffer
+          ..write('%')
+          ..write(byte.toRadixString(16).toUpperCase().padLeft(2, '0'));
+      }
+    }
+    return buffer.toString();
+  }
+
+  static bool _isRfc3986Unreserved(int byte) {
+    return (byte >= 0x41 && byte <= 0x5A) || // A-Z
+        (byte >= 0x61 && byte <= 0x7A) || // a-z
+        (byte >= 0x30 && byte <= 0x39) || // 0-9
+        byte == 0x2D || // -
+        byte == 0x2E || // .
+        byte == 0x5F || // _
+        byte == 0x7E; // ~
+  }
+
   /// Constructs a strictly percent-encoded `shortcuts://run-shortcut` URI.
   /// Throws [ArgumentError] on empty/control-char/oversized names or invalid payloads.
   static Uri build({
@@ -205,7 +236,7 @@ class IosShortcutUrlBuilder {
       throw ArgumentError.value(name, 'name', '快捷指令名称不允许包含 URL 协议前缀');
     }
 
-    final encodedName = Uri.encodeQueryComponent(trimmedName);
+    final encodedName = percentEncodeQueryValue(trimmedName);
     if (inputText == null || inputText.isEmpty) {
       return Uri.parse('shortcuts://run-shortcut?name=$encodedName');
     }
@@ -220,7 +251,7 @@ class IosShortcutUrlBuilder {
     if (RegExp(r'[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]').hasMatch(inputText)) {
       throw ArgumentError.value(inputText, 'inputText', '快捷指令输入包含非法控制字符');
     }
-    final encodedText = Uri.encodeQueryComponent(inputText);
+    final encodedText = percentEncodeQueryValue(inputText);
     return Uri.parse(
       'shortcuts://run-shortcut?name=$encodedName&input=text&text=$encodedText',
     );

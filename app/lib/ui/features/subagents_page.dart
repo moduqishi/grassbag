@@ -482,9 +482,8 @@ class SubagentLineageCard extends StatelessWidget {
           ],
           if (item.worktreeBranch != null && item.worktreeBranch!.isNotEmpty) ...[
             const SizedBox(height: 8),
-            GrassBagFresnelGlassSurface(
+            _SubagentInnerWell(
               isPill: true,
-              innerWell: true,
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
@@ -510,9 +509,8 @@ class SubagentLineageCard extends StatelessWidget {
               padding: const EdgeInsets.only(top: 9),
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxHeight: 140),
-                child: GrassBagFresnelGlassSurface(
+                child: _SubagentInnerWell(
                   borderRadius: 12,
-                  innerWell: true,
                   width: double.infinity,
                   clipBehavior: Clip.antiAlias,
                   padding: const EdgeInsets.all(10),
@@ -541,9 +539,8 @@ class SubagentLineageCard extends StatelessWidget {
                     onTap: onPrompt!,
                     enablePointerGlow: false,
                     haptic: true,
-                    child: GrassBagFresnelGlassSurface(
+                    child: _SubagentInnerWell(
                       isPill: true,
-                      innerWell: true,
                       interactive: true,
                       tintColor: t.primarySoft,
                       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
@@ -565,9 +562,8 @@ class SubagentLineageCard extends StatelessWidget {
                   onTap: onInspect!,
                   enablePointerGlow: false,
                   haptic: true,
-                  child: GrassBagFresnelGlassSurface(
+                  child: _SubagentInnerWell(
                     isPill: true,
-                    innerWell: true,
                     interactive: true,
                     padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                     child: Row(
@@ -588,9 +584,8 @@ class SubagentLineageCard extends StatelessWidget {
                   onTap: onInterrupt!,
                   enablePointerGlow: false,
                   haptic: true,
-                  child: GrassBagFresnelGlassSurface(
+                  child: _SubagentInnerWell(
                     isPill: true,
-                    innerWell: true,
                     interactive: true,
                     tintColor: t.errSoft,
                     padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
@@ -612,6 +607,85 @@ class SubagentLineageCard extends StatelessWidget {
           ],
         ],
       ),
+    );
+  }
+}
+
+/// Borderless recessed inner well for nesting inside [GrassBagCard] across
+/// all [GrassBagGlassTier] modes. Uses [GrassBagFresnelGlassSurface]
+/// (`innerWell: true`) in Liquid/Frosted and High Contrast modes, and a pure
+/// borderless tonal [ShapeDecoration] in Solid mode so no second wireframe
+/// outline leaks inside the parent card's hairline edge.
+class _SubagentInnerWell extends StatelessWidget {
+  const _SubagentInnerWell({
+    required this.child,
+    this.borderRadius = 12,
+    this.isPill = false,
+    this.interactive = false,
+    this.padding,
+    this.width,
+    this.tintColor,
+    this.clipBehavior = Clip.none,
+  });
+
+  final Widget child;
+  final double borderRadius;
+  final bool isPill;
+  final bool interactive;
+  final EdgeInsetsGeometry? padding;
+  final double? width;
+  final Color? tintColor;
+  final Clip clipBehavior;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final highContrast = MediaQuery.highContrastOf(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+
+    if (!isSolid || highContrast) {
+      return GrassBagFresnelGlassSurface(
+        borderRadius: borderRadius,
+        isPill: isPill,
+        innerWell: true,
+        elevated: false,
+        interactive: interactive,
+        paintTopSheen: false,
+        padding: padding,
+        width: width,
+        tintColor: tintColor,
+        clipBehavior: clipBehavior,
+        child: child,
+      );
+    }
+
+    final solidColor = tintColor ??
+        (t.isDark ? Colors.white.withValues(alpha: 0.088) : const Color(0x0F122436));
+    final ShapeBorder shape = isPill
+        ? const StadiumBorder()
+        : RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(borderRadius));
+
+    Widget body = (padding != null || width != null)
+        ? Container(width: width, padding: padding, child: child)
+        : child;
+    if (clipBehavior != Clip.none) {
+      body = isPill
+          ? ClipRRect(
+              borderRadius: BorderRadius.circular(999),
+              clipBehavior: clipBehavior,
+              child: body,
+            )
+          : ClipRSuperellipse(
+              borderRadius: BorderRadius.circular(borderRadius),
+              clipBehavior: clipBehavior,
+              child: body,
+            );
+    }
+
+    return DecoratedBox(
+      decoration: ShapeDecoration(color: solidColor, shape: shape),
+      child: body,
     );
   }
 }

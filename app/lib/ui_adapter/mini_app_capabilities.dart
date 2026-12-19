@@ -17,6 +17,7 @@ import '../theme/grassbag_glass.dart';
 import '../theme/grassbag_theme.dart';
 import '../ui/common/archive_preview_utils.dart';
 import '../ui/common/grassbag_sheets.dart';
+import 'mini_app_host_policy.dart';
 import 'mini_app_io.dart';
 import 'mini_app_permissions.dart';
 import 'mini_app_progress.dart';
@@ -3039,17 +3040,75 @@ class MiniAppHostBridge {
     };
   }
 
+  String _resolveMiniAppSandboxLocalPath(String rawPath) {
+    if (rawPath.contains('\u0000')) {
+      throw ArgumentError('本地路径包含非法空字节');
+    }
+    for (var i = 0; i < rawPath.length; i++) {
+      final code = rawPath.codeUnitAt(i);
+      if (code <= 0x1F || code == 0x7F) {
+        throw ArgumentError('本地路径包含非法控制字符');
+      }
+    }
+    final trimmed = rawPath.trim();
+    if (trimmed.isEmpty) {
+      throw ArgumentError('本地路径不能为空');
+    }
+    final lower = trimmed.toLowerCase();
+    if (lower.startsWith('file:') ||
+        RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*://').hasMatch(trimmed)) {
+      throw ArgumentError('禁止使用 file:// 或非受控协议访问本地路径');
+    }
+    if (RegExp(r'^[a-zA-Z]:[\\/]').hasMatch(trimmed) ||
+        trimmed.startsWith(r'\\')) {
+      throw ArgumentError('禁止访问小程序沙盒外的绝对路径');
+    }
+
+    String stripTrailingSlash(String p) {
+      var s = p.replaceAll('\\', '/');
+      while (s.length > 1 && s.endsWith('/')) {
+        s = s.substring(0, s.length - 1);
+      }
+      return s;
+    }
+
+    final normRoot = stripTrailingSlash(sandbox.rootPath);
+    final normalizedInput = trimmed.replaceAll('\\', '/');
+    final candidate = normalizedInput.startsWith('/')
+        ? _joinPaths([normalizedInput])
+        : _joinPaths([normRoot, normalizedInput]);
+    final normCandidate = stripTrailingSlash(candidate);
+
+    if (normCandidate != normRoot && !normCandidate.startsWith('$normRoot/')) {
+      throw ArgumentError('路径越界，禁止访问小程序沙盒外文件');
+    }
+
+    // Run through sandbox.statSync so IO platforms also enforce canonical
+    // symlink-escape verification against sandbox.rootPath.
+    final st = sandbox.statSync(normCandidate);
+    final resolvedFromSandbox = st['path']?.toString();
+    if (resolvedFromSandbox != null && resolvedFromSandbox.isNotEmpty) {
+      final normResolved = stripTrailingSlash(resolvedFromSandbox);
+      if (normResolved != normRoot && !normResolved.startsWith('$normRoot/')) {
+        throw ArgumentError('路径解析越界，禁止访问小程序沙盒外文件');
+      }
+      return normResolved;
+    }
+    return normCandidate;
+  }
+
   // ---------------------------------------------------------------------------
   // 10. Safari / ShareSheet / Speech / Photo / Camera / DocumentPicker / Keychain
   // ---------------------------------------------------------------------------
   Map<String, Object?> _buildSafariApi() {
     Future<bool> openUrl(List<Object?> args) async {
       await _requirePermission(GbMiniAppPermission.browser, reason: '在系统浏览器中打开链接');
-      final url = args.isNotEmpty ? args[0]?.toString().trim() ?? '' : '';
-      if (!url.startsWith('http://') && !url.startsWith('https://')) {
-        throw ArgumentError('仅允许打开 http(s) 安全链接');
-      }
-      return GrassBagNativeBridge.instance.openExternalUrl(url);
+      final rawUrl = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+      final safeUri = _validateMiniAppExternalHttpUrl(
+        rawUrl,
+        blockRestrictedHosts: false,
+      );
+      return GrassBagNativeBridge.instance.openExternalUrl(safeUri.toString());
     }
 
     return <String, Object?>{
@@ -4634,7 +4693,8 @@ class MiniAppHostBridge {
       'isPlaying': false,
       'volume': 1.0,
       'play': ScriptingHostFunction.async((args) async {
-        final rawSrc = args.isNotEmpty ? args[0]?.toString().trim() ?? '' : '';
+        final rawArg = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+        final rawSrc = rawArg.trim();
         if (rawSrc.isEmpty) return false;
         double vol = currentVolume;
         if (args.length > 1) {
@@ -4644,13 +4704,26 @@ class MiniAppHostBridge {
             vol = ((args[1] as Map)['volume'] as num).toDouble().clamp(0.0, 1.0);
           }
         }
-        String resolved = rawSrc;
-        if (!rawSrc.startsWith('http://') &&
-            !rawSrc.startsWith('https://') &&
-            !rawSrc.startsWith('file://') &&
-            !rawSrc.startsWith('data:') &&
-            !rawSrc.startsWith('/')) {
-          resolved = _joinPaths([sandbox.rootPath, rawSrc]);
+        final lower = rawSrc.toLowerCase();
+        final String resolved;
+        if (lower.startsWith('http://') || lower.startsWith('https://')) {
+          await _requirePermission(
+            GbMiniAppPermission.network,
+            reason: '播放远程网络音频',
+          );
+          final safeUri = _validateMiniAppExternalHttpUrl(
+            rawArg,
+            blockRestrictedHosts: true,
+          );
+          resolved = safeUri.toString();
+        } else if (lower.startsWith('data:')) {
+          if (hasMiniAppUnsafeUrlCharacters(rawArg) ||
+              !lower.startsWith('data:audio/')) {
+            throw ArgumentError('仅允许合法的 data:audio/ 内联音频数据');
+          }
+          resolved = rawSrc;
+        } else {
+          resolved = _resolveMiniAppSandboxLocalPath(rawArg);
         }
         final res = await GrassBagNativeBridge.instance.playAudio(resolved, volume: vol);
         playing = res['ok'] == true;
@@ -5176,22 +5249,38 @@ class MiniAppHostBridge {
 
   Map<String, Object?> _buildQuickLookApi(ScriptingEngine engine) {
     Future<Object?> previewPathOrUrl(List<Object?> args) async {
-      final raw = args.isNotEmpty ? args[0]?.toString().trim() ?? '' : '';
+      final rawArg = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+      final raw = rawArg.trim();
       if (raw.isEmpty) return false;
       final lower = raw.toLowerCase();
       ScriptingVNode vnode;
-      if (raw.startsWith('http://') || raw.startsWith('https://')) {
-        vnode = ScriptingVNode(tag: 'WebView', props: <String, Object?>{'url': raw, 'height': 520});
+      if (lower.startsWith('http://') || lower.startsWith('https://')) {
+        await _requirePermission(
+          GbMiniAppPermission.network,
+          reason: '在快速预览中加载远程网页',
+        );
+        final safeUri = _validateMiniAppExternalHttpUrl(
+          rawArg,
+          blockRestrictedHosts: true,
+        );
+        vnode = ScriptingVNode(
+          tag: 'WebView',
+          props: <String, Object?>{'url': safeUri.toString(), 'height': 520},
+        );
       } else if (lower.endsWith('.png') ||
           lower.endsWith('.jpg') ||
           lower.endsWith('.jpeg') ||
           lower.endsWith('.webp') ||
           lower.endsWith('.gif')) {
+        final safePath = _resolveMiniAppSandboxLocalPath(rawArg);
         vnode = ScriptingVNode(
           tag: 'Image',
-          props: <String, Object?>{'filePath': raw, 'height': 360, 'scaledToFit': true},
+          props: <String, Object?>{'filePath': safePath, 'height': 360, 'scaledToFit': true},
         );
       } else {
+        if (lower.startsWith('file:')) {
+          throw ArgumentError('禁止使用 file:// 协议预览本地文件');
+        }
         String content = raw;
         try {
           if (sandbox.existsSync(raw)) content = sandbox.readAsStringSync(raw);
@@ -5443,12 +5532,17 @@ class MiniAppHostBridge {
   Map<String, Object?> _buildShortcutApi() {
     return <String, Object?>{
       'run': ScriptingHostFunction.async((args) async {
-        final name = args.isNotEmpty ? args[0]?.toString().trim() ?? '' : '';
+        final rawName = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+        final name = rawName.trim();
         final input = args.length > 1 ? args[1]?.toString() : null;
         if (name.isEmpty) return false;
         if (!kIsWeb &&
             (defaultTargetPlatform == TargetPlatform.iOS ||
                 defaultTargetPlatform == TargetPlatform.macOS)) {
+          await _requirePermission(
+            GbMiniAppPermission.automation,
+            reason: '调用系统快捷指令「$name」',
+          );
           final uri = Uri(
             scheme: 'shortcuts',
             host: 'run-shortcut',
@@ -5466,14 +5560,27 @@ class MiniAppHostBridge {
         if (st != null && ctrl != null) {
           for (final s in st.schedules) {
             if (s.id == name || s.name.toLowerCase() == name.toLowerCase()) {
+              await _requirePermission(
+                GbMiniAppPermission.automation,
+                reason: '通过快捷指令触发主机定时任务「${s.name}」',
+              );
               await ctrl.runScheduleNow(s.id);
               _emitToast('已通过 GrassBag 自动化运行「${s.name}」', ToastTone.ok);
               return true;
             }
           }
         }
-        if (name.startsWith('http://') || name.startsWith('https://')) {
-          return GrassBagNativeBridge.instance.openExternalUrl(name);
+        final lowerName = name.toLowerCase();
+        if (lowerName.startsWith('http://') || lowerName.startsWith('https://')) {
+          await _requirePermission(
+            GbMiniAppPermission.browser,
+            reason: '通过快捷指令在外部浏览器打开链接',
+          );
+          final safeUri = _validateMiniAppExternalHttpUrl(
+            rawName,
+            blockRestrictedHosts: false,
+          );
+          return GrassBagNativeBridge.instance.openExternalUrl(safeUri.toString());
         }
         final kernelName = st?.kernel.descriptor.effectiveShortName ?? '核心服务';
         _emitToast('快捷指令「$name」已在当前平台记录（可在 $kernelName 定时任务中绑定同名任务跨端执行）', ToastTone.info);
@@ -10283,6 +10390,32 @@ class MiniAppHostBridge {
     destructive: false,
     obscureText: false,
   );
+}
+
+Uri _validateMiniAppExternalHttpUrl(
+  String raw, {
+  required bool blockRestrictedHosts,
+}) {
+  if (hasMiniAppUnsafeUrlCharacters(raw)) {
+    throw ArgumentError('链接包含非法控制字符或反斜杠');
+  }
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) {
+    throw ArgumentError('链接不能为空');
+  }
+  if (hasMiniAppAuthorityUserInfo(trimmed)) {
+    throw ArgumentError('禁止在链接中携带凭据或 userInfo (@)');
+  }
+  final uri = Uri.tryParse(trimmed);
+  if (uri == null ||
+      (uri.scheme != 'http' && uri.scheme != 'https') ||
+      uri.host.trim().isEmpty) {
+    throw ArgumentError('仅允许合法的 http(s) 外部链接');
+  }
+  if (blockRestrictedHosts && isMiniAppRestrictedHost(uri.host)) {
+    throw ArgumentError('出于安全策略，禁止访问本机、内网元数据或受限主机：${uri.host}');
+  }
+  return uri;
 }
 
 String _joinPaths(List<String> segments) {

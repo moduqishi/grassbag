@@ -168,21 +168,67 @@ abstract interface class KernelSettingsFieldCodec {
   String get defaultPresetOptionKey;
 }
 
+/// Extended opt-in semantic field-codec contract for app-state preference and
+/// default-selection settings (streaming busy-enter mode, chat/code font sizes,
+/// default permission preset patch, and selected default preset).
+///
+/// Exposed uniformly via [KernelSettingsPortFieldAccessors] alongside
+/// [KernelSettingsFieldCodec] so existing custom [KernelSettingsPort] /
+/// [KernelSettingsFieldCodec] implementations remain source-compatible while
+/// concrete kernel adapters encapsulate every kernel-specific field mapping.
+abstract interface class KernelSettingsPreferenceFieldCodec {
+  /// Reads the normalized streaming busy-enter mode (`'steer'` or `'queue'`)
+  /// from a conversation settings namespace payload.
+  String readBusyEnterMode(Map<String, dynamic>? namespaceValue);
+
+  /// Builds the kernel-specific patch payload updating the streaming
+  /// busy-enter mode (`'steer'` or `'queue'`).
+  Map<String, dynamic> buildBusyEnterModePatch(String mode);
+
+  /// Reads the clamped conversation body font size (`12..20`, default `14`)
+  /// from a theme settings namespace payload.
+  int readChatFontSize(Map<String, dynamic>? namespaceValue);
+
+  /// Reads the clamped code block & diff font size (`10..16`, default `12`)
+  /// from a theme settings namespace payload.
+  int readCodeFontSize(Map<String, dynamic>? namespaceValue);
+
+  /// Builds the kernel-specific patch payload updating the default permission
+  /// preset identifier.
+  Map<String, dynamic> buildDefaultPermissionPresetPatch(String presetId);
+
+  /// Extracts the selected default agent preset identifier from a
+  /// preset-registry namespace payload, or `null` when unset/blank.
+  String? readSelectedDefaultPreset(Map<String, dynamic>? namespaceValue);
+}
+
 /// Semantic settings summary & patch accessors exposed uniformly on
 /// [KernelSettingsPort].
 ///
-/// Delegates to [KernelSettingsFieldCodec] when implemented by the concrete
-/// adapter, and provides canonical fallback parsing for minimal custom
-/// [KernelSettingsPort] doubles that do not override field codecs.
+/// Delegates to [KernelSettingsFieldCodec] / [KernelSettingsPreferenceFieldCodec]
+/// when implemented by the concrete adapter, and provides canonical fallback
+/// parsing for minimal custom [KernelSettingsPort] doubles that do not override
+/// field codecs.
 extension KernelSettingsPortFieldAccessors on KernelSettingsPort {
   KernelSettingsFieldCodec? get _fieldCodec {
     final Object self = this;
     return self is KernelSettingsFieldCodec ? self : null;
   }
 
+  KernelSettingsPreferenceFieldCodec? get _preferenceFieldCodec {
+    final Object self = this;
+    return self is KernelSettingsPreferenceFieldCodec ? self : null;
+  }
+
   static int? _parseOptionalInt(Object? raw) {
     if (raw is int) return raw;
     if (raw is num) return raw.toInt();
+    if (raw is String) return int.tryParse(raw.trim());
+    return null;
+  }
+
+  static int? _parseRoundedInt(Object? raw) {
+    if (raw is num) return raw.round();
     if (raw is String) return int.tryParse(raw.trim());
     return null;
   }
@@ -257,6 +303,64 @@ extension KernelSettingsPortFieldAccessors on KernelSettingsPort {
   String get defaultPresetOptionKey =>
       _fieldCodec?.defaultPresetOptionKey ??
       dynamicOptionKey(SettingsDomain.presetRegistry, 'selectedDefault');
+
+  /// Reads the normalized streaming busy-enter mode (`'steer'` or `'queue'`)
+  /// from a conversation settings namespace payload.
+  String readBusyEnterMode(Map<String, dynamic>? namespaceValue) {
+    final codec = _preferenceFieldCodec;
+    if (codec != null) return codec.readBusyEnterMode(namespaceValue);
+    final raw = namespaceValue?['busyEnter']?.toString().trim().toLowerCase();
+    return raw == 'steer' ? 'steer' : 'queue';
+  }
+
+  /// Builds the kernel-specific patch payload updating the streaming
+  /// busy-enter mode (`'steer'` or `'queue'`).
+  Map<String, dynamic> buildBusyEnterModePatch(String mode) {
+    final codec = _preferenceFieldCodec;
+    if (codec != null) return codec.buildBusyEnterModePatch(mode);
+    final normalized =
+        mode.trim().toLowerCase() == 'steer' ? 'steer' : 'queue';
+    return <String, dynamic>{'busyEnter': normalized};
+  }
+
+  /// Reads the clamped conversation body font size (`12..20`, default `14`)
+  /// from a theme settings namespace payload.
+  int readChatFontSize(Map<String, dynamic>? namespaceValue) {
+    final codec = _preferenceFieldCodec;
+    if (codec != null) return codec.readChatFontSize(namespaceValue);
+    final parsed = _parseRoundedInt(namespaceValue?['fontSize']);
+    return (parsed ?? 14).clamp(12, 20);
+  }
+
+  /// Reads the clamped code block & diff font size (`10..16`, default `12`)
+  /// from a theme settings namespace payload.
+  int readCodeFontSize(Map<String, dynamic>? namespaceValue) {
+    final codec = _preferenceFieldCodec;
+    if (codec != null) return codec.readCodeFontSize(namespaceValue);
+    final parsed = _parseRoundedInt(namespaceValue?['codeFontSize']);
+    return (parsed ?? 12).clamp(10, 16);
+  }
+
+  /// Builds the kernel-specific patch payload updating the default permission
+  /// preset identifier.
+  Map<String, dynamic> buildDefaultPermissionPresetPatch(String presetId) {
+    final codec = _preferenceFieldCodec;
+    if (codec != null) {
+      return codec.buildDefaultPermissionPresetPatch(presetId);
+    }
+    return <String, dynamic>{'defaultPreset': presetId};
+  }
+
+  /// Extracts the selected default agent preset identifier from a
+  /// preset-registry namespace payload, or `null` when unset/blank.
+  String? readSelectedDefaultPreset(Map<String, dynamic>? namespaceValue) {
+    final codec = _preferenceFieldCodec;
+    if (codec != null) return codec.readSelectedDefaultPreset(namespaceValue);
+    final raw = namespaceValue?['selectedDefault'];
+    if (raw is! String) return null;
+    final trimmed = raw.trim();
+    return trimmed.isEmpty ? null : trimmed;
+  }
 }
 
 /// Kernel-agnostic bundle visibility & built-in preset compatibility policy.
@@ -710,10 +814,8 @@ extension AgentKernelPortHelpers on AgentKernelPort {
   /// from a conversation preferences settings payload.
   String resolveConversationBusyEnterMode(
     Map<String, dynamic>? settingsValue,
-  ) {
-    final raw = settingsValue?['busyEnter']?.toString().trim().toLowerCase();
-    return raw == 'steer' ? 'steer' : 'queue';
-  }
+  ) =>
+      settingsPort.readBusyEnterMode(settingsValue);
 
   /// Short display name for the active kernel runtime.
   String get kernelShortName => descriptor.effectiveShortName;

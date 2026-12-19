@@ -8,7 +8,10 @@ import '../kernel_models.dart';
 /// `ui-conversation`, `ui-theme`, `ui-settings-account`, `session-log-deepseek`,
 /// `llm-*`, `web-*`, etc.) inside `lib/kernel/dsh/`.
 class DshSettingsPort
-    implements KernelSettingsPort, KernelSettingsFieldCodec {
+    implements
+        KernelSettingsPort,
+        KernelSettingsFieldCodec,
+        KernelSettingsPreferenceFieldCodec {
   const DshSettingsPort();
 
   static const DshSettingsPort instance = DshSettingsPort();
@@ -20,6 +23,9 @@ class DshSettingsPort
   static const String fieldSessionTelemetryEnabled = 'enabled';
   static const String fieldDefaultPermissionPreset = 'defaultPreset';
   static const String fieldSelectedDefaultPreset = 'selectedDefault';
+  static const String fieldBusyEnter = 'busyEnter';
+  static const String fieldChatFontSize = 'fontSize';
+  static const String fieldCodeFontSize = 'codeFontSize';
 
   static const String nsDefaultModel = 'agent-default-model';
   static const String nsPresetRegistry = 'agent-preset-registry';
@@ -217,10 +223,54 @@ class DshSettingsPort
   String get defaultPresetOptionKey =>
       dynamicOptionKey(SettingsDomain.presetRegistry, fieldSelectedDefaultPreset);
 
+  @override
+  String readBusyEnterMode(Map<String, dynamic>? namespaceValue) {
+    final raw = namespaceValue?[fieldBusyEnter]?.toString().trim().toLowerCase();
+    return raw == 'steer' ? 'steer' : 'queue';
+  }
+
+  @override
+  Map<String, dynamic> buildBusyEnterModePatch(String mode) {
+    final normalized =
+        mode.trim().toLowerCase() == 'steer' ? 'steer' : 'queue';
+    return <String, dynamic>{fieldBusyEnter: normalized};
+  }
+
+  @override
+  int readChatFontSize(Map<String, dynamic>? namespaceValue) {
+    final parsed = _readRoundedIntField(namespaceValue, fieldChatFontSize);
+    return (parsed ?? 14).clamp(12, 20);
+  }
+
+  @override
+  int readCodeFontSize(Map<String, dynamic>? namespaceValue) {
+    final parsed = _readRoundedIntField(namespaceValue, fieldCodeFontSize);
+    return (parsed ?? 12).clamp(10, 16);
+  }
+
+  @override
+  Map<String, dynamic> buildDefaultPermissionPresetPatch(String presetId) =>
+      <String, dynamic>{fieldDefaultPermissionPreset: presetId};
+
+  @override
+  String? readSelectedDefaultPreset(Map<String, dynamic>? namespaceValue) {
+    final raw = namespaceValue?[fieldSelectedDefaultPreset];
+    if (raw is! String) return null;
+    final trimmed = raw.trim();
+    return trimmed.isEmpty ? null : trimmed;
+  }
+
   static int? _readIntField(Map<String, dynamic>? map, String key) {
     final raw = map?[key];
     if (raw is int) return raw;
     if (raw is num) return raw.toInt();
+    if (raw is String) return int.tryParse(raw.trim());
+    return null;
+  }
+
+  static int? _readRoundedIntField(Map<String, dynamic>? map, String key) {
+    final raw = map?[key];
+    if (raw is num) return raw.round();
     if (raw is String) return int.tryParse(raw.trim());
     return null;
   }

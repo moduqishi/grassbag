@@ -1700,31 +1700,28 @@ class GrassBagAppState {
 
   /// Active sending behavior while the assistant is streaming (`'steer'` or `'queue'`).
   String get busyEnterMode {
-    final convNsKey =
-        kernel.settingsPort.namespaceFor(SettingsDomain.conversation);
+    final settingsPort = kernel.settingsPort;
+    final convNsKey = settingsPort.namespaceFor(SettingsDomain.conversation);
     final convNs = dshNamespaces.where((n) => n.ns == convNsKey).firstOrNull;
-    final raw = convNs?.value['busyEnter']?.toString().trim().toLowerCase();
-    return raw == 'steer' ? 'steer' : 'queue';
+    return settingsPort.readBusyEnterMode(convNs?.value);
   }
 
   /// Conversation body font size (12..20, default 14) synced with theme settings.
   int get chatFontSize {
-    final themeNsKey = kernel.settingsPort.namespaceFor(SettingsDomain.theme);
+    final settingsPort = kernel.settingsPort;
+    final themeNsKey = settingsPort.namespaceFor(SettingsDomain.theme);
     final themeNs =
         effectiveDshNamespaces.where((n) => n.ns == themeNsKey).firstOrNull;
-    final raw = themeNs?.value['fontSize'];
-    final parsed = raw is num ? raw.round() : int.tryParse(raw?.toString() ?? '');
-    return (parsed ?? 14).clamp(12, 20);
+    return settingsPort.readChatFontSize(themeNs?.value);
   }
 
   /// Code block & diff font size (10..16, default 12) synced with theme settings.
   int get codeFontSize {
-    final themeNsKey = kernel.settingsPort.namespaceFor(SettingsDomain.theme);
+    final settingsPort = kernel.settingsPort;
+    final themeNsKey = settingsPort.namespaceFor(SettingsDomain.theme);
     final themeNs =
         effectiveDshNamespaces.where((n) => n.ns == themeNsKey).firstOrNull;
-    final raw = themeNs?.value['codeFontSize'];
-    final parsed = raw is num ? raw.round() : int.tryParse(raw?.toString() ?? '');
-    return (parsed ?? 12).clamp(10, 16);
+    return settingsPort.readCodeFontSize(themeNs?.value);
   }
   final bool onboardingCompleted;
   final NativeRuntimeStatus nativeRuntimeStatus;
@@ -10244,9 +10241,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final supported = identical(tiers, kPermissionTiers)
           ? const <String>{}
           : tiers.map((t) => t.id).toSet();
+      final settingsPort = state.kernel.settingsPort;
+      final permNs = settingsPort.namespaceFor(SettingsDomain.permissions);
       final current = tiers.where((t) => t.isDefault).firstOrNull?.id ??
-          state.dshNamespaces.where((n) => n.ns == 'permission')
-              .firstOrNull?.value['defaultPreset']?.toString();
+          settingsPort.readDefaultPermissionPreset(
+            state.dshNamespaces.where((n) => n.ns == permNs).firstOrNull?.value,
+          );
       final confirmed = _boundedOrdinaryPermission(previous, supported, current);
       permission = confirmed ?? 'read-only';
       _unconfirmedOrdinaryPermission = confirmed == null ? previous : null;
@@ -14927,7 +14927,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     String requested,
     bool Function() stillOwnsChoice,
   ) {
-    const ns = 'permission';
+    final settingsPort = state.kernel.settingsPort;
+    final ns = settingsPort.namespaceFor(SettingsDomain.permissions);
     return _serializeNamespaceWrite<bool>('${state.activeHostId}:$ns', () async {
       if (!stillOwnsChoice()) return false;
       final known = state.dshNamespaces.where((n) => n.ns == ns).firstOrNull;
@@ -14939,9 +14940,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           : '主机当前默认权限：${labelFor(actual)}';
 
       if (known?.writable == false) {
-        final actual = known?.value['defaultPreset'];
+        final actual = settingsPort.readDefaultPermissionPreset(known?.value);
         showToast('$_kernelName 将默认权限标记为只读', tone: ToastTone.warn,
-            detail: currentLabel(actual is String ? actual : null));
+            detail: currentLabel(actual));
         return false;
       }
 
@@ -14976,17 +14977,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       try {
         final response = await client.patchSettings({
           'ns': ns,
-          'patch': {'defaultPreset': requested},
+          'patch': settingsPort.buildDefaultPermissionPresetPatch(requested),
         });
         if (!stillOwnsChoice()) return false;
         final resultView = parseDescriptor(response['result']);
         final view = resultView ?? await readEffective();
         if (!stillOwnsChoice()) return false;
         retainEffective(view);
-        final actual = view?.value['defaultPreset'];
+        final actual = settingsPort.readDefaultPermissionPreset(view?.value);
         if (actual != requested) {
           showToast('$_kernelName 未确认权限切换，仍保留当前会话权限', tone: ToastTone.warn,
-              detail: currentLabel(actual is String ? actual : null));
+              detail: currentLabel(actual));
           return false;
         }
         return true;
@@ -14998,9 +14999,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           final view = await readEffective();
           if (!stillOwnsChoice()) return false;
           retainEffective(view);
-          final actual = view?.value['defaultPreset'] ?? known?.value['defaultPreset'];
+          final actual = settingsPort.readDefaultPermissionPreset(view?.value) ??
+              settingsPort.readDefaultPermissionPreset(known?.value);
           showToast('权限由 $_kernelName 主机配置覆盖，未切换', tone: ToastTone.warn,
-              detail: '${currentLabel(actual is String ? actual : null)}。'
+              detail: '${currentLabel(actual)}。'
                   '由家目录补丁或启动参数覆盖；请在主机上检查对应配置。');
         } else {
           showError('切换 $_kernelName 权限失败', error: e);
@@ -18116,15 +18118,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final permNs = settingsPort.namespaceFor(SettingsDomain.permissions);
       var nextPreset = state.activePresetId;
       var nextPerm = state.activePermissionId;
+      final selectedDefault = settingsPort.readSelectedDefaultPreset(nextVal);
+      final defaultPermission =
+          settingsPort.readDefaultPermissionPreset(nextVal);
       if (!state.isTemporaryChat && presetGen == _presetSelectionGen &&
-          ns == presetRegistryNs && nextVal['selectedDefault'] is String &&
+          ns == presetRegistryNs && selectedDefault != null &&
           !hasLockedActiveSession) {
-        nextPreset = nextVal['selectedDefault'].toString();
+        nextPreset = selectedDefault;
       }
       if (!state.isTemporaryChat && state.activeSessionId == null &&
           permissionGen == _permissionSelectionGen &&
-          ns == permNs && nextVal['defaultPreset'] is String) {
-        nextPerm = nextVal['defaultPreset'].toString();
+          ns == permNs && defaultPermission != null) {
+        nextPerm = defaultPermission;
       }
       state = state.copyWith(
         dshNamespaces: currentList,
@@ -18133,7 +18138,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       );
       if (!state.isTemporaryChat && state.activeSessionId == null &&
           permissionGen == _permissionSelectionGen &&
-          ns == permNs && nextVal['defaultPreset'] is String) {
+          ns == permNs && defaultPermission != null) {
         _syncNativeChatPermissionPreset(nextPerm);
       }
       if (!skipHydrate && settingsPort.requiresLiveDomainHydration(ns)) {
@@ -18197,8 +18202,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           : {...existing.value, ...patch};
       var nextRev = (existing?.revision ?? 0) + 1;
 
+      final permissionsNs =
+          state.kernel.settingsPort.namespaceFor(SettingsDomain.permissions);
       // Never show a permission change until the host accepts it.
-      if (ns != 'permission' && !replace && existing != null) {
+      if (ns != permissionsNs && !replace && existing != null) {
         final optimisticList = List<DshSettingsNamespace>.of(state.dshNamespaces);
         final optIdx = optimisticList.indexWhere((e) => e.ns == ns);
         if (optIdx >= 0) {
@@ -18311,15 +18318,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final permNs = settingsPort.namespaceFor(SettingsDomain.permissions);
       var nextPreset = state.activePresetId;
       var nextPerm = state.activePermissionId;
+      final selectedDefault = settingsPort.readSelectedDefaultPreset(nextVal);
+      final defaultPermission =
+          settingsPort.readDefaultPermissionPreset(nextVal);
       if (!state.isTemporaryChat && presetGen == _presetSelectionGen &&
-          ns == presetRegistryNs && nextVal['selectedDefault'] is String &&
+          ns == presetRegistryNs && selectedDefault != null &&
           !hasLockedActiveSession) {
-        nextPreset = nextVal['selectedDefault'].toString();
+        nextPreset = selectedDefault;
       }
       if (!state.isTemporaryChat && state.activeSessionId == null &&
           permissionGen == _permissionSelectionGen &&
-          ns == permNs && nextVal['defaultPreset'] is String) {
-        nextPerm = nextVal['defaultPreset'].toString();
+          ns == permNs && defaultPermission != null) {
+        nextPerm = defaultPermission;
       }
       state = state.copyWith(
         dshNamespaces: currentList,
@@ -18328,7 +18338,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       );
       if (!state.isTemporaryChat && state.activeSessionId == null &&
           permissionGen == _permissionSelectionGen &&
-          ns == permNs && nextVal['defaultPreset'] is String) {
+          ns == permNs && defaultPermission != null) {
         _syncNativeChatPermissionPreset(nextPerm);
       }
       if (!skipHydrate && settingsPort.requiresLiveDomainHydration(ns)) {
@@ -20107,17 +20117,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   Future<void> setBusyEnterMode(String mode) async {
     final nextMode = mode == 'steer' ? 'steer' : 'queue';
-    final convNsKey =
-        state.kernel.settingsPort.namespaceFor(SettingsDomain.conversation);
+    final settingsPort = state.kernel.settingsPort;
+    final convNsKey = settingsPort.namespaceFor(SettingsDomain.conversation);
+    final patch = settingsPort.buildBusyEnterModePatch(nextMode);
     final currentList = List<DshSettingsNamespace>.of(state.dshNamespaces);
     final idx = currentList.indexWhere((n) => n.ns == convNsKey);
     if (idx >= 0) {
       final existing = currentList[idx];
-      if (existing.value['busyEnter']?.toString().trim().toLowerCase() == nextMode) {
+      if (settingsPort.readBusyEnterMode(existing.value) == nextMode) {
         return;
       }
       currentList[idx] = existing.copyWith(
-        value: {...existing.value, 'busyEnter': nextMode},
+        value: {...existing.value, ...patch},
       );
     } else {
       currentList.add(
@@ -20128,7 +20139,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           group: '对话',
           revision: 0,
           schema: const <String, dynamic>{},
-          value: {'busyEnter': nextMode},
+          value: Map<String, dynamic>.from(patch),
         ),
       );
     }
@@ -20136,7 +20147,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (_liveClient != null) {
       await patchDshNamespace(
         convNsKey,
-        {'busyEnter': nextMode},
+        patch,
         silent: true,
         skipHydrate: true,
         suppressErrorToast: true,
@@ -27927,14 +27938,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               settingsPort.namespaceFor(SettingsDomain.presetRegistry);
           final permNs = settingsPort.namespaceFor(SettingsDomain.permissions);
           for (final ns in parsedNamespaces) {
-            if (ns.ns == presetRegistryNs &&
-                ns.value['selectedDefault'] is String &&
-                applyPreset) {
-              next = next.copyWith(activePresetId: ns.value['selectedDefault'].toString());
-            } else if (ns.ns == permNs &&
-                ns.value['defaultPreset'] is String &&
-                applyPermission) {
-              next = next.copyWith(activePermissionId: ns.value['defaultPreset'].toString());
+            if (ns.ns == presetRegistryNs && applyPreset) {
+              final selectedPreset =
+                  settingsPort.readSelectedDefaultPreset(ns.value);
+              if (selectedPreset != null) {
+                next = next.copyWith(activePresetId: selectedPreset);
+              }
+            } else if (ns.ns == permNs && applyPermission) {
+              final defaultPerm =
+                  settingsPort.readDefaultPermissionPreset(ns.value);
+              if (defaultPerm != null) {
+                next = next.copyWith(activePermissionId: defaultPerm);
+              }
             }
           }
           _syncNativeChatPermissionPreset(next.activePermissionId);

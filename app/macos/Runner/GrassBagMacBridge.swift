@@ -55,6 +55,127 @@ internal enum GbMacAudioSourceValidationResult: Equatable {
   case rejected(reason: String)
 }
 
+internal final class GbNoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate {
+  func urlSession(
+    _ session: URLSession,
+    task: URLSessionTask,
+    willPerformHTTPRedirection response: HTTPURLResponse,
+    newRequest request: URLRequest,
+    completionHandler: @escaping (URLRequest?) -> Void
+  ) {
+    completionHandler(nil)
+  }
+}
+
+internal func gbMakeDirectNoRedirectURLSession(
+  timeoutIntervalForRequest: TimeInterval,
+  timeoutIntervalForResource: TimeInterval? = nil,
+  httpMaximumConnectionsPerHost: Int? = nil,
+  protocolClasses: [AnyClass]? = nil
+) -> URLSession {
+  let cfg = URLSessionConfiguration.ephemeral
+  cfg.connectionProxyDictionary = [:]
+  cfg.httpShouldSetCookies = false
+  cfg.httpCookieAcceptPolicy = .never
+  cfg.urlCache = nil
+  cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+  cfg.timeoutIntervalForRequest = timeoutIntervalForRequest
+  if let resourceTimeout = timeoutIntervalForResource {
+    cfg.timeoutIntervalForResource = resourceTimeout
+  }
+  if let maxConns = httpMaximumConnectionsPerHost {
+    cfg.httpMaximumConnectionsPerHost = maxConns
+  }
+  if let protocolClasses = protocolClasses {
+    cfg.protocolClasses = protocolClasses
+  }
+  return URLSession(configuration: cfg, delegate: GbNoRedirectSessionDelegate(), delegateQueue: nil)
+}
+
+internal struct GbSyncHttpProbeResponse {
+  let statusCode: Int
+  let data: Data?
+  let latencyMs: Int
+  let timedOut: Bool
+}
+
+internal final class GbSyncHttpProbeState {
+  private let lock = NSLock()
+  private var settled = false
+  private var statusCode = 0
+  private var data: Data?
+  private var latencyMs = 1
+  private var timedOut = false
+
+  @discardableResult
+  func complete(statusCode: Int, data: Data?, latencyMs: Int) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    guard !settled else { return false }
+    settled = true
+    self.statusCode = statusCode
+    self.data = data
+    self.latencyMs = latencyMs
+    self.timedOut = false
+    return true
+  }
+
+  func markTimedOutIfUnsettled(latencyMs: Int) -> GbSyncHttpProbeResponse {
+    lock.lock()
+    defer { lock.unlock() }
+    if !settled {
+      settled = true
+      self.timedOut = true
+      self.latencyMs = latencyMs
+    }
+    return GbSyncHttpProbeResponse(
+      statusCode: statusCode,
+      data: data,
+      latencyMs: self.latencyMs,
+      timedOut: timedOut
+    )
+  }
+
+  func snapshot() -> GbSyncHttpProbeResponse {
+    lock.lock()
+    defer { lock.unlock() }
+    return GbSyncHttpProbeResponse(
+      statusCode: statusCode,
+      data: data,
+      latencyMs: latencyMs,
+      timedOut: timedOut
+    )
+  }
+}
+
+internal func gbPerformSyncHttpProbe(
+  session: URLSession,
+  request: URLRequest,
+  waitTimeout: TimeInterval
+) -> GbSyncHttpProbeResponse {
+  let sem = DispatchSemaphore(value: 0)
+  let state = GbSyncHttpProbeState()
+  let start = DispatchTime.now()
+
+  let task = session.dataTask(with: request) { data, resp, _ in
+    let elapsedMs = max(1, Int((DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000))
+    let httpStatus = (resp as? HTTPURLResponse)?.statusCode ?? 0
+    let body = (resp is HTTPURLResponse) ? data : nil
+    if state.complete(statusCode: httpStatus, data: body, latencyMs: elapsedMs) {
+      sem.signal()
+    }
+  }
+  task.resume()
+
+  _ = sem.wait(timeout: .now() + waitTimeout)
+  let elapsedMs = max(1, Int((DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000))
+  let outcome = state.markTimedOutIfUnsettled(latencyMs: elapsedMs)
+  if outcome.timedOut {
+    task.cancel()
+  }
+  return outcome
+}
+
 internal func gbDefaultMacAudioAllowedLocalRoots() -> [URL] {
   var roots: [URL] = [FileManager.default.temporaryDirectory]
   if let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
@@ -3296,7 +3417,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     return nil
   }
 
-  private func probeEndpointSync(
+  internal func probeEndpointSync(
     host: String,
     port: Int,
     session: URLSession,
@@ -3305,23 +3426,19 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
   ) -> [String: Any]? {
     let isLoopback = host == "127.0.0.1" || host == "localhost"
     var probeMeta: [String: Any]?
-    var latencyMs = 1
+    var latencyMs = 0
 
     // 1. Unauthenticated DSH / dsh-gbridge discovery probe (`/plugins/events?probe=1`)
     if let probeURL = URL(string: "http://\(host):\(port)/plugins/events?probe=1") {
-      let sem0 = DispatchSemaphore(value: 0)
-      let start0 = DispatchTime.now()
       var pReq = URLRequest(url: probeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 0.45)
       pReq.httpMethod = "GET"
-      session.dataTask(with: pReq) { data, resp, _ in
-        defer { sem0.signal() }
-        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return }
-        if let parsed = self.parseSseProbeJson(data) {
-          probeMeta = parsed
-          latencyMs = max(1, Int((DispatchTime.now().uptimeNanoseconds - start0.uptimeNanoseconds) / 1_000_000))
-        }
-      }.resume()
-      _ = sem0.wait(timeout: .now() + 0.55)
+      let probeResp = gbPerformSyncHttpProbe(session: session, request: pReq, waitTimeout: 0.55)
+      if !probeResp.timedOut,
+         probeResp.statusCode == 200,
+         let parsed = self.parseSseProbeJson(probeResp.data) {
+        probeMeta = parsed
+        latencyMs = max(1, probeResp.latencyMs)
+      }
     }
 
     // 2. Verify `/gbridge/v1/capabilities` (testing each candidate token + saved cookie when available on local Mac)
@@ -3339,10 +3456,6 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
 
       var lastUnauthorizedHit: [String: Any]?
       for attempt in authAttempts {
-        let sem = DispatchSemaphore(value: 0)
-        var statusCode = 0
-        var respData: Data?
-        let start = DispatchTime.now()
         var req = URLRequest(url: capsURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 0.55)
         req.httpMethod = "GET"
         if let tok = attempt.token, !tok.isEmpty {
@@ -3351,15 +3464,10 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
         if let ck = attempt.cookie, !ck.isEmpty {
           req.setValue(ck, forHTTPHeaderField: "Cookie")
         }
-        session.dataTask(with: req) { data, resp, _ in
-          defer { sem.signal() }
-          guard let http = resp as? HTTPURLResponse else { return }
-          statusCode = http.statusCode
-          respData = data
-        }.resume()
-        _ = sem.wait(timeout: .now() + 0.65)
-
-        let ms = max(1, Int((DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000))
+        let capsResp = gbPerformSyncHttpProbe(session: session, request: req, waitTimeout: 0.65)
+        let statusCode = capsResp.timedOut ? 0 : capsResp.statusCode
+        let respData = capsResp.timedOut ? nil : capsResp.data
+        let ms = max(1, capsResp.latencyMs)
         if statusCode == 200 || statusCode == 401 || statusCode == 403 {
           var dshVer = ""
           var bridgeVer = (probeMeta?["bridgeVersion"] as? String) ?? ""
@@ -3392,7 +3500,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
             "name": defaultName,
             "address": "http://\(host):\(port)",
             "port": port,
-            "latencyMs": min(ms, latencyMs > 0 ? ms : ms),
+            "latencyMs": latencyMs > 0 ? min(ms, latencyMs) : ms,
             "isDsh": true,
             "hasGbridge": true,
             "requiresAuth": requiresAuth,
@@ -3441,7 +3549,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
           : (hostNameRaw.isEmpty ? "DSH (\(host):\(port))" : "\(hostNameRaw.replacingOccurrences(of: ".local", with: "")) (:\(port))"),
         "address": "http://\(host):\(port)",
         "port": port,
-        "latencyMs": latencyMs,
+        "latencyMs": max(1, latencyMs),
         "isDsh": true,
         "hasGbridge": hasGbridge,
         "requiresAuth": (meta["requiresAuth"] as? Bool) ?? true,
@@ -3458,30 +3566,23 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     guard let healthURL = URL(string: "http://\(host):\(port)/api/health") else { return nil }
     var hReq = URLRequest(url: healthURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 0.50)
     hReq.httpMethod = "GET"
-    let sem2 = DispatchSemaphore(value: 0)
-    let start2 = DispatchTime.now()
-    var vanillaFound: [String: Any]?
-    session.dataTask(with: hReq) { _, resp, _ in
-      defer { sem2.signal() }
-      guard let http = resp as? HTTPURLResponse else { return }
-      if http.statusCode == 200 || http.statusCode == 401 || http.statusCode == 403 {
-        let ms = Int((DispatchTime.now().uptimeNanoseconds - start2.uptimeNanoseconds) / 1_000_000)
-        vanillaFound = [
-          "name": isLoopback ? "本机 Mac (dsh web)" : "dsh web (\(host):\(port))",
-          "address": "http://\(host):\(port)",
-          "port": port,
-          "latencyMs": max(1, ms),
-          "isDsh": true,
-          "hasGbridge": false,
-          "requiresAuth": http.statusCode == 401 || http.statusCode == 403,
-          "tokenValid": false,
-          "cookieValid": false,
-          "surface": "vanilla",
-        ]
-      }
-    }.resume()
-    _ = sem2.wait(timeout: .now() + 0.60)
-    return vanillaFound
+    let healthResp = gbPerformSyncHttpProbe(session: session, request: hReq, waitTimeout: 0.60)
+    if !healthResp.timedOut,
+       healthResp.statusCode == 200 || healthResp.statusCode == 401 || healthResp.statusCode == 403 {
+      return [
+        "name": isLoopback ? "本机 Mac (dsh web)" : "dsh web (\(host):\(port))",
+        "address": "http://\(host):\(port)",
+        "port": port,
+        "latencyMs": max(1, healthResp.latencyMs),
+        "isDsh": true,
+        "hasGbridge": false,
+        "requiresAuth": healthResp.statusCode == 401 || healthResp.statusCode == 403,
+        "tokenValid": false,
+        "cookieValid": false,
+        "surface": "vanilla",
+      ]
+    }
+    return nil
   }
 
   private func rankLocalDshHit(_ hit: [String: Any]) -> Int {
@@ -3499,12 +3600,12 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
 
   private func scanLanHosts(port: Int, result: @escaping FlutterResult) {
     DispatchQueue.global(qos: .userInitiated).async {
-      let cfg = URLSessionConfiguration.ephemeral
-      cfg.timeoutIntervalForRequest = 0.55
-      cfg.timeoutIntervalForResource = 0.65
-      cfg.httpMaximumConnectionsPerHost = 4
-      let session = URLSession(configuration: cfg)
-      defer { session.finishTasksAndInvalidate() }
+      let session = gbMakeDirectNoRedirectURLSession(
+        timeoutIntervalForRequest: 0.55,
+        timeoutIntervalForResource: 0.65,
+        httpMaximumConnectionsPerHost: 4
+      )
+      defer { session.invalidateAndCancel() }
 
       let localTokens = self.readLocalCandidateTokens()
       let localCookie = self.vaultGet(key: "host_cookie_local")
@@ -3569,10 +3670,11 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
 
   private func discoverLocalMacDsh(result: @escaping FlutterResult) {
     DispatchQueue.global(qos: .userInitiated).async {
-      let cfg = URLSessionConfiguration.ephemeral
-      cfg.timeoutIntervalForRequest = 0.55
-      let session = URLSession(configuration: cfg)
-      defer { session.finishTasksAndInvalidate() }
+      let session = gbMakeDirectNoRedirectURLSession(
+        timeoutIntervalForRequest: 0.55,
+        timeoutIntervalForResource: 0.65
+      )
+      defer { session.invalidateAndCancel() }
 
       let catalog = self.collectMacDshCoreCatalog()
       let configuredMode = self.readConfiguredMacDshEngineMode()
@@ -3714,23 +3816,20 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
       if resolvedDshVer.isEmpty {
         for internalPort in livePorts.internalPorts {
           if let probeURL = URL(string: "http://127.0.0.1:\(internalPort)/plugins/events?probe=1") {
-            let sem = DispatchSemaphore(value: 0)
-            var foundVer = ""
             var pReq = URLRequest(url: probeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 0.40)
             pReq.httpMethod = "GET"
-            session.dataTask(with: pReq) { data, resp, _ in
-              defer { sem.signal() }
-              guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
-                    let meta = self.parseSseProbeJson(data),
-                    let graph = meta["graph"] as? [String: Any],
-                    let release = graph["release"] as? [String: Any],
-                    let ver = release["version"] as? String else { return }
-              foundVer = self.sanitizeDshVersion(ver)
-            }.resume()
-            _ = sem.wait(timeout: .now() + 0.50)
-            if !foundVer.isEmpty {
-              resolvedDshVer = foundVer
-              break
+            let verResp = gbPerformSyncHttpProbe(session: session, request: pReq, waitTimeout: 0.50)
+            if !verResp.timedOut,
+               verResp.statusCode == 200,
+               let meta = self.parseSseProbeJson(verResp.data),
+               let graph = meta["graph"] as? [String: Any],
+               let release = graph["release"] as? [String: Any],
+               let ver = release["version"] as? String {
+              let foundVer = self.sanitizeDshVersion(ver)
+              if !foundVer.isEmpty {
+                resolvedDshVer = foundVer
+                break
+              }
             }
           }
         }
@@ -4331,20 +4430,16 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
       self.managedEngineLock.unlock()
 
       if running, let capsURL = URL(string: "\(url)/gbridge/v1/capabilities") {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 1.5
-        let session = URLSession(configuration: cfg)
-        defer { session.finishTasksAndInvalidate() }
+        let session = gbMakeDirectNoRedirectURLSession(
+          timeoutIntervalForRequest: 1.5,
+          timeoutIntervalForResource: 2.0
+        )
+        defer { session.invalidateAndCancel() }
         var req = URLRequest(url: capsURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 1.5)
+        req.httpMethod = "GET"
         if !token.isEmpty { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
-        let sem = DispatchSemaphore(value: 0)
-        var ok = false
-        session.dataTask(with: req) { _, resp, _ in
-          if let http = resp as? HTTPURLResponse, http.statusCode == 200 { ok = true }
-          sem.signal()
-        }.resume()
-        _ = sem.wait(timeout: .now() + 2.0)
-        if ok {
+        let healthResp = gbPerformSyncHttpProbe(session: session, request: req, waitTimeout: 2.0)
+        if !healthResp.timedOut && healthResp.statusCode == 200 {
           DispatchQueue.main.async {
             result(["ok": true, "address": url, "token": token])
           }

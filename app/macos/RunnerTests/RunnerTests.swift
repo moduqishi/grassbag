@@ -1,5 +1,6 @@
 import AVFoundation
 import Cocoa
+import Darwin
 import FlutterMacOS
 @testable import grassbag
 import Speech
@@ -425,5 +426,414 @@ final class RunnerTests: XCTestCase {
         break
       }
     }
+  }
+
+  // MARK: - 5. Direct No-Redirect Probe Session & Sync Timeout Hardening (R21-A1)
+
+  func testDirectNoRedirectSessionDisablesProxyAndUsesNoRedirectDelegate() {
+    let session = gbMakeDirectNoRedirectURLSession(
+      timeoutIntervalForRequest: 0.55,
+      timeoutIntervalForResource: 0.65,
+      httpMaximumConnectionsPerHost: 4
+    )
+    defer { session.invalidateAndCancel() }
+
+    let proxyDict = session.configuration.connectionProxyDictionary
+    XCTAssertNotNil(proxyDict, "Direct probe session must explicitly set connectionProxyDictionary")
+    XCTAssertTrue(proxyDict?.isEmpty == true, "Direct probe session must set connectionProxyDictionary to empty dictionary [:]")
+    XCTAssertTrue(session.delegate is GbNoRedirectSessionDelegate, "Direct probe session must attach GbNoRedirectSessionDelegate")
+    XCTAssertFalse(session.configuration.httpShouldSetCookies)
+    XCTAssertEqual(session.configuration.httpCookieAcceptPolicy, .never)
+  }
+
+  func testSyncHttpProbeDoesNotFollow302RedirectOrLeakCredentials() throws {
+    let trapServer = try GbLoopbackHttpServer { _ in
+      return "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+    }
+    defer { trapServer.stop() }
+
+    let primaryServer = try GbLoopbackHttpServer { _ in
+      return "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:\(trapServer.port)/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    }
+    defer { primaryServer.stop() }
+
+    let session = gbMakeDirectNoRedirectURLSession(
+      timeoutIntervalForRequest: 1.0,
+      timeoutIntervalForResource: 1.5
+    )
+    defer { session.invalidateAndCancel() }
+
+    let targetURL = URL(string: "http://127.0.0.1:\(primaryServer.port)/gbridge/v1/capabilities")!
+    var req = URLRequest(url: targetURL)
+    req.httpMethod = "GET"
+    req.setValue("Bearer super-secret-local-token", forHTTPHeaderField: "Authorization")
+    req.setValue("dsh_session=secret-cookie-value", forHTTPHeaderField: "Cookie")
+
+    let resp = gbPerformSyncHttpProbe(session: session, request: req, waitTimeout: 1.5)
+    XCTAssertFalse(resp.timedOut, "302 response should complete immediately without timing out")
+    XCTAssertEqual(resp.statusCode, 302, "302 redirect must be returned as-is without following")
+
+    let primaryReqs = primaryServer.receivedRequests()
+    XCTAssertEqual(primaryReqs.count, 1)
+    XCTAssertTrue(primaryReqs[0].contains("Authorization: Bearer super-secret-local-token"))
+    XCTAssertTrue(primaryReqs[0].contains("Cookie: dsh_session=secret-cookie-value"))
+
+    let trapReqs = trapServer.receivedRequests()
+    XCTAssertTrue(
+      trapReqs.isEmpty,
+      "Redirect target must never be contacted or receive Authorization/Cookie headers"
+    )
+  }
+
+  func testProbeEndpointSyncRejects302CaptivePortalAndDoesNotLeakCredentials() throws {
+    let portalTrap = try GbLoopbackHttpServer { _ in
+      return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 22\r\nConnection: close\r\n\r\n{\"dshVersion\":\"1.0.0\"}"
+    }
+    defer { portalTrap.stop() }
+
+    let spoofedHost = try GbLoopbackHttpServer { _ in
+      return "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:\(portalTrap.port)/login\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    }
+    defer { spoofedHost.stop() }
+
+    let session = gbMakeDirectNoRedirectURLSession(
+      timeoutIntervalForRequest: 0.55,
+      timeoutIntervalForResource: 0.65
+    )
+    defer { session.invalidateAndCancel() }
+
+    let bridge = GrassBagMacBridge()
+    let hit = bridge.probeEndpointSync(
+      host: "127.0.0.1",
+      port: Int(spoofedHost.port),
+      session: session,
+      candidateTokens: ["tok-secret-1"],
+      candidateCookie: "sid=cookie-secret-1"
+    )
+
+    XCTAssertNil(hit, "302 redirect from captive portal or spoofed host must not produce a valid DSH hit")
+    XCTAssertTrue(
+      portalTrap.receivedRequests().isEmpty,
+      "probeEndpointSync must never follow 302 redirects or leak Bearer/Cookie credentials"
+    )
+  }
+
+  func testSyncHttpProbeCancelsSlowTaskOnTimeoutAndIgnoresLateCallback() {
+    GbProbeMockURLProtocol.reset()
+    defer { GbProbeMockURLProtocol.reset() }
+
+    let cancelledExp = expectation(description: "Timed-out URLSession task is cancelled")
+    let lateSentExp = expectation(description: "Late callback fired after timeout")
+    let slowURL = URL(string: "http://127.0.0.1:3081/slow-probe")!
+
+    GbProbeMockURLProtocol.setHandler { _ in
+      return .slow(
+        delay: 0.30,
+        statusCode: 200,
+        body: Data("{\"late\":true}".utf8),
+        onCancel: { cancelledExp.fulfill() },
+        onLateAttempt: { lateSentExp.fulfill() }
+      )
+    }
+
+    let session = gbMakeDirectNoRedirectURLSession(
+      timeoutIntervalForRequest: 2.0,
+      timeoutIntervalForResource: 2.0,
+      protocolClasses: [GbProbeMockURLProtocol.self]
+    )
+    defer { session.invalidateAndCancel() }
+
+    var req = URLRequest(url: slowURL)
+    req.httpMethod = "GET"
+    let resp = gbPerformSyncHttpProbe(session: session, request: req, waitTimeout: 0.08)
+
+    XCTAssertTrue(resp.timedOut, "Slow probe exceeding waitTimeout must time out")
+    XCTAssertEqual(resp.statusCode, 0, "Timed-out probe must not report HTTP status")
+    XCTAssertNil(resp.data, "Timed-out probe must not return partial/late data")
+
+    wait(for: [cancelledExp, lateSentExp], timeout: 2.0)
+
+    // Verify one-shot state box rejects late completions after timeout without data race or overwrite.
+    let state = GbSyncHttpProbeState()
+    let timedOutSnapshot = state.markTimedOutIfUnsettled(latencyMs: 80)
+    XCTAssertTrue(timedOutSnapshot.timedOut)
+    XCTAssertEqual(timedOutSnapshot.statusCode, 0)
+    XCTAssertNil(timedOutSnapshot.data)
+
+    let group = DispatchGroup()
+    for i in 1...16 {
+      group.enter()
+      DispatchQueue.global(qos: .userInitiated).async {
+        let accepted = state.complete(statusCode: 200, data: Data("late-\(i)".utf8), latencyMs: 5)
+        XCTAssertFalse(accepted, "Late completion after timeout must be rejected")
+        group.leave()
+      }
+    }
+    group.wait()
+
+    let afterLate = state.snapshot()
+    XCTAssertTrue(afterLate.timedOut)
+    XCTAssertEqual(afterLate.statusCode, 0)
+    XCTAssertNil(afterLate.data)
+    XCTAssertEqual(afterLate.latencyMs, 80)
+  }
+
+  func testProbeEndpointSyncUsesMinimumPositiveLatencyAcrossStages() {
+    GbProbeMockURLProtocol.reset()
+    defer { GbProbeMockURLProtocol.reset() }
+
+    GbProbeMockURLProtocol.setHandler { request in
+      let path = request.url?.path ?? ""
+      if path == "/plugins/events" {
+        let sse = "data: {\"bridgeVersion\":\"1.2.3\",\"surface\":\"desktop\",\"graph\":{\"release\":{\"version\":\"2.0.0\"}}}\n\n"
+        return .respond(statusCode: 200, body: Data(sse.utf8), delay: 0.01)
+      }
+      if path == "/gbridge/v1/capabilities" {
+        return .respond(statusCode: 200, body: Data("{\"dshVersion\":\"2.0.0\",\"bridgeVersion\":\"1.2.3\"}".utf8), delay: 0.14)
+      }
+      return .respond(statusCode: 404, body: Data(), delay: 0)
+    }
+
+    let session = gbMakeDirectNoRedirectURLSession(
+      timeoutIntervalForRequest: 1.0,
+      timeoutIntervalForResource: 1.5,
+      protocolClasses: [GbProbeMockURLProtocol.self]
+    )
+    defer { session.invalidateAndCancel() }
+
+    let bridge = GrassBagMacBridge()
+    let hit = bridge.probeEndpointSync(
+      host: "127.0.0.1",
+      port: 3081,
+      session: session,
+      candidateTokens: ["valid-token"]
+    )
+
+    XCTAssertNotNil(hit)
+    let recordedLatency = (hit?["latencyMs"] as? Int) ?? 999
+    XCTAssertGreaterThanOrEqual(recordedLatency, 1)
+    XCTAssertLessThan(recordedLatency, 120, "latencyMs should use min(stage2Ms, stage1LatencyMs) rather than discarding stage 1 latency")
+  }
+}
+
+private enum GbProbeMockAction {
+  case respond(statusCode: Int, body: Data, delay: TimeInterval)
+  case redirect(statusCode: Int, location: URL)
+  case slow(delay: TimeInterval, statusCode: Int, body: Data, onCancel: () -> Void, onLateAttempt: () -> Void)
+}
+
+private final class GbProbeMockURLProtocol: URLProtocol {
+  private static let lock = NSLock()
+  private static var handler: ((URLRequest) -> GbProbeMockAction)?
+  private static var requests: [URLRequest] = []
+
+  private let stopLock = NSLock()
+  private var stopped = false
+  private var cancelCallback: (() -> Void)?
+
+  static func reset() {
+    lock.lock()
+    handler = nil
+    requests.removeAll()
+    lock.unlock()
+  }
+
+  static func setHandler(_ block: @escaping (URLRequest) -> GbProbeMockAction) {
+    lock.lock()
+    handler = block
+    lock.unlock()
+  }
+
+  static func recordedRequests() -> [URLRequest] {
+    lock.lock()
+    defer { lock.unlock() }
+    return requests
+  }
+
+  override class func canInit(with request: URLRequest) -> Bool {
+    return true
+  }
+
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+    return request
+  }
+
+  override func startLoading() {
+    let currentHandler: ((URLRequest) -> GbProbeMockAction)?
+    Self.lock.lock()
+    Self.requests.append(request)
+    currentHandler = Self.handler
+    Self.lock.unlock()
+
+    guard let url = request.url, let action = currentHandler?(request) else {
+      client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+      return
+    }
+
+    switch action {
+    case .respond(let statusCode, let body, let delay):
+      let send = { [weak self] in
+        guard let self = self else { return }
+        self.stopLock.lock()
+        let isStopped = self.stopped
+        self.stopLock.unlock()
+        guard !isStopped else { return }
+        if let resp = HTTPURLResponse(url: url, statusCode: statusCode, httpVersion: "HTTP/1.1", headerFields: nil) {
+          self.client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+          self.client?.urlProtocol(self, didLoad: body)
+          self.client?.urlProtocolDidFinishLoading(self)
+        }
+      }
+      if delay > 0 {
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delay, execute: send)
+      } else {
+        send()
+      }
+
+    case .redirect(let statusCode, let location):
+      let headers = ["Location": location.absoluteString]
+      guard let redirectResp = HTTPURLResponse(url: url, statusCode: statusCode, httpVersion: "HTTP/1.1", headerFields: headers) else {
+        client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+        return
+      }
+      var nextReq = URLRequest(url: location)
+      nextReq.httpMethod = request.httpMethod
+      nextReq.allHTTPHeaderFields = request.allHTTPHeaderFields
+      client?.urlProtocol(self, wasRedirectedTo: nextReq, redirectResponse: redirectResp)
+
+    case .slow(let delay, let statusCode, let body, let onCancel, let onLateAttempt):
+      stopLock.lock()
+      cancelCallback = onCancel
+      stopLock.unlock()
+      DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delay) { [weak self] in
+        defer { onLateAttempt() }
+        guard let self = self else { return }
+        self.stopLock.lock()
+        let isStopped = self.stopped
+        self.stopLock.unlock()
+        guard !isStopped else { return }
+        if let resp = HTTPURLResponse(url: url, statusCode: statusCode, httpVersion: "HTTP/1.1", headerFields: nil) {
+          self.client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+          self.client?.urlProtocol(self, didLoad: body)
+          self.client?.urlProtocolDidFinishLoading(self)
+        }
+      }
+    }
+  }
+
+  override func stopLoading() {
+    stopLock.lock()
+    stopped = true
+    let cb = cancelCallback
+    cancelCallback = nil
+    stopLock.unlock()
+    cb?()
+  }
+}
+
+private final class GbLoopbackHttpServer {
+  enum ServerError: Error { case socketFailed, bindFailed, listenFailed, getsocknameFailed }
+
+  let port: UInt16
+  private let listenFd: Int32
+  private let lock = NSLock()
+  private var stopped = false
+  private var requests: [String] = []
+  private let queue = DispatchQueue(label: "dev.grassbag.test.loopback.http", qos: .userInitiated)
+
+  init(responder: @escaping (String) -> String) throws {
+    let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { throw ServerError.socketFailed }
+    var yes: Int32 = 1
+    _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = 0
+    addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+    let bindRes = withUnsafePointer(to: &addr) { ptr in
+      ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+        Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+      }
+    }
+    guard bindRes == 0 else {
+      Darwin.close(fd)
+      throw ServerError.bindFailed
+    }
+    guard Darwin.listen(fd, 16) == 0 else {
+      Darwin.close(fd)
+      throw ServerError.listenFailed
+    }
+
+    var boundAddr = sockaddr_in()
+    var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let nameRes = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+      ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+        Darwin.getsockname(fd, sa, &boundLen)
+      }
+    }
+    guard nameRes == 0 else {
+      Darwin.close(fd)
+      throw ServerError.getsocknameFailed
+    }
+
+    self.listenFd = fd
+    self.port = UInt16(bigEndian: boundAddr.sin_port)
+
+    queue.async { [weak self] in
+      while let self = self {
+        self.lock.lock()
+        let isStopped = self.stopped
+        self.lock.unlock()
+        if isStopped { break }
+
+        var clientAddr = sockaddr_in()
+        var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let clientFd = withUnsafeMutablePointer(to: &clientAddr) { ptr in
+          ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+            Darwin.accept(self.listenFd, sa, &clientLen)
+          }
+        }
+        if clientFd < 0 { break }
+
+        var buf = [UInt8](repeating: 0, count: 4096)
+        let n = Darwin.read(clientFd, &buf, buf.count)
+        let rawReq = n > 0 ? (String(bytes: buf[0..<n], encoding: .utf8) ?? "") : ""
+        self.lock.lock()
+        self.requests.append(rawReq)
+        self.lock.unlock()
+
+        let rawResp = responder(rawReq)
+        let respBytes = Array(rawResp.utf8)
+        _ = respBytes.withUnsafeBytes { rawBuf in
+          Darwin.write(clientFd, rawBuf.baseAddress, respBytes.count)
+        }
+        Darwin.close(clientFd)
+      }
+    }
+  }
+
+  func receivedRequests() -> [String] {
+    lock.lock()
+    defer { lock.unlock() }
+    return requests
+  }
+
+  func stop() {
+    lock.lock()
+    if stopped {
+      lock.unlock()
+      return
+    }
+    stopped = true
+    lock.unlock()
+    _ = Darwin.shutdown(listenFd, SHUT_RDWR)
+    Darwin.close(listenFd)
+  }
+
+  deinit {
+    stop()
   }
 }

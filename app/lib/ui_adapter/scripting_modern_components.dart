@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
@@ -2316,6 +2317,1529 @@ class _FloatingGlassSecondaryPill extends StatelessWidget {
             onTap!();
           },
           child: content,
+        ),
+      ),
+    );
+  }
+}
+
+// =============================================================================
+// 9. <Map> — Interactive Web Mercator Pan/Zoom Map with Overlays
+// =============================================================================
+
+/// Geographic coordinate (WGS-84) with Web Mercator projection helpers.
+@immutable
+class ScriptingMapCoordinate {
+  const ScriptingMapCoordinate({
+    required this.latitude,
+    required this.longitude,
+  });
+
+  final double latitude;
+  final double longitude;
+
+  static const double _maxLat = 85.05112878;
+  static const double _earthRadiusMeters = 6378137.0;
+
+  /// Projects WGS-84 `(latitude, longitude)` to normalized Web Mercator `[0, 1] x [0, 1]`.
+  static Offset latLonToNormalized(double latitude, double longitude) {
+    final lat = latitude.clamp(-_maxLat, _maxLat);
+    final lon = ((longitude + 180.0) % 360.0 + 360.0) % 360.0 - 180.0;
+    final x = (lon + 180.0) / 360.0;
+    final latRad = lat * math.pi / 180.0;
+    final y = (1.0 -
+            math.log(math.tan(latRad) + 1.0 / math.cos(latRad)) / math.pi) /
+        2.0;
+    return Offset(x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
+  }
+
+  /// Inverse Web Mercator projection from normalized `[0, 1] x [0, 1]` to WGS-84.
+  static ScriptingMapCoordinate normalizedToLatLon(double nx, double ny) {
+    final lon = nx.clamp(0.0, 1.0) * 360.0 - 180.0;
+    final n = math.pi - 2.0 * math.pi * ny.clamp(0.0, 1.0);
+    final latRad = math.atan(0.5 * (math.exp(n) - math.exp(-n)));
+    final lat = (latRad * 180.0 / math.pi).clamp(-_maxLat, _maxLat);
+    return ScriptingMapCoordinate(latitude: lat, longitude: lon);
+  }
+
+  /// Projects [coordinate] onto a local viewport of [size] centered at [center]
+  /// with Web Mercator zoom level [zoom] (`256 * 2^zoom` world pixels).
+  static Offset projectToCanvas(
+    ScriptingMapCoordinate coordinate, {
+    required ScriptingMapCoordinate center,
+    required double zoom,
+    required Size size,
+  }) {
+    final worldSize = 256.0 * math.pow(2.0, zoom.clamp(1.0, 20.0));
+    final cNorm = latLonToNormalized(center.latitude, center.longitude);
+    final pNorm = latLonToNormalized(coordinate.latitude, coordinate.longitude);
+    var dx = (pNorm.dx - cNorm.dx) * worldSize;
+    if (dx > worldSize / 2) dx -= worldSize;
+    if (dx < -worldSize / 2) dx += worldSize;
+    final dy = (pNorm.dy - cNorm.dy) * worldSize;
+    return Offset(size.width / 2 + dx, size.height / 2 + dy);
+  }
+
+  /// Converts a ground radius in meters at [latitude] and [zoom] to logical pixels.
+  static double metersToPixels(double meters, double latitude, double zoom) {
+    final latRad = latitude.clamp(-_maxLat, _maxLat) * math.pi / 180.0;
+    final worldPixels = 256.0 * math.pow(2.0, zoom.clamp(1.0, 20.0));
+    final metersPerPixel =
+        (2.0 * math.pi * _earthRadiusMeters * math.cos(latRad)) / worldPixels;
+    if (metersPerPixel <= 1e-6) return 0.0;
+    return (meters / metersPerPixel).clamp(1.0, 10000.0);
+  }
+
+  /// Estimates a Web Mercator zoom level from a coordinate region's deltas.
+  static double zoomFromRegion(
+    ScriptingMapRegion region,
+    Size viewportSize,
+  ) {
+    final lonDelta = region.longitudeDelta.abs().clamp(0.0002, 360.0);
+    final latDelta = region.latitudeDelta.abs().clamp(0.0002, 170.0);
+    final w = math.max(120.0, viewportSize.width);
+    final h = math.max(120.0, viewportSize.height);
+    final zLon = math.log((w / 256.0) * (360.0 / lonDelta)) / math.ln2;
+    final zLat = math.log((h / 256.0) * (170.0 / latDelta)) / math.ln2;
+    return math.min(zLon, zLat).clamp(2.0, 18.0);
+  }
+}
+
+/// MapKit-style region (`center`, `latitudeDelta`, `longitudeDelta`).
+@immutable
+class ScriptingMapRegion {
+  const ScriptingMapRegion({
+    required this.center,
+    this.latitudeDelta = 0.04,
+    this.longitudeDelta = 0.04,
+  });
+
+  final ScriptingMapCoordinate center;
+  final double latitudeDelta;
+  final double longitudeDelta;
+}
+
+/// MapKit-style camera position (`center`, `zoom`).
+@immutable
+class ScriptingMapCameraPosition {
+  const ScriptingMapCameraPosition({
+    required this.center,
+    this.zoom = 13.0,
+  });
+
+  final ScriptingMapCoordinate center;
+  final double zoom;
+}
+
+/// Interactive map marker (`<Marker>`).
+@immutable
+class ScriptingMapMarker {
+  const ScriptingMapMarker({
+    required this.id,
+    required this.coordinate,
+    required this.title,
+    this.subtitle,
+    this.icon = CupertinoIcons.location_solid,
+    this.color,
+    this.badge,
+  });
+
+  final String id;
+  final ScriptingMapCoordinate coordinate;
+  final String title;
+  final String? subtitle;
+  final IconData icon;
+  final Color? color;
+  final String? badge;
+}
+
+/// Custom child widget anchored at a geographic coordinate (`<Annotation>`).
+@immutable
+class ScriptingMapAnnotation {
+  const ScriptingMapAnnotation({
+    required this.id,
+    required this.coordinate,
+    required this.child,
+    this.title,
+  });
+
+  final String id;
+  final ScriptingMapCoordinate coordinate;
+  final Widget child;
+  final String? title;
+}
+
+/// Geographic polyline trajectory (`<MapPolyline>`).
+@immutable
+class ScriptingMapPolyline {
+  const ScriptingMapPolyline({
+    required this.points,
+    this.color,
+    this.strokeWidth = 3.2,
+    this.dashed = false,
+    this.label,
+  });
+
+  final List<ScriptingMapCoordinate> points;
+  final Color? color;
+  final double strokeWidth;
+  final bool dashed;
+  final String? label;
+}
+
+/// Geographic geofence circle (`<MapCircle>`).
+@immutable
+class ScriptingMapCircle {
+  const ScriptingMapCircle({
+    required this.center,
+    required this.radiusMeters,
+    this.fillColor,
+    this.strokeColor,
+    this.strokeWidth = 1.6,
+    this.label,
+  });
+
+  final ScriptingMapCoordinate center;
+  final double radiusMeters;
+  final Color? fillColor;
+  final Color? strokeColor;
+  final double strokeWidth;
+  final String? label;
+}
+
+/// Interactive pan/zoom MapKit-parity map (`<Map>`) with Web Mercator
+/// projection, vector grid fallback, optional HTTPS tile overlay, markers,
+/// custom annotations, polylines, geofence circles, and Liquid Glass HUD.
+class ScriptingMapView extends StatefulWidget {
+  const ScriptingMapView({
+    super.key,
+    this.region,
+    this.cameraPosition,
+    this.markers = const <ScriptingMapMarker>[],
+    this.annotations = const <ScriptingMapAnnotation>[],
+    this.polylines = const <ScriptingMapPolyline>[],
+    this.circles = const <ScriptingMapCircle>[],
+    this.height = 240.0,
+    this.cornerRadius = 18.0,
+    this.tileUrlTemplate,
+    this.showControls = true,
+    this.showCoordinatesBadge = true,
+    this.selectedMarkerId,
+    this.onSelectMarker,
+    this.onSelectAnnotation,
+    this.tier = GrassBagGlassTier.liquid,
+  });
+
+  final ScriptingMapRegion? region;
+  final ScriptingMapCameraPosition? cameraPosition;
+  final List<ScriptingMapMarker> markers;
+  final List<ScriptingMapAnnotation> annotations;
+  final List<ScriptingMapPolyline> polylines;
+  final List<ScriptingMapCircle> circles;
+  final double height;
+  final double cornerRadius;
+  final String? tileUrlTemplate;
+  final bool showControls;
+  final bool showCoordinatesBadge;
+  final String? selectedMarkerId;
+  final ValueChanged<ScriptingMapMarker?>? onSelectMarker;
+  final ValueChanged<ScriptingMapAnnotation?>? onSelectAnnotation;
+  final GrassBagGlassTier tier;
+
+  /// Validates an optional HTTPS tile URL template (`{z}`, `{x}`, `{y}`).
+  static bool isAllowedTileTemplate(String? template) {
+    if (template == null) return false;
+    final trimmed = template.trim();
+    if (trimmed.isEmpty) return false;
+    final uri = Uri.tryParse(
+      trimmed.replaceAll('{z}', '1').replaceAll('{x}', '1').replaceAll('{y}', '1'),
+    );
+    return uri != null && uri.scheme == 'https' && uri.host.isNotEmpty;
+  }
+
+  @override
+  State<ScriptingMapView> createState() => _ScriptingMapViewState();
+}
+
+class _ScriptingMapViewState extends State<ScriptingMapView> {
+  late final TransformationController _transformController;
+  late double _zoom;
+  late ScriptingMapCoordinate _center;
+  String? _selectedMarkerId;
+
+  @override
+  void initState() {
+    super.initState();
+    _transformController = TransformationController();
+    _selectedMarkerId = widget.selectedMarkerId;
+    _initCamera();
+  }
+
+  void _initCamera() {
+    if (widget.cameraPosition != null) {
+      _center = widget.cameraPosition!.center;
+      _zoom = widget.cameraPosition!.zoom.clamp(2.0, 18.0);
+    } else if (widget.region != null) {
+      _center = widget.region!.center;
+      _zoom = ScriptingMapCoordinate.zoomFromRegion(
+        widget.region!,
+        Size(360.0, widget.height),
+      );
+    } else if (widget.markers.isNotEmpty) {
+      var latSum = 0.0;
+      var lonSum = 0.0;
+      for (final m in widget.markers) {
+        latSum += m.coordinate.latitude;
+        lonSum += m.coordinate.longitude;
+      }
+      _center = ScriptingMapCoordinate(
+        latitude: latSum / widget.markers.length,
+        longitude: lonSum / widget.markers.length,
+      );
+      _zoom = 13.0;
+    } else {
+      _center = const ScriptingMapCoordinate(latitude: 37.3346, longitude: -122.0090);
+      _zoom = 13.0;
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant ScriptingMapView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.selectedMarkerId != oldWidget.selectedMarkerId) {
+      _selectedMarkerId = widget.selectedMarkerId;
+    }
+    if (widget.cameraPosition != oldWidget.cameraPosition ||
+        widget.region != oldWidget.region) {
+      _initCamera();
+    }
+  }
+
+  @override
+  void dispose() {
+    _transformController.dispose();
+    super.dispose();
+  }
+
+  void _adjustZoom(double delta) {
+    GrassBagHaptics.selection();
+    setState(() {
+      _zoom = (_zoom + delta).clamp(2.0, 18.0);
+      _transformController.value = Matrix4.identity();
+    });
+  }
+
+  void _resetCamera() {
+    GrassBagHaptics.selection();
+    setState(() {
+      _initCamera();
+      _transformController.value = Matrix4.identity();
+    });
+  }
+
+  void _selectMarker(ScriptingMapMarker marker) {
+    GrassBagHaptics.selection();
+    final next = _selectedMarkerId == marker.id ? null : marker.id;
+    setState(() => _selectedMarkerId = next);
+    widget.onSelectMarker?.call(next != null ? marker : null);
+  }
+
+  Widget _buildGlassPillButton({
+    required Key key,
+    required MiniAppThemeData theme,
+    required GrassBagIos27Style style,
+    required IconData icon,
+    required String semanticLabel,
+    required VoidCallback onTap,
+  }) {
+    return Semantics(
+      button: true,
+      label: semanticLabel,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          key: key,
+          behavior: HitTestBehavior.opaque,
+          onTap: onTap,
+          child: _ScriptingRealLiquidGlassSurface(
+            theme: theme,
+            tier: widget.tier,
+            borderRadius: 10.0,
+            padding: const EdgeInsets.all(6),
+            child: Icon(icon, size: 15, color: style.text),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final style = GrassBagIos27Style.of(context);
+    final theme = resolveMiniAppShellTheme(context, tier: widget.tier);
+    final resolvedRadius = style.scaleRadius(widget.cornerRadius);
+    final selectedMarker = widget.markers
+        .where((m) => m.id == _selectedMarkerId)
+        .firstOrNull;
+    final useTileUrl = ScriptingMapView.isAllowedTileTemplate(widget.tileUrlTemplate);
+
+    return ClipRSuperellipse(
+      borderRadius: BorderRadius.circular(resolvedRadius),
+      child: Container(
+        key: const ValueKey('scripting-map-view'),
+        height: widget.height,
+        decoration: ShapeDecoration(
+          color: style.isDark ? const Color(0xFF141B26) : const Color(0xFFEAF2FA),
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(resolvedRadius),
+            side: BorderSide(color: style.border, width: style.borderWidth),
+          ),
+        ),
+        child: LayoutBuilder(
+          builder: (_, box) {
+            final viewport = Size(
+              box.maxWidth.isFinite && box.maxWidth > 0 ? box.maxWidth : 360.0,
+              box.maxHeight.isFinite && box.maxHeight > 0 ? box.maxHeight : widget.height,
+            );
+
+            return Stack(
+              children: [
+                Positioned.fill(
+                  child: InteractiveViewer(
+                    key: const ValueKey('scripting-map-interactive-viewer'),
+                    transformationController: _transformController,
+                    minScale: 0.65,
+                    maxScale: 4.0,
+                    boundaryMargin: const EdgeInsets.all(80),
+                    child: SizedBox(
+                      width: viewport.width,
+                      height: viewport.height,
+                      child: Stack(
+                        clipBehavior: Clip.none,
+                        children: [
+                          if (useTileUrl)
+                            Positioned.fill(
+                              child: _ScriptingMapTileBackdrop(
+                                template: widget.tileUrlTemplate!,
+                                center: _center,
+                                zoom: _zoom.round().clamp(2, 18),
+                              ),
+                            ),
+                          Positioned.fill(
+                            child: CustomPaint(
+                              painter: _ScriptingVectorMapPainter(
+                                center: _center,
+                                zoom: _zoom,
+                                isDark: style.isDark,
+                                accent: style.primary,
+                                polylines: widget.polylines,
+                                circles: widget.circles,
+                                mutedBackground: useTileUrl,
+                              ),
+                            ),
+                          ),
+                          for (final ann in widget.annotations)
+                            _buildPositionedAnnotation(ann, viewport),
+                          for (final marker in widget.markers)
+                            _buildPositionedMarker(
+                              marker,
+                              viewport,
+                              style,
+                              theme,
+                              selected: marker.id == _selectedMarkerId,
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                if (widget.showCoordinatesBadge)
+                  Positioned(
+                    top: 10,
+                    left: 10,
+                    child: IgnorePointer(
+                      child: _ScriptingRealLiquidGlassSurface(
+                        key: const ValueKey('scripting-map-hud-badge'),
+                        theme: theme,
+                        tier: widget.tier,
+                        isPill: true,
+                        borderRadius: 999,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 5,
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              CupertinoIcons.map_pin_ellipse,
+                              size: 13,
+                              color: style.primary,
+                            ),
+                            const SizedBox(width: 5),
+                            Text(
+                              '${_center.latitude.toStringAsFixed(3)}, ${_center.longitude.toStringAsFixed(3)} · Z${_zoom.toStringAsFixed(1)}',
+                              style: style.textStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                fontFeatures: const [FontFeature.tabularFigures()],
+                                color: style.text,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                if (widget.showControls)
+                  Positioned(
+                    top: 10,
+                    right: 10,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _buildGlassPillButton(
+                          key: const ValueKey('scripting-map-zoom-in'),
+                          theme: theme,
+                          style: style,
+                          icon: CupertinoIcons.plus,
+                          semanticLabel: '放大地图',
+                          onTap: () => _adjustZoom(1.0),
+                        ),
+                        const SizedBox(height: 6),
+                        _buildGlassPillButton(
+                          key: const ValueKey('scripting-map-zoom-out'),
+                          theme: theme,
+                          style: style,
+                          icon: CupertinoIcons.minus,
+                          semanticLabel: '缩小地图',
+                          onTap: () => _adjustZoom(-1.0),
+                        ),
+                        const SizedBox(height: 6),
+                        _buildGlassPillButton(
+                          key: const ValueKey('scripting-map-reset'),
+                          theme: theme,
+                          style: style,
+                          icon: CupertinoIcons.location_north,
+                          semanticLabel: '重置视角',
+                          onTap: _resetCamera,
+                        ),
+                      ],
+                    ),
+                  ),
+                if (selectedMarker != null)
+                  Positioned(
+                    left: 12,
+                    right: 12,
+                    bottom: 10,
+                    child: _ScriptingRealLiquidGlassSurface(
+                      key: const ValueKey('scripting-map-callout'),
+                      theme: theme,
+                      tier: widget.tier,
+                      borderRadius: 14,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 9,
+                      ),
+                      child: Row(
+                        children: [
+                          Container(
+                            width: 30,
+                            height: 30,
+                            decoration: BoxDecoration(
+                              color: (selectedMarker.color ?? style.primary)
+                                  .withValues(alpha: style.isDark ? 0.26 : 0.14),
+                              shape: BoxShape.circle,
+                            ),
+                            child: Icon(
+                              selectedMarker.icon,
+                              size: 16,
+                              color: selectedMarker.color ?? style.primary,
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  selectedMarker.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: style.textStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w700,
+                                    color: style.text,
+                                  ),
+                                ),
+                                if (selectedMarker.subtitle != null &&
+                                    selectedMarker.subtitle!.isNotEmpty)
+                                  Text(
+                                    selectedMarker.subtitle!,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: style.textStyle(
+                                      fontSize: 11.5,
+                                      color: style.textSecondary,
+                                    ),
+                                  )
+                                else
+                                  Text(
+                                    '${selectedMarker.coordinate.latitude.toStringAsFixed(4)}, ${selectedMarker.coordinate.longitude.toStringAsFixed(4)}',
+                                    style: style.textStyle(
+                                      fontSize: 11,
+                                      fontFeatures: const [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                      color: style.textMuted,
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                          GestureDetector(
+                            onTap: () {
+                              setState(() => _selectedMarkerId = null);
+                              widget.onSelectMarker?.call(null);
+                            },
+                            child: Icon(
+                              CupertinoIcons.xmark_circle_fill,
+                              size: 18,
+                              color: style.textMuted,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPositionedAnnotation(ScriptingMapAnnotation ann, Size viewport) {
+    final pos = ScriptingMapCoordinate.projectToCanvas(
+      ann.coordinate,
+      center: _center,
+      zoom: _zoom,
+      size: viewport,
+    );
+    return Positioned(
+      left: pos.dx - 16,
+      top: pos.dy - 16,
+      child: GestureDetector(
+        key: ValueKey('scripting-map-annotation-${ann.id}'),
+        onTap: () {
+          GrassBagHaptics.selection();
+          widget.onSelectAnnotation?.call(ann);
+        },
+        child: ann.child,
+      ),
+    );
+  }
+
+  Widget _buildPositionedMarker(
+    ScriptingMapMarker marker,
+    Size viewport,
+    GrassBagIos27Style style,
+    MiniAppThemeData theme, {
+    required bool selected,
+  }) {
+    final pos = ScriptingMapCoordinate.projectToCanvas(
+      marker.coordinate,
+      center: _center,
+      zoom: _zoom,
+      size: viewport,
+    );
+    final tint = marker.color ?? style.primary;
+    return Positioned(
+      left: pos.dx - 18,
+      top: pos.dy - 32,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          key: ValueKey('scripting-map-marker-${marker.id}'),
+          onTap: () => _selectMarker(marker),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              AnimatedScale(
+                scale: selected ? 1.18 : 1.0,
+                duration: const Duration(milliseconds: 160),
+                curve: Curves.easeOutBack,
+                child: Container(
+                  width: 30,
+                  height: 30,
+                  decoration: BoxDecoration(
+                    color: tint,
+                    shape: BoxShape.circle,
+                    border: Border.all(color: Colors.white, width: 2.0),
+                    boxShadow: [
+                      BoxShadow(
+                        color: tint.withValues(alpha: 0.42),
+                        blurRadius: selected ? 12 : 6,
+                        offset: const Offset(0, 3),
+                      ),
+                    ],
+                  ),
+                  child: Icon(marker.icon, size: 15, color: Colors.white),
+                ),
+              ),
+              const SizedBox(height: 2),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                decoration: BoxDecoration(
+                  color: style.isDark
+                      ? Colors.black.withValues(alpha: 0.72)
+                      : Colors.white.withValues(alpha: 0.90),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Text(
+                  marker.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: style.textStyle(
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.w700,
+                    color: style.text,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ScriptingMapTileBackdrop extends StatelessWidget {
+  const _ScriptingMapTileBackdrop({
+    required this.template,
+    required this.center,
+    required this.zoom,
+  });
+
+  final String template;
+  final ScriptingMapCoordinate center;
+  final int zoom;
+
+  @override
+  Widget build(BuildContext context) {
+    final norm = ScriptingMapCoordinate.latLonToNormalized(
+      center.latitude,
+      center.longitude,
+    );
+    final n = 1 << zoom;
+    final tileX = (norm.dx * n).floor().clamp(0, n - 1);
+    final tileY = (norm.dy * n).floor().clamp(0, n - 1);
+    final url = template
+        .replaceAll('{z}', '$zoom')
+        .replaceAll('{x}', '$tileX')
+        .replaceAll('{y}', '$tileY');
+    return Image.network(
+      url,
+      fit: BoxFit.cover,
+      errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+    );
+  }
+}
+
+class _ScriptingVectorMapPainter extends CustomPainter {
+  const _ScriptingVectorMapPainter({
+    required this.center,
+    required this.zoom,
+    required this.isDark,
+    required this.accent,
+    required this.polylines,
+    required this.circles,
+    required this.mutedBackground,
+  });
+
+  final ScriptingMapCoordinate center;
+  final double zoom;
+  final bool isDark;
+  final Color accent;
+  final List<ScriptingMapPolyline> polylines;
+  final List<ScriptingMapCircle> circles;
+  final bool mutedBackground;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (!mutedBackground) {
+      // Base cartographic land gradient
+      final landPaint = Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: isDark
+              ? const [Color(0xFF16202C), Color(0xFF101822)]
+              : const [Color(0xFFF2F6FA), Color(0xFFE6EFF7)],
+        ).createShader(Offset.zero & size);
+      canvas.drawRect(Offset.zero & size, landPaint);
+
+      // Stylized water & park blocks anchored to world coordinates
+      final waterPaint = Paint()
+        ..color = isDark
+            ? const Color(0xFF1B334B).withValues(alpha: 0.65)
+            : const Color(0xFFCDE5FA).withValues(alpha: 0.78);
+      final parkPaint = Paint()
+        ..color = isDark
+            ? const Color(0xFF1B362A).withValues(alpha: 0.55)
+            : const Color(0xFFD5EEDB).withValues(alpha: 0.72);
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH(size.width * 0.62, size.height * 0.08, size.width * 0.34, size.height * 0.36),
+          const Radius.circular(28),
+        ),
+        waterPaint,
+      );
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH(size.width * 0.06, size.height * 0.54, size.width * 0.32, size.height * 0.34),
+          const Radius.circular(22),
+        ),
+        parkPaint,
+      );
+
+      // Web Mercator graticule grid + arterial roads
+      final gridPaint = Paint()
+        ..color = (isDark ? Colors.white : const Color(0xFF334155))
+            .withValues(alpha: isDark ? 0.06 : 0.07)
+        ..strokeWidth = 0.8;
+      final roadPaint = Paint()
+        ..color = isDark
+            ? Colors.white.withValues(alpha: 0.11)
+            : Colors.white.withValues(alpha: 0.86)
+        ..strokeWidth = 3.0
+        ..strokeCap = StrokeCap.round;
+
+      const step = 44.0;
+      for (double x = 0; x <= size.width; x += step) {
+        canvas.drawLine(Offset(x, 0), Offset(x, size.height), gridPaint);
+      }
+      for (double y = 0; y <= size.height; y += step) {
+        canvas.drawLine(Offset(0, y), Offset(size.width, y), gridPaint);
+      }
+      canvas.drawLine(
+        Offset(0, size.height * 0.38),
+        Offset(size.width, size.height * 0.44),
+        roadPaint,
+      );
+      canvas.drawLine(
+        Offset(size.width * 0.46, 0),
+        Offset(size.width * 0.52, size.height),
+        roadPaint,
+      );
+    }
+
+    // 1. Render MapCircles (geofences)
+    for (final circle in circles) {
+      final centerPt = ScriptingMapCoordinate.projectToCanvas(
+        circle.center,
+        center: center,
+        zoom: zoom,
+        size: size,
+      );
+      final radiusPx = ScriptingMapCoordinate.metersToPixels(
+        circle.radiusMeters,
+        circle.center.latitude,
+        zoom,
+      );
+      final base = circle.strokeColor ?? accent;
+      canvas.drawCircle(
+        centerPt,
+        radiusPx,
+        Paint()
+          ..color = circle.fillColor ?? base.withValues(alpha: isDark ? 0.22 : 0.15)
+          ..style = PaintingStyle.fill,
+      );
+      canvas.drawCircle(
+        centerPt,
+        radiusPx,
+        Paint()
+          ..color = base.withValues(alpha: 0.85)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = circle.strokeWidth,
+      );
+    }
+
+    // 2. Render MapPolylines (trajectories)
+    for (final line in polylines) {
+      if (line.points.length < 2) continue;
+      final pts = [
+        for (final p in line.points)
+          ScriptingMapCoordinate.projectToCanvas(
+            p,
+            center: center,
+            zoom: zoom,
+            size: size,
+          ),
+      ];
+      final path = Path()..moveTo(pts.first.dx, pts.first.dy);
+      for (var i = 1; i < pts.length; i++) {
+        path.lineTo(pts[i].dx, pts[i].dy);
+      }
+      final lineColor = line.color ?? accent;
+      // Soft halo under trajectory
+      canvas.drawPath(
+        path,
+        Paint()
+          ..color = lineColor.withValues(alpha: 0.24)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = line.strokeWidth + 4.0
+          ..strokeCap = StrokeCap.round
+          ..strokeJoin = StrokeJoin.round,
+      );
+      if (line.dashed) {
+        final dashed = Path();
+        for (final metric in path.computeMetrics()) {
+          for (double d = 0; d < metric.length; d += 12) {
+            dashed.addPath(
+              metric.extractPath(d, math.min(metric.length, d + 7)),
+              Offset.zero,
+            );
+          }
+        }
+        canvas.drawPath(
+          dashed,
+          Paint()
+            ..color = lineColor
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = line.strokeWidth
+            ..strokeCap = StrokeCap.round,
+        );
+      } else {
+        canvas.drawPath(
+          path,
+          Paint()
+            ..color = lineColor
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = line.strokeWidth
+            ..strokeCap = StrokeCap.round
+            ..strokeJoin = StrokeJoin.round,
+        );
+      }
+      // Route endpoints
+      canvas.drawCircle(pts.first, 4.5, Paint()..color = Colors.white);
+      canvas.drawCircle(pts.first, 3.0, Paint()..color = lineColor);
+      canvas.drawCircle(pts.last, 4.5, Paint()..color = Colors.white);
+      canvas.drawCircle(pts.last, 3.0, Paint()..color = lineColor);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _ScriptingVectorMapPainter old) =>
+      old.center != center ||
+      old.zoom != zoom ||
+      old.isDark != isDark ||
+      old.polylines != polylines ||
+      old.circles != circles ||
+      old.mutedBackground != mutedBackground;
+}
+
+// =============================================================================
+// 10. <VideoPlayer> / <AVPlayerView> — Interactive Playback Controller Shell
+// =============================================================================
+
+/// Playback lifecycle state for [ScriptingVideoPlayerView].
+enum ScriptingVideoPlayerState { idle, loading, playing, paused, ended, error }
+
+/// Interactive Apple AVPlayerView-parity video player controller shell
+/// (`<VideoPlayer>` / `<AVPlayerView>`).
+///
+/// Features 16:9 or custom aspect ratio canvas, poster cover image, play/pause,
+/// interactive `Slider` scrubber with tabular timecodes, mute/volume toggle,
+/// playback rate cycling (`0.5x` / `1x` / `1.5x` / `2x`), loop toggle,
+/// fullscreen toggle, URL scheme guard, and full event callbacks.
+class ScriptingVideoPlayerView extends StatefulWidget {
+  const ScriptingVideoPlayerView({
+    super.key,
+    this.url,
+    this.title,
+    this.subtitle,
+    this.posterUrl,
+    this.posterBuilder,
+    this.aspectRatio = 16 / 9,
+    this.duration = const Duration(seconds: 120),
+    this.initialPosition = Duration.zero,
+    this.autoPlay = false,
+    this.loop = false,
+    this.initialMuted = false,
+    this.initialVolume = 1.0,
+    this.initialPlaybackRate = 1.0,
+    this.showControls = true,
+    this.cornerRadius = 18.0,
+    this.onPlay,
+    this.onPause,
+    this.onEnded,
+    this.onTimeUpdate,
+    this.onError,
+    this.onFullscreenToggle,
+    this.onOpenExternal,
+    this.tier = GrassBagGlassTier.liquid,
+  });
+
+  final String? url;
+  final String? title;
+  final String? subtitle;
+  final String? posterUrl;
+  final WidgetBuilder? posterBuilder;
+  final double aspectRatio;
+  final Duration duration;
+  final Duration initialPosition;
+  final bool autoPlay;
+  final bool loop;
+  final bool initialMuted;
+  final double initialVolume;
+  final double initialPlaybackRate;
+  final bool showControls;
+  final double cornerRadius;
+  final VoidCallback? onPlay;
+  final VoidCallback? onPause;
+  final VoidCallback? onEnded;
+  final void Function(Duration position, Duration duration)? onTimeUpdate;
+  final ValueChanged<String>? onError;
+  final ValueChanged<bool>? onFullscreenToggle;
+  final ValueChanged<String>? onOpenExternal;
+  final GrassBagGlassTier tier;
+
+  static const List<double> supportedRates = <double>[0.5, 1.0, 1.5, 2.0];
+
+  /// Validates that non-empty video URLs use `http` or `https`.
+  static bool isValidVideoUrl(String? rawUrl) {
+    if (rawUrl == null || rawUrl.trim().isEmpty) return true;
+    final uri = Uri.tryParse(rawUrl.trim());
+    return uri != null &&
+        (uri.scheme == 'http' || uri.scheme == 'https') &&
+        uri.host.isNotEmpty;
+  }
+
+  /// Formats a duration as `MM:SS` or `HH:MM:SS`.
+  static String formatDuration(Duration d) {
+    final totalSecs = d.inSeconds.clamp(0, 359999);
+    final hrs = totalSecs ~/ 3600;
+    final mins = (totalSecs % 3600) ~/ 60;
+    final secs = totalSecs % 60;
+    final mm = mins.toString().padLeft(2, '0');
+    final ss = secs.toString().padLeft(2, '0');
+    return hrs > 0 ? '$hrs:$mm:$ss' : '$mm:$ss';
+  }
+
+  @override
+  State<ScriptingVideoPlayerView> createState() =>
+      _ScriptingVideoPlayerViewState();
+}
+
+class _ScriptingVideoPlayerViewState extends State<ScriptingVideoPlayerView> {
+  static const Duration _tickInterval = Duration(milliseconds: 250);
+
+  late ScriptingVideoPlayerState _state;
+  late Duration _position;
+  late bool _muted;
+  late double _volume;
+  late double _playbackRate;
+  late bool _loop;
+  bool _isFullscreen = false;
+  String? _errorMessage;
+  Timer? _timer;
+
+  Duration get _safeDuration =>
+      widget.duration > Duration.zero ? widget.duration : const Duration(seconds: 1);
+
+  @override
+  void initState() {
+    super.initState();
+    _muted = widget.initialMuted;
+    _volume = widget.initialVolume.clamp(0.0, 1.0);
+    _playbackRate = _nearestSupportedRate(widget.initialPlaybackRate);
+    _loop = widget.loop;
+    _position = _clampPosition(widget.initialPosition);
+
+    if (!ScriptingVideoPlayerView.isValidVideoUrl(widget.url)) {
+      _state = ScriptingVideoPlayerState.error;
+      _errorMessage = '不支持的视频协议（仅允许 http/https）';
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) widget.onError?.call(_errorMessage!);
+      });
+    } else if (widget.autoPlay) {
+      _state = ScriptingVideoPlayerState.playing;
+      _startTimer();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) widget.onPlay?.call();
+      });
+    } else {
+      _state = ScriptingVideoPlayerState.idle;
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant ScriptingVideoPlayerView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.loop != oldWidget.loop) {
+      _loop = widget.loop;
+    }
+    if (widget.url != oldWidget.url) {
+      if (!ScriptingVideoPlayerView.isValidVideoUrl(widget.url)) {
+        _stopTimer();
+        _state = ScriptingVideoPlayerState.error;
+        _errorMessage = '不支持的视频协议（仅允许 http/https）';
+        widget.onError?.call(_errorMessage!);
+      } else if (_state == ScriptingVideoPlayerState.error) {
+        _errorMessage = null;
+        _state = ScriptingVideoPlayerState.idle;
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _stopTimer();
+    super.dispose();
+  }
+
+  double _nearestSupportedRate(double r) {
+    var best = 1.0;
+    var bestDiff = double.infinity;
+    for (final candidate in ScriptingVideoPlayerView.supportedRates) {
+      final diff = (candidate - r).abs();
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        best = candidate;
+      }
+    }
+    return best;
+  }
+
+  Duration _clampPosition(Duration pos) {
+    if (pos < Duration.zero) return Duration.zero;
+    if (pos > _safeDuration) return _safeDuration;
+    return pos;
+  }
+
+  void _startTimer() {
+    _stopTimer();
+    _timer = Timer.periodic(_tickInterval, (_) {
+      if (!mounted || _state != ScriptingVideoPlayerState.playing) return;
+      final stepMs = (_tickInterval.inMilliseconds * _playbackRate).round();
+      final next = _position + Duration(milliseconds: stepMs);
+      if (next >= _safeDuration) {
+        if (_loop) {
+          setState(() => _position = Duration.zero);
+          widget.onTimeUpdate?.call(_position, _safeDuration);
+        } else {
+          _stopTimer();
+          setState(() {
+            _position = _safeDuration;
+            _state = ScriptingVideoPlayerState.ended;
+          });
+          widget.onTimeUpdate?.call(_position, _safeDuration);
+          widget.onEnded?.call();
+        }
+      } else {
+        setState(() => _position = next);
+        widget.onTimeUpdate?.call(_position, _safeDuration);
+      }
+    });
+  }
+
+  void _stopTimer() {
+    _timer?.cancel();
+    _timer = null;
+  }
+
+  void _togglePlayPause() {
+    if (_state == ScriptingVideoPlayerState.error) return;
+    GrassBagHaptics.selection();
+    if (_state == ScriptingVideoPlayerState.playing) {
+      _stopTimer();
+      setState(() => _state = ScriptingVideoPlayerState.paused);
+      widget.onPause?.call();
+    } else {
+      if (_state == ScriptingVideoPlayerState.ended ||
+          _position >= _safeDuration) {
+        _position = Duration.zero;
+      }
+      setState(() => _state = ScriptingVideoPlayerState.playing);
+      _startTimer();
+      widget.onPlay?.call();
+    }
+  }
+
+  void _seekTo(double ratio) {
+    final targetMs = (_safeDuration.inMilliseconds * ratio.clamp(0.0, 1.0)).round();
+    final nextPos = Duration(milliseconds: targetMs);
+    setState(() {
+      _position = nextPos;
+      if (_state == ScriptingVideoPlayerState.ended && nextPos < _safeDuration) {
+        _state = ScriptingVideoPlayerState.paused;
+      }
+    });
+    widget.onTimeUpdate?.call(_position, _safeDuration);
+  }
+
+  void _toggleMute() {
+    GrassBagHaptics.selection();
+    setState(() {
+      _muted = !_muted;
+      if (!_muted && _volume <= 0.01) _volume = 0.8;
+    });
+  }
+
+  void _cycleRate() {
+    GrassBagHaptics.selection();
+    final rates = ScriptingVideoPlayerView.supportedRates;
+    final idx = rates.indexOf(_playbackRate);
+    final next = rates[(idx + 1) % rates.length];
+    setState(() => _playbackRate = next);
+  }
+
+  void _toggleLoop() {
+    GrassBagHaptics.selection();
+    setState(() => _loop = !_loop);
+  }
+
+  void _toggleFullscreen() {
+    GrassBagHaptics.selection();
+    setState(() => _isFullscreen = !_isFullscreen);
+    widget.onFullscreenToggle?.call(_isFullscreen);
+  }
+
+  String _rateLabel(double rate) =>
+      rate == rate.roundToDouble() ? '${rate.round()}x' : '${rate.toStringAsFixed(1)}x';
+
+  @override
+  Widget build(BuildContext context) {
+    final style = GrassBagIos27Style.of(context);
+    final theme = resolveMiniAppShellTheme(context, tier: widget.tier);
+    final resolvedRadius = style.scaleRadius(widget.cornerRadius);
+    final isPlaying = _state == ScriptingVideoPlayerState.playing;
+    final isError = _state == ScriptingVideoPlayerState.error;
+    final progress = (_position.inMilliseconds / _safeDuration.inMilliseconds)
+        .clamp(0.0, 1.0);
+    final displayTitle = (widget.title != null && widget.title!.trim().isNotEmpty)
+        ? widget.title!.trim()
+        : ((widget.url != null && widget.url!.trim().isNotEmpty)
+            ? widget.url!.trim().split('/').last
+            : '视频播放器');
+
+    return ClipRSuperellipse(
+      borderRadius: BorderRadius.circular(resolvedRadius),
+      child: AspectRatio(
+        aspectRatio: widget.aspectRatio.clamp(0.5, 3.0),
+        child: Container(
+          key: const ValueKey('scripting-video-player'),
+          decoration: const BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [Color(0xFF0E131D), Color(0xFF1A2233)],
+            ),
+          ),
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              // Poster cover or ambient cinema backdrop
+              if (widget.posterBuilder != null)
+                widget.posterBuilder!(context)
+              else if (widget.posterUrl != null &&
+                  widget.posterUrl!.trim().isNotEmpty)
+                Image.network(
+                  widget.posterUrl!.trim(),
+                  fit: BoxFit.cover,
+                  errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                ),
+              // Subtle vignette for legible controls
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [
+                      Colors.black.withValues(alpha: 0.44),
+                      Colors.transparent,
+                      Colors.black.withValues(alpha: 0.72),
+                    ],
+                    stops: const [0.0, 0.45, 1.0],
+                  ),
+                ),
+              ),
+              // Top header bar (title + status pill)
+              Positioned(
+                top: 10,
+                left: 12,
+                right: 12,
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            displayTitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: style.textStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                              color: Colors.white,
+                            ),
+                          ),
+                          if (widget.subtitle != null &&
+                              widget.subtitle!.trim().isNotEmpty)
+                            Text(
+                              widget.subtitle!.trim(),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: style.textStyle(
+                                fontSize: 11,
+                                color: Colors.white.withValues(alpha: 0.72),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Container(
+                      key: const ValueKey('scripting-video-state-badge'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: isError
+                            ? const Color(0xFFFF3B30).withValues(alpha: 0.85)
+                            : Colors.white.withValues(alpha: 0.18),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        _state.name.toUpperCase(),
+                        style: style.textStyle(
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w700,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              // Center Play/Pause or Error indicator
+              Center(
+                child: isError
+                    ? Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 20),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              CupertinoIcons.exclamationmark_triangle_fill,
+                              size: 28,
+                              color: Color(0xFFFF453A),
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              _errorMessage ?? '播放错误',
+                              textAlign: TextAlign.center,
+                              style: style.textStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ],
+                        ),
+                      )
+                    : GestureDetector(
+                        key: const ValueKey('scripting-video-center-play'),
+                        onTap: _togglePlayPause,
+                        child: Container(
+                          width: 52,
+                          height: 52,
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.45),
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: Colors.white.withValues(alpha: 0.35),
+                              width: 1.0,
+                            ),
+                          ),
+                          child: Icon(
+                            isPlaying
+                                ? CupertinoIcons.pause_fill
+                                : CupertinoIcons.play_fill,
+                            size: 24,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ),
+              ),
+              // Bottom Liquid Glass playback control bar
+              if (widget.showControls)
+                Positioned(
+                  left: 10,
+                  right: 10,
+                  bottom: 10,
+                  child: _ScriptingRealLiquidGlassSurface(
+                    key: const ValueKey('scripting-video-controls'),
+                    theme: theme,
+                    tier: widget.tier,
+                    borderRadius: 14,
+                    padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Row(
+                          children: [
+                            Text(
+                              ScriptingVideoPlayerView.formatDuration(_position),
+                              key: const ValueKey('scripting-video-current-time'),
+                              style: style.textStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w600,
+                                fontFeatures: const [FontFeature.tabularFigures()],
+                                color: style.text,
+                              ),
+                            ),
+                            Expanded(
+                              child: SliderTheme(
+                                data: SliderTheme.of(context).copyWith(
+                                  trackHeight: 3.0,
+                                  thumbShape: const RoundSliderThumbShape(
+                                    enabledThumbRadius: 6.0,
+                                  ),
+                                  overlayShape: const RoundSliderOverlayShape(
+                                    overlayRadius: 12.0,
+                                  ),
+                                  activeTrackColor: style.primary,
+                                  inactiveTrackColor: style.borderStrong
+                                      .withValues(alpha: 0.45),
+                                  thumbColor: style.primary,
+                                ),
+                                child: Slider(
+                                  key: const ValueKey('scripting-video-slider'),
+                                  value: progress,
+                                  onChanged: isError ? null : _seekTo,
+                                ),
+                              ),
+                            ),
+                            Text(
+                              ScriptingVideoPlayerView.formatDuration(_safeDuration),
+                              key: const ValueKey('scripting-video-total-time'),
+                              style: style.textStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w500,
+                                fontFeatures: const [FontFeature.tabularFigures()],
+                                color: style.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                        Row(
+                          children: [
+                            _VideoControlIconButton(
+                              key: const ValueKey('scripting-video-play-btn'),
+                              icon: isPlaying
+                                  ? CupertinoIcons.pause_fill
+                                  : CupertinoIcons.play_fill,
+                              color: style.text,
+                              onTap: isError ? null : _togglePlayPause,
+                            ),
+                            const SizedBox(width: 6),
+                            _VideoControlIconButton(
+                              key: const ValueKey('scripting-video-mute-btn'),
+                              icon: _muted || _volume <= 0.01
+                                  ? CupertinoIcons.volume_off
+                                  : CupertinoIcons.volume_up,
+                              color: _muted ? style.textMuted : style.text,
+                              onTap: _toggleMute,
+                            ),
+                            const Spacer(),
+                            GestureDetector(
+                              key: const ValueKey('scripting-video-rate-btn'),
+                              onTap: _cycleRate,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 7,
+                                  vertical: 3,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: style.surfaceSecondary,
+                                  borderRadius: BorderRadius.circular(7),
+                                ),
+                                child: Text(
+                                  _rateLabel(_playbackRate),
+                                  style: style.textStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w700,
+                                    fontFeatures: const [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                    color: style.text,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            _VideoControlIconButton(
+                              key: const ValueKey('scripting-video-loop-btn'),
+                              icon: CupertinoIcons.repeat,
+                              color: _loop ? style.primary : style.textMuted,
+                              onTap: _toggleLoop,
+                            ),
+                            const SizedBox(width: 6),
+                            _VideoControlIconButton(
+                              key: const ValueKey('scripting-video-fullscreen-btn'),
+                              icon: _isFullscreen
+                                  ? CupertinoIcons.fullscreen_exit
+                                  : CupertinoIcons.fullscreen,
+                              color: style.text,
+                              onTap: _toggleFullscreen,
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _VideoControlIconButton extends StatelessWidget {
+  const _VideoControlIconButton({
+    super.key,
+    required this.icon,
+    required this.color,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final Color color;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return MouseRegion(
+      cursor: onTap != null ? SystemMouseCursors.click : SystemMouseCursors.basic,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: SizedBox(
+          width: 28,
+          height: 28,
+          child: Center(
+            child: Icon(icon, size: 16, color: color),
+          ),
         ),
       ),
     );

@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
 import '../services/native_bridge.dart';
@@ -1857,16 +1859,112 @@ class _SparklinePainter extends CustomPainter {
       old.values != values || old.color != color || old.filled != filled;
 }
 
+/// Mark types supported by [GbMiniChartView] (Swift Charts 1:1 parity).
+enum GbChartMarkType { bar, line, area, point, rule, sector }
+
+/// Placement for the chart series legend (`chartLegend`).
+enum GbChartLegendPosition { hidden, top, bottom }
+
+/// Axis configuration for `chartXAxis` and `chartYAxis`.
+@immutable
+class GbChartAxisConfig {
+  const GbChartAxisConfig({
+    this.visible = true,
+    this.showGridLines = true,
+    this.dashedGridLines = true,
+    this.tickCount = 3,
+    this.valueFormatter,
+    this.labelFormatter,
+    this.gridColor,
+  });
+
+  final bool visible;
+  final bool showGridLines;
+  final bool dashedGridLines;
+  final int tickCount;
+  final String Function(double value)? valueFormatter;
+  final String Function(String label)? labelFormatter;
+  final Color? gridColor;
+
+  static const GbChartAxisConfig hidden = GbChartAxisConfig(
+    visible: false,
+    showGridLines: false,
+  );
+}
+
+/// Custom domain for `chartXScale` / `chartYScale`.
+@immutable
+class GbChartScaleDomain {
+  const GbChartScaleDomain({
+    this.min,
+    this.max,
+    this.categories,
+  });
+
+  final double? min;
+  final double? max;
+  final List<String>? categories;
+}
+
+/// Horizontal or vertical reference rule (`RuleMark`).
+@immutable
+class GbChartRuleMark {
+  const GbChartRuleMark({
+    this.y,
+    this.xIndex,
+    this.label,
+    this.color,
+    this.dashed = true,
+    this.strokeWidth = 1.4,
+  });
+
+  final double? y;
+  final int? xIndex;
+  final String? label;
+  final Color? color;
+  final bool dashed;
+  final double strokeWidth;
+}
+
+/// Active touch/crosshair selection snapshot passed to `chartOverlay` and
+/// selection callbacks.
+@immutable
+class GbChartSelection {
+  const GbChartSelection({
+    required this.index,
+    required this.xLabel,
+    required this.primaryDatum,
+    required this.matchedData,
+    required this.normalizedX,
+    this.anchorOffset = Offset.zero,
+  });
+
+  final int index;
+  final String xLabel;
+  final GbChartDatum primaryDatum;
+  final List<GbChartDatum> matchedData;
+  final double normalizedX;
+  final Offset anchorOffset;
+}
+
 class GbChartDatum {
   const GbChartDatum({
     required this.label,
     required this.value,
     this.color,
+    this.series,
+    this.markType,
+    this.yStart,
+    this.annotation,
   });
 
   final String label;
   final double value;
   final Color? color;
+  final String? series;
+  final GbChartMarkType? markType;
+  final double? yStart;
+  final String? annotation;
 }
 
 class GbMiniChartView extends StatefulWidget {
@@ -1879,16 +1977,41 @@ class GbMiniChartView extends StatefulWidget {
     this.accent,
     this.ruleValue,
     this.ruleLabel,
+    this.rules = const <GbChartRuleMark>[],
+    this.chartXAxis = const GbChartAxisConfig(),
+    this.chartYAxis = const GbChartAxisConfig(),
+    this.chartLegend = GbChartLegendPosition.hidden,
+    this.chartXScale,
+    this.chartYScale,
+    this.chartForegroundStyleScale = const <String, Color>{},
+    this.onSelect,
+    this.chartXSelection,
+    this.chartOverlay,
+    this.innerRadiusRatio = 0.56,
+    this.angularInset = 1.5,
   });
 
   final List<GbChartDatum> data;
-  /// `bar` | `line` | `area` | `pie` | `donut` | `point`
+
+  /// `bar` | `line` | `area` | `pie` | `donut` | `point` | `composed` | `sector`
   final String kind;
   final String? title;
   final double height;
   final Color? accent;
   final double? ruleValue;
   final String? ruleLabel;
+  final List<GbChartRuleMark> rules;
+  final GbChartAxisConfig chartXAxis;
+  final GbChartAxisConfig chartYAxis;
+  final GbChartLegendPosition chartLegend;
+  final GbChartScaleDomain? chartXScale;
+  final GbChartScaleDomain? chartYScale;
+  final Map<String, Color> chartForegroundStyleScale;
+  final void Function(int? index, GbChartDatum? datum)? onSelect;
+  final void Function(String? xLabel)? chartXSelection;
+  final Widget Function(BuildContext context, GbChartSelection? selection)? chartOverlay;
+  final double innerRadiusRatio;
+  final double angularInset;
 
   static const List<Color> _palette = [
     Color(0xFF007AFF),
@@ -1906,12 +2029,313 @@ class GbMiniChartView extends StatefulWidget {
 
 class _GbMiniChartViewState extends State<GbMiniChartView> {
   int? _selectedIdx;
+  bool _isScrubbing = false;
 
-  String _fmt(double v) => v == v.roundToDouble() ? '${v.round()}' : v.toStringAsFixed(1);
+  String _fmt(double v) {
+    final custom = widget.chartYAxis.valueFormatter;
+    if (custom != null) return custom(v);
+    return v == v.roundToDouble() ? '${v.round()}' : v.toStringAsFixed(1);
+  }
 
-  void _toggleSelect(int idx) {
+  String _fmtX(String label) {
+    final custom = widget.chartXAxis.labelFormatter;
+    return custom != null ? custom(label) : label;
+  }
+
+  List<String> _resolveCategories() {
+    final explicit = widget.chartXScale?.categories;
+    if (explicit != null && explicit.isNotEmpty) return explicit;
+    final seen = <String>{};
+    final out = <String>[];
+    for (final d in widget.data) {
+      if (d.markType == GbChartMarkType.rule) continue;
+      if (seen.add(d.label)) out.add(d.label);
+    }
+    return out;
+  }
+
+  List<String> _resolveSeriesOrder() {
+    final seen = <String>{};
+    final out = <String>[];
+    for (final d in widget.data) {
+      if (d.markType == GbChartMarkType.rule) continue;
+      final key = (d.series != null && d.series!.trim().isNotEmpty)
+          ? d.series!.trim()
+          : '';
+      if (key.isNotEmpty && seen.add(key)) out.add(key);
+    }
+    return out;
+  }
+
+  Color _resolveSeriesColor(String? series, Color? datumColor, int fallbackIdx, Color baseColor) {
+    if (series != null && widget.chartForegroundStyleScale.containsKey(series)) {
+      return widget.chartForegroundStyleScale[series]!;
+    }
+    if (datumColor != null) return datumColor;
+    if (series != null && series.isNotEmpty) {
+      return GbMiniChartView._palette[fallbackIdx % GbMiniChartView._palette.length];
+    }
+    return baseColor;
+  }
+
+  Color _resolveDatumColor(GbChartDatum d, int idx, List<String> seriesOrder, Color baseColor) {
+    if (d.series != null && widget.chartForegroundStyleScale.containsKey(d.series)) {
+      return widget.chartForegroundStyleScale[d.series]!;
+    }
+    if (widget.chartForegroundStyleScale.containsKey(d.label)) {
+      return widget.chartForegroundStyleScale[d.label]!;
+    }
+    if (d.color != null) return d.color!;
+    if (d.series != null && d.series!.isNotEmpty) {
+      final sIdx = seriesOrder.indexOf(d.series!.trim());
+      return GbMiniChartView._palette[(sIdx >= 0 ? sIdx : idx) % GbMiniChartView._palette.length];
+    }
+    return baseColor;
+  }
+
+  List<GbChartRuleMark> _effectiveRules() {
+    final out = <GbChartRuleMark>[
+      ...widget.rules,
+      for (final d in widget.data)
+        if (d.markType == GbChartMarkType.rule)
+          GbChartRuleMark(
+            y: d.value,
+            label: d.annotation ?? (d.label.isNotEmpty ? d.label : null),
+            color: d.color,
+          ),
+    ];
+    if (widget.ruleValue != null) {
+      out.add(
+        GbChartRuleMark(
+          y: widget.ruleValue,
+          label: widget.ruleLabel,
+        ),
+      );
+    }
+    return out;
+  }
+
+  GbChartSelection? _buildSelection(
+    int? activeIdx,
+    List<String> categories,
+    List<GbChartDatum> plotData, {
+    double plotWidth = 240.0,
+    double plotHeight = 140.0,
+  }) {
+    if (activeIdx == null || categories.isEmpty) return null;
+    if (activeIdx < 0 || activeIdx >= categories.length) return null;
+    final xLabel = categories[activeIdx];
+    final matched = [
+      for (final d in plotData)
+        if (d.label == xLabel) d,
+    ];
+    final primary = matched.isNotEmpty
+        ? matched.first
+        : (activeIdx < plotData.length ? plotData[activeIdx] : plotData.first);
+    final normX = categories.length <= 1
+        ? 0.5
+        : (activeIdx / (categories.length - 1)).clamp(0.0, 1.0);
+    return GbChartSelection(
+      index: activeIdx,
+      xLabel: xLabel,
+      primaryDatum: primary,
+      matchedData: matched.isNotEmpty ? matched : <GbChartDatum>[primary],
+      normalizedX: normX,
+      anchorOffset: Offset(normX * plotWidth, plotHeight * 0.2),
+    );
+  }
+
+  void _setSelected(int? idx, List<String> categories, List<GbChartDatum> plotData, {bool toggle = false}) {
+    final nextIdx = (toggle && _selectedIdx == idx) ? null : idx;
+    if (nextIdx == _selectedIdx && !toggle) return;
     HapticFeedback.selectionClick();
-    setState(() => _selectedIdx = (_selectedIdx == idx) ? null : idx);
+    setState(() => _selectedIdx = nextIdx);
+    if (nextIdx == null || nextIdx < 0 || nextIdx >= categories.length) {
+      widget.onSelect?.call(null, null);
+      widget.chartXSelection?.call(null);
+      return;
+    }
+    final sel = _buildSelection(nextIdx, categories, plotData);
+    widget.onSelect?.call(nextIdx, sel?.primaryDatum);
+    widget.chartXSelection?.call(sel?.xLabel);
+  }
+
+  Widget _buildLegendRow(
+    GrassBagIos27Style style,
+    List<String> seriesOrder,
+    List<GbChartDatum> plotData,
+    Color baseColor,
+  ) {
+    final entries = <({String label, Color color})>[];
+    if (seriesOrder.isNotEmpty) {
+      for (var i = 0; i < seriesOrder.length; i++) {
+        final s = seriesOrder[i];
+        GbChartDatum? sample;
+        for (final d in plotData) {
+          if (d.series?.trim() == s) {
+            sample = d;
+            break;
+          }
+        }
+        entries.add((
+          label: s,
+          color: _resolveSeriesColor(s, sample?.color, i, baseColor),
+        ));
+      }
+    } else if (widget.chartForegroundStyleScale.isNotEmpty) {
+      for (final e in widget.chartForegroundStyleScale.entries) {
+        entries.add((label: e.key, color: e.value));
+      }
+    } else {
+      for (var i = 0; i < plotData.length && i < 6; i++) {
+        entries.add((
+          label: plotData[i].label,
+          color: plotData[i].color ??
+              GbMiniChartView._palette[i % GbMiniChartView._palette.length],
+        ));
+      }
+    }
+    if (entries.isEmpty) return const SizedBox.shrink();
+    return Wrap(
+      key: const ValueKey('gb-chart-legend'),
+      spacing: 12,
+      runSpacing: 6,
+      children: [
+        for (final entry in entries)
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 8,
+                height: 8,
+                decoration: BoxDecoration(
+                  color: entry.color,
+                  shape: BoxShape.circle,
+                ),
+              ),
+              const SizedBox(width: 5),
+              Text(
+                entry.label,
+                style: style.textStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w500,
+                  color: style.textSecondary,
+                ),
+              ),
+            ],
+          ),
+      ],
+    );
+  }
+
+  Widget _buildCrosshairTooltip(
+    GrassBagIos27Style style,
+    GbChartSelection sel,
+    List<String> seriesOrder,
+    Color baseColor,
+    double maxWidth,
+  ) {
+    final bubbleWidth = math.min(maxWidth - 8, 172.0);
+    final rawLeft = sel.normalizedX * maxWidth - bubbleWidth / 2;
+    final clampedLeft =
+        rawLeft.clamp(4.0, math.max(4.0, maxWidth - bubbleWidth - 4.0)).toDouble();
+
+    return Positioned(
+      left: clampedLeft,
+      top: 4,
+      child: IgnorePointer(
+        child: Container(
+          key: const ValueKey('gb-chart-crosshair-tooltip'),
+          width: bubbleWidth,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+          decoration: ShapeDecoration(
+            color: style.isDark
+                ? style.surfaceSolid.withValues(alpha: 0.92)
+                : Colors.white.withValues(alpha: 0.94),
+            shape: RoundedSuperellipseBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: BorderSide(
+                color: style.isDark
+                    ? Colors.white.withValues(alpha: 0.14)
+                    : Colors.black.withValues(alpha: 0.08),
+                width: 0.6,
+              ),
+            ),
+            shadows: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: style.isDark ? 0.34 : 0.10),
+                blurRadius: 14,
+                offset: const Offset(0, 4),
+              ),
+            ],
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                _fmtX(sel.xLabel),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: style.textStyle(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w600,
+                  color: style.textMuted,
+                ),
+              ),
+              const SizedBox(height: 3),
+              for (var i = 0; i < sel.matchedData.length && i < 4; i++)
+                Padding(
+                  padding: EdgeInsets.only(top: i == 0 ? 0 : 2),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 7,
+                        height: 7,
+                        decoration: BoxDecoration(
+                          color: _resolveDatumColor(
+                            sel.matchedData[i],
+                            sel.index,
+                            seriesOrder,
+                            baseColor,
+                          ),
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      const SizedBox(width: 5),
+                      if (sel.matchedData[i].series != null &&
+                          sel.matchedData[i].series!.isNotEmpty)
+                        Expanded(
+                          child: Text(
+                            sel.matchedData[i].series!,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: style.textStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w500,
+                              color: style.textSecondary,
+                            ),
+                          ),
+                        )
+                      else
+                        const Spacer(),
+                      Text(
+                        _fmt(sel.matchedData[i].value),
+                        style: style.textStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                          color: style.text,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   @override
@@ -1919,88 +2343,165 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
     final style = GrassBagIos27Style.of(context);
     final data = widget.data;
     if (data.isEmpty) return const SizedBox.shrink();
+    final plotData = [
+      for (final d in data)
+        if (d.markType != GbChartMarkType.rule) d,
+    ];
+    if (plotData.isEmpty) return const SizedBox.shrink();
+
     final baseColor = widget.accent ?? style.primary;
     final normKind = widget.kind.trim().toLowerCase();
-    final activeIdx = (_selectedIdx != null && _selectedIdx! < data.length) ? _selectedIdx : null;
-    final totalSum = data.fold<double>(0.0, (sum, d) => sum + d.value.abs());
+    final isPieOrDonut =
+        normKind == 'pie' || normKind == 'donut' || normKind == 'sector';
+    final categories = _resolveCategories();
+    final seriesOrder = _resolveSeriesOrder();
+    final rules = _effectiveRules();
+
+    final hasMixedMarks = plotData.any((d) => d.markType != null) ||
+        seriesOrder.length > 1 ||
+        normKind == 'composed' ||
+        normKind == 'mixed';
+
+    final maxSlot = isPieOrDonut ? plotData.length : categories.length;
+    final activeIdx =
+        (_selectedIdx != null && _selectedIdx! >= 0 && _selectedIdx! < maxSlot)
+            ? _selectedIdx
+            : null;
+    final totalSum = plotData.fold<double>(0.0, (sum, d) => sum + d.value.abs());
     final inCard = GbGroupedCardScope.isInside(context);
     final defaultFontFamily =
         style.fontFamily ?? DefaultTextStyle.of(context).style.fontFamily;
+    final activeSelection = isPieOrDonut
+        ? (activeIdx != null
+            ? GbChartSelection(
+                index: activeIdx,
+                xLabel: plotData[activeIdx].label,
+                primaryDatum: plotData[activeIdx],
+                matchedData: [plotData[activeIdx]],
+                normalizedX: plotData.length <= 1
+                    ? 0.5
+                    : activeIdx / (plotData.length - 1),
+              )
+            : null)
+        : _buildSelection(activeIdx, categories, plotData);
+
+    final showTopLegend = widget.chartLegend == GbChartLegendPosition.top;
+    final showBottomLegend = widget.chartLegend == GbChartLegendPosition.bottom;
 
     final chartBody = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-          if ((widget.title != null && widget.title!.isNotEmpty) || activeIdx != null) ...[
-            Row(
-              children: [
-                if (widget.title != null && widget.title!.isNotEmpty)
-                  Expanded(
-                    child: Text(
-                      widget.title!,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: style.textStyle(
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w600,
-                        color: style.text,
-                      ),
+        if ((widget.title != null && widget.title!.isNotEmpty) ||
+            activeSelection != null) ...[
+          Row(
+            children: [
+              if (widget.title != null && widget.title!.isNotEmpty)
+                Expanded(
+                  child: Text(
+                    widget.title!,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: style.textStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
+                      color: style.text,
                     ),
-                  )
-                else
-                  const Spacer(),
-                if (activeIdx != null)
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
-                    decoration: ShapeDecoration(
-                      color: (data[activeIdx].color ?? baseColor)
-                          .withValues(alpha: style.isDark ? 0.24 : 0.14),
-                      shape: const StadiumBorder(),
-                    ),
-                    child: Text(
-                      (normKind == 'pie' || normKind == 'donut') && totalSum > 0
-                          ? '${data[activeIdx].label} · ${_fmt(data[activeIdx].value)} (${(data[activeIdx].value.abs() / totalSum * 100).toStringAsFixed(1)}%)'
-                          : '${data[activeIdx].label} · ${_fmt(data[activeIdx].value)}',
-                      style: style.textStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700,
-                        fontFeatures: const [FontFeature.tabularFigures()],
-                        color: data[activeIdx].color ?? baseColor,
+                  ),
+                )
+              else
+                const Spacer(),
+              if (activeSelection != null)
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                  decoration: ShapeDecoration(
+                    color: _resolveDatumColor(
+                      activeSelection.primaryDatum,
+                      activeSelection.index,
+                      seriesOrder,
+                      baseColor,
+                    ).withValues(alpha: style.isDark ? 0.24 : 0.14),
+                    shape: const StadiumBorder(),
+                  ),
+                  child: Text(
+                    isPieOrDonut && totalSum > 0
+                        ? '${_fmtX(activeSelection.primaryDatum.label)} · ${_fmt(activeSelection.primaryDatum.value)} (${(activeSelection.primaryDatum.value.abs() / totalSum * 100).toStringAsFixed(1)}%)'
+                        : '${_fmtX(activeSelection.xLabel)} · ${_fmt(activeSelection.primaryDatum.value)}',
+                    style: style.textStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                      color: _resolveDatumColor(
+                        activeSelection.primaryDatum,
+                        activeSelection.index,
+                        seriesOrder,
+                        baseColor,
                       ),
                     ),
                   ),
-              ],
-            ),
-            const SizedBox(height: 10),
-          ],
-          if (normKind == 'pie' || normKind == 'donut')
-            Row(
-              children: [
-                SizedBox(
-                  width: math.min(widget.height, 140),
-                  height: math.min(widget.height, 140),
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+        ],
+        if (showTopLegend) ...[
+          _buildLegendRow(style, seriesOrder, plotData, baseColor),
+          const SizedBox(height: 10),
+        ],
+        if (isPieOrDonut)
+          Row(
+            children: [
+              SizedBox(
+                width: math.min(widget.height, 144.0),
+                height: math.min(widget.height, 144.0),
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTapUp: (details) {
+                    if (totalSum <= 0) return;
+                    final dSize = math.min(widget.height, 144.0);
+                    final center = Offset(dSize / 2, dSize / 2);
+                    final delta = details.localPosition - center;
+                    var angle = math.atan2(delta.dy, delta.dx) + math.pi / 2;
+                    if (angle < 0) angle += math.pi * 2;
+                    var acc = 0.0;
+                    for (var i = 0; i < plotData.length; i++) {
+                      final sweep = (plotData[i].value.abs() / totalSum) * math.pi * 2;
+                      if (angle >= acc && angle <= acc + sweep) {
+                        _setSelected(i, [for (final d in plotData) d.label], plotData, toggle: true);
+                        return;
+                      }
+                      acc += sweep;
+                    }
+                  },
                   child: Stack(
                     alignment: Alignment.center,
                     children: [
                       Positioned.fill(
                         child: CustomPaint(
                           painter: _PieChartPainter(
-                            data: data,
+                            data: plotData,
                             palette: GbMiniChartView._palette,
-                            donut: normKind == 'donut',
+                            colorScale: widget.chartForegroundStyleScale,
+                            donut: normKind == 'donut' ||
+                                (normKind == 'sector' && widget.innerRadiusRatio > 0.05),
+                            innerRadiusRatio: widget.innerRadiusRatio.clamp(0.0, 0.85),
+                            angularInset: widget.angularInset.clamp(0.0, 8.0),
                             holeColor: style.surfaceSolid,
                             selectedIndex: activeIdx,
                           ),
                         ),
                       ),
-                      if (normKind == 'donut')
+                      if (normKind == 'donut' ||
+                          (normKind == 'sector' && widget.innerRadiusRatio > 0.05))
                         Padding(
                           padding: const EdgeInsets.symmetric(horizontal: 14),
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Text(
-                                activeIdx != null ? _fmt(data[activeIdx].value) : _fmt(totalSum),
+                                activeIdx != null
+                                    ? _fmt(plotData[activeIdx].value)
+                                    : _fmt(totalSum),
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: style.textStyle(
@@ -2009,14 +2510,20 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                                   letterSpacing: -0.3,
                                   fontFeatures: const [FontFeature.tabularFigures()],
                                   color: activeIdx != null
-                                      ? (data[activeIdx].color ??
+                                      ? _resolveDatumColor(
+                                          plotData[activeIdx],
+                                          activeIdx,
+                                          seriesOrder,
                                           GbMiniChartView._palette[
-                                              activeIdx % GbMiniChartView._palette.length])
+                                              activeIdx % GbMiniChartView._palette.length],
+                                        )
                                       : style.text,
                                 ),
                               ),
                               Text(
-                                activeIdx != null ? data[activeIdx].label : '总计',
+                                activeIdx != null
+                                    ? _fmtX(plotData[activeIdx].label)
+                                    : '总计',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: style.textStyle(
@@ -2030,114 +2537,195 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                     ],
                   ),
                 ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      for (var i = 0; i < data.length; i++)
-                        MouseRegion(
-                          cursor: SystemMouseCursors.click,
-                          child: GestureDetector(
-                            behavior: HitTestBehavior.opaque,
-                            onTap: () => _toggleSelect(i),
-                            child: AnimatedContainer(
-                              duration: const Duration(milliseconds: 140),
-                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3.5),
-                              decoration: BoxDecoration(
-                                color: activeIdx == i
-                                    ? style.surfaceSecondary
-                                    : Colors.transparent,
-                                borderRadius: BorderRadius.circular(8),
-                              ),
-                              child: Row(
-                                children: [
-                                  Container(
-                                    width: activeIdx == i ? 10 : 8.5,
-                                    height: activeIdx == i ? 10 : 8.5,
-                                    decoration: BoxDecoration(
-                                      color: data[i].color ??
-                                          GbMiniChartView._palette[i % GbMiniChartView._palette.length],
-                                      shape: BoxShape.circle,
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    for (var i = 0; i < plotData.length; i++)
+                      MouseRegion(
+                        cursor: SystemMouseCursors.click,
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () => _setSelected(
+                            i,
+                            [for (final d in plotData) d.label],
+                            plotData,
+                            toggle: true,
+                          ),
+                          child: AnimatedContainer(
+                            duration: const Duration(milliseconds: 140),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 3.5,
+                            ),
+                            decoration: BoxDecoration(
+                              color: activeIdx == i
+                                  ? style.surfaceSecondary
+                                  : Colors.transparent,
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Row(
+                              children: [
+                                Container(
+                                  width: activeIdx == i ? 10 : 8.5,
+                                  height: activeIdx == i ? 10 : 8.5,
+                                  decoration: BoxDecoration(
+                                    color: _resolveDatumColor(
+                                      plotData[i],
+                                      i,
+                                      seriesOrder,
+                                      GbMiniChartView._palette[
+                                          i % GbMiniChartView._palette.length],
                                     ),
+                                    shape: BoxShape.circle,
                                   ),
-                                  const SizedBox(width: 7),
-                                  Expanded(
-                                    child: Text(
-                                      data[i].label,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: style.textStyle(
-                                        fontSize: 12,
-                                        fontWeight: activeIdx == i ? FontWeight.w600 : FontWeight.w400,
-                                        color: activeIdx == i ? style.text : style.textSecondary,
-                                      ),
-                                    ),
-                                  ),
-                                  Text(
-                                    _fmt(data[i].value),
+                                ),
+                                const SizedBox(width: 7),
+                                Expanded(
+                                  child: Text(
+                                    _fmtX(plotData[i].label),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
                                     style: style.textStyle(
                                       fontSize: 12,
-                                      fontWeight: FontWeight.w600,
-                                      fontFeatures: const [FontFeature.tabularFigures()],
-                                      color: style.text,
+                                      fontWeight: activeIdx == i
+                                          ? FontWeight.w600
+                                          : FontWeight.w400,
+                                      color: activeIdx == i
+                                          ? style.text
+                                          : style.textSecondary,
                                     ),
                                   ),
-                                ],
-                              ),
+                                ),
+                                Text(
+                                  _fmt(plotData[i].value),
+                                  style: style.textStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                    fontFeatures: const [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                    color: style.text,
+                                  ),
+                                ),
+                              ],
                             ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          )
+        else if (hasMixedMarks ||
+            normKind == 'line' ||
+            normKind == 'area' ||
+            normKind == 'point') ...[
+          LayoutBuilder(
+            builder: (ctx, box) {
+              final chartH = math.max(88.0, widget.height - (widget.chartXAxis.visible ? 30.0 : 8.0));
+              final rightAxisGutter = widget.chartYAxis.visible ? 36.0 : 6.0;
+              final plotW = math.max(24.0, box.maxWidth - 12.0 - rightAxisGutter);
+
+              void selectAtDx(double dx, {bool toggle = false}) {
+                if (categories.isEmpty) return;
+                if (categories.length <= 1) {
+                  _setSelected(0, categories, plotData, toggle: toggle);
+                  return;
+                }
+                final frac = ((dx - 6.0) / plotW).clamp(0.0, 1.0);
+                final idx = (frac * (categories.length - 1))
+                    .round()
+                    .clamp(0, categories.length - 1);
+                _setSelected(idx, categories, plotData, toggle: toggle);
+              }
+
+              final currentSel = _buildSelection(
+                activeIdx,
+                categories,
+                plotData,
+                plotWidth: plotW,
+                plotHeight: chartH,
+              );
+
+              return GestureDetector(
+                key: const ValueKey('gb-chart-interactive-surface'),
+                behavior: HitTestBehavior.opaque,
+                onTapUp: (details) => selectAtDx(details.localPosition.dx, toggle: true),
+                onHorizontalDragStart: (details) {
+                  _isScrubbing = true;
+                  selectAtDx(details.localPosition.dx);
+                },
+                onHorizontalDragUpdate: (details) => selectAtDx(details.localPosition.dx),
+                onHorizontalDragEnd: (_) => _isScrubbing = false,
+                onLongPressStart: (details) {
+                  _isScrubbing = true;
+                  selectAtDx(details.localPosition.dx);
+                },
+                onLongPressMoveUpdate: (details) => selectAtDx(details.localPosition.dx),
+                onLongPressEnd: (_) => _isScrubbing = false,
+                child: SizedBox(
+                  height: chartH,
+                  width: double.infinity,
+                  child: Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      Positioned.fill(
+                        child: CustomPaint(
+                          painter: _SeriesChartPainter(
+                            data: plotData,
+                            categories: categories,
+                            seriesOrder: seriesOrder,
+                            colorScale: widget.chartForegroundStyleScale,
+                            color: baseColor,
+                            gridColor: widget.chartYAxis.gridColor ??
+                                style.border.withValues(alpha: 0.75),
+                            axisLabelColor: style.textMuted,
+                            fontFamily: defaultFontFamily,
+                            ruleColor: style.warn,
+                            kind: hasMixedMarks ? 'composed' : normKind,
+                            selectedIndex: activeIdx,
+                            rules: rules,
+                            xAxis: widget.chartXAxis,
+                            yAxis: widget.chartYAxis,
+                            yScale: widget.chartYScale,
+                          ),
+                        ),
+                      ),
+                      if (currentSel != null)
+                        _buildCrosshairTooltip(
+                          style,
+                          currentSel,
+                          seriesOrder,
+                          baseColor,
+                          box.maxWidth,
+                        ),
+                      if (widget.chartOverlay != null)
+                        Positioned.fill(
+                          child: IgnorePointer(
+                            child: widget.chartOverlay!(ctx, currentSel),
                           ),
                         ),
                     ],
                   ),
                 ),
-              ],
-            )
-          else if (normKind == 'line' || normKind == 'area' || normKind == 'point') ...[
-            LayoutBuilder(
-              builder: (_, box) {
-                final chartH = math.max(80.0, widget.height - 34);
-                return GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTapUp: (details) {
-                    if (data.length <= 1) {
-                      _toggleSelect(0);
-                      return;
-                    }
-                    final frac = (details.localPosition.dx / math.max(1.0, box.maxWidth)).clamp(0.0, 1.0);
-                    final idx = (frac * (data.length - 1)).round().clamp(0, data.length - 1);
-                    _toggleSelect(idx);
-                  },
-                  child: SizedBox(
-                    height: chartH,
-                    width: double.infinity,
-                    child: CustomPaint(
-                      painter: _SeriesChartPainter(
-                        data: data,
-                        color: baseColor,
-                        gridColor: style.border.withValues(alpha: 0.75),
-                        axisLabelColor: style.textMuted,
-                        fontFamily: defaultFontFamily,
-                        ruleColor: style.warn,
-                        kind: normKind,
-                        selectedIndex: activeIdx,
-                        ruleValue: widget.ruleValue,
-                        ruleLabel: widget.ruleLabel,
-                      ),
-                    ),
-                  ),
-                );
-              },
-            ),
+              );
+            },
+          ),
+          if (widget.chartXAxis.visible) ...[
             const SizedBox(height: 8),
             Row(
+              key: const ValueKey('gb-chart-x-axis'),
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                for (var i = 0; i < data.length && i < 7; i++)
+                for (var i = 0; i < categories.length && i < 8; i++)
                   Flexible(
                     child: Text(
-                      data[i].label,
+                      _fmtX(categories[i]),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: style.textStyle(
@@ -2149,64 +2737,116 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                   ),
               ],
             ),
-          ] else
-            SizedBox(
-              height: widget.height,
-              child: LayoutBuilder(
-                builder: (_, box) {
-                  final maxDataVal = data.map((d) => d.value.abs()).fold<double>(0.0, math.max);
-                  final maxVal = widget.ruleValue != null
-                      ? math.max(maxDataVal, widget.ruleValue!.abs())
-                      : maxDataVal;
-                  final safeMax = maxVal <= 0 ? 1.0 : maxVal;
-                  final barAreaHeight = math.max(40.0, box.maxHeight - 40.0);
-                  final ruleBottomOffset = widget.ruleValue != null
-                      ? 22.0 + ((widget.ruleValue!.abs() / safeMax).clamp(0.0, 1.0) * barAreaHeight)
-                      : null;
+          ],
+        ] else
+          SizedBox(
+            height: widget.height,
+            child: LayoutBuilder(
+              builder: (ctx, box) {
+                final maxDataVal = plotData
+                    .map((d) => d.value.abs())
+                    .fold<double>(0.0, math.max);
+                var maxVal = widget.chartYScale?.max ?? maxDataVal;
+                for (final r in rules) {
+                  if (r.y != null) maxVal = math.max(maxVal, r.y!.abs());
+                }
+                final minVal = widget.chartYScale?.min ?? 0.0;
+                final safeSpan = (maxVal - minVal).abs() < 1e-9 ? 1.0 : (maxVal - minVal);
+                final bottomAxisReserve = widget.chartXAxis.visible ? 22.0 : 4.0;
+                final barAreaHeight =
+                    math.max(40.0, box.maxHeight - bottomAxisReserve - 18.0);
+                final primaryRule = rules.where((r) => r.y != null).firstOrNull;
+                final ruleBottomOffset = primaryRule != null
+                    ? bottomAxisReserve +
+                        (((primaryRule.y! - minVal) / safeSpan).clamp(0.0, 1.0) *
+                            barAreaHeight)
+                    : null;
 
-                  return Stack(
+                void selectBarAtDx(double dx, {bool toggle = false}) {
+                  if (plotData.isEmpty) return;
+                  final idx = ((dx / math.max(1.0, box.maxWidth)) * plotData.length)
+                      .floor()
+                      .clamp(0, plotData.length - 1);
+                  _setSelected(idx, categories, plotData, toggle: toggle);
+                }
+
+                final currentSel = _buildSelection(
+                  activeIdx,
+                  categories,
+                  plotData,
+                  plotWidth: box.maxWidth,
+                  plotHeight: box.maxHeight,
+                );
+
+                return GestureDetector(
+                  key: const ValueKey('gb-chart-interactive-surface'),
+                  behavior: HitTestBehavior.opaque,
+                  onHorizontalDragStart: (details) {
+                    _isScrubbing = true;
+                    selectBarAtDx(details.localPosition.dx);
+                  },
+                  onHorizontalDragUpdate: (details) =>
+                      selectBarAtDx(details.localPosition.dx),
+                  onHorizontalDragEnd: (_) => _isScrubbing = false,
+                  child: Stack(
+                    clipBehavior: Clip.none,
                     children: [
-                      // Subtle horizontal guide lines
-                      Positioned.fill(
-                        bottom: 22,
-                        top: 18,
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            for (var g = 0; g < 3; g++)
-                              Divider(
-                                height: 1,
-                                thickness: 0.5,
-                                color: style.border.withValues(alpha: 0.65),
-                              ),
-                          ],
+                      if (widget.chartYAxis.visible && widget.chartYAxis.showGridLines)
+                        Positioned.fill(
+                          bottom: bottomAxisReserve,
+                          top: 18,
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              for (var g = 0; g < math.max(2, widget.chartYAxis.tickCount); g++)
+                                Divider(
+                                  height: 1,
+                                  thickness: 0.5,
+                                  color: (widget.chartYAxis.gridColor ?? style.border)
+                                      .withValues(alpha: 0.65),
+                                ),
+                            ],
+                          ),
                         ),
-                      ),
                       Row(
                         crossAxisAlignment: CrossAxisAlignment.end,
                         children: [
-                          for (var i = 0; i < data.length; i++)
+                          for (var i = 0; i < plotData.length; i++)
                             Expanded(
                               child: MouseRegion(
                                 cursor: SystemMouseCursors.click,
                                 child: GestureDetector(
                                   behavior: HitTestBehavior.opaque,
-                                  onTap: () => _toggleSelect(i),
+                                  onTap: () => _setSelected(
+                                    i,
+                                    categories,
+                                    plotData,
+                                    toggle: true,
+                                  ),
                                   child: Padding(
                                     padding: const EdgeInsets.symmetric(horizontal: 4),
                                     child: Column(
                                       mainAxisAlignment: MainAxisAlignment.end,
                                       children: [
                                         Text(
-                                          _fmt(data[i].value),
+                                          _fmt(plotData[i].value),
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
                                           style: style.textStyle(
                                             fontSize: 10.5,
-                                            fontWeight: activeIdx == i ? FontWeight.w800 : FontWeight.w600,
-                                            fontFeatures: const [FontFeature.tabularFigures()],
+                                            fontWeight: activeIdx == i
+                                                ? FontWeight.w800
+                                                : FontWeight.w600,
+                                            fontFeatures: const [
+                                              FontFeature.tabularFigures(),
+                                            ],
                                             color: activeIdx == i
-                                                ? (data[i].color ?? baseColor)
+                                                ? _resolveDatumColor(
+                                                    plotData[i],
+                                                    i,
+                                                    seriesOrder,
+                                                    baseColor,
+                                                  )
                                                 : style.textSecondary,
                                           ),
                                         ),
@@ -2216,18 +2856,27 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                                             alignment: Alignment.bottomCenter,
                                             child: TweenAnimationBuilder<double>(
                                               tween: Tween<double>(
-                                                end: (data[i].value.abs() / safeMax).clamp(0.06, 1.0),
+                                                end: ((plotData[i].value - minVal) /
+                                                        safeSpan)
+                                                    .clamp(0.06, 1.0),
                                               ),
                                               duration: const Duration(milliseconds: 280),
                                               curve: Curves.easeOutCubic,
                                               builder: (_, animH, __) {
-                                                final barColor = data[i].color ?? baseColor;
-                                                final dimmed = activeIdx != null && activeIdx != i;
+                                                final barColor = _resolveDatumColor(
+                                                  plotData[i],
+                                                  i,
+                                                  seriesOrder,
+                                                  baseColor,
+                                                );
+                                                final dimmed =
+                                                    activeIdx != null && activeIdx != i;
                                                 return FractionallySizedBox(
                                                   heightFactor: animH,
                                                   widthFactor: activeIdx == i ? 0.80 : 0.72,
                                                   child: AnimatedOpacity(
-                                                    duration: const Duration(milliseconds: 140),
+                                                    duration:
+                                                        const Duration(milliseconds: 140),
                                                     opacity: dimmed ? 0.42 : 1.0,
                                                     child: DecoratedBox(
                                                       decoration: BoxDecoration(
@@ -2235,15 +2884,24 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                                                           begin: Alignment.topCenter,
                                                           end: Alignment.bottomCenter,
                                                           colors: [
-                                                            Color.lerp(barColor, Colors.white, 0.14)!,
+                                                            Color.lerp(
+                                                              barColor,
+                                                              Colors.white,
+                                                              0.14,
+                                                            )!,
                                                             barColor,
                                                           ],
                                                         ),
                                                         borderRadius: BorderRadius.vertical(
                                                           top: Radius.circular(
-                                                            style.scaleRadius(6.5, min: 3.0, max: 10.0),
+                                                            style.scaleRadius(
+                                                              6.5,
+                                                              min: 3.0,
+                                                              max: 10.0,
+                                                            ),
                                                           ),
-                                                          bottom: const Radius.circular(2.5),
+                                                          bottom:
+                                                              const Radius.circular(2.5),
                                                         ),
                                                       ),
                                                     ),
@@ -2253,17 +2911,23 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                                             ),
                                           ),
                                         ),
-                                        const SizedBox(height: 6),
-                                        Text(
-                                          data[i].label,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: style.textStyle(
-                                            fontSize: 10.5,
-                                            fontWeight: activeIdx == i ? FontWeight.w700 : FontWeight.w400,
-                                            color: activeIdx == i ? style.text : style.textMuted,
+                                        if (widget.chartXAxis.visible) ...[
+                                          const SizedBox(height: 6),
+                                          Text(
+                                            _fmtX(plotData[i].label),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: style.textStyle(
+                                              fontSize: 10.5,
+                                              fontWeight: activeIdx == i
+                                                  ? FontWeight.w700
+                                                  : FontWeight.w400,
+                                              color: activeIdx == i
+                                                  ? style.text
+                                                  : style.textMuted,
+                                            ),
                                           ),
-                                        ),
+                                        ],
                                       ],
                                     ),
                                   ),
@@ -2276,34 +2940,43 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                         Positioned(
                           left: 0,
                           right: 0,
-                          bottom: ruleBottomOffset.clamp(22.0, box.maxHeight - 18.0),
+                          bottom: ruleBottomOffset.clamp(
+                            bottomAxisReserve,
+                            math.max(bottomAxisReserve, box.maxHeight - 18.0),
+                          ),
                           child: IgnorePointer(
                             child: Row(
                               children: [
                                 Expanded(
                                   child: Container(
-                                    height: 1.3,
-                                    color: style.warn.withValues(alpha: 0.85),
+                                    height: primaryRule?.strokeWidth ?? 1.3,
+                                    color: (primaryRule?.color ?? style.warn)
+                                        .withValues(alpha: 0.85),
                                   ),
                                 ),
-                                if (widget.ruleLabel != null && widget.ruleLabel!.isNotEmpty)
+                                if (primaryRule?.label != null &&
+                                    primaryRule!.label!.isNotEmpty)
                                   Container(
                                     margin: const EdgeInsets.only(left: 4),
-                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 6,
+                                      vertical: 1.5,
+                                    ),
                                     decoration: BoxDecoration(
                                       color: style.surfaceSolid.withValues(alpha: 0.94),
                                       borderRadius: BorderRadius.circular(6),
                                       border: Border.all(
-                                        color: style.warn.withValues(alpha: 0.65),
+                                        color: (primaryRule.color ?? style.warn)
+                                            .withValues(alpha: 0.65),
                                         width: 0.7,
                                       ),
                                     ),
                                     child: Text(
-                                      widget.ruleLabel!,
+                                      primaryRule.label!,
                                       style: style.textStyle(
                                         fontSize: 9.5,
                                         fontWeight: FontWeight.w700,
-                                        color: style.warn,
+                                        color: primaryRule.color ?? style.warn,
                                       ),
                                     ),
                                   ),
@@ -2311,13 +2984,32 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                             ),
                           ),
                         ),
+                      if (currentSel != null && _isScrubbing)
+                        _buildCrosshairTooltip(
+                          style,
+                          currentSel,
+                          seriesOrder,
+                          baseColor,
+                          box.maxWidth,
+                        ),
+                      if (widget.chartOverlay != null)
+                        Positioned.fill(
+                          child: IgnorePointer(
+                            child: widget.chartOverlay!(ctx, currentSel),
+                          ),
+                        ),
                     ],
-                  );
-                },
-              ),
+                  ),
+                );
+              },
             ),
+          ),
+        if (showBottomLegend) ...[
+          const SizedBox(height: 10),
+          _buildLegendRow(style, seriesOrder, plotData, baseColor),
         ],
-      );
+      ],
+    );
 
     if (inCard) {
       return Padding(
@@ -2336,6 +3028,9 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
 class _SeriesChartPainter extends CustomPainter {
   const _SeriesChartPainter({
     required this.data,
+    required this.categories,
+    required this.seriesOrder,
+    required this.colorScale,
     required this.color,
     required this.gridColor,
     required this.axisLabelColor,
@@ -2343,11 +3038,16 @@ class _SeriesChartPainter extends CustomPainter {
     required this.ruleColor,
     required this.kind,
     this.selectedIndex,
-    this.ruleValue,
-    this.ruleLabel,
+    this.rules = const <GbChartRuleMark>[],
+    this.xAxis = const GbChartAxisConfig(),
+    this.yAxis = const GbChartAxisConfig(),
+    this.yScale,
   });
 
   final List<GbChartDatum> data;
+  final List<String> categories;
+  final List<String> seriesOrder;
+  final Map<String, Color> colorScale;
   final Color color;
   final Color gridColor;
   final Color axisLabelColor;
@@ -2355,140 +3055,371 @@ class _SeriesChartPainter extends CustomPainter {
   final Color ruleColor;
   final String kind;
   final int? selectedIndex;
-  final double? ruleValue;
-  final String? ruleLabel;
+  final List<GbChartRuleMark> rules;
+  final GbChartAxisConfig xAxis;
+  final GbChartAxisConfig yAxis;
+  final GbChartScaleDomain? yScale;
+
+  Color _resolveColor(GbChartDatum d, int seriesIdx) {
+    if (d.series != null && colorScale.containsKey(d.series)) {
+      return colorScale[d.series]!;
+    }
+    if (colorScale.containsKey(d.label)) return colorScale[d.label]!;
+    if (d.color != null) return d.color!;
+    if (seriesOrder.length > 1) {
+      return GbMiniChartView._palette[seriesIdx % GbMiniChartView._palette.length];
+    }
+    return color;
+  }
+
+  GbChartMarkType _effectiveMark(GbChartDatum d) {
+    if (d.markType != null) return d.markType!;
+    return switch (kind) {
+      'bar' => GbChartMarkType.bar,
+      'area' => GbChartMarkType.area,
+      'point' => GbChartMarkType.point,
+      _ => GbChartMarkType.line,
+    };
+  }
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (data.isEmpty || size.width <= 4 || size.height <= 4) return;
-    final vals = [for (final d in data) d.value];
-    var minV = vals.reduce(math.min);
-    var maxV = vals.reduce(math.max);
-    if (ruleValue != null) {
-      minV = math.min(minV, ruleValue!);
-      maxV = math.max(maxV, ruleValue!);
+    if (data.isEmpty || categories.isEmpty || size.width <= 4 || size.height <= 4) {
+      return;
+    }
+
+    final vals = <double>[
+      for (final d in data) d.value,
+      for (final d in data)
+        if (d.yStart != null) d.yStart!,
+      for (final r in rules)
+        if (r.y != null) r.y!,
+    ];
+    var minV = yScale?.min ?? vals.reduce(math.min);
+    var maxV = yScale?.max ?? vals.reduce(math.max);
+    if (data.any((d) => _effectiveMark(d) == GbChartMarkType.bar) &&
+        yScale?.min == null &&
+        minV > 0) {
+      minV = 0.0;
     }
     final range = (maxV - minV).abs() < 1e-9 ? 1.0 : (maxV - minV);
-    const padY = 12.0;
+    const padY = 14.0;
     const padX = 6.0;
-    const rightAxisGutter = 32.0;
+    final rightAxisGutter = yAxis.visible ? 36.0 : 6.0;
     final usableH = math.max(1.0, size.height - padY * 2);
     final plotW = math.max(24.0, size.width - padX - rightAxisGutter);
 
-    // Apple Swift Charts subtle dashed horizontal grid lines + trailing scale labels
-    final gridPaint = Paint()
-      ..color = gridColor
-      ..strokeWidth = 0.6;
-    for (var i = 0; i <= 2; i++) {
-      final y = padY + (i / 2) * usableH;
-      for (double x = 0; x < plotW + padX; x += 6) {
-        canvas.drawLine(Offset(x, y), Offset(math.min(x + 3.0, plotW + padX), y), gridPaint);
-      }
-      final tickVal = maxV - (i / 2) * range;
-      final tickText = tickVal == tickVal.roundToDouble()
-          ? '${tickVal.round()}'
-          : tickVal.toStringAsFixed(1);
-      final tp = TextPainter(
-        text: TextSpan(
-          text: tickText,
-          style: TextStyle(
-            fontFamily: fontFamily,
-            fontSize: 10,
-            fontWeight: FontWeight.w500,
-            fontFeatures: const [FontFeature.tabularFigures()],
-            color: axisLabelColor,
+    double xForSlot(int slotIdx) {
+      if (categories.length <= 1) return padX + plotW / 2;
+      return padX + (slotIdx / (categories.length - 1)) * plotW;
+    }
+
+    double yForVal(double v) {
+      final norm = ((v - minV) / range).clamp(0.0, 1.0);
+      return padY + (1.0 - norm) * usableH;
+    }
+
+    // 1. Horizontal grid lines + trailing Y-axis tick labels
+    if (yAxis.visible) {
+      final ticks = math.max(2, yAxis.tickCount);
+      final gridPaint = Paint()
+        ..color = gridColor
+        ..strokeWidth = 0.6;
+      for (var i = 0; i < ticks; i++) {
+        final frac = i / (ticks - 1);
+        final y = padY + frac * usableH;
+        if (yAxis.showGridLines) {
+          if (yAxis.dashedGridLines) {
+            for (double x = 0; x < plotW + padX; x += 6) {
+              canvas.drawLine(
+                Offset(x, y),
+                Offset(math.min(x + 3.0, plotW + padX), y),
+                gridPaint,
+              );
+            }
+          } else {
+            canvas.drawLine(Offset(0, y), Offset(plotW + padX, y), gridPaint);
+          }
+        }
+        final tickVal = maxV - frac * range;
+        final tickText = yAxis.valueFormatter != null
+            ? yAxis.valueFormatter!(tickVal)
+            : (tickVal == tickVal.roundToDouble()
+                ? '${tickVal.round()}'
+                : tickVal.toStringAsFixed(1));
+        final tp = TextPainter(
+          text: TextSpan(
+            text: tickText,
+            style: TextStyle(
+              fontFamily: fontFamily,
+              fontSize: 10,
+              fontWeight: FontWeight.w500,
+              fontFeatures: const [FontFeature.tabularFigures()],
+              color: axisLabelColor,
+            ),
           ),
-        ),
-        textDirection: TextDirection.ltr,
-      )..layout();
-      tp.paint(canvas, Offset(size.width - tp.width, (y - tp.height * 0.5).clamp(0.0, size.height - tp.height)));
-    }
-
-    // Optional RuleMark reference line
-    if (ruleValue != null) {
-      final normR = ((ruleValue! - minV) / range).clamp(0.0, 1.0);
-      final ry = padY + (1.0 - normR) * usableH;
-      final rulePaint = Paint()
-        ..color = ruleColor.withValues(alpha: 0.85)
-        ..strokeWidth = 1.4;
-      for (double x = 0; x < plotW + padX; x += 8) {
-        canvas.drawLine(Offset(x, ry), Offset(math.min(x + 4.5, plotW + padX), ry), rulePaint);
+          textDirection: TextDirection.ltr,
+        )..layout();
+        tp.paint(
+          canvas,
+          Offset(
+            size.width - tp.width,
+            (y - tp.height * 0.5).clamp(0.0, size.height - tp.height),
+          ),
+        );
       }
     }
 
-    final pts = <Offset>[];
-    for (var i = 0; i < data.length; i++) {
-      final x = data.length == 1
-          ? padX + plotW / 2
-          : padX + (i / (data.length - 1)) * plotW;
-      final norm = ((data[i].value - minV) / range).clamp(0.0, 1.0);
-      final y = padY + (1.0 - norm) * usableH;
-      pts.add(Offset(x, y));
+    // Group data by (series, markType) for clean multi-series layering
+    final barGroups = <String, List<GbChartDatum>>{};
+    final areaGroups = <String, List<GbChartDatum>>{};
+    final lineGroups = <String, List<GbChartDatum>>{};
+    final pointItems = <({GbChartDatum datum, int seriesIdx})>[];
+
+    for (final d in data) {
+      final sKey = (d.series != null && d.series!.trim().isNotEmpty)
+          ? d.series!.trim()
+          : '__default__';
+      final sIdx = seriesOrder.indexOf(sKey);
+      switch (_effectiveMark(d)) {
+        case GbChartMarkType.bar:
+          (barGroups[sKey] ??= <GbChartDatum>[]).add(d);
+        case GbChartMarkType.area:
+          (areaGroups[sKey] ??= <GbChartDatum>[]).add(d);
+        case GbChartMarkType.line:
+          (lineGroups[sKey] ??= <GbChartDatum>[]).add(d);
+        case GbChartMarkType.point:
+          pointItems.add((datum: d, seriesIdx: sIdx >= 0 ? sIdx : 0));
+        case GbChartMarkType.rule || GbChartMarkType.sector:
+          break;
+      }
     }
 
-    if (kind != 'point') {
-      final path = Path()..moveTo(pts.first.dx, pts.first.dy);
-      for (var i = 1; i < pts.length; i++) {
-        final prev = pts[i - 1];
-        final cur = pts[i];
-        final midX = (prev.dx + cur.dx) / 2;
-        path.cubicTo(midX, prev.dy, midX, cur.dy, cur.dx, cur.dy);
+    // 2. Render AreaMarks first (background layer)
+    var sCounter = 0;
+    for (final entry in areaGroups.entries) {
+      final pts = <Offset>[];
+      final seriesIdx = seriesOrder.indexOf(entry.key);
+      final effectiveIdx = seriesIdx >= 0 ? seriesIdx : sCounter++;
+      final seriesColor = _resolveColor(entry.value.first, effectiveIdx);
+      for (final d in entry.value) {
+        final slot = categories.indexOf(d.label);
+        if (slot < 0) continue;
+        pts.add(Offset(xForSlot(slot), yForVal(d.value)));
       }
-      if (kind == 'area' && pts.length >= 2) {
+      if (pts.isEmpty) continue;
+      final path = _buildSmoothPath(pts);
+      if (pts.length >= 2) {
         final area = Path.from(path)
-          ..lineTo(pts.last.dx, size.height)
-          ..lineTo(pts.first.dx, size.height)
+          ..lineTo(pts.last.dx, padY + usableH)
+          ..lineTo(pts.first.dx, padY + usableH)
           ..close();
         final fillPaint = Paint()
           ..shader = LinearGradient(
             begin: Alignment.topCenter,
             end: Alignment.bottomCenter,
-            colors: [color.withValues(alpha: 0.30), color.withValues(alpha: 0.0)],
-          ).createShader(Rect.fromLTWH(0, 0, size.width, size.height));
+            colors: [
+              seriesColor.withValues(alpha: 0.30),
+              seriesColor.withValues(alpha: 0.02),
+            ],
+          ).createShader(Rect.fromLTWH(0, padY, size.width, usableH));
         canvas.drawPath(area, fillPaint);
       }
-      final linePaint = Paint()
-        ..color = color
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 2.2
-        ..strokeCap = StrokeCap.round
-        ..strokeJoin = StrokeJoin.round;
-      canvas.drawPath(path, linePaint);
+      canvas.drawPath(
+        path,
+        Paint()
+          ..color = seriesColor
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.0
+          ..strokeCap = StrokeCap.round
+          ..strokeJoin = StrokeJoin.round,
+      );
     }
 
-    for (var i = 0; i < pts.length; i++) {
-      final ptColor = data[i].color ?? color;
-      final isSel = selectedIndex == i;
-      if (isSel) {
-        // Vertical Swift Charts selection rule hairline
-        final guidePaint = Paint()
-          ..color = ptColor.withValues(alpha: 0.45)
-          ..strokeWidth = 1.0;
-        canvas.drawLine(
-          Offset(pts[i].dx, padY),
-          Offset(pts[i].dx, size.height - 2),
-          guidePaint,
-        );
-      }
-      if (kind == 'point' || isSel || i == pts.length - 1) {
-        if (isSel) {
-          canvas.drawCircle(pts[i], 8.0, Paint()..color = ptColor.withValues(alpha: 0.22));
-        }
-        canvas.drawCircle(pts[i], isSel ? 5.0 : (kind == 'point' ? 4.2 : 3.4), Paint()..color = ptColor);
-        if (isSel) {
-          canvas.drawCircle(pts[i], 2.2, Paint()..color = Colors.white);
+    // 3. Render BarMarks (grouped across series per category)
+    if (barGroups.isNotEmpty) {
+      final groupKeys = barGroups.keys.toList();
+      final slotSpan = categories.length <= 1
+          ? plotW * 0.45
+          : (plotW / categories.length) * 0.66;
+      final barW = (slotSpan / groupKeys.length).clamp(5.0, 26.0);
+      final totalGroupW = barW * groupKeys.length;
+      final baseY = yForVal(minV < 0 && maxV > 0 ? 0.0 : minV);
+
+      for (var gIdx = 0; gIdx < groupKeys.length; gIdx++) {
+        final key = groupKeys[gIdx];
+        final items = barGroups[key]!;
+        final seriesIdx = seriesOrder.indexOf(key);
+        for (final d in items) {
+          final slot = categories.indexOf(d.label);
+          if (slot < 0) continue;
+          final cx = xForSlot(slot);
+          final left = cx - totalGroupW / 2 + gIdx * barW + 1.0;
+          final topY = yForVal(d.value);
+          final bottomY = d.yStart != null ? yForVal(d.yStart!) : baseY;
+          final rect = Rect.fromLTRB(
+            left,
+            math.min(topY, bottomY),
+            left + math.max(3.0, barW - 2.0),
+            math.max(topY, bottomY),
+          );
+          final barColor = _resolveColor(d, seriesIdx >= 0 ? seriesIdx : gIdx);
+          final dimmed = selectedIndex != null && selectedIndex != slot;
+          canvas.drawRRect(
+            RRect.fromRectAndCorners(
+              rect,
+              topLeft: const Radius.circular(4.5),
+              topRight: const Radius.circular(4.5),
+              bottomLeft: const Radius.circular(1.5),
+              bottomRight: const Radius.circular(1.5),
+            ),
+            Paint()
+              ..color = dimmed ? barColor.withValues(alpha: 0.36) : barColor
+              ..style = PaintingStyle.fill,
+          );
         }
       }
     }
+
+    // 4. Render LineMarks
+    for (final entry in lineGroups.entries) {
+      final pts = <Offset>[];
+      final seriesIdx = seriesOrder.indexOf(entry.key);
+      final effectiveIdx = seriesIdx >= 0 ? seriesIdx : sCounter++;
+      final seriesColor = _resolveColor(entry.value.first, effectiveIdx);
+      for (final d in entry.value) {
+        final slot = categories.indexOf(d.label);
+        if (slot < 0) continue;
+        pts.add(Offset(xForSlot(slot), yForVal(d.value)));
+      }
+      if (pts.isEmpty) continue;
+      final path = _buildSmoothPath(pts);
+      canvas.drawPath(
+        path,
+        Paint()
+          ..color = seriesColor
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.2
+          ..strokeCap = StrokeCap.round
+          ..strokeJoin = StrokeJoin.round,
+      );
+      if (pts.length == 1) {
+        canvas.drawCircle(pts.first, 3.8, Paint()..color = seriesColor);
+      } else {
+        canvas.drawCircle(pts.last, 3.4, Paint()..color = seriesColor);
+      }
+    }
+
+    // 5. Render PointMarks
+    for (final item in pointItems) {
+      final slot = categories.indexOf(item.datum.label);
+      if (slot < 0) continue;
+      final pt = Offset(xForSlot(slot), yForVal(item.datum.value));
+      final ptColor = _resolveColor(item.datum, item.seriesIdx);
+      canvas.drawCircle(pt, 4.4, Paint()..color = ptColor);
+      canvas.drawCircle(
+        pt,
+        2.0,
+        Paint()..color = Colors.white.withValues(alpha: 0.75),
+      );
+    }
+
+    // 6. Render RuleMarks (horizontal & vertical)
+    for (final r in rules) {
+      final rColor = (r.color ?? ruleColor).withValues(alpha: 0.88);
+      final rPaint = Paint()
+        ..color = rColor
+        ..strokeWidth = r.strokeWidth;
+      if (r.y != null) {
+        final ry = yForVal(r.y!);
+        if (r.dashed) {
+          for (double x = 0; x < plotW + padX; x += 8) {
+            canvas.drawLine(
+              Offset(x, ry),
+              Offset(math.min(x + 4.5, plotW + padX), ry),
+              rPaint,
+            );
+          }
+        } else {
+          canvas.drawLine(Offset(0, ry), Offset(plotW + padX, ry), rPaint);
+        }
+        if (r.label != null && r.label!.isNotEmpty) {
+          final tp = TextPainter(
+            text: TextSpan(
+              text: r.label,
+              style: TextStyle(
+                fontFamily: fontFamily,
+                fontSize: 9.5,
+                fontWeight: FontWeight.w700,
+                color: rColor,
+              ),
+            ),
+            textDirection: TextDirection.ltr,
+          )..layout();
+          tp.paint(canvas, Offset(padX + 2, (ry - tp.height - 2).clamp(0.0, size.height - tp.height)));
+        }
+      }
+      if (r.xIndex != null && r.xIndex! >= 0 && r.xIndex! < categories.length) {
+        final rx = xForSlot(r.xIndex!);
+        if (r.dashed) {
+          for (double y = padY; y < padY + usableH; y += 6) {
+            canvas.drawLine(
+              Offset(rx, y),
+              Offset(rx, math.min(y + 3.5, padY + usableH)),
+              rPaint,
+            );
+          }
+        } else {
+          canvas.drawLine(Offset(rx, padY), Offset(rx, padY + usableH), rPaint);
+        }
+      }
+    }
+
+    // 7. Interactive crosshair vertical hairline + highlighted data points
+    if (selectedIndex != null &&
+        selectedIndex! >= 0 &&
+        selectedIndex! < categories.length) {
+      final sx = xForSlot(selectedIndex!);
+      final selLabel = categories[selectedIndex!];
+      final guidePaint = Paint()
+        ..color = color.withValues(alpha: 0.55)
+        ..strokeWidth = 1.1;
+      canvas.drawLine(Offset(sx, padY), Offset(sx, size.height - 2), guidePaint);
+
+      for (var i = 0; i < data.length; i++) {
+        final d = data[i];
+        if (d.label != selLabel) continue;
+        final sIdx = d.series != null ? seriesOrder.indexOf(d.series!.trim()) : 0;
+        final ptColor = _resolveColor(d, sIdx >= 0 ? sIdx : i);
+        final pt = Offset(sx, yForVal(d.value));
+        canvas.drawCircle(pt, 8.5, Paint()..color = ptColor.withValues(alpha: 0.22));
+        canvas.drawCircle(pt, 5.0, Paint()..color = ptColor);
+        canvas.drawCircle(pt, 2.2, Paint()..color = Colors.white);
+      }
+    }
+  }
+
+  Path _buildSmoothPath(List<Offset> pts) {
+    final path = Path()..moveTo(pts.first.dx, pts.first.dy);
+    for (var i = 1; i < pts.length; i++) {
+      final prev = pts[i - 1];
+      final cur = pts[i];
+      final midX = (prev.dx + cur.dx) / 2;
+      path.cubicTo(midX, prev.dy, midX, cur.dy, cur.dx, cur.dy);
+    }
+    return path;
   }
 
   @override
   bool shouldRepaint(covariant _SeriesChartPainter old) =>
       old.data != data ||
+      old.categories != categories ||
       old.color != color ||
       old.kind != kind ||
       old.selectedIndex != selectedIndex ||
-      old.ruleValue != ruleValue;
+      old.rules != rules ||
+      old.yAxis != yAxis ||
+      old.yScale != yScale;
 }
 
 class _PieChartPainter extends CustomPainter {
@@ -2497,12 +3428,18 @@ class _PieChartPainter extends CustomPainter {
     required this.palette,
     required this.donut,
     required this.holeColor,
+    this.colorScale = const <String, Color>{},
+    this.innerRadiusRatio = 0.56,
+    this.angularInset = 1.5,
     this.selectedIndex,
   });
 
   final List<GbChartDatum> data;
   final List<Color> palette;
+  final Map<String, Color> colorScale;
   final bool donut;
+  final double innerRadiusRatio;
+  final double angularInset;
   final Color holeColor;
   final int? selectedIndex;
 
@@ -2512,21 +3449,32 @@ class _PieChartPainter extends CustomPainter {
     if (total <= 0) return;
     final center = Offset(size.width / 2, size.height / 2);
     final baseRadius = math.min(size.width, size.height) / 2 - 5;
+    final gapRad = data.length > 1 ? (angularInset / math.max(12.0, baseRadius)) : 0.0;
     var start = -math.pi / 2;
     for (var i = 0; i < data.length; i++) {
-      final sweep = (data[i].value.abs() / total) * math.pi * 2;
+      final rawSweep = (data[i].value.abs() / total) * math.pi * 2;
+      final sweep = math.max(0.02, rawSweep - gapRad);
       final isSel = selectedIndex == i;
       final r = isSel ? baseRadius + 4.0 : baseRadius;
       final rect = Rect.fromCircle(center: center, radius: r);
-      final baseColor = data[i].color ?? palette[i % palette.length];
+      final baseColor = colorScale[data[i].series ?? ''] ??
+          colorScale[data[i].label] ??
+          data[i].color ??
+          palette[i % palette.length];
       final paint = Paint()
-        ..color = (selectedIndex != null && !isSel) ? baseColor.withValues(alpha: 0.45) : baseColor
+        ..color = (selectedIndex != null && !isSel)
+            ? baseColor.withValues(alpha: 0.45)
+            : baseColor
         ..style = PaintingStyle.fill;
-      canvas.drawArc(rect, start, sweep, true, paint);
-      start += sweep;
+      canvas.drawArc(rect, start + gapRad / 2, sweep, true, paint);
+      start += rawSweep;
     }
     if (donut) {
-      canvas.drawCircle(center, baseRadius * 0.56, Paint()..color = holeColor);
+      canvas.drawCircle(
+        center,
+        baseRadius * innerRadiusRatio,
+        Paint()..color = holeColor,
+      );
     }
   }
 
@@ -2534,6 +3482,8 @@ class _PieChartPainter extends CustomPainter {
   bool shouldRepaint(covariant _PieChartPainter old) =>
       old.data != data ||
       old.donut != donut ||
+      old.innerRadiusRatio != innerRadiusRatio ||
+      old.angularInset != angularInset ||
       old.holeColor != holeColor ||
       old.selectedIndex != selectedIndex;
 }
@@ -3413,7 +4363,7 @@ class _QrMatrixPainter extends CustomPainter {
 }
 
 // ---------------------------------------------------------------------------
-// 12. 2D Immediate-Mode Canvas Surface (`<Canvas />`)
+// 12. 2D Immediate-Mode Canvas Surface (`<Canvas />` & `<TimelineCanvas />`)
 // ---------------------------------------------------------------------------
 
 class GbCanvasView extends StatelessWidget {
@@ -3436,13 +4386,16 @@ class GbCanvasView extends StatelessWidget {
   Widget build(BuildContext context) {
     final style = GrassBagIos27Style.of(context);
     final resolvedR = style.scaleRadius(cornerRadius);
+    final bg = backgroundColor ?? style.surfaceSolid;
+    final defaultFontFamily =
+        style.fontFamily ?? DefaultTextStyle.of(context).style.fontFamily;
     return ClipRSuperellipse(
       borderRadius: BorderRadius.circular(resolvedR),
       child: Container(
         width: width ?? double.infinity,
         height: height,
         decoration: ShapeDecoration(
-          color: backgroundColor ?? style.surfaceSolid,
+          color: bg,
           shape: RoundedSuperellipseBorder(
             borderRadius: BorderRadius.circular(resolvedR),
             side: BorderSide(color: style.border, width: style.borderWidth),
@@ -3453,6 +4406,8 @@ class GbCanvasView extends StatelessWidget {
             commands: commands,
             defaultColor: style.primary,
             defaultTextColor: style.text,
+            defaultFontFamily: defaultFontFamily,
+            clearColor: bg,
           ),
         ),
       ),
@@ -3460,16 +4415,259 @@ class GbCanvasView extends StatelessWidget {
   }
 }
 
+/// Frame-driven 2D Canvas (`<TimelineCanvas />`) powered by a real [Ticker].
+///
+/// Supports `fps` (default 60) or explicit `interval` throttling, `paused`
+/// state toggling, and strict [Ticker.dispose] on unmount to prevent leaks.
+class GbTimelineCanvasView extends StatefulWidget {
+  const GbTimelineCanvasView({
+    super.key,
+    required this.commandsBuilder,
+    this.fps = 60.0,
+    this.interval,
+    this.paused = false,
+    this.width,
+    this.height = 180.0,
+    this.backgroundColor,
+    this.cornerRadius = 16.0,
+    this.onFrame,
+  });
+
+  final List<Map<String, dynamic>> Function(
+    Size size,
+    Duration elapsed,
+    int frameCount,
+  ) commandsBuilder;
+  final double fps;
+  final Duration? interval;
+  final bool paused;
+  final double? width;
+  final double height;
+  final Color? backgroundColor;
+  final double cornerRadius;
+  final void Function(Duration elapsed, int frameCount)? onFrame;
+
+  @override
+  State<GbTimelineCanvasView> createState() => _GbTimelineCanvasViewState();
+}
+
+class _GbTimelineCanvasViewState extends State<GbTimelineCanvasView>
+    with SingleTickerProviderStateMixin {
+  late final Ticker _ticker;
+  Duration _elapsed = Duration.zero;
+  Duration _lastEmitted = Duration.zero;
+  int _frameCount = 0;
+
+  Duration get _minStep {
+    if (widget.interval != null && widget.interval! > Duration.zero) {
+      return widget.interval!;
+    }
+    final safeFps = widget.fps.isFinite ? widget.fps.clamp(1.0, 120.0) : 60.0;
+    return Duration(microseconds: (1000000 / safeFps).round());
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _ticker = createTicker(_onTick);
+    if (!widget.paused) {
+      _ticker.start();
+    }
+  }
+
+  void _onTick(Duration elapsed) {
+    if (!mounted || widget.paused) return;
+    if (_frameCount == 0 || (elapsed - _lastEmitted) >= _minStep) {
+      _lastEmitted = elapsed;
+      _elapsed = elapsed;
+      _frameCount += 1;
+      widget.onFrame?.call(_elapsed, _frameCount);
+      setState(() {});
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant GbTimelineCanvasView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.paused != widget.paused) {
+      if (widget.paused) {
+        if (_ticker.isActive) _ticker.stop();
+      } else {
+        if (!_ticker.isActive) _ticker.start();
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _ticker.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (_, box) {
+        final resolvedW = widget.width ??
+            (box.maxWidth.isFinite && box.maxWidth > 0 ? box.maxWidth : 320.0);
+        final size = Size(resolvedW, widget.height);
+        final commands = widget.commandsBuilder(size, _elapsed, _frameCount);
+        return GbCanvasView(
+          key: const ValueKey('gb-timeline-canvas-surface'),
+          commands: commands,
+          width: widget.width,
+          height: widget.height,
+          backgroundColor: widget.backgroundColor,
+          cornerRadius: widget.cornerRadius,
+        );
+      },
+    );
+  }
+}
+
+class _GbCanvasGradientSpec {
+  _GbCanvasGradientSpec({
+    required this.isRadial,
+    required this.x0,
+    required this.y0,
+    required this.x1,
+    required this.y1,
+    this.r0 = 0.0,
+    this.r1 = 1.0,
+    List<({double offset, Color color})>? stops,
+  }) : stops = stops ?? <({double offset, Color color})>[];
+
+  final bool isRadial;
+  final double x0;
+  final double y0;
+  final double x1;
+  final double y1;
+  final double r0;
+  final double r1;
+  final List<({double offset, Color color})> stops;
+
+  ui.Shader? toShader(double alpha) {
+    if (stops.isEmpty) return null;
+    final sorted = List<({double offset, Color color})>.from(stops)
+      ..sort((a, b) => a.offset.compareTo(b.offset));
+    final colors = [
+      for (final s in sorted) s.color.withValues(alpha: (s.color.a * alpha).clamp(0.0, 1.0)),
+    ];
+    final offsets = [
+      for (final s in sorted) s.offset.clamp(0.0, 1.0),
+    ];
+    if (colors.length == 1) {
+      colors.add(colors.first);
+      offsets.add(1.0);
+    }
+    if (!isRadial) {
+      return ui.Gradient.linear(
+        Offset(x0, y0),
+        Offset(x1, y1),
+        colors,
+        offsets,
+      );
+    }
+    final radius = math.max(0.001, r1);
+    return ui.Gradient.radial(
+      Offset(x1, y1),
+      radius,
+      colors,
+      offsets,
+      TileMode.clamp,
+      null,
+      Offset(x0, y0),
+      r0.clamp(0.0, radius),
+    );
+  }
+}
+
+class _GbCanvasDrawState {
+  _GbCanvasDrawState({
+    required this.fillColor,
+    required this.strokeColor,
+    this.fillGradientId,
+    this.strokeGradientId,
+    this.fillGradientInline,
+    this.strokeGradientInline,
+    this.lineWidth = 2.0,
+    this.globalAlpha = 1.0,
+    this.lineCap = StrokeCap.butt,
+    this.lineJoin = StrokeJoin.miter,
+    List<double>? lineDash,
+    this.lineDashOffset = 0.0,
+    this.shadowBlur = 0.0,
+    this.shadowColor = const Color(0x00000000),
+    this.shadowOffsetX = 0.0,
+    this.shadowOffsetY = 0.0,
+    this.fontSize = 13.0,
+    this.fontWeight = FontWeight.w500,
+    this.fontFamily,
+    this.textAlign = TextAlign.left,
+    this.textBaseline = 'alphabetic',
+  }) : lineDash = lineDash ?? <double>[];
+
+  Color fillColor;
+  Color strokeColor;
+  String? fillGradientId;
+  String? strokeGradientId;
+  _GbCanvasGradientSpec? fillGradientInline;
+  _GbCanvasGradientSpec? strokeGradientInline;
+  double lineWidth;
+  double globalAlpha;
+  StrokeCap lineCap;
+  StrokeJoin lineJoin;
+  List<double> lineDash;
+  double lineDashOffset;
+  double shadowBlur;
+  Color shadowColor;
+  double shadowOffsetX;
+  double shadowOffsetY;
+  double fontSize;
+  FontWeight fontWeight;
+  String? fontFamily;
+  TextAlign textAlign;
+  String textBaseline;
+
+  _GbCanvasDrawState clone() => _GbCanvasDrawState(
+        fillColor: fillColor,
+        strokeColor: strokeColor,
+        fillGradientId: fillGradientId,
+        strokeGradientId: strokeGradientId,
+        fillGradientInline: fillGradientInline,
+        strokeGradientInline: strokeGradientInline,
+        lineWidth: lineWidth,
+        globalAlpha: globalAlpha,
+        lineCap: lineCap,
+        lineJoin: lineJoin,
+        lineDash: List<double>.from(lineDash),
+        lineDashOffset: lineDashOffset,
+        shadowBlur: shadowBlur,
+        shadowColor: shadowColor,
+        shadowOffsetX: shadowOffsetX,
+        shadowOffsetY: shadowOffsetY,
+        fontSize: fontSize,
+        fontWeight: fontWeight,
+        fontFamily: fontFamily,
+        textAlign: textAlign,
+        textBaseline: textBaseline,
+      );
+}
+
 class _GbCanvasPainter extends CustomPainter {
   const _GbCanvasPainter({
     required this.commands,
     required this.defaultColor,
     required this.defaultTextColor,
+    this.defaultFontFamily,
+    this.clearColor = Colors.transparent,
   });
 
   final List<Map<String, dynamic>> commands;
   final Color defaultColor;
   final Color defaultTextColor;
+  final String? defaultFontFamily;
+  final Color clearColor;
 
   static double _d(Object? v, [double fallback = 0.0]) {
     if (v is num) return v.toDouble();
@@ -3481,6 +4679,19 @@ class _GbCanvasPainter extends CustomPainter {
     if (v is Color) return v;
     if (v is String && v.trim().isNotEmpty) {
       final s = v.trim().toLowerCase();
+      if (s.startsWith('rgba(') || s.startsWith('rgb(')) {
+        final inner = s.substring(s.indexOf('(') + 1, s.lastIndexOf(')'));
+        final parts = inner.split(',').map((e) => double.tryParse(e.trim())).toList();
+        if (parts.length >= 3 && parts[0] != null && parts[1] != null && parts[2] != null) {
+          final a = parts.length >= 4 && parts[3] != null ? parts[3]!.clamp(0.0, 1.0) : 1.0;
+          return Color.fromRGBO(
+            parts[0]!.round().clamp(0, 255),
+            parts[1]!.round().clamp(0, 255),
+            parts[2]!.round().clamp(0, 255),
+            a,
+          );
+        }
+      }
       return switch (s) {
         'red' => const Color(0xFFFF3B30),
         'orange' => const Color(0xFFFF9500),
@@ -3501,105 +4712,578 @@ class _GbCanvasPainter extends CustomPainter {
     return fallback;
   }
 
+  static StrokeCap _parseLineCap(Object? v, StrokeCap fallback) {
+    final s = (v ?? '').toString().trim().toLowerCase();
+    return switch (s) {
+      'butt' => StrokeCap.butt,
+      'round' => StrokeCap.round,
+      'square' => StrokeCap.square,
+      _ => fallback,
+    };
+  }
+
+  static StrokeJoin _parseLineJoin(Object? v, StrokeJoin fallback) {
+    final s = (v ?? '').toString().trim().toLowerCase();
+    return switch (s) {
+      'miter' => StrokeJoin.miter,
+      'round' => StrokeJoin.round,
+      'bevel' => StrokeJoin.bevel,
+      _ => fallback,
+    };
+  }
+
+  static _GbCanvasGradientSpec? _parseGradientMap(Map<Object?, Object?> raw) {
+    final type = (raw['type'] ?? raw['kind'] ?? '').toString().trim().toLowerCase();
+    if (type != 'linear' && type != 'radial' && !raw.containsKey('stops')) {
+      return null;
+    }
+    final isRadial = type == 'radial' || raw.containsKey('r1') || raw.containsKey('r0');
+    final spec = _GbCanvasGradientSpec(
+      isRadial: isRadial,
+      x0: _d(raw['x0']),
+      y0: _d(raw['y0']),
+      x1: _d(raw['x1'], isRadial ? _d(raw['x0']) : 100.0),
+      y1: _d(raw['y1'], isRadial ? _d(raw['y0']) : 0.0),
+      r0: _d(raw['r0']),
+      r1: _d(raw['r1'] ?? raw['r'], 60.0),
+    );
+    final rawStops = raw['stops'];
+    if (rawStops is List) {
+      for (var i = 0; i < rawStops.length; i++) {
+        final item = rawStops[i];
+        if (item is Map) {
+          final offset = _d(
+            item['offset'] ?? item['stop'],
+            rawStops.length <= 1 ? 0.0 : i / (rawStops.length - 1),
+          );
+          final color = _c(item['color'], Colors.transparent);
+          spec.stops.add((offset: offset, color: color));
+        } else if (item is String) {
+          final offset = rawStops.length <= 1 ? 0.0 : i / (rawStops.length - 1);
+          spec.stops.add((offset: offset, color: _c(item, Colors.transparent)));
+        }
+      }
+    }
+    return spec;
+  }
+
+  static Path _dashPath(Path source, List<double> pattern, double offset) {
+    final clean = [
+      for (final seg in pattern)
+        if (seg.isFinite && seg > 0) seg,
+    ];
+    if (clean.isEmpty) return source;
+    final eff = clean.length.isOdd ? [...clean, ...clean] : clean;
+    final cycle = eff.fold<double>(0.0, (a, b) => a + b);
+    if (cycle <= 0) return source;
+
+    final out = Path();
+    for (final metric in source.computeMetrics()) {
+      var dist = -(offset % cycle);
+      if (dist > 0) dist -= cycle;
+      var idx = 0;
+      while (dist < metric.length) {
+        final segLen = eff[idx % eff.length];
+        final start = math.max(0.0, dist);
+        final end = math.min(metric.length, dist + segLen);
+        if (idx.isEven && end > start) {
+          out.addPath(metric.extractPath(start, end), Offset.zero);
+        }
+        dist += segLen;
+        idx += 1;
+      }
+    }
+    return out;
+  }
+
+  static void _parseFontString(String font, _GbCanvasDrawState st) {
+    final trimmed = font.trim();
+    if (trimmed.isEmpty) return;
+    if (trimmed.toLowerCase().contains('bold') || trimmed.contains('700')) {
+      st.fontWeight = FontWeight.w700;
+    } else if (trimmed.contains('600') || trimmed.toLowerCase().contains('semibold')) {
+      st.fontWeight = FontWeight.w600;
+    } else if (trimmed.contains('300') || trimmed.toLowerCase().contains('light')) {
+      st.fontWeight = FontWeight.w300;
+    } else {
+      st.fontWeight = FontWeight.w400;
+    }
+    final sizeMatch = RegExp(r'(\d+(?:\.\d+)?)px').firstMatch(trimmed);
+    if (sizeMatch != null) {
+      final parsed = double.tryParse(sizeMatch.group(1)!);
+      if (parsed != null && parsed > 0) {
+        st.fontSize = parsed.clamp(4.0, 200.0);
+      }
+    }
+  }
+
   @override
   void paint(Canvas canvas, Size size) {
-    var fillColor = defaultColor;
-    var strokeColor = defaultColor;
-    var lineWidth = 2.0;
-    var alpha = 1.0;
+    var st = _GbCanvasDrawState(
+      fillColor: defaultColor,
+      strokeColor: defaultColor,
+      fontFamily: defaultFontFamily,
+    );
+    final stateStack = <_GbCanvasDrawState>[];
+    final gradients = <String, _GbCanvasGradientSpec>{};
     Path? activePath;
+    var canvasSaveDepth = 0;
 
-    Paint makeFill(Object? overrideColor) => Paint()
-      ..color = _c(overrideColor, fillColor).withValues(alpha: alpha)
-      ..style = PaintingStyle.fill
-      ..isAntiAlias = true;
+    Paint makeFill(Object? overrideStyle) {
+      final paint = Paint()
+        ..style = PaintingStyle.fill
+        ..isAntiAlias = true;
+      _GbCanvasGradientSpec? grad;
+      if (overrideStyle is Map) {
+        grad = _parseGradientMap(overrideStyle);
+      } else if (overrideStyle is String && gradients.containsKey(overrideStyle)) {
+        grad = gradients[overrideStyle];
+      } else if (overrideStyle == null) {
+        grad = st.fillGradientInline ??
+            (st.fillGradientId != null ? gradients[st.fillGradientId!] : null);
+      }
+      final shader = grad?.toShader(st.globalAlpha);
+      if (shader != null) {
+        paint.shader = shader;
+      } else {
+        final col = _c(overrideStyle, st.fillColor);
+        paint.color = col.withValues(alpha: (col.a * st.globalAlpha).clamp(0.0, 1.0));
+      }
+      return paint;
+    }
 
-    Paint makeStroke(Object? overrideColor, Object? overrideWidth) => Paint()
-      ..color = _c(overrideColor, strokeColor).withValues(alpha: alpha)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = _d(overrideWidth, lineWidth)
-      ..strokeCap = StrokeCap.round
-      ..strokeJoin = StrokeJoin.round
-      ..isAntiAlias = true;
+    Paint makeStroke(Object? overrideStyle, Object? overrideWidth) {
+      final paint = Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = _d(overrideWidth, st.lineWidth).clamp(0.25, 96.0)
+        ..strokeCap = st.lineCap
+        ..strokeJoin = st.lineJoin
+        ..isAntiAlias = true;
+      _GbCanvasGradientSpec? grad;
+      if (overrideStyle is Map) {
+        grad = _parseGradientMap(overrideStyle);
+      } else if (overrideStyle is String && gradients.containsKey(overrideStyle)) {
+        grad = gradients[overrideStyle];
+      } else if (overrideStyle == null) {
+        grad = st.strokeGradientInline ??
+            (st.strokeGradientId != null ? gradients[st.strokeGradientId!] : null);
+      }
+      final shader = grad?.toShader(st.globalAlpha);
+      if (shader != null) {
+        paint.shader = shader;
+      } else {
+        final col = _c(overrideStyle, st.strokeColor);
+        paint.color = col.withValues(alpha: (col.a * st.globalAlpha).clamp(0.0, 1.0));
+      }
+      return paint;
+    }
+
+    bool hasShadow() =>
+        st.shadowColor.a > 0 &&
+        (st.shadowBlur > 0 || st.shadowOffsetX != 0 || st.shadowOffsetY != 0);
+
+    void drawWithOptionalShadow(void Function(Paint paint) drawer, Paint paint) {
+      if (hasShadow()) {
+        final shadowPaint = Paint()
+          ..style = paint.style
+          ..strokeWidth = paint.strokeWidth
+          ..strokeCap = paint.strokeCap
+          ..strokeJoin = paint.strokeJoin
+          ..isAntiAlias = true
+          ..color = st.shadowColor.withValues(
+            alpha: (st.shadowColor.a * st.globalAlpha).clamp(0.0, 1.0),
+          );
+        if (st.shadowBlur > 0) {
+          shadowPaint.maskFilter = MaskFilter.blur(
+            BlurStyle.normal,
+            st.shadowBlur * 0.5,
+          );
+        }
+        canvas.save();
+        canvas.translate(st.shadowOffsetX, st.shadowOffsetY);
+        drawer(shadowPaint);
+        canvas.restore();
+      }
+      drawer(paint);
+    }
+
+    void drawStrokedPath(Path path, Paint paint) {
+      final target = st.lineDash.isNotEmpty
+          ? _dashPath(path, st.lineDash, st.lineDashOffset)
+          : path;
+      drawWithOptionalShadow((p) => canvas.drawPath(target, p), paint);
+    }
+
+    void drawTextCommand(Map<String, dynamic> cmd, {required bool isStroke}) {
+      final text = (cmd['text'] ?? '').toString();
+      if (text.isEmpty) return;
+      final fontSize = _d(cmd['fontSize'] ?? cmd['size'], st.fontSize);
+      final weight = cmd['bold'] == true ? FontWeight.w700 : st.fontWeight;
+      final baseColor = isStroke
+          ? _c(cmd['color'], st.strokeColor)
+          : _c(cmd['color'], cmd.containsKey('color') ? st.fillColor : defaultTextColor);
+      final textPaint = isStroke
+          ? makeStroke(cmd['color'], cmd['lineWidth'] ?? 1.0)
+          : null;
+      final tp = TextPainter(
+        text: TextSpan(
+          text: text,
+          style: TextStyle(
+            fontSize: fontSize,
+            fontWeight: weight,
+            fontFamily: cmd['fontFamily']?.toString() ?? st.fontFamily,
+            color: textPaint == null
+                ? baseColor.withValues(alpha: (baseColor.a * st.globalAlpha).clamp(0.0, 1.0))
+                : null,
+            foreground: textPaint,
+          ),
+        ),
+        textAlign: st.textAlign,
+        textDirection: TextDirection.ltr,
+      )..layout(maxWidth: _d(cmd['maxWidth'], size.width));
+
+      var dx = _d(cmd['x']);
+      var dy = _d(cmd['y']);
+      if (st.textAlign == TextAlign.center) {
+        dx -= tp.width / 2;
+      } else if (st.textAlign == TextAlign.right || st.textAlign == TextAlign.end) {
+        dx -= tp.width;
+      }
+      switch (st.textBaseline) {
+        case 'middle':
+          dy -= tp.height / 2;
+        case 'bottom' || 'ideographic':
+          dy -= tp.height;
+        case 'alphabetic':
+          dy -= tp.computeDistanceToActualBaseline(TextBaseline.alphabetic);
+        case 'top' || 'hanging':
+        default:
+          break;
+      }
+      if (hasShadow()) {
+        final shadowTp = TextPainter(
+          text: TextSpan(
+            text: text,
+            style: TextStyle(
+              fontSize: fontSize,
+              fontWeight: weight,
+              fontFamily: cmd['fontFamily']?.toString() ?? st.fontFamily,
+              foreground: Paint()
+                ..color = st.shadowColor.withValues(
+                  alpha: (st.shadowColor.a * st.globalAlpha).clamp(0.0, 1.0),
+                )
+                ..maskFilter = st.shadowBlur > 0
+                    ? MaskFilter.blur(BlurStyle.normal, st.shadowBlur * 0.5)
+                    : null,
+            ),
+          ),
+          textDirection: TextDirection.ltr,
+        )..layout(maxWidth: _d(cmd['maxWidth'], size.width));
+        shadowTp.paint(canvas, Offset(dx + st.shadowOffsetX, dy + st.shadowOffsetY));
+      }
+      tp.paint(canvas, Offset(dx, dy));
+    }
 
     for (final cmd in commands) {
       final op = (cmd['op'] ?? cmd['type'] ?? '').toString().trim().toLowerCase();
       switch (op) {
+        case 'save':
+          stateStack.add(st.clone());
+          canvas.save();
+          canvasSaveDepth += 1;
+        case 'restore':
+          if (stateStack.isNotEmpty) {
+            st = stateStack.removeLast();
+          }
+          if (canvasSaveDepth > 0) {
+            canvas.restore();
+            canvasSaveDepth -= 1;
+          }
+        case 'translate':
+          canvas.translate(_d(cmd['x'] ?? cmd['dx']), _d(cmd['y'] ?? cmd['dy']));
+        case 'rotate':
+          canvas.rotate(_d(cmd['angle'] ?? cmd['radians']));
+        case 'scale':
+          final sx = _d(cmd['x'] ?? cmd['sx'], 1.0);
+          final sy = _d(cmd['y'] ?? cmd['sy'], sx);
+          canvas.scale(sx, sy);
+        case 'settransform':
+          final a = _d(cmd['a'], 1.0);
+          final b = _d(cmd['b'], 0.0);
+          final c = _d(cmd['c'], 0.0);
+          final d = _d(cmd['d'], 1.0);
+          final e = _d(cmd['e'], 0.0);
+          final f = _d(cmd['f'], 0.0);
+          canvas.transform(
+            Matrix4(
+              a, b, 0, 0,
+              c, d, 0, 0,
+              0, 0, 1, 0,
+              e, f, 0, 1,
+            ).storage,
+          );
+        case 'resettransform':
+          while (canvasSaveDepth > 0) {
+            canvas.restore();
+            canvasSaveDepth -= 1;
+          }
+        case 'createlineargradient':
+          final id = (cmd['id'] ?? 'grad_${gradients.length}').toString();
+          final spec = _GbCanvasGradientSpec(
+            isRadial: false,
+            x0: _d(cmd['x0']),
+            y0: _d(cmd['y0']),
+            x1: _d(cmd['x1'], size.width),
+            y1: _d(cmd['y1']),
+          );
+          final parsed = _parseGradientMap(cmd);
+          if (parsed != null && parsed.stops.isNotEmpty) {
+            spec.stops.addAll(parsed.stops);
+          }
+          gradients[id] = spec;
+        case 'createradialgradient':
+          final id = (cmd['id'] ?? 'grad_${gradients.length}').toString();
+          final spec = _GbCanvasGradientSpec(
+            isRadial: true,
+            x0: _d(cmd['x0']),
+            y0: _d(cmd['y0']),
+            r0: _d(cmd['r0']),
+            x1: _d(cmd['x1'], _d(cmd['x0'])),
+            y1: _d(cmd['y1'], _d(cmd['y0'])),
+            r1: _d(cmd['r1'] ?? cmd['r'], 60.0),
+          );
+          final parsed = _parseGradientMap(cmd);
+          if (parsed != null && parsed.stops.isNotEmpty) {
+            spec.stops.addAll(parsed.stops);
+          }
+          gradients[id] = spec;
+        case 'addcolorstop':
+          final id = (cmd['id'] ?? cmd['gradientId'] ?? '').toString();
+          final target = gradients[id];
+          if (target != null) {
+            target.stops.add((
+              offset: _d(cmd['offset'] ?? cmd['stop']).clamp(0.0, 1.0),
+              color: _c(cmd['color'], Colors.transparent),
+            ));
+          }
         case 'setfill' || 'fillstyle':
-          fillColor = _c(cmd['color'], fillColor);
+          final val = cmd['value'] ?? cmd['style'] ?? cmd['color'];
+          if (val is Map) {
+            st.fillGradientInline = _parseGradientMap(val);
+            st.fillGradientId = null;
+          } else if (val is String && gradients.containsKey(val)) {
+            st.fillGradientId = val;
+            st.fillGradientInline = null;
+          } else {
+            st.fillGradientId = null;
+            st.fillGradientInline = null;
+            st.fillColor = _c(val, st.fillColor);
+          }
         case 'setstroke' || 'strokestyle':
-          strokeColor = _c(cmd['color'], strokeColor);
+          final val = cmd['value'] ?? cmd['style'] ?? cmd['color'];
+          if (val is Map) {
+            st.strokeGradientInline = _parseGradientMap(val);
+            st.strokeGradientId = null;
+          } else if (val is String && gradients.containsKey(val)) {
+            st.strokeGradientId = val;
+            st.strokeGradientInline = null;
+          } else {
+            st.strokeGradientId = null;
+            st.strokeGradientInline = null;
+            st.strokeColor = _c(val, st.strokeColor);
+          }
         case 'setlinewidth' || 'linewidth':
-          lineWidth = _d(cmd['width'], lineWidth).clamp(0.5, 48.0);
-        case 'setalpha' || 'alpha':
-          alpha = _d(cmd['alpha'], 1.0).clamp(0.0, 1.0);
+          st.lineWidth = _d(cmd['width'] ?? cmd['value'], st.lineWidth).clamp(0.25, 96.0);
+        case 'setalpha' || 'alpha' || 'globalalpha':
+          st.globalAlpha = _d(cmd['alpha'] ?? cmd['value'], 1.0).clamp(0.0, 1.0);
+        case 'setlinecap' || 'linecap':
+          st.lineCap = _parseLineCap(cmd['cap'] ?? cmd['value'], st.lineCap);
+        case 'setlinejoin' || 'linejoin':
+          st.lineJoin = _parseLineJoin(cmd['join'] ?? cmd['value'], st.lineJoin);
+        case 'setlinedash' || 'linedash':
+          final raw = cmd['segments'] ?? cmd['dash'] ?? cmd['value'];
+          if (raw is List) {
+            st.lineDash = [
+              for (final item in raw)
+                if (_d(item) > 0) _d(item),
+            ];
+          } else {
+            st.lineDash = <double>[];
+          }
+        case 'linedashoffset' || 'setlinedashoffset':
+          st.lineDashOffset = _d(cmd['offset'] ?? cmd['value']);
+        case 'shadowblur' || 'setshadowblur':
+          st.shadowBlur = _d(cmd['blur'] ?? cmd['value']).clamp(0.0, 64.0);
+        case 'shadowcolor' || 'setshadowcolor':
+          st.shadowColor = _c(cmd['color'] ?? cmd['value'], Colors.transparent);
+        case 'shadowoffsetx' || 'setshadowoffsetx':
+          st.shadowOffsetX = _d(cmd['x'] ?? cmd['value']);
+        case 'shadowoffsety' || 'setshadowoffsety':
+          st.shadowOffsetY = _d(cmd['y'] ?? cmd['value']);
+        case 'font' || 'setfont':
+          final rawFont = cmd['font'] ?? cmd['value'];
+          if (rawFont is String) _parseFontString(rawFont, st);
+          if (cmd['fontSize'] != null || cmd['size'] != null) {
+            st.fontSize = _d(cmd['fontSize'] ?? cmd['size'], st.fontSize);
+          }
+          if (cmd['fontFamily'] != null) {
+            st.fontFamily = cmd['fontFamily'].toString();
+          }
+        case 'textalign' || 'settextalign':
+          final a = (cmd['align'] ?? cmd['value'] ?? '').toString().toLowerCase();
+          st.textAlign = switch (a) {
+            'center' => TextAlign.center,
+            'right' || 'end' => TextAlign.right,
+            _ => TextAlign.left,
+          };
+        case 'textbaseline' || 'settextbaseline':
+          st.textBaseline = (cmd['baseline'] ?? cmd['value'] ?? 'alphabetic')
+              .toString()
+              .toLowerCase();
         case 'clear':
           canvas.drawRect(
             Offset.zero & size,
-            Paint()..color = _c(cmd['color'], Colors.transparent),
+            Paint()..color = _c(cmd['color'], clearColor),
           );
-        case 'fillrect' || 'rect':
+        case 'clearrect':
           canvas.drawRect(
-            Rect.fromLTWH(_d(cmd['x']), _d(cmd['y']), _d(cmd['w'] ?? cmd['width']), _d(cmd['h'] ?? cmd['height'])),
-            makeFill(cmd['color']),
+            Rect.fromLTWH(
+              _d(cmd['x']),
+              _d(cmd['y']),
+              _d(cmd['w'] ?? cmd['width']),
+              _d(cmd['h'] ?? cmd['height']),
+            ),
+            Paint()..color = _c(cmd['color'], clearColor),
+          );
+        case 'fillrect':
+          final rect = Rect.fromLTWH(
+            _d(cmd['x']),
+            _d(cmd['y']),
+            _d(cmd['w'] ?? cmd['width']),
+            _d(cmd['h'] ?? cmd['height']),
+          );
+          drawWithOptionalShadow(
+            (p) => canvas.drawRect(rect, p),
+            makeFill(cmd['color'] ?? cmd['style']),
           );
         case 'strokerect':
-          canvas.drawRect(
-            Rect.fromLTWH(_d(cmd['x']), _d(cmd['y']), _d(cmd['w'] ?? cmd['width']), _d(cmd['h'] ?? cmd['height'])),
-            makeStroke(cmd['color'], cmd['lineWidth']),
+          final rect = Rect.fromLTWH(
+            _d(cmd['x']),
+            _d(cmd['y']),
+            _d(cmd['w'] ?? cmd['width']),
+            _d(cmd['h'] ?? cmd['height']),
           );
+          if (st.lineDash.isNotEmpty) {
+            drawStrokedPath(
+              Path()..addRect(rect),
+              makeStroke(cmd['color'] ?? cmd['style'], cmd['lineWidth']),
+            );
+          } else {
+            drawWithOptionalShadow(
+              (p) => canvas.drawRect(rect, p),
+              makeStroke(cmd['color'] ?? cmd['style'], cmd['lineWidth']),
+            );
+          }
+        case 'rect':
+          final rect = Rect.fromLTWH(
+            _d(cmd['x']),
+            _d(cmd['y']),
+            _d(cmd['w'] ?? cmd['width']),
+            _d(cmd['h'] ?? cmd['height']),
+          );
+          if (activePath != null) {
+            activePath.addRect(rect);
+          } else {
+            drawWithOptionalShadow(
+              (p) => canvas.drawRect(rect, p),
+              makeFill(cmd['color'] ?? cmd['style']),
+            );
+          }
+        case 'roundrect':
+          final r = Radius.circular(_d(cmd['radius'] ?? cmd['radii'] ?? cmd['cornerRadius'], 8));
+          final rrect = RRect.fromRectAndRadius(
+            Rect.fromLTWH(
+              _d(cmd['x']),
+              _d(cmd['y']),
+              _d(cmd['w'] ?? cmd['width']),
+              _d(cmd['h'] ?? cmd['height']),
+            ),
+            r,
+          );
+          activePath ??= Path();
+          activePath.addRRect(rrect);
         case 'fillroundedrect' || 'rrect':
           final r = Radius.circular(_d(cmd['radius'] ?? cmd['cornerRadius'], 8));
-          canvas.drawRRect(
-            RRect.fromRectAndRadius(
-              Rect.fromLTWH(_d(cmd['x']), _d(cmd['y']), _d(cmd['w'] ?? cmd['width']), _d(cmd['h'] ?? cmd['height'])),
-              r,
+          final rrect = RRect.fromRectAndRadius(
+            Rect.fromLTWH(
+              _d(cmd['x']),
+              _d(cmd['y']),
+              _d(cmd['w'] ?? cmd['width']),
+              _d(cmd['h'] ?? cmd['height']),
             ),
-            makeFill(cmd['color']),
+            r,
+          );
+          drawWithOptionalShadow(
+            (p) => canvas.drawRRect(rrect, p),
+            makeFill(cmd['color'] ?? cmd['style']),
           );
         case 'strokeroundedrect':
           final r = Radius.circular(_d(cmd['radius'] ?? cmd['cornerRadius'], 8));
-          canvas.drawRRect(
-            RRect.fromRectAndRadius(
-              Rect.fromLTWH(_d(cmd['x']), _d(cmd['y']), _d(cmd['w'] ?? cmd['width']), _d(cmd['h'] ?? cmd['height'])),
-              r,
+          final rrect = RRect.fromRectAndRadius(
+            Rect.fromLTWH(
+              _d(cmd['x']),
+              _d(cmd['y']),
+              _d(cmd['w'] ?? cmd['width']),
+              _d(cmd['h'] ?? cmd['height']),
             ),
-            makeStroke(cmd['color'], cmd['lineWidth']),
+            r,
           );
+          if (st.lineDash.isNotEmpty) {
+            drawStrokedPath(
+              Path()..addRRect(rrect),
+              makeStroke(cmd['color'] ?? cmd['style'], cmd['lineWidth']),
+            );
+          } else {
+            drawWithOptionalShadow(
+              (p) => canvas.drawRRect(rrect, p),
+              makeStroke(cmd['color'] ?? cmd['style'], cmd['lineWidth']),
+            );
+          }
         case 'fillcircle' || 'circle':
-          canvas.drawCircle(
-            Offset(_d(cmd['cx'] ?? cmd['x']), _d(cmd['cy'] ?? cmd['y'])),
-            _d(cmd['r'] ?? cmd['radius'], 12),
-            makeFill(cmd['color']),
+          final center = Offset(_d(cmd['cx'] ?? cmd['x']), _d(cmd['cy'] ?? cmd['y']));
+          final radius = _d(cmd['r'] ?? cmd['radius'], 12);
+          drawWithOptionalShadow(
+            (p) => canvas.drawCircle(center, radius, p),
+            makeFill(cmd['color'] ?? cmd['style']),
           );
         case 'strokecircle':
-          canvas.drawCircle(
-            Offset(_d(cmd['cx'] ?? cmd['x']), _d(cmd['cy'] ?? cmd['y'])),
-            _d(cmd['r'] ?? cmd['radius'], 12),
-            makeStroke(cmd['color'], cmd['lineWidth']),
-          );
+          final center = Offset(_d(cmd['cx'] ?? cmd['x']), _d(cmd['cy'] ?? cmd['y']));
+          final radius = _d(cmd['r'] ?? cmd['radius'], 12);
+          if (st.lineDash.isNotEmpty) {
+            drawStrokedPath(
+              Path()..addOval(Rect.fromCircle(center: center, radius: radius)),
+              makeStroke(cmd['color'] ?? cmd['style'], cmd['lineWidth']),
+            );
+          } else {
+            drawWithOptionalShadow(
+              (p) => canvas.drawCircle(center, radius, p),
+              makeStroke(cmd['color'] ?? cmd['style'], cmd['lineWidth']),
+            );
+          }
         case 'line' || 'drawline':
-          canvas.drawLine(
-            Offset(_d(cmd['x1']), _d(cmd['y1'])),
-            Offset(_d(cmd['x2']), _d(cmd['y2'])),
-            makeStroke(cmd['color'], cmd['lineWidth']),
-          );
-        case 'arc' || 'drawarc':
-          final r = _d(cmd['r'] ?? cmd['radius'], 24);
-          final rect = Rect.fromCircle(
-            center: Offset(_d(cmd['cx'] ?? cmd['x']), _d(cmd['cy'] ?? cmd['y'])),
-            radius: r,
-          );
-          final start = _d(cmd['startAngle']);
-          final sweep = _d(cmd['sweepAngle'], math.pi);
-          final useFill = cmd['fill'] == true;
-          canvas.drawArc(
-            rect,
-            start,
-            sweep,
-            useFill,
-            useFill ? makeFill(cmd['color']) : makeStroke(cmd['color'], cmd['lineWidth']),
-          );
+          final p1 = Offset(_d(cmd['x1']), _d(cmd['y1']));
+          final p2 = Offset(_d(cmd['x2']), _d(cmd['y2']));
+          final stroke = makeStroke(cmd['color'] ?? cmd['style'], cmd['lineWidth']);
+          if (st.lineDash.isNotEmpty) {
+            drawStrokedPath(
+              Path()
+                ..moveTo(p1.dx, p1.dy)
+                ..lineTo(p2.dx, p2.dy),
+              stroke,
+            );
+          } else {
+            drawWithOptionalShadow((p) => canvas.drawLine(p1, p2, p), stroke);
+          }
         case 'beginpath':
           activePath = Path();
         case 'moveto':
@@ -3608,38 +5292,110 @@ class _GbCanvasPainter extends CustomPainter {
         case 'lineto':
           activePath ??= Path();
           activePath.lineTo(_d(cmd['x']), _d(cmd['y']));
-        case 'quadto':
+        case 'quadto' || 'quadraticcurveto':
           activePath ??= Path();
-          activePath.quadraticBezierTo(_d(cmd['cx']), _d(cmd['cy']), _d(cmd['x']), _d(cmd['y']));
+          activePath.quadraticBezierTo(
+            _d(cmd['cpx'] ?? cmd['cx']),
+            _d(cmd['cpy'] ?? cmd['cy']),
+            _d(cmd['x']),
+            _d(cmd['y']),
+          );
+        case 'beziercurveto' || 'cubicto':
+          activePath ??= Path();
+          activePath.cubicTo(
+            _d(cmd['cp1x']),
+            _d(cmd['cp1y']),
+            _d(cmd['cp2x']),
+            _d(cmd['cp2y']),
+            _d(cmd['x']),
+            _d(cmd['y']),
+          );
+        case 'arc' || 'drawarc':
+          final r = _d(cmd['r'] ?? cmd['radius'], 24).abs();
+          final rect = Rect.fromCircle(
+            center: Offset(_d(cmd['cx'] ?? cmd['x']), _d(cmd['cy'] ?? cmd['y'])),
+            radius: r,
+          );
+          final start = _d(cmd['startAngle']);
+          double sweep;
+          if (cmd.containsKey('endAngle')) {
+            final end = _d(cmd['endAngle'], math.pi * 2);
+            final ccw = cmd['counterclockwise'] == true || cmd['anticlockwise'] == true;
+            sweep = end - start;
+            if (ccw && sweep >= 0) sweep -= math.pi * 2;
+            if (!ccw && sweep <= 0 && (end - start).abs() > 1e-6) sweep += math.pi * 2;
+          } else {
+            sweep = _d(cmd['sweepAngle'], math.pi);
+          }
+          if (activePath != null && op == 'arc' && cmd['immediate'] != true) {
+            if (sweep.abs() >= math.pi * 2 - 1e-4) {
+              activePath.addOval(rect);
+            } else {
+              activePath.arcTo(rect, start, sweep, false);
+            }
+          } else {
+            final useFill = cmd['fill'] == true;
+            final paint = useFill
+                ? makeFill(cmd['color'] ?? cmd['style'])
+                : makeStroke(cmd['color'] ?? cmd['style'], cmd['lineWidth']);
+            drawWithOptionalShadow(
+              (p) => canvas.drawArc(rect, start, sweep, useFill, p),
+              paint,
+            );
+          }
+        case 'ellipse':
+          final cx = _d(cmd['cx'] ?? cmd['x']);
+          final cy = _d(cmd['cy'] ?? cmd['y']);
+          final rx = _d(cmd['radiusX'] ?? cmd['rx'], 20).abs();
+          final ry = _d(cmd['radiusY'] ?? cmd['ry'], rx).abs();
+          final rect = Rect.fromCenter(center: Offset(cx, cy), width: rx * 2, height: ry * 2);
+          activePath ??= Path();
+          activePath.addOval(rect);
         case 'closepath':
           activePath?.close();
-        case 'fillpath':
-          if (activePath != null) canvas.drawPath(activePath, makeFill(cmd['color']));
-        case 'strokepath':
-          if (activePath != null) canvas.drawPath(activePath, makeStroke(cmd['color'], cmd['lineWidth']));
-        case 'text' || 'drawtext':
-          final text = (cmd['text'] ?? '').toString();
-          if (text.isNotEmpty) {
-            final tp = TextPainter(
-              text: TextSpan(
-                text: text,
-                style: TextStyle(
-                  fontSize: _d(cmd['fontSize'] ?? cmd['size'], 13),
-                  fontWeight: cmd['bold'] == true ? FontWeight.w700 : FontWeight.w500,
-                  color: _c(cmd['color'], defaultTextColor).withValues(alpha: alpha),
-                ),
-              ),
-              textDirection: TextDirection.ltr,
-            )..layout(maxWidth: size.width);
-            tp.paint(canvas, Offset(_d(cmd['x']), _d(cmd['y'])));
+        case 'clip':
+          if (activePath != null) {
+            if (cmd['fillRule']?.toString().toLowerCase() == 'evenodd') {
+              activePath.fillType = PathFillType.evenOdd;
+            }
+            canvas.clipPath(activePath);
           }
+        case 'fill' || 'fillpath':
+          if (activePath != null) {
+            if (cmd['fillRule']?.toString().toLowerCase() == 'evenodd') {
+              activePath.fillType = PathFillType.evenOdd;
+            }
+            final pathToDraw = activePath;
+            drawWithOptionalShadow(
+              (p) => canvas.drawPath(pathToDraw, p),
+              makeFill(cmd['color'] ?? cmd['style']),
+            );
+          }
+        case 'stroke' || 'strokepath':
+          if (activePath != null) {
+            drawStrokedPath(
+              activePath,
+              makeStroke(cmd['color'] ?? cmd['style'], cmd['lineWidth']),
+            );
+          }
+        case 'filltext' || 'text' || 'drawtext':
+          drawTextCommand(cmd, isStroke: false);
+        case 'stroketext':
+          drawTextCommand(cmd, isStroke: true);
       }
+    }
+
+    while (canvasSaveDepth > 0) {
+      canvas.restore();
+      canvasSaveDepth -= 1;
     }
   }
 
   @override
   bool shouldRepaint(covariant _GbCanvasPainter old) =>
-      old.commands != commands || old.defaultColor != defaultColor;
+      old.commands != commands ||
+      old.defaultColor != defaultColor ||
+      old.clearColor != clearColor;
 }
 
 // ---------------------------------------------------------------------------

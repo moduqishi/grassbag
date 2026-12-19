@@ -984,8 +984,8 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
                             tinted: curStr == opt.value,
                             innerWell: curStr != opt.value,
                             frosted: widget.tier == GrassBagGlassTier.frosted,
-                            paintTopSheen: curStr == opt.value,
-                            strokeWidth: curStr == opt.value ? 1.0 : 0.75,
+                            paintTopSheen: false,
+                            strokeWidth: 0.55,
                           ),
                     child: AnimatedContainer(
                       duration: GrassBagMotion.duration(
@@ -996,33 +996,17 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
                       decoration: ShapeDecoration(
                         color: widget.tier == GrassBagGlassTier.solid
                             ? (curStr == opt.value ? t.primarySoft : t.fill1)
-                            : null,
-                        gradient: widget.tier == GrassBagGlassTier.solid
-                            ? null
-                            : LinearGradient(
-                                begin: Alignment.topLeft,
-                                end: Alignment.bottomRight,
-                                colors: curStr == opt.value
-                                    ? [
-                                        t.primary.withValues(alpha: t.isDark ? 0.24 : 0.14),
-                                        t.primary.withValues(alpha: t.isDark ? 0.10 : 0.05),
-                                      ]
-                                    : (t.isDark
-                                        ? [
-                                            Colors.white.withValues(alpha: 0.085),
-                                            Colors.white.withValues(alpha: 0.03),
-                                          ]
-                                        : [
-                                            Colors.white.withValues(alpha: 0.68),
-                                            Colors.white.withValues(alpha: 0.42),
-                                          ]),
-                              ),
+                            : (curStr == opt.value
+                                ? t.primary.withValues(alpha: t.isDark ? 0.18 : 0.10)
+                                : (t.isDark
+                                    ? Colors.white.withValues(alpha: 0.06)
+                                    : Colors.white.withValues(alpha: 0.58))),
                         shape: RoundedSuperellipseBorder(
                           borderRadius: BorderRadius.circular(14),
                           side: widget.tier == GrassBagGlassTier.solid
                               ? BorderSide(
                                   color: curStr == opt.value ? t.primary : t.sep,
-                                  width: curStr == opt.value ? 1.1 : 0.5,
+                                  width: curStr == opt.value ? 0.75 : 0.5,
                                 )
                               : BorderSide.none,
                         ),

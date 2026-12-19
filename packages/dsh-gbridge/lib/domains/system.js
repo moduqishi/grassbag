@@ -68,8 +68,7 @@ function invalidatesModelCatalog(keys) {
 function invalidateModelsPayload(gateway) {
   if (!gateway) return;
   MODELS_PAYLOAD_MEM_CACHE.delete(gateway);
-  // The per-peer in-flight map is the current catalog generation. Refreshes
-  // started after the host event must never adopt a pre-event promise.
+  // Drop stale per-peer in-flight promises on host invalidation.
   MODELS_INFLIGHT_MAP.delete(gateway);
   MODELS_INVALIDATED.add(gateway);
 }
@@ -108,8 +107,7 @@ export function writeCachedModelsPayload({
     (Array.isArray(payload.catalog.groups) &&
       payload.catalog.groups.some((g) => Array.isArray(g?.models) && g.models.length > 0)) ||
     (Array.isArray(payload.catalog.models) && payload.catalog.models.length > 0);
-  // Never poison memory or disk SWR cache with an empty `groups: []` catalog captured while
-  // third-party provider plugins are still initializing on cold boot or hot-reload!
+  // Skip empty catalogs during cold boot or hot-reload.
   if (!hasRealModels) return;
   if (gateway) {
     MODELS_PAYLOAD_MEM_CACHE.set(gateway, { ...payload, cached: false });
@@ -264,59 +262,38 @@ function expandIpv6Groups(rawIp) {
   return groups;
 }
 
-function isLinkLocalOrMetadataHost(hostname) {
+function isBlockedHost(hostname, blockLocal = false) {
   let host = String(hostname || '').trim().toLowerCase().replace(/\.+$/, '');
   if (!host) return true;
   if (host === 'metadata.google.internal' || host === 'metadata.goog') return true;
-  if (host.startsWith('[') && host.endsWith(']')) {
-    host = host.slice(1, -1);
-  }
-  if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(host)) {
-    return true;
-  }
+  if (blockLocal && (host === 'localhost' || host.endsWith('.localhost'))) return true;
+  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+  if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  if (blockLocal && /^(?:127|0)\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
   if (host.includes(':')) {
-    const groups = expandIpv6Groups(host);
-    if (!groups) return true;
-    if ((groups[0] & 0xffc0) === 0xfe80) return true;
-    const isZeroPrefix4 = groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0;
-    if (isZeroPrefix4 && groups[4] === 0 && groups[5] === 0xffff && groups[6] === 0xa9fe) return true;
-    if (isZeroPrefix4 && groups[4] === 0xffff && groups[5] === 0 && groups[6] === 0xa9fe) return true;
-    if (isZeroPrefix4 && groups[4] === 0 && groups[5] === 0 && groups[6] === 0xa9fe) return true;
+    const g = expandIpv6Groups(host);
+    if (!g) return true;
+    if ((g[0] & 0xffc0) === 0xfe80) return true;
+    const z4 = !g[0] && !g[1] && !g[2] && !g[3];
+    const emb = z4 && ((!g[4] && g[5] === 0xffff) || (g[4] === 0xffff && !g[5]) || (!g[4] && !g[5]));
+    if (emb && g[6] === 0xa9fe) return true;
+    if (blockLocal) {
+      if (z4 && !g[4] && !g[5] && !g[6] && (g[7] === 0 || g[7] === 1)) return true;
+      if (emb) {
+        const hi = (g[6] >> 8) & 0xff;
+        if (hi === 127 || hi === 0) return true;
+      }
+    }
   }
   return false;
 }
 
+function isLinkLocalOrMetadataHost(hostname) {
+  return isBlockedHost(hostname, false);
+}
+
 export function isBlockedMarketOrRegistryHost(hostname) {
-  if (isLinkLocalOrMetadataHost(hostname)) return true;
-  let host = String(hostname || '').trim().toLowerCase().replace(/\.+$/, '');
-  if (!host) return true;
-  if (host === 'localhost' || host.endsWith('.localhost')) return true;
-  if (host.startsWith('[') && host.endsWith(']')) {
-    host = host.slice(1, -1);
-  }
-  if (/^(?:127|0)\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) {
-    return true;
-  }
-  if (host.includes(':')) {
-    const groups = expandIpv6Groups(host);
-    if (!groups) return true;
-    const isZeroPrefix4 = groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0;
-    const isZeroPrefix6 = isZeroPrefix4 && groups[4] === 0 && groups[5] === 0;
-    if (isZeroPrefix6 && groups[6] === 0 && (groups[7] === 0 || groups[7] === 1)) {
-      return true;
-    }
-    const isIpv4Embedded =
-      isZeroPrefix4 && (
-        (groups[4] === 0 && groups[5] === 0xffff) ||
-        (groups[4] === 0xffff && groups[5] === 0) ||
-        (groups[4] === 0 && groups[5] === 0)
-      );
-    if (isIpv4Embedded) {
-      const firstOctet = (groups[6] >> 8) & 0xff;
-      if (firstOctet === 127 || firstOctet === 0) return true;
-    }
-  }
-  return false;
+  return isBlockedHost(hostname, true);
 }
 
 export function normalizeDiscoverUrl(raw) {
@@ -333,28 +310,17 @@ export function normalizeDiscoverUrl(raw) {
 }
 
 export function validateHttpMarketUrl(raw) {
-  if (typeof raw !== 'string' || hasControlChars(raw)) {
-    throw new GbridgeError(400, 'gbridge/validation_error', '无效的插件市场索引 URL');
-  }
+  const fail = (msg) => { throw new GbridgeError(400, 'gbridge/validation_error', msg); };
+  if (typeof raw !== 'string' || hasControlChars(raw)) fail('无效的插件市场索引 URL');
   const trimmed = raw.trim();
-  if (!trimmed) {
-    throw new GbridgeError(400, 'gbridge/validation_error', '无效的插件市场索引 URL');
-  }
+  if (!trimmed) fail('无效的插件市场索引 URL');
   let parsed;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new GbridgeError(400, 'gbridge/validation_error', `无效的插件市场索引 URL: ${trimmed}`);
-  }
+  try { parsed = new URL(trimmed); } catch { fail(`无效的插件市场索引 URL: ${trimmed}`); }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new GbridgeError(400, 'gbridge/validation_error', `插件市场索引必须使用 http 或 https: ${trimmed}`);
+    fail(`插件市场索引必须使用 http 或 https: ${trimmed}`);
   }
-  if (parsed.username || parsed.password) {
-    throw new GbridgeError(400, 'gbridge/validation_error', '插件市场索引 URL 不允许包含用户名或密码凭据');
-  }
-  if (isBlockedMarketOrRegistryHost(parsed.hostname)) {
-    throw new GbridgeError(400, 'gbridge/validation_error', '插件市场索引 URL 不允许指向本机、回环或元数据地址');
-  }
+  if (parsed.username || parsed.password) fail('插件市场索引 URL 不允许包含凭据');
+  if (isBlockedMarketOrRegistryHost(parsed.hostname)) fail('插件市场索引 URL 不允许指向本机、回环或元数据地址');
   return trimmed;
 }
 
@@ -390,25 +356,26 @@ async function readJsonResponseWithLimit(resp, maxBytes) {
   return JSON.parse(text);
 }
 
-const NPM_UNSCOPED_BUNDLE_NAME_RE = /^[a-z0-9][a-z0-9._-]*$/;
-const NPM_SCOPED_BUNDLE_NAME_RE = /^@[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*$/;
+const NPM_BUNDLE_NAME_RE = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
 
 export function isValidNpmBundleName(name) {
-  if (typeof name !== 'string' || !name || name.length > 214) return false;
-  if (hasControlChars(name) || name.includes('..') || name.includes('\\')) return false;
-  return NPM_UNSCOPED_BUNDLE_NAME_RE.test(name) || NPM_SCOPED_BUNDLE_NAME_RE.test(name);
+  return (
+    typeof name === 'string' &&
+    name.length > 0 &&
+    name.length <= 214 &&
+    !hasControlChars(name) &&
+    !name.includes('..') &&
+    NPM_BUNDLE_NAME_RE.test(name)
+  );
 }
 
-function isPathStrictlyWithinRoot(targetPath, rootPath) {
+function isWithinRoot(targetPath, rootPath) {
   if (!targetPath || !rootPath) return false;
-  const prefix = rootPath.endsWith(sep) ? rootPath : `${rootPath}${sep}`;
-  return targetPath.startsWith(prefix);
+  return targetPath.startsWith(rootPath.endsWith(sep) ? rootPath : `${rootPath}${sep}`);
 }
 
 export function resolveBundleDirectory(bundleName, roots) {
-  if (!isValidNpmBundleName(bundleName)) {
-    return null;
-  }
+  if (!isValidNpmBundleName(bundleName)) return null;
   if (bundleName === 'dsh-gbridge') {
     const selfDir = resolve(MODULE_DIR, '..', '..');
     if (existsSync(join(selfDir, 'package.json'))) return selfDir;
@@ -416,43 +383,27 @@ export function resolveBundleDirectory(bundleName, roots) {
   const segs = bundleName.split('/');
   for (const root of Array.isArray(roots) ? roots : []) {
     if (typeof root !== 'string' || !root) continue;
-    let realRoot;
-    try {
-      realRoot = realpathSync(root);
-    } catch {
-      continue;
-    }
     const cand = join(root, ...segs);
     const pkgPath = join(cand, 'package.json');
     if (!existsSync(pkgPath)) continue;
-    let realCand;
-    let realPkg;
     try {
-      realCand = realpathSync(cand);
-      realPkg = realpathSync(pkgPath);
-    } catch {
-      continue;
-    }
-    if (!isPathStrictlyWithinRoot(realCand, realRoot)) continue;
-    if (!isPathStrictlyWithinRoot(realPkg, realCand)) continue;
-    return cand;
+      const realRoot = realpathSync(root);
+      const realCand = realpathSync(cand);
+      const realPkg = realpathSync(pkgPath);
+      if (isWithinRoot(realCand, realRoot) && isWithinRoot(realPkg, realCand)) return cand;
+    } catch { /* ignore */ }
   }
   return null;
 }
 
 export async function resolveBundlePackageAsync(bundleName, roots) {
-  if (!isValidNpmBundleName(bundleName)) {
-    return null;
-  }
+  if (!isValidNpmBundleName(bundleName)) return null;
   if (bundleName === 'dsh-gbridge') {
     const selfDir = resolve(MODULE_DIR, '..', '..');
     try {
-      const raw = await readFile(join(selfDir, 'package.json'), 'utf8');
-      return { bundleDir: selfDir, pkg: JSON.parse(raw) };
+      return { bundleDir: selfDir, pkg: JSON.parse(await readFile(join(selfDir, 'package.json'), 'utf8')) };
     } catch (err) {
-      if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') {
-        ignoreCleanupError(err);
-      }
+      if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') ignoreCleanupError(err);
     }
   }
   const segs = bundleName.split('/');
@@ -461,17 +412,14 @@ export async function resolveBundlePackageAsync(bundleName, roots) {
     const realRoot = await realpath(root).catch(() => null);
     if (!realRoot) continue;
     const dir = join(root, ...segs);
-    const pkgPath = join(dir, 'package.json');
     try {
       const realDir = await realpath(dir);
-      if (!isPathStrictlyWithinRoot(realDir, realRoot)) continue;
-      const realPkg = await realpath(pkgPath);
-      if (!isPathStrictlyWithinRoot(realPkg, realDir)) continue;
-      const raw = await readFile(realPkg, 'utf8');
-      return { bundleDir: dir, pkg: JSON.parse(raw) };
+      if (!isWithinRoot(realDir, realRoot)) continue;
+      const realPkg = await realpath(join(dir, 'package.json'));
+      if (!isWithinRoot(realPkg, realDir)) continue;
+      return { bundleDir: dir, pkg: JSON.parse(await readFile(realPkg, 'utf8')) };
     } catch (err) {
-      if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') continue;
-      ignoreCleanupError(err);
+      if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') ignoreCleanupError(err);
     }
   }
   return null;
@@ -516,36 +464,18 @@ async function scanClientEntrySlots(bundleDir, pkg) {
         clientSlots.add(slot);
       }
     }
-    const panelIdRe = /name\s*:\s*['"]sidebar\.panellist['"][^}]{0,260}\bid\s*:\s*(?:['"]([a-zA-Z0-9._:-]+)['"]|([A-Z0-9_]+))/g;
-    while ((m = panelIdRe.exec(text)) !== null) {
-      if (m[1]) {
-        clientPanelIds.add(m[1]);
-      } else if (m[2]) {
-        const constRe = new RegExp(`(?:var|const|let)\\s+${m[2]}\\s*=\\s*['"]([^'"]+)['"]`);
-        const cm = constRe.exec(text);
-        if (cm?.[1]) clientPanelIds.add(cm[1]);
+    const collectRef = (re, target) => {
+      while ((m = re.exec(text)) !== null) {
+        if (m[1]) target.add(m[1]);
+        else if (m[2]) {
+          const cm = new RegExp(`(?:var|const|let)\\s+${m[2]}\\s*=\\s*['"]([^'"]+)['"]`).exec(text);
+          if (cm?.[1]) target.add(cm[1]);
+        }
       }
-    }
-    const mainKeyRe = /name\s*:\s*['"]main['"][^}]{0,160}\bkey\s*:\s*(?:['"]([a-zA-Z0-9._:-]+)['"]|([A-Z0-9_]+))/g;
-    while ((m = mainKeyRe.exec(text)) !== null) {
-      if (m[1]) {
-        clientPanelIds.add(m[1]);
-      } else if (m[2]) {
-        const constRe = new RegExp(`(?:var|const|let)\\s+${m[2]}\\s*=\\s*['"]([^'"]+)['"]`);
-        const cm = constRe.exec(text);
-        if (cm?.[1]) clientPanelIds.add(cm[1]);
-      }
-    }
-    const settingsSecRe = /name\s*:\s*['"]settings\.section['"][^}]{0,260}\bid\s*:\s*(?:['"]([a-zA-Z0-9._:-]+)['"]|([A-Z0-9_]+))/g;
-    while ((m = settingsSecRe.exec(text)) !== null) {
-      if (m[1]) {
-        clientSettingsSectionIds.add(m[1]);
-      } else if (m[2]) {
-        const constRe = new RegExp(`(?:var|const|let)\\s+${m[2]}\\s*=\\s*['"]([^'"]+)['"]`);
-        const cm = constRe.exec(text);
-        if (cm?.[1]) clientSettingsSectionIds.add(cm[1]);
-      }
-    }
+    };
+    collectRef(/name\s*:\s*['"]sidebar\.panellist['"][^}]{0,260}\bid\s*:\s*(?:['"]([a-zA-Z0-9._:-]+)['"]|([A-Z0-9_]+))/g, clientPanelIds);
+    collectRef(/name\s*:\s*['"]main['"][^}]{0,160}\bkey\s*:\s*(?:['"]([a-zA-Z0-9._:-]+)['"]|([A-Z0-9_]+))/g, clientPanelIds);
+    collectRef(/name\s*:\s*['"]settings\.section['"][^}]{0,260}\bid\s*:\s*(?:['"]([a-zA-Z0-9._:-]+)['"]|([A-Z0-9_]+))/g, clientSettingsSectionIds);
   } catch (err) {
     ignoreCleanupError(err);
   }
@@ -712,7 +642,7 @@ export async function fetchModelsPayload({ gateway, peer, ctx = null, isLocalAnd
   let byPeer = MODELS_INFLIGHT_MAP.get(gateway);
   if (!byPeer) MODELS_INFLIGHT_MAP.set(gateway, byPeer = new Map());
   const isCurrent = () => MODELS_INFLIGHT_MAP.get(gateway) === byPeer;
-  // Never let another admitted peer inherit the first caller's RPC result.
+  // Isolate in-flight RPCs per peer.
   let byEndpoint = byPeer.get(peer);
   if (!byEndpoint) byPeer.set(peer, byEndpoint = new Map());
   if (byEndpoint.has(endpoint)) return byEndpoint.get(endpoint);
@@ -724,9 +654,7 @@ export async function fetchModelsPayload({ gateway, peer, ctx = null, isLocalAnd
     ]);
     if (catalog.status === 'rejected') throw catalog.reason;
     if (!isCurrent()) {
-      // Do not tell a caller (or overwrite caches with) a version the DSH host
-      // invalidated while this request was in flight. The host update also
-      // notifies connected clients to issue a fresh read.
+      // Reject stale refresh invalidated while in flight.
       throw new GbridgeError(409, 'gbridge/model_catalog_changed', 'DSH model catalog changed during refresh');
     }
     const payload = {
@@ -739,7 +667,7 @@ export async function fetchModelsPayload({ gateway, peer, ctx = null, isLocalAnd
     return payload;
   })();
   byEndpoint.set(endpoint, run);
-  // A detached finally() rethrows a rejected catalog and can stop DSH's host.
+  // Avoid unhandled rejection from detached finally().
   const cleanup = () => {
     if (byEndpoint.get(endpoint) === run) byEndpoint.delete(endpoint);
     if (!byEndpoint.size) byPeer.delete(peer);
@@ -776,8 +704,7 @@ export async function fetchAccountPayload({ gateway, peer, fast = false } = {}) 
 }
 
 export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = null, isLocalAndroid = false, ephemeralSessions = null, pluginAutoUpdater = null }) {
-  // Share gateway's event-invalidated RPC coalescing cache when available (falling back to a
-  // local Map for standalone mock gateways in unit tests).
+  // Use gateway coalescing cache when available; fallback to local Map in tests.
   const localShortCache = new Map(); // key -> { ts, value, promise }
   const callCoalesced = (key, fn, ttlMs = 10_000) => {
     if (typeof gateway?.callCoalesced === 'function') {
@@ -868,7 +795,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
       ? String(body.settingsNs ?? body.ns).trim()
       : 'llm-pi-ai';
     const rawSource = isPlainObject(body.request) ? body.request : body;
-    // Strict whitelist pruning: retain only provider, baseURL, api, apiKey (drop url/endpoint/headers etc.)
+    // Whitelist provider, baseURL, api, apiKey only.
     let requestObj = {};
     for (const k of ['provider', 'api', 'apiKey']) {
       if (typeof rawSource[k] === 'string' && rawSource[k] !== '') {
@@ -884,8 +811,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
     if (requestedNormUrl) {
       requestObj.baseURL = requestedNormUrl;
     }
-    // Resolve stored DSH credential ref server-side ONLY when the target baseURL (or provider when baseURL is omitted)
-    // strictly matches a whitelisted built-in provider or an already-configured provider using that exact apiKeyEnv.
+    // Resolve stored apiKeyEnv only when baseURL/provider matches builtin or saved config.
     const BUILTIN_CRED_DEFAULT_URLS = {
       DEEPSEEK_API_KEY: ['https://api.deepseek.com', 'https://api.deepseek.com/v1'],
       OPENAI_API_KEY: ['https://api.openai.com', 'https://api.openai.com/v1'],
@@ -1089,7 +1015,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
               addValidRef(typeof sec === 'string' ? sec : (sec?.ref ?? sec?.name));
             }
           }
-          // Also collect custom apiKeyEnv refs from llm-pi-ai (providers + customProviders) & llm-commandcode namespaces!
+          // Collect custom apiKeyEnv refs.
           const val = ns?.value;
           if (val && typeof val === 'object') {
             addValidRef(val.apiKeyEnv);
@@ -1253,8 +1179,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
       payload = { attemptId: body.attemptId };
     } else if (params.action === 'startSignIn') {
       const requestedOrigin = typeof body.callbackOrigin === 'string' ? body.callbackOrigin.trim() : '';
-      // DSH `dsh-deepseek-account` strictly requires an HTTP loopback callbackOrigin (127.0.0.1 / localhost / [::1]).
-      // Always resolve via `resolveLocalWebServerInfo(ctx)` so Desktop Electron's ephemeral loopback port is found!
+      // Require HTTP loopback callbackOrigin (resolved via local webServer).
       let safeLoopbackOrigin = `http://127.0.0.1:${wsInfo.port || 3080}`;
       if (wsInfo.origin && LOOPBACK_ORIGIN_RE.test(wsInfo.origin)) {
         safeLoopbackOrigin = wsInfo.origin;
@@ -1277,8 +1202,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
       payload = { client: clientMeta };
     }
     let result = await gateway.call(`account/${params.action}`, payload, { peer });
-    // `account/startSignIn` initializes asynchronously (`phase: "initializing"` with no `authorizeUrl` yet).
-    // Poll briefly up to 8s so the client immediately receives `authorizeUrl` once `waiting-browser` is reached.
+    // Poll briefly up to 8s until authorizeUrl is ready.
     if (params.action === 'startSignIn' && gateway.has('account/getState')) {
       const hasUrl = (r) => Boolean(r?.authorizeUrl || r?.attempt?.authorizeUrl);
       const isInit = (r) => {
@@ -1970,8 +1894,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
   }, { domain: 'settings' });
 
   router.get('/settings/manifest', async (_req, res, { peer }) => {
-    // Run independent catalog reads in parallel while waiting for built-in + local presets
-    // ONLY on the `agentPresets/list` branch (avoids serializing the entire manifest!).
+    // Run catalog reads in parallel.
     const [descRes, webProvRes, presetsRes, permsRes, bundlesRes] = await Promise.allSettled([
       gateway.has('settings/describe')
         ? callCoalesced('settings/describe', () => gateway.call('settings/describe', {}, { peer }))
@@ -2064,7 +1987,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
     const bundles = bundlesRes.status === 'fulfilled' && Array.isArray(bundlesRes.value) ? bundlesRes.value : [];
     const customNamespaces = nsNames.filter((n) => !KNOWN_NS_SET.has(n));
 
-    // Mirror `@deepseek-ai/dsh-client-ui-settings*` dynamically based on what this host actually loads!
+    // Build dynamic settings sections.
     const sections = [];
     if (gateway.has('account/getState') || nsSet.has('ui-settings-account')) {
       sections.push({
@@ -2214,11 +2137,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
       invalidateShortCache('settings/describe', 'session/modelCatalog', 'agentPresets/list', 'permissionPresets/catalog');
       sendJson(res, 200, { v: 1, result });
     } catch (err) {
-      // Path-addressed `settings/mutate` and partial `settings/update` are applied by DSH
-      // against the latest stored section inside `configEditor.edit`. When a caller supplies
-      // a stale `expectedRevision` (e.g. after `session/selectModel` asynchronously bumped
-      // `agent-default-model`), safely retry once without `expectedRevision` instead of
-      // failing with a spurious HTTP 409 conflict. Keep strict conflict checks for `replace`.
+      // Retry mutate/update once without stale expectedRevision (keep strict conflict for replace).
       const upCode = String(err?.details?.upstreamCode || err?.code || '').toLowerCase();
       const msg = String(err?.message || '').toLowerCase();
       const isConflict =
@@ -2265,9 +2184,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
 
   router.post('/presets/select', async (req, res, { peer, searchParams }) => {
     const body = await readJsonBody(req);
-    // The ordinary locked-session fallback below intentionally writes the
-    // host default. It is not a session-only API. Old mobile builds may
-    // supply just a temporary session ID, without an explicit marker.
+    // Locked-session fallback writes host default; block ephemeral sessions.
     if (searchParams?.get('ephemeral') === 'true' || body.ephemeral === true ||
         body.ephemeralLease != null ||
         [body.sessionId, body.agentId].some(id => id && ephemeralSessions?.isEphemeralSession?.(String(id)))) {

@@ -4010,8 +4010,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   /// Rewinds the active session in place to right before [turnIndex] (`0`-based), deleting
   /// the superseded session transcript (`oldSid`) on the host so recalled turns (or edited/retried
   /// turns in Temporary Chat) leave zero duplicate orphan sessions or stale context behind!
-  Future<bool> _inPlaceRollbackBeforeTurn(int turnIndex, {bool Function()? canReplace}) async {
+  Future<bool> _inPlaceRollbackBeforeTurn(
+    int turnIndex, {
+    bool Function()? canReplace,
+    void Function(ChatSessionScope)? onScopedCommit,
+  }) async {
     if (canReplace != null && !canReplace()) return false;
+
+    void publishReplacement(GrassBagAppState next) {
+      state = next;
+      onScopedCommit?.call(next.chatScope);
+    }
     final liveTurns = _turnReducer.turns.isNotEmpty ? _turnReducer.turns : state.turns;
     final oldSid = state.activeSessionId;
     final wasTemp = state.isTemporaryChat || isEphemeralSessionId(oldSid);
@@ -4032,7 +4041,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final remainingSessions = oldSid == null
           ? state.sessions
           : state.sessions.where((s) => s.id != oldSid).toList(growable: false);
-      state = state.copyWith(
+      publishReplacement(state.copyWith(
         sessions: remainingSessions,
         clearActiveSession: true,
         clearParentSession: true,
@@ -4062,7 +4071,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         todos: const [],
         subagents: const [],
         sessionRenderGen: state.sessionRenderGen + 1,
-      );
+      ));
       _recomputeVisibleInteractions();
       if (oldSid != null && oldSid.isNotEmpty) {
         if (wasTemp) {
@@ -4088,7 +4097,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         _cacheSessionTurns(oldSid, kept);
       }
       _turnReducer.replaceAll(kept);
-      state = state.copyWith(
+      publishReplacement(state.copyWith(
         turns: kept,
         isStreaming: false,
         sendStage: SendStage.idle,
@@ -4096,7 +4105,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         streamStalled: false,
         queuedMessages: const [],
         sessionRenderGen: state.sessionRenderGen + 1,
-      );
+      ));
       return true;
     }
 
@@ -4252,7 +4261,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                   s,
             ];
 
-      state = state.copyWith(
+      publishReplacement(state.copyWith(
         sessions: nextSessions,
         sessionBranches: Map<String, SessionBranchNode>.unmodifiable(nextBranches),
         activeSessionId: newSid,
@@ -4277,7 +4286,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         queuedMessages: const [],
         clearLastRemovedQueuedMessage: true,
         sessionRenderGen: state.sessionRenderGen + 1,
-      );
+      ));
       _recomputeVisibleInteractions();
       if (!wasTemp) {
         _saveCurrentHostContext(immediate: true);
@@ -22838,13 +22847,36 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return false;
     }
 
+    final openingScope = state.chatScope;
+    ChatSessionScope? privateRetryScope =
+        openingScope.temporary || isEphemeralSessionId(openingScope.session)
+            ? openingScope
+            : null;
+    final connection = privateRetryScope != null ? _liveClient : null;
+    final welcome = connection != null &&
+            connection.stream.phase == ConnectionPhase.connected
+        ? connection.stream.lastWelcome
+        : null;
+    bool ownsPrivateRetry() {
+      final scope = privateRetryScope;
+      return scope == null ||
+          (mounted &&
+              connection != null &&
+              welcome != null &&
+              identical(_liveClient, connection) &&
+              connection.stream.phase == ConnectionPhase.connected &&
+              identical(connection.stream.lastWelcome, welcome) &&
+              state.chatScope == scope);
+    }
+
+    if (!ownsPrivateRetry()) return false;
     final userMsg = turn.userMessage;
     final prompt = userMsg?.text.trim() ?? '';
     final refs = userMsg?.references ?? const <Map<String, dynamic>>[];
 
     // Rehydrate attachments from in-memory bytes OR download historical `attachmentId`s from the host!
     final reconstructed = await reconstructTurnAttachments(turn);
-    if (!mounted) return false;
+    if (!mounted || !ownsPrivateRetry()) return false;
 
     if (prompt.isEmpty && reconstructed.isEmpty) {
       showToast('该消息仅含历史附件，无法自动重发，请重新选择附件发送', tone: ToastTone.warn);
@@ -22860,8 +22892,20 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final isTemp = state.isTemporaryChat || isEphemeralSessionId(state.activeSessionId);
       if (isTemp) {
         if (idx >= 0 && !turn.turnId.startsWith('client-turn-')) {
-          final rolled = await _inPlaceRollbackBeforeTurn(idx);
-          if (!rolled) return false;
+          final rolled = await _inPlaceRollbackBeforeTurn(
+            idx,
+            canReplace: privateRetryScope != null ? ownsPrivateRetry : null,
+            onScopedCommit: privateRetryScope != null
+                ? (scope) {
+                    // Only the replacement published by this retry can advance
+                    // its ownership; never adopt whatever is currently open.
+                    if (scope.temporary && scope.host == openingScope.host) {
+                      privateRetryScope = scope;
+                    }
+                  }
+                : null,
+          );
+          if (!rolled || !ownsPrivateRetry()) return false;
         }
       } else if (idx > 0) {
         final forked = await forkActiveSession(
@@ -22879,6 +22923,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
     // Remove unsent local failed `client-turn-*` shell so retries never stack duplicate error cards,
     // keeping a snapshot so we restore it cleanly if `sendPrompt` fails before mounting the new turn.
+    if (!ownsPrivateRetry()) return false;
     List<NormalizedTurn>? removedShellSnapshot;
     if (turn.turnId.startsWith('client-turn-') &&
         (turn.status == 'error' || turn.status == 'cancelled')) {
@@ -22890,13 +22935,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       state = state.copyWith(turns: cleaned);
     }
 
+    if (!ownsPrivateRetry()) return false;
     final ok = await sendPrompt(
       prompt,
       references: refs.isNotEmpty ? refs : null,
       includePendingAttachments: false,
       explicitAttachments: reconstructed.isNotEmpty ? reconstructed : null,
     );
-    if (!ok && removedShellSnapshot != null && mounted && !state.turns.any((t) => t.turnId == turn.turnId)) {
+    if (!ok && removedShellSnapshot != null && mounted && ownsPrivateRetry() &&
+        !state.turns.any((t) => t.turnId == turn.turnId)) {
       _turnReducer.replaceAll(removedShellSnapshot);
       state = state.copyWith(turns: removedShellSnapshot);
     }

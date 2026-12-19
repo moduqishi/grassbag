@@ -4297,6 +4297,25 @@ void showModelSheet(
   VoidCallback? onAfterModelSelected,
   String? sheetTitle,
 }) {
+  final openingScope = ref.read(appProvider).chatScope;
+  bool Function()? openingTemporaryOwnerIsCurrent;
+  if (openingScope.temporary) {
+    final container = ProviderScope.containerOf(context, listen: false);
+    final controller = ref.read(appProvider.notifier);
+    final connection = controller.liveClient;
+    final welcome = connection != null &&
+            connection.stream.phase == ConnectionPhase.connected
+        ? connection.stream.lastWelcome
+        : null;
+    openingTemporaryOwnerIsCurrent = () =>
+        controller.mounted &&
+        connection != null &&
+        welcome != null &&
+        identical(controller.liveClient, connection) &&
+        connection.stream.phase == ConnectionPhase.connected &&
+        identical(connection.stream.lastWelcome, welcome) &&
+        container.read(appProvider).chatScope == openingScope;
+  }
   const effortHints = {
     '自动': '按问题难度自动调节思考深度',
     '极速': '极简思考 · 超快首字响应',
@@ -4320,6 +4339,7 @@ void showModelSheet(
     bodyBuilder: (ctx) => _SearchableModelSheetBody(
       outerContext: context,
       effortHints: effortHints,
+      openingTemporaryOwnerIsCurrent: openingTemporaryOwnerIsCurrent,
       onOpenModelSettings: onOpenModelSettings,
       onAfterModelSelected: onAfterModelSelected,
     ),
@@ -4330,11 +4350,13 @@ class _SearchableModelSheetBody extends ConsumerStatefulWidget {
   const _SearchableModelSheetBody({
     required this.outerContext,
     required this.effortHints,
+    this.openingTemporaryOwnerIsCurrent,
     this.onOpenModelSettings,
     this.onAfterModelSelected,
   });
   final BuildContext outerContext;
   final Map<String, String> effortHints;
+  final bool Function()? openingTemporaryOwnerIsCurrent;
   final VoidCallback? onOpenModelSettings;
   final VoidCallback? onAfterModelSelected;
 
@@ -4349,6 +4371,15 @@ class _SearchableModelSheetBodyState extends ConsumerState<_SearchableModelSheet
   bool _initialized = false;
   bool _switchedReasoningInSheet = false;
   bool _didPopSheet = false;
+
+  bool _canApplyModelChoice() {
+    final ownerIsCurrent = widget.openingTemporaryOwnerIsCurrent;
+    return ownerIsCurrent == null ||
+        (mounted &&
+            !_didPopSheet &&
+            ModalRoute.of(context)?.isCurrent == true &&
+            ownerIsCurrent());
+  }
 
   void _closeSheetOnce() {
     if (_didPopSheet || !mounted) return;
@@ -4476,7 +4507,7 @@ class _SearchableModelSheetBodyState extends ConsumerState<_SearchableModelSheet
     });
 
     void selectModel(ModelCatalogGroup g, ModelCatalogEntry m, {bool forceClose = false}) {
-      if (_didPopSheet) return;
+      if (_didPopSheet || !_canApplyModelChoice()) return;
       if (!g.routable) {
         _closeSheetOnce();
         if (g.id == 'deepseek-account') {
@@ -4490,8 +4521,10 @@ class _SearchableModelSheetBodyState extends ConsumerState<_SearchableModelSheet
       }
       HapticFeedback.selectionClick();
       final afterSelected = widget.onAfterModelSelected;
+      final ownerIsCurrent = widget.openingTemporaryOwnerIsCurrent;
       final alreadySelected = effectiveModelId == m.id &&
           (effectiveProviderId.isEmpty || effectiveProviderId == g.id);
+      if (!_canApplyModelChoice()) return;
       final setFuture = ctrl.setModel(
         m.name,
         m.shortLabel,
@@ -4518,7 +4551,8 @@ class _SearchableModelSheetBodyState extends ConsumerState<_SearchableModelSheet
       _closeSheetOnce();
       if (afterSelected != null) {
         unawaited(setFuture.then((ok) {
-          if (ok) afterSelected();
+          // This may complete after we intentionally closed the sheet.
+          if (ok && (ownerIsCurrent?.call() ?? true)) afterSelected();
         }));
       }
     }
@@ -4601,7 +4635,7 @@ class _SearchableModelSheetBodyState extends ConsumerState<_SearchableModelSheet
             tier: state.glassTier,
             height: 38,
             onSelected: (idx) {
-              if (effectiveModelId.isEmpty) return;
+              if (effectiveModelId.isEmpty || !_canApplyModelChoice()) return;
               final picked = effortOpts[idx];
               ctrl.setModel(
                 effectiveModelName,

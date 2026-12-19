@@ -15,6 +15,7 @@ import 'support/editor_runner.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:gbridge_client/gbridge_client.dart' show NormalizedTurn, NormalizedUserMessage;
 import 'package:grassbag/data/grassbag_storage.dart';
 import 'package:grassbag/state/app_state.dart';
 import 'package:grassbag/theme/grassbag_glass.dart' show GrassBagPrimaryGlassButton, GrassBagSecondaryGlassButton;
@@ -7096,4 +7097,394 @@ export default function App() {
       await mockHost.stop();
     });
   });
+
+  Future<GrassBagController> openProbeModelSheet(
+    WidgetTester tester,
+    _MockEphemeralHost host,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(412, 915);
+    addTearDown(tester.view.reset);
+    final container = ProviderContainer();
+    final ctrl = (await tester.runAsync(() async {
+      final c = await connectTemporary(host, provided: container);
+      return c;
+    }))!;
+    await tester.pumpWidget(UncontrolledProviderScope(
+      container: container,
+      child: const GrassBagApp(skipLaunchGate: true),
+    ));
+    await finishStage2HydrationIfConnected(tester, ctrl);
+    seedNextTurnCatalog(ctrl);
+    await pumpAsyncFrames(tester, count: 6);
+    expect(ctrl.state.chatScope.temporary, isTrue);
+    final modelPill =
+        find.byKey(const ValueKey('composer-model-pill')).hitTestable();
+    expect(modelPill, findsOneWidget);
+    await tester.tap(modelPill);
+    await pumpAsyncFrames(tester, count: 6);
+    expect(find.text('模型与思考深度').hitTestable(), findsOneWidget);
+    final next = find.text('Next').hitTestable();
+    if (next.evaluate().isEmpty) {
+      final group = find.text('DeepSeek').hitTestable();
+      if (group.evaluate().isNotEmpty) {
+        await tester.tap(group.first);
+        await pumpAsyncFrames(tester);
+      }
+    }
+    expect(next, findsOneWidget);
+    return ctrl;
+  }
+
+  testWidgets('model sheet scope: retired temporary row cannot write regular defaults; fresh ordinary row can',
+      (tester) async {
+    final host = _MockEphemeralHost()
+      ..ordinaryHistory = 'synthetic ordinary history'
+      ..stableModelDefault = true
+      ..explicitGlobalModel = {'provider': 'deepseek', 'model': 'deepseek-chat'}
+      ..advertiseSessionModel = true;
+    final ctrl = await openProbeModelSheet(tester, host);
+    try {
+      final origin = ctrl.state.chatScope;
+      expect(host.explicitGlobalModel?['model'], 'deepseek-chat');
+      final initialWrites = host.settingsWrites.length;
+      ctrl.exitTemporaryChat(silent: true);
+      await pumpAsyncFrames(tester, count: 6);
+      expect(ctrl.state.chatScope, isNot(origin));
+      expect(ctrl.state.isTemporaryChat, isFalse);
+      expect(ctrl.state.activeSessionId, isNull);
+      expect(ctrl.state.nextChatControls, isNull);
+      expect(host.settingsWrites.length, initialWrites);
+      // Real screen coordinates on the still-present old sheet, not re-opening it.
+      expect(find.text('模型与思考深度').hitTestable(), findsOneWidget);
+      final staleRow = find.text('Next').hitTestable();
+      expect(staleRow, findsOneWidget);
+      await tester.tap(staleRow);
+      await pumpAsyncFrames(tester, count: 10);
+      expect(host.settingsWrites.length, initialWrites);
+      expect(host.explicitGlobalModel?['model'], 'deepseek-chat');
+      expect(ctrl.state.activeModelId, 'deepseek-chat');
+      expect(ctrl.state.isTemporaryChat, isFalse);
+
+      // A newly opened ordinary picker still intentionally changes its default.
+      Navigator.of(tester.element(find.text('模型与思考深度').hitTestable())).pop();
+      await pumpAsyncFrames(tester, count: 6);
+      final ordinaryPill =
+          find.byKey(const ValueKey('composer-model-pill')).hitTestable();
+      await tester.tap(ordinaryPill);
+      await pumpAsyncFrames(tester, count: 6);
+      expect(find.text('模型与思考深度').hitTestable(), findsOneWidget);
+      await tester.tap(find.text('Next').hitTestable());
+      await pumpUntilCondition(tester,
+          () => host.explicitGlobalModel?['model'] == 'fixture-next');
+      expect(host.settingsWrites.skip(initialWrites).map((w) => w['ns']),
+          ['agent-default-model']);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 16));
+    }
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets('model sheet scope: retired temporary effort cannot stage the next ordinary turn',
+      (tester) async {
+    final host = _MockEphemeralHost()
+      ..ordinaryHistory = 'synthetic ordinary history'
+      ..stableModelDefault = true
+      ..explicitGlobalModel = {'provider': 'deepseek', 'model': 'deepseek-chat'}
+      ..advertiseSessionModel = true;
+    final ctrl = await openProbeModelSheet(tester, host);
+    try {
+      final origin = ctrl.state.chatScope;
+      final initialWrites = host.settingsWrites.length;
+      await tester.tap(find.text('Next').hitTestable());
+      await pumpAsyncFrames(tester, count: 5);
+      expect(ctrl.state.selectedModelId, 'fixture-next');
+      expect(ctrl.state.selectedModelEffortId, 'low');
+      expect(host.settingsWrites.length, initialWrites); // valid temporary control
+      final high = find.text('高').hitTestable();
+      expect(high, findsOneWidget); // reasoning selection kept this sheet open
+      await tester.runAsync(() async {
+        ctrl.exitTemporaryChat(silent: true);
+        ctrl.selectSession(host.ordinarySessionId);
+        await waitUntil(() => !ctrl.state.loadingSession && ctrl.state.turns.isNotEmpty);
+        expect(await ctrl.sendPrompt('fixture ordinary busy turn'), isTrue);
+      });
+      // Deliberately no frame between the scope replacement and pointer tap.
+      expect(ctrl.state.chatScope, isNot(origin));
+      expect(ctrl.state.isTemporaryChat, isFalse);
+      expect(ctrl.state.activeSessionId, host.ordinarySessionId);
+      expect(ctrl.state.isStreaming, isTrue);
+      expect(ctrl.state.nextChatControls, isNull);
+      expect(high, findsOneWidget);
+      expect(host.turnControlTrace, ['send:fixture ordinary busy turn']);
+      await tester.tap(high);
+      expect(ctrl.state.nextChatControls, isNull);
+      expect(ctrl.state.selectedModelEffortId, isNot('high'));
+      expect(host.settingsWrites.length, initialWrites);
+      expect(host.turnControlTrace, ['send:fixture ordinary busy turn']);
+      // As in the existing fake-host next-turn tests, move the synthetic
+      // ordinary turn to idle, then check the actual outgoing order.
+      await tester.runAsync(() async {
+        ctrl.state = ctrl.state.copyWith(isStreaming: false, sendStage: SendStage.idle);
+        expect(await ctrl.sendPrompt('fixture next ordinary turn'), isTrue);
+      });
+      expect(host.turnControlTrace, [
+        'send:fixture ordinary busy turn',
+        'send:fixture next ordinary turn',
+      ]);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 16));
+    }
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets('model sheet scope: live temporary model and effort remain usable',
+      (tester) async {
+    final host = _MockEphemeralHost()
+      ..ordinaryHistory = 'synthetic ordinary history'
+      ..stableModelDefault = true
+      ..explicitGlobalModel = {'provider': 'deepseek', 'model': 'deepseek-chat'}
+      ..advertiseSessionModel = true;
+    final ctrl = await openProbeModelSheet(tester, host);
+    try {
+      final origin = ctrl.state.chatScope;
+      final initialWrites = host.settingsWrites.length;
+      await tester.tap(find.text('Next').hitTestable());
+      await pumpAsyncFrames(tester, count: 5);
+      expect(ctrl.state.selectedModelId, 'fixture-next');
+      expect(ctrl.state.selectedModelEffortId, 'low');
+      final high = find.text('高').hitTestable();
+      expect(high, findsOneWidget);
+      await tester.tap(high);
+      await pumpAsyncFrames(tester);
+      expect(ctrl.state.chatScope, origin);
+      expect(ctrl.state.selectedModelId, 'fixture-next');
+      expect(ctrl.state.selectedModelEffortId, 'high');
+      expect(host.settingsWrites.length, initialWrites);
+      expect(host.turnControlTrace, isEmpty);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 16));
+    }
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets('model sheet scope: replaced temporary draft generation retires old row',
+      (tester) async {
+    final host = _MockEphemeralHost()
+      ..ordinaryHistory = 'synthetic ordinary history'
+      ..stableModelDefault = true
+      ..explicitGlobalModel = {'provider': 'deepseek', 'model': 'deepseek-chat'}
+      ..advertiseSessionModel = true;
+    final ctrl = await openProbeModelSheet(tester, host);
+    try {
+      final origin = ctrl.state.chatScope;
+      final initialWrites = host.settingsWrites.length;
+      ctrl.exitTemporaryChat(silent: true);
+      ctrl.startTemporaryChat(announce: false);
+      await pumpAsyncFrames(tester, count: 6);
+      expect(ctrl.state.isTemporaryChat, isTrue);
+      expect(ctrl.state.chatScope.session, origin.session);
+      expect(ctrl.state.chatScope, isNot(origin));
+      expect(find.text('模型与思考深度').hitTestable(), findsOneWidget);
+      await tester.tap(find.text('Next').hitTestable());
+      await pumpAsyncFrames(tester, count: 6);
+      expect(ctrl.state.selectedModelId, 'deepseek-chat');
+      expect(ctrl.state.temporarySessionModel, isNull);
+      expect(host.settingsWrites.length, initialWrites);
+      expect(host.turnControlTrace, isEmpty);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 16));
+    }
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets('model sheet scope: same-client websocket reconnect retires old sheet, new sheet works',
+      (tester) async {
+    final host = _MockEphemeralHost()
+      ..ordinaryHistory = 'synthetic ordinary history'
+      ..stableModelDefault = true
+      ..explicitGlobalModel = {'provider': 'deepseek', 'model': 'deepseek-chat'}
+      ..advertiseSessionModel = true;
+    final ctrl = await openProbeModelSheet(tester, host);
+    try {
+      final scope = ctrl.state.chatScope;
+      final client = ctrl.liveClient!;
+      final welcome = client.stream.lastWelcome!;
+      final socket = host.activeWs!;
+      final writesBefore = host.settingsWrites.length;
+      final modelBefore = ctrl.state.selectedModelId;
+      expect(scope.temporary, isTrue);
+      expect(scope.session, isNull);
+      expect(client.stream.phase, ConnectionPhase.connected);
+      expect(ctrl.state.temporarySessionModel, isNull);
+
+      // Replace the network transport under the same Dart client with the
+      // existing fake server protocol and an unchanged boot ID.
+      await tester.runAsync(() async {
+        unawaited(socket.close(WebSocketStatus.goingAway, 'fixture-only reconnect'));
+      });
+      await pumpUntilCondition(tester, () =>
+          host.activeWs != null &&
+          !identical(host.activeWs, socket) &&
+          client.stream.phase == ConnectionPhase.connected &&
+          client.stream.lastWelcome != null &&
+          !identical(client.stream.lastWelcome, welcome));
+      await pumpAsyncFrames(tester, count: 6);
+      expect(identical(ctrl.liveClient, client), isTrue);
+      expect(client.stream.lastWelcome?.bootId, welcome.bootId);
+      expect(ctrl.state.chatScope, scope);
+      expect(find.text('模型与思考深度').hitTestable(), findsOneWidget);
+      final stale = find.text('Next').hitTestable();
+      expect(stale, findsOneWidget);
+      await tester.tap(stale);
+      await pumpAsyncFrames(tester);
+      expect(ctrl.state.selectedModelId, modelBefore);
+      expect(ctrl.state.temporarySessionModel, isNull);
+      expect(host.settingsWrites.length, writesBefore);
+      expect(host.turnControlTrace, isEmpty);
+
+      Navigator.of(tester.element(find.text('模型与思考深度').hitTestable())).pop();
+      await pumpAsyncFrames(tester, count: 6);
+      await tester.tap(find.byKey(const ValueKey('composer-model-pill')).hitTestable());
+      await pumpAsyncFrames(tester, count: 6);
+      expect(find.text('模型与思考深度').hitTestable(), findsOneWidget);
+      await tester.tap(find.text('Next').hitTestable());
+      await pumpAsyncFrames(tester, count: 5);
+      expect(ctrl.state.selectedModelId, 'fixture-next');
+      final high = find.text('高').hitTestable();
+      expect(high, findsOneWidget);
+      await tester.tap(high);
+      await pumpAsyncFrames(tester);
+      expect(ctrl.state.selectedModelEffortId, 'high');
+      expect(host.settingsWrites.length, writesBefore);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 16));
+    }
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  for (final scenario in ['retired-private', 'current-private-rollback', 'current-ordinary']) {
+    testWidgets('model sheet scope: real model retry menu $scenario',
+        (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(412, 915);
+      addTearDown(tester.view.reset);
+      final host = _MockEphemeralHost()
+        ..ordinaryHistory = 'synthetic ordinary history'
+        ..stableModelDefault = true
+        ..explicitGlobalModel = {'provider': 'deepseek', 'model': 'deepseek-chat'}
+        ..advertiseSessionModel = true
+        ..retainOnReload = true
+        ..advertiseAttachmentCleanup = true
+        ..holdAttachment = Completer<void>();
+      addTearDown(() {
+        if (!host.holdAttachment!.isCompleted) host.holdAttachment!.complete();
+      });
+      final container = ProviderContainer();
+      final ordinary = scenario == 'current-ordinary';
+      final rollback = scenario == 'current-private-rollback';
+      const marker = 'synthetic model retry marker';
+      final turn = NormalizedTurn(
+        turnId: rollback ? 'fixture-remote-turn-zero' : 'client-turn-fixture-retry',
+        status: 'error',
+        errorMessage: 'synthetic unclassified failure',
+        userMessage: const NormalizedUserMessage(
+          id: 'fixture-retry-message',
+          text: marker,
+          attachments: [
+            {'attachmentId': 'synthetic', 'mimeType': 'application/octet-stream', 'size': 1, 'name': 'synthetic.bin'}
+          ],
+        ),
+      );
+      final ctrl = (await tester.runAsync(() async {
+        final c = ordinary
+            ? await connectOrdinary(host, provided: container)
+            : await connectTemporary(host, provided: container);
+        seedNextTurnCatalog(c);
+        if (!ordinary) {
+          expect(await c.sendPrompt('synthetic temporary seed'), isTrue);
+          c.state = c.state.copyWith(isStreaming: false, sendStage: SendStage.idle);
+        }
+        if (rollback) {
+          // A server Turn 0 uses the real private in-place rollback route.
+          c.state = c.state.copyWith(turns: [turn]);
+        }
+        return c;
+      }))!;
+      try {
+        final openingSid = ctrl.state.activeSessionId!;
+        final sendsBefore = List<String>.of(host.sentMessageSessionIds);
+        await tester.pumpWidget(UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            theme: GrassBagTokens.resolve(GrassBagAccent.teal, Brightness.light)
+                .toMaterialTheme(),
+            home: Scaffold(body: SingleChildScrollView(
+              child: TurnView(turn: turn, isLastTurn: true, onOpenTerminal: () {}),
+            )),
+          ),
+        ));
+        await finishStage2HydrationIfConnected(tester, ctrl);
+        seedNextTurnCatalog(ctrl);
+        ctrl.state = ctrl.state.copyWith(isStreaming: false, sendStage: SendStage.idle);
+        await pumpAsyncFrames(tester, count: 6);
+        expect(ctrl.state.activeSessionId, openingSid);
+        final retryMenu = find.text('换模型重试').hitTestable();
+        expect(retryMenu, findsOneWidget);
+        await tester.tap(retryMenu);
+        await pumpAsyncFrames(tester, count: 6);
+        expect(find.text('换模型并重试').hitTestable(), findsOneWidget);
+        final next = find.text('Next').hitTestable();
+        if (next.evaluate().isEmpty) {
+          final group = find.text('DeepSeek').hitTestable();
+          if (group.evaluate().isNotEmpty) {
+            await tester.tap(group.first);
+            await pumpAsyncFrames(tester);
+          }
+        }
+        expect(next, findsOneWidget);
+        await tester.tap(next);
+        await pumpAsyncFrames(tester, count: 5);
+        await pumpUntilCondition(tester, () => host.attachmentReads.contains(openingSid),
+            reason: 'real model retry menu must reach the held attachment request');
+        expect(host.sentMessageSessionIds, sendsBefore);
+        if (scenario == 'retired-private') {
+          await tester.runAsync(() async {
+            ctrl.exitTemporaryChat(silent: true);
+            ctrl.selectSession(host.ordinarySessionId);
+            await waitUntil(() => !ctrl.state.loadingSession && ctrl.state.turns.isNotEmpty);
+          });
+          expect(ctrl.state.activeSessionId, host.ordinarySessionId);
+          expect(ctrl.state.isTemporaryChat, isFalse);
+        }
+        await tester.runAsync(() async {
+          host.holdAttachment!.complete();
+          await drainEventLoop(turns: 12);
+        });
+        if (scenario == 'retired-private') {
+          await pumpAsyncFrames(tester, count: 12);
+          expect(host.sentMessageSessionIds, sendsBefore);
+          expect(host.lastPrompt, isNot(marker));
+          expect(host.uploadedFiles, isEmpty);
+        } else {
+          await pumpUntilCondition(tester, () => host.lastPrompt == marker);
+          expect(host.sentMessageSessionIds, hasLength(sendsBefore.length + 1));
+          expect(host.uploadedFiles, isNotEmpty);
+          if (rollback) {
+            expect(ctrl.state.isTemporaryChat, isTrue);
+            expect(host.sentMessageSessionIds.last, startsWith('ephem-live-'));
+            expect(host.sentMessageSessionIds.last, isNot(openingSid));
+          } else {
+            expect(ctrl.state.isTemporaryChat, isFalse);
+            expect(host.sentMessageSessionIds.last, host.ordinarySessionId);
+          }
+        }
+      } finally {
+        if (!host.holdAttachment!.isCompleted) host.holdAttachment!.complete();
+        ctrl.startNewChat();
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 16));
+      }
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
 }

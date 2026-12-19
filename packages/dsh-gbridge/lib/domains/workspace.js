@@ -2699,12 +2699,25 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
         cleanup();
         resolveProxy();
       };
+      const safeDestroyUpstream = () => {
+        const sock = activeUpstreamRes?.socket || upstreamReq.socket;
+        if (sock && typeof sock.on === 'function') {
+          sock.on('error', ignoreCleanupError);
+        }
+        if (activeUpstreamRes && activeUpstreamRes.listenerCount('error') === 0) {
+          activeUpstreamRes.on('error', ignoreCleanupError);
+        }
+        if (upstreamReq.listenerCount('error') === 0) {
+          upstreamReq.on('error', ignoreCleanupError);
+        }
+        try { activeUpstreamRes?.destroy(); } catch (destroyErr) { ignoreCleanupError(destroyErr); }
+        try { upstreamReq.destroy(); } catch (destroyErr) { ignoreCleanupError(destroyErr); }
+      };
       const failProxy = (err) => {
         if (settled) return;
         settled = true;
         cleanup();
-        try { activeUpstreamRes?.destroy(); } catch (destroyErr) { ignoreCleanupError(destroyErr); }
-        try { upstreamReq.destroy(); } catch (destroyErr) { ignoreCleanupError(destroyErr); }
+        safeDestroyUpstream();
         rejectProxy(err);
       };
 
@@ -2715,12 +2728,27 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
           method,
           path: targetPath,
           headers: fwdHeaders,
+          agent: false,
           timeout: 12_000,
         },
         (upstreamRes) => {
           activeUpstreamRes = upstreamRes;
+          upstreamRes.on('error', (err) => {
+            if (settled) return;
+            if (!upstreamRes.complete) {
+              failProxy(
+                new GbridgeError(
+                  502,
+                  'gbridge/preview_upstream_aborted',
+                  `local server ${hostname}:${port} aborted response stream: ${err?.code || err?.message || 'aborted'}`,
+                ),
+              );
+              return;
+            }
+            failProxy(err);
+          });
           if (settled) {
-            try { upstreamRes.destroy(); } catch (destroyErr) { ignoreCleanupError(destroyErr); }
+            safeDestroyUpstream();
             return;
           }
           const chunks = [];
@@ -2738,19 +2766,6 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
             }
             total += c.length;
             chunks.push(c);
-          });
-          upstreamRes.on('error', (err) => {
-            if (!upstreamRes.complete) {
-              failProxy(
-                new GbridgeError(
-                  502,
-                  'gbridge/preview_upstream_aborted',
-                  `local server ${hostname}:${port} aborted response stream: ${err?.code || err?.message || 'aborted'}`,
-                ),
-              );
-              return;
-            }
-            failProxy(err);
           });
           upstreamRes.on('close', () => {
             if (!settled && !upstreamRes.complete) {
@@ -2805,8 +2820,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       totalTimer.unref?.();
       const onClientClose = () => {
         if (!res.writableEnded) {
-          try { activeUpstreamRes?.destroy(); } catch (destroyErr) { ignoreCleanupError(destroyErr); }
-          try { upstreamReq.destroy(); } catch (destroyErr) { ignoreCleanupError(destroyErr); }
+          safeDestroyUpstream();
           succeedProxy();
         }
       };

@@ -13,9 +13,11 @@ function rawReq(port, path, { method = 'GET', cookie = 'dsh-auth=ok' } = {}) {
         path: `${PREFIX}${path}`,
         method,
         headers: { cookie },
+        agent: false,
       },
       (res) => {
         const chunks = [];
+        res.on('error', reject);
         res.on('data', (c) => chunks.push(c));
         res.on('end', () => {
           const body = Buffer.concat(chunks);
@@ -36,6 +38,35 @@ function rawReq(port, path, { method = 'GET', cookie = 'dsh-auth=ok' } = {}) {
   });
 }
 
+function closeHttpServer(server) {
+  server.closeAllConnections?.();
+  if (!server.listening) return Promise.resolve();
+  return new Promise((resolve) => server.close(() => resolve()));
+}
+
+function createTrackedNetServer(t, onSocket) {
+  const sockets = new Set();
+  const timers = new Set();
+  const server = createNetServer((socket) => {
+    sockets.add(socket);
+    socket.on('error', () => {});
+    socket.once('close', () => sockets.delete(socket));
+    onSocket(socket, timers);
+  });
+  t.after(async () => {
+    for (const timer of timers) clearTimeout(timer);
+    timers.clear();
+    for (const socket of sockets) {
+      try { socket.destroy(); } catch {}
+    }
+    sockets.clear();
+    if (server.listening) {
+      await new Promise((resolve) => server.close(() => resolve()));
+    }
+  });
+  return server;
+}
+
 function createBridgeServer(t) {
   const ctx = {
     get: (k) => ({
@@ -54,10 +85,9 @@ function createBridgeServer(t) {
   };
   const core = createGbridgeCore(ctx, { bootId: 'boot-port-preview-hardening-test' });
   const server = createServer((req, res) => core.handleHttp(req, res, { mode: 'webServer' }));
-  t.after(() => {
+  t.after(async () => {
     core.dispose();
-    server.closeAllConnections?.();
-    server.close();
+    await closeHttpServer(server);
   });
   return new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => {
@@ -74,10 +104,7 @@ test('port preview proxy rejects control characters in decoded targetPath with 4
     res.end('should-not-reach');
   });
   await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
-  t.after(() => {
-    upstream.closeAllConnections?.();
-    upstream.close();
-  });
+  t.after(() => closeHttpServer(upstream));
   const upstreamPort = upstream.address().port;
   const { port: bridgePort } = await createBridgeServer(t);
 
@@ -96,7 +123,7 @@ test('port preview proxy rejects control characters in decoded targetPath with 4
 });
 
 test('port preview proxy sanitizes control characters in forwarded content-type and location headers', async (t) => {
-  const upstream = createNetServer((socket) => {
+  const upstream = createTrackedNetServer(t, (socket) => {
     let reqBuf = '';
     socket.on('data', (chunk) => {
       reqBuf += chunk.toString('latin1');
@@ -129,7 +156,6 @@ test('port preview proxy sanitizes control characters in forwarded content-type 
     });
   });
   await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
-  t.after(() => upstream.close());
   const upstreamPort = upstream.address().port;
   const { port: bridgePort } = await createBridgeServer(t);
 
@@ -155,7 +181,9 @@ test('port preview proxy enforces total wall-clock timeout on slow trickling str
   });
 
   const timers = new Set();
-  const upstream = createServer((_req, res) => {
+  const upstream = createServer((req, res) => {
+    req.on('error', () => {});
+    res.on('error', () => {});
     res.writeHead(200, { 'content-type': 'text/plain' });
     res.write('start');
     const interval = setInterval(() => {
@@ -173,10 +201,10 @@ test('port preview proxy enforces total wall-clock timeout on slow trickling str
     });
   });
   await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
-  t.after(() => {
+  t.after(async () => {
     for (const timer of timers) clearInterval(timer);
-    upstream.closeAllConnections?.();
-    upstream.close();
+    timers.clear();
+    await closeHttpServer(upstream);
   });
   const upstreamPort = upstream.address().port;
   const { port: bridgePort } = await createBridgeServer(t);
@@ -191,7 +219,7 @@ test('port preview proxy enforces total wall-clock timeout on slow trickling str
 });
 
 test('port preview proxy rejects truncated fixed-length and chunked upstream streams with 502 preview_upstream_aborted', async (t) => {
-  const upstream = createNetServer((socket) => {
+  const upstream = createTrackedNetServer(t, (socket, timers) => {
     let reqBuf = '';
     socket.on('data', (chunk) => {
       reqBuf += chunk.toString('latin1');
@@ -200,19 +228,26 @@ test('port preview proxy rejects truncated fixed-length and chunked upstream str
       const reqPath = firstLine.split(' ')[1] || '/';
       if (reqPath === '/truncated-fixed') {
         socket.write('HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 1000\r\n\r\npartial');
-        setTimeout(() => socket.destroy(), 10);
+        const timer = setTimeout(() => {
+          timers.delete(timer);
+          if (!socket.destroyed) socket.destroy();
+        }, 10);
+        timers.add(timer);
         return;
       }
       if (reqPath === '/truncated-chunked') {
         socket.write('HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n');
-        setTimeout(() => socket.end(), 10);
+        const timer = setTimeout(() => {
+          timers.delete(timer);
+          if (!socket.destroyed) socket.end();
+        }, 10);
+        timers.add(timer);
         return;
       }
       socket.end('HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n');
     });
   });
   await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
-  t.after(() => upstream.close());
   const upstreamPort = upstream.address().port;
   const { port: bridgePort } = await createBridgeServer(t);
 
@@ -233,8 +268,7 @@ test('port preview proxy preserves GbridgeError (413 / 504 / 502 aborted) on IPv
     else process.env.GBRIDGE_PREVIEW_TOTAL_TIMEOUT_MS = prevTimeout;
   });
 
-  const timers = new Set();
-  const v6Upstream = createNetServer((socket) => {
+  const v6Upstream = createTrackedNetServer(t, (socket, timers) => {
     let reqBuf = '';
     socket.on('data', (chunk) => {
       reqBuf += chunk.toString('latin1');
@@ -270,14 +304,17 @@ test('port preview proxy preserves GbridgeError (413 / 504 / 502 aborted) on IPv
       }
       if (reqPath === '/aborted') {
         socket.write('HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 500\r\n\r\nhalf');
-        setTimeout(() => socket.destroy(), 10);
+        const timer = setTimeout(() => {
+          timers.delete(timer);
+          if (!socket.destroyed) socket.destroy();
+        }, 10);
+        timers.add(timer);
         return;
       }
       socket.end('HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n');
     });
   });
 
-  let v6Bound = false;
   try {
     await new Promise((resolve, reject) => {
       v6Upstream.once('error', reject);
@@ -286,7 +323,6 @@ test('port preview proxy preserves GbridgeError (413 / 504 / 502 aborted) on IPv
         resolve();
       });
     });
-    v6Bound = true;
   } catch (err) {
     if (err?.code === 'EAFNOSUPPORT' || err?.code === 'EADDRNOTAVAIL') {
       t.skip('IPv6 loopback ::1 is not available in this environment');
@@ -294,10 +330,6 @@ test('port preview proxy preserves GbridgeError (413 / 504 / 502 aborted) on IPv
     }
     throw err;
   }
-  t.after(() => {
-    for (const timer of timers) clearInterval(timer);
-    if (v6Bound) v6Upstream.close();
-  });
 
   const v6Port = v6Upstream.address().port;
   const { port: bridgePort } = await createBridgeServer(t);

@@ -30,6 +30,7 @@ export const DEFAULT_REGISTRIES = Object.freeze([
 
 export const DEFAULT_METADATA_TIMEOUT_MS = 25_000;
 export const DEFAULT_TARBALL_TIMEOUT_MS = 60_000;
+export const DEFAULT_MAX_PACKUMENT_BYTES = 16 * 1024 * 1024; // 16 MiB max packument JSON per package
 export const DEFAULT_MAX_TARBALL_BYTES = 64 * 1024 * 1024; // 64 MiB compressed per package
 export const DEFAULT_MAX_UNPACKED_TARBALL_BYTES = 160 * 1024 * 1024; // 160 MiB uncompressed per package
 export const DEFAULT_MAX_TOTAL_UNPACKED_BYTES = 512 * 1024 * 1024; // 512 MiB total slot cap
@@ -448,6 +449,30 @@ export function shouldSkipIosPackage(packageName, meta = null, { isOptional = fa
   return false;
 }
 
+function isLoopbackHostname(hostname) {
+  return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]';
+}
+
+function isAllowedTarballUrl(rawUrl, allowedLoopbackOrigins) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol === 'https:') {
+    return parsed;
+  }
+  if (
+    parsed.protocol === 'http:' &&
+    isLoopbackHostname(parsed.hostname) &&
+    allowedLoopbackOrigins.has(parsed.origin)
+  ) {
+    return parsed;
+  }
+  return null;
+}
+
 export function normalizeRegistries(registries) {
   const list = Array.isArray(registries) && registries.length > 0 ? registries : DEFAULT_REGISTRIES;
   const out = [];
@@ -462,9 +487,7 @@ export function normalizeRegistries(registries) {
       continue;
     }
     const isHttps = parsed.protocol === 'https:';
-    const isLoopbackHttp =
-      parsed.protocol === 'http:' &&
-      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]');
+    const isLoopbackHttp = parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname);
     if (!isHttps && !isLoopbackHttp) continue;
     if (!out.includes(trimmed)) out.push(trimmed);
   }
@@ -624,11 +647,19 @@ function readTarString(buf, offset, length) {
   return buf.subarray(offset, end).toString('utf8');
 }
 
-function readTarNumber(buf, offset, length) {
+export function readTarNumber(buf, offset, length) {
+  if (length <= 0) return 0;
   // GNU base-256 encoding when high bit is set
   if ((buf[offset] & 0x80) !== 0) {
-    let val = 0;
+    // Bit 6 (0x40) is the sign bit in GNU base-256 two's complement encoding (e.g. 0xFF for negative values)
+    if ((buf[offset] & 0x40) !== 0) {
+      throw new Error('拒绝 TAR 负数 base-256 数值字段');
+    }
+    let val = buf[offset] & 0x7f;
     for (let i = offset + 1; i < offset + length; i += 1) {
+      if (val > Math.floor((Number.MAX_SAFE_INTEGER - buf[i]) / 256)) {
+        throw new Error('拒绝 TAR 溢出 base-256 数值字段');
+      }
       val = val * 256 + buf[i];
     }
     return val;
@@ -693,6 +724,17 @@ function assertPathWithinRoot(rootResolved, targetResolved, rawLabel) {
   }
 }
 
+function lstatOrNull(targetPath) {
+  try {
+    return fs.lstatSync(targetPath);
+  } catch (err) {
+    if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+      return null;
+    }
+    throw err;
+  }
+}
+
 function assertNoSymlinkAncestor(rootResolved, targetResolved) {
   const rel = path.relative(rootResolved, targetResolved);
   if (!rel || rel === '.') return;
@@ -700,8 +742,8 @@ function assertNoSymlinkAncestor(rootResolved, targetResolved) {
   let cur = rootResolved;
   for (const seg of segments) {
     cur = path.join(cur, seg);
-    if (!fs.existsSync(cur)) break;
-    const st = fs.lstatSync(cur);
+    const st = lstatOrNull(cur);
+    if (!st) break;
     if (st.isSymbolicLink()) {
       throw new Error(`拒绝通过符号链接写入目标路径: ${rel}`);
     }
@@ -939,15 +981,21 @@ export async function extractTarGzSafe(
   for (const link of deferredLinks) {
     assertNoSymlinkAncestor(rootResolved, path.dirname(link.targetPath));
     fs.mkdirSync(path.dirname(link.targetPath), { recursive: true });
-    if (fs.existsSync(link.targetPath)) {
+    if (lstatOrNull(link.targetPath)) {
       fs.rmSync(link.targetPath, { recursive: true, force: true });
     }
     if (link.kind === 'symlink') {
       fs.symlinkSync(link.linkName, link.targetPath);
     } else if (link.kind === 'hardlink') {
-      if (fs.existsSync(link.resolvedHardTarget)) {
-        fs.linkSync(link.resolvedHardTarget, link.targetPath);
+      const srcStat = lstatOrNull(link.resolvedHardTarget);
+      if (!srcStat) {
+        continue;
       }
+      if (!srcStat.isFile()) {
+        throw new Error(`拒绝硬链接指向非常规文件目标: ${link.resolvedHardTarget}`);
+      }
+      assertNoSymlinkAncestor(rootResolved, path.dirname(link.resolvedHardTarget));
+      fs.linkSync(link.resolvedHardTarget, link.targetPath);
     }
   }
 
@@ -1007,6 +1055,7 @@ async function runPool(items, concurrency, workerFn, signal) {
  * @param {number} [options.concurrency] Max concurrent network fetches (default 6).
  * @param {number} [options.metadataTimeoutMs] Per-packument request timeout.
  * @param {number} [options.tarballTimeoutMs] Per-tarball download timeout.
+ * @param {number} [options.maxPackumentBytes] Per-packument JSON size cap.
  * @param {number} [options.maxTarballBytes] Per-tarball compressed size cap.
  * @param {number} [options.maxTotalUnpackedBytes] Total extracted slot size cap.
  */
@@ -1020,6 +1069,7 @@ export async function installDshIntoSlot({
   concurrency = DEFAULT_CONCURRENCY,
   metadataTimeoutMs = DEFAULT_METADATA_TIMEOUT_MS,
   tarballTimeoutMs = DEFAULT_TARBALL_TIMEOUT_MS,
+  maxPackumentBytes = DEFAULT_MAX_PACKUMENT_BYTES,
   maxTarballBytes = DEFAULT_MAX_TARBALL_BYTES,
   maxTotalUnpackedBytes = DEFAULT_MAX_TOTAL_UNPACKED_BYTES,
 } = {}) {
@@ -1040,6 +1090,15 @@ export async function installDshIntoSlot({
   }
 
   const normalizedRegistries = normalizeRegistries(registries);
+  const allowedLoopbackOrigins = new Set();
+  for (const reg of normalizedRegistries) {
+    try {
+      const parsed = new URL(reg);
+      if (parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname)) {
+        allowedLoopbackOrigins.add(parsed.origin);
+      }
+    } catch {}
+  }
   const resolvedStageDir = path.resolve(stageDir);
 
   const report = (phase, percent, message, extra = {}) => {
@@ -1083,7 +1142,13 @@ export async function installDshIntoSlot({
           if (!res.ok) {
             throw new Error(`HTTP ${res.status}`);
           }
-          const json = await res.json();
+          const rawBuf = await readResponseBufferBounded(res, maxPackumentBytes, signal);
+          let json;
+          try {
+            json = JSON.parse(rawBuf.toString('utf8'));
+          } catch {
+            throw new Error('返回的包元数据 JSON 解析失败');
+          }
           if (!json || typeof json !== 'object' || !json.versions || typeof json.versions !== 'object') {
             throw new Error('返回的包元数据格式无效');
           }
@@ -1291,23 +1356,23 @@ export async function installDshIntoSlot({
     });
 
     const downloadTarballWithFallback = async (item) => {
-      const primaryUrl = item.meta?.dist?.tarball;
-      if (typeof primaryUrl !== 'string' || !primaryUrl) {
+      const primaryUrl = typeof item.meta?.dist?.tarball === 'string' ? item.meta.dist.tarball.trim() : '';
+      if (!primaryUrl) {
         throw new Error(`包 ${item.key} 缺少 dist.tarball 下载地址`);
+      }
+
+      const parsedPrimary = isAllowedTarballUrl(primaryUrl, allowedLoopbackOrigins);
+      if (!parsedPrimary) {
+        throw new Error(`拒绝不安全的 dist.tarball 下载地址 (${item.key}): ${primaryUrl}`);
       }
 
       const candidateUrls = [primaryUrl];
       // Build fallback tarball URLs on alternate registries if primary tarball host fails
-      try {
-        const u = new URL(primaryUrl);
-        for (const reg of normalizedRegistries) {
-          const alt = `${reg}${u.pathname}${u.search}`;
-          if (!candidateUrls.includes(alt)) {
-            candidateUrls.push(alt);
-          }
+      for (const reg of normalizedRegistries) {
+        const alt = `${reg}${parsedPrimary.pathname}${parsedPrimary.search}`;
+        if (!candidateUrls.includes(alt)) {
+          candidateUrls.push(alt);
         }
-      } catch {
-        // Keep primaryUrl only
       }
 
       const errors = [];

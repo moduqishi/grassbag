@@ -111,30 +111,201 @@ public enum IosRuntimeDownloadPolicy {
   public static let maxRedirectHops: Int = 8
   public static let maxArchiveBytes: Int64 = 512 * 1024 * 1024
 
+  private static func normalizeHostForPolicy(_ rawHost: String) -> String {
+    var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if host.hasPrefix("[") && host.hasSuffix("]") && host.count >= 2 {
+      host = String(host.dropFirst().dropLast())
+    }
+    while host.hasSuffix(".") {
+      host.removeLast()
+    }
+    return host
+  }
+
+  private static func tryParseLegacyIpv4(_ host: String) -> [UInt8]? {
+    if host.isEmpty { return nil }
+    let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+    guard !parts.isEmpty, parts.count <= 4 else { return nil }
+    var values: [UInt64] = []
+    values.reserveCapacity(parts.count)
+    for part in parts {
+      if part.isEmpty { return nil }
+      let parsed: UInt64?
+      if part.hasPrefix("0x") {
+        let hex = part.dropFirst(2)
+        guard !hex.isEmpty, hex.allSatisfy({ ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") }) else {
+          return nil
+        }
+        parsed = UInt64(hex, radix: 16)
+      } else if part.count > 1 && part.hasPrefix("0") {
+        guard part.allSatisfy({ $0 >= "0" && $0 <= "7" }) else {
+          return nil
+        }
+        parsed = UInt64(part, radix: 8)
+      } else {
+        guard part.allSatisfy({ $0 >= "0" && $0 <= "9" }) else {
+          return nil
+        }
+        parsed = UInt64(part, radix: 10)
+      }
+      guard let value = parsed, value <= UInt64(UInt32.max) else {
+        return nil
+      }
+      values.append(value)
+    }
+    for i in 0..<(values.count - 1) {
+      if values[i] > 255 { return nil }
+    }
+    let maxLast: UInt64 = 1 << UInt64(8 * (5 - values.count))
+    guard let lastValue = values.last, lastValue < maxLast else {
+      return nil
+    }
+    var ipv4 = lastValue
+    for i in 0..<(values.count - 1) {
+      ipv4 += values[i] << UInt64(8 * (3 - i))
+    }
+    return [
+      UInt8((ipv4 >> 24) & 0xff),
+      UInt8((ipv4 >> 16) & 0xff),
+      UInt8((ipv4 >> 8) & 0xff),
+      UInt8(ipv4 & 0xff),
+    ]
+  }
+
+  private static func parseIpLiteral(_ normalizedHost: String) -> (isIpv6: Bool, bytes: [UInt8])? {
+    if normalizedHost.isEmpty { return nil }
+    let stripped: String
+    if let pctIdx = normalizedHost.firstIndex(of: "%") {
+      stripped = String(normalizedHost[..<pctIdx])
+    } else {
+      stripped = normalizedHost
+    }
+    if stripped.isEmpty { return nil }
+    if let v4 = tryParseLegacyIpv4(stripped) {
+      return (false, v4)
+    }
+    var addr6 = in6_addr()
+    if stripped.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1 {
+      let bytes = withUnsafeBytes(of: &addr6) { Array($0) }
+      if bytes.count == 16 {
+        return (true, bytes)
+      }
+    }
+    return nil
+  }
+
+  private static func extractEmbeddedIpv4FromIpv6(_ raw: [UInt8]) -> [UInt8]? {
+    guard raw.count == 16 else { return nil }
+    for i in 0..<10 {
+      if raw[i] != 0 { return nil }
+    }
+    // IPv4-mapped IPv6 (::ffff:a.b.c.d)
+    if raw[10] == 0xff && raw[11] == 0xff {
+      return Array(raw[12..<16])
+    }
+    // IPv4-compatible IPv6 (::a.b.c.d), excluding :: and ::1
+    if raw[10] == 0 && raw[11] == 0
+        && (raw[12] != 0 || raw[13] != 0 || raw[14] != 0 || raw[15] > 1) {
+      return Array(raw[12..<16])
+    }
+    return nil
+  }
+
+  private static func isPrivateIpv4(_ v4: [UInt8]) -> Bool {
+    guard v4.count == 4 else { return false }
+    if v4[0] == 10 { return true }
+    if v4[0] == 172 && (16...31).contains(v4[1]) { return true }
+    if v4[0] == 192 && v4[1] == 168 { return true }
+    // CGNAT (RFC 6598): 100.64.0.0/10
+    if v4[0] == 100 && (64...127).contains(v4[1]) { return true }
+    return false
+  }
+
+  private static func hasEmbeddedUserInfo(_ url: URL) -> Bool {
+    if url.user != nil || url.password != nil {
+      return true
+    }
+    if let comps = URLComponents(url: url, resolvingAgainstBaseURL: true),
+       comps.user != nil || comps.password != nil {
+      return true
+    }
+    return false
+  }
+
   public static func isLoopbackHost(_ rawHost: String) -> Bool {
-    let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
-    return host == "127.0.0.1" || host == "localhost" || host == "::1"
+    let host = normalizeHostForPolicy(rawHost)
+    if host.isEmpty { return false }
+    if host == "localhost"
+        || (host.hasSuffix(".localhost") && !host.hasPrefix(".") && !host.contains("..")) {
+      return true
+    }
+    guard let ip = parseIpLiteral(host) else { return false }
+    if !ip.isIpv6 {
+      return ip.bytes[0] == 127
+    }
+    if ip.bytes[0..<15].allSatisfy({ $0 == 0 }) && ip.bytes[15] == 1 {
+      return true
+    }
+    if let v4 = extractEmbeddedIpv4FromIpv6(ip.bytes) {
+      return v4[0] == 127
+    }
+    return false
+  }
+
+  public static func isUnspecifiedHost(_ rawHost: String) -> Bool {
+    let host = normalizeHostForPolicy(rawHost)
+    guard let ip = parseIpLiteral(host) else { return false }
+    if !ip.isIpv6 {
+      return ip.bytes[0] == 0
+    }
+    if ip.bytes.allSatisfy({ $0 == 0 }) {
+      return true
+    }
+    if let v4 = extractEmbeddedIpv4FromIpv6(ip.bytes) {
+      return v4[0] == 0
+    }
+    return false
+  }
+
+  public static func isLinkLocalOrMetadataHost(_ rawHost: String) -> Bool {
+    let host = normalizeHostForPolicy(rawHost)
+    if host.isEmpty { return false }
+    if host == "metadata.google.internal"
+        || host == "metadata.goog"
+        || host == "metadata.azure.internal" {
+      return true
+    }
+    guard let ip = parseIpLiteral(host) else { return false }
+    if !ip.isIpv6 {
+      return ip.bytes[0] == 169 && ip.bytes[1] == 254
+    }
+    // IPv6 link-local: fe80::/10
+    if ip.bytes[0] == 0xfe && (ip.bytes[1] & 0xc0) == 0x80 {
+      return true
+    }
+    if let v4 = extractEmbeddedIpv4FromIpv6(ip.bytes) {
+      return v4[0] == 169 && v4[1] == 254
+    }
+    return false
   }
 
   public static func isPrivateLanHost(_ rawHost: String) -> Bool {
-    let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
+    let host = normalizeHostForPolicy(rawHost)
     if host.isEmpty { return false }
     if host.hasSuffix(".local") && !host.hasPrefix(".") && !host.contains("..") {
       return true
     }
-    let parts = host.split(separator: ".", omittingEmptySubsequences: false)
-    guard parts.count == 4 else { return false }
-    var octets: [Int] = []
-    octets.reserveCapacity(4)
-    for p in parts {
-      guard !p.isEmpty, let v = Int(p), v >= 0, v <= 255, String(v) == String(p) else {
-        return false
-      }
-      octets.append(v)
+    guard let ip = parseIpLiteral(host) else { return false }
+    if !ip.isIpv6 {
+      return isPrivateIpv4(ip.bytes)
     }
-    if octets[0] == 10 { return true }
-    if octets[0] == 172 && (16...31).contains(octets[1]) { return true }
-    if octets[0] == 192 && octets[1] == 168 { return true }
+    // IPv6 ULA (RFC 4193): fc00::/7
+    if (ip.bytes[0] & 0xfe) == 0xfc {
+      return true
+    }
+    if let v4 = extractEmbeddedIpv4FromIpv6(ip.bytes) {
+      return isPrivateIpv4(v4)
+    }
     return false
   }
 
@@ -142,8 +313,10 @@ public enum IosRuntimeDownloadPolicy {
     guard let scheme = url.scheme?.lowercased(),
           let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines),
           !host.isEmpty,
-          url.user == nil,
-          url.password == nil else {
+          !hasEmbeddedUserInfo(url) else {
+      return false
+    }
+    if isLinkLocalOrMetadataHost(host) || isUnspecifiedHost(host) {
       return false
     }
     if scheme == "https" {
@@ -175,6 +348,12 @@ public enum IosRuntimeDownloadPolicy {
     }
     if comps.query != nil || comps.fragment != nil {
       return .failure(.invalidMirrorUrl("镜像地址请填写基础路径，不要包含查询参数或锚点"))
+    }
+    if isLinkLocalOrMetadataHost(host) {
+      return .failure(.invalidMirrorUrl("镜像地址禁止指向链路本地或云元数据地址"))
+    }
+    if isUnspecifiedHost(host) {
+      return .failure(.invalidMirrorUrl("镜像地址禁止指向未指定地址（0.0.0.0 / ::）"))
     }
     if scheme == "https" {
       return .success(normalized)
@@ -250,23 +429,105 @@ public enum IosRuntimeDownloadPolicy {
     return out
   }
 
-  public static func isSafeRedirect(from currentURL: URL, to nextURL: URL) -> Bool {
+  private static let sensitiveCrossOriginHeaderNames: Set<String> = [
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "cookie2",
+    "x-api-key",
+    "x-auth-token",
+  ]
+
+  public static func isSameOrigin(_ lhs: URL, _ rhs: URL) -> Bool {
+    guard let lScheme = lhs.scheme?.lowercased(),
+          let rScheme = rhs.scheme?.lowercased(),
+          !lScheme.isEmpty,
+          lScheme == rScheme,
+          let lHost = lhs.host,
+          let rHost = rhs.host else {
+      return false
+    }
+    let normL = normalizeHostForPolicy(lHost)
+    let normR = normalizeHostForPolicy(rHost)
+    guard !normL.isEmpty, normL == normR else { return false }
+    let defaultPort: (String) -> Int? = { scheme in
+      if scheme == "https" { return 443 }
+      if scheme == "http" { return 80 }
+      return nil
+    }
+    let lPort = lhs.port ?? defaultPort(lScheme)
+    let rPort = rhs.port ?? defaultPort(rScheme)
+    return lPort == rPort
+  }
+
+  public static func isSafeRedirect(
+    from currentURL: URL,
+    to nextURL: URL,
+    initialURL: URL? = nil
+  ) -> Bool {
     guard let nextScheme = nextURL.scheme?.lowercased(),
-          let nextHost = nextURL.host,
+          let nextHost = nextURL.host?.trimmingCharacters(in: .whitespacesAndNewlines),
           !nextHost.isEmpty else {
       return false
     }
     if nextScheme != "https" && nextScheme != "http" {
       return false
     }
-    let curScheme = currentURL.scheme?.lowercased() ?? ""
-    if curScheme == "https" && nextScheme != "https" {
+    if hasEmbeddedUserInfo(nextURL) {
       return false
     }
-    if nextScheme == "http" && !(isLoopbackHost(nextHost) || isPrivateLanHost(nextHost)) {
+    let originURL = initialURL ?? currentURL
+    let curScheme = currentURL.scheme?.lowercased() ?? ""
+    let originScheme = originURL.scheme?.lowercased() ?? ""
+    if (curScheme == "https" || originScheme == "https") && nextScheme != "https" {
+      return false
+    }
+    // Always block link-local / cloud metadata and unspecified targets in any scenario.
+    if isLinkLocalOrMetadataHost(nextHost) || isUnspecifiedHost(nextHost) {
+      return false
+    }
+    guard let curHost = currentURL.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !curHost.isEmpty,
+          let originHost = originURL.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !originHost.isEmpty else {
+      return false
+    }
+    let nextIsLocalOrPrivate = isLoopbackHost(nextHost) || isPrivateLanHost(nextHost)
+    let originIsLocalOrPrivate = isLoopbackHost(originHost) || isPrivateLanHost(originHost)
+    let currentIsLocalOrPrivate = isLoopbackHost(curHost) || isPrivateLanHost(curHost)
+    // Block SSRF from public origins (or public intermediate hops) into loopback/private hosts.
+    if (!originIsLocalOrPrivate || !currentIsLocalOrPrivate) && nextIsLocalOrPrivate {
+      return false
+    }
+    if nextScheme == "http" && !nextIsLocalOrPrivate {
       return false
     }
     return true
+  }
+
+  public static func sanitizedRedirectRequest(
+    _ request: URLRequest,
+    from currentURL: URL,
+    to nextURL: URL,
+    initialURL: URL? = nil
+  ) -> URLRequest {
+    var forwarded = request
+    let originURL = initialURL ?? currentURL
+    let crossOrigin = !isSameOrigin(currentURL, nextURL) || !isSameOrigin(originURL, nextURL)
+    if crossOrigin {
+      if let headers = forwarded.allHTTPHeaderFields {
+        for key in headers.keys {
+          if sensitiveCrossOriginHeaderNames.contains(key.lowercased()) {
+            forwarded.setValue(nil, forHTTPHeaderField: key)
+          }
+        }
+      }
+      forwarded.setValue(nil, forHTTPHeaderField: "Authorization")
+      forwarded.setValue(nil, forHTTPHeaderField: "Cookie")
+      forwarded.setValue(nil, forHTTPHeaderField: "Proxy-Authorization")
+      forwarded.httpShouldHandleCookies = false
+    }
+    return forwarded
   }
 
   public static func isHtmlContentType(_ contentType: String?) -> Bool {

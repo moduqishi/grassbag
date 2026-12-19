@@ -13,6 +13,7 @@ import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../common/grassbag_sheets.dart';
+import 'deepseek_signin_page.dart' show isAllowedAuthWebViewUrl;
 import 'web_ssl_utils.dart';
 
 /// In-App WebView authentication & automatic 30-day session cookie capture page
@@ -110,6 +111,12 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
           )
           ..setNavigationDelegate(
             NavigationDelegate(
+              onNavigationRequest: (req) {
+                if (!mounted) return NavigationDecision.prevent;
+                return isAllowedAuthWebViewUrl(req.url)
+                    ? NavigationDecision.navigate
+                    : NavigationDecision.prevent;
+              },
               onProgress: (p) {
                 if (!mounted) return;
                 _progress.value = (p / 100.0).clamp(0.0, 1.0);

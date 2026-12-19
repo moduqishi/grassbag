@@ -13,6 +13,7 @@ import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../common/grassbag_sheets.dart';
+import 'deepseek_signin_page.dart' show isAllowedAuthWebViewUrl;
 import 'web_embed.dart';
 import 'web_ssl_utils.dart' as web_ssl;
 
@@ -216,6 +217,12 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
           ..setJavaScriptMode(JavaScriptMode.unrestricted)
           ..setNavigationDelegate(
             NavigationDelegate(
+              onNavigationRequest: (req) {
+                if (!mounted) return NavigationDecision.prevent;
+                return isAllowedAuthWebViewUrl(req.url)
+                    ? NavigationDecision.navigate
+                    : NavigationDecision.prevent;
+              },
               onProgress: (progress) {
                 if (mounted) {
                   setState(() => _loadProgress = progress.clamp(0, 100));

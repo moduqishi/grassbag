@@ -1,7 +1,11 @@
+import 'dart:ui' show ImageFilter;
+
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
+import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
+import '../../ui_adapter/ui_viewport.dart';
 import 'mini_app_source_changes.dart';
 
 /// Local, read-only child of the current review. It has no save callback,
@@ -27,6 +31,8 @@ class _MiniAppChangesPageState extends State<MiniAppChangesPage> {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final tier = resolveAmbientGlassTier(context);
+    final metrics = GbViewportMetrics.of(context);
     final index = _source ? _page : _hunk;
     final count = _source ? _changes.pageCount : _changes.hunkCount;
     final unit = _source ? '页' : '处';
@@ -38,84 +44,97 @@ class _MiniAppChangesPageState extends State<MiniAppChangesPage> {
             _hunk = to;
           }
         });
-    return Scaffold(
-      backgroundColor: t.bgGrouped,
-      appBar: AppBar(
-        backgroundColor: t.bgGrouped,
-        foregroundColor: t.text,
-        scrolledUnderElevation: 0,
-        title: Tooltip(
-            message: widget.path,
-            child: Text(widget.path,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                    fontSize: 17, fontWeight: FontWeight.w600))),
-        centerTitle: true,
-        actions: [
-          if (_changes.hunkCount > 0)
-            IconButton(
-              tooltip: _source ? '只看改动' : '查看完整文件',
-              icon: Icon(_source
-                  ? CupertinoIcons.arrow_left_right
-                  : CupertinoIcons.doc_text),
-              onPressed: () => setState(() => _source = !_source),
-            )
-        ],
-      ),
-      body: SafeArea(
-        top: false,
-        child: Align(
-            alignment: Alignment.topCenter,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 820),
-              child: Column(children: [
-                Expanded(
-                    child: ListView.builder(
-                  key: ValueKey((_source, index)),
-                  primary: false,
-                  padding: const EdgeInsets.fromLTRB(14, 10, 14, 18),
-                  itemCount: 1 + (_source ? 2 : rows.length),
-                  itemBuilder: (ctx, i) {
-                    if (i == 0) return _heading(t);
-                    if (_source) {
-                      final old = i == 1;
-                      final part = _changes.page(
-                          old ? widget.before : widget.after, index);
-                      if (part == null) return const SizedBox.shrink();
-                      return _sourcePage(t, part, old);
-                    }
-                    return _line(ctx, t, rows, i - 1);
-                  },
-                )),
-                if (count > 1)
-                  DecoratedBox(
-                    decoration: BoxDecoration(
-                        border: Border(top: BorderSide(color: t.sep))),
-                    child: Row(children: [
-                      IconButton(
-                        tooltip: '上一$unit',
-                        onPressed: index == 0 ? null : () => jump(index - 1),
-                        icon: const Icon(CupertinoIcons.chevron_left),
-                      ),
-                      Expanded(
-                          child: Semantics(
-                        liveRegion: true,
-                        child: Text('第 ${index + 1} / $count $unit',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                                color: t.text, fontWeight: FontWeight.w600)),
-                      )),
-                      IconButton(
-                        tooltip: '下一$unit',
-                        onPressed:
-                            index == count - 1 ? null : () => jump(index + 1),
-                        icon: const Icon(CupertinoIcons.chevron_right),
-                      ),
-                    ]),
-                  )
-              ]),
-            )),
+    final trailing = _changes.hunkCount > 0
+        ? GrassBagGlassCircleButton(
+            tooltip: _source ? '只看改动' : '查看完整文件',
+            icon: _source
+                ? CupertinoIcons.arrow_left_right
+                : CupertinoIcons.doc_text,
+            tier: tier,
+            useOwnLayer: false,
+            onTap: () => setState(() => _source = !_source),
+          )
+        : null;
+
+    final bottomPadding = (count > 1 ? 92.0 : 28.0) + metrics.bottomSafeInset;
+    return GrassBagGlassPage(
+      child: Scaffold(
+        backgroundColor: Colors.transparent,
+        body: GrassBagScrollProgressHost(
+          builder: (context, progress) => Stack(
+            children: [
+              Align(
+                alignment: Alignment.topCenter,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 820),
+                  child: ListView.builder(
+                    key: ValueKey((_source, index)),
+                    primary: false,
+                    padding: EdgeInsets.fromLTRB(
+                      14 + metrics.viewPadding.left,
+                      metrics.contentTopClearance,
+                      14 + metrics.viewPadding.right,
+                      bottomPadding,
+                    ),
+                    itemCount: _source ? 3 : (rows.isEmpty ? 1 : 2),
+                    itemBuilder: (ctx, i) {
+                      if (i == 0) return _heading(t);
+                      if (_source) {
+                        final old = i == 1;
+                        final part = _changes.page(
+                            old ? widget.before : widget.after, index);
+                        if (part == null) return const SizedBox.shrink();
+                        return _sourcePage(t, part, old);
+                      }
+                      return _hunkCard(ctx, t, rows);
+                    },
+                  ),
+                ),
+              ),
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: GrassBagUnifiedHeader(
+                  title: widget.path,
+                  tier: tier,
+                  trailing: trailing,
+                  scrollProgressListenable: progress,
+                  onBack: () => Navigator.of(context).maybePop(),
+                ),
+              ),
+              if (count > 1)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  child: GrassBagScrollEdgeMist(
+                    tier: tier,
+                    topPad: metrics.bottomSafeInset,
+                    bottomEdge: true,
+                    extraHeight: 28,
+                    scrollProgress: 0.88,
+                  ),
+                ),
+              if (count > 1)
+                Positioned(
+                  left: 14 + metrics.viewPadding.left,
+                  right: 14 + metrics.viewPadding.right,
+                  bottom: metrics.bottomSafeInset + 14,
+                  child: Center(
+                    child: _PaginationCapsule(
+                      index: index,
+                      count: count,
+                      unit: unit,
+                      onPrev: index == 0 ? null : () => jump(index - 1),
+                      onNext:
+                          index == count - 1 ? null : () => jump(index + 1),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -127,17 +146,20 @@ class _MiniAppChangesPageState extends State<MiniAppChangesPage> {
             ? '删除文件'
             : '修改文件';
     return Padding(
-      padding: const EdgeInsets.fromLTRB(5, 2, 5, 18),
+      padding: const EdgeInsets.fromLTRB(4, 4, 4, 18),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Text(_source ? '文件内容' : '逐行对比',
             style: TextStyle(
-                color: t.text, fontWeight: FontWeight.bold, fontSize: 23)),
+                color: t.text,
+                fontWeight: FontWeight.w700,
+                letterSpacing: -0.35,
+                fontSize: 25)),
         const SizedBox(height: 6),
         Text('$kind  ·  只读，尚未保存',
             style: TextStyle(color: t.text2, fontSize: 14)),
         if (!_source) ...[
           const SizedBox(height: 14),
-          Wrap(spacing: 10, runSpacing: 6, children: [
+          Wrap(spacing: 8, runSpacing: 6, children: [
             if (_changes.removed > 0)
               _badge(t, '− 移除 ${_changes.removed} 行', true),
             if (_changes.added > 0)
@@ -153,34 +175,68 @@ class _MiniAppChangesPageState extends State<MiniAppChangesPage> {
   }
 
   Widget _badge(GrassBagTokens t, String label, bool old) => DecoratedBox(
-        decoration: BoxDecoration(
-            color: old ? t.errSoft : t.okSoft,
-            borderRadius: BorderRadius.circular(9)),
+        decoration: ShapeDecoration(
+          color: old ? t.errSoft : t.okSoft,
+          shape: const StadiumBorder(),
+        ),
         child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 10),
-            child: Text(label,
-                style: TextStyle(
-                    color: t.text, fontSize: 13, fontWeight: FontWeight.w600))),
+          padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 11),
+          child: Text(
+            label,
+            style: TextStyle(
+              color: t.text,
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+        ),
       );
 
   TextStyle _code(GrassBagTokens t) => TextStyle(
         color: t.text,
         fontFamily: 'monospace',
+        fontFamilyFallback: const [
+          'PingFang SC',
+          'Hiragino Sans GB',
+          'Noto Sans CJK SC',
+        ],
         fontSize: 13,
         height: 1.55,
       );
 
-  Widget _sourcePage(GrassBagTokens t, String code, bool old) => Container(
-        margin: const EdgeInsets.only(bottom: 12),
-        padding: const EdgeInsets.all(14),
-        decoration: BoxDecoration(
-            color: t.cardSolid, borderRadius: BorderRadius.circular(15)),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          _badge(t, old ? '原版' : '新版', old),
-          const SizedBox(height: 10),
-          SelectableText(code.isEmpty ? '（空文件）' : code,
-              style: _code(t), textDirection: TextDirection.ltr)
-        ]),
+  Widget _sourcePage(GrassBagTokens t, String code, bool old) => Padding(
+        padding: const EdgeInsets.only(bottom: 14),
+        child: GrassBagFresnelGlassSurface(
+          borderRadius: 20,
+          clipBehavior: Clip.antiAlias,
+          paintTopSheen: false,
+          padding: const EdgeInsets.all(16),
+          child:
+              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            _badge(t, old ? '原版' : '新版', old),
+            const SizedBox(height: 12),
+            SelectableText(code.isEmpty ? '（空文件）' : code,
+                style: _code(t), textDirection: TextDirection.ltr),
+          ]),
+        ),
+      );
+
+  Widget _hunkCard(
+    BuildContext context,
+    GrassBagTokens t,
+    List<MiniAppSourceRow> rows,
+  ) =>
+      GrassBagFresnelGlassSurface(
+        borderRadius: 20,
+        clipBehavior: Clip.antiAlias,
+        paintTopSheen: false,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            for (var i = 0; i < rows.length; i++) _line(context, t, rows, i),
+          ],
+        ),
       );
 
   String _visible(String text) => text.isEmpty
@@ -225,7 +281,6 @@ class _MiniAppChangesPageState extends State<MiniAppChangesPage> {
   Widget _line(BuildContext context, GrassBagTokens t,
       List<MiniAppSourceRow> rows, int index) {
     final row = rows[index];
-    final first = index == 0, last = index == rows.length - 1;
     final old = row.newLine == null;
     final add = row.oldLine == null;
     final label = old
@@ -240,42 +295,194 @@ class _MiniAppChangesPageState extends State<MiniAppChangesPage> {
             : ' ';
     final num = row.newLine ?? row.oldLine;
     final content = _visible(row.text);
-    const corner = Radius.circular(14);
-    return Container(
-      padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 10),
-      decoration: BoxDecoration(
-        color: old
-            ? t.errSoft
-            : add
-                ? t.okSoft
-                : t.cardSolid,
-        borderRadius: BorderRadius.vertical(
-            top: first ? corner : Radius.zero,
-            bottom: last ? corner : Radius.zero),
-      ),
-      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        ExcludeSemantics(
+    final rowTint = old
+        ? t.errSoft
+        : add
+            ? t.okSoft
+            : Colors.transparent;
+    return ColoredBox(
+      color: rowTint,
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          10,
+          index == 0 ? 12 : 9,
+          12,
+          index == rows.length - 1 ? 12 : 9,
+        ),
+        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          ExcludeSemantics(
             child: SizedBox(
-          width: MediaQuery.textScalerOf(context).scale(12) * 4.5,
-          child: Text('$sign$num',
-              textAlign: TextAlign.end,
-              style: TextStyle(
-                  color: t.text2,
-                  fontSize: 12,
-                  height: 1.65,
-                  fontFamily: 'monospace',
-                  fontWeight: FontWeight.w600)),
-        )),
-        const SizedBox(width: 12),
-        Expanded(
+              width: MediaQuery.textScalerOf(context).scale(12) * 4.5,
+              child: Text('$sign$num',
+                  textAlign: TextAlign.end,
+                  style: TextStyle(
+                      color: old
+                          ? t.err
+                          : add
+                              ? t.ok
+                              : t.text2,
+                      fontSize: 12,
+                      height: 1.65,
+                      fontFamily: 'monospace',
+                      fontWeight: FontWeight.w600)),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
             child: SelectableText.rich(
-                old || add
-                    ? _highlight(content, rows, index, old ? t.err : t.ok)
-                    : TextSpan(text: content),
-                textDirection: TextDirection.ltr,
-                semanticsLabel: '$label 第$num行，$content',
-                style: _code(t))),
-      ]),
+              old || add
+                  ? _highlight(content, rows, index, old ? t.err : t.ok)
+                  : TextSpan(text: content),
+              textDirection: TextDirection.ltr,
+              semanticsLabel: '$label 第$num行，$content',
+              style: _code(t),
+            ),
+          ),
+        ]),
+      ),
+    );
+  }
+}
+
+class _PaginationCapsule extends StatelessWidget {
+  const _PaginationCapsule({
+    required this.index,
+    required this.count,
+    required this.unit,
+    required this.onPrev,
+    required this.onNext,
+  });
+
+  final int index;
+  final int count;
+  final String unit;
+  final VoidCallback? onPrev;
+  final VoidCallback? onNext;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final tier = resolveAmbientGlassTier(context);
+    final isSolid = tier == GrassBagGlassTier.solid;
+    final capsuleTint = isSolid
+        ? t.cardSolid
+        : (t.isDark
+            ? Color.lerp(t.cardSolid, Colors.white, 0.05)!
+                .withValues(alpha: 0.78)
+            : Colors.white.withValues(alpha: 0.78));
+    final capsule = GrassBagFresnelGlassSurface(
+      isPill: true,
+      elevated: true,
+      paintTopSheen: false,
+      tintColor: capsuleTint,
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _PaginationStepButton(
+            tooltip: '上一$unit',
+            icon: CupertinoIcons.chevron_left,
+            onTap: onPrev,
+          ),
+          Flexible(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              child: Semantics(
+                liveRegion: true,
+                child: Text(
+                  '第 ${index + 1} / $count $unit',
+                  textAlign: TextAlign.center,
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: t.text,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          _PaginationStepButton(
+            tooltip: '下一$unit',
+            icon: CupertinoIcons.chevron_right,
+            onTap: onNext,
+          ),
+        ],
+      ),
+    );
+    if (isSolid) return capsule;
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        Positioned.fill(
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(999),
+            child: BackdropFilter(
+              filter: ImageFilter.blur(
+                sigmaX: tier == GrassBagGlassTier.liquid ? 20 : 14,
+                sigmaY: tier == GrassBagGlassTier.liquid ? 20 : 14,
+              ),
+              child: const SizedBox.expand(),
+            ),
+          ),
+        ),
+        capsule,
+      ],
+    );
+  }
+}
+
+class _PaginationStepButton extends StatelessWidget {
+  const _PaginationStepButton({
+    required this.tooltip,
+    required this.icon,
+    required this.onTap,
+  });
+
+  final String tooltip;
+  final IconData icon;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final enabled = onTap != null;
+    final button = Semantics(
+      button: true,
+      enabled: enabled,
+      label: tooltip,
+      child: GrassBagSpringTap(
+        enabled: enabled,
+        isCircle: true,
+        pressedScale: 0.90,
+        haptic: enabled,
+        minHitWidth: 44,
+        minHitHeight: 44,
+        onTap: onTap ?? () {},
+        child: DecoratedBox(
+          decoration: ShapeDecoration(
+            color: enabled ? t.fill1 : Colors.transparent,
+            shape: const CircleBorder(),
+          ),
+          child: SizedBox(
+            width: 40,
+            height: 40,
+            child: Icon(
+              icon,
+              size: 18,
+              color: enabled ? t.text : t.text3,
+            ),
+          ),
+        ),
+      ),
+    );
+    return Tooltip(
+      message: tooltip,
+      excludeFromSemantics: true,
+      child: button,
     );
   }
 }

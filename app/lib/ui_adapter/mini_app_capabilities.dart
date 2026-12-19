@@ -182,6 +182,14 @@ class MiniAppHostBridge {
       permissionOverrideForTest;
   final MiniAppFileSandbox sandbox;
 
+  static const Set<String> _reservedInternalKvKeys = <String>{
+    '__gb_db__',
+    '__gb_file_bookmarks__',
+  };
+
+  static bool _isReservedInternalKvKey(String key) =>
+      _reservedInternalKvKeys.contains(key);
+
   final Map<String, dynamic> _kvCache = <String, dynamic>{};
   final Map<String, String> _keychainCache = <String, String>{};
   static final Map<String, dynamic> _sharedKv = <String, dynamic>{};
@@ -907,7 +915,7 @@ class MiniAppHostBridge {
     Object? getFn(List<Object?> args) {
       if (!_isSyncPermitted(GbMiniAppPermission.storage)) return null;
       final key = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
-      if (key.isEmpty) return null;
+      if (key.isEmpty || _isReservedInternalKvKey(key)) return null;
       final shared = args.length > 1 && isSharedOpt(args[1]);
       return _cloneJsonSafe(storeFor(shared)[key]);
     }
@@ -915,7 +923,7 @@ class MiniAppHostBridge {
     Object? setFn(List<Object?> args) {
       if (!_isSyncPermitted(GbMiniAppPermission.storage)) return false;
       final key = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
-      if (key.isEmpty) return false;
+      if (key.isEmpty || _isReservedInternalKvKey(key)) return false;
       final shared = args.length > 2 && isSharedOpt(args[2]);
       if (homeShortcut && shared) return false;
       if (key == MiniAppProgressCard.field && GrassBagNativeBridge.instance.isAndroidNative &&
@@ -936,7 +944,7 @@ class MiniAppHostBridge {
     Object? setDataFn(List<Object?> args) {
       if (!_isSyncPermitted(GbMiniAppPermission.storage)) return false;
       final key = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
-      if (key.isEmpty) return false;
+      if (key.isEmpty || _isReservedInternalKvKey(key)) return false;
       final shared = args.length > 2 && isSharedOpt(args[2]);
       if (homeShortcut && shared) return false;
       final bytes = _coerceBytes(args.length > 1 ? args[1] : null);
@@ -950,7 +958,7 @@ class MiniAppHostBridge {
     Object? getDataFn(List<Object?> args) {
       if (!_isSyncPermitted(GbMiniAppPermission.storage)) return null;
       final key = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
-      if (key.isEmpty) return null;
+      if (key.isEmpty || _isReservedInternalKvKey(key)) return null;
       final shared = args.length > 1 && isSharedOpt(args[1]);
       final raw = storeFor(shared)[key];
       if (raw is Map && raw['__gb_stored_data_b64__'] is String) {
@@ -969,6 +977,7 @@ class MiniAppHostBridge {
     Object? removeFn(List<Object?> args) {
       if (!_isSyncPermitted(GbMiniAppPermission.storage)) return false;
       final key = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+      if (key.isEmpty || _isReservedInternalKvKey(key)) return false;
       final shared = args.length > 1 && isSharedOpt(args[1]);
       if (homeShortcut && shared) return false;
       final removed = storeFor(shared).remove(key) != null;
@@ -980,7 +989,7 @@ class MiniAppHostBridge {
       if (!_isSyncPermitted(GbMiniAppPermission.storage)) return false;
       final shared = args.isNotEmpty && isSharedOpt(args[0]);
       if (homeShortcut && shared) return false;
-      storeFor(shared).clear();
+      storeFor(shared).removeWhere((k, _) => !_isReservedInternalKvKey(k));
       persistDomain(shared);
       return true;
     }
@@ -998,12 +1007,13 @@ class MiniAppHostBridge {
         final key = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
         final shared = args.length > 1 && isSharedOpt(args[1]);
         if (!_isSyncPermitted(GbMiniAppPermission.storage)) return false;
+        if (key.isEmpty || _isReservedInternalKvKey(key)) return false;
         return storeFor(shared).containsKey(key);
       }),
       'keys': ScriptingHostFunction.sync((args) {
         final shared = args.isNotEmpty && isSharedOpt(args[0]);
         if (!_isSyncPermitted(GbMiniAppPermission.storage)) return const <String>[];
-        return storeFor(shared).keys.toList();
+        return storeFor(shared).keys.where((k) => !_isReservedInternalKvKey(k)).toList();
       }),
       'clear': ScriptingHostFunction.sync(clearFn),
     };
@@ -3614,6 +3624,17 @@ class MiniAppHostBridge {
     };
   }
 
+  Map<String, dynamic>? _peekDbStore() {
+    final existing = _kvCache['__gb_db__'];
+    if (existing is Map<String, dynamic>) {
+      return existing;
+    }
+    if (existing is Map) {
+      return existing.map((k, v) => MapEntry(k.toString(), v));
+    }
+    return null;
+  }
+
   Map<String, dynamic> _ensureDbStore() {
     final existing = _kvCache['__gb_db__'];
     if (existing is Map) {
@@ -3624,6 +3645,17 @@ class MiniAppHostBridge {
     final fresh = <String, dynamic>{};
     _kvCache['__gb_db__'] = fresh;
     return fresh;
+  }
+
+  List<Map<String, dynamic>>? _peekDbTable(String table) {
+    final db = _peekDbStore();
+    if (db == null) return null;
+    final raw = db[table];
+    if (raw is! List) return null;
+    return <Map<String, dynamic>>[
+      for (final r in raw)
+        if (r is Map) r.map((k, v) => MapEntry(k.toString(), v)),
+    ];
   }
 
   List<Map<String, dynamic>> _ensureDbTable(String table) {
@@ -3677,13 +3709,15 @@ class MiniAppHostBridge {
       }),
       'all': ScriptingHostFunction.sync((_) {
         if (!_isSyncPermitted(GbMiniAppPermission.storage)) return const <Object?>[];
-        final rows = _ensureDbTable(tableName);
+        final rows = _peekDbTable(tableName);
+        if (rows == null) return const <Object?>[];
         return <Object?>[for (final r in rows) _cloneJsonSafe(r)];
       }),
       'find': ScriptingHostFunction.sync((args) {
         if (!_isSyncPermitted(GbMiniAppPermission.storage)) return const <Object?>[];
         final filter = args.isNotEmpty ? args[0] : null;
-        final rows = _ensureDbTable(tableName);
+        final rows = _peekDbTable(tableName);
+        if (rows == null) return const <Object?>[];
         return <Object?>[
           for (final r in rows)
             if (_matchesFilter(r, filter)) _cloneJsonSafe(r),
@@ -3692,7 +3726,8 @@ class MiniAppHostBridge {
       'findOne': ScriptingHostFunction.sync((args) {
         if (!_isSyncPermitted(GbMiniAppPermission.storage)) return null;
         final filter = args.isNotEmpty ? args[0] : null;
-        final rows = _ensureDbTable(tableName);
+        final rows = _peekDbTable(tableName);
+        if (rows == null) return null;
         for (final r in rows) {
           if (_matchesFilter(r, filter)) return _cloneJsonSafe(r);
         }
@@ -3700,6 +3735,7 @@ class MiniAppHostBridge {
       }),
       'update': ScriptingHostFunction.sync((args) {
         if (!_isSyncPermitted(GbMiniAppPermission.storage) || args.length < 2) return 0;
+        if (_peekDbTable(tableName) == null) return 0;
         final filter = args[0];
         final patch = args[1] is Map ? _cloneJsonSafe(args[1]) as Map : const <String, dynamic>{};
         final rows = _ensureDbTable(tableName);
@@ -3716,6 +3752,7 @@ class MiniAppHostBridge {
       }),
       'remove': ScriptingHostFunction.sync((args) {
         if (!_isSyncPermitted(GbMiniAppPermission.storage) || args.isEmpty) return 0;
+        if (_peekDbTable(tableName) == null) return 0;
         final filter = args[0];
         final rows = _ensureDbTable(tableName);
         final before = rows.length;
@@ -3726,12 +3763,15 @@ class MiniAppHostBridge {
       }),
       'count': ScriptingHostFunction.sync((args) {
         if (!_isSyncPermitted(GbMiniAppPermission.storage)) return 0;
-        final rows = _ensureDbTable(tableName);
+        final rows = _peekDbTable(tableName);
+        if (rows == null) return 0;
         if (args.isEmpty) return rows.length;
         return rows.where((r) => _matchesFilter(r, args[0])).length;
       }),
       'clear': ScriptingHostFunction.sync((_) {
         if (!_isSyncPermitted(GbMiniAppPermission.storage)) return false;
+        final db = _peekDbStore();
+        if (db == null || !db.containsKey(tableName)) return true;
         _ensureDbTable(tableName).clear();
         _scheduleKvPersist();
         return true;
@@ -3756,8 +3796,8 @@ class MiniAppHostBridge {
               }
             }
           } catch (_) {}
-          final store = _ensureDbStore();
-          final kvState = store['__sql_$safeName'];
+          final store = _peekDbStore();
+          final kvState = store?['__sql_$safeName'];
           if (kvState is Map) {
             return Map<String, dynamic>.from(kvState);
           }
@@ -3777,7 +3817,8 @@ class MiniAppHostBridge {
   }
 
   Map<String, Object?> _buildSqlConnectionHandle(String name) {
-    final sql = _getSqlEngine(name);
+    final cleanName = name.trim().isEmpty ? 'default' : name.trim();
+    _MiniAppSqlEngine getSql() => _getSqlEngine(cleanName);
     final tableHandle = _buildDatabaseTableHandle(name);
 
     List<Object?> extractParams(List<Object?> args, int startIdx) {
@@ -3794,14 +3835,14 @@ class MiniAppHostBridge {
       }
       final statement = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
       final params = extractParams(args, 1);
-      return sql.execute(statement, params);
+      return getSql().execute(statement, params);
     }
 
     List<Object?> querySql(List<Object?> args) {
       if (!_isSyncPermitted(GbMiniAppPermission.storage)) return const <Object?>[];
       final statement = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
       final params = extractParams(args, 1);
-      return sql.query(statement, params);
+      return getSql().query(statement, params);
     }
 
     late final Map<String, Object?> handle;
@@ -3840,6 +3881,7 @@ class MiniAppHostBridge {
             ? args[0] as ScriptingCallable
             : null;
         if (fn == null) return null;
+        final sql = getSql();
         final snapshot = sql.createSnapshot();
         try {
           final res = await fn.callAsync([handle]);
@@ -3852,11 +3894,22 @@ class MiniAppHostBridge {
         }
       }),
       'tables': ScriptingHostFunction.sync((_) {
-        final set = <String>{..._ensureDbStore().keys.where((k) => !k.startsWith('__sql_')), ...sql.tableNames};
+        final store = _peekDbStore();
+        final set = <String>{
+          if (store != null) ...store.keys.where((k) => !k.startsWith('__sql_')),
+          ...getSql().tableNames,
+        };
         return set.toList();
       }),
       'close': ScriptingHostFunction.sync((_) {
-        sql.persist();
+        final existing = _sqlEngines[cleanName];
+        if (existing != null) {
+          final safeName = cleanName.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+          final hasPersistedSql = _peekDbStore()?.containsKey('__sql_$safeName') == true;
+          if (existing.tableNames.isNotEmpty || hasPersistedSql) {
+            existing.persist();
+          }
+        }
         return true;
       }),
     };
@@ -3864,16 +3917,20 @@ class MiniAppHostBridge {
   }
 
   Map<String, Object?> _buildDatabaseApi() {
-    final defaultConn = _buildSqlConnectionHandle('default');
+    Map<String, Object?>? defaultConnCache;
+    Map<String, Object?> getDefaultConn() =>
+        defaultConnCache ??= _buildSqlConnectionHandle('default');
+
     return <String, Object?>{
       'open': ScriptingHostFunction.sync((args) {
         final name = (args.isNotEmpty ? args[0]?.toString().trim() ?? '' : '');
         return _buildSqlConnectionHandle(name.isNotEmpty ? name : 'default');
       }),
       'tables': ScriptingHostFunction.sync((_) {
+        final store = _peekDbStore();
         final sql = _getSqlEngine('default');
         final set = <String>{
-          ..._ensureDbStore().keys.where((k) => !k.startsWith('__sql_')),
+          if (store != null) ...store.keys.where((k) => !k.startsWith('__sql_')),
           ...sql.tableNames,
         };
         return set.toList();
@@ -3881,7 +3938,11 @@ class MiniAppHostBridge {
       'drop': ScriptingHostFunction.sync((args) {
         final name = args.isNotEmpty ? args[0]?.toString().trim() ?? '' : '';
         if (name.isEmpty) return false;
-        final removedKv = _ensureDbStore().remove(name) != null;
+        final existingStore = _peekDbStore();
+        var removedKv = false;
+        if (existingStore != null && existingStore.containsKey(name)) {
+          removedKv = _ensureDbStore().remove(name) != null;
+        }
         final removedSql = _getSqlEngine('default').dropTableIfExists(name);
         if (removedKv) _scheduleKvPersist();
         return removedKv || removedSql;
@@ -3895,19 +3956,29 @@ class MiniAppHostBridge {
         if (args.isEmpty) return const <Object?>[];
         final first = args[0]?.toString().trim() ?? '';
         if (_MiniAppSqlEngine.looksLikeSql(first)) {
-          return (defaultConn['query'] as ScriptingCallable).callSync(args);
+          return (getDefaultConn()['query'] as ScriptingCallable).callSync(args);
         }
         final h = _buildDatabaseTableHandle(first.isNotEmpty ? first : 'default');
         return (h['find'] as ScriptingCallable).callSync(args.length > 1 ? [args[1]] : const []);
       }),
-      'execute': defaultConn['execute'],
-      'exec': defaultConn['exec'],
-      'run': defaultConn['run'],
-      'get': defaultConn['get'],
-      'queryOne': defaultConn['queryOne'],
+      'execute': ScriptingHostFunction.sync((args) {
+        return (getDefaultConn()['execute'] as ScriptingCallable).callSync(args);
+      }),
+      'exec': ScriptingHostFunction.sync((args) {
+        return (getDefaultConn()['exec'] as ScriptingCallable).callSync(args);
+      }),
+      'run': ScriptingHostFunction.sync((args) {
+        return (getDefaultConn()['run'] as ScriptingCallable).callSync(args);
+      }),
+      'get': ScriptingHostFunction.sync((args) {
+        return (getDefaultConn()['get'] as ScriptingCallable).callSync(args);
+      }),
+      'queryOne': ScriptingHostFunction.sync((args) {
+        return (getDefaultConn()['queryOne'] as ScriptingCallable).callSync(args);
+      }),
       'all': ScriptingHostFunction.sync((args) {
         if (args.isNotEmpty && args[0] is String && _MiniAppSqlEngine.looksLikeSql(args[0] as String)) {
-          return (defaultConn['query'] as ScriptingCallable).callSync(args);
+          return (getDefaultConn()['query'] as ScriptingCallable).callSync(args);
         }
         if (args.isNotEmpty) {
           final h = _buildDatabaseTableHandle(args[0]?.toString() ?? 'default');
@@ -3915,8 +3986,14 @@ class MiniAppHostBridge {
         }
         return const <Object?>[];
       }),
-      'transaction': defaultConn['transaction'],
-      'close': defaultConn['close'],
+      'transaction': ScriptingHostFunction.async((args) async {
+        final fn = getDefaultConn()['transaction'] as ScriptingCallable;
+        final res = await fn.callAsync(args);
+        return res is ScriptingPromise ? await res.future : res;
+      }),
+      'close': ScriptingHostFunction.sync((args) {
+        return (getDefaultConn()['close'] as ScriptingCallable).callSync(args);
+      }),
     };
   }
 

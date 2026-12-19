@@ -209,8 +209,19 @@ class MiniAppHostBridge {
   int _pendingWebSockets = 0;
   final List<GbScriptingWebViewSession> _webViewSessions = <GbScriptingWebViewSession>[];
   final Map<String, Timer> _scheduledNotifications = <String, Timer>{};
+  final Map<String, Map<String, Object?>> _pendingNotifications = <String, Map<String, Object?>>{};
   final Set<String> _dispatchedNotificationIds = <String>{};
   final Set<VoidCallback> _activeEphemeralAiCancels = <VoidCallback>{};
+  final Set<String> _openPdfDocIds = <String>{};
+  final Map<String, ({Map<String, Object?> spec, ScriptingCallable handler})> _assistantTools =
+      <String, ({Map<String, Object?> spec, ScriptingCallable handler})>{};
+  final Map<String, _MiniAppSqlEngine> _sqlEngines = <String, _MiniAppSqlEngine>{};
+  StreamSubscription<NativeEvent>? _speechEventSub;
+  bool _audioRecorderActive = false;
+  bool _speechListeningActive = false;
+  Uint8List? _pasteboardImageBytes;
+  String? _pasteboardHtml;
+  String? _pasteboardUrl;
   int _notificationSeq = 0;
 
   @visibleForTesting
@@ -437,7 +448,25 @@ class MiniAppHostBridge {
       timer.cancel();
     }
     _scheduledNotifications.clear();
+    _pendingNotifications.clear();
     _dispatchedNotificationIds.clear();
+    for (final docId in List<String>.of(_openPdfDocIds)) {
+      unawaited(GrassBagNativeBridge.instance.closeNativePdf(docId));
+    }
+    _openPdfDocIds.clear();
+    if (_audioRecorderActive) {
+      _audioRecorderActive = false;
+      unawaited(GrassBagNativeBridge.instance.stopWavRecording());
+    }
+    if (_speechEventSub != null) {
+      unawaited(_speechEventSub!.cancel());
+      _speechEventSub = null;
+    }
+    if (_speechListeningActive) {
+      _speechListeningActive = false;
+      unawaited(GrassBagNativeBridge.instance.cancelSpeechListening());
+    }
+    _assistantTools.clear();
     for (final serviceId in List<String>.of(_ownedSessionServices)) {
       final entry = _scriptSessionServices[serviceId];
       if (entry != null && identical(entry.owner, this)) {
@@ -657,7 +686,9 @@ class MiniAppHostBridge {
     final scriptSessionObj = _buildScriptSessionApi();
     final webScraperObj = _buildWebScraperApi();
     final cloudSharedDataObj = _buildCloudSharedDataApi();
-    final officialExtras = _buildOfficialScriptingExtendedModules(engine);
+    final officialExtras = _buildOfficialScriptingExtendedModules(engine, grassbagObj);
+    final domParserObj = _buildDomParserApi();
+    final xmlParserObj = _buildXmlParserApi();
 
     return <String, Object?>{
       // Standard iOS Scripting APIs
@@ -679,6 +710,9 @@ class MiniAppHostBridge {
       'Path': pathObj,
       'Path2D': path2dObj,
       'Crypto': cryptoObj,
+      'crypto': cryptoObj,
+      'DOMParser': domParserObj,
+      'XMLParser': xmlParserObj,
       'JWT': jwtObj,
       'Data': dataObj,
       'UIImage': uiImageObj,
@@ -1460,6 +1494,35 @@ class MiniAppHostBridge {
   // 4. Pasteboard / Clipboard
   // ---------------------------------------------------------------------------
   Map<String, Object?> _buildPasteboardApi() {
+    bool looksLikeUrl(String s) {
+      final t = s.trim();
+      if (t.isEmpty || t.contains(RegExp(r'\s'))) return false;
+      final uri = Uri.tryParse(t);
+      if (uri == null || !uri.hasScheme) return false;
+      final scheme = uri.scheme.toLowerCase();
+      return (scheme == 'http' || scheme == 'https')
+          ? uri.host.isNotEmpty
+          : (scheme == 'mailto' || scheme == 'tel' || scheme == 'sms' || scheme == 'ftp');
+    }
+
+    Future<String> readPlainText() async {
+      try {
+        final data = await Clipboard.getData(Clipboard.kTextPlain);
+        return data?.text ?? '';
+      } catch (_) {
+        return '';
+      }
+    }
+
+    Future<bool> writePlainText(String text) async {
+      try {
+        await Clipboard.setData(ClipboardData(text: text));
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
     return <String, Object?>{
       'getString': ScriptingHostFunction.async((_) async {
         await _requirePermission(GbMiniAppPermission.clipboard, reason: '读取系统剪贴板文本');
@@ -1488,14 +1551,121 @@ class MiniAppHostBridge {
           return false;
         }
       }),
+      'getImage': ScriptingHostFunction.async((_) async {
+        await _requirePermission(GbMiniAppPermission.clipboard, reason: '读取系统剪贴板图片');
+        try {
+          final item = await GrassBagNativeBridge.instance.readClipboardBinaryItem();
+          if (item != null && item.bytes.isNotEmpty) {
+            return _makeUiImageObject(bytes: item.bytes);
+          }
+        } catch (_) {}
+        final cached = _pasteboardImageBytes;
+        if (cached != null && cached.isNotEmpty) {
+          return _makeUiImageObject(bytes: cached);
+        }
+        return null;
+      }),
+      'getImageBase64': ScriptingHostFunction.async((_) async {
+        await _requirePermission(GbMiniAppPermission.clipboard, reason: '读取系统剪贴板图片');
+        try {
+          final item = await GrassBagNativeBridge.instance.readClipboardBinaryItem();
+          if (item != null && item.bytes.isNotEmpty) {
+            return base64Encode(item.bytes);
+          }
+        } catch (_) {}
+        final cached = _pasteboardImageBytes;
+        if (cached != null && cached.isNotEmpty) {
+          return base64Encode(cached);
+        }
+        return null;
+      }),
+      'setImage': ScriptingHostFunction.async((args) async {
+        await _requirePermission(GbMiniAppPermission.clipboard, reason: '写入图片到剪贴板');
+        final raw = args.isNotEmpty ? args[0] : null;
+        if (raw == null) {
+          _pasteboardImageBytes = null;
+          return false;
+        }
+        Uint8List bytes;
+        if (raw is String) {
+          final cleaned = raw.contains(',') ? raw.split(',').last.trim() : raw.trim();
+          try {
+            bytes = base64Decode(cleaned);
+          } catch (_) {
+            bytes = _coerceBytes(raw);
+          }
+        } else {
+          bytes = _coerceBytes(raw);
+        }
+        if (bytes.isEmpty) return false;
+        _pasteboardImageBytes = bytes;
+        return true;
+      }),
+      'getHTML': ScriptingHostFunction.async((_) async {
+        await _requirePermission(GbMiniAppPermission.clipboard, reason: '读取剪贴板 HTML');
+        if (_pasteboardHtml != null && _pasteboardHtml!.isNotEmpty) {
+          return _pasteboardHtml!;
+        }
+        final text = await readPlainText();
+        if (text.contains('<') && text.contains('>')) return text;
+        return '';
+      }),
+      'setHTML': ScriptingHostFunction.async((args) async {
+        await _requirePermission(GbMiniAppPermission.clipboard, reason: '写入 HTML 到剪贴板');
+        final html = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+        _pasteboardHtml = html;
+        final plain = args.length > 1 && args[1] != null
+            ? args[1].toString()
+            : html.replaceAll(RegExp(r'<[^>]*>'), '').trim();
+        await writePlainText(plain.isNotEmpty ? plain : html);
+        return true;
+      }),
+      'getURL': ScriptingHostFunction.async((_) async {
+        await _requirePermission(GbMiniAppPermission.clipboard, reason: '读取剪贴板链接');
+        final text = (await readPlainText()).trim();
+        if (looksLikeUrl(text)) return text;
+        if (_pasteboardUrl != null && _pasteboardUrl!.isNotEmpty) {
+          return _pasteboardUrl!;
+        }
+        return null;
+      }),
+      'setURL': ScriptingHostFunction.async((args) async {
+        await _requirePermission(GbMiniAppPermission.clipboard, reason: '写入链接到剪贴板');
+        final url = args.isNotEmpty ? args[0]?.toString().trim() ?? '' : '';
+        if (url.isEmpty) return false;
+        _pasteboardUrl = url;
+        await writePlainText(url);
+        return true;
+      }),
       'hasStrings': ScriptingHostFunction.async((_) async {
         await _requirePermission(GbMiniAppPermission.clipboard, reason: '检测剪贴板内容');
+        return (await readPlainText()).isNotEmpty;
+      }),
+      'hasImages': ScriptingHostFunction.async((_) async {
+        await _requirePermission(GbMiniAppPermission.clipboard, reason: '检测剪贴板图片');
+        if (_pasteboardImageBytes != null && _pasteboardImageBytes!.isNotEmpty) {
+          return true;
+        }
         try {
-          final data = await Clipboard.getData(Clipboard.kTextPlain);
-          return (data?.text ?? '').isNotEmpty;
+          final item = await GrassBagNativeBridge.instance.readClipboardBinaryItem();
+          return item != null && item.bytes.isNotEmpty;
         } catch (_) {
           return false;
         }
+      }),
+      'hasURLs': ScriptingHostFunction.async((_) async {
+        await _requirePermission(GbMiniAppPermission.clipboard, reason: '检测剪贴板链接');
+        final text = (await readPlainText()).trim();
+        if (looksLikeUrl(text)) return true;
+        return _pasteboardUrl != null && _pasteboardUrl!.isNotEmpty;
+      }),
+      'clear': ScriptingHostFunction.async((_) async {
+        await _requirePermission(GbMiniAppPermission.clipboard, reason: '清空剪贴板');
+        _pasteboardImageBytes = null;
+        _pasteboardHtml = null;
+        _pasteboardUrl = null;
+        await writePlainText('');
+        return true;
       }),
     };
   }
@@ -1528,6 +1698,24 @@ class MiniAppHostBridge {
   // 6. Notification
   // ---------------------------------------------------------------------------
   Map<String, Object?> _buildNotificationApi() {
+    DateTime? parseTriggerDate(Object? raw) {
+      if (raw == null) return null;
+      if (raw is DateTime) return raw;
+      if (raw is num) {
+        final ms = raw.toInt();
+        // Treat small values (< 1e11) as epoch seconds, otherwise epoch ms
+        return DateTime.fromMillisecondsSinceEpoch(ms < 100000000000 ? ms * 1000 : ms);
+      }
+      if (raw is Map && raw['getTime'] is ScriptingCallable) {
+        final ts = (raw['getTime'] as ScriptingCallable).callSync(const []);
+        if (ts is num) return DateTime.fromMillisecondsSinceEpoch(ts.toInt());
+      }
+      if (raw is String && raw.trim().isNotEmpty) {
+        return DateTime.tryParse(raw.trim());
+      }
+      return null;
+    }
+
     return <String, Object?>{
       'requestPermission': ScriptingHostFunction.async((_) async {
         return GbMiniAppPermissionManager.instance.ensurePermission(
@@ -1549,14 +1737,32 @@ class MiniAppHostBridge {
         final title = opts['title']?.toString().trim().isNotEmpty == true
             ? opts['title'].toString().trim()
             : package.name;
-        final body = (opts['body'] ?? opts['subtitle'] ?? '').toString();
+        final subtitle = opts['subtitle']?.toString() ?? '';
+        final body = (opts['body'] ?? subtitle).toString();
         final id = (opts['id'] ??
                 opts['identifier'] ??
                 'gb-miniapp-${package.id}-${DateTime.now().millisecondsSinceEpoch}-${++_notificationSeq}')
             .toString();
-        final delaySec = (opts['delaySeconds'] as num?)?.toDouble() ??
+
+        final trigger = opts['trigger'] is Map ? opts['trigger'] as Map : const <Object?, Object?>{};
+        final now = DateTime.now();
+        final explicitDate = parseTriggerDate(opts['date'] ?? opts['fireDate'] ?? trigger['date']);
+        double delaySec = (opts['timeInterval'] as num?)?.toDouble() ??
+            (trigger['timeInterval'] as num?)?.toDouble() ??
+            (opts['delaySeconds'] as num?)?.toDouble() ??
             (opts['seconds'] as num?)?.toDouble() ??
-            0;
+            ((opts['delayMs'] as num?)?.toDouble() != null
+                ? (opts['delayMs'] as num).toDouble() / 1000.0
+                : 0.0);
+        if (explicitDate != null) {
+          final diffMs = explicitDate.difference(now).inMilliseconds;
+          delaySec = diffMs > 0 ? diffMs / 1000.0 : 0.0;
+        }
+        final repeats = opts['repeats'] == true || trigger['repeats'] == true;
+        final userInfo = opts['userInfo'] is Map
+            ? Map<String, Object?>.from(opts['userInfo'] as Map)
+            : const <String, Object?>{};
+
         Future<void> dispatch() async {
           if (_disposed) return;
           if (_dispatchedNotificationIds.length >= 256) {
@@ -1575,27 +1781,71 @@ class MiniAppHostBridge {
           }
         }
 
-        if (delaySec > 0 && delaySec <= 3600) {
+        if (delaySec > 0 && delaySec <= 86400) {
           if (_disposed) return id;
           _scheduledNotifications.remove(id)?.cancel();
+          final triggerAt = explicitDate ?? now.add(Duration(milliseconds: (delaySec * 1000).round()));
+          _pendingNotifications[id] = <String, Object?>{
+            'id': id,
+            'identifier': id,
+            'title': title,
+            'subtitle': subtitle,
+            'body': body,
+            'timeInterval': delaySec,
+            'repeats': repeats,
+            'scheduledAt': now.millisecondsSinceEpoch,
+            'triggerAt': triggerAt.millisecondsSinceEpoch,
+            'triggerDate': triggerAt.toIso8601String(),
+            if (userInfo.isNotEmpty) 'userInfo': userInfo,
+          };
           late final Timer timer;
           timer = Timer(Duration(milliseconds: (delaySec * 1000).round()), () {
             if (identical(_scheduledNotifications[id], timer)) {
               _scheduledNotifications.remove(id);
+              _pendingNotifications.remove(id);
             }
             if (_disposed) return;
             unawaited(dispatch());
           });
           _scheduledNotifications[id] = timer;
         } else {
+          _scheduledNotifications.remove(id)?.cancel();
+          _pendingNotifications.remove(id);
           await dispatch();
         }
         return id;
+      }),
+      'getPendingNotifications': ScriptingHostFunction.async((_) async {
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        return <Object?>[
+          for (final entry in _pendingNotifications.values)
+            <String, Object?>{
+              ...entry,
+              'remainingSeconds': math.max(
+                0.0,
+                (((entry['triggerAt'] as num?)?.toInt() ?? nowMs) - nowMs) / 1000.0,
+              ),
+            },
+        ];
+      }),
+      'getPending': ScriptingHostFunction.async((_) async {
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        return <Object?>[
+          for (final entry in _pendingNotifications.values)
+            <String, Object?>{
+              ...entry,
+              'remainingSeconds': math.max(
+                0.0,
+                (((entry['triggerAt'] as num?)?.toInt() ?? nowMs) - nowMs) / 1000.0,
+              ),
+            },
+        ];
       }),
       'cancel': ScriptingHostFunction.async((args) async {
         final id = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
         if (id.isNotEmpty) {
           _scheduledNotifications.remove(id)?.cancel();
+          _pendingNotifications.remove(id);
           _dispatchedNotificationIds.remove(id);
           try {
             await GrassBagNativeBridge.instance.cancelAlertNotification(id);
@@ -1609,6 +1859,7 @@ class MiniAppHostBridge {
           timer.cancel();
         }
         _scheduledNotifications.clear();
+        _pendingNotifications.clear();
         final allIds = <String>{...pendingIds, ..._dispatchedNotificationIds};
         _dispatchedNotificationIds.clear();
         for (final id in allIds) {
@@ -2020,15 +2271,239 @@ class MiniAppHostBridge {
   }
 
   Map<String, Object?> _buildCryptoApi() {
+    String algoName(Object? alg) {
+      if (alg is String) return alg.trim().toUpperCase();
+      if (alg is Map && alg['name'] != null) return alg['name'].toString().trim().toUpperCase();
+      return '';
+    }
+
+    String hashNameFromAlg(Object? alg) {
+      if (alg is Map && alg['hash'] != null) return algoName(alg['hash']);
+      return 'SHA-256';
+    }
+
+    Uint8List digestByName(String name, Uint8List data) {
+      return switch (name.toUpperCase()) {
+        'SHA-1' || 'SHA1' => MiniAppCrypto.sha1(data),
+        'SHA-256' || 'SHA256' => MiniAppCrypto.sha256(data),
+        'SHA-512' || 'SHA512' => MiniAppCrypto.sha512(data),
+        'MD5' => MiniAppCrypto.md5(data),
+        _ => throw ArgumentError('Unsupported digest algorithm: $name'),
+      };
+    }
+
+    Uint8List hmacByName(String hash, Uint8List key, Uint8List data) {
+      return switch (hash.toUpperCase()) {
+        'SHA-1' || 'SHA1' => MiniAppCrypto.hmacSha1(key, data),
+        'SHA-256' || 'SHA256' => MiniAppCrypto.hmacSha256(key, data),
+        'SHA-512' || 'SHA512' => MiniAppCrypto.hmacSha512(key, data),
+        _ => throw ArgumentError('Unsupported HMAC hash: $hash'),
+      };
+    }
+
+    Uint8List extractKeyBytes(Object? keyObj) {
+      if (keyObj is Map && keyObj['__gb_crypto_key__'] is Uint8List) {
+        return keyObj['__gb_crypto_key__'] as Uint8List;
+      }
+      return _coerceBytes(keyObj);
+    }
+
+    Map<String, Object?> makeCryptoKey(
+      Uint8List rawBytes, {
+      required Map<String, Object?> algorithm,
+      bool extractable = true,
+      List<String> usages = const <String>[],
+    }) {
+      return <String, Object?>{
+        '__gb_crypto_key__': Uint8List.fromList(rawBytes),
+        'type': 'secret',
+        'extractable': extractable,
+        'algorithm': algorithm,
+        'usages': usages,
+      };
+    }
+
+    final subtleObj = <String, Object?>{
+      'digest': ScriptingHostFunction.async((args) async {
+        final name = algoName(args.isNotEmpty ? args[0] : 'SHA-256');
+        final data = _coerceBytes(args.length > 1 ? args[1] : null);
+        return ScriptingEngine.createJsUint8Array(digestByName(name, data));
+      }),
+      'importKey': ScriptingHostFunction.async((args) async {
+        final format = (args.isNotEmpty ? args[0]?.toString() ?? 'raw' : 'raw').toLowerCase();
+        if (format != 'raw') {
+          throw ArgumentError('Only "raw" key import format is supported (got $format)');
+        }
+        final keyBytes = _coerceBytes(args.length > 1 ? args[1] : null);
+        final rawAlg = args.length > 2 ? args[2] : const <String, Object?>{};
+        final algMap = rawAlg is Map
+            ? Map<String, Object?>.from(rawAlg)
+            : <String, Object?>{'name': rawAlg?.toString() ?? 'AES-GCM'};
+        final extractable = args.length > 3 ? args[3] == true : true;
+        final usages = args.length > 4 && args[4] is List
+            ? <String>[for (final u in args[4] as List) u.toString()]
+            : const <String>[];
+        return makeCryptoKey(keyBytes, algorithm: algMap, extractable: extractable, usages: usages);
+      }),
+      'exportKey': ScriptingHostFunction.async((args) async {
+        final format = (args.isNotEmpty ? args[0]?.toString() ?? 'raw' : 'raw').toLowerCase();
+        if (format != 'raw') {
+          throw ArgumentError('Only "raw" key export format is supported (got $format)');
+        }
+        final key = args.length > 1 ? args[1] : null;
+        if (key is Map && key['extractable'] == false) {
+          throw StateError('CryptoKey is not extractable');
+        }
+        return ScriptingEngine.createJsUint8Array(extractKeyBytes(key));
+      }),
+      'generateKey': ScriptingHostFunction.async((args) async {
+        final rawAlg = args.isNotEmpty ? args[0] : const <String, Object?>{'name': 'AES-GCM', 'length': 256};
+        final algMap = rawAlg is Map
+            ? Map<String, Object?>.from(rawAlg)
+            : <String, Object?>{'name': rawAlg?.toString() ?? 'AES-GCM'};
+        final name = algoName(algMap);
+        final bitLen = (algMap['length'] as num?)?.toInt() ??
+            (name == 'HMAC' ? 256 : 256);
+        final byteLen = (bitLen ~/ 8).clamp(16, 64);
+        final extractable = args.length > 1 ? args[1] == true : true;
+        final usages = args.length > 2 && args[2] is List
+            ? <String>[for (final u in args[2] as List) u.toString()]
+            : const <String>[];
+        return makeCryptoKey(
+          MiniAppCrypto.randomBytes(byteLen),
+          algorithm: algMap,
+          extractable: extractable,
+          usages: usages,
+        );
+      }),
+      'deriveBits': ScriptingHostFunction.async((args) async {
+        final alg = args.isNotEmpty && args[0] is Map ? args[0] as Map : const <Object?, Object?>{};
+        final baseKey = extractKeyBytes(args.length > 1 ? args[1] : null);
+        final bitLen = args.length > 2 && args[2] is num ? (args[2] as num).toInt() : 256;
+        final salt = _coerceBytes(alg['salt']);
+        final iterations = (alg['iterations'] as num?)?.toInt() ?? 100000;
+        final hash = hashNameFromAlg(alg);
+        final derived = MiniAppCrypto.pbkdf2(
+          baseKey,
+          salt,
+          iterations: iterations,
+          keyLength: (bitLen ~/ 8).clamp(1, 256),
+          hash: hash,
+        );
+        return ScriptingEngine.createJsUint8Array(derived);
+      }),
+      'deriveKey': ScriptingHostFunction.async((args) async {
+        final alg = args.isNotEmpty && args[0] is Map ? args[0] as Map : const <Object?, Object?>{};
+        final baseKey = extractKeyBytes(args.length > 1 ? args[1] : null);
+        final derivedAlg = args.length > 2 && args[2] is Map
+            ? Map<String, Object?>.from(args[2] as Map)
+            : <String, Object?>{'name': 'AES-GCM', 'length': 256};
+        final bitLen = (derivedAlg['length'] as num?)?.toInt() ?? 256;
+        final salt = _coerceBytes(alg['salt']);
+        final iterations = (alg['iterations'] as num?)?.toInt() ?? 100000;
+        final hash = hashNameFromAlg(alg);
+        final derived = MiniAppCrypto.pbkdf2(
+          baseKey,
+          salt,
+          iterations: iterations,
+          keyLength: (bitLen ~/ 8).clamp(16, 64),
+          hash: hash,
+        );
+        final extractable = args.length > 3 ? args[3] == true : true;
+        final usages = args.length > 4 && args[4] is List
+            ? <String>[for (final u in args[4] as List) u.toString()]
+            : const <String>[];
+        return makeCryptoKey(derived, algorithm: derivedAlg, extractable: extractable, usages: usages);
+      }),
+      'sign': ScriptingHostFunction.async((args) async {
+        final alg = args.isNotEmpty ? args[0] : const <String, Object?>{'name': 'HMAC'};
+        final keyObj = args.length > 1 ? args[1] : null;
+        final data = _coerceBytes(args.length > 2 ? args[2] : null);
+        final keyBytes = extractKeyBytes(keyObj);
+        final keyAlg = keyObj is Map ? keyObj['algorithm'] : null;
+        final hash = (alg is Map && alg['hash'] != null)
+            ? algoName(alg['hash'])
+            : hashNameFromAlg(keyAlg);
+        return ScriptingEngine.createJsUint8Array(hmacByName(hash, keyBytes, data));
+      }),
+      'verify': ScriptingHostFunction.async((args) async {
+        final alg = args.isNotEmpty ? args[0] : const <String, Object?>{'name': 'HMAC'};
+        final keyObj = args.length > 1 ? args[1] : null;
+        final sig = _coerceBytes(args.length > 2 ? args[2] : null);
+        final data = _coerceBytes(args.length > 3 ? args[3] : null);
+        final keyBytes = extractKeyBytes(keyObj);
+        final keyAlg = keyObj is Map ? keyObj['algorithm'] : null;
+        final hash = (alg is Map && alg['hash'] != null)
+            ? algoName(alg['hash'])
+            : hashNameFromAlg(keyAlg);
+        final expected = hmacByName(hash, keyBytes, data);
+        return MiniAppCrypto.constantTimeEquals(sig, expected);
+      }),
+      'encrypt': ScriptingHostFunction.async((args) async {
+        final alg = args.isNotEmpty && args[0] is Map ? args[0] as Map : const <Object?, Object?>{};
+        final name = algoName(alg);
+        final keyBytes = extractKeyBytes(args.length > 1 ? args[1] : null);
+        final data = _coerceBytes(args.length > 2 ? args[2] : null);
+        final iv = _coerceBytes(alg['iv']);
+        if (name == 'AES-CBC') {
+          return ScriptingEngine.createJsUint8Array(MiniAppCrypto.aesCbcEncrypt(data, keyBytes, iv));
+        }
+        if (name == 'AES-GCM') {
+          final aad = alg['additionalData'] != null ? _coerceBytes(alg['additionalData']) : null;
+          final tagBits = (alg['tagLength'] as num?)?.toInt() ?? 128;
+          return ScriptingEngine.createJsUint8Array(
+            MiniAppCrypto.aesGcmEncrypt(data, keyBytes, iv, aad: aad, tagLength: tagBits ~/ 8),
+          );
+        }
+        throw ArgumentError('Unsupported SubtleCrypto encrypt algorithm: $name');
+      }),
+      'decrypt': ScriptingHostFunction.async((args) async {
+        final alg = args.isNotEmpty && args[0] is Map ? args[0] as Map : const <Object?, Object?>{};
+        final name = algoName(alg);
+        final keyBytes = extractKeyBytes(args.length > 1 ? args[1] : null);
+        final data = _coerceBytes(args.length > 2 ? args[2] : null);
+        final iv = _coerceBytes(alg['iv']);
+        if (name == 'AES-CBC') {
+          return ScriptingEngine.createJsUint8Array(MiniAppCrypto.aesCbcDecrypt(data, keyBytes, iv));
+        }
+        if (name == 'AES-GCM') {
+          final aad = alg['additionalData'] != null ? _coerceBytes(alg['additionalData']) : null;
+          final tagBits = (alg['tagLength'] as num?)?.toInt() ?? 128;
+          return ScriptingEngine.createJsUint8Array(
+            MiniAppCrypto.aesGcmDecrypt(data, keyBytes, iv, aad: aad, tagLength: tagBits ~/ 8),
+          );
+        }
+        throw ArgumentError('Unsupported SubtleCrypto decrypt algorithm: $name');
+      }),
+    };
+
     return <String, Object?>{
+      'sha1': ScriptingHostFunction.sync((args) {
+        final bytes = _coerceBytes(args.isNotEmpty ? args[0] : '');
+        return _bytesToHex(MiniAppCrypto.sha1(bytes));
+      }),
       'sha256': ScriptingHostFunction.sync((args) {
         final bytes = _coerceBytes(args.isNotEmpty ? args[0] : '');
         return _bytesToHex(MiniAppCrypto.sha256(bytes));
+      }),
+      'sha512': ScriptingHostFunction.sync((args) {
+        final bytes = _coerceBytes(args.isNotEmpty ? args[0] : '');
+        return _bytesToHex(MiniAppCrypto.sha512(bytes));
+      }),
+      'hmacSha1': ScriptingHostFunction.sync((args) {
+        final key = _coerceBytes(args.isNotEmpty ? args[0] : '');
+        final msg = _coerceBytes(args.length > 1 ? args[1] : '');
+        return _bytesToHex(MiniAppCrypto.hmacSha1(key, msg));
       }),
       'hmacSha256': ScriptingHostFunction.sync((args) {
         final key = _coerceBytes(args.isNotEmpty ? args[0] : '');
         final msg = _coerceBytes(args.length > 1 ? args[1] : '');
         return _bytesToHex(MiniAppCrypto.hmacSha256(key, msg));
+      }),
+      'hmacSha512': ScriptingHostFunction.sync((args) {
+        final key = _coerceBytes(args.isNotEmpty ? args[0] : '');
+        final msg = _coerceBytes(args.length > 1 ? args[1] : '');
+        return _bytesToHex(MiniAppCrypto.hmacSha512(key, msg));
       }),
       'md5': ScriptingHostFunction.sync((args) {
         final bytes = _coerceBytes(args.isNotEmpty ? args[0] : '');
@@ -2045,8 +2520,161 @@ class MiniAppHostBridge {
       'randomUUID': ScriptingHostFunction.sync((_) => MiniAppCrypto.randomUuidV4()),
       'randomBytes': ScriptingHostFunction.sync((args) {
         final len = ((args.isNotEmpty ? args[0] as num? : 16)?.toInt() ?? 16).clamp(1, 4096);
-        final rng = math.Random.secure();
-        return List<int>.generate(len, (_) => rng.nextInt(256));
+        return MiniAppCrypto.randomBytes(len).toList();
+      }),
+      'getRandomValues': ScriptingHostFunction.sync((args) {
+        if (args.isEmpty) return ScriptingEngine.createJsUint8Array(MiniAppCrypto.randomBytes(16));
+        final target = args[0];
+        if (target is Map && target['__gb_uint8__'] is List<int>) {
+          final buf = target['__gb_uint8__'] as List<int>;
+          final rand = MiniAppCrypto.randomBytes(buf.length);
+          for (var i = 0; i < buf.length; i++) {
+            buf[i] = rand[i];
+          }
+          return target;
+        }
+        if (target is List) {
+          final rand = MiniAppCrypto.randomBytes(target.length);
+          for (var i = 0; i < target.length; i++) {
+            target[i] = rand[i];
+          }
+          return target;
+        }
+        return ScriptingEngine.createJsUint8Array(MiniAppCrypto.randomBytes(16));
+      }),
+      'pbkdf2': ScriptingHostFunction.sync((args) {
+        final password = _coerceBytes(args.isNotEmpty ? args[0] : '');
+        final salt = _coerceBytes(args.length > 1 ? args[1] : '');
+        final iterations = (args.length > 2 && args[2] is num) ? (args[2] as num).toInt() : 100000;
+        final keyLength = (args.length > 3 && args[3] is num) ? (args[3] as num).toInt() : 32;
+        final hash = (args.length > 4 && args[4] is String) ? args[4] as String : 'SHA-256';
+        return _bytesToHex(
+          MiniAppCrypto.pbkdf2(password, salt, iterations: iterations, keyLength: keyLength, hash: hash),
+        );
+      }),
+      'pbkdf2Bytes': ScriptingHostFunction.sync((args) {
+        final password = _coerceBytes(args.isNotEmpty ? args[0] : '');
+        final salt = _coerceBytes(args.length > 1 ? args[1] : '');
+        final iterations = (args.length > 2 && args[2] is num) ? (args[2] as num).toInt() : 100000;
+        final keyLength = (args.length > 3 && args[3] is num) ? (args[3] as num).toInt() : 32;
+        final hash = (args.length > 4 && args[4] is String) ? args[4] as String : 'SHA-256';
+        return MiniAppCrypto.pbkdf2(password, salt, iterations: iterations, keyLength: keyLength, hash: hash).toList();
+      }),
+      'aesCbcEncrypt': ScriptingHostFunction.sync((args) {
+        final plaintext = _coerceBytes(args.isNotEmpty ? args[0] : '');
+        final key = _coerceBytes(args.length > 1 ? args[1] : '');
+        final iv = args.length > 2 && args[2] != null
+            ? _coerceBytes(args[2])
+            : MiniAppCrypto.randomBytes(16);
+        final ct = MiniAppCrypto.aesCbcEncrypt(plaintext, key, iv);
+        return <String, Object?>{
+          'ciphertext': ct.toList(),
+          'base64': base64Encode(ct),
+          'hex': _bytesToHex(ct),
+          'iv': iv.toList(),
+          'ivBase64': base64Encode(iv),
+          'data': _makeDataObject(ct),
+        };
+      }),
+      'aesCbcDecrypt': ScriptingHostFunction.sync((args) {
+        final ctRaw = args.isNotEmpty ? args[0] : '';
+        final ct = ctRaw is String ? base64Decode(ctRaw.trim()) : _coerceBytes(ctRaw);
+        final key = _coerceBytes(args.length > 1 ? args[1] : '');
+        final ivRaw = args.length > 2 ? args[2] : '';
+        final iv = ivRaw is String && ivRaw.length != 16 ? base64Decode(ivRaw.trim()) : _coerceBytes(ivRaw);
+        final pt = MiniAppCrypto.aesCbcDecrypt(ct, key, iv);
+        return <String, Object?>{
+          'plaintext': utf8.decode(pt, allowMalformed: true),
+          'text': utf8.decode(pt, allowMalformed: true),
+          'bytes': pt.toList(),
+          'data': _makeDataObject(pt),
+        };
+      }),
+      'aesGcmEncrypt': ScriptingHostFunction.sync((args) {
+        final plaintext = _coerceBytes(args.isNotEmpty ? args[0] : '');
+        final key = _coerceBytes(args.length > 1 ? args[1] : '');
+        final iv = args.length > 2 && args[2] != null
+            ? _coerceBytes(args[2])
+            : MiniAppCrypto.randomBytes(12);
+        final aad = args.length > 3 && args[3] != null ? _coerceBytes(args[3]) : null;
+        final combined = MiniAppCrypto.aesGcmEncrypt(plaintext, key, iv, aad: aad);
+        final ctOnly = combined.sublist(0, combined.length - 16);
+        final tag = combined.sublist(combined.length - 16);
+        return <String, Object?>{
+          'ciphertext': ctOnly.toList(),
+          'tag': tag.toList(),
+          'combined': combined.toList(),
+          'base64': base64Encode(combined),
+          'hex': _bytesToHex(combined),
+          'iv': iv.toList(),
+          'ivBase64': base64Encode(iv),
+          'data': _makeDataObject(combined),
+        };
+      }),
+      'aesGcmDecrypt': ScriptingHostFunction.sync((args) {
+        final ctRaw = args.isNotEmpty ? args[0] : '';
+        final combined = ctRaw is String ? base64Decode(ctRaw.trim()) : _coerceBytes(ctRaw);
+        final key = _coerceBytes(args.length > 1 ? args[1] : '');
+        final ivRaw = args.length > 2 ? args[2] : '';
+        final iv = ivRaw is String && ivRaw.length != 12 ? base64Decode(ivRaw.trim()) : _coerceBytes(ivRaw);
+        final aad = args.length > 3 && args[3] != null ? _coerceBytes(args[3]) : null;
+        final pt = MiniAppCrypto.aesGcmDecrypt(combined, key, iv, aad: aad);
+        return <String, Object?>{
+          'plaintext': utf8.decode(pt, allowMalformed: true),
+          'text': utf8.decode(pt, allowMalformed: true),
+          'bytes': pt.toList(),
+          'data': _makeDataObject(pt),
+        };
+      }),
+      'subtle': subtleObj,
+    };
+  }
+
+  Map<String, Object?> _buildDomParserApi() {
+    Object? parseFromString(List<Object?> args) {
+      final markup = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+      final mime = args.length > 1 ? args[1]?.toString().toLowerCase() ?? 'text/html' : 'text/html';
+      final isXml = mime.contains('xml') && !mime.contains('xhtml');
+      final doc = _MiniAppXmlDomParser.parse(markup, isXml: isXml);
+      return doc.toDocumentJsObject();
+    }
+
+    return <String, Object?>{
+      'parseFromString': ScriptingHostFunction.sync(parseFromString),
+      '__ctor__': ScriptingHostFunction.sync((_) => <String, Object?>{
+            'parseFromString': ScriptingHostFunction.sync(parseFromString),
+          }),
+    };
+  }
+
+  Map<String, Object?> _buildXmlParserApi() {
+    Object? parseDoc(List<Object?> args) {
+      final xml = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+      return _MiniAppXmlDomParser.parse(xml, isXml: true).toDocumentJsObject();
+    }
+
+    Object? toJson(List<Object?> args) {
+      final xml = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+      return _MiniAppXmlDomParser.parse(xml, isXml: true).toPlainJson();
+    }
+
+    return <String, Object?>{
+      'parse': ScriptingHostFunction.sync(parseDoc),
+      'parseFromString': ScriptingHostFunction.sync(parseDoc),
+      'toJSON': ScriptingHostFunction.sync(toJson),
+      '__ctor__': ScriptingHostFunction.sync((args) {
+        final initialXml = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+        return <String, Object?>{
+          'parse': ScriptingHostFunction.sync((pArgs) {
+            final xml = pArgs.isNotEmpty ? pArgs[0]?.toString() ?? '' : initialXml;
+            return _MiniAppXmlDomParser.parse(xml, isXml: true).toDocumentJsObject();
+          }),
+          'parseFromString': ScriptingHostFunction.sync(parseDoc),
+          'toJSON': ScriptingHostFunction.sync((pArgs) {
+            final xml = pArgs.isNotEmpty ? pArgs[0]?.toString() ?? '' : initialXml;
+            return _MiniAppXmlDomParser.parse(xml, isXml: true).toPlainJson();
+          }),
+        };
       }),
     };
   }
@@ -2842,19 +3470,152 @@ class MiniAppHostBridge {
     };
   }
 
+  _MiniAppSqlEngine _getSqlEngine([String dbName = 'default']) {
+    final clean = dbName.trim().isEmpty ? 'default' : dbName.trim();
+    return _sqlEngines.putIfAbsent(clean, () {
+      final safeName = clean.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+      final dbPath = _joinPaths([sandbox.documentsPath, '_db', '$safeName.sqlite.json']);
+      final engine = _MiniAppSqlEngine(
+        name: clean,
+        loadPersisted: () {
+          try {
+            if (sandbox.existsSync(dbPath)) {
+              final raw = sandbox.readAsStringSync(dbPath);
+              if (raw.trim().isNotEmpty) {
+                final decoded = jsonDecode(raw);
+                if (decoded is Map<String, dynamic>) return decoded;
+              }
+            }
+          } catch (_) {}
+          final store = _ensureDbStore();
+          final kvState = store['__sql_$safeName'];
+          if (kvState is Map) {
+            return Map<String, dynamic>.from(kvState);
+          }
+          return null;
+        },
+        savePersisted: (snapshot) {
+          final store = _ensureDbStore();
+          store['__sql_$safeName'] = snapshot;
+          _scheduleKvPersist();
+          try {
+            sandbox.writeAsStringSync(dbPath, jsonEncode(snapshot));
+          } catch (_) {}
+        },
+      );
+      return engine;
+    });
+  }
+
+  Map<String, Object?> _buildSqlConnectionHandle(String name) {
+    final sql = _getSqlEngine(name);
+    final tableHandle = _buildDatabaseTableHandle(name);
+
+    List<Object?> extractParams(List<Object?> args, int startIdx) {
+      if (args.length <= startIdx) return const <Object?>[];
+      if (args.length == startIdx + 1 && args[startIdx] is List) {
+        return List<Object?>.from(args[startIdx] as List);
+      }
+      return args.sublist(startIdx);
+    }
+
+    Object? execSql(List<Object?> args) {
+      if (!_isSyncPermitted(GbMiniAppPermission.storage)) {
+        throw StateError('权限被拒绝：本地键值存储 (storage)');
+      }
+      final statement = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+      final params = extractParams(args, 1);
+      return sql.execute(statement, params);
+    }
+
+    List<Object?> querySql(List<Object?> args) {
+      if (!_isSyncPermitted(GbMiniAppPermission.storage)) return const <Object?>[];
+      final statement = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+      final params = extractParams(args, 1);
+      return sql.query(statement, params);
+    }
+
+    late final Map<String, Object?> handle;
+    handle = <String, Object?>{
+      ...tableHandle,
+      'execute': ScriptingHostFunction.sync(execSql),
+      'exec': ScriptingHostFunction.sync(execSql),
+      'run': ScriptingHostFunction.sync(execSql),
+      'query': ScriptingHostFunction.sync((args) {
+        if (args.isEmpty) return const <Object?>[];
+        final first = args[0]?.toString().trim() ?? '';
+        if (_MiniAppSqlEngine.looksLikeSql(first)) {
+          return querySql(args);
+        }
+        return (tableHandle['find'] as ScriptingCallable).callSync(args);
+      }),
+      'get': ScriptingHostFunction.sync((args) {
+        final rows = querySql(args);
+        return rows.isNotEmpty ? rows.first : null;
+      }),
+      'queryOne': ScriptingHostFunction.sync((args) {
+        final rows = querySql(args);
+        return rows.isNotEmpty ? rows.first : null;
+      }),
+      'all': ScriptingHostFunction.sync((args) {
+        if (args.isNotEmpty && args[0] is String && _MiniAppSqlEngine.looksLikeSql(args[0] as String)) {
+          return querySql(args);
+        }
+        return (tableHandle['all'] as ScriptingCallable).callSync(const []);
+      }),
+      'transaction': ScriptingHostFunction.async((args) async {
+        if (!_isSyncPermitted(GbMiniAppPermission.storage)) {
+          throw StateError('权限被拒绝：本地键值存储 (storage)');
+        }
+        final fn = args.isNotEmpty && args[0] is ScriptingCallable
+            ? args[0] as ScriptingCallable
+            : null;
+        if (fn == null) return null;
+        final snapshot = sql.createSnapshot();
+        try {
+          final res = await fn.callAsync([handle]);
+          final resolved = res is ScriptingPromise ? await res.future : res;
+          sql.persist();
+          return resolved;
+        } catch (err) {
+          sql.restoreSnapshot(snapshot);
+          rethrow;
+        }
+      }),
+      'tables': ScriptingHostFunction.sync((_) {
+        final set = <String>{..._ensureDbStore().keys.where((k) => !k.startsWith('__sql_')), ...sql.tableNames};
+        return set.toList();
+      }),
+      'close': ScriptingHostFunction.sync((_) {
+        sql.persist();
+        return true;
+      }),
+    };
+    return handle;
+  }
+
   Map<String, Object?> _buildDatabaseApi() {
+    final defaultConn = _buildSqlConnectionHandle('default');
     return <String, Object?>{
       'open': ScriptingHostFunction.sync((args) {
         final name = (args.isNotEmpty ? args[0]?.toString().trim() ?? '' : '');
-        return _buildDatabaseTableHandle(name.isNotEmpty ? name : 'default');
+        return _buildSqlConnectionHandle(name.isNotEmpty ? name : 'default');
       }),
-      'tables': ScriptingHostFunction.sync((_) => _ensureDbStore().keys.toList()),
+      'tables': ScriptingHostFunction.sync((_) {
+        final sql = _getSqlEngine('default');
+        final set = <String>{
+          ..._ensureDbStore().keys.where((k) => !k.startsWith('__sql_')),
+          ...sql.tableNames,
+        };
+        return set.toList();
+      }),
       'drop': ScriptingHostFunction.sync((args) {
         final name = args.isNotEmpty ? args[0]?.toString().trim() ?? '' : '';
         if (name.isEmpty) return false;
-        final removed = _ensureDbStore().remove(name) != null;
-        if (removed) _scheduleKvPersist();
-        return removed;
+        final removedKv = _ensureDbStore().remove(name) != null;
+        final removedSql = _getSqlEngine('default').dropTableIfExists(name);
+        if (removedKv) _scheduleKvPersist();
+        return removedKv || removedSql;
       }),
       'insert': ScriptingHostFunction.sync((args) {
         if (args.length < 2) return null;
@@ -2863,9 +3624,30 @@ class MiniAppHostBridge {
       }),
       'query': ScriptingHostFunction.sync((args) {
         if (args.isEmpty) return const <Object?>[];
-        final h = _buildDatabaseTableHandle(args[0]?.toString() ?? 'default');
+        final first = args[0]?.toString().trim() ?? '';
+        if (_MiniAppSqlEngine.looksLikeSql(first)) {
+          return (defaultConn['query'] as ScriptingCallable).callSync(args);
+        }
+        final h = _buildDatabaseTableHandle(first.isNotEmpty ? first : 'default');
         return (h['find'] as ScriptingCallable).callSync(args.length > 1 ? [args[1]] : const []);
       }),
+      'execute': defaultConn['execute'],
+      'exec': defaultConn['exec'],
+      'run': defaultConn['run'],
+      'get': defaultConn['get'],
+      'queryOne': defaultConn['queryOne'],
+      'all': ScriptingHostFunction.sync((args) {
+        if (args.isNotEmpty && args[0] is String && _MiniAppSqlEngine.looksLikeSql(args[0] as String)) {
+          return (defaultConn['query'] as ScriptingCallable).callSync(args);
+        }
+        if (args.isNotEmpty) {
+          final h = _buildDatabaseTableHandle(args[0]?.toString() ?? 'default');
+          return (h['all'] as ScriptingCallable).callSync(const []);
+        }
+        return const <Object?>[];
+      }),
+      'transaction': defaultConn['transaction'],
+      'close': defaultConn['close'],
     };
   }
 
@@ -3317,12 +4099,95 @@ class MiniAppHostBridge {
   Map<String, Object?> _buildAssistantApi(Map<String, Object?> grassbagObj) {
     final ai = grassbagObj['ai'] as Map<String, Object?>;
     final sendToChat = ai['sendToChat'] as ScriptingCallable?;
+    final aiAsk = ai['ask'] as ScriptingCallable?;
+    final aiAskJson = ai['askJson'] as ScriptingCallable?;
+    final aiStream = ai['stream'] as ScriptingCallable?;
+    final aiSummarize = ai['summarize'] as ScriptingCallable?;
+    final translationApi = _buildTranslationApi();
+
     return <String, Object?>{
-      'isAvailable': true,
+      'isAvailable': aiResponder != null ||
+          readAppState?.call()?.connectionPhase == ConnectionPhase.connected ||
+          sendToChat != null,
       'ask': ai['sendToChat'],
       'send': ai['sendToChat'],
+      'chat': ScriptingHostFunction.async((args) async {
+        final prompt = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+        if (prompt.trim().isEmpty) return '';
+        if (aiAsk == null) {
+          throw StateError('GrassBag AI 服务不可用');
+        }
+        return aiAsk.callAsync(args);
+      }),
+      'complete': ScriptingHostFunction.async((args) async {
+        final prompt = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+        if (prompt.trim().isEmpty) return '';
+        if (aiAsk == null) {
+          throw StateError('GrassBag AI 服务不可用');
+        }
+        return aiAsk.callAsync(args);
+      }),
+      'summarize': ScriptingHostFunction.async((args) async {
+        if (aiSummarize == null) {
+          throw StateError('GrassBag AI 摘要服务不可用');
+        }
+        return aiSummarize.callAsync(args);
+      }),
+      'translate': translationApi['translate'],
       'activeModel': ai['activeModel'],
       'listModels': ai['listModels'],
+      'registerTool': ScriptingHostFunction.sync((args) {
+        if (args.isEmpty) return false;
+        String name = '';
+        Map<String, Object?> spec = <String, Object?>{};
+        ScriptingCallable? handler;
+        if (args[0] is Map) {
+          final cfg = Map<String, Object?>.from(args[0] as Map);
+          name = (cfg['name'] ?? cfg['id'] ?? '').toString().trim();
+          spec = cfg;
+          if (cfg['execute'] is ScriptingCallable) {
+            handler = cfg['execute'] as ScriptingCallable;
+          } else if (cfg['handler'] is ScriptingCallable) {
+            handler = cfg['handler'] as ScriptingCallable;
+          } else if (args.length > 1 && args[1] is ScriptingCallable) {
+            handler = args[1] as ScriptingCallable;
+          }
+        } else {
+          name = args[0]?.toString().trim() ?? '';
+          if (args.length > 1 && args[1] is ScriptingCallable) {
+            handler = args[1] as ScriptingCallable;
+            spec = <String, Object?>{'name': name};
+          } else if (args.length > 2 && args[1] is Map && args[2] is ScriptingCallable) {
+            spec = Map<String, Object?>.from(args[1] as Map)..['name'] = name;
+            handler = args[2] as ScriptingCallable;
+          }
+        }
+        if (name.isEmpty || handler == null) return false;
+        _assistantTools[name] = (spec: spec, handler: handler);
+        return true;
+      }),
+      'unregisterTool': ScriptingHostFunction.sync((args) {
+        final name = args.isNotEmpty ? args[0]?.toString().trim() ?? '' : '';
+        return _assistantTools.remove(name) != null;
+      }),
+      'listTools': ScriptingHostFunction.sync((_) => <Object?>[
+            for (final e in _assistantTools.entries)
+              <String, Object?>{
+                'name': e.key,
+                'description': e.value.spec['description']?.toString() ?? '',
+                'requiresApproval': e.value.spec['requiresApproval'] == true,
+              },
+          ]),
+      'invokeTool': ScriptingHostFunction.async((args) async {
+        final name = args.isNotEmpty ? args[0]?.toString().trim() ?? '' : '';
+        final entry = _assistantTools[name];
+        if (entry == null) {
+          throw StateError('未找到已注册的 Assistant 工具：$name');
+        }
+        final callArgs = args.length > 1 ? args.sublist(1) : const <Object?>[];
+        final res = await entry.handler.callAsync(callArgs);
+        return res is ScriptingPromise ? await res.future : res;
+      }),
       'startConversation': ScriptingHostFunction.async((args) async {
         final opts = args.isNotEmpty && args[0] is Map ? args[0] as Map : const <Object?, Object?>{};
         final msg = (opts['message'] ?? opts['prompt'] ?? (args.isNotEmpty && args[0] is String ? args[0] : '')).toString();
@@ -3335,27 +4200,31 @@ class MiniAppHostBridge {
       'requestStructuredData': ScriptingHostFunction.async((args) async {
         final prompt = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
         final opts = args.length > 1 && args[1] is Map ? args[1] as Map : const <Object?, Object?>{};
-        final askJson = ai['askJson'] as ScriptingCallable?;
-        if (prompt.isNotEmpty && askJson != null) {
-          return askJson.callAsync([prompt, opts]);
+        if (prompt.trim().isEmpty) {
+          throw ArgumentError('requestStructuredData requires a non-empty prompt');
         }
-        return <String, Object?>{'ok': true, 'prompt': prompt};
+        if (aiAskJson == null) {
+          throw StateError('GrassBag AI 结构化数据服务不可用');
+        }
+        return aiAskJson.callAsync([prompt, opts]);
       }),
       'requestStreaming': ScriptingHostFunction.async((args) async {
         final prompt = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
         final onChunk = args.length > 1 && args[1] is ScriptingCallable
             ? args[1] as ScriptingCallable
             : null;
-        final streamFn = ai['stream'] as ScriptingCallable?;
-        if (prompt.isNotEmpty && streamFn != null) {
-          final full = await streamFn.callAsync([prompt, onChunk]);
+        if (prompt.trim().isEmpty) {
           return <Object?>[
-            <String, Object?>{'type': 'text', 'content': full?.toString() ?? ''},
+            <String, Object?>{'type': 'text', 'content': ''},
             <String, Object?>{'type': 'done'},
           ];
         }
+        if (aiStream == null) {
+          throw StateError('GrassBag AI 流式服务不可用');
+        }
+        final full = await aiStream.callAsync([prompt, onChunk]);
         return <Object?>[
-          <String, Object?>{'type': 'text', 'content': ''},
+          <String, Object?>{'type': 'text', 'content': full?.toString() ?? ''},
           <String, Object?>{'type': 'done'},
         ];
       }),
@@ -3447,6 +4316,52 @@ class MiniAppHostBridge {
   }
 
   Map<String, Object?> _buildWebViewControllerApi(ScriptingEngine engine) {
+    List<Map<String, Object?>> parseCookieHeader(String header, String targetUrl) {
+      final host = Uri.tryParse(targetUrl)?.host ?? '';
+      final out = <Map<String, Object?>>[];
+      for (final part in header.split(';')) {
+        final trimmed = part.trim();
+        if (trimmed.isEmpty) continue;
+        final eq = trimmed.indexOf('=');
+        if (eq <= 0) continue;
+        final name = trimmed.substring(0, eq).trim();
+        final value = trimmed.substring(eq + 1).trim();
+        if (name.isEmpty) continue;
+        out.add(<String, Object?>{
+          'name': name,
+          'value': value,
+          if (host.isNotEmpty) 'domain': host,
+          'path': '/',
+        });
+      }
+      return out;
+    }
+
+    String buildCookieHeader(Map<String, Object?> cookie) {
+      final name = cookie['name']?.toString().trim() ?? '';
+      final value = cookie['value']?.toString() ?? '';
+      if (name.isEmpty) return '';
+      final parts = <String>['$name=$value'];
+      final path = cookie['path']?.toString().trim() ?? '';
+      if (path.isNotEmpty) parts.add('Path=$path');
+      final domain = cookie['domain']?.toString().trim() ?? '';
+      if (domain.isNotEmpty) parts.add('Domain=$domain');
+      if (cookie['secure'] == true) parts.add('Secure');
+      if (cookie['httpOnly'] == true) parts.add('HttpOnly');
+      return parts.join('; ');
+    }
+
+    String resolveCookieUrl(GbScriptingWebViewSession session, {String? explicitUrl, String? domain}) {
+      if (explicitUrl != null && explicitUrl.trim().isNotEmpty) return explicitUrl.trim();
+      if (session.url != null && session.url!.trim().isNotEmpty) return session.url!.trim();
+      if (session.baseUrl != null && session.baseUrl!.trim().isNotEmpty) return session.baseUrl!.trim();
+      if (domain != null && domain.trim().isNotEmpty) {
+        final cleanDom = domain.trim().replaceFirst(RegExp(r'^\.+'), '');
+        if (cleanDom.isNotEmpty) return 'https://$cleanDom/';
+      }
+      return '';
+    }
+
     return <String, Object?>{
       '__ctor__': ScriptingHostFunction.sync((args) {
         final opts = args.isNotEmpty && args[0] is Map
@@ -3467,7 +4382,124 @@ class MiniAppHostBridge {
           },
         );
         _webViewSessions.add(session);
-        return session.toJsObject();
+        final jsObj = session.toJsObject();
+
+        jsObj['getCookies'] = ScriptingHostFunction.async((cArgs) async {
+          final rawTarget = cArgs.firstOrNull?.toString().trim() ?? '';
+          final targetUrl = resolveCookieUrl(session, explicitUrl: rawTarget);
+          final merged = <String, Map<String, Object?>>{};
+          final targetLower = rawTarget.toLowerCase();
+          for (final c in session.cookies) {
+            final dom = (c['domain']?.toString() ?? '').toLowerCase();
+            if (targetLower.isEmpty || dom.isEmpty || targetLower.contains(dom)) {
+              final key = '${c['name'] ?? ''}@@$dom';
+              merged[key] = Map<String, Object?>.from(c);
+            }
+          }
+          if (GrassBagNativeBridge.instance.hasNativeChannel && targetUrl.isNotEmpty) {
+            final nativeHeader = await GrassBagNativeBridge.instance.getWebViewCookies(targetUrl);
+            if (nativeHeader != null && nativeHeader.isNotEmpty) {
+              for (final nc in parseCookieHeader(nativeHeader, targetUrl)) {
+                final dom = (nc['domain']?.toString() ?? '').toLowerCase();
+                final key = '${nc['name'] ?? ''}@@$dom';
+                merged[key] = nc;
+              }
+            }
+          }
+          return merged.values.toList(growable: false);
+        });
+
+        jsObj['setCookie'] = ScriptingHostFunction.async((cArgs) async {
+          if (cArgs.isEmpty || cArgs[0] is! Map) return false;
+          final next = Map<String, Object?>.from(cArgs[0] as Map);
+          final name = next['name']?.toString().trim() ?? '';
+          if (name.isEmpty) return false;
+          session.cookies.removeWhere((c) => c['name'] == name && c['domain'] == next['domain']);
+          session.cookies.add(next);
+          if (GrassBagNativeBridge.instance.hasNativeChannel) {
+            final explicitUrl = cArgs.length > 1 ? cArgs[1]?.toString() : null;
+            final targetUrl = resolveCookieUrl(
+              session,
+              explicitUrl: explicitUrl,
+              domain: next['domain']?.toString(),
+            );
+            final header = buildCookieHeader(next);
+            if (targetUrl.isNotEmpty && header.isNotEmpty) {
+              await GrassBagNativeBridge.instance.setWebViewCookies(targetUrl, header);
+            }
+          }
+          return true;
+        });
+
+        jsObj['setCookies'] = ScriptingHostFunction.async((cArgs) async {
+          if (cArgs.isEmpty) return false;
+          // Supports: setCookies(url, "a=1; b=2"), setCookies(url, [{name, value}]), setCookies([{name, value}])
+          if (cArgs.length >= 2 && cArgs[0] is String) {
+            final targetUrl = (cArgs[0] as String).trim();
+            final payload = cArgs[1];
+            if (payload is String) {
+              final parsed = parseCookieHeader(payload, targetUrl);
+              for (final c in parsed) {
+                session.cookies.removeWhere((e) => e['name'] == c['name'] && e['domain'] == c['domain']);
+                session.cookies.add(c);
+              }
+              if (GrassBagNativeBridge.instance.hasNativeChannel && targetUrl.isNotEmpty) {
+                return GrassBagNativeBridge.instance.setWebViewCookies(targetUrl, payload);
+              }
+              return parsed.isNotEmpty;
+            }
+            if (payload is List) {
+              var ok = true;
+              final headerParts = <String>[];
+              for (final item in payload) {
+                if (item is Map) {
+                  final next = Map<String, Object?>.from(item);
+                  final name = next['name']?.toString().trim() ?? '';
+                  if (name.isEmpty) continue;
+                  session.cookies.removeWhere((c) => c['name'] == name && c['domain'] == next['domain']);
+                  session.cookies.add(next);
+                  final h = buildCookieHeader(next);
+                  if (h.isNotEmpty) headerParts.add(h);
+                }
+              }
+              if (GrassBagNativeBridge.instance.hasNativeChannel && targetUrl.isNotEmpty && headerParts.isNotEmpty) {
+                ok = await GrassBagNativeBridge.instance.setWebViewCookies(targetUrl, headerParts.join('; '));
+              }
+              return ok;
+            }
+          } else if (cArgs[0] is List) {
+            for (final item in cArgs[0] as List) {
+              if (item is Map) {
+                final next = Map<String, Object?>.from(item);
+                final name = next['name']?.toString().trim() ?? '';
+                if (name.isEmpty) continue;
+                session.cookies.removeWhere((c) => c['name'] == name && c['domain'] == next['domain']);
+                session.cookies.add(next);
+                if (GrassBagNativeBridge.instance.hasNativeChannel) {
+                  final targetUrl = resolveCookieUrl(session, domain: next['domain']?.toString());
+                  final header = buildCookieHeader(next);
+                  if (targetUrl.isNotEmpty && header.isNotEmpty) {
+                    await GrassBagNativeBridge.instance.setWebViewCookies(targetUrl, header);
+                  }
+                }
+              }
+            }
+            return true;
+          }
+          return false;
+        });
+
+        final clearCookiesFn = ScriptingHostFunction.async((_) async {
+          session.cookies.clear();
+          if (GrassBagNativeBridge.instance.hasNativeChannel) {
+            return GrassBagNativeBridge.instance.clearWebViewCookies();
+          }
+          return true;
+        });
+        jsObj['clearCookies'] = clearCookiesFn;
+        jsObj['clearAllCookies'] = clearCookiesFn;
+
+        return jsObj;
       }),
     };
   }
@@ -5751,7 +6783,752 @@ class MiniAppHostBridge {
         }),
       };
 
-  Map<String, Object?> _buildOfficialScriptingExtendedModules(ScriptingEngine engine) {
+  Map<String, Object?> _buildPdfDocumentApi() {
+    Future<Uint8List> resolvePdfBytes(Object? source) async {
+      if (source == null) return Uint8List(0);
+      if (source is Uint8List) return source;
+      if (source is Map) {
+        if (source['__gb_data__'] is Uint8List) return source['__gb_data__'] as Uint8List;
+        if (source['bytes'] != null) return _coerceBytes(source['bytes']);
+        if (source['data'] != null) return _coerceBytes(source['data']);
+        if (source['base64'] is String) {
+          final raw = (source['base64'] as String).trim();
+          final payload = raw.contains(',') ? raw.split(',').last.trim() : raw;
+          try {
+            return base64Decode(payload);
+          } catch (_) {}
+        }
+        if (source['path'] is String) {
+          return resolvePdfBytes(source['path']);
+        }
+        return _coerceBytes(source);
+      }
+      if (source is List) return _coerceBytes(source);
+      if (source is String) {
+        final s = source.trim();
+        if (s.isEmpty) return Uint8List(0);
+        if (s.startsWith('data:') && s.contains(';base64,')) {
+          try {
+            return base64Decode(s.substring(s.indexOf(';base64,') + 8).trim());
+          } catch (_) {
+            return Uint8List(0);
+          }
+        }
+        // Try reading from sandbox file path first
+        try {
+          if (sandbox.existsSync(s)) {
+            return await sandbox.readAsBytes(s);
+          }
+        } catch (_) {}
+        // Try bundled package files
+        final clean = s.replaceAll('\\', '/');
+        for (final entry in package.files.entries) {
+          if (clean == entry.key || clean.endsWith('/${entry.key}')) {
+            final val = entry.value;
+            if (val.startsWith('data:') && val.contains(';base64,')) {
+              try {
+                return base64Decode(val.substring(val.indexOf(';base64,') + 8).trim());
+              } catch (_) {}
+            }
+            return Uint8List.fromList(utf8.encode(val));
+          }
+        }
+        // Fallback: raw base64 PDF payload
+        if (s.length >= 16 && !s.contains('/') && !s.contains('\\')) {
+          try {
+            return base64Decode(s);
+          } catch (_) {}
+        }
+      }
+      return Uint8List(0);
+    }
+
+    Map<String, Object?> createPdfHandle(Object? source) {
+      String? docId;
+      int pageCount = 0;
+      List<Map<String, Object?>> pages = const <Map<String, Object?>>[];
+      String? lastError;
+      final path = source is String ? source : (source is Map ? source['path']?.toString() ?? '' : '');
+
+      late final Map<String, Object?> handle;
+
+      Future<bool> ensureOpened() async {
+        if (docId != null && docId!.isNotEmpty) return true;
+        final bytes = await resolvePdfBytes(source);
+        if (bytes.isEmpty) {
+          lastError = 'PDF 内容为空或文件路径不存在';
+          handle['error'] = lastError;
+          return false;
+        }
+        final opened = await GrassBagNativeBridge.instance.openNativePdf(bytes);
+        if (!opened.ok || opened.docId == null || opened.docId!.isEmpty) {
+          lastError = opened.error ?? '无法打开 PDF 文档';
+          handle['error'] = lastError;
+          handle['isOpen'] = false;
+          return false;
+        }
+        docId = opened.docId;
+        pageCount = opened.pageCount;
+        pages = <Map<String, Object?>>[
+          for (var i = 0; i < opened.pages.length; i++)
+            <String, Object?>{
+              'index': i,
+              'width': opened.pages[i].width,
+              'height': opened.pages[i].height,
+            },
+        ];
+        lastError = null;
+        _openPdfDocIds.add(docId!);
+        handle['docId'] = docId;
+        handle['pageCount'] = pageCount;
+        handle['pages'] = pages;
+        handle['isOpen'] = true;
+        handle['error'] = null;
+        return true;
+      }
+
+      Future<Map<String, Object?>?> renderPageImpl(int pageIndex, {int widthPx = 1080}) async {
+        if (!await ensureOpened() || docId == null) return null;
+        if (pageIndex < 0 || (pageCount > 0 && pageIndex >= pageCount)) return null;
+        final pngBytes = await GrassBagNativeBridge.instance.renderNativePdfPage(
+          docId: docId!,
+          pageIndex: pageIndex,
+          widthPx: widthPx.clamp(120, 4096),
+        );
+        if (pngBytes == null || pngBytes.isEmpty) return null;
+        final b64 = base64Encode(pngBytes);
+        final pageMeta = pageIndex < pages.length ? pages[pageIndex] : null;
+        return <String, Object?>{
+          ..._makeDataObject(pngBytes),
+          '__gb_uiimage__': true,
+          'pageIndex': pageIndex,
+          'width': pageMeta?['width'] ?? widthPx,
+          'height': pageMeta?['height'] ?? 0,
+          'mimeType': 'image/png',
+          'base64': b64,
+          'dataUrl': 'data:image/png;base64,$b64',
+          'toPNGData': ScriptingHostFunction.sync((_) => _makeDataObject(pngBytes)),
+        };
+      }
+
+      handle = <String, Object?>{
+        'path': path,
+        'docId': null,
+        'pageCount': 0,
+        'pages': const <Object?>[],
+        'isOpen': false,
+        'error': null,
+        'open': ScriptingHostFunction.async((_) async {
+          final ok = await ensureOpened();
+          return <String, Object?>{
+            'ok': ok,
+            'docId': docId,
+            'pageCount': pageCount,
+            'pages': pages,
+            if (lastError != null) 'error': lastError,
+          };
+        }),
+        'getPageCount': ScriptingHostFunction.async((_) async {
+          await ensureOpened();
+          return pageCount;
+        }),
+        'renderPage': ScriptingHostFunction.async((args) async {
+          final pageIndex = args.isNotEmpty && args[0] is num ? (args[0] as num).toInt() : 0;
+          var widthPx = 1080;
+          if (args.length > 1) {
+            if (args[1] is num) {
+              widthPx = (args[1] as num).toInt();
+            } else if (args[1] is Map) {
+              final opts = args[1] as Map;
+              widthPx = (opts['widthPx'] as num?)?.toInt() ??
+                  (opts['width'] as num?)?.toInt() ??
+                  1080;
+            }
+          }
+          return renderPageImpl(pageIndex, widthPx: widthPx);
+        }),
+        'renderPageAsBase64': ScriptingHostFunction.async((args) async {
+          final pageIndex = args.isNotEmpty && args[0] is num ? (args[0] as num).toInt() : 0;
+          final widthPx = args.length > 1 && args[1] is num ? (args[1] as num).toInt() : 1080;
+          final rendered = await renderPageImpl(pageIndex, widthPx: widthPx);
+          return rendered?['base64'];
+        }),
+        'getPage': ScriptingHostFunction.async((args) async {
+          if (!await ensureOpened()) return null;
+          final idx = args.isNotEmpty && args[0] is num ? (args[0] as num).toInt() : 0;
+          if (idx < 0 || (pageCount > 0 && idx >= pageCount)) return null;
+          final meta = idx < pages.length
+              ? Map<String, Object?>.from(pages[idx])
+              : <String, Object?>{'index': idx, 'width': 595, 'height': 842};
+          meta['render'] = ScriptingHostFunction.async((rArgs) async {
+            final w = rArgs.isNotEmpty && rArgs[0] is num
+                ? (rArgs[0] as num).toInt()
+                : (rArgs.isNotEmpty && rArgs[0] is Map
+                    ? ((rArgs[0] as Map)['widthPx'] as num?)?.toInt() ?? 1080
+                    : 1080);
+            return renderPageImpl(idx, widthPx: w);
+          });
+          return meta;
+        }),
+        'getText': ScriptingHostFunction.sync((_) => ''),
+        'close': ScriptingHostFunction.async((_) async {
+          final id = docId;
+          if (id != null && id.isNotEmpty) {
+            docId = null;
+            _openPdfDocIds.remove(id);
+            handle['docId'] = null;
+            handle['isOpen'] = false;
+            await GrassBagNativeBridge.instance.closeNativePdf(id);
+          }
+          return true;
+        }),
+        'dispose': ScriptingHostFunction.async((_) async {
+          final id = docId;
+          if (id != null && id.isNotEmpty) {
+            docId = null;
+            _openPdfDocIds.remove(id);
+            handle['docId'] = null;
+            handle['isOpen'] = false;
+            await GrassBagNativeBridge.instance.closeNativePdf(id);
+          }
+          return true;
+        }),
+      };
+      return handle;
+    }
+
+    Future<Map<String, Object?>> openStatic(List<Object?> args) async {
+      final handle = createPdfHandle(args.firstOrNull);
+      await (handle['open'] as ScriptingCallable).callAsync(const []);
+      return handle;
+    }
+
+    return <String, Object?>{
+      '__ctor__': ScriptingHostFunction.sync((args) => createPdfHandle(args.firstOrNull)),
+      'open': ScriptingHostFunction.async(openStatic),
+      'fromFile': ScriptingHostFunction.async(openStatic),
+      'fromData': ScriptingHostFunction.async(openStatic),
+    };
+  }
+
+  Map<String, Object?> _buildAudioRecorderApi() {
+    DateTime? startedAt;
+    double lastDurationSec = 0.0;
+    String? lastPath;
+    String? lastError;
+
+    double currentDuration() {
+      if (_audioRecorderActive && startedAt != null) {
+        return DateTime.now().difference(startedAt!).inMilliseconds / 1000.0;
+      }
+      return lastDurationSec;
+    }
+
+    late final Map<String, Object?> api;
+    api = <String, Object?>{
+      'isRecording': false,
+      'duration': 0.0,
+      'start': ScriptingHostFunction.async((args) async {
+        await _requirePermission(GbMiniAppPermission.speech, reason: '启动原生麦克风录音');
+        if (_audioRecorderActive) return true;
+        final res = await GrassBagNativeBridge.instance.startWavRecording();
+        if (res.ok) {
+          _audioRecorderActive = true;
+          startedAt = DateTime.now();
+          lastError = null;
+          api['isRecording'] = true;
+          api['duration'] = 0.0;
+          return true;
+        }
+        lastError = res.error ?? '录音启动失败';
+        api['isRecording'] = false;
+        return false;
+      }),
+      'stop': ScriptingHostFunction.async((args) async {
+        if (!_audioRecorderActive) return null;
+        final opts = args.isNotEmpty && args[0] is Map ? args[0] as Map : const <Object?, Object?>{};
+        final elapsed = startedAt != null
+            ? DateTime.now().difference(startedAt!).inMilliseconds / 1000.0
+            : 0.0;
+        _audioRecorderActive = false;
+        startedAt = null;
+        lastDurationSec = elapsed;
+        api['isRecording'] = false;
+        api['duration'] = elapsed;
+        final bytes = await GrassBagNativeBridge.instance.stopWavRecording();
+        if (bytes == null || bytes.isEmpty) {
+          return null;
+        }
+        String? savedPath;
+        if (opts['saveToFile'] != false) {
+          final customPath = opts['path']?.toString().trim() ?? opts['outputPath']?.toString().trim() ?? '';
+          final target = customPath.isNotEmpty
+              ? customPath
+              : _joinPaths([sandbox.documentsPath, 'recording_${DateTime.now().millisecondsSinceEpoch}.wav']);
+          try {
+            await sandbox.writeAsBytes(target, bytes);
+            savedPath = target;
+            lastPath = target;
+          } catch (_) {}
+        }
+        return <String, Object?>{
+          'ok': true,
+          if (savedPath != null) 'path': savedPath,
+          if (savedPath != null) 'filePath': savedPath,
+          'duration': elapsed,
+          'byteLength': bytes.length,
+          'mimeType': 'audio/wav',
+          'base64': base64Encode(bytes),
+          'data': _makeDataObject(bytes),
+        };
+      }),
+      'getDuration': ScriptingHostFunction.sync((_) => currentDuration()),
+      'getStatus': ScriptingHostFunction.sync((_) => <String, Object?>{
+            'isRecording': _audioRecorderActive,
+            'duration': currentDuration(),
+            if (lastPath != null) 'filePath': lastPath,
+            if (lastError != null) 'error': lastError,
+          }),
+    };
+    api['__ctor__'] = ScriptingHostFunction.sync((_) => api);
+    return api;
+  }
+
+  Map<String, Object?> _buildSpeechRecognitionApi() {
+    String lastPartial = '';
+    String lastFinal = '';
+    String activeLocale = '';
+    String? lastError;
+    ScriptingCallable? onPartialCb;
+    ScriptingCallable? onFinalCb;
+    ScriptingCallable? onResultCb;
+    ScriptingCallable? onErrorCb;
+    Completer<String>? pendingFinalCompleter;
+
+    void attachEventStream() {
+      if (_speechEventSub != null) return;
+      _speechEventSub = GrassBagNativeBridge.instance.events.listen((event) {
+        if (_disposed) return;
+        switch (event.type) {
+          case 'speech.partial':
+            final text = event.data['text']?.toString() ?? '';
+            lastPartial = text;
+            try {
+              onPartialCb?.callSync([text]);
+              onResultCb?.callSync([<String, Object?>{'text': text, 'isFinal': false}]);
+            } catch (_) {}
+            break;
+          case 'speech.final':
+            final text = event.data['text']?.toString() ?? '';
+            lastFinal = text;
+            lastPartial = text;
+            try {
+              onFinalCb?.callSync([text]);
+              onResultCb?.callSync([<String, Object?>{'text': text, 'isFinal': true}]);
+            } catch (_) {}
+            if (pendingFinalCompleter != null && !pendingFinalCompleter!.isCompleted) {
+              pendingFinalCompleter!.complete(text);
+            }
+            break;
+          case 'speech.error':
+            final msg = event.data['message']?.toString() ?? event.data['code']?.toString() ?? 'speech_error';
+            lastError = msg;
+            try {
+              onErrorCb?.callSync([msg]);
+            } catch (_) {}
+            if (pendingFinalCompleter != null && !pendingFinalCompleter!.isCompleted) {
+              pendingFinalCompleter!.complete(lastFinal.isNotEmpty ? lastFinal : lastPartial);
+            }
+            break;
+        }
+      });
+    }
+
+    Future<void> detachEventStream() async {
+      final sub = _speechEventSub;
+      _speechEventSub = null;
+      if (sub != null) {
+        await sub.cancel();
+      }
+    }
+
+    late final Map<String, Object?> api;
+    api = <String, Object?>{
+      'isAvailable': GrassBagNativeBridge.instance.hasNativeChannel,
+      'isListening': false,
+      'checkAvailability': ScriptingHostFunction.async((_) async {
+        final ok = await GrassBagNativeBridge.instance.isNativeSpeechAvailable();
+        api['isAvailable'] = ok;
+        return ok;
+      }),
+      'requestAuthorization': ScriptingHostFunction.async((_) async {
+        final granted = await GbMiniAppPermissionManager.instance.ensurePermission(
+          package.id,
+          package.name,
+          GbMiniAppPermission.speech,
+          context: _ctx,
+          reason: '请求原生语音识别权限',
+        );
+        if (!granted) return 'denied';
+        final avail = await GrassBagNativeBridge.instance.isNativeSpeechAvailable();
+        api['isAvailable'] = avail;
+        return avail ? 'authorized' : 'restricted';
+      }),
+      'start': ScriptingHostFunction.async((args) async {
+        await _requirePermission(GbMiniAppPermission.speech, reason: '启动原生语音识别');
+        final opts = args.isNotEmpty && args[0] is Map
+            ? args[0] as Map
+            : <Object?, Object?>{
+                if (args.isNotEmpty && args[0] is String) 'locale': args[0],
+              };
+        activeLocale = (opts['locale'] ?? opts['language'] ?? '').toString().trim();
+        onPartialCb = opts['onPartial'] is ScriptingCallable ? opts['onPartial'] as ScriptingCallable : onPartialCb;
+        onFinalCb = opts['onFinal'] is ScriptingCallable ? opts['onFinal'] as ScriptingCallable : onFinalCb;
+        onResultCb = opts['onResult'] is ScriptingCallable ? opts['onResult'] as ScriptingCallable : onResultCb;
+        onErrorCb = opts['onError'] is ScriptingCallable ? opts['onError'] as ScriptingCallable : onErrorCb;
+        lastPartial = '';
+        lastFinal = '';
+        lastError = null;
+        attachEventStream();
+        final res = await GrassBagNativeBridge.instance.startSpeechListening(locale: activeLocale);
+        if (res.ok) {
+          _speechListeningActive = true;
+          api['isListening'] = true;
+          api['isAvailable'] = true;
+          return true;
+        }
+        lastError = res.error ?? '语音识别启动失败';
+        _speechListeningActive = false;
+        api['isListening'] = false;
+        await detachEventStream();
+        return false;
+      }),
+      'stop': ScriptingHostFunction.async((_) async {
+        _speechListeningActive = false;
+        api['isListening'] = false;
+        await GrassBagNativeBridge.instance.stopSpeechListening();
+        await detachEventStream();
+        return lastFinal.isNotEmpty ? lastFinal : lastPartial;
+      }),
+      'cancel': ScriptingHostFunction.async((_) async {
+        _speechListeningActive = false;
+        api['isListening'] = false;
+        lastPartial = '';
+        lastFinal = '';
+        await GrassBagNativeBridge.instance.cancelSpeechListening();
+        await detachEventStream();
+        return true;
+      }),
+      'recognize': ScriptingHostFunction.async((args) async {
+        final opts = args.isNotEmpty && args[0] is Map ? args[0] as Map : const <Object?, Object?>{};
+        final timeoutMs = ((opts['timeoutMs'] as num?)?.toInt() ?? 10000).clamp(200, 60000);
+        pendingFinalCompleter = Completer<String>();
+        final started = await (api['start'] as ScriptingCallable).callAsync(args);
+        if (started != true) {
+          pendingFinalCompleter = null;
+          return '';
+        }
+        try {
+          final text = await pendingFinalCompleter!.future.timeout(
+            Duration(milliseconds: timeoutMs),
+            onTimeout: () => lastFinal.isNotEmpty ? lastFinal : lastPartial,
+          );
+          return text;
+        } finally {
+          pendingFinalCompleter = null;
+          await (api['stop'] as ScriptingCallable).callAsync(const []);
+        }
+      }),
+      'getTranscript': ScriptingHostFunction.sync((_) => <String, Object?>{
+            'text': lastFinal.isNotEmpty ? lastFinal : lastPartial,
+            'partial': lastPartial,
+            'finalText': lastFinal,
+            'isListening': _speechListeningActive,
+            'locale': activeLocale,
+            if (lastError != null) 'error': lastError,
+          }),
+    };
+    return api;
+  }
+
+  Map<String, Object?> _buildTranslationApi() {
+    Future<String> translateSingle(String text, {String? from, String? to, String? presetId}) async {
+      await _requirePermission(GbMiniAppPermission.ai, reason: '调用 GrassBag AI 执行文本翻译');
+      if (text.trim().isEmpty) return '';
+      final targetLang = (to != null && to.trim().isNotEmpty) ? to.trim() : 'zh-Hans';
+      final sourceSpec = (from != null && from.trim().isNotEmpty && from.trim().toLowerCase() != 'auto')
+          ? '源语言：${from.trim()}，'
+          : '自动检测源语言，';
+      final system =
+          '你是专业翻译引擎。请将用户输入精准翻译为目标语言（$targetLang）。仅输出译文本身，不要添加任何解释、前缀、引号或 Markdown 包装。';
+      final reply = await _runEphemeralAiQuery(
+        '$sourceSpec目标语言：$targetLang\n待翻译文本：\n$text',
+        system: system,
+        presetId: presetId,
+      );
+      return reply.trim();
+    }
+
+    Future<String> handleTranslate(List<Object?> args) async {
+      if (args.isEmpty) return '';
+      String text = '';
+      String? from;
+      String? to;
+      String? presetId;
+      if (args[0] is Map) {
+        final m = args[0] as Map;
+        text = (m['text'] ?? m['source'] ?? m['input'] ?? '').toString();
+        from = (m['from'] ?? m['sourceLanguage'])?.toString();
+        to = (m['to'] ?? m['targetLanguage'] ?? m['target'])?.toString();
+        presetId = m['presetId']?.toString();
+      } else {
+        text = args[0]?.toString() ?? '';
+        if (args.length > 1) {
+          if (args[1] is Map) {
+            final opts = args[1] as Map;
+            from = (opts['from'] ?? opts['sourceLanguage'])?.toString();
+            to = (opts['to'] ?? opts['targetLanguage'] ?? opts['target'])?.toString();
+            presetId = opts['presetId']?.toString();
+          } else if (args[1] is String) {
+            to = args[1] as String;
+          }
+        }
+      }
+      return translateSingle(text, from: from, to: to, presetId: presetId);
+    }
+
+    return <String, Object?>{
+      'isAvailable': aiResponder != null ||
+          readAppState?.call()?.connectionPhase == ConnectionPhase.connected,
+      'translate': ScriptingHostFunction.async(handleTranslate),
+      'translateBatch': ScriptingHostFunction.async((args) async {
+        await _requirePermission(GbMiniAppPermission.ai, reason: '调用 GrassBag AI 执行批量翻译');
+        final rawList = args.isNotEmpty && args[0] is List ? args[0] as List : const <Object?>[];
+        if (rawList.isEmpty) return const <String>[];
+        final texts = <String>[for (final item in rawList) item?.toString() ?? ''];
+        final opts = args.length > 1 && args[1] is Map ? args[1] as Map : const <Object?, Object?>{};
+        final from = (opts['from'] ?? opts['sourceLanguage'])?.toString();
+        final to = (opts['to'] ?? opts['targetLanguage'] ?? opts['target'] ?? (args.length > 1 && args[1] is String ? args[1] : null))
+            ?.toString();
+        final presetId = opts['presetId']?.toString();
+        final targetLang = (to != null && to.trim().isNotEmpty) ? to.trim() : 'zh-Hans';
+        final sourceSpec = (from != null && from.trim().isNotEmpty && from.trim().toLowerCase() != 'auto')
+            ? '源语言：${from.trim()}，'
+            : '';
+        final system =
+            '你是专业批量翻译引擎。请将输入的 JSON 字符串数组逐项翻译为目标语言（$targetLang），必须严格返回一个等长 JSON 字符串数组，不要输出任何额外说明或 Markdown 代码块。';
+        final reply = await _runEphemeralAiQuery(
+          '$sourceSpec目标语言：$targetLang\n输入数组：\n${jsonEncode(texts)}',
+          system: system,
+          presetId: presetId,
+        );
+        final parsed = _extractJsonFromAiReply(reply);
+        if (parsed is List && parsed.length == texts.length) {
+          return <String>[for (final item in parsed) item?.toString() ?? ''];
+        }
+        // Fallback: translate items individually to guarantee length parity.
+        final out = <String>[];
+        for (final t in texts) {
+          out.add(await translateSingle(t, from: from, to: targetLang, presetId: presetId));
+        }
+        return out;
+      }),
+    };
+  }
+
+  Map<String, Object?> _buildLanguageModelSessionApi() {
+    Map<String, Object?> createSession(List<Object?> args) {
+      final cfg = args.isNotEmpty && args[0] is Map
+          ? Map<String, Object?>.from(args[0] as Map)
+          : <String, Object?>{
+              if (args.isNotEmpty && args[0] is String) 'instructions': args[0],
+            };
+      final baseInstructions = (cfg['instructions'] ?? cfg['system'] ?? '').toString().trim();
+      final defaultModel = (cfg['model'] ?? cfg['modelId'])?.toString();
+      final defaultProvider = cfg['provider']?.toString();
+      final defaultPreset = cfg['presetId']?.toString();
+      final transcript = <Map<String, Object?>>[];
+      if (cfg['transcript'] is List) {
+        for (final item in cfg['transcript'] as List) {
+          if (item is Map) {
+            transcript.add(<String, Object?>{
+              'role': (item['role'] ?? 'user').toString(),
+              'content': (item['content'] ?? item['text'] ?? '').toString(),
+            });
+          }
+        }
+      }
+
+      late final Map<String, Object?> sessionObj;
+
+      String buildConversationPrompt(String userPrompt) {
+        if (transcript.isEmpty) return userPrompt;
+        final sb = StringBuffer('[Conversation History]\n');
+        for (final turn in transcript) {
+          final role = turn['role']?.toString() ?? 'user';
+          final content = turn['content']?.toString() ?? '';
+          if (content.isNotEmpty) {
+            sb.writeln('$role: $content');
+          }
+        }
+        sb.writeln('\n[Current User Prompt]');
+        sb.write(userPrompt);
+        return sb.toString();
+      }
+
+      String? buildEffectiveSystem(Map<Object?, Object?> opts) {
+        final parts = <String>[];
+        if (baseInstructions.isNotEmpty) parts.add(baseInstructions);
+        final overrideSys = (opts['instructions'] ?? opts['system'])?.toString().trim() ?? '';
+        if (overrideSys.isNotEmpty) parts.add(overrideSys);
+        final schema = opts['schema'] ?? opts['responseSchema'];
+        if (schema != null) {
+          parts.add('你必须仅返回合法 JSON，不要包含 Markdown 代码块或多余文字，并严格遵循以下 JSON Schema：\n${jsonEncode(schema)}');
+        } else if (opts['json'] == true) {
+          parts.add('你必须仅返回合法 JSON，不要包含 Markdown 代码块或多余文字。');
+        }
+        return parts.isEmpty ? null : parts.join('\n\n');
+      }
+
+      Future<Object?> runTurn(
+        String prompt,
+        Map<Object?, Object?> opts, {
+        ScriptingCallable? onChunk,
+      }) async {
+        await _requirePermission(GbMiniAppPermission.ai, reason: '调用 LanguageModelSession AI 对话');
+        final cleanPrompt = prompt.trim();
+        if (cleanPrompt.isEmpty) return '';
+        sessionObj['isResponding'] = true;
+        try {
+          final sys = buildEffectiveSystem(opts);
+          final fullPrompt = buildConversationPrompt(cleanPrompt);
+          final reply = await _runEphemeralAiQuery(
+            fullPrompt,
+            system: sys,
+            presetId: opts['presetId']?.toString() ?? defaultPreset,
+            providerId: opts['provider']?.toString() ?? defaultProvider,
+            modelId: (opts['model'] ?? opts['modelId'])?.toString() ?? defaultModel,
+            onChunk: onChunk == null
+                ? null
+                : (delta, full) {
+                    try {
+                      onChunk.callSync([delta, full]);
+                    } catch (_) {}
+                  },
+          );
+          transcript.add(<String, Object?>{'role': 'user', 'content': cleanPrompt});
+          transcript.add(<String, Object?>{'role': 'assistant', 'content': reply});
+          sessionObj['transcript'] = <Object?>[
+            for (final t in transcript) Map<String, Object?>.from(t),
+          ];
+          if (opts['schema'] != null || opts['responseSchema'] != null || opts['json'] == true) {
+            return _extractJsonFromAiReply(reply);
+          }
+          return reply;
+        } finally {
+          sessionObj['isResponding'] = false;
+        }
+      }
+
+      sessionObj = <String, Object?>{
+        'instructions': baseInstructions,
+        'isResponding': false,
+        'transcript': <Object?>[for (final t in transcript) Map<String, Object?>.from(t)],
+        'respond': ScriptingHostFunction.async((rArgs) async {
+          final prompt = rArgs.isNotEmpty ? rArgs[0]?.toString() ?? '' : '';
+          final opts = rArgs.length > 1 && rArgs[1] is Map ? rArgs[1] as Map : const <Object?, Object?>{};
+          return runTurn(prompt, opts);
+        }),
+        'streamResponse': ScriptingHostFunction.async((rArgs) async {
+          final prompt = rArgs.isNotEmpty ? rArgs[0]?.toString() ?? '' : '';
+          Map<Object?, Object?> opts = const <Object?, Object?>{};
+          ScriptingCallable? onChunk;
+          if (rArgs.length > 1 && rArgs[1] is ScriptingCallable) {
+            onChunk = rArgs[1] as ScriptingCallable;
+            if (rArgs.length > 2 && rArgs[2] is Map) opts = rArgs[2] as Map;
+          } else if (rArgs.length > 1 && rArgs[1] is Map) {
+            opts = rArgs[1] as Map;
+            if (rArgs.length > 2 && rArgs[2] is ScriptingCallable) {
+              onChunk = rArgs[2] as ScriptingCallable;
+            } else if (opts['onChunk'] is ScriptingCallable) {
+              onChunk = opts['onChunk'] as ScriptingCallable;
+            } else if (opts['onUpdate'] is ScriptingCallable) {
+              onChunk = opts['onUpdate'] as ScriptingCallable;
+            }
+          }
+          return runTurn(prompt, opts, onChunk: onChunk);
+        }),
+        'getTranscript': ScriptingHostFunction.sync((_) => <Object?>[
+              for (final t in transcript) Map<String, Object?>.from(t),
+            ]),
+        'reset': ScriptingHostFunction.sync((_) {
+          transcript.clear();
+          sessionObj['transcript'] = const <Object?>[];
+          return true;
+        }),
+      };
+      return sessionObj;
+    }
+
+    return <String, Object?>{
+      'isAvailable': aiResponder != null ||
+          readAppState?.call()?.connectionPhase == ConnectionPhase.connected,
+      '__ctor__': ScriptingHostFunction.sync(createSession),
+    };
+  }
+
+  Map<String, Object?> _buildAssistantToolApi() {
+    Object? registerTool(List<Object?> args, {required bool requiresApproval}) {
+      if (args.isEmpty) return false;
+      String name = '';
+      Map<String, Object?> spec = <String, Object?>{'requiresApproval': requiresApproval};
+      ScriptingCallable? handler;
+      if (args[0] is Map) {
+        final cfg = Map<String, Object?>.from(args[0] as Map);
+        name = (cfg['name'] ?? cfg['id'] ?? '').toString().trim();
+        spec = <String, Object?>{...cfg, 'requiresApproval': requiresApproval};
+        if (cfg['execute'] is ScriptingCallable) {
+          handler = cfg['execute'] as ScriptingCallable;
+        } else if (cfg['handler'] is ScriptingCallable) {
+          handler = cfg['handler'] as ScriptingCallable;
+        } else if (args.length > 1 && args[1] is ScriptingCallable) {
+          handler = args[1] as ScriptingCallable;
+        }
+      } else {
+        name = args[0]?.toString().trim() ?? '';
+        spec['name'] = name;
+        if (args.length > 1 && args[1] is ScriptingCallable) {
+          handler = args[1] as ScriptingCallable;
+        } else if (args.length > 2 && args[2] is ScriptingCallable) {
+          if (args[1] is Map) {
+            spec.addAll(Map<String, Object?>.from(args[1] as Map));
+          }
+          handler = args[2] as ScriptingCallable;
+        }
+      }
+      if (name.isEmpty || handler == null) return false;
+      _assistantTools[name] = (spec: spec, handler: handler);
+      return true;
+    }
+
+    return <String, Object?>{
+      'registerExecuteTool': ScriptingHostFunction.sync((a) => registerTool(a, requiresApproval: false)),
+      'registerExecuteToolWithApproval': ScriptingHostFunction.sync((a) => registerTool(a, requiresApproval: true)),
+      'registerApprovalRequest': ScriptingHostFunction.sync((a) => registerTool(a, requiresApproval: true)),
+      'listTools': ScriptingHostFunction.sync((_) => _assistantTools.keys.toList()),
+    };
+  }
+
+  Map<String, Object?> _buildOfficialScriptingExtendedModules(
+    ScriptingEngine engine,
+    Map<String, Object?> grassbagObj,
+  ) {
+    final translationApi = _buildTranslationApi();
+    final pdfDocumentApi = _buildPdfDocumentApi();
+    final audioRecorderApi = _buildAudioRecorderApi();
+    final speechRecognitionApi = _buildSpeechRecognitionApi();
+    final languageModelSessionApi = _buildLanguageModelSessionApi();
+    final assistantToolApi = _buildAssistantToolApi();
     Map<String, Object?> makeGestureCtor(String kind) => <String, Object?>{
           '__call__': ScriptingHostFunction.sync((_) {
             final g = <String, Object?>{'kind': kind};
@@ -5791,10 +7568,7 @@ class MiniAppHostBridge {
         'getToken': ScriptingHostFunction.async((_) async => null),
         'requestPermission': ScriptingHostFunction.async((_) async => false),
       },
-      'Translation': <String, Object?>{
-        'isAvailable': true,
-        'translate': ScriptingHostFunction.async((args) async => args.firstOrNull?.toString() ?? ''),
-      },
+      'Translation': translationApi,
       'Weather': <String, Object?>{
         'current': ScriptingHostFunction.async((_) async => <String, Object?>{
               'temperature': 22.0,
@@ -5816,11 +7590,7 @@ class MiniAppHostBridge {
               'dispose': ScriptingHostFunction.async((_) async => null),
             }),
       },
-      'AudioRecorder': <String, Object?>{
-        'isRecording': false,
-        'start': ScriptingHostFunction.async((_) async => false),
-        'stop': ScriptingHostFunction.async((_) async => null),
-      },
+      'AudioRecorder': audioRecorderApi,
       'VideoRecorder': <String, Object?>{
         'isRecording': false,
         'start': ScriptingHostFunction.async((_) async => false),
@@ -5845,12 +7615,7 @@ class MiniAppHostBridge {
       'OAuth2': <String, Object?>{
         'authenticate': ScriptingHostFunction.async((_) async => null),
       },
-      'SpeechRecognition': <String, Object?>{
-        'isAvailable': false,
-        'requestAuthorization': ScriptingHostFunction.async((_) async => 'denied'),
-        'start': ScriptingHostFunction.async((_) async => null),
-        'stop': ScriptingHostFunction.async((_) async => null),
-      },
+      'SpeechRecognition': speechRecognitionApi,
       'NaturalLanguage': <String, Object?>{
         'detectLanguage': ScriptingHostFunction.sync((args) {
           final s = args.firstOrNull?.toString() ?? '';
@@ -5865,13 +7630,7 @@ class MiniAppHostBridge {
         'recognizeText': ScriptingHostFunction.async((_) async => const <String>[]),
         'detectBarcodes': ScriptingHostFunction.async((_) async => const <String>[]),
       },
-      'PDFDocument': <String, Object?>{
-        '__ctor__': ScriptingHostFunction.sync((args) => <String, Object?>{
-              'pageCount': 0,
-              'path': args.firstOrNull?.toString() ?? '',
-              'getText': ScriptingHostFunction.sync((_) => ''),
-            }),
-      },
+      'PDFDocument': pdfDocumentApi,
       'SystemMusicPlayer': <String, Object?>{
         'playbackState': 'stopped',
         'play': ScriptingHostFunction.async((_) async => false),
@@ -6067,19 +7826,10 @@ class MiniAppHostBridge {
         'present': ScriptingHostFunction.async((_) async => 'cancelled'),
       },
       'TranslationUIProvider': <String, Object?>{
-        'translate': ScriptingHostFunction.async((a) async => a.firstOrNull?.toString() ?? ''),
+        'translate': translationApi['translate'],
       },
-      'LanguageModelSession': <String, Object?>{
-        '__ctor__': ScriptingHostFunction.sync((_) => <String, Object?>{
-              'respond': ScriptingHostFunction.async((a) async => ''),
-              'streamResponse': ScriptingHostFunction.async((a) async => ''),
-            }),
-      },
-      'AssistantTool': <String, Object?>{
-        'registerExecuteTool': ScriptingHostFunction.sync((_) => null),
-        'registerExecuteToolWithApproval': ScriptingHostFunction.sync((_) => null),
-        'registerApprovalRequest': ScriptingHostFunction.sync((_) => null),
-      },
+      'LanguageModelSession': languageModelSessionApi,
+      'AssistantTool': assistantToolApi,
       'HttpServer': <String, Object?>{
         '__ctor__': ScriptingHostFunction.sync((_) => <String, Object?>{
               'start': ScriptingHostFunction.async((_) async => false),
@@ -6466,11 +8216,2239 @@ abstract final class MiniAppCrypto {
   }
 
   static String randomUuidV4() {
-    final rng = math.Random.secure();
-    final bytes = Uint8List.fromList(List<int>.generate(16, (_) => rng.nextInt(256)));
+    final bytes = randomBytes(16);
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     final hex = _bytesToHex(bytes);
     return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20, 32)}';
+  }
+
+  static Uint8List randomBytes(int length) {
+    final n = length.clamp(0, 65536);
+    final rng = math.Random.secure();
+    return Uint8List.fromList(List<int>.generate(n, (_) => rng.nextInt(256)));
+  }
+
+  static bool constantTimeEquals(Uint8List a, Uint8List b) {
+    if (a.length != b.length) return false;
+    var diff = 0;
+    for (var i = 0; i < a.length; i++) {
+      diff |= a[i] ^ b[i];
+    }
+    return diff == 0;
+  }
+
+  static Uint8List sha1(Uint8List data) {
+    var h0 = 0x67452301;
+    var h1 = 0xEFCDAB89;
+    var h2 = 0x98BADCFE;
+    var h3 = 0x10325476;
+    var h4 = 0xC3D2E1F0;
+
+    final bitLen = data.length * 8;
+    final rem = (data.length + 1 + 8) % 64;
+    final padLen = rem == 0 ? 0 : 64 - rem;
+    final padded = Uint8List(data.length + 1 + padLen + 8)
+      ..setAll(0, data)
+      ..[data.length] = 0x80;
+    final bd = ByteData.sublistView(padded);
+    bd.setUint32(padded.length - 8, (bitLen ~/ 0x100000000) & 0xFFFFFFFF, Endian.big);
+    bd.setUint32(padded.length - 4, bitLen & 0xFFFFFFFF, Endian.big);
+
+    final w = Uint32List(80);
+    for (var offset = 0; offset < padded.length; offset += 64) {
+      for (var i = 0; i < 16; i++) {
+        w[i] = bd.getUint32(offset + i * 4, Endian.big);
+      }
+      for (var i = 16; i < 80; i++) {
+        w[i] = _rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+      }
+      var a = h0, b = h1, c = h2, d = h3, e = h4;
+      for (var i = 0; i < 80; i++) {
+        int f, k;
+        if (i < 20) {
+          f = (b & c) | ((~b & 0xFFFFFFFF) & d);
+          k = 0x5A827999;
+        } else if (i < 40) {
+          f = b ^ c ^ d;
+          k = 0x6ED9EBA1;
+        } else if (i < 60) {
+          f = (b & c) | (b & d) | (c & d);
+          k = 0x8F1BBCDC;
+        } else {
+          f = b ^ c ^ d;
+          k = 0xCA62C1D6;
+        }
+        final temp = (_rotl32(a, 5) + f + e + k + w[i]) & 0xFFFFFFFF;
+        e = d;
+        d = c;
+        c = _rotl32(b, 30);
+        b = a;
+        a = temp;
+      }
+      h0 = (h0 + a) & 0xFFFFFFFF;
+      h1 = (h1 + b) & 0xFFFFFFFF;
+      h2 = (h2 + c) & 0xFFFFFFFF;
+      h3 = (h3 + d) & 0xFFFFFFFF;
+      h4 = (h4 + e) & 0xFFFFFFFF;
+    }
+
+    final out = Uint8List(20);
+    final ob = ByteData.sublistView(out);
+    ob.setUint32(0, h0, Endian.big);
+    ob.setUint32(4, h1, Endian.big);
+    ob.setUint32(8, h2, Endian.big);
+    ob.setUint32(12, h3, Endian.big);
+    ob.setUint32(16, h4, Endian.big);
+    return out;
+  }
+
+  static Uint8List hmacSha1(Uint8List key, Uint8List message) {
+    const blockSize = 64;
+    final k0 = Uint8List(blockSize);
+    final normalizedKey = key.length > blockSize ? sha1(key) : key;
+    k0.setAll(0, normalizedKey);
+    final ipad = Uint8List(blockSize + message.length);
+    final opad = Uint8List(blockSize + 20);
+    for (var i = 0; i < blockSize; i++) {
+      ipad[i] = k0[i] ^ 0x36;
+      opad[i] = k0[i] ^ 0x5c;
+    }
+    ipad.setAll(blockSize, message);
+    opad.setAll(blockSize, sha1(ipad));
+    return sha1(opad);
+  }
+
+  // Web-safe 32-bit-pair SHA-512 (FIPS 180-4)
+  static const List<int> _sha512KHi = <int>[
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    0xca273ece, 0xd186b8c7, 0xeada7dd6, 0xf57d4f7f, 0x06f067aa, 0x0a637dc5, 0x113f9804, 0x1b710b35,
+    0x28db77f5, 0x32caab7b, 0x3c9ebe0a, 0x431d67c4, 0x4cc5d4be, 0x597f299c, 0x5fcb6fab, 0x6c44198c,
+  ];
+  static const List<int> _sha512KLo = <int>[
+    0xd728ae22, 0x23ef65cd, 0xec4d3b2f, 0x8189dbbc, 0xf348b538, 0xb605d019, 0xaf194f9b, 0xda6d8118,
+    0xa3030242, 0x45706fbe, 0x4ee4b28c, 0xd5ffb4e2, 0xf27b896f, 0x3b1696b1, 0x25c71235, 0xcf692694,
+    0x9ef14ad2, 0x384f25e3, 0x8b8cd5b5, 0x77ac9c65, 0x592b0275, 0x6ea6e483, 0xbd41fbd4, 0x831153b5,
+    0xee66dfab, 0x2db43210, 0x98fb213f, 0xbeef0ee4, 0x3da88fc2, 0x930aa725, 0xe003826f, 0x0a0e6e70,
+    0x46d22ffc, 0x5c26c926, 0x5ac42aed, 0x9d95b3df, 0x8baf63de, 0x3c77b2a8, 0x47edaee6, 0x1482353b,
+    0x4cf10364, 0xbc423001, 0xd0f89791, 0x0654be30, 0xd6ef5218, 0x5565a910, 0x5771202a, 0x32bbd1b8,
+    0xb8d2d0c8, 0x5141ab53, 0xdf8eeb99, 0xe19b48a8, 0xc5c95a63, 0xe3418acb, 0x7763e373, 0xd6b2b8a3,
+    0x5defb2fc, 0x43172f60, 0xa1f0ab72, 0x1a6439ec, 0x23631e28, 0xde82bde9, 0xb2c67915, 0xe372532b,
+    0xea26619c, 0x21c0c207, 0xcde0eb1e, 0xee6ed178, 0x72176fba, 0xa2c898a6, 0xbef90dae, 0x131c471b,
+    0x23047d84, 0x40c72493, 0x15c9bebc, 0x9c100d4c, 0xcb3e42b6, 0xfc657e2a, 0x3ad6faec, 0x4a475817,
+  ];
+
+  static Uint8List sha512(Uint8List data) {
+    final hHi = Uint32List.fromList([
+      0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+      0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ]);
+    final hLo = Uint32List.fromList([
+      0xf3bcc908, 0x84caa73b, 0xfe94f82b, 0x5f1d36f1,
+      0xade682d1, 0x2b3e6c1f, 0xfb41bd6b, 0x137e2179,
+    ]);
+
+    final bitLen = data.length * 8;
+    final rem = (data.length + 1 + 16) % 128;
+    final padLen = rem == 0 ? 0 : 128 - rem;
+    final padded = Uint8List(data.length + 1 + padLen + 16)
+      ..setAll(0, data)
+      ..[data.length] = 0x80;
+    final bd = ByteData.sublistView(padded);
+    bd.setUint32(padded.length - 8, (bitLen ~/ 0x100000000) & 0xFFFFFFFF, Endian.big);
+    bd.setUint32(padded.length - 4, bitLen & 0xFFFFFFFF, Endian.big);
+
+    final wHi = Uint32List(80);
+    final wLo = Uint32List(80);
+
+    (int, int) rotr64(int hi, int lo, int n) {
+      if (n < 32) {
+        return (
+          ((hi >>> n) | ((lo << (32 - n)) & 0xFFFFFFFF)) & 0xFFFFFFFF,
+          ((lo >>> n) | ((hi << (32 - n)) & 0xFFFFFFFF)) & 0xFFFFFFFF,
+        );
+      }
+      final m = n - 32;
+      if (m == 0) return (lo, hi);
+      return (
+        ((lo >>> m) | ((hi << (32 - m)) & 0xFFFFFFFF)) & 0xFFFFFFFF,
+        ((hi >>> m) | ((lo << (32 - m)) & 0xFFFFFFFF)) & 0xFFFFFFFF,
+      );
+    }
+
+    (int, int) shr64(int hi, int lo, int n) => (
+          (hi >>> n) & 0xFFFFFFFF,
+          ((lo >>> n) | ((hi << (32 - n)) & 0xFFFFFFFF)) & 0xFFFFFFFF,
+        );
+
+    (int, int) add64(int aHi, int aLo, int bHi, int bLo) {
+      final loSum = aLo + bLo;
+      final carry = loSum >= 0x100000000 ? 1 : 0;
+      return ((aHi + bHi + carry) & 0xFFFFFFFF, loSum & 0xFFFFFFFF);
+    }
+
+    for (var offset = 0; offset < padded.length; offset += 128) {
+      for (var i = 0; i < 16; i++) {
+        wHi[i] = bd.getUint32(offset + i * 8, Endian.big);
+        wLo[i] = bd.getUint32(offset + i * 8 + 4, Endian.big);
+      }
+      for (var i = 16; i < 80; i++) {
+        final (a1Hi, a1Lo) = rotr64(wHi[i - 15], wLo[i - 15], 1);
+        final (a2Hi, a2Lo) = rotr64(wHi[i - 15], wLo[i - 15], 8);
+        final (a3Hi, a3Lo) = shr64(wHi[i - 15], wLo[i - 15], 7);
+        final s0Hi = a1Hi ^ a2Hi ^ a3Hi;
+        final s0Lo = a1Lo ^ a2Lo ^ a3Lo;
+
+        final (b1Hi, b1Lo) = rotr64(wHi[i - 2], wLo[i - 2], 19);
+        final (b2Hi, b2Lo) = rotr64(wHi[i - 2], wLo[i - 2], 61);
+        final (b3Hi, b3Lo) = shr64(wHi[i - 2], wLo[i - 2], 6);
+        final s1Hi = b1Hi ^ b2Hi ^ b3Hi;
+        final s1Lo = b1Lo ^ b2Lo ^ b3Lo;
+
+        final (t1Hi, t1Lo) = add64(wHi[i - 16], wLo[i - 16], s0Hi, s0Lo);
+        final (t2Hi, t2Lo) = add64(wHi[i - 7], wLo[i - 7], s1Hi, s1Lo);
+        final (sumHi, sumLo) = add64(t1Hi, t1Lo, t2Hi, t2Lo);
+        wHi[i] = sumHi;
+        wLo[i] = sumLo;
+      }
+
+      var aHi = hHi[0], aLo = hLo[0];
+      var bHi = hHi[1], bLo = hLo[1];
+      var cHi = hHi[2], cLo = hLo[2];
+      var dHi = hHi[3], dLo = hLo[3];
+      var eHi = hHi[4], eLo = hLo[4];
+      var fHi = hHi[5], fLo = hLo[5];
+      var gHi = hHi[6], gLo = hLo[6];
+      var hhHi = hHi[7], hhLo = hLo[7];
+
+      for (var i = 0; i < 80; i++) {
+        final (e1Hi, e1Lo) = rotr64(eHi, eLo, 14);
+        final (e2Hi, e2Lo) = rotr64(eHi, eLo, 18);
+        final (e3Hi, e3Lo) = rotr64(eHi, eLo, 41);
+        final s1Hi = e1Hi ^ e2Hi ^ e3Hi;
+        final s1Lo = e1Lo ^ e2Lo ^ e3Lo;
+
+        final chHi = (eHi & fHi) ^ ((~eHi & 0xFFFFFFFF) & gHi);
+        final chLo = (eLo & fLo) ^ ((~eLo & 0xFFFFFFFF) & gLo);
+
+        var (t1Hi, t1Lo) = add64(hhHi, hhLo, s1Hi, s1Lo);
+        (t1Hi, t1Lo) = add64(t1Hi, t1Lo, chHi, chLo);
+        (t1Hi, t1Lo) = add64(t1Hi, t1Lo, _sha512KHi[i], _sha512KLo[i]);
+        (t1Hi, t1Lo) = add64(t1Hi, t1Lo, wHi[i], wLo[i]);
+
+        final (a1Hi, a1Lo) = rotr64(aHi, aLo, 28);
+        final (a2Hi, a2Lo) = rotr64(aHi, aLo, 34);
+        final (a3Hi, a3Lo) = rotr64(aHi, aLo, 39);
+        final s0Hi = a1Hi ^ a2Hi ^ a3Hi;
+        final s0Lo = a1Lo ^ a2Lo ^ a3Lo;
+
+        final majHi = (aHi & bHi) ^ (aHi & cHi) ^ (bHi & cHi);
+        final majLo = (aLo & bLo) ^ (aLo & cLo) ^ (bLo & cLo);
+        final (t2Hi, t2Lo) = add64(s0Hi, s0Lo, majHi, majLo);
+
+        hhHi = gHi;
+        hhLo = gLo;
+        gHi = fHi;
+        gLo = fLo;
+        fHi = eHi;
+        fLo = eLo;
+        final (neHi, neLo) = add64(dHi, dLo, t1Hi, t1Lo);
+        eHi = neHi;
+        eLo = neLo;
+        dHi = cHi;
+        dLo = cLo;
+        cHi = bHi;
+        cLo = bLo;
+        bHi = aHi;
+        bLo = aLo;
+        final (naHi, naLo) = add64(t1Hi, t1Lo, t2Hi, t2Lo);
+        aHi = naHi;
+        aLo = naLo;
+      }
+
+      final valsHi = [aHi, bHi, cHi, dHi, eHi, fHi, gHi, hhHi];
+      final valsLo = [aLo, bLo, cLo, dLo, eLo, fLo, gLo, hhLo];
+      for (var i = 0; i < 8; i++) {
+        final (nh, nl) = add64(hHi[i], hLo[i], valsHi[i], valsLo[i]);
+        hHi[i] = nh;
+        hLo[i] = nl;
+      }
+    }
+
+    final out = Uint8List(64);
+    final ob = ByteData.sublistView(out);
+    for (var i = 0; i < 8; i++) {
+      ob.setUint32(i * 8, hHi[i], Endian.big);
+      ob.setUint32(i * 8 + 4, hLo[i], Endian.big);
+    }
+    return out;
+  }
+
+  static Uint8List hmacSha512(Uint8List key, Uint8List message) {
+    const blockSize = 128;
+    final k0 = Uint8List(blockSize);
+    final normalizedKey = key.length > blockSize ? sha512(key) : key;
+    k0.setAll(0, normalizedKey);
+    final ipad = Uint8List(blockSize + message.length);
+    final opad = Uint8List(blockSize + 64);
+    for (var i = 0; i < blockSize; i++) {
+      ipad[i] = k0[i] ^ 0x36;
+      opad[i] = k0[i] ^ 0x5c;
+    }
+    ipad.setAll(blockSize, message);
+    opad.setAll(blockSize, sha512(ipad));
+    return sha512(opad);
+  }
+
+  /// RFC 2898 PBKDF2-HMAC (SHA-256 default, also supports SHA-512 and SHA-1).
+  static Uint8List pbkdf2(
+    Uint8List password,
+    Uint8List salt, {
+    int iterations = 100000,
+    int keyLength = 32,
+    String hash = 'SHA-256',
+  }) {
+    final iter = iterations.clamp(1, 500000);
+    final dkLen = keyLength.clamp(1, 256);
+    final normalizedHash = hash.trim().toUpperCase();
+    Uint8List Function(Uint8List, Uint8List) prf;
+    int hLen;
+    if (normalizedHash == 'SHA-512' || normalizedHash == 'SHA512') {
+      prf = hmacSha512;
+      hLen = 64;
+    } else if (normalizedHash == 'SHA-1' || normalizedHash == 'SHA1') {
+      prf = hmacSha1;
+      hLen = 20;
+    } else {
+      prf = hmacSha256;
+      hLen = 32;
+    }
+
+    final blocks = (dkLen + hLen - 1) ~/ hLen;
+    final out = Uint8List(dkLen);
+    final saltBlock = Uint8List(salt.length + 4)..setAll(0, salt);
+    final sbBd = ByteData.sublistView(saltBlock);
+
+    var outOffset = 0;
+    for (var blockIndex = 1; blockIndex <= blocks; blockIndex++) {
+      sbBd.setUint32(salt.length, blockIndex, Endian.big);
+      var u = prf(password, saltBlock);
+      final t = Uint8List.fromList(u);
+      for (var i = 1; i < iter; i++) {
+        u = prf(password, u);
+        for (var j = 0; j < hLen; j++) {
+          t[j] ^= u[j];
+        }
+      }
+      final take = math.min(hLen, dkLen - outOffset);
+      out.setRange(outOffset, outOffset + take, t);
+      outOffset += take;
+    }
+    return out;
+  }
+
+  // ---------------------------------------------------------------------------
+  // FIPS 197 AES-128 / AES-192 / AES-256 + AES-CBC (PKCS#7) + AES-GCM (NIST SP 800-38D)
+  // ---------------------------------------------------------------------------
+
+  static const List<int> _aesSbox = <int>[
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+  ];
+
+  static const List<int> _aesInvSbox = <int>[
+    0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7, 0xfb,
+    0x7c, 0xe3, 0x39, 0x82, 0x9b, 0x2f, 0xff, 0x87, 0x34, 0x8e, 0x43, 0x44, 0xc4, 0xde, 0xe9, 0xcb,
+    0x54, 0x7b, 0x94, 0x32, 0xa6, 0xc2, 0x23, 0x3d, 0xee, 0x4c, 0x95, 0x0b, 0x42, 0xfa, 0xc3, 0x4e,
+    0x08, 0x2e, 0xa1, 0x66, 0x28, 0xd9, 0x24, 0xb2, 0x76, 0x5b, 0xa2, 0x49, 0x6d, 0x8b, 0xd1, 0x25,
+    0x72, 0xf8, 0xf6, 0x64, 0x86, 0x68, 0x98, 0x16, 0xd4, 0xa4, 0x5c, 0xcc, 0x5d, 0x65, 0xb6, 0x92,
+    0x6c, 0x70, 0x48, 0x50, 0xfd, 0xed, 0xb9, 0xda, 0x5e, 0x15, 0x46, 0x57, 0xa7, 0x8d, 0x9d, 0x84,
+    0x90, 0xd8, 0xab, 0x00, 0x8c, 0xbc, 0xd3, 0x0a, 0xf7, 0xe4, 0x58, 0x05, 0xb8, 0xb3, 0x45, 0x06,
+    0xd0, 0x2c, 0x1e, 0x8f, 0xca, 0x3f, 0x0f, 0x02, 0xc1, 0xaf, 0xbd, 0x03, 0x01, 0x13, 0x8a, 0x6b,
+    0x3a, 0x91, 0x11, 0x41, 0x4f, 0x67, 0xdc, 0xea, 0x97, 0xf2, 0xcf, 0xce, 0xf0, 0xb4, 0xe6, 0x73,
+    0x96, 0xac, 0x74, 0x22, 0xe7, 0xad, 0x35, 0x85, 0xe2, 0xf9, 0x37, 0xe8, 0x1c, 0x75, 0xdf, 0x6e,
+    0x47, 0xf1, 0x1a, 0x71, 0x1d, 0x29, 0xc5, 0x89, 0x6f, 0xb7, 0x62, 0x0e, 0xaa, 0x18, 0xbe, 0x1b,
+    0xfc, 0x56, 0x3e, 0x4b, 0xc6, 0xd2, 0x79, 0x20, 0x9a, 0xdb, 0xc0, 0xfe, 0x78, 0xcd, 0x5a, 0xf4,
+    0x1f, 0xdd, 0xa8, 0x33, 0x88, 0x07, 0xc7, 0x31, 0xb1, 0x12, 0x10, 0x59, 0x27, 0x80, 0xec, 0x5f,
+    0x60, 0x51, 0x7f, 0xa9, 0x19, 0xb5, 0x4a, 0x0d, 0x2d, 0xe5, 0x7a, 0x9f, 0x93, 0xc9, 0x9c, 0xef,
+    0xa0, 0xe0, 0x3b, 0x4d, 0xae, 0x2a, 0xf5, 0xb0, 0xc8, 0xeb, 0xbb, 0x3c, 0x83, 0x53, 0x99, 0x61,
+    0x17, 0x2b, 0x04, 0x7e, 0xba, 0x77, 0xd6, 0x26, 0xe1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0c, 0x7d,
+  ];
+
+  static const List<int> _aesRcon = <int>[0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+
+  static int _xtime(int x) => ((x << 1) ^ ((x & 0x80) != 0 ? 0x1b : 0x00)) & 0xFF;
+
+  static int _gfMul(int a, int b) {
+    var p = 0;
+    var aa = a;
+    var bb = b;
+    for (var i = 0; i < 8; i++) {
+      if ((bb & 1) != 0) p ^= aa;
+      aa = _xtime(aa);
+      bb >>= 1;
+    }
+    return p & 0xFF;
+  }
+
+  static ({Uint8List roundKeys, int rounds}) _aesExpandKey(Uint8List key) {
+    final nk = key.length ~/ 4;
+    if (key.length != 16 && key.length != 24 && key.length != 32) {
+      throw ArgumentError('AES key must be 16, 24, or 32 bytes (got ${key.length})');
+    }
+    final nr = nk + 6;
+    final totalWords = 4 * (nr + 1);
+    final w = Uint8List(totalWords * 4);
+    w.setAll(0, key);
+    final temp = Uint8List(4);
+    for (var i = nk; i < totalWords; i++) {
+      temp[0] = w[(i - 1) * 4];
+      temp[1] = w[(i - 1) * 4 + 1];
+      temp[2] = w[(i - 1) * 4 + 2];
+      temp[3] = w[(i - 1) * 4 + 3];
+      if (i % nk == 0) {
+        final t0 = temp[0];
+        temp[0] = _aesSbox[temp[1]] ^ _aesRcon[i ~/ nk];
+        temp[1] = _aesSbox[temp[2]];
+        temp[2] = _aesSbox[temp[3]];
+        temp[3] = _aesSbox[t0];
+      } else if (nk > 6 && i % nk == 4) {
+        for (var j = 0; j < 4; j++) {
+          temp[j] = _aesSbox[temp[j]];
+        }
+      }
+      for (var j = 0; j < 4; j++) {
+        w[i * 4 + j] = w[(i - nk) * 4 + j] ^ temp[j];
+      }
+    }
+    return (roundKeys: w, rounds: nr);
+  }
+
+  static void _aesEncryptBlock(Uint8List block, Uint8List rk, int nr) {
+    for (var i = 0; i < 16; i++) {
+      block[i] ^= rk[i];
+    }
+    for (var round = 1; round <= nr; round++) {
+      for (var i = 0; i < 16; i++) {
+        block[i] = _aesSbox[block[i]];
+      }
+      // ShiftRows
+      var t = block[1];
+      block[1] = block[5];
+      block[5] = block[9];
+      block[9] = block[13];
+      block[13] = t;
+
+      t = block[2];
+      block[2] = block[10];
+      block[10] = t;
+      t = block[6];
+      block[6] = block[14];
+      block[14] = t;
+
+      t = block[15];
+      block[15] = block[11];
+      block[11] = block[7];
+      block[7] = block[3];
+      block[3] = t;
+
+      if (round < nr) {
+        for (var c = 0; c < 4; c++) {
+          final i = c * 4;
+          final s0 = block[i], s1 = block[i + 1], s2 = block[i + 2], s3 = block[i + 3];
+          final x0 = _xtime(s0 ^ s1);
+          final x1 = _xtime(s1 ^ s2);
+          final x2 = _xtime(s2 ^ s3);
+          final x3 = _xtime(s3 ^ s0);
+          final all = s0 ^ s1 ^ s2 ^ s3;
+          block[i] = s0 ^ x0 ^ all;
+          block[i + 1] = s1 ^ x1 ^ all;
+          block[i + 2] = s2 ^ x2 ^ all;
+          block[i + 3] = s3 ^ x3 ^ all;
+        }
+      }
+      final rkOff = round * 16;
+      for (var i = 0; i < 16; i++) {
+        block[i] ^= rk[rkOff + i];
+      }
+    }
+  }
+
+  static void _aesDecryptBlock(Uint8List block, Uint8List rk, int nr) {
+    var rkOff = nr * 16;
+    for (var i = 0; i < 16; i++) {
+      block[i] ^= rk[rkOff + i];
+    }
+    for (var round = nr - 1; round >= 0; round--) {
+      // InvShiftRows
+      var t = block[13];
+      block[13] = block[9];
+      block[9] = block[5];
+      block[5] = block[1];
+      block[1] = t;
+
+      t = block[2];
+      block[2] = block[10];
+      block[10] = t;
+      t = block[6];
+      block[6] = block[14];
+      block[14] = t;
+
+      t = block[3];
+      block[3] = block[7];
+      block[7] = block[11];
+      block[11] = block[15];
+      block[15] = t;
+
+      for (var i = 0; i < 16; i++) {
+        block[i] = _aesInvSbox[block[i]];
+      }
+      rkOff = round * 16;
+      for (var i = 0; i < 16; i++) {
+        block[i] ^= rk[rkOff + i];
+      }
+      if (round > 0) {
+        for (var c = 0; c < 4; c++) {
+          final i = c * 4;
+          final s0 = block[i], s1 = block[i + 1], s2 = block[i + 2], s3 = block[i + 3];
+          block[i] = _gfMul(s0, 0x0e) ^ _gfMul(s1, 0x0b) ^ _gfMul(s2, 0x0d) ^ _gfMul(s3, 0x09);
+          block[i + 1] = _gfMul(s0, 0x09) ^ _gfMul(s1, 0x0e) ^ _gfMul(s2, 0x0b) ^ _gfMul(s3, 0x0d);
+          block[i + 2] = _gfMul(s0, 0x0d) ^ _gfMul(s1, 0x09) ^ _gfMul(s2, 0x0e) ^ _gfMul(s3, 0x0b);
+          block[i + 3] = _gfMul(s0, 0x0b) ^ _gfMul(s1, 0x0d) ^ _gfMul(s2, 0x09) ^ _gfMul(s3, 0x0e);
+        }
+      }
+    }
+  }
+
+  static Uint8List aesCbcEncrypt(Uint8List plaintext, Uint8List key, Uint8List iv) {
+    if (iv.length != 16) {
+      throw ArgumentError('AES-CBC IV must be 16 bytes (got ${iv.length})');
+    }
+    final expanded = _aesExpandKey(key);
+    final padLen = 16 - (plaintext.length % 16);
+    final padded = Uint8List(plaintext.length + padLen)..setAll(0, plaintext);
+    for (var i = plaintext.length; i < padded.length; i++) {
+      padded[i] = padLen;
+    }
+    final out = Uint8List(padded.length);
+    final prev = Uint8List.fromList(iv);
+    final block = Uint8List(16);
+    for (var off = 0; off < padded.length; off += 16) {
+      for (var i = 0; i < 16; i++) {
+        block[i] = padded[off + i] ^ prev[i];
+      }
+      _aesEncryptBlock(block, expanded.roundKeys, expanded.rounds);
+      out.setRange(off, off + 16, block);
+      prev.setAll(0, block);
+    }
+    return out;
+  }
+
+  static Uint8List aesCbcDecrypt(Uint8List ciphertext, Uint8List key, Uint8List iv) {
+    if (iv.length != 16) {
+      throw ArgumentError('AES-CBC IV must be 16 bytes (got ${iv.length})');
+    }
+    if (ciphertext.isEmpty || ciphertext.length % 16 != 0) {
+      throw ArgumentError('AES-CBC ciphertext length must be a positive multiple of 16');
+    }
+    final expanded = _aesExpandKey(key);
+    final out = Uint8List(ciphertext.length);
+    final prev = Uint8List.fromList(iv);
+    final block = Uint8List(16);
+    for (var off = 0; off < ciphertext.length; off += 16) {
+      block.setRange(0, 16, ciphertext, off);
+      _aesDecryptBlock(block, expanded.roundKeys, expanded.rounds);
+      for (var i = 0; i < 16; i++) {
+        out[off + i] = block[i] ^ prev[i];
+      }
+      prev.setRange(0, 16, ciphertext, off);
+    }
+    // Constant-time PKCS#7 padding validation
+    final padLen = out.last;
+    var bad = (padLen < 1 || padLen > 16) ? 1 : 0;
+    final checkStart = out.length - 16;
+    for (var i = 0; i < 16; i++) {
+      final isPadByte = (16 - i) <= padLen;
+      if (isPadByte && out[checkStart + i] != padLen) {
+        bad |= 1;
+      }
+    }
+    if (bad != 0) {
+      throw StateError('AES-CBC padding verification failed');
+    }
+    return Uint8List.sublistView(out, 0, out.length - padLen);
+  }
+
+  static Uint8List _gcmMulBlock(Uint8List x, Uint8List y) {
+    final z = Uint8List(16);
+    final v = Uint8List.fromList(y);
+    for (var i = 0; i < 128; i++) {
+      final xBit = (x[i >> 3] >> (7 - (i & 7))) & 1;
+      if (xBit != 0) {
+        for (var j = 0; j < 16; j++) {
+          z[j] ^= v[j];
+        }
+      }
+      final lsb = v[15] & 1;
+      for (var j = 15; j > 0; j--) {
+        v[j] = ((v[j] >> 1) | ((v[j - 1] & 1) << 7)) & 0xFF;
+      }
+      v[0] = (v[0] >> 1) & 0xFF;
+      if (lsb != 0) {
+        v[0] ^= 0xE1;
+      }
+    }
+    return z;
+  }
+
+  static Uint8List _ghash(Uint8List h, Uint8List aad, Uint8List ciphertext) {
+    final y = Uint8List(16);
+    void feed(Uint8List data) {
+      for (var off = 0; off < data.length; off += 16) {
+        final take = math.min(16, data.length - off);
+        for (var i = 0; i < take; i++) {
+          y[i] ^= data[off + i];
+        }
+        final next = _gcmMulBlock(y, h);
+        y.setAll(0, next);
+      }
+    }
+
+    feed(aad);
+    feed(ciphertext);
+    final lenBlock = Uint8List(16);
+    final lb = ByteData.sublistView(lenBlock);
+    final aadBits = aad.length * 8;
+    final ctBits = ciphertext.length * 8;
+    lb.setUint32(0, (aadBits ~/ 0x100000000) & 0xFFFFFFFF, Endian.big);
+    lb.setUint32(4, aadBits & 0xFFFFFFFF, Endian.big);
+    lb.setUint32(8, (ctBits ~/ 0x100000000) & 0xFFFFFFFF, Endian.big);
+    lb.setUint32(12, ctBits & 0xFFFFFFFF, Endian.big);
+    for (var i = 0; i < 16; i++) {
+      y[i] ^= lenBlock[i];
+    }
+    return _gcmMulBlock(y, h);
+  }
+
+  static void _inc32(Uint8List counter) {
+    final bd = ByteData.sublistView(counter);
+    final next = (bd.getUint32(12, Endian.big) + 1) & 0xFFFFFFFF;
+    bd.setUint32(12, next, Endian.big);
+  }
+
+  static Uint8List _gcmBuildJ0(Uint8List h, Uint8List iv) {
+    if (iv.length == 12) {
+      final j0 = Uint8List(16)..setAll(0, iv);
+      j0[15] = 1;
+      return j0;
+    }
+    return _ghash(h, Uint8List(0), iv);
+  }
+
+  static Uint8List _gctr(Uint8List rk, int nr, Uint8List icb, Uint8List input) {
+    if (input.isEmpty) return Uint8List(0);
+    final out = Uint8List(input.length);
+    final cb = Uint8List.fromList(icb);
+    final ks = Uint8List(16);
+    for (var off = 0; off < input.length; off += 16) {
+      ks.setAll(0, cb);
+      _aesEncryptBlock(ks, rk, nr);
+      final take = math.min(16, input.length - off);
+      for (var i = 0; i < take; i++) {
+        out[off + i] = input[off + i] ^ ks[i];
+      }
+      _inc32(cb);
+    }
+    return out;
+  }
+
+  static Uint8List aesGcmEncrypt(
+    Uint8List plaintext,
+    Uint8List key,
+    Uint8List iv, {
+    Uint8List? aad,
+    int tagLength = 16,
+  }) {
+    if (iv.isEmpty) throw ArgumentError('AES-GCM IV must not be empty');
+    if (tagLength < 12 || tagLength > 16) {
+      throw ArgumentError('AES-GCM tagLength must be between 12 and 16 bytes');
+    }
+    final expanded = _aesExpandKey(key);
+    final h = Uint8List(16);
+    _aesEncryptBlock(h, expanded.roundKeys, expanded.rounds);
+    final j0 = _gcmBuildJ0(h, iv);
+    final icb = Uint8List.fromList(j0);
+    _inc32(icb);
+    final ct = _gctr(expanded.roundKeys, expanded.rounds, icb, plaintext);
+    final s = _ghash(h, aad ?? Uint8List(0), ct);
+    final fullTag = _gctr(expanded.roundKeys, expanded.rounds, j0, s);
+    final out = Uint8List(ct.length + tagLength)
+      ..setAll(0, ct)
+      ..setRange(ct.length, ct.length + tagLength, fullTag);
+    return out;
+  }
+
+  static Uint8List aesGcmDecrypt(
+    Uint8List ciphertextAndTag,
+    Uint8List key,
+    Uint8List iv, {
+    Uint8List? aad,
+    int tagLength = 16,
+  }) {
+    if (iv.isEmpty) throw ArgumentError('AES-GCM IV must not be empty');
+    if (tagLength < 12 || tagLength > 16) {
+      throw ArgumentError('AES-GCM tagLength must be between 12 and 16 bytes');
+    }
+    if (ciphertextAndTag.length < tagLength) {
+      throw StateError('AES-GCM ciphertext too short');
+    }
+    final expanded = _aesExpandKey(key);
+    final h = Uint8List(16);
+    _aesEncryptBlock(h, expanded.roundKeys, expanded.rounds);
+    final j0 = _gcmBuildJ0(h, iv);
+    final ctLen = ciphertextAndTag.length - tagLength;
+    final ct = Uint8List.sublistView(ciphertextAndTag, 0, ctLen);
+    final providedTag = Uint8List.sublistView(ciphertextAndTag, ctLen);
+    final s = _ghash(h, aad ?? Uint8List(0), ct);
+    final expectedTag = Uint8List.sublistView(
+      _gctr(expanded.roundKeys, expanded.rounds, j0, s),
+      0,
+      tagLength,
+    );
+    if (!constantTimeEquals(providedTag, expectedTag)) {
+      throw StateError('AES-GCM authentication failed');
+    }
+    final icb = Uint8List.fromList(j0);
+    _inc32(icb);
+    return _gctr(expanded.roundKeys, expanded.rounds, icb, ct);
+  }
+}
+
+// =============================================================================
+// Lightweight Pure-Dart Relational SQL Engine (Database / SQLite)
+// =============================================================================
+
+class _SqlColumnDef {
+  _SqlColumnDef({
+    required this.name,
+    this.type = 'TEXT',
+    this.primaryKey = false,
+    this.autoIncrement = false,
+    this.notNull = false,
+    this.defaultValue,
+  });
+
+  factory _SqlColumnDef.fromJson(Map<String, dynamic> m) => _SqlColumnDef(
+        name: m['name']?.toString() ?? '',
+        type: m['type']?.toString() ?? 'TEXT',
+        primaryKey: m['primaryKey'] == true,
+        autoIncrement: m['autoIncrement'] == true,
+        notNull: m['notNull'] == true,
+        defaultValue: m['defaultValue'],
+      );
+
+  final String name;
+  final String type;
+  final bool primaryKey;
+  final bool autoIncrement;
+  final bool notNull;
+  final Object? defaultValue;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'name': name,
+        'type': type,
+        'primaryKey': primaryKey,
+        'autoIncrement': autoIncrement,
+        'notNull': notNull,
+        'defaultValue': defaultValue,
+      };
+}
+
+class _SqlTable {
+  _SqlTable({
+    required this.name,
+    required this.columns,
+    required this.rows,
+    this.nextRowId = 1,
+  });
+
+  factory _SqlTable.fromJson(Map<String, dynamic> m) => _SqlTable(
+        name: m['name']?.toString() ?? '',
+        columns: < _SqlColumnDef>[
+          if (m['columns'] is List)
+            for (final c in m['columns'] as List)
+              if (c is Map) _SqlColumnDef.fromJson(Map<String, dynamic>.from(c)),
+        ],
+        rows: <Map<String, dynamic>>[
+          if (m['rows'] is List)
+            for (final r in m['rows'] as List)
+              if (r is Map) Map<String, dynamic>.from(r),
+        ],
+        nextRowId: (m['nextRowId'] as num?)?.toInt() ?? 1,
+      );
+
+  final String name;
+  final List<_SqlColumnDef> columns;
+  final List<Map<String, dynamic>> rows;
+  int nextRowId;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'name': name,
+        'columns': [for (final c in columns) c.toJson()],
+        'rows': [for (final r in rows) _cloneJsonSafe(r)],
+        'nextRowId': nextRowId,
+      };
+}
+
+class _MiniAppSqlEngine {
+  _MiniAppSqlEngine({
+    required this.name,
+    required this.loadPersisted,
+    required this.savePersisted,
+  }) {
+    final loaded = loadPersisted();
+    if (loaded != null) {
+      restoreSnapshot(loaded);
+    }
+  }
+
+  final String name;
+  final Map<String, dynamic>? Function() loadPersisted;
+  final void Function(Map<String, dynamic> snapshot) savePersisted;
+
+  final Map<String, _SqlTable> _tables = <String, _SqlTable>{};
+  Map<String, dynamic>? _manualTxSnapshot;
+
+  List<String> get tableNames => _tables.keys.toList(growable: false);
+
+  static bool looksLikeSql(String s) {
+    final upper = s.trimLeft().toUpperCase();
+    return upper.startsWith('SELECT ') ||
+        upper.startsWith('INSERT ') ||
+        upper.startsWith('UPDATE ') ||
+        upper.startsWith('DELETE ') ||
+        upper.startsWith('CREATE ') ||
+        upper.startsWith('DROP ') ||
+        upper.startsWith('ALTER ') ||
+        upper.startsWith('BEGIN') ||
+        upper.startsWith('COMMIT') ||
+        upper.startsWith('ROLLBACK') ||
+        upper.startsWith('PRAGMA ');
+  }
+
+  Map<String, dynamic> createSnapshot() => <String, dynamic>{
+        'tables': <String, dynamic>{
+          for (final e in _tables.entries) e.key: e.value.toJson(),
+        },
+      };
+
+  void restoreSnapshot(Map<String, dynamic> snapshot) {
+    _tables.clear();
+    final rawTables = snapshot['tables'];
+    if (rawTables is Map) {
+      for (final e in rawTables.entries) {
+        if (e.value is Map) {
+          final table = _SqlTable.fromJson(Map<String, dynamic>.from(e.value as Map));
+          _tables[table.name.toLowerCase()] = table;
+        }
+      }
+    }
+  }
+
+  void persist() {
+    savePersisted(createSnapshot());
+  }
+
+  bool dropTableIfExists(String tableName) {
+    final removed = _tables.remove(tableName.trim().toLowerCase()) != null;
+    if (removed) persist();
+    return removed;
+  }
+
+  Object? execute(String rawSql, [List<Object?> params = const <Object?>[]]) {
+    final statements = _splitStatements(rawSql);
+    if (statements.isEmpty) return <String, Object?>{'changes': 0};
+    if (statements.length == 1) {
+      return _executeSingle(statements.first, params);
+    }
+    Object? last;
+    var paramCursor = 0;
+    for (final stmt in statements) {
+      final count = _countPlaceholders(stmt);
+      final slice = params.length >= paramCursor + count
+          ? params.sublist(paramCursor, paramCursor + count)
+          : const <Object?>[];
+      paramCursor += count;
+      last = _executeSingle(stmt, slice);
+    }
+    return last;
+  }
+
+  List<Object?> query(String rawSql, [List<Object?> params = const <Object?>[]]) {
+    final res = _executeSingle(rawSql.trim().replaceFirst(RegExp(r';+\s*$'), ''), params);
+    if (res is List) return res;
+    return const <Object?>[];
+  }
+
+  Object? _executeSingle(String stmt, List<Object?> params) {
+    final clean = stmt.trim();
+    if (clean.isEmpty) return <String, Object?>{'changes': 0};
+    final upper = clean.toUpperCase();
+
+    if (upper == 'BEGIN' || upper.startsWith('BEGIN ')) {
+      _manualTxSnapshot = createSnapshot();
+      return <String, Object?>{'ok': true};
+    }
+    if (upper == 'COMMIT' || upper.startsWith('COMMIT ')) {
+      _manualTxSnapshot = null;
+      persist();
+      return <String, Object?>{'ok': true};
+    }
+    if (upper == 'ROLLBACK' || upper.startsWith('ROLLBACK ')) {
+      if (_manualTxSnapshot != null) {
+        restoreSnapshot(_manualTxSnapshot!);
+        _manualTxSnapshot = null;
+      }
+      return <String, Object?>{'ok': true};
+    }
+    if (upper.startsWith('CREATE TABLE')) {
+      return _execCreateTable(clean);
+    }
+    if (upper.startsWith('DROP TABLE')) {
+      return _execDropTable(clean);
+    }
+    if (upper.startsWith('ALTER TABLE')) {
+      return _execAlterTable(clean);
+    }
+    if (upper.startsWith('INSERT ')) {
+      return _execInsert(clean, params);
+    }
+    if (upper.startsWith('SELECT ')) {
+      return _execSelect(clean, params);
+    }
+    if (upper.startsWith('UPDATE ')) {
+      return _execUpdate(clean, params);
+    }
+    if (upper.startsWith('DELETE ')) {
+      return _execDelete(clean, params);
+    }
+    throw FormatException('Unsupported SQL statement: $clean');
+  }
+
+  Map<String, Object?> _execCreateTable(String sql) {
+    final m = RegExp(
+      r'^CREATE\s+TABLE\s+(IF\s+NOT\s+EXISTS\s+)?([`"\[]?[A-Za-z_][A-Za-z0-9_]*[`"\]]?)\s*\(([\s\S]+)\)$',
+      caseSensitive: false,
+    ).firstMatch(sql);
+    if (m == null) throw FormatException('Invalid CREATE TABLE syntax: $sql');
+    final ifNotExists = m.group(1) != null;
+    final rawName = _unquoteIdent(m.group(2)!);
+    final key = rawName.toLowerCase();
+    if (_tables.containsKey(key)) {
+      if (ifNotExists) return <String, Object?>{'ok': true, 'created': false};
+      throw StateError('Table already exists: $rawName');
+    }
+    final colParts = _splitTopLevelComma(m.group(3)!);
+    final cols = <_SqlColumnDef>[];
+    for (final part in colParts) {
+      final trimmed = part.trim();
+      if (trimmed.isEmpty) continue;
+      final up = trimmed.toUpperCase();
+      if (up.startsWith('PRIMARY KEY') || up.startsWith('FOREIGN KEY') || up.startsWith('UNIQUE') || up.startsWith('CHECK') || up.startsWith('CONSTRAINT')) {
+        continue;
+      }
+      final tokens = trimmed.split(RegExp(r'\s+'));
+      final colName = _unquoteIdent(tokens.first);
+      final colType = tokens.length > 1 ? tokens[1].toUpperCase() : 'TEXT';
+      final isPk = up.contains('PRIMARY KEY');
+      final isAuto = up.contains('AUTOINCREMENT') || (isPk && colType.startsWith('INT'));
+      final isNotNull = up.contains('NOT NULL');
+      Object? defVal;
+      final defMatch = RegExp(r'\bDEFAULT\s+(.+?)(?:\s+(?:NOT\s+NULL|PRIMARY|UNIQUE|CHECK)|$)', caseSensitive: false)
+          .firstMatch(trimmed);
+      if (defMatch != null) {
+        defVal = _parseLiteral(defMatch.group(1)!.trim());
+      }
+      cols.add(_SqlColumnDef(
+        name: colName,
+        type: colType,
+        primaryKey: isPk,
+        autoIncrement: isAuto,
+        notNull: isNotNull,
+        defaultValue: defVal,
+      ));
+    }
+    _tables[key] = _SqlTable(name: rawName, columns: cols, rows: <Map<String, dynamic>>[]);
+    if (_manualTxSnapshot == null) persist();
+    return <String, Object?>{'ok': true, 'created': true, 'table': rawName};
+  }
+
+  Map<String, Object?> _execDropTable(String sql) {
+    final m = RegExp(
+      r'^DROP\s+TABLE\s+(IF\s+EXISTS\s+)?([`"\[]?[A-Za-z_][A-Za-z0-9_]*[`"\]]?)$',
+      caseSensitive: false,
+    ).firstMatch(sql);
+    if (m == null) throw FormatException('Invalid DROP TABLE syntax: $sql');
+    final ifExists = m.group(1) != null;
+    final rawName = _unquoteIdent(m.group(2)!);
+    final existed = _tables.remove(rawName.toLowerCase()) != null;
+    if (!existed && !ifExists) throw StateError('No such table: $rawName');
+    if (existed && _manualTxSnapshot == null) persist();
+    return <String, Object?>{'ok': true, 'dropped': existed};
+  }
+
+  Map<String, Object?> _execAlterTable(String sql) {
+    final m = RegExp(
+      r'^ALTER\s+TABLE\s+([`"\[]?[A-Za-z_][A-Za-z0-9_]*[`"\]]?)\s+ADD\s+(?:COLUMN\s+)?(.+)$',
+      caseSensitive: false,
+    ).firstMatch(sql);
+    if (m == null) throw FormatException('Invalid ALTER TABLE syntax: $sql');
+    final table = _requireTable(_unquoteIdent(m.group(1)!));
+    final colDef = m.group(2)!.trim();
+    final tokens = colDef.split(RegExp(r'\s+'));
+    final colName = _unquoteIdent(tokens.first);
+    final colType = tokens.length > 1 ? tokens[1].toUpperCase() : 'TEXT';
+    table.columns.add(_SqlColumnDef(name: colName, type: colType));
+    for (final row in table.rows) {
+      row.putIfAbsent(colName, () => null);
+    }
+    if (_manualTxSnapshot == null) persist();
+    return <String, Object?>{'ok': true};
+  }
+
+  Map<String, Object?> _execInsert(String sql, List<Object?> params) {
+    final m = RegExp(
+      r'^INSERT\s+(?:OR\s+(REPLACE|IGNORE)\s+)?INTO\s+([`"\[]?[A-Za-z_][A-Za-z0-9_]*[`"\]]?)\s*(?:\(([^)]*)\))?\s*VALUES\s*([\s\S]+)$',
+      caseSensitive: false,
+    ).firstMatch(sql);
+    if (m == null) throw FormatException('Invalid INSERT syntax: $sql');
+    final conflictMode = m.group(1)?.toUpperCase();
+    final table = _requireTable(_unquoteIdent(m.group(2)!));
+    final explicitCols = m.group(3) != null
+        ? _splitTopLevelComma(m.group(3)!).map((s) => _unquoteIdent(s.trim())).where((s) => s.isNotEmpty).toList()
+        : table.columns.map((c) => c.name).toList();
+    final valueGroups = _extractValueTuples(m.group(4)!);
+    final pkCol = table.columns.where((c) => c.primaryKey).firstOrNull;
+    var paramIdx = 0;
+    var changes = 0;
+    Object? lastId;
+
+    for (final tuple in valueGroups) {
+      final rawVals = _splitTopLevelComma(tuple);
+      final row = <String, dynamic>{};
+      for (final col in table.columns) {
+        row[col.name] = col.defaultValue;
+      }
+      for (var i = 0; i < explicitCols.length && i < rawVals.length; i++) {
+        final token = rawVals[i].trim();
+        Object? val;
+        if (token == '?') {
+          val = paramIdx < params.length ? params[paramIdx++] : null;
+        } else {
+          val = _parseLiteral(token);
+        }
+        row[explicitCols[i]] = _cloneJsonSafe(val);
+      }
+      if (pkCol != null && (row[pkCol.name] == null) && pkCol.autoIncrement) {
+        row[pkCol.name] = table.nextRowId++;
+      } else if (pkCol != null && row[pkCol.name] is int) {
+        final v = row[pkCol.name] as int;
+        if (v >= table.nextRowId) table.nextRowId = v + 1;
+      }
+      if (pkCol != null && row[pkCol.name] != null) {
+        final existingIdx = table.rows.indexWhere((r) => r[pkCol.name] == row[pkCol.name]);
+        if (existingIdx >= 0) {
+          if (conflictMode == 'IGNORE') continue;
+          if (conflictMode == 'REPLACE') {
+            table.rows[existingIdx] = row;
+            changes++;
+            lastId = row[pkCol.name];
+            continue;
+          }
+          throw StateError('UNIQUE constraint failed: ${table.name}.${pkCol.name}');
+        }
+      }
+      table.rows.add(row);
+      changes++;
+      lastId = pkCol != null ? row[pkCol.name] : table.rows.length;
+    }
+    if (changes > 0 && _manualTxSnapshot == null) persist();
+    return <String, Object?>{'changes': changes, 'lastInsertRowId': lastId};
+  }
+
+  List<Object?> _execSelect(String sql, List<Object?> params) {
+    final m = RegExp(
+      r'^SELECT\s+(DISTINCT\s+)?([\s\S]+?)\s+FROM\s+([`"\[]?[A-Za-z_][A-Za-z0-9_]*[`"\]]?)(?:\s+WHERE\s+([\s\S]+?))?(?:\s+ORDER\s+BY\s+([\s\S]+?))?(?:\s+LIMIT\s+([0-9?]+)(?:\s+OFFSET\s+([0-9?]+))?)?$',
+      caseSensitive: false,
+    ).firstMatch(sql);
+    if (m == null) throw FormatException('Invalid SELECT syntax: $sql');
+    final distinct = m.group(1) != null;
+    final selectList = m.group(2)!.trim();
+    final table = _requireTable(_unquoteIdent(m.group(3)!));
+    final whereClause = m.group(4)?.trim();
+    final orderByClause = m.group(5)?.trim();
+    final limitToken = m.group(6)?.trim();
+    final offsetToken = m.group(7)?.trim();
+
+    final paramCursor = _SqlParamCursor(params);
+    List<Map<String, dynamic>> filtered;
+    if (whereClause != null && whereClause.isNotEmpty) {
+      final whereParams = _sliceWhereParams(whereClause, paramCursor);
+      filtered = <Map<String, dynamic>>[
+        for (final row in table.rows)
+          if (_evalWhere(whereClause, row, whereParams)) row,
+      ];
+    } else {
+      filtered = List<Map<String, dynamic>>.from(table.rows);
+    }
+
+    if (orderByClause != null && orderByClause.isNotEmpty) {
+      final specs = _splitTopLevelComma(orderByClause).map((part) {
+        final tokens = part.trim().split(RegExp(r'\s+'));
+        final col = _unquoteIdent(tokens.first);
+        final desc = tokens.length > 1 && tokens[1].toUpperCase() == 'DESC';
+        return (col: col, desc: desc);
+      }).toList(growable: false);
+      filtered.sort((a, b) {
+        for (final spec in specs) {
+          final cmp = _compareSqlValues(a[spec.col], b[spec.col]);
+          if (cmp != 0) return spec.desc ? -cmp : cmp;
+        }
+        return 0;
+      });
+    }
+
+    int? limitVal;
+    if (limitToken != null) {
+      limitVal = limitToken == '?' ? (paramCursor.next() as num?)?.toInt() : int.tryParse(limitToken);
+    }
+    int offsetVal = 0;
+    if (offsetToken != null) {
+      offsetVal = (offsetToken == '?' ? (paramCursor.next() as num?)?.toInt() : int.tryParse(offsetToken)) ?? 0;
+    }
+
+    // Check for aggregate functions (COUNT, SUM, AVG, MIN, MAX)
+    final projParts = _splitTopLevelComma(selectList).map((s) => s.trim()).where((s) => s.isNotEmpty).toList();
+    final hasAggregate = projParts.any((p) => RegExp(r'^(COUNT|SUM|AVG|MIN|MAX)\s*\(', caseSensitive: false).hasMatch(p));
+    if (hasAggregate) {
+      final aggRow = <String, Object?>{};
+      for (final part in projParts) {
+        final am = RegExp(
+          r'^(COUNT|SUM|AVG|MIN|MAX)\s*\(\s*([^)]+)\s*\)(?:\s+AS\s+([`"\[]?[A-Za-z_][A-Za-z0-9_]*[`"\]]?))?$',
+          caseSensitive: false,
+        ).firstMatch(part);
+        if (am != null) {
+          final fn = am.group(1)!.toUpperCase();
+          final arg = am.group(2)!.trim();
+          final alias = am.group(3) != null ? _unquoteIdent(am.group(3)!) : part;
+          if (fn == 'COUNT') {
+            aggRow[alias] = arg == '*'
+                ? filtered.length
+                : filtered.where((r) => r[_unquoteIdent(arg)] != null).length;
+          } else {
+            final col = _unquoteIdent(arg);
+            final nums = <num>[
+              for (final r in filtered)
+                if (r[col] is num) r[col] as num,
+            ];
+            if (fn == 'SUM') {
+              num sum = 0;
+              for (final n in nums) {
+                sum += n;
+              }
+              aggRow[alias] = nums.isEmpty ? null : sum;
+            } else if (fn == 'AVG') {
+              num sum = 0;
+              for (final n in nums) {
+                sum += n;
+              }
+              aggRow[alias] = nums.isEmpty ? null : sum / nums.length;
+            } else if (fn == 'MIN') {
+              aggRow[alias] = nums.isEmpty ? null : nums.reduce((a, b) => a < b ? a : b);
+            } else if (fn == 'MAX') {
+              aggRow[alias] = nums.isEmpty ? null : nums.reduce((a, b) => a > b ? a : b);
+            }
+          }
+        }
+      }
+      return <Object?>[aggRow];
+    }
+
+    var sliced = filtered;
+    if (offsetVal > 0) {
+      sliced = offsetVal >= sliced.length ? const <Map<String, dynamic>>[] : sliced.sublist(offsetVal);
+    }
+    if (limitVal != null && limitVal >= 0 && limitVal < sliced.length) {
+      sliced = sliced.sublist(0, limitVal);
+    }
+
+    final out = <Object?>[];
+    final seen = <String>{};
+    for (final row in sliced) {
+      Map<String, Object?> projected;
+      if (projParts.length == 1 && projParts.first == '*') {
+        projected = Map<String, Object?>.from(_cloneJsonSafe(row) as Map);
+      } else {
+        projected = <String, Object?>{};
+        for (final part in projParts) {
+          final asMatch = RegExp(r'^(.+?)\s+AS\s+([`"\[]?[A-Za-z_][A-Za-z0-9_]*[`"\]]?)$', caseSensitive: false)
+              .firstMatch(part);
+          final srcCol = _unquoteIdent((asMatch?.group(1) ?? part).trim());
+          final outCol = _unquoteIdent((asMatch?.group(2) ?? srcCol).trim());
+          projected[outCol] = _cloneJsonSafe(row[srcCol]);
+        }
+      }
+      if (distinct) {
+        final sig = jsonEncode(projected);
+        if (!seen.add(sig)) continue;
+      }
+      out.add(projected);
+    }
+    return out;
+  }
+
+  Map<String, Object?> _execUpdate(String sql, List<Object?> params) {
+    final m = RegExp(
+      r'^UPDATE\s+([`"\[]?[A-Za-z_][A-Za-z0-9_]*[`"\]]?)\s+SET\s+([\s\S]+?)(?:\s+WHERE\s+([\s\S]+))?$',
+      caseSensitive: false,
+    ).firstMatch(sql);
+    if (m == null) throw FormatException('Invalid UPDATE syntax: $sql');
+    final table = _requireTable(_unquoteIdent(m.group(1)!));
+    final setClause = m.group(2)!.trim();
+    final whereClause = m.group(3)?.trim();
+
+    final paramCursor = _SqlParamCursor(params);
+    final assignments = <({String col, Object? value})>[];
+    for (final part in _splitTopLevelComma(setClause)) {
+      final eq = part.indexOf('=');
+      if (eq <= 0) continue;
+      final col = _unquoteIdent(part.substring(0, eq).trim());
+      final rhs = part.substring(eq + 1).trim();
+      final val = rhs == '?' ? paramCursor.next() : _parseLiteral(rhs);
+      assignments.add((col: col, value: _cloneJsonSafe(val)));
+    }
+    final whereParams = (whereClause != null && whereClause.isNotEmpty)
+        ? _sliceWhereParams(whereClause, paramCursor)
+        : const <Object?>[];
+
+    var changes = 0;
+    for (final row in table.rows) {
+      if (whereClause == null || whereClause.isEmpty || _evalWhere(whereClause, row, whereParams)) {
+        for (final a in assignments) {
+          row[a.col] = a.value;
+        }
+        changes++;
+      }
+    }
+    if (changes > 0 && _manualTxSnapshot == null) persist();
+    return <String, Object?>{'changes': changes};
+  }
+
+  Map<String, Object?> _execDelete(String sql, List<Object?> params) {
+    final m = RegExp(
+      r'^DELETE\s+FROM\s+([`"\[]?[A-Za-z_][A-Za-z0-9_]*[`"\]]?)(?:\s+WHERE\s+([\s\S]+))?$',
+      caseSensitive: false,
+    ).firstMatch(sql);
+    if (m == null) throw FormatException('Invalid DELETE syntax: $sql');
+    final table = _requireTable(_unquoteIdent(m.group(1)!));
+    final whereClause = m.group(2)?.trim();
+    final before = table.rows.length;
+    if (whereClause == null || whereClause.isEmpty) {
+      table.rows.clear();
+    } else {
+      table.rows.removeWhere((row) => _evalWhere(whereClause, row, params));
+    }
+    final changes = before - table.rows.length;
+    if (changes > 0 && _manualTxSnapshot == null) persist();
+    return <String, Object?>{'changes': changes};
+  }
+
+  _SqlTable _requireTable(String rawName) {
+    final t = _tables[rawName.trim().toLowerCase()];
+    if (t == null) throw StateError('No such table: $rawName');
+    return t;
+  }
+
+  static String _unquoteIdent(String s) {
+    final t = s.trim();
+    if (t.length >= 2 &&
+        ((t.startsWith('`') && t.endsWith('`')) ||
+            (t.startsWith('"') && t.endsWith('"')) ||
+            (t.startsWith('[') && t.endsWith(']')))) {
+      return t.substring(1, t.length - 1);
+    }
+    return t;
+  }
+
+  static List<String> _splitStatements(String sql) {
+    final out = <String>[];
+    final buf = StringBuffer();
+    var inSingle = false;
+    var inDouble = false;
+    for (var i = 0; i < sql.length; i++) {
+      final ch = sql[i];
+      if (ch == "'" && !inDouble) {
+        inSingle = !inSingle;
+        buf.write(ch);
+      } else if (ch == '"' && !inSingle) {
+        inDouble = !inDouble;
+        buf.write(ch);
+      } else if (ch == ';' && !inSingle && !inDouble) {
+        final s = buf.toString().trim();
+        if (s.isNotEmpty) out.add(s);
+        buf.clear();
+      } else {
+        buf.write(ch);
+      }
+    }
+    final rem = buf.toString().trim();
+    if (rem.isNotEmpty) out.add(rem);
+    return out;
+  }
+
+  static int _countPlaceholders(String sql) {
+    var count = 0;
+    var inSingle = false;
+    var inDouble = false;
+    for (var i = 0; i < sql.length; i++) {
+      final ch = sql[i];
+      if (ch == "'" && !inDouble) {
+        inSingle = !inSingle;
+      } else if (ch == '"' && !inSingle) {
+        inDouble = !inDouble;
+      } else if (ch == '?' && !inSingle && !inDouble) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  static List<Object?> _sliceWhereParams(String whereClause, _SqlParamCursor cursor) {
+    final count = _countPlaceholders(whereClause);
+    return <Object?>[for (var i = 0; i < count; i++) cursor.next()];
+  }
+
+  static List<String> _splitTopLevelComma(String s) {
+    final out = <String>[];
+    final buf = StringBuffer();
+    var depth = 0;
+    var inSingle = false;
+    var inDouble = false;
+    for (var i = 0; i < s.length; i++) {
+      final ch = s[i];
+      if (ch == "'" && !inDouble) {
+        inSingle = !inSingle;
+        buf.write(ch);
+      } else if (ch == '"' && !inSingle) {
+        inDouble = !inDouble;
+        buf.write(ch);
+      } else if (!inSingle && !inDouble && ch == '(') {
+        depth++;
+        buf.write(ch);
+      } else if (!inSingle && !inDouble && ch == ')') {
+        if (depth > 0) depth--;
+        buf.write(ch);
+      } else if (!inSingle && !inDouble && depth == 0 && ch == ',') {
+        out.add(buf.toString());
+        buf.clear();
+      } else {
+        buf.write(ch);
+      }
+    }
+    if (buf.isNotEmpty) out.add(buf.toString());
+    return out;
+  }
+
+  static List<String> _extractValueTuples(String valuesClause) {
+    final out = <String>[];
+    var i = 0;
+    while (i < valuesClause.length) {
+      while (i < valuesClause.length && valuesClause[i] != '(') {
+        i++;
+      }
+      if (i >= valuesClause.length) break;
+      i++; // skip '('
+      final start = i;
+      var depth = 1;
+      var inSingle = false;
+      var inDouble = false;
+      while (i < valuesClause.length && depth > 0) {
+        final ch = valuesClause[i];
+        if (ch == "'" && !inDouble) {
+          if (inSingle && i + 1 < valuesClause.length && valuesClause[i + 1] == "'") {
+            i += 2;
+            continue;
+          }
+          inSingle = !inSingle;
+        } else if (ch == '"' && !inSingle) {
+          inDouble = !inDouble;
+        } else if (!inSingle && !inDouble) {
+          if (ch == '(') depth++;
+          if (ch == ')') depth--;
+        }
+        if (depth > 0) i++;
+      }
+      out.add(valuesClause.substring(start, i));
+      i++; // skip ')'
+    }
+    return out;
+  }
+
+  static Object? _parseLiteral(String token) {
+    final t = token.trim();
+    if (t.isEmpty) return null;
+    final up = t.toUpperCase();
+    if (up == 'NULL') return null;
+    if (up == 'TRUE') return true;
+    if (up == 'FALSE') return false;
+    if (t.length >= 2 && t.startsWith("'") && t.endsWith("'")) {
+      return t.substring(1, t.length - 1).replaceAll("''", "'");
+    }
+    if (t.length >= 2 && t.startsWith('"') && t.endsWith('"')) {
+      return t.substring(1, t.length - 1);
+    }
+    final iVal = int.tryParse(t);
+    if (iVal != null) return iVal;
+    final dVal = double.tryParse(t);
+    if (dVal != null) return dVal;
+    return t;
+  }
+
+  static int _compareSqlValues(Object? a, Object? b) {
+    if (a == null && b == null) return 0;
+    if (a == null) return -1;
+    if (b == null) return 1;
+    if (a is num && b is num) return a.compareTo(b);
+    if (a is bool && b is bool) return (a ? 1 : 0).compareTo(b ? 1 : 0);
+    return a.toString().compareTo(b.toString());
+  }
+
+  static bool _evalWhere(String expr, Map<String, dynamic> row, List<Object?> params) {
+    final cursor = _SqlParamCursor(params);
+    return _evalOr(expr.trim(), row, cursor);
+  }
+
+  static List<String> _splitTopLevelKeyword(String s, String keyword) {
+    final out = <String>[];
+    var start = 0;
+    var depth = 0;
+    var inSingle = false;
+    var inDouble = false;
+    final upper = s.toUpperCase();
+    final kwLen = keyword.length;
+    for (var i = 0; i < s.length; i++) {
+      final ch = s[i];
+      if (ch == "'" && !inDouble) {
+        inSingle = !inSingle;
+      } else if (ch == '"' && !inSingle) {
+        inDouble = !inDouble;
+      } else if (!inSingle && !inDouble) {
+        if (ch == '(') depth++;
+        if (ch == ')' && depth > 0) depth--;
+        if (depth == 0 && i + kwLen <= s.length && upper.startsWith(keyword, i)) {
+          final prevOk = i == 0 || RegExp(r'[\s)]').hasMatch(s[i - 1]);
+          final nextOk = i + kwLen == s.length || RegExp(r'[\s(]').hasMatch(s[i + kwLen]);
+          if (prevOk && nextOk) {
+            out.add(s.substring(start, i).trim());
+            start = i + kwLen;
+            i += kwLen - 1;
+          }
+        }
+      }
+    }
+    if (out.isEmpty) return <String>[s];
+    out.add(s.substring(start).trim());
+    return out;
+  }
+
+  static bool _evalOr(String expr, Map<String, dynamic> row, _SqlParamCursor cursor) {
+    final parts = _splitTopLevelKeyword(expr, 'OR');
+    if (parts.length > 1) {
+      var result = false;
+      for (final p in parts) {
+        // Always consume placeholders deterministically
+        final r = _evalAnd(p, row, cursor);
+        result = result || r;
+      }
+      return result;
+    }
+    return _evalAnd(expr, row, cursor);
+  }
+
+  static bool _evalAnd(String expr, Map<String, dynamic> row, _SqlParamCursor cursor) {
+    // Handle BETWEEN ... AND ... without splitting its internal AND
+    final upper = expr.toUpperCase();
+    if (!upper.contains(' BETWEEN ')) {
+      final parts = _splitTopLevelKeyword(expr, 'AND');
+      if (parts.length > 1) {
+        var result = true;
+        for (final p in parts) {
+          final r = _evalNot(p, row, cursor);
+          result = result && r;
+        }
+        return result;
+      }
+    }
+    return _evalNot(expr, row, cursor);
+  }
+
+  static bool _evalNot(String expr, Map<String, dynamic> row, _SqlParamCursor cursor) {
+    final trimmed = expr.trim();
+    if (trimmed.startsWith('(') && trimmed.endsWith(')') && _isSingleParenGroup(trimmed)) {
+      return _evalOr(trimmed.substring(1, trimmed.length - 1).trim(), row, cursor);
+    }
+    if (RegExp(r'^NOT\s+', caseSensitive: false).hasMatch(trimmed)) {
+      return !_evalNot(trimmed.replaceFirst(RegExp(r'^NOT\s+', caseSensitive: false), ''), row, cursor);
+    }
+    return _evalPredicate(trimmed, row, cursor);
+  }
+
+  static bool _isSingleParenGroup(String s) {
+    var depth = 0;
+    var inSingle = false;
+    for (var i = 0; i < s.length; i++) {
+      final ch = s[i];
+      if (ch == "'") inSingle = !inSingle;
+      if (inSingle) continue;
+      if (ch == '(') depth++;
+      if (ch == ')') depth--;
+      if (depth == 0 && i < s.length - 1) return false;
+    }
+    return depth == 0;
+  }
+
+  static Object? _resolveOperand(String token, Map<String, dynamic> row, _SqlParamCursor cursor) {
+    final t = token.trim();
+    if (t == '?') return cursor.next();
+    if ((t.startsWith("'") && t.endsWith("'")) ||
+        t.toUpperCase() == 'NULL' ||
+        t.toUpperCase() == 'TRUE' ||
+        t.toUpperCase() == 'FALSE' ||
+        num.tryParse(t) != null) {
+      return _parseLiteral(t);
+    }
+    final ident = _unquoteIdent(t);
+    if (row.containsKey(ident)) return row[ident];
+    final lower = ident.toLowerCase();
+    for (final e in row.entries) {
+      if (e.key.toLowerCase() == lower) return e.value;
+    }
+    return null;
+  }
+
+  static bool _evalPredicate(String pred, Map<String, dynamic> row, _SqlParamCursor cursor) {
+    // IS NOT NULL / IS NULL
+    final isNullMatch = RegExp(r'^(.+?)\s+IS\s+(NOT\s+)?NULL$', caseSensitive: false).firstMatch(pred);
+    if (isNullMatch != null) {
+      final val = _resolveOperand(isNullMatch.group(1)!, row, cursor);
+      final negated = isNullMatch.group(2) != null;
+      return negated ? val != null : val == null;
+    }
+    // BETWEEN
+    final betweenMatch = RegExp(r'^(.+?)\s+BETWEEN\s+(.+?)\s+AND\s+(.+)$', caseSensitive: false).firstMatch(pred);
+    if (betweenMatch != null) {
+      final lhs = _resolveOperand(betweenMatch.group(1)!, row, cursor);
+      final low = _resolveOperand(betweenMatch.group(2)!, row, cursor);
+      final high = _resolveOperand(betweenMatch.group(3)!, row, cursor);
+      return _compareSqlValues(lhs, low) >= 0 && _compareSqlValues(lhs, high) <= 0;
+    }
+    // IN / NOT IN
+    final inMatch = RegExp(r'^(.+?)\s+(NOT\s+)?IN\s*\(([\s\S]+)\)$', caseSensitive: false).firstMatch(pred);
+    if (inMatch != null) {
+      final lhs = _resolveOperand(inMatch.group(1)!, row, cursor);
+      final negated = inMatch.group(2) != null;
+      final items = _splitTopLevelComma(inMatch.group(3)!)
+          .map((t) => _resolveOperand(t, row, cursor))
+          .toList(growable: false);
+      final found = items.any((v) => _sqlEquals(lhs, v));
+      return negated ? !found : found;
+    }
+    // LIKE / NOT LIKE
+    final likeMatch = RegExp(r'^(.+?)\s+(NOT\s+)?LIKE\s+(.+)$', caseSensitive: false).firstMatch(pred);
+    if (likeMatch != null) {
+      final lhs = _resolveOperand(likeMatch.group(1)!, row, cursor)?.toString() ?? '';
+      final negated = likeMatch.group(2) != null;
+      final pattern = _resolveOperand(likeMatch.group(3)!, row, cursor)?.toString() ?? '';
+      final escaped = RegExp.escape(pattern).replaceAll('%', '.*').replaceAll('_', '.');
+      final matched = RegExp('^$escaped\$', caseSensitive: false, dotAll: true).hasMatch(lhs);
+      return negated ? !matched : matched;
+    }
+    // Binary comparison operators
+    final cmpMatch = RegExp(r'^(.+?)\s*(<=|>=|<>|!=|==|=|<|>)\s*(.+)$').firstMatch(pred);
+    if (cmpMatch != null) {
+      final lhs = _resolveOperand(cmpMatch.group(1)!, row, cursor);
+      final op = cmpMatch.group(2)!;
+      final rhs = _resolveOperand(cmpMatch.group(3)!, row, cursor);
+      if (lhs == null || rhs == null) {
+        if (op == '!=' || op == '<>') return lhs != rhs;
+        return false;
+      }
+      return switch (op) {
+        '=' || '==' => _sqlEquals(lhs, rhs),
+        '!=' || '<>' => !_sqlEquals(lhs, rhs),
+        '<' => _compareSqlValues(lhs, rhs) < 0,
+        '<=' => _compareSqlValues(lhs, rhs) <= 0,
+        '>' => _compareSqlValues(lhs, rhs) > 0,
+        '>=' => _compareSqlValues(lhs, rhs) >= 0,
+        _ => false,
+      };
+    }
+    final val = _resolveOperand(pred, row, cursor);
+    return val == true || (val is num && val != 0);
+  }
+
+  static bool _sqlEquals(Object? a, Object? b) {
+    if (a == b) return true;
+    if (a is num && b is num) return a == b;
+    if (a == null || b == null) return false;
+    return a.toString() == b.toString();
+  }
+}
+
+class _SqlParamCursor {
+  _SqlParamCursor(this.params);
+  final List<Object?> params;
+  int _index = 0;
+
+  Object? next() => _index < params.length ? params[_index++] : null;
+}
+
+// =============================================================================
+// Lightweight Pure-Dart XML & HTML Parser (XMLParser / DOMParser)
+// =============================================================================
+
+class _MiniAppDomNode {
+  _MiniAppDomNode({
+    required this.nodeType,
+    required this.tagName,
+    this.text = '',
+    Map<String, String>? attributes,
+    this.isXml = false,
+  }) : attributes = attributes ?? <String, String>{};
+
+  final int nodeType; // 1 = element, 3 = text, 9 = document
+  final String tagName;
+  final String text;
+  final Map<String, String> attributes;
+  final bool isXml;
+  final List<_MiniAppDomNode> childNodes = <_MiniAppDomNode>[];
+  _MiniAppDomNode? parent;
+
+  List<_MiniAppDomNode> get children =>
+      childNodes.where((n) => n.nodeType == 1).toList(growable: false);
+
+  String get localName {
+    final colon = tagName.indexOf(':');
+    return colon >= 0 ? tagName.substring(colon + 1) : tagName;
+  }
+
+  String get id => attributes['id'] ?? '';
+  String get className => attributes['class'] ?? '';
+  List<String> get classList =>
+      className.trim().isEmpty ? const <String>[] : className.trim().split(RegExp(r'\s+'));
+
+  String get textContent {
+    if (nodeType == 3) return text;
+    final sb = StringBuffer();
+    for (final c in childNodes) {
+      sb.write(c.textContent);
+    }
+    return sb.toString();
+  }
+
+  String get innerHTML {
+    if (nodeType == 3) return text;
+    final sb = StringBuffer();
+    for (final c in childNodes) {
+      sb.write(c.outerHTML);
+    }
+    return sb.toString();
+  }
+
+  String get outerHTML {
+    if (nodeType == 3) return text;
+    if (nodeType == 9) return innerHTML;
+    final sb = StringBuffer('<$tagName');
+    attributes.forEach((k, v) {
+      sb.write(' $k="${v.replaceAll('"', '&quot;')}"');
+    });
+    if (childNodes.isEmpty && isXml) {
+      sb.write('/>');
+      return sb.toString();
+    }
+    sb.write('>');
+    sb.write(innerHTML);
+    sb.write('</$tagName>');
+    return sb.toString();
+  }
+
+  void appendChild(_MiniAppDomNode child) {
+    child.parent = this;
+    childNodes.add(child);
+  }
+
+  List<_MiniAppDomNode> descendants() {
+    final out = <_MiniAppDomNode>[];
+    void walk(_MiniAppDomNode node) {
+      for (final c in node.childNodes) {
+        if (c.nodeType == 1) {
+          out.add(c);
+          walk(c);
+        }
+      }
+    }
+
+    walk(this);
+    return out;
+  }
+
+  _MiniAppDomNode? getElementById(String targetId) {
+    if (targetId.isEmpty) return null;
+    for (final el in descendants()) {
+      if (el.id == targetId) return el;
+    }
+    return null;
+  }
+
+  List<_MiniAppDomNode> getElementsByTagName(String query) {
+    final q = query.trim();
+    if (q.isEmpty) return const <_MiniAppDomNode>[];
+    final lower = q.toLowerCase();
+    return <_MiniAppDomNode>[
+      for (final el in descendants())
+        if (q == '*' ||
+            (isXml
+                ? (el.tagName == q || el.localName == q || el.tagName.toLowerCase() == lower)
+                : el.tagName.toLowerCase() == lower))
+          el,
+    ];
+  }
+
+  List<_MiniAppDomNode> getElementsByClassName(String names) {
+    final wanted = names.trim().split(RegExp(r'\s+')).where((s) => s.isNotEmpty).toList();
+    if (wanted.isEmpty) return const <_MiniAppDomNode>[];
+    return <_MiniAppDomNode>[
+      for (final el in descendants())
+        if (wanted.every((w) => el.classList.contains(w))) el,
+    ];
+  }
+
+  List<_MiniAppDomNode> querySelectorAll(String selectorList) {
+    final selectors = selectorList
+        .split(',')
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList(growable: false);
+    if (selectors.isEmpty) return const <_MiniAppDomNode>[];
+    final all = descendants();
+    final matched = <_MiniAppDomNode>[];
+    final seen = <_MiniAppDomNode>{};
+    for (final el in all) {
+      for (final sel in selectors) {
+        if (_matchesSelector(el, sel, scopeRoot: this)) {
+          if (seen.add(el)) matched.add(el);
+          break;
+        }
+      }
+    }
+    return matched;
+  }
+
+  _MiniAppDomNode? querySelector(String selectorList) {
+    final list = querySelectorAll(selectorList);
+    return list.isNotEmpty ? list.first : null;
+  }
+
+  static bool _matchesSelector(
+    _MiniAppDomNode el,
+    String selector, {
+    required _MiniAppDomNode scopeRoot,
+  }) {
+    final parts = _tokenizeSelector(selector);
+    if (parts.isEmpty) return false;
+    return _matchTokensFromRight(el, parts, parts.length - 1, scopeRoot);
+  }
+
+  static List<({String combinator, String compound})> _tokenizeSelector(String sel) {
+    final out = <({String combinator, String compound})>[];
+    var i = 0;
+    var pendingComb = '';
+    while (i < sel.length) {
+      while (i < sel.length && sel[i].trim().isEmpty) {
+        i++;
+      }
+      if (i >= sel.length) break;
+      if (sel[i] == '>' || sel[i] == '+' || sel[i] == '~') {
+        pendingComb = sel[i];
+        i++;
+        continue;
+      }
+      final start = i;
+      var inBracket = false;
+      var inQuote = '';
+      while (i < sel.length) {
+        final ch = sel[i];
+        if (inQuote.isNotEmpty) {
+          if (ch == inQuote) inQuote = '';
+        } else if (ch == '"' || ch == "'") {
+          inQuote = ch;
+        } else if (ch == '[') {
+          inBracket = true;
+        } else if (ch == ']') {
+          inBracket = false;
+        } else if (!inBracket && (ch.trim().isEmpty || ch == '>' || ch == '+' || ch == '~')) {
+          break;
+        }
+        i++;
+      }
+      final compound = sel.substring(start, i);
+      out.add((combinator: out.isEmpty ? '' : (pendingComb.isEmpty ? ' ' : pendingComb), compound: compound));
+      pendingComb = '';
+    }
+    return out;
+  }
+
+  static bool _matchTokensFromRight(
+    _MiniAppDomNode el,
+    List<({String combinator, String compound})> parts,
+    int idx,
+    _MiniAppDomNode scopeRoot,
+  ) {
+    if (!_matchesCompound(el, parts[idx].compound)) return false;
+    if (idx == 0) return true;
+    final comb = parts[idx].combinator;
+    if (comb == '>') {
+      final p = el.parent;
+      if (p == null || p == scopeRoot || p.nodeType != 1) return false;
+      return _matchTokensFromRight(p, parts, idx - 1, scopeRoot);
+    }
+    if (comb == ' ') {
+      var p = el.parent;
+      while (p != null && p != scopeRoot && p.nodeType == 1) {
+        if (_matchTokensFromRight(p, parts, idx - 1, scopeRoot)) return true;
+        p = p.parent;
+      }
+      return false;
+    }
+    if (comb == '+' || comb == '~') {
+      final p = el.parent;
+      if (p == null) return false;
+      final siblings = p.children;
+      final pos = siblings.indexOf(el);
+      if (pos <= 0) return false;
+      if (comb == '+') {
+        return _matchTokensFromRight(siblings[pos - 1], parts, idx - 1, scopeRoot);
+      }
+      for (var s = pos - 1; s >= 0; s--) {
+        if (_matchTokensFromRight(siblings[s], parts, idx - 1, scopeRoot)) return true;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  static bool _matchesCompound(_MiniAppDomNode el, String compound) {
+    var rest = compound.trim();
+    if (rest.isEmpty) return false;
+    // Extract pseudo-classes (:first-child, :last-child, :nth-child(n))
+    final pseudoMatches = RegExp(r':([a-zA-Z-]+)(?:\(([^)]*)\))?').allMatches(rest).toList();
+    rest = rest.replaceAll(RegExp(r':([a-zA-Z-]+)(?:\(([^)]*)\))?'), '');
+
+    // Extract attribute selectors [attr], [attr=val], [attr^=val], [attr$=val], [attr*=val]
+    final attrMatches = RegExp(r'\[([^\]]+)\]').allMatches(rest).toList();
+    rest = rest.replaceAll(RegExp(r'\[([^\]]+)\]'), '');
+
+    // Remaining: optional tag + #id + .class...
+    final tagMatch = RegExp(r'^([*A-Za-z0-9_:-]+)').firstMatch(rest);
+    if (tagMatch != null) {
+      final tag = tagMatch.group(1)!;
+      if (tag != '*') {
+        final match = el.isXml
+            ? (el.tagName == tag || el.localName == tag || el.tagName.toLowerCase() == tag.toLowerCase())
+            : (el.tagName.toLowerCase() == tag.toLowerCase());
+        if (!match) return false;
+      }
+      rest = rest.substring(tag.length);
+    }
+
+    for (final m in RegExp(r'([#.])([A-Za-z0-9_-]+)').allMatches(rest)) {
+      final kind = m.group(1);
+      final val = m.group(2)!;
+      if (kind == '#' && el.id != val) return false;
+      if (kind == '.' && !el.classList.contains(val)) return false;
+    }
+
+    for (final am in attrMatches) {
+      final inner = am.group(1)!.trim();
+      final opMatch = RegExp(r'^([A-Za-z0-9_:-]+)\s*(\^=|\$=|\*=|=)\s*(.+)$').firstMatch(inner);
+      if (opMatch == null) {
+        if (!el.attributes.containsKey(inner)) return false;
+      } else {
+        final key = opMatch.group(1)!;
+        final op = opMatch.group(2)!;
+        var expected = opMatch.group(3)!.trim();
+        if (expected.length >= 2 &&
+            ((expected.startsWith('"') && expected.endsWith('"')) ||
+                (expected.startsWith("'") && expected.endsWith("'")))) {
+          expected = expected.substring(1, expected.length - 1);
+        }
+        final actual = el.attributes[key];
+        if (actual == null) return false;
+        final ok = switch (op) {
+          '=' => actual == expected,
+          '^=' => actual.startsWith(expected),
+          '\$=' => actual.endsWith(expected),
+          '*=' => actual.contains(expected),
+          _ => false,
+        };
+        if (!ok) return false;
+      }
+    }
+
+    for (final pm in pseudoMatches) {
+      final name = pm.group(1)!.toLowerCase();
+      final arg = pm.group(2)?.trim() ?? '';
+      final siblings = el.parent?.children ?? const <_MiniAppDomNode>[];
+      final idx = siblings.indexOf(el);
+      if (name == 'first-child' && idx != 0) return false;
+      if (name == 'last-child' && idx != siblings.length - 1) return false;
+      if (name == 'nth-child') {
+        final n = int.tryParse(arg);
+        if (n == null || idx + 1 != n) return false;
+      }
+    }
+    return true;
+  }
+
+  Map<String, Object?> toJsObject() {
+    if (nodeType == 3) {
+      return <String, Object?>{
+        'nodeType': 3,
+        'nodeName': '#text',
+        'textContent': text,
+        'text': text,
+      };
+    }
+    final childElems = children;
+    return <String, Object?>{
+      'nodeType': nodeType,
+      'nodeName': tagName,
+      'tagName': tagName,
+      'localName': localName,
+      'id': id,
+      'className': className,
+      'classList': classList,
+      'attributes': Map<String, Object?>.from(attributes),
+      'children': <Object?>[for (final c in childElems) c.toJsObject()],
+      'childNodes': <Object?>[for (final c in childNodes) c.toJsObject()],
+      'firstElementChild': childElems.isNotEmpty ? childElems.first.toJsObject() : null,
+      'lastElementChild': childElems.isNotEmpty ? childElems.last.toJsObject() : null,
+      'textContent': textContent,
+      'innerText': textContent,
+      'text': textContent,
+      'innerHTML': innerHTML,
+      'outerHTML': outerHTML,
+      'getAttribute': ScriptingHostFunction.sync((args) {
+        final k = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+        return attributes[k];
+      }),
+      'hasAttribute': ScriptingHostFunction.sync((args) {
+        final k = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+        return attributes.containsKey(k);
+      }),
+      'getElementById': ScriptingHostFunction.sync((args) {
+        final target = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+        return getElementById(target)?.toJsObject();
+      }),
+      'getElementsByTagName': ScriptingHostFunction.sync((args) {
+        final tag = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+        return <Object?>[for (final el in getElementsByTagName(tag)) el.toJsObject()];
+      }),
+      'getElementsByClassName': ScriptingHostFunction.sync((args) {
+        final cls = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+        return <Object?>[for (final el in getElementsByClassName(cls)) el.toJsObject()];
+      }),
+      'querySelector': ScriptingHostFunction.sync((args) {
+        final sel = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+        return querySelector(sel)?.toJsObject();
+      }),
+      'querySelectorAll': ScriptingHostFunction.sync((args) {
+        final sel = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+        return <Object?>[for (final el in querySelectorAll(sel)) el.toJsObject()];
+      }),
+    };
+  }
+
+  Map<String, Object?> toDocumentJsObject() {
+    final docEl = children.isNotEmpty ? children.first : null;
+    final bodyEl = getElementsByTagName('body').firstOrNull;
+    final headEl = getElementsByTagName('head').firstOrNull;
+    return <String, Object?>{
+      ...toJsObject(),
+      'documentElement': docEl?.toJsObject(),
+      'body': bodyEl?.toJsObject(),
+      'head': headEl?.toJsObject(),
+      'title': getElementsByTagName('title').firstOrNull?.textContent ?? '',
+      'toJSON': ScriptingHostFunction.sync((_) => toPlainJson()),
+    };
+  }
+
+  Object? toPlainJson() {
+    if (nodeType == 9) {
+      final root = children.isNotEmpty ? children.first : null;
+      if (root == null) return <String, Object?>{};
+      return <String, Object?>{root.tagName: root.toPlainJson()};
+    }
+    if (nodeType == 3) return text;
+    final childElems = children;
+    if (childElems.isEmpty && attributes.isEmpty) {
+      return textContent.trim();
+    }
+    final out = <String, Object?>{};
+    if (attributes.isNotEmpty) {
+      out['@attributes'] = Map<String, Object?>.from(attributes);
+    }
+    if (childElems.isEmpty) {
+      final txt = textContent.trim();
+      if (txt.isNotEmpty) out['#text'] = txt;
+      return out;
+    }
+    for (final c in childElems) {
+      final val = c.toPlainJson();
+      final existing = out[c.tagName];
+      if (existing == null) {
+        out[c.tagName] = val;
+      } else if (existing is List) {
+        existing.add(val);
+      } else {
+        out[c.tagName] = <Object?>[existing, val];
+      }
+    }
+    return out;
+  }
+}
+
+abstract final class _MiniAppXmlDomParser {
+  static const Set<String> _htmlVoidTags = <String>{
+    'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
+    'link', 'meta', 'param', 'source', 'track', 'wbr',
+  };
+
+  static _MiniAppDomNode parse(String input, {required bool isXml}) {
+    final doc = _MiniAppDomNode(nodeType: 9, tagName: '#document', isXml: isXml);
+    final stack = <_MiniAppDomNode>[doc];
+    var i = 0;
+    final len = input.length;
+
+    while (i < len) {
+      final lt = input.indexOf('<', i);
+      if (lt < 0) {
+        final rem = _decodeEntities(input.substring(i));
+        if (rem.isNotEmpty) {
+          stack.last.appendChild(_MiniAppDomNode(nodeType: 3, tagName: '#text', text: rem, isXml: isXml));
+        }
+        break;
+      }
+      if (lt > i) {
+        final txt = _decodeEntities(input.substring(i, lt));
+        if (txt.isNotEmpty) {
+          stack.last.appendChild(_MiniAppDomNode(nodeType: 3, tagName: '#text', text: txt, isXml: isXml));
+        }
+      }
+
+      // CDATA
+      if (input.startsWith('<![CDATA[', lt)) {
+        final end = input.indexOf(']]>', lt + 9);
+        final content = end >= 0 ? input.substring(lt + 9, end) : input.substring(lt + 9);
+        stack.last.appendChild(_MiniAppDomNode(nodeType: 3, tagName: '#text', text: content, isXml: isXml));
+        i = end >= 0 ? end + 3 : len;
+        continue;
+      }
+      // Comment
+      if (input.startsWith('<!--', lt)) {
+        final end = input.indexOf('-->', lt + 4);
+        i = end >= 0 ? end + 3 : len;
+        continue;
+      }
+      // Processing instruction <?xml ... ?>
+      if (input.startsWith('<?', lt)) {
+        final end = input.indexOf('?>', lt + 2);
+        i = end >= 0 ? end + 2 : len;
+        continue;
+      }
+      // DOCTYPE / declaration
+      if (input.startsWith('<!', lt)) {
+        final end = input.indexOf('>', lt + 2);
+        i = end >= 0 ? end + 1 : len;
+        continue;
+      }
+
+      final gt = _findTagClose(input, lt + 1);
+      if (gt < 0) break;
+      final tagInner = input.substring(lt + 1, gt).trim();
+      i = gt + 1;
+      if (tagInner.isEmpty) continue;
+
+      // Closing tag
+      if (tagInner.startsWith('/')) {
+        final closeName = tagInner.substring(1).trim();
+        final closeLower = closeName.toLowerCase();
+        for (var k = stack.length - 1; k >= 1; k--) {
+          final matches = isXml
+              ? stack[k].tagName == closeName
+              : stack[k].tagName.toLowerCase() == closeLower;
+          if (matches) {
+            stack.removeRange(k, stack.length);
+            break;
+          }
+        }
+        continue;
+      }
+
+      final selfClosing = tagInner.endsWith('/');
+      final cleanInner = selfClosing ? tagInner.substring(0, tagInner.length - 1).trim() : tagInner;
+      final parsedTag = _parseTagAndAttrs(cleanInner);
+      if (parsedTag.name.isEmpty) continue;
+
+      final el = _MiniAppDomNode(
+        nodeType: 1,
+        tagName: parsedTag.name,
+        attributes: parsedTag.attrs,
+        isXml: isXml,
+      );
+      stack.last.appendChild(el);
+
+      final lowerName = parsedTag.name.toLowerCase();
+      final isVoid = !isXml && _htmlVoidTags.contains(lowerName);
+      if (!selfClosing && !isVoid) {
+        if (!isXml && (lowerName == 'script' || lowerName == 'style')) {
+          final closeRe = RegExp('</$lowerName\\s*>', caseSensitive: false);
+          final closeMatch = closeRe.firstMatch(input.substring(i));
+          if (closeMatch != null) {
+            final rawText = input.substring(i, i + closeMatch.start);
+            if (rawText.isNotEmpty) {
+              el.appendChild(_MiniAppDomNode(nodeType: 3, tagName: '#text', text: rawText, isXml: isXml));
+            }
+            i += closeMatch.end;
+            continue;
+          }
+        }
+        stack.add(el);
+      }
+    }
+    return doc;
+  }
+
+  static int _findTagClose(String s, int start) {
+    var quote = '';
+    for (var i = start; i < s.length; i++) {
+      final ch = s[i];
+      if (quote.isNotEmpty) {
+        if (ch == quote) quote = '';
+      } else if (ch == '"' || ch == "'") {
+        quote = ch;
+      } else if (ch == '>') {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  static ({String name, Map<String, String> attrs}) _parseTagAndAttrs(String raw) {
+    var i = 0;
+    while (i < raw.length && raw[i].trim().isNotEmpty) {
+      i++;
+    }
+    final name = raw.substring(0, i);
+    final attrs = <String, String>{};
+    while (i < raw.length) {
+      while (i < raw.length && raw[i].trim().isEmpty) {
+        i++;
+      }
+      if (i >= raw.length) break;
+      final keyStart = i;
+      while (i < raw.length && raw[i] != '=' && raw[i].trim().isNotEmpty) {
+        i++;
+      }
+      final key = raw.substring(keyStart, i).trim();
+      if (key.isEmpty) {
+        i++;
+        continue;
+      }
+      while (i < raw.length && raw[i].trim().isEmpty) {
+        i++;
+      }
+      if (i < raw.length && raw[i] == '=') {
+        i++;
+        while (i < raw.length && raw[i].trim().isEmpty) {
+          i++;
+        }
+        String val = '';
+        if (i < raw.length && (raw[i] == '"' || raw[i] == "'")) {
+          final q = raw[i++];
+          final valStart = i;
+          while (i < raw.length && raw[i] != q) {
+            i++;
+          }
+          val = _decodeEntities(raw.substring(valStart, i));
+          if (i < raw.length) i++;
+        } else {
+          final valStart = i;
+          while (i < raw.length && raw[i].trim().isNotEmpty) {
+            i++;
+          }
+          val = _decodeEntities(raw.substring(valStart, i));
+        }
+        attrs[key] = val;
+      } else {
+        attrs[key] = '';
+      }
+    }
+    return (name: name, attrs: attrs);
+  }
+
+  static String _decodeEntities(String s) {
+    if (!s.contains('&')) return s;
+    return s.replaceAllMapped(RegExp(r'&(#[xX][0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);'), (m) {
+      final token = m.group(1)!;
+      if (token.startsWith('#x') || token.startsWith('#X')) {
+        final code = int.tryParse(token.substring(2), radix: 16);
+        return code != null ? String.fromCharCode(code) : m.group(0)!;
+      }
+      if (token.startsWith('#')) {
+        final code = int.tryParse(token.substring(1));
+        return code != null ? String.fromCharCode(code) : m.group(0)!;
+      }
+      return switch (token) {
+        'amp' => '&',
+        'lt' => '<',
+        'gt' => '>',
+        'quot' => '"',
+        'apos' => "'",
+        'nbsp' => ' ',
+        _ => m.group(0)!,
+      };
+    });
   }
 }

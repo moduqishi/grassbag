@@ -19,8 +19,11 @@ import { createGunzip, createInflateRaw, gunzipSync, inflateRawSync } from 'node
 const DEFAULT_MAX_ENTRIES = 2500;
 const DEFAULT_MAX_EXTRACT_BYTES = 8 * 1024 * 1024;
 const MAX_ZIP_EOCD_SCAN = 65535 + 22;
+const MAX_ZIP_CENTRAL_RECORDS = 50_000;
 const MAX_TAR_SCAN_BYTES = 128 * 1024 * 1024;
 const MAX_TAR_META_BYTES = 64 * 1024;
+const MAX_SAFE_TAR_INT = Number.MAX_SAFE_INTEGER - 511;
+const MAX_SAFE_TAR_INT_BIGINT = BigInt(MAX_SAFE_TAR_INT);
 
 function normalizeArchiveEntryPath(rawPath) {
   if (typeof rawPath !== 'string') return '';
@@ -49,17 +52,29 @@ function dosDateTimeToMs(dosTime, dosDate) {
 function parseOctal(buf, start, len) {
   const slice = buf.subarray(start, start + len);
   if (slice.length > 0 && (slice[0] & 0x80) !== 0) {
-    // GNU base-256 big-endian extension
-    let val = BigInt(slice[0] & 0x7f);
+    // GNU base-256 big-endian extension: only accept non-negative values (0x80 prefix)
+    if (slice[0] !== 0x80) {
+      throw Object.assign(
+        new Error('Invalid negative or out-of-range GNU base-256 value in TAR header'),
+        { status: 422 },
+      );
+    }
+    let val = 0n;
     for (let i = 1; i < slice.length; i++) {
       val = (val << 8n) | BigInt(slice[i]);
+      if (val > MAX_SAFE_TAR_INT_BIGINT) {
+        throw Object.assign(
+          new Error('TAR GNU base-256 header value exceeds safe integer limit'),
+          { status: 413 },
+        );
+      }
     }
     return Number(val);
   }
   const str = slice.toString('ascii').replace(/\0.*$/, '').trim();
   if (!str) return 0;
   const parsed = parseInt(str, 8);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+  return Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= MAX_SAFE_TAR_INT ? parsed : 0;
 }
 
 function readStringNullTerm(buf, start, len) {
@@ -231,6 +246,8 @@ async function parseZipCentralDirectory(filePath, fileSize) {
     await fh.read(cdBuf, 0, cdSize, cdOffset);
 
     const records = [];
+    let scannedRecords = 0;
+    let truncated = false;
     let pos = 0;
     while (pos + 46 <= cdBuf.length) {
       if (
@@ -241,6 +258,11 @@ async function parseZipCentralDirectory(filePath, fileSize) {
       ) {
         break;
       }
+      if (scannedRecords >= MAX_ZIP_CENTRAL_RECORDS) {
+        truncated = true;
+        break;
+      }
+      scannedRecords += 1;
       const flags = cdBuf.readUInt16LE(pos + 8);
       const method = cdBuf.readUInt16LE(pos + 10);
       const modTime = cdBuf.readUInt16LE(pos + 12);
@@ -274,7 +296,7 @@ async function parseZipCentralDirectory(filePath, fileSize) {
       }
       pos = nameEnd + extraLen + commentLen;
     }
-    return { totalEntries, records };
+    return { totalEntries, records, truncated };
   } finally {
     await fh.close();
   }
@@ -331,109 +353,125 @@ async function listTarArchive(filePath, isGzip, maxEntries) {
       }
       buf = buf.length > 0 ? Buffer.concat([buf, chunk]) : chunk;
 
-      while (!settled) {
-        if (state === 'header') {
-          if (buf.length < 512) break;
-          const hdr = buf.subarray(0, 512);
-          buf = buf.subarray(512);
-          if (isZeroBlock(hdr)) {
-            finish(null);
-            return;
-          }
-          const rawName = readStringNullTerm(hdr, 0, 100);
-          const prefix = readStringNullTerm(hdr, 345, 155);
-          const rawSize = parseOctal(hdr, 124, 12);
-          const mtimeSec = parseOctal(hdr, 136, 12);
-          const typeFlag = String.fromCharCode(hdr[156] || 48);
-          const padded = Math.ceil(rawSize / 512) * 512;
-          padRemaining = padded - rawSize;
-
-          if (typeFlag === 'L') {
-            if (rawSize > MAX_TAR_META_BYTES) {
-              finish(Object.assign(new Error('TAR GNU LongLink header exceeds 64KB limit'), { status: 413 }));
+      try {
+        while (!settled) {
+          if (state === 'header') {
+            if (buf.length < 512) break;
+            const hdr = buf.subarray(0, 512);
+            buf = buf.subarray(512);
+            if (isZeroBlock(hdr)) {
+              finish(null);
               return;
             }
-            state = 'capture-longname';
-            bytesRemaining = rawSize;
-            captureChunks = [];
-            continue;
-          }
-          if (typeFlag === 'x' || typeFlag === 'g') {
-            if (rawSize > MAX_TAR_META_BYTES) {
-              finish(Object.assign(new Error('TAR PAX extended header exceeds 64KB limit'), { status: 413 }));
-              return;
-            }
-            state = 'capture-pax';
-            bytesRemaining = rawSize;
-            captureChunks = [];
-            continue;
-          }
+            const rawName = readStringNullTerm(hdr, 0, 100);
+            const prefix = readStringNullTerm(hdr, 345, 155);
+            const rawSize = parseOctal(hdr, 124, 12);
+            const mtimeSec = parseOctal(hdr, 136, 12);
+            const typeFlag = String.fromCharCode(hdr[156] || 48);
+            const padded = Math.ceil(rawSize / 512) * 512;
+            padRemaining = padded - rawSize;
 
-          const combinedRaw = pendingPax?.path ??
-            pendingLongName ??
-            (prefix ? `${prefix}/${rawName}` : rawName);
-          const effSize = resolveEffectiveTarSize(rawSize, pendingPax);
-          const effPadded = Math.ceil(effSize / 512) * 512;
-          pendingLongName = null;
-          pendingPax = null;
-
-          const normPath = normalizeArchiveEntryPath(combinedRaw);
-          const isDir = typeFlag === '5' || combinedRaw.endsWith('/');
-          const isRegular = typeFlag === '0' || typeFlag === '\0' || typeFlag === '';
-          if (normPath && (isDir || isRegular)) {
-            totalEntries += 1;
-            if (!isDir) totalSize += effSize;
-            if (entries.length < maxEntries) {
-              const parts = normPath.split('/');
-              entries.push({
-                path: normPath,
-                name: parts[parts.length - 1],
-                isDir,
-                size: isDir ? 0 : effSize,
-                compressedSize: isDir ? 0 : effSize,
-                modifiedAt: mtimeSec > 0 ? mtimeSec * 1000 : null,
-              });
-            } else {
-              truncated = true;
+            if (typeFlag === 'L') {
+              if (rawSize > MAX_TAR_META_BYTES) {
+                finish(Object.assign(new Error('TAR GNU LongLink header exceeds 64KB limit'), { status: 413 }));
+                return;
+              }
+              state = 'capture-longname';
+              bytesRemaining = rawSize;
+              captureChunks = [];
+              continue;
             }
-          }
-          if (effPadded > 0) {
-            state = 'skip';
-            bytesRemaining = effPadded;
-          }
-        } else if (state === 'skip') {
-          if (buf.length < bytesRemaining) {
-            bytesRemaining -= buf.length;
-            buf = Buffer.alloc(0);
-            break;
-          }
-          buf = buf.subarray(bytesRemaining);
-          bytesRemaining = 0;
-          state = 'header';
-        } else {
-          // capture-longname or capture-pax
-          const take = Math.min(buf.length, bytesRemaining);
-          if (take > 0) {
-            captureChunks.push(buf.subarray(0, take));
-            buf = buf.subarray(take);
-            bytesRemaining -= take;
-          }
-          if (bytesRemaining > 0) break;
-          const captured = Buffer.concat(captureChunks);
-          captureChunks = [];
-          if (state === 'capture-longname') {
-            pendingLongName = captured.toString('utf8').replace(/\0.*$/, '');
-          } else {
-            pendingPax = parsePaxRecords(captured);
-          }
-          if (padRemaining > 0) {
-            state = 'skip';
-            bytesRemaining = padRemaining;
-            padRemaining = 0;
-          } else {
+            if (typeFlag === 'g') {
+              if (rawSize > MAX_TAR_META_BYTES) {
+                finish(Object.assign(new Error('TAR PAX extended header exceeds 64KB limit'), { status: 413 }));
+                return;
+              }
+              // Global PAX headers ('g') are handled separately from per-entry ('x') so they never pollute pendingPax.
+              if (padded > 0) {
+                state = 'skip';
+                bytesRemaining = padded;
+              }
+              continue;
+            }
+            if (typeFlag === 'x') {
+              if (rawSize > MAX_TAR_META_BYTES) {
+                finish(Object.assign(new Error('TAR PAX extended header exceeds 64KB limit'), { status: 413 }));
+                return;
+              }
+              state = 'capture-pax';
+              bytesRemaining = rawSize;
+              captureChunks = [];
+              continue;
+            }
+
+            const combinedRaw = pendingPax?.path ??
+              pendingLongName ??
+              (prefix ? `${prefix}/${rawName}` : rawName);
+            const effSize = resolveEffectiveTarSize(rawSize, pendingPax);
+            const effPadded = Math.ceil(effSize / 512) * 512;
+            pendingLongName = null;
+            pendingPax = null;
+
+            const normPath = normalizeArchiveEntryPath(combinedRaw);
+            const isDir = typeFlag === '5' || combinedRaw.endsWith('/');
+            const isRegular = typeFlag === '0' || typeFlag === '\0' || typeFlag === '';
+            if (normPath && (isDir || isRegular)) {
+              totalEntries += 1;
+              if (!isDir) totalSize += effSize;
+              if (entries.length < maxEntries) {
+                const parts = normPath.split('/');
+                entries.push({
+                  path: normPath,
+                  name: parts[parts.length - 1],
+                  isDir,
+                  size: isDir ? 0 : effSize,
+                  compressedSize: isDir ? 0 : effSize,
+                  modifiedAt: mtimeSec > 0 ? mtimeSec * 1000 : null,
+                });
+              } else {
+                truncated = true;
+              }
+            }
+            if (effPadded > 0) {
+              state = 'skip';
+              bytesRemaining = effPadded;
+            }
+          } else if (state === 'skip') {
+            if (buf.length < bytesRemaining) {
+              bytesRemaining -= buf.length;
+              buf = Buffer.alloc(0);
+              break;
+            }
+            buf = buf.subarray(bytesRemaining);
+            bytesRemaining = 0;
             state = 'header';
+          } else {
+            // capture-longname or capture-pax
+            const take = Math.min(buf.length, bytesRemaining);
+            if (take > 0) {
+              captureChunks.push(buf.subarray(0, take));
+              buf = buf.subarray(take);
+              bytesRemaining -= take;
+            }
+            if (bytesRemaining > 0) break;
+            const captured = Buffer.concat(captureChunks);
+            captureChunks = [];
+            if (state === 'capture-longname') {
+              pendingLongName = captured.toString('utf8').replace(/\0.*$/, '');
+            } else {
+              pendingPax = parsePaxRecords(captured);
+            }
+            if (padRemaining > 0) {
+              state = 'skip';
+              bytesRemaining = padRemaining;
+              padRemaining = 0;
+            } else {
+              state = 'header';
+            }
           }
         }
+      } catch (err) {
+        finish(err);
       }
     });
   });
@@ -476,108 +514,126 @@ async function extractTarEntry(filePath, isGzip, targetPath, maxBytes) {
       }
       buf = buf.length > 0 ? Buffer.concat([buf, chunk]) : chunk;
 
-      while (!settled) {
-        if (state === 'header') {
-          if (buf.length < 512) break;
-          const hdr = buf.subarray(0, 512);
-          buf = buf.subarray(512);
-          if (isZeroBlock(hdr)) {
-            finish(null, null);
-            return;
-          }
-          const rawName = readStringNullTerm(hdr, 0, 100);
-          const prefix = readStringNullTerm(hdr, 345, 155);
-          const rawSize = parseOctal(hdr, 124, 12);
-          const typeFlag = String.fromCharCode(hdr[156] || 48);
-          const padded = Math.ceil(rawSize / 512) * 512;
-          padRemaining = padded - rawSize;
+      try {
+        while (!settled) {
+          if (state === 'header') {
+            if (buf.length < 512) break;
+            const hdr = buf.subarray(0, 512);
+            buf = buf.subarray(512);
+            if (isZeroBlock(hdr)) {
+              finish(null, null);
+              return;
+            }
+            const rawName = readStringNullTerm(hdr, 0, 100);
+            const prefix = readStringNullTerm(hdr, 345, 155);
+            const rawSize = parseOctal(hdr, 124, 12);
+            const typeFlag = String.fromCharCode(hdr[156] || 48);
+            const padded = Math.ceil(rawSize / 512) * 512;
+            padRemaining = padded - rawSize;
 
-          if (typeFlag === 'L') {
-            if (rawSize > MAX_TAR_META_BYTES) {
-              finish(Object.assign(new Error('TAR GNU LongLink header exceeds 64KB limit'), { status: 413 }));
-              return;
+            if (typeFlag === 'L') {
+              if (rawSize > MAX_TAR_META_BYTES) {
+                finish(Object.assign(new Error('TAR GNU LongLink header exceeds 64KB limit'), { status: 413 }));
+                return;
+              }
+              state = 'capture-longname';
+              bytesRemaining = rawSize;
+              captureChunks = [];
+              continue;
             }
-            state = 'capture-longname';
-            bytesRemaining = rawSize;
-            captureChunks = [];
-            continue;
-          }
-          if (typeFlag === 'x' || typeFlag === 'g') {
-            if (rawSize > MAX_TAR_META_BYTES) {
-              finish(Object.assign(new Error('TAR PAX extended header exceeds 64KB limit'), { status: 413 }));
-              return;
+            if (typeFlag === 'g') {
+              if (rawSize > MAX_TAR_META_BYTES) {
+                finish(Object.assign(new Error('TAR PAX extended header exceeds 64KB limit'), { status: 413 }));
+                return;
+              }
+              // Global PAX headers ('g') are handled separately from per-entry ('x') so they never pollute pendingPax.
+              if (padded > 0) {
+                state = 'skip';
+                bytesRemaining = padded;
+              }
+              continue;
             }
-            state = 'capture-pax';
-            bytesRemaining = rawSize;
-            captureChunks = [];
-            continue;
-          }
+            if (typeFlag === 'x') {
+              if (rawSize > MAX_TAR_META_BYTES) {
+                finish(Object.assign(new Error('TAR PAX extended header exceeds 64KB limit'), { status: 413 }));
+                return;
+              }
+              state = 'capture-pax';
+              bytesRemaining = rawSize;
+              captureChunks = [];
+              continue;
+            }
 
-          const combinedRaw = pendingPax?.path ??
-            pendingLongName ??
-            (prefix ? `${prefix}/${rawName}` : rawName);
-          const effSize = resolveEffectiveTarSize(rawSize, pendingPax);
-          const effPadded = Math.ceil(effSize / 512) * 512;
-          pendingLongName = null;
-          pendingPax = null;
+            const combinedRaw = pendingPax?.path ??
+              pendingLongName ??
+              (prefix ? `${prefix}/${rawName}` : rawName);
+            const effSize = resolveEffectiveTarSize(rawSize, pendingPax);
+            const effPadded = Math.ceil(effSize / 512) * 512;
+            pendingLongName = null;
+            pendingPax = null;
 
-          const normPath = normalizeArchiveEntryPath(combinedRaw);
-          if (normPath === targetPath) {
-            if (effSize > maxBytes) {
-              finish(Object.assign(new Error(`Archive entry exceeds ${Math.round(maxBytes / (1024 * 1024))}MB preview limit`), { status: 413 }));
-              return;
+            const normPath = normalizeArchiveEntryPath(combinedRaw);
+            const isDir = typeFlag === '5' || combinedRaw.endsWith('/');
+            const isRegular = !isDir && (typeFlag === '0' || typeFlag === '\0' || typeFlag === '');
+            if (isRegular && normPath === targetPath) {
+              if (effSize > maxBytes) {
+                finish(Object.assign(new Error(`Archive entry exceeds ${Math.round(maxBytes / (1024 * 1024))}MB preview limit`), { status: 413 }));
+                return;
+              }
+              const parts = normPath.split('/');
+              matchedName = parts[parts.length - 1];
+              if (effSize === 0) {
+                finish(null, { bytes: Buffer.alloc(0), size: 0, name: matchedName });
+                return;
+              }
+              state = 'capture-target';
+              bytesRemaining = effSize;
+              captureChunks = [];
+              continue;
             }
-            const parts = normPath.split('/');
-            matchedName = parts[parts.length - 1];
-            if (effSize === 0) {
-              finish(null, { bytes: Buffer.alloc(0), size: 0, name: matchedName });
-              return;
+            if (effPadded > 0) {
+              state = 'skip';
+              bytesRemaining = effPadded;
             }
-            state = 'capture-target';
-            bytesRemaining = effSize;
-            captureChunks = [];
-            continue;
-          }
-          if (effPadded > 0) {
-            state = 'skip';
-            bytesRemaining = effPadded;
-          }
-        } else if (state === 'skip') {
-          if (buf.length < bytesRemaining) {
-            bytesRemaining -= buf.length;
-            buf = Buffer.alloc(0);
-            break;
-          }
-          buf = buf.subarray(bytesRemaining);
-          bytesRemaining = 0;
-          state = 'header';
-        } else {
-          const take = Math.min(buf.length, bytesRemaining);
-          if (take > 0) {
-            captureChunks.push(buf.subarray(0, take));
-            buf = buf.subarray(take);
-            bytesRemaining -= take;
-          }
-          if (bytesRemaining > 0) break;
-          const captured = Buffer.concat(captureChunks);
-          captureChunks = [];
-          if (state === 'capture-target') {
-            finish(null, { bytes: captured, size: captured.length, name: matchedName });
-            return;
-          }
-          if (state === 'capture-longname') {
-            pendingLongName = captured.toString('utf8').replace(/\0.*$/, '');
-          } else {
-            pendingPax = parsePaxRecords(captured);
-          }
-          if (padRemaining > 0) {
-            state = 'skip';
-            bytesRemaining = padRemaining;
-            padRemaining = 0;
-          } else {
+          } else if (state === 'skip') {
+            if (buf.length < bytesRemaining) {
+              bytesRemaining -= buf.length;
+              buf = Buffer.alloc(0);
+              break;
+            }
+            buf = buf.subarray(bytesRemaining);
+            bytesRemaining = 0;
             state = 'header';
+          } else {
+            const take = Math.min(buf.length, bytesRemaining);
+            if (take > 0) {
+              captureChunks.push(buf.subarray(0, take));
+              buf = buf.subarray(take);
+              bytesRemaining -= take;
+            }
+            if (bytesRemaining > 0) break;
+            const captured = Buffer.concat(captureChunks);
+            captureChunks = [];
+            if (state === 'capture-target') {
+              finish(null, { bytes: captured, size: captured.length, name: matchedName });
+              return;
+            }
+            if (state === 'capture-longname') {
+              pendingLongName = captured.toString('utf8').replace(/\0.*$/, '');
+            } else {
+              pendingPax = parsePaxRecords(captured);
+            }
+            if (padRemaining > 0) {
+              state = 'skip';
+              bytesRemaining = padRemaining;
+              padRemaining = 0;
+            } else {
+              state = 'header';
+            }
           }
         }
+      } catch (err) {
+        finish(err);
       }
     });
   });
@@ -662,15 +718,15 @@ function inflateRawBounded(compressedBuf, maxBytes) {
 export async function listArchiveFile(filePath, { maxEntries = DEFAULT_MAX_ENTRIES } = {}) {
   const { kind, size, header } = await detectArchiveKind(filePath);
   if (kind === 'zip') {
-    const { totalEntries, records } = await parseZipCentralDirectory(filePath, size);
+    const { totalEntries, records, truncated: cdTruncated } = await parseZipCentralDirectory(filePath, size);
     let totalSize = 0;
     let totalCompressedSize = 0;
     for (const r of records) {
       totalSize += r.size;
       totalCompressedSize += r.compressedSize;
     }
-    const truncated = records.length > maxEntries;
-    const entries = (truncated ? records.slice(0, maxEntries) : records).map(
+    const truncated = cdTruncated || records.length > maxEntries;
+    const entries = (records.length > maxEntries ? records.slice(0, maxEntries) : records).map(
       ({ localHeaderOffset: _offset, ...rest }) => rest,
     );
     return {
@@ -761,27 +817,40 @@ export async function readArchiveEntry(
     if (entry.method !== 0 && entry.method !== 8) {
       throw Object.assign(new Error(`Unsupported ZIP compression method (${entry.method})`), { status: 422 });
     }
+    if (
+      !Number.isSafeInteger(entry.localHeaderOffset) ||
+      entry.localHeaderOffset < 0 ||
+      entry.localHeaderOffset + 30 > size
+    ) {
+      throw Object.assign(new Error('ZIP local file header offset out of bounds'), { status: 422 });
+    }
     const fh = await open(filePath, 'r');
     try {
       const localHdr = Buffer.alloc(30);
-      await fh.read(localHdr, 0, 30, entry.localHeaderOffset);
+      const { bytesRead } = await fh.read(localHdr, 0, 30, entry.localHeaderOffset);
+      if (bytesRead !== 30) {
+        throw Object.assign(new Error('Truncated ZIP local file header'), { status: 422 });
+      }
       if (
         localHdr[0] !== 0x50 ||
         localHdr[1] !== 0x4b ||
         localHdr[2] !== 0x03 ||
         localHdr[3] !== 0x04
       ) {
-        throw new Error('Corrupt ZIP local file header');
+        throw Object.assign(new Error('Corrupt ZIP local file header'), { status: 422 });
       }
       const localNameLen = localHdr.readUInt16LE(26);
       const localExtraLen = localHdr.readUInt16LE(28);
       const dataOffset = entry.localHeaderOffset + 30 + localNameLen + localExtraLen;
       if (dataOffset + entry.compressedSize > size) {
-        throw new Error('ZIP entry data exceeds archive bounds');
+        throw Object.assign(new Error('ZIP entry data exceeds archive bounds'), { status: 422 });
       }
       const compressed = Buffer.alloc(entry.compressedSize);
       if (entry.compressedSize > 0) {
-        await fh.read(compressed, 0, entry.compressedSize, dataOffset);
+        const { bytesRead: dataBytesRead } = await fh.read(compressed, 0, entry.compressedSize, dataOffset);
+        if (dataBytesRead !== entry.compressedSize) {
+          throw Object.assign(new Error('Truncated ZIP entry data'), { status: 422 });
+        }
       }
       const bytes = entry.method === 0
         ? compressed

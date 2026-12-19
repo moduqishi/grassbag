@@ -446,3 +446,229 @@ test('archive-inspector parses UTF-8 PAX headers (Chinese paths + size override)
     assert.equal(Buffer.compare(extracted3.bytes, thirdPayload), 0);
   }
 });
+
+function buildTarHeaderWithRawSize({ name, sizeBytes, typeFlag = '0' }) {
+  const hdr = Buffer.alloc(512, 0);
+  Buffer.from(name, 'utf8').copy(hdr, 0, 0, 100);
+  Buffer.from(typeFlag === '5' ? '0000755\0' : '0000644\0', 'ascii').copy(hdr, 100);
+  Buffer.from('0000000\0', 'ascii').copy(hdr, 108);
+  Buffer.from('0000000\0', 'ascii').copy(hdr, 116);
+  sizeBytes.copy(hdr, 124, 0, 12);
+  Buffer.from(`${Math.floor(Date.now() / 1000).toString(8).padStart(11, '0')}\0`, 'ascii').copy(hdr, 136);
+  hdr.fill(0x20, 148, 156);
+  hdr[156] = typeFlag.charCodeAt(0);
+  Buffer.from('ustar\0', 'ascii').copy(hdr, 257);
+  Buffer.from('00', 'ascii').copy(hdr, 263);
+  let sum = 0;
+  for (let i = 0; i < 512; i++) sum += hdr[i];
+  Buffer.from(`${sum.toString(8).padStart(6, '0')}\0 `, 'ascii').copy(hdr, 148);
+  return hdr;
+}
+
+test('archive-inspector rejects negative and >53-bit GNU base-256 TAR header values while accepting valid positive base-256', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'gbridge-tar-b256-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Valid positive GNU base-256 size (0x80 prefix)
+  const payload = Buffer.from('base256-ok-payload', 'utf8');
+  const posSize = Buffer.alloc(12, 0);
+  posSize[0] = 0x80;
+  posSize.writeUInt32BE(payload.length, 8);
+  const validPath = join(dir, 'pos-b256.tar');
+  writeFileSync(validPath, Buffer.concat([
+    buildTarHeaderWithRawSize({ name: 'ok.txt', sizeBytes: posSize, typeFlag: '0' }),
+    padTarData(payload),
+    Buffer.alloc(1024, 0),
+  ]));
+  const validList = await listArchiveFile(validPath);
+  assert.equal(validList.entries.length, 1);
+  assert.equal(validList.entries[0].size, payload.length);
+  const validExtracted = await readArchiveEntry(validPath, 'ok.txt');
+  assert.equal(validExtracted.bytes.toString('utf8'), 'base256-ok-payload');
+
+  // 2. Negative GNU base-256 two's complement (0xFF prefix)
+  const negSize = Buffer.alloc(12, 0xff);
+  const negPath = join(dir, 'neg-b256.tar');
+  writeFileSync(negPath, Buffer.concat([
+    buildTarHeaderWithRawSize({ name: 'neg.txt', sizeBytes: negSize, typeFlag: '0' }),
+    Buffer.alloc(1024, 0),
+  ]));
+  await assert.rejects(
+    () => listArchiveFile(negPath),
+    (err) => err && err.status === 422,
+  );
+  await assert.rejects(
+    () => readArchiveEntry(negPath, 'neg.txt'),
+    (err) => err && err.status === 422,
+  );
+
+  // 3. Overflow GNU base-256 (> Number.MAX_SAFE_INTEGER - 511)
+  const hugeSize = Buffer.alloc(12, 0);
+  hugeSize[0] = 0x80;
+  hugeSize.writeBigUInt64BE(BigInt(Number.MAX_SAFE_INTEGER), 4);
+  const hugePath = join(dir, 'huge-b256.tar');
+  writeFileSync(hugePath, Buffer.concat([
+    buildTarHeaderWithRawSize({ name: 'huge.txt', sizeBytes: hugeSize, typeFlag: '0' }),
+    Buffer.alloc(1024, 0),
+  ]));
+  await assert.rejects(
+    () => listArchiveFile(hugePath),
+    (err) => err && err.status === 413,
+  );
+  await assert.rejects(
+    () => readArchiveEntry(hugePath, 'huge.txt'),
+    (err) => err && err.status === 413,
+  );
+});
+
+test('archive-inspector extractTarEntry skips non-regular entries (dir, symlink, hardlink) instead of returning empty buffers', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'gbridge-tar-regular-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const realPayload = Buffer.from('real-regular-file-content', 'utf8');
+  const tarBuf = Buffer.concat([
+    buildTarHeader({ name: 'only-dir/', size: 0, typeFlag: '5' }),
+    buildTarHeader({ name: 'only-symlink', size: 0, typeFlag: '2' }),
+    buildTarHeader({ name: 'only-hardlink', size: 0, typeFlag: '1' }),
+    // Same-name symlink before real regular file: extraction must skip symlink and read the real file
+    buildTarHeader({ name: 'shadowed.txt', size: 0, typeFlag: '2' }),
+    buildTarHeader({ name: 'shadowed.txt', size: realPayload.length, typeFlag: '0' }),
+    padTarData(realPayload),
+    Buffer.alloc(1024, 0),
+  ]);
+  const tarPath = join(dir, 'non-regular.tar');
+  writeFileSync(tarPath, tarBuf);
+
+  await assert.rejects(
+    () => readArchiveEntry(tarPath, 'only-dir'),
+    (err) => err && err.status === 404,
+  );
+  await assert.rejects(
+    () => readArchiveEntry(tarPath, 'only-symlink'),
+    (err) => err && err.status === 404,
+  );
+  await assert.rejects(
+    () => readArchiveEntry(tarPath, 'only-hardlink'),
+    (err) => err && err.status === 404,
+  );
+
+  const extracted = await readArchiveEntry(tarPath, 'shadowed.txt');
+  assert.equal(extracted.bytes.toString('utf8'), 'real-regular-file-content');
+  assert.equal(extracted.size, realPayload.length);
+});
+
+test('archive-inspector isolates global PAX headers (g) from per-entry PAX headers (x)', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'gbridge-tar-gpax-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const file1Payload = Buffer.from('plain-file-after-global-pax', 'utf8');
+  const file2Payload = Buffer.from('pax-x-file-protected-from-global-pax', 'utf8');
+
+  // Global PAX header ('g') with malicious path & size must NOT pollute subsequent entries
+  const globalPax = Buffer.concat([
+    buildPaxRecord('comment', 'git-archive-metadata'),
+    buildPaxRecord('path', 'polluted/wrong.txt'),
+    buildPaxRecord('size', '999999'),
+  ]);
+  // Per-entry PAX header ('x') followed by another global PAX ('g') before the file header
+  const entryPax = Buffer.concat([
+    buildPaxRecord('path', 'docs/per-entry.txt'),
+    buildPaxRecord('size', String(file2Payload.length)),
+  ]);
+  const globalPax2 = Buffer.concat([
+    buildPaxRecord('path', 'polluted/overwrite.txt'),
+    buildPaxRecord('size', '0'),
+  ]);
+
+  const tarBuf = Buffer.concat([
+    buildTarHeader({ name: 'pax_global_header', size: globalPax.length, typeFlag: 'g' }),
+    padTarData(globalPax),
+    buildTarHeader({ name: 'normal.txt', size: file1Payload.length, typeFlag: '0' }),
+    padTarData(file1Payload),
+
+    buildTarHeader({ name: 'PaxHeader/2', size: entryPax.length, typeFlag: 'x' }),
+    padTarData(entryPax),
+    buildTarHeader({ name: 'pax_global_header_2', size: globalPax2.length, typeFlag: 'g' }),
+    padTarData(globalPax2),
+    buildTarHeader({ name: 'placeholder', size: 0, typeFlag: '0' }),
+    padTarData(file2Payload),
+
+    Buffer.alloc(1024, 0),
+  ]);
+
+  const tarPath = join(dir, 'global-pax.tar');
+  writeFileSync(tarPath, tarBuf);
+
+  const listing = await listArchiveFile(tarPath);
+  assert.deepEqual(
+    listing.entries.map((e) => ({ path: e.path, size: e.size })),
+    [
+      { path: 'normal.txt', size: file1Payload.length },
+      { path: 'docs/per-entry.txt', size: file2Payload.length },
+    ],
+  );
+
+  const ext1 = await readArchiveEntry(tarPath, 'normal.txt');
+  assert.equal(ext1.bytes.toString('utf8'), 'plain-file-after-global-pax');
+  const ext2 = await readArchiveEntry(tarPath, 'docs/per-entry.txt');
+  assert.equal(ext2.bytes.toString('utf8'), 'pax-x-file-protected-from-global-pax');
+});
+
+test('archive-inspector enforces ZIP central directory scan cap and rejects out-of-bounds localHeaderOffset', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'gbridge-zip-bounds-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // 1. ZIP with >50,000 central directory records triggers cap and sets truncated: true
+  const totalRecords = 50_005;
+  const nameBuf = Buffer.from('a.txt', 'utf8');
+  const local = Buffer.alloc(30);
+  local.writeUInt32LE(0x04034b50, 0);
+  local.writeUInt16LE(20, 4);
+  local.writeUInt16LE(nameBuf.length, 26);
+  const localPart = Buffer.concat([local, nameBuf]);
+
+  const cdTemplate = Buffer.alloc(46 + nameBuf.length);
+  cdTemplate.writeUInt32LE(0x02014b50, 0);
+  cdTemplate.writeUInt16LE(20, 4);
+  cdTemplate.writeUInt16LE(20, 6);
+  cdTemplate.writeUInt16LE(nameBuf.length, 28);
+  cdTemplate.writeUInt32LE(0, 42);
+  nameBuf.copy(cdTemplate, 46);
+
+  const cdSize = cdTemplate.length * totalRecords;
+  const manyZipBuf = Buffer.alloc(localPart.length + cdSize + 22);
+  localPart.copy(manyZipBuf, 0);
+  for (let i = 0; i < totalRecords; i++) {
+    cdTemplate.copy(manyZipBuf, localPart.length + i * cdTemplate.length);
+  }
+  const eocdOff = localPart.length + cdSize;
+  manyZipBuf.writeUInt32LE(0x06054b50, eocdOff);
+  manyZipBuf.writeUInt16LE(totalRecords, eocdOff + 8);
+  manyZipBuf.writeUInt16LE(totalRecords, eocdOff + 10);
+  manyZipBuf.writeUInt32LE(cdSize, eocdOff + 12);
+  manyZipBuf.writeUInt32LE(localPart.length, eocdOff + 16);
+
+  const manyZipPath = join(dir, 'many-records.zip');
+  writeFileSync(manyZipPath, manyZipBuf);
+
+  const manyList = await listArchiveFile(manyZipPath, { maxEntries: 60_000 });
+  assert.equal(manyList.format, 'zip');
+  assert.equal(manyList.truncated, true);
+  assert.equal(manyList.entries.length, 50_000);
+  assert.equal(manyList.totalEntries, totalRecords);
+
+  // 2. ZIP with out-of-bounds localHeaderOffset (localHeaderOffset + 30 > size)
+  const oobZipBuf = buildZip([{ name: 'oob.txt', data: 'hello', deflate: false }]);
+  // Find central directory header (PK\x01\x02) and patch localHeaderOffset (offset +42) to size - 10
+  const cdSigIdx = oobZipBuf.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+  assert.ok(cdSigIdx >= 0);
+  oobZipBuf.writeUInt32LE(oobZipBuf.length - 10, cdSigIdx + 42);
+
+  const oobZipPath = join(dir, 'oob-local-header.zip');
+  writeFileSync(oobZipPath, oobZipBuf);
+
+  await assert.rejects(
+    () => readArchiveEntry(oobZipPath, 'oob.txt'),
+    (err) => err && err.status === 422,
+  );
+});

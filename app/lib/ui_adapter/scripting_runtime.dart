@@ -1488,7 +1488,7 @@ class ScriptingEngine extends ChangeNotifier {
           final byVal = flatRawTabs.indexWhere(
             (tab) => tab.props['value'] == resolvedSel || tab.props['tag'] == resolvedSel,
           );
-          activeIdx = (byVal >= 0 ? byVal : resolvedSel.toInt()).clamp(0, flatRawTabs.length - 1);
+          activeIdx = (byVal >= 0 ? byVal : _toSafeInt(resolvedSel)).clamp(0, flatRawTabs.length - 1);
         } else if (resolvedSel is String && resolvedSel.isNotEmpty) {
           final matched = flatRawTabs.indexWhere(
             (tab) => (tab.props['value'] ?? tab.props['tag'] ?? tab.props['title']).toString() == resolvedSel,
@@ -3343,7 +3343,7 @@ class ScriptingEngine extends ChangeNotifier {
         } else if (src is String) {
           list = src.split('');
         } else if (src is Map && src['length'] is num) {
-          list = List<Object?>.filled((src['length'] as num).toInt().clamp(0, 10000), null);
+          list = List<Object?>.filled(_toSafeInt(src['length'], min: 0, max: 10000), null);
         } else {
           list = <Object?>[];
         }
@@ -4120,7 +4120,7 @@ class ScriptingEngine extends ChangeNotifier {
       '__call__': ScriptingHostFunction.sync((a) {
         final v = a.firstOrNull;
         if (v is int) return v;
-        if (v is num) return v.toInt();
+        if (v is num) return _toSafeInt(v);
         if (v is String) {
           final clean = v.trim();
           if (clean.startsWith('0x') || clean.startsWith('0X')) {
@@ -4131,13 +4131,15 @@ class ScriptingEngine extends ChangeNotifier {
         return 0;
       }),
       'asUintN': ScriptingHostFunction.sync((a) {
-        final bits = a.isNotEmpty ? _toNum(a[0]).toInt().clamp(1, 63) : 64;
-        final v = a.length > 1 ? _toNum(a[1]).toInt() : 0;
+        final bits = a.isNotEmpty ? _toSafeInt(a[0], min: 0, max: 63) : 64;
+        final v = a.length > 1 ? _toSafeInt(a[1]) : 0;
+        if (bits == 0) return 0;
         return bits >= 63 ? v : (v & ((1 << bits) - 1));
       }),
       'asIntN': ScriptingHostFunction.sync((a) {
-        final bits = a.isNotEmpty ? _toNum(a[0]).toInt().clamp(1, 63) : 64;
-        final v = a.length > 1 ? _toNum(a[1]).toInt() : 0;
+        final bits = a.isNotEmpty ? _toSafeInt(a[0], min: 0, max: 63) : 64;
+        final v = a.length > 1 ? _toSafeInt(a[1]) : 0;
+        if (bits == 0) return 0;
         if (bits >= 63) return v;
         final mask = (1 << bits) - 1;
         final masked = v & mask;
@@ -4161,9 +4163,9 @@ class ScriptingEngine extends ChangeNotifier {
         } else {
           bytes = <int>[];
         }
-        final byteOffset = args.length > 1 ? _toNum(args[1]).toInt().clamp(0, bytes.length) : 0;
-        final byteLength = args.length > 2
-            ? _toNum(args[2]).toInt().clamp(0, bytes.length - byteOffset)
+        final byteOffset = args.length > 1 ? _toSafeInt(args[1], min: 0, max: bytes.length) : 0;
+        final byteLength = args.length > 2 && args[2] != null
+            ? _toSafeInt(args[2], min: 0, max: bytes.length - byteOffset)
             : bytes.length - byteOffset;
         int at(int off) {
           final idx = byteOffset + off;
@@ -4180,19 +4182,19 @@ class ScriptingEngine extends ChangeNotifier {
           'buffer': rawBuf,
           'byteOffset': byteOffset,
           'byteLength': byteLength,
-          'getUint8': ScriptingHostFunction.sync((a) => at(a.isNotEmpty ? _toNum(a[0]).toInt() : 0)),
+          'getUint8': ScriptingHostFunction.sync((a) => at(a.isNotEmpty ? _toSafeInt(a[0]) : 0)),
           'setUint8': ScriptingHostFunction.sync((a) {
-            put(a.isNotEmpty ? _toNum(a[0]).toInt() : 0, a.length > 1 ? _toNum(a[1]).toInt() : 0);
+            put(a.isNotEmpty ? _toSafeInt(a[0]) : 0, a.length > 1 ? _toByte(a[1]) : 0);
             return null;
           }),
           'getUint16': ScriptingHostFunction.sync((a) {
-            final o = a.isNotEmpty ? _toNum(a[0]).toInt() : 0;
+            final o = a.isNotEmpty ? _toSafeInt(a[0]) : 0;
             final le = a.length > 1 && _isTruthy(a[1]);
             return le ? (at(o) | (at(o + 1) << 8)) : ((at(o) << 8) | at(o + 1));
           }),
           'setUint16': ScriptingHostFunction.sync((a) {
-            final o = a.isNotEmpty ? _toNum(a[0]).toInt() : 0;
-            final v = a.length > 1 ? _toNum(a[1]).toInt() : 0;
+            final o = a.isNotEmpty ? _toSafeInt(a[0]) : 0;
+            final v = a.length > 1 ? (_toUint32(_jsToNumber(a[1])) & 0xFFFF) : 0;
             final le = a.length > 2 && _isTruthy(a[2]);
             if (le) {
               put(o, v & 0xFF);
@@ -4204,15 +4206,15 @@ class ScriptingEngine extends ChangeNotifier {
             return null;
           }),
           'getUint32': ScriptingHostFunction.sync((a) {
-            final o = a.isNotEmpty ? _toNum(a[0]).toInt() : 0;
+            final o = a.isNotEmpty ? _toSafeInt(a[0]) : 0;
             final le = a.length > 1 && _isTruthy(a[1]);
             return le
                 ? (at(o) | (at(o + 1) << 8) | (at(o + 2) << 16) | (at(o + 3) << 24))
                 : ((at(o) << 24) | (at(o + 1) << 16) | (at(o + 2) << 8) | at(o + 3));
           }),
           'setUint32': ScriptingHostFunction.sync((a) {
-            final o = a.isNotEmpty ? _toNum(a[0]).toInt() : 0;
-            final v = a.length > 1 ? _toNum(a[1]).toInt() : 0;
+            final o = a.isNotEmpty ? _toSafeInt(a[0]) : 0;
+            final v = a.length > 1 ? _toUint32(_jsToNumber(a[1])) : 0;
             final le = a.length > 2 && _isTruthy(a[2]);
             if (le) {
               put(o, v & 0xFF);
@@ -4228,7 +4230,7 @@ class ScriptingEngine extends ChangeNotifier {
             return null;
           }),
           'getInt32': ScriptingHostFunction.sync((a) {
-            final o = a.isNotEmpty ? _toNum(a[0]).toInt() : 0;
+            final o = a.isNotEmpty ? _toSafeInt(a[0]) : 0;
             final le = a.length > 1 && _isTruthy(a[1]);
             final u = le
                 ? (at(o) | (at(o + 1) << 8) | (at(o + 2) << 16) | (at(o + 3) << 24))
@@ -4274,7 +4276,7 @@ class ScriptingEngine extends ChangeNotifier {
         return v.containsKey('__gb_uint8__') || v.containsKey('__gb_data_view__');
       }),
       '__ctor__': ScriptingHostFunction.sync((a) {
-        final ab = _createUint8Array(a.isNotEmpty ? _toNum(a.first).toInt().clamp(0, 1 << 20) : 0);
+        final ab = _createUint8Array(a.isNotEmpty ? _toSafeInt(a.first, min: 0, max: 1 << 20) : 0);
         ab['__gb_array_buffer__'] = ab['__gb_uint8__'];
         return ab;
       }),
@@ -4284,7 +4286,7 @@ class ScriptingEngine extends ChangeNotifier {
       'from': ScriptingHostFunction.sync((a) => _extractIterable(a.firstOrNull)?.map((e) => _toNum(e).toDouble()).toList() ?? <double>[]),
       '__ctor__': ScriptingHostFunction.sync((a) {
         final raw = a.firstOrNull;
-        if (raw is num) return List<double>.filled(raw.toInt().clamp(0, 1 << 18), 0.0);
+        if (raw is num) return List<double>.filled(_toSafeInt(raw, min: 0, max: 1 << 18), 0.0);
         return _extractIterable(raw)?.map((e) => _toNum(e).toDouble()).toList() ?? <double>[];
       }),
     });
@@ -4293,52 +4295,52 @@ class ScriptingEngine extends ChangeNotifier {
       'from': ScriptingHostFunction.sync((a) => _extractIterable(a.firstOrNull)?.map((e) => _toNum(e).toDouble()).toList() ?? <double>[]),
       '__ctor__': ScriptingHostFunction.sync((a) {
         final raw = a.firstOrNull;
-        if (raw is num) return List<double>.filled(raw.toInt().clamp(0, 1 << 18), 0.0);
+        if (raw is num) return List<double>.filled(_toSafeInt(raw, min: 0, max: 1 << 18), 0.0);
         return _extractIterable(raw)?.map((e) => _toNum(e).toDouble()).toList() ?? <double>[];
       }),
     });
     env.define('Int32Array', <String, Object?>{
       '__gb_builtin_type__': 'Int32Array',
       'BYTES_PER_ELEMENT': 4,
-      'from': ScriptingHostFunction.sync((a) => _extractIterable(a.firstOrNull)?.map((e) => _toInt32(_toNum(e))).toList() ?? <int>[]),
+      'from': ScriptingHostFunction.sync((a) => _extractIterable(a.firstOrNull)?.map((e) => _toInt32(_jsToNumber(e))).toList() ?? <int>[]),
       '__ctor__': ScriptingHostFunction.sync((a) {
         final raw = a.firstOrNull;
-        if (raw is num) return List<int>.filled(raw.toInt().clamp(0, 1 << 18), 0);
-        return _extractIterable(raw)?.map((e) => _toInt32(_toNum(e))).toList() ?? <int>[];
+        if (raw is num) return List<int>.filled(_toSafeInt(raw, min: 0, max: 1 << 18), 0);
+        return _extractIterable(raw)?.map((e) => _toInt32(_jsToNumber(e))).toList() ?? <int>[];
       }),
     });
     env.define('Uint32Array', <String, Object?>{
       '__gb_builtin_type__': 'Uint32Array',
       'BYTES_PER_ELEMENT': 4,
-      'from': ScriptingHostFunction.sync((a) => _extractIterable(a.firstOrNull)?.map((e) => _toNum(e).toInt() & 0xFFFFFFFF).toList() ?? <int>[]),
+      'from': ScriptingHostFunction.sync((a) => _extractIterable(a.firstOrNull)?.map((e) => _toUint32(_jsToNumber(e))).toList() ?? <int>[]),
       '__ctor__': ScriptingHostFunction.sync((a) {
         final raw = a.firstOrNull;
-        if (raw is num) return List<int>.filled(raw.toInt().clamp(0, 1 << 18), 0);
-        return _extractIterable(raw)?.map((e) => _toNum(e).toInt() & 0xFFFFFFFF).toList() ?? <int>[];
+        if (raw is num) return List<int>.filled(_toSafeInt(raw, min: 0, max: 1 << 18), 0);
+        return _extractIterable(raw)?.map((e) => _toUint32(_jsToNumber(e))).toList() ?? <int>[];
       }),
     });
     env.define('Uint16Array', <String, Object?>{
       '__gb_builtin_type__': 'Uint16Array',
       'BYTES_PER_ELEMENT': 2,
-      'from': ScriptingHostFunction.sync((a) => _extractIterable(a.firstOrNull)?.map((e) => _toNum(e).toInt() & 0xFFFF).toList() ?? <int>[]),
+      'from': ScriptingHostFunction.sync((a) => _extractIterable(a.firstOrNull)?.map((e) => _toUint32(_jsToNumber(e)) & 0xFFFF).toList() ?? <int>[]),
       '__ctor__': ScriptingHostFunction.sync((a) {
         final raw = a.firstOrNull;
-        if (raw is num) return List<int>.filled(raw.toInt().clamp(0, 1 << 18), 0);
-        return _extractIterable(raw)?.map((e) => _toNum(e).toInt() & 0xFFFF).toList() ?? <int>[];
+        if (raw is num) return List<int>.filled(_toSafeInt(raw, min: 0, max: 1 << 18), 0);
+        return _extractIterable(raw)?.map((e) => _toUint32(_jsToNumber(e)) & 0xFFFF).toList() ?? <int>[];
       }),
     });
     env.define('Int16Array', <String, Object?>{
       '__gb_builtin_type__': 'Int16Array',
       'BYTES_PER_ELEMENT': 2,
       'from': ScriptingHostFunction.sync((a) => _extractIterable(a.firstOrNull)?.map((e) {
-            final v = _toNum(e).toInt() & 0xFFFF;
+            final v = _toUint32(_jsToNumber(e)) & 0xFFFF;
             return v >= 0x8000 ? v - 0x10000 : v;
           }).toList() ?? <int>[]),
       '__ctor__': ScriptingHostFunction.sync((a) {
         final raw = a.firstOrNull;
-        if (raw is num) return List<int>.filled(raw.toInt().clamp(0, 1 << 18), 0);
+        if (raw is num) return List<int>.filled(_toSafeInt(raw, min: 0, max: 1 << 18), 0);
         return _extractIterable(raw)?.map((e) {
-              final v = _toNum(e).toInt() & 0xFFFF;
+              final v = _toUint32(_jsToNumber(e)) & 0xFFFF;
               return v >= 0x8000 ? v - 0x10000 : v;
             }).toList() ?? <int>[];
       }),
@@ -4347,14 +4349,14 @@ class ScriptingEngine extends ChangeNotifier {
       '__gb_builtin_type__': 'Int8Array',
       'BYTES_PER_ELEMENT': 1,
       'from': ScriptingHostFunction.sync((a) => _extractIterable(a.firstOrNull)?.map((e) {
-            final v = _toNum(e).toInt() & 0xFF;
+            final v = _toByte(e);
             return v >= 0x80 ? v - 0x100 : v;
           }).toList() ?? <int>[]),
       '__ctor__': ScriptingHostFunction.sync((a) {
         final raw = a.firstOrNull;
-        if (raw is num) return List<int>.filled(raw.toInt().clamp(0, 1 << 18), 0);
+        if (raw is num) return List<int>.filled(_toSafeInt(raw, min: 0, max: 1 << 18), 0);
         return _extractIterable(raw)?.map((e) {
-              final v = _toNum(e).toInt() & 0xFF;
+              final v = _toByte(e);
               return v >= 0x80 ? v - 0x100 : v;
             }).toList() ?? <int>[];
       }),
@@ -4495,7 +4497,7 @@ class ScriptingEngine extends ChangeNotifier {
       if (args.isEmpty || args.first is! ScriptingCallable || _disposed) return 0;
       _ensureTimerCapacity();
       final cb = args.first as ScriptingCallable;
-      final ms = args.length > 1 ? _toNum(args[1]).toInt().clamp(0, 3600000) : 0;
+      final ms = args.length > 1 ? _toSafeInt(args[1], min: 0, max: 3600000) : 0;
       final extra = args.length > 2 ? args.sublist(2) : const <Object?>[];
       final id = _nextTimerId++;
       _timers[id] = Timer(Duration(milliseconds: ms), () {
@@ -4508,7 +4510,7 @@ class ScriptingEngine extends ChangeNotifier {
       final raw = args.firstOrNull;
       final id = raw is Map && raw['__gb_timer_id__'] is int
           ? raw['__gb_timer_id__'] as int
-          : _toNum(raw).toInt();
+          : _toSafeInt(raw, fallback: -1);
       _timers.remove(id)?.cancel();
       return null;
     }));
@@ -4516,7 +4518,7 @@ class ScriptingEngine extends ChangeNotifier {
       if (args.isEmpty || args.first is! ScriptingCallable || _disposed) return 0;
       _ensureTimerCapacity();
       final cb = args.first as ScriptingCallable;
-      final ms = args.length > 1 ? _toNum(args[1]).toInt().clamp(16, 3600000) : 1000;
+      final ms = args.length > 1 ? _toSafeInt(args[1], min: 16, max: 3600000) : 1000;
       final extra = args.length > 2 ? args.sublist(2) : const <Object?>[];
       final id = _nextTimerId++;
       _timers[id] = Timer.periodic(Duration(milliseconds: ms), (_) {
@@ -4528,7 +4530,7 @@ class ScriptingEngine extends ChangeNotifier {
       final raw = args.firstOrNull;
       final id = raw is Map && raw['__gb_timer_id__'] is int
           ? raw['__gb_timer_id__'] as int
-          : _toNum(raw).toInt();
+          : _toSafeInt(raw, fallback: -1);
       _timers.remove(id)?.cancel();
       return null;
     }));
@@ -4552,7 +4554,7 @@ class ScriptingEngine extends ChangeNotifier {
       final raw = args.firstOrNull;
       final id = raw is Map && raw['__gb_timer_id__'] is int
           ? raw['__gb_timer_id__'] as int
-          : _toNum(raw).toInt();
+          : _toSafeInt(raw, fallback: -1);
       _timers.remove(id)?.cancel();
       return null;
     }));
@@ -4703,7 +4705,7 @@ class ScriptingEngine extends ChangeNotifier {
         return spec;
       });
       spec['repeatCount'] = ScriptingHostFunction.sync((a) {
-        spec['repeatCount'] = a.isNotEmpty ? _toNum(a[0]).toInt() : 1;
+        spec['repeatCount'] = a.isNotEmpty ? _toSafeInt(a[0], fallback: 1, min: 0) : 1;
         return spec;
       });
       spec['repeatForever'] = ScriptingHostFunction.sync((a) {
@@ -4860,7 +4862,7 @@ class ScriptingEngine extends ChangeNotifier {
           ).signal;
         }),
         'timeout': ScriptingHostFunction.sync((a) {
-          final ms = a.isNotEmpty ? _toNum(a.first).toInt().clamp(0, 3600000) : 0;
+          final ms = a.isNotEmpty ? _toSafeInt(a.first, min: 0, max: 3600000) : 0;
           final created = _createAbortSignalObject();
           _ensureTimerCapacity();
           final id = _nextTimerId++;
@@ -4995,7 +4997,7 @@ class ScriptingEngine extends ChangeNotifier {
       case 'timers/promises':
         return <String, Object?>{
           'setTimeout': ScriptingHostFunction.async((args) async {
-            final ms = args.isNotEmpty ? _toNum(args[0]).toInt().clamp(0, 600000) : 0;
+            final ms = args.isNotEmpty ? _toSafeInt(args[0], min: 0, max: 600000) : 0;
             final val = args.length > 1 ? args[1] : null;
             await Future<void>.delayed(Duration(milliseconds: ms));
             return val;
@@ -5006,7 +5008,7 @@ class ScriptingEngine extends ChangeNotifier {
           }),
           'scheduler': <String, Object?>{
             'wait': ScriptingHostFunction.async((args) async {
-              final ms = args.isNotEmpty ? _toNum(args[0]).toInt().clamp(0, 600000) : 0;
+              final ms = args.isNotEmpty ? _toSafeInt(args[0], min: 0, max: 600000) : 0;
               await Future<void>.delayed(Duration(milliseconds: ms));
               return null;
             }),
@@ -5117,8 +5119,8 @@ class ScriptingEngine extends ChangeNotifier {
               }
               return _createUint8Array(first);
             }),
-            'alloc': ScriptingHostFunction.sync((a) => _createUint8Array(a.isNotEmpty ? _toNum(a.first).toInt().clamp(0, 1 << 20) : 0)),
-            'allocUnsafe': ScriptingHostFunction.sync((a) => _createUint8Array(a.isNotEmpty ? _toNum(a.first).toInt().clamp(0, 1 << 20) : 0)),
+            'alloc': ScriptingHostFunction.sync((a) => _createUint8Array(a.isNotEmpty ? _toSafeInt(a.first, min: 0, max: 1 << 20) : 0)),
+            'allocUnsafe': ScriptingHostFunction.sync((a) => _createUint8Array(a.isNotEmpty ? _toSafeInt(a.first, min: 0, max: 1 << 20) : 0)),
             'concat': ScriptingHostFunction.sync((a) {
               final list = a.isNotEmpty && a.first is List ? a.first as List : const <Object?>[];
               final merged = <int>[];
@@ -5126,7 +5128,7 @@ class ScriptingEngine extends ChangeNotifier {
                 if (item is Map && item['__gb_uint8__'] is List<int>) {
                   merged.addAll(item['__gb_uint8__'] as List<int>);
                 } else if (item is List) {
-                  merged.addAll(item.map((e) => _toNum(e).toInt() & 0xFF));
+                  merged.addAll(item.map(_toByte));
                 }
               }
               return _createUint8Array(merged);
@@ -6042,7 +6044,7 @@ class ScriptingEngine extends ChangeNotifier {
   static List<int>? _tryExtractByteList(Object? raw) {
     if (raw is List<int>) return raw;
     if (raw is List) {
-      return <int>[for (final v in raw) _toNum(v).toInt() & 0xFF];
+      return <int>[for (final v in raw) _toByte(v)];
     }
     return null;
   }
@@ -6055,10 +6057,10 @@ class ScriptingEngine extends ChangeNotifier {
         baseBytes ??= _extractBufferSourceBytes(raw['buffer']);
         if (baseBytes == null) return const <int>[];
         final offset = raw['byteOffset'] != null
-            ? _toNum(raw['byteOffset']).toInt().clamp(0, baseBytes.length)
+            ? _toSafeInt(raw['byteOffset'], min: 0, max: baseBytes.length)
             : 0;
         final length = raw['byteLength'] != null
-            ? _toNum(raw['byteLength']).toInt().clamp(0, baseBytes.length - offset)
+            ? _toSafeInt(raw['byteLength'], min: 0, max: baseBytes.length - offset)
             : baseBytes.length - offset;
         return baseBytes.sublist(offset, offset + length);
       }
@@ -6082,7 +6084,7 @@ class ScriptingEngine extends ChangeNotifier {
     }
     final iter = _extractIterable(raw);
     if (iter == null) return null;
-    return <int>[for (final b in iter) (_toNum(b).toInt() & 0xFF)];
+    return <int>[for (final b in iter) _toByte(b)];
   }
 
   static List<int> _extractBodyBytes(Object? rawBody) {
@@ -6223,7 +6225,7 @@ class ScriptingEngine extends ChangeNotifier {
     final init = args.length > 1 && args[1] is Map
         ? Map<String, Object?>.from(args[1] as Map)
         : const <String, Object?>{};
-    final status = (init['status'] as num?)?.toInt() ?? 200;
+    final status = init['status'] != null ? _toSafeInt(init['status'], fallback: 200) : 200;
     final statusText = init['statusText']?.toString() ?? (status >= 200 && status < 300 ? 'OK' : '');
     final type = init['type']?.toString() ?? 'default';
     final headers = createJsHeaders(init['headers']);
@@ -6295,7 +6297,7 @@ class ScriptingEngine extends ChangeNotifier {
       'close': ScriptingHostFunction.sync((a) {
         ws['readyState'] = 3;
         emit('close', <String, Object?>{
-          'code': a.isNotEmpty ? _toNum(a[0]).toInt() : 1000,
+          'code': a.isNotEmpty ? _toSafeInt(a[0], fallback: 1000) : 1000,
           'reason': a.length > 1 ? a[1].toString() : '',
           'wasClean': true,
         });
@@ -6917,7 +6919,7 @@ class ScriptingEngine extends ChangeNotifier {
       return false;
     }
     if (target is List) {
-      final idx = prop is num ? prop.toInt() : int.tryParse(key);
+      final idx = _toIndexOrNull(prop);
       return idx != null && idx >= 0 && idx < target.length;
     }
     return false;
@@ -7228,13 +7230,13 @@ class ScriptingEngine extends ChangeNotifier {
   static Map<String, Object?> createJsUint8Array(Object? init) {
     final bytes = <int>[];
     if (init is num) {
-      final n = init.toInt().clamp(0, 1024 * 1024);
+      final n = _toSafeInt(init, min: 0, max: 1024 * 1024);
       bytes.addAll(List<int>.filled(n, 0));
     } else {
       final iter = _extractIterable(init);
       if (iter != null) {
         for (final v in iter) {
-          bytes.add(_toNum(v).toInt() & 0xFF);
+          bytes.add(_toByte(v));
         }
       }
     }
@@ -7245,10 +7247,10 @@ class ScriptingEngine extends ChangeNotifier {
       'byteOffset': 0,
       'byteLength': bytes.length,
       'fill': ScriptingHostFunction.sync((a) {
-        final val = a.isNotEmpty ? (_toNum(a[0]).toInt() & 0xFF) : 0;
+        final val = a.isNotEmpty ? _toByte(a[0]) : 0;
         final len = bytes.length;
-        var s = a.length > 1 && a[1] != null ? _toNum(a[1]).toInt() : 0;
-        var e = a.length > 2 && a[2] != null ? _toNum(a[2]).toInt() : len;
+        var s = a.length > 1 && a[1] != null ? _toSafeInt(a[1], min: -len, max: len) : 0;
+        var e = a.length > 2 && a[2] != null ? _toSafeInt(a[2], min: -len, max: len) : len;
         if (s < 0) s = (len + s).clamp(0, len);
         if (e < 0) e = (len + e).clamp(0, len);
         s = s.clamp(0, len);
@@ -7260,8 +7262,8 @@ class ScriptingEngine extends ChangeNotifier {
       }),
       'slice': ScriptingHostFunction.sync((a) {
         final len = bytes.length;
-        var s = a.isNotEmpty ? _toNum(a[0]).toInt() : 0;
-        var e = a.length > 1 && a[1] != null ? _toNum(a[1]).toInt() : len;
+        var s = a.isNotEmpty ? _toSafeInt(a[0], min: -len, max: len) : 0;
+        var e = a.length > 1 && a[1] != null ? _toSafeInt(a[1], min: -len, max: len) : len;
         if (s < 0) s = (len + s).clamp(0, len);
         if (e < 0) e = (len + e).clamp(0, len);
         s = s.clamp(0, len);
@@ -7270,8 +7272,8 @@ class ScriptingEngine extends ChangeNotifier {
       }),
       'subarray': ScriptingHostFunction.sync((a) {
         final len = bytes.length;
-        var s = a.isNotEmpty ? _toNum(a[0]).toInt() : 0;
-        var e = a.length > 1 && a[1] != null ? _toNum(a[1]).toInt() : len;
+        var s = a.isNotEmpty ? _toSafeInt(a[0], min: -len, max: len) : 0;
+        var e = a.length > 1 && a[1] != null ? _toSafeInt(a[1], min: -len, max: len) : len;
         if (s < 0) s = (len + s).clamp(0, len);
         if (e < 0) e = (len + e).clamp(0, len);
         s = s.clamp(0, len);
@@ -7280,23 +7282,23 @@ class ScriptingEngine extends ChangeNotifier {
       }),
       'set': ScriptingHostFunction.sync((a) {
         final src = _extractIterable(a.firstOrNull);
-        final offset = a.length > 1 ? _toNum(a[1]).toInt().clamp(0, bytes.length) : 0;
+        final offset = a.length > 1 ? _toSafeInt(a[1], min: 0, max: bytes.length) : 0;
         if (src != null) {
           for (var i = 0; i < src.length && offset + i < bytes.length; i++) {
-            bytes[offset + i] = _toNum(src[i]).toInt() & 0xFF;
+            bytes[offset + i] = _toByte(src[i]);
           }
         }
         return null;
       }),
       'indexOf': ScriptingHostFunction.sync((a) {
         if (a.isEmpty) return -1;
-        final needle = _toNum(a[0]).toInt() & 0xFF;
-        final from = a.length > 1 ? _toNum(a[1]).toInt().clamp(0, bytes.length) : 0;
+        final needle = _toByte(a[0]);
+        final from = a.length > 1 ? _toSafeInt(a[1], min: 0, max: bytes.length) : 0;
         return bytes.indexOf(needle, from);
       }),
       'includes': ScriptingHostFunction.sync((a) {
         if (a.isEmpty) return false;
-        final needle = _toNum(a[0]).toInt() & 0xFF;
+        final needle = _toByte(a[0]);
         return bytes.contains(needle);
       }),
       'join': ScriptingHostFunction.sync((a) {
@@ -7317,7 +7319,7 @@ class ScriptingEngine extends ChangeNotifier {
         if (fn is! ScriptingCallable) return createJsUint8Array(bytes);
         final out = <int>[];
         for (var i = 0; i < bytes.length; i++) {
-          out.add(_toNum(fn.callSync([bytes[i], i, obj])).toInt() & 0xFF);
+          out.add(_toByte(fn.callSync([bytes[i], i, obj])));
         }
         return createJsUint8Array(out);
       }),
@@ -7338,7 +7340,7 @@ class ScriptingEngine extends ChangeNotifier {
         return false;
       }),
       'at': ScriptingHostFunction.sync((a) {
-        final idx = a.isNotEmpty ? _toNum(a[0]).toInt() : 0;
+        final idx = a.isNotEmpty ? _toSafeInt(a[0]) : 0;
         final norm = idx < 0 ? bytes.length + idx : idx;
         return (norm >= 0 && norm < bytes.length) ? bytes[norm] : null;
       }),
@@ -7353,10 +7355,14 @@ class ScriptingEngine extends ChangeNotifier {
         : const <String, Object?>{};
     final style = (opts['style'] ?? 'decimal').toString().toLowerCase();
     final currency = (opts['currency'] ?? 'CNY').toString().toUpperCase();
-    final maxFrac = (opts['maximumFractionDigits'] as num?)?.toInt() ??
-        (style == 'currency' ? 2 : (style == 'percent' ? 0 : 2));
-    final minFrac = (opts['minimumFractionDigits'] as num?)?.toInt() ??
-        (style == 'currency' ? 2 : 0);
+    final defaultMaxFrac = style == 'currency' ? 2 : (style == 'percent' ? 0 : 2);
+    final defaultMinFrac = style == 'currency' ? 2 : 0;
+    final maxFrac = opts['maximumFractionDigits'] is num
+        ? _toSafeInt(opts['maximumFractionDigits'], fallback: defaultMaxFrac)
+        : defaultMaxFrac;
+    final minFrac = opts['minimumFractionDigits'] is num
+        ? _toSafeInt(opts['minimumFractionDigits'], fallback: defaultMinFrac)
+        : defaultMinFrac;
 
     String addCommas(String intPart) {
       final neg = intPart.startsWith('-');
@@ -7410,7 +7416,9 @@ class ScriptingEngine extends ChangeNotifier {
         if (raw is Map && raw['__gb_date__'] is DateTime) {
           dt = raw['__gb_date__'] as DateTime;
         } else if (raw is num) {
-          dt = DateTime.fromMillisecondsSinceEpoch(raw.toInt());
+          dt = raw.isFinite && raw.abs() <= 8640000000000000
+              ? DateTime.fromMillisecondsSinceEpoch(_toSafeInt(raw))
+              : DateTime.now();
         } else if (raw is String) {
           dt = DateTime.tryParse(raw) ?? DateTime.now();
         } else {
@@ -10459,7 +10467,7 @@ class ScriptingEngine extends ChangeNotifier {
       if (obj.containsKey('__gb_uint8__')) {
         final bytes = obj['__gb_uint8__'] as List<int>;
         if (key == 'length' || key == 'byteLength') return bytes.length;
-        final idx = prop is num ? prop.toInt() : int.tryParse(key);
+        final idx = _toIndexOrNull(prop);
         if (idx != null) return (idx >= 0 && idx < bytes.length) ? bytes[idx] : null;
       }
       if (obj.containsKey('__gb_super__')) {
@@ -10527,13 +10535,13 @@ class ScriptingEngine extends ChangeNotifier {
     }
     if (obj is List) {
       if (key == 'length') return obj.length;
-      final idx = prop is num ? prop.toInt() : int.tryParse(key);
+      final idx = _toIndexOrNull(prop);
       if (idx != null) return (idx >= 0 && idx < obj.length) ? obj[idx] : null;
       return _arrayMethod(obj, key);
     }
     if (obj is String) {
       if (key == 'length') return obj.length;
-      final idx = prop is num ? prop.toInt() : int.tryParse(key);
+      final idx = _toIndexOrNull(prop);
       if (idx != null) return (idx >= 0 && idx < obj.length) ? obj[idx] : null;
       return _stringMethod(obj, key);
     }
@@ -10652,7 +10660,7 @@ class ScriptingEngine extends ChangeNotifier {
     }
     if (obj is _ScRegExp) {
       if (prop?.toString() == 'lastIndex') {
-        obj.lastIndex = _toNum(value).toInt().clamp(0, 0x7FFFFFFF);
+        obj.lastIndex = _toSafeInt(value, min: 0, max: 0x7FFFFFFF);
       }
       return;
     }
@@ -10678,9 +10686,9 @@ class ScriptingEngine extends ChangeNotifier {
       }
       if (obj.containsKey('__gb_uint8__')) {
         final bytes = obj['__gb_uint8__'] as List<int>;
-        final idx = prop is num ? prop.toInt() : int.tryParse(key);
+        final idx = _toIndexOrNull(prop);
         if (idx != null && idx >= 0 && idx < bytes.length) {
-          bytes[idx] = _toNum(value).toInt() & 0xFF;
+          bytes[idx] = _toByte(value);
         }
         return;
       }
@@ -10714,7 +10722,7 @@ class ScriptingEngine extends ChangeNotifier {
       return;
     }
     if (obj is List) {
-      final idx = prop is num ? prop.toInt() : int.tryParse(prop?.toString() ?? '');
+      final idx = _toIndexOrNull(prop);
       if (idx != null && idx >= 0) {
         while (obj.length <= idx) {
           obj.add(null);
@@ -10814,8 +10822,8 @@ class ScriptingEngine extends ChangeNotifier {
         return ScriptingHostFunction.sync((a) {
           final val = a.firstOrNull;
           final len = list.length;
-          var s = a.length > 1 && a[1] != null ? _toNum(a[1]).toInt() : 0;
-          var e = a.length > 2 && a[2] != null ? _toNum(a[2]).toInt() : len;
+          var s = a.length > 1 && a[1] != null ? _toSafeInt(a[1], min: -len, max: len) : 0;
+          var e = a.length > 2 && a[2] != null ? _toSafeInt(a[2], min: -len, max: len) : len;
           if (s < 0) s = (len + s).clamp(0, len);
           if (e < 0) e = (len + e).clamp(0, len);
           s = s.clamp(0, len);
@@ -10829,8 +10837,8 @@ class ScriptingEngine extends ChangeNotifier {
       case 'slice':
         return ScriptingHostFunction.sync((a) {
           final len = list.length;
-          var start = a.isNotEmpty ? _toNum(a[0]).toInt() : 0;
-          var end = a.length > 1 && a[1] != null ? _toNum(a[1]).toInt() : len;
+          var start = a.isNotEmpty ? _toSafeInt(a[0], min: -len, max: len) : 0;
+          var end = a.length > 1 && a[1] != null ? _toSafeInt(a[1], min: -len, max: len) : len;
           if (start < 0) start = (len + start).clamp(0, len);
           if (end < 0) end = (len + end).clamp(0, len);
           start = start.clamp(0, len);
@@ -10865,9 +10873,12 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'splice':
         return ScriptingHostFunction.sync((a) {
-          final start = (a.isNotEmpty ? _toNum(a[0]).toInt() : 0).clamp(0, list.length);
-          final delCount = (a.length > 1 ? _toNum(a[1]).toInt() : list.length - start)
-              .clamp(0, list.length - start);
+          final len = list.length;
+          var start = a.isNotEmpty ? _toSafeInt(a[0], min: -len, max: len) : 0;
+          if (start < 0) start = (len + start).clamp(0, len);
+          final delCount = a.length > 1
+              ? _toSafeInt(a[1], min: 0, max: len - start)
+              : len - start;
           final removed = list.sublist(start, start + delCount);
           list.removeRange(start, start + delCount);
           if (a.length > 2) list.insertAll(start, a.sublist(2));
@@ -10984,7 +10995,7 @@ class ScriptingEngine extends ChangeNotifier {
         return ScriptingHostFunction.sync((_) => list.reversed.toList());
       case 'at':
         return ScriptingHostFunction.sync((a) {
-          final idx = _toNum(a.firstOrNull).toInt();
+          final idx = _toSafeInt(a.firstOrNull);
           final resolved = idx < 0 ? list.length + idx : idx;
           return (resolved >= 0 && resolved < list.length) ? list[resolved] : null;
         });
@@ -10997,8 +11008,12 @@ class ScriptingEngine extends ChangeNotifier {
       case 'toSpliced':
         return ScriptingHostFunction.sync((a) {
           final copy = List<Object?>.from(list);
-          final start = (a.isNotEmpty ? _toNum(a[0]).toInt() : 0).clamp(0, copy.length);
-          final delCount = (a.length > 1 ? _toNum(a[1]).toInt() : copy.length - start).clamp(0, copy.length - start);
+          final len = copy.length;
+          var start = a.isNotEmpty ? _toSafeInt(a[0], min: -len, max: len) : 0;
+          if (start < 0) start = (len + start).clamp(0, len);
+          final delCount = a.length > 1
+              ? _toSafeInt(a[1], min: 0, max: len - start)
+              : len - start;
           copy.removeRange(start, start + delCount);
           if (a.length > 2) copy.insertAll(start, a.sublist(2));
           return copy;
@@ -11006,7 +11021,7 @@ class ScriptingEngine extends ChangeNotifier {
       case 'with':
         return ScriptingHostFunction.sync((a) {
           final copy = List<Object?>.from(list);
-          var idx = _toNum(a.firstOrNull).toInt();
+          var idx = _toSafeInt(a.firstOrNull);
           if (idx < 0) idx += copy.length;
           if (idx >= 0 && idx < copy.length) copy[idx] = a.length > 1 ? a[1] : null;
           return copy;
@@ -11138,10 +11153,12 @@ class ScriptingEngine extends ChangeNotifier {
       case 'substr':
         return ScriptingHostFunction.sync((a) {
           final len = s.length;
-          var start = a.isNotEmpty ? _toNum(a[0]).toInt() : 0;
+          var start = a.isNotEmpty ? _toSafeInt(a[0], min: -len, max: len) : 0;
           if (start < 0) start = (len + start).clamp(0, len);
           if (start >= len) return '';
-          final count = a.length > 1 && a[1] != null ? _toNum(a[1]).toInt() : len - start;
+          final count = a.length > 1 && a[1] != null
+              ? _toSafeInt(a[1], min: 0, max: len)
+              : len - start;
           if (count <= 0) return '';
           final end = (start + count).clamp(start, len);
           return s.substring(start, end);
@@ -11250,24 +11267,34 @@ class ScriptingEngine extends ChangeNotifier {
       case 'padEnd':
         return ScriptingHostFunction.sync((a) => _jsPadString(s, a, start: false));
       case 'repeat':
-        return ScriptingHostFunction.sync((a) => s * _toNum(a.firstOrNull).toInt().clamp(0, 1000));
+        return ScriptingHostFunction.sync((a) {
+          if (a.isEmpty || a.first == null) return '';
+          final raw = _jsToNumber(a.first);
+          if (raw.isNaN) return '';
+          if (raw.isInfinite) {
+            _throwJsRangeError('Invalid count value: $raw');
+          }
+          final trunc = raw.truncateToDouble();
+          if (trunc < 0) {
+            _throwJsRangeError('Invalid count value: $raw');
+          }
+          if (trunc == 0 || s.isEmpty) return '';
+          final count = trunc >= 1000 ? 1000 : trunc.toInt();
+          return s * count;
+        });
       case 'charAt':
         return ScriptingHostFunction.sync((a) {
-          final idx = _toNum(a.firstOrNull).toInt();
+          final idx = _toSafeInt(a.firstOrNull);
           return (idx >= 0 && idx < s.length) ? s[idx] : '';
         });
       case 'charCodeAt':
         return ScriptingHostFunction.sync((a) {
-          final raw = a.isEmpty || a[0] == null ? 0 : _toNum(a[0]);
-          if (raw.isInfinite) return double.nan;
-          final idx = raw.isNaN ? 0 : raw.truncate();
+          final idx = _toSafeInt(a.firstOrNull);
           return (idx >= 0 && idx < s.length) ? s.codeUnitAt(idx) : double.nan;
         });
       case 'codePointAt':
         return ScriptingHostFunction.sync((a) {
-          final raw = a.isEmpty || a[0] == null ? 0 : _toNum(a[0]);
-          if (raw.isInfinite) return null;
-          final idx = raw.isNaN ? 0 : raw.truncate();
+          final idx = _toSafeInt(a.firstOrNull);
           if (idx < 0 || idx >= s.length) return null;
           final first = s.codeUnitAt(idx);
           if (first >= 0xD800 && first <= 0xDBFF && idx + 1 < s.length) {
@@ -11280,7 +11307,7 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'at':
         return ScriptingHostFunction.sync((a) {
-          final idx = _toNum(a.firstOrNull).toInt();
+          final idx = _toSafeInt(a.firstOrNull);
           final resolved = idx < 0 ? s.length + idx : idx;
           return (resolved >= 0 && resolved < s.length) ? s[resolved] : null;
         });
@@ -11843,6 +11870,58 @@ class ScriptingEngine extends ChangeNotifier {
     if (v is bool) return v ? 1 : 0;
     if (v == null) return 0;
     return num.tryParse(v.toString().trim()) ?? 0;
+  }
+
+  static int _toSafeInt(Object? raw, {int fallback = 0, int? min, int? max}) {
+    int clampResult(int v) {
+      var out = v;
+      if (min != null && out < min) out = min;
+      if (max != null && out > max) out = max;
+      return out;
+    }
+
+    if (raw == null) return clampResult(fallback);
+    final n = _jsToNumber(raw);
+    if (n.isNaN) return clampResult(fallback);
+    if (n.isInfinite) {
+      if (n.isNegative) {
+        return clampResult(min ?? -0x7FFFFFFF);
+      }
+      return clampResult(max ?? 0x7FFFFFFF);
+    }
+    if (n is int) return clampResult(n);
+    final trunc = n.truncateToDouble();
+    if (trunc >= 9007199254740991.0) {
+      return clampResult(max ?? 0x7FFFFFFF);
+    }
+    if (trunc <= -9007199254740991.0) {
+      return clampResult(min ?? -0x7FFFFFFF);
+    }
+    return clampResult(trunc.toInt());
+  }
+
+  static int _toByte(Object? raw) {
+    final n = _jsToNumber(raw);
+    if (!n.isFinite || n == 0) return 0;
+    if (n is int) return n & 0xFF;
+    final d = n.truncateToDouble();
+    final mod = d.remainder(256.0).toInt();
+    return mod & 0xFF;
+  }
+
+  static int? _toIndexOrNull(Object? raw) {
+    if (raw is int) return raw >= 0 ? raw : null;
+    if (raw is num) {
+      if (!raw.isFinite || raw < 0 || raw != raw.truncateToDouble() || raw > 0x7FFFFFFF) {
+        return null;
+      }
+      return raw.toInt();
+    }
+    if (raw is String) {
+      final parsed = int.tryParse(raw);
+      return (parsed != null && parsed >= 0) ? parsed : null;
+    }
+    return null;
   }
 
   static int _toUint32(num v) {

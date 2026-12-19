@@ -196,6 +196,9 @@ class _SearchableProviderCredentialsBodyState
     );
     final st = ref.read(appProvider);
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
     final kernelName = st.kernel.descriptor.effectiveShortName;
     final q = _query.trim().toLowerCase();
     final sorted = List<ProviderCredentialItem>.of(st.providerCredentials)
@@ -301,17 +304,37 @@ class _SearchableProviderCredentialsBodyState
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
-                  trailing: GrassBagFresnelGlassSurface(
-                    isPill: true,
-                    innerWell: true,
-                    tintColor: p.configured ? t.okSoft : t.fill1,
-                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
-                    child: Text(
-                      p.configured ? '编辑' : '配置',
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w600,
-                        color: p.configured ? t.ok : t.text2,
+                  trailing: DecoratedBox(
+                    decoration: ShapeDecoration(
+                      color: p.configured
+                          ? (isSolid
+                              ? t.okSoft
+                              : t.ok.withValues(alpha: t.isDark ? 0.18 : 0.11))
+                          : (isSolid
+                              ? (t.isDark ? t.fill2 : t.fill1)
+                              : (t.isDark
+                                  ? const Color(0xFFFFFFFF).withValues(
+                                      alpha: ambientTier == GrassBagGlassTier.liquid ? 0.08 : 0.10,
+                                    )
+                                  : const Color(0x0E122436))),
+                      shape: StadiumBorder(
+                        side: highContrast
+                            ? BorderSide(
+                                color: p.configured ? t.ok : t.sepStrong,
+                                width: 0.9,
+                              )
+                            : BorderSide.none,
+                      ),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 9.5, vertical: 3.5),
+                      child: Text(
+                        p.configured ? '编辑' : '配置',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: p.configured ? t.ok : t.text2,
+                        ),
                       ),
                     ),
                   ),
@@ -391,6 +414,9 @@ class _ConfigSyncSheetBodyState extends ConsumerState<_ConfigSyncSheetBody> {
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final tier = ref.watch(appProvider.select((s) => s.glassTier));
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
     final ctrl = ref.read(appProvider.notifier);
     final preview = ctrl.previewImportConfigJson(_jsonCtrl.text);
     final addedHosts = (preview?['addedHosts'] as int?) ?? 0;
@@ -418,11 +444,35 @@ class _ConfigSyncSheetBodyState extends ConsumerState<_ConfigSyncSheetBody> {
         if (preview != null) ...[
           const SizedBox(height: 8),
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-            decoration: BoxDecoration(
-              color: t.primary.withValues(alpha: 0.08),
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: t.primary.withValues(alpha: 0.22)),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9.5),
+            decoration: ShapeDecoration(
+              color: originChanged > 0
+                  ? (isSolid
+                      ? Color.alphaBlend(
+                          t.warn.withValues(alpha: t.isDark ? 0.16 : 0.10),
+                          t.cardSolid,
+                        )
+                      : t.warn.withValues(
+                          alpha: t.isDark
+                              ? (ambientTier == GrassBagGlassTier.liquid ? 0.13 : 0.16)
+                              : (ambientTier == GrassBagGlassTier.liquid ? 0.08 : 0.10),
+                        ))
+                  : (isSolid
+                      ? (t.isDark ? t.fill2 : t.fill1)
+                      : (t.isDark
+                          ? const Color(0xFFFFFFFF).withValues(
+                              alpha: ambientTier == GrassBagGlassTier.liquid ? 0.072 : 0.09,
+                            )
+                          : const Color(0x0E122436))),
+              shape: RoundedSuperellipseBorder(
+                borderRadius: BorderRadius.circular(14),
+                side: highContrast
+                    ? BorderSide(
+                        color: originChanged > 0 ? t.warn : t.sepStrong,
+                        width: 1.0,
+                      )
+                    : BorderSide.none,
+              ),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,

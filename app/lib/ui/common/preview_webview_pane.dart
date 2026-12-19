@@ -280,8 +280,35 @@ class HtmlWebPreviewPaneState extends State<HtmlWebPreviewPane> {
     }
   }
 
-  Widget _buildExternalUrlConfirmBar(GrassBagTokens t, String pendingUrl) {
+  Widget _buildExternalUrlConfirmBar(
+    BuildContext context,
+    GrassBagTokens t,
+    String pendingUrl,
+  ) {
     final hostSummary = formatExternalUrlSummary(pendingUrl);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
+    final openBtnFill = isSolid
+        ? (t.isDark ? t.fill2 : t.cardSolid)
+        : (t.isDark
+            ? Colors.white.withValues(
+                alpha: ambientTier == GrassBagGlassTier.liquid ? 0.11 : 0.095,
+              )
+            : Colors.white.withValues(
+                alpha: ambientTier == GrassBagGlassTier.liquid ? 0.80 : 0.88,
+              ));
+    final openBtnBorderColor = highContrast
+        ? t.sepStrong
+        : isSolid
+            ? t.sep.withValues(alpha: t.isDark ? 0.36 : 0.42)
+            : (t.isDark
+                ? Colors.white.withValues(
+                    alpha: ambientTier == GrassBagGlassTier.liquid ? 0.22 : 0.16,
+                  )
+                : Colors.white.withValues(
+                    alpha: ambientTier == GrassBagGlassTier.liquid ? 0.94 : 0.84,
+                  ));
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
       decoration: BoxDecoration(
@@ -327,13 +354,15 @@ class HtmlWebPreviewPaneState extends State<HtmlWebPreviewPane> {
             behavior: HitTestBehavior.opaque,
             onTap: _confirmOpenExternalUrl,
             child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-              decoration: BoxDecoration(
-                color: t.primarySoft,
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(
-                  color: t.primary.withValues(alpha: 0.35),
-                  width: 0.7,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
+              decoration: ShapeDecoration(
+                color: openBtnFill,
+                shape: RoundedSuperellipseBorder(
+                  borderRadius: BorderRadius.circular(9),
+                  side: BorderSide(
+                    color: openBtnBorderColor,
+                    width: highContrast ? 1.0 : 0.5,
+                  ),
                 ),
               ),
               child: Text(
@@ -410,6 +439,9 @@ class HtmlWebPreviewPaneState extends State<HtmlWebPreviewPane> {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
     final pendingUrl = _pendingExternalUrl;
     Widget content;
     if (_controller == null) {
@@ -426,22 +458,37 @@ class HtmlWebPreviewPaneState extends State<HtmlWebPreviewPane> {
         final fallbackText = _hasRemoteUrl
             ? widget.url!.trim()
             : _extractReadableFallbackText(widget.html);
+        final fallbackBannerFill = isSolid
+            ? (t.isDark ? t.fill2 : t.fill1)
+            : (t.isDark
+                ? Colors.white.withValues(
+                    alpha: ambientTier == GrassBagGlassTier.liquid ? 0.068 : 0.085,
+                  )
+                : const Color(0x0D122436));
         content = ListView(
           padding: const EdgeInsets.all(14),
           physics: const BouncingScrollPhysics(),
           children: [
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
               margin: const EdgeInsets.only(bottom: 10),
-              decoration: BoxDecoration(
-                color: t.primarySoft.withValues(alpha: 0.45),
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: t.primary.withValues(alpha: 0.25), width: 0.7),
+              decoration: ShapeDecoration(
+                color: fallbackBannerFill,
+                shape: RoundedSuperellipseBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  side: highContrast
+                      ? BorderSide(color: t.sepStrong, width: 1.0)
+                      : BorderSide.none,
+                ),
               ),
               child: Row(
                 children: [
-                  Icon(CupertinoIcons.globe, size: 14, color: t.primary),
-                  const SizedBox(width: 6),
+                  Icon(
+                    CupertinoIcons.globe,
+                    size: 14,
+                    color: highContrast ? t.text : (t.isDark ? t.primaryHi : t.primary),
+                  ),
+                  const SizedBox(width: 7),
                   Expanded(
                     child: Text(
                       _hasRemoteUrl
@@ -483,7 +530,7 @@ class HtmlWebPreviewPaneState extends State<HtmlWebPreviewPane> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _buildExternalUrlConfirmBar(t, pendingUrl),
+        _buildExternalUrlConfirmBar(context, t, pendingUrl),
         Expanded(child: content),
       ],
     );
@@ -979,6 +1026,61 @@ class MermaidDiagramPreviewPane extends StatelessWidget {
         ),
       );
       if (onTapFullscreen != null) {
+        final ambientTier = resolveAmbientGlassTier(context);
+        final isSolid = ambientTier == GrassBagGlassTier.solid;
+        final highContrast = MediaQuery.highContrastOf(context);
+        final hintFg = highContrast ? t.text : t.text2;
+        final hintRow = Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              CupertinoIcons.arrow_up_left_arrow_down_right,
+              size: 10,
+              color: hintFg,
+            ),
+            const SizedBox(width: 3.5),
+            Text(
+              '点击缩放浏览',
+              style: TextStyle(
+                fontSize: 10.2,
+                fontWeight: FontWeight.w600,
+                color: hintFg,
+              ),
+            ),
+          ],
+        );
+        final hintPill = (isSolid || highContrast)
+            ? DecoratedBox(
+                decoration: ShapeDecoration(
+                  color: t.isDark ? t.fill2 : t.cardSolid,
+                  shape: StadiumBorder(
+                    side: highContrast
+                        ? BorderSide(color: t.sepStrong, width: 1.0)
+                        : BorderSide(
+                            color: t.sep.withValues(alpha: t.isDark ? 0.35 : 0.42),
+                            width: 0.5,
+                          ),
+                  ),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 3.5),
+                  child: hintRow,
+                ),
+              )
+            : GrassBagFresnelGlassSurface(
+                isPill: true,
+                elevated: false,
+                paintTopSheen: ambientTier == GrassBagGlassTier.liquid,
+                tintColor: t.isDark
+                    ? Color.lerp(t.cardSolid, Colors.white, 0.06)!.withValues(
+                        alpha: ambientTier == GrassBagGlassTier.liquid ? 0.72 : 0.84,
+                      )
+                    : Colors.white.withValues(
+                        alpha: ambientTier == GrassBagGlassTier.liquid ? 0.78 : 0.88,
+                      ),
+                padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 3.5),
+                child: hintRow,
+              );
         passive = GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTap: onTapFullscreen,
@@ -989,37 +1091,7 @@ class MermaidDiagramPreviewPane extends StatelessWidget {
               Positioned(
                 right: 8,
                 bottom: 8,
-                child: IgnorePointer(
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: t.cardSolid.withValues(alpha: t.isDark ? 0.80 : 0.88),
-                      borderRadius: BorderRadius.circular(99),
-                      border: Border.all(color: t.sep, width: 0.6),
-                    ),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            CupertinoIcons.arrow_up_left_arrow_down_right,
-                            size: 10,
-                            color: t.text3,
-                          ),
-                          const SizedBox(width: 3.5),
-                          Text(
-                            '点击缩放浏览',
-                            style: TextStyle(
-                              fontSize: 10.2,
-                              fontWeight: FontWeight.w600,
-                              color: t.text3,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
+                child: IgnorePointer(child: hintPill),
               ),
             ],
           ),

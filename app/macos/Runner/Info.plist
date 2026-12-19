@@ -97,8 +97,14 @@
 		<string>_dsh-gbridge._tcp</string>
 		<string>_http._tcp</string>
 	</array>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>小程序经你授权后可读取或创建日历日程。</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>小程序经你授权后可读取或创建日历日程。</string>
 	<key>NSCameraUsageDescription</key>
 	<string>用于扫描配对二维码或拍摄附件图片。</string>
+	<key>NSContactsUsageDescription</key>
+	<string>小程序经你授权后可查询通讯录联系人信息。</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>$(PRODUCT_COPYRIGHT)</string>
 	<key>NSLocalNetworkUsageDescription</key>
@@ -111,6 +117,10 @@
 	<string>用于语音输入与转写。</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>小程序经你授权后可读取或创建提醒事项。</string>
+	<key>NSRemindersUsageDescription</key>
+	<string>小程序经你授权后可读取或创建提醒事项。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>用于将语音实时转写为对话文字。</string>
 </dict>

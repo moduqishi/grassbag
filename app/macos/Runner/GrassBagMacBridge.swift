@@ -6131,7 +6131,14 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
         var targetCalendars: [EKCalendar]? = nil
         if let ids = calendarIds, !ids.isEmpty {
           let idSet = Set(ids)
-          targetCalendars = self.eventStore.calendars(for: .event).filter { idSet.contains($0.calendarIdentifier) }
+          let matchedCalendars = self.eventStore.calendars(for: .event).filter { idSet.contains($0.calendarIdentifier) }
+          guard !matchedCalendars.isEmpty else {
+            DispatchQueue.main.async {
+              result(["ok": true, "events": []])
+            }
+            return
+          }
+          targetCalendars = matchedCalendars
         }
         let predicate = self.eventStore.predicateForEvents(
           withStart: startDate,
@@ -6161,6 +6168,16 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     let notes = args["notes"] as? String
     let location = args["location"] as? String
     let urlString = args["url"] as? String
+    var validatedEventUrl: URL? = nil
+    if let rawUrl = urlString?.trimmingCharacters(in: .whitespacesAndNewlines), !rawUrl.isEmpty {
+      switch gbValidateExternalOpenUrl(rawUrl) {
+      case .allowed(let url):
+        validatedEventUrl = url
+      case .rejected(let reason):
+        result(["ok": false, "error": "日程链接协议不受支持或无效: \(reason)"])
+        return
+      }
+    }
     let isAllDay = (args["isAllDay"] as? Bool) ?? false
     let calendarId = args["calendarId"] as? String
 
@@ -6198,7 +6215,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
         event.isAllDay = isAllDay
         if let notes = notes { event.notes = notes }
         if let location = location { event.location = location }
-        if let u = urlString, let parsedUrl = URL(string: u) { event.url = parsedUrl }
+        if let parsedUrl = validatedEventUrl { event.url = parsedUrl }
         do {
           try self.eventStore.save(event, span: .thisEvent, commit: true)
           let serialized = Self.serializeEvent(event)
@@ -6284,7 +6301,14 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
         var targetCalendars: [EKCalendar]? = nil
         if let ids = calendarIds, !ids.isEmpty {
           let idSet = Set(ids)
-          targetCalendars = self.eventStore.calendars(for: .reminder).filter { idSet.contains($0.calendarIdentifier) }
+          let matchedCalendars = self.eventStore.calendars(for: .reminder).filter { idSet.contains($0.calendarIdentifier) }
+          guard !matchedCalendars.isEmpty else {
+            DispatchQueue.main.async {
+              result(["ok": true, "reminders": []])
+            }
+            return
+          }
+          targetCalendars = matchedCalendars
         }
         let predicate: NSPredicate
         if let completed = completedFilter {
@@ -6574,6 +6598,10 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
       } else {
         payload = trimmed
       }
+      let maxBase64Bytes = (maxBytes * 4 / 3) + 16
+      guard !payload.isEmpty, payload.utf8.count <= maxBase64Bytes else {
+        return (nil, "Base64 图片数据为空或超过 32MB 限制")
+      }
       guard let decoded = Data(base64Encoded: payload, options: .ignoreUnknownCharacters),
             !decoded.isEmpty,
             decoded.count <= maxBytes else {
@@ -6583,21 +6611,29 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     }
     if let rawPath = args["path"] as? String {
       let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !trimmed.isEmpty, !trimmed.contains("\0") else {
+      guard !trimmed.isEmpty, !trimmed.contains("\0"), trimmed.hasPrefix("/") else {
         return (nil, "图片路径无效")
       }
-      let fileUrl = URL(fileURLWithPath: trimmed).standardizedFileURL
-      guard let values = try? fileUrl.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-            values.isRegularFile == true else {
-        return (nil, "图片文件不存在或不是常规文件")
+      let resolvedUrl = URL(fileURLWithPath: trimmed).standardizedFileURL.resolvingSymlinksInPath()
+      let allowedRoots = gbDefaultMacAudioAllowedLocalRoots()
+      guard allowedRoots.contains(where: {
+        gbIsPathStrictlyInsideDirectory(candidateURL: resolvedUrl, rootDirectoryURL: $0)
+      }) else {
+        return (nil, "图片路径超出允许的沙盒目录")
       }
-      if let size = values.fileSize, size > maxBytes {
+      switch Self.readBoundedFileData(at: resolvedUrl, maxBytes: maxBytes) {
+      case .ok(let data):
+        guard !data.isEmpty, data.count <= maxBytes else {
+          return (nil, "图片文件为空或超过 32MB 限制")
+        }
+        return (data, nil)
+      case .tooLarge:
         return (nil, "图片文件超过 32MB 限制")
-      }
-      guard let data = try? Data(contentsOf: fileUrl, options: [.mappedIfSafe]), !data.isEmpty else {
+      case .notRegularFile:
+        return (nil, "图片文件不存在或不是常规文件")
+      case .unreadable:
         return (nil, "无法读取图片文件")
       }
-      return (data, nil)
     }
     return (nil, "缺少图片输入（需提供 base64、bytes 或 path）")
   }

@@ -351,7 +351,11 @@ class _PendingInboxLiquidGlassSheetState
           borderRadius: BorderRadius.circular(sheetRadius),
           child: BackdropFilter(
             key: const ValueKey('inbox-live-backdrop-filter'),
-            filter: ui.ImageFilter.blur(sigmaX: 24, sigmaY: 24),
+            filter: ui.ImageFilter.blur(
+              sigmaX: 24,
+              sigmaY: 24,
+              tileMode: ui.TileMode.clamp,
+            ),
             child: GrassBagFresnelGlassSurface(
               key: const ValueKey('inbox-sheet-glass-surface'),
               borderRadius: sheetRadius,
@@ -367,6 +371,7 @@ class _PendingInboxLiquidGlassSheetState
       );
     } else {
       glassShell = DecoratedBox(
+        key: const ValueKey('inbox-sheet-solid-surface'),
         decoration: ShapeDecoration(
           color: t.cardSolid,
           shape: RoundedSuperellipseBorder(

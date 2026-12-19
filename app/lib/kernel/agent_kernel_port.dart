@@ -124,6 +124,141 @@ abstract interface class KernelSettingsPort {
   String formatMcpPluginDisabledHint();
 }
 
+/// Optional opt-in semantic field-codec contract implemented by concrete
+/// [KernelSettingsPort] adapters so UI layers never hardcode kernel-specific
+/// settings field keys or patch payload shapes.
+///
+/// Exposed uniformly via [KernelSettingsPortFieldAccessors] so existing custom
+/// [KernelSettingsPort] implementations and test doubles remain source-compatible
+/// while concrete kernel adapters encapsulate every kernel-specific key mapping.
+abstract interface class KernelSettingsFieldCodec {
+  /// Extracts the active web search provider identifier from a web-search
+  /// namespace payload, or `''` when unset.
+  String readWebSearchProvider(Map<String, dynamic>? namespaceValue);
+
+  /// Extracts the configured subagent recursion depth from a subagent
+  /// namespace payload, or `null` when unset.
+  int? readSubagentMaxDepth(Map<String, dynamic>? namespaceValue);
+
+  /// Extracts the configured maximum parallel tool calls from an agent
+  /// execution loop namespace payload, or `null` when unset.
+  int? readMaxParallelToolCalls(Map<String, dynamic>? namespaceValue);
+
+  /// Extracts the number of configured MCP servers from an MCP manager
+  /// namespace payload.
+  int readConfiguredMcpServerCount(Map<String, dynamic>? namespaceValue);
+
+  /// Returns true when session telemetry upload is enabled in the telemetry
+  /// namespace payload.
+  bool readSessionTelemetryEnabled(Map<String, dynamic>? namespaceValue);
+
+  /// Builds the kernel-specific patch payload toggling session telemetry upload.
+  Map<String, dynamic> buildSessionTelemetryTogglePatch(bool enabled);
+
+  /// Extracts the configured default permission preset identifier from a
+  /// permissions namespace payload, or `null` when unset/blank.
+  String? readDefaultPermissionPreset(Map<String, dynamic>? namespaceValue);
+
+  /// Dynamic schema option key (`<namespace>.<fieldKey>`) for the default
+  /// permission preset selector.
+  String get defaultPermissionPresetOptionKey;
+
+  /// Dynamic schema option key (`<namespace>.<fieldKey>`) for the default
+  /// agent preset selector.
+  String get defaultPresetOptionKey;
+}
+
+/// Semantic settings summary & patch accessors exposed uniformly on
+/// [KernelSettingsPort].
+///
+/// Delegates to [KernelSettingsFieldCodec] when implemented by the concrete
+/// adapter, and provides canonical fallback parsing for minimal custom
+/// [KernelSettingsPort] doubles that do not override field codecs.
+extension KernelSettingsPortFieldAccessors on KernelSettingsPort {
+  KernelSettingsFieldCodec? get _fieldCodec {
+    final Object self = this;
+    return self is KernelSettingsFieldCodec ? self : null;
+  }
+
+  static int? _parseOptionalInt(Object? raw) {
+    if (raw is int) return raw;
+    if (raw is num) return raw.toInt();
+    if (raw is String) return int.tryParse(raw.trim());
+    return null;
+  }
+
+  /// Extracts the active web search provider identifier from a web-search
+  /// namespace payload, or `''` when unset.
+  String readWebSearchProvider(Map<String, dynamic>? namespaceValue) {
+    final codec = _fieldCodec;
+    if (codec != null) return codec.readWebSearchProvider(namespaceValue);
+    return namespaceValue?['searchProvider']?.toString().trim() ?? '';
+  }
+
+  /// Extracts the configured subagent recursion depth from a subagent
+  /// namespace payload, or `null` when unset.
+  int? readSubagentMaxDepth(Map<String, dynamic>? namespaceValue) {
+    final codec = _fieldCodec;
+    if (codec != null) return codec.readSubagentMaxDepth(namespaceValue);
+    return _parseOptionalInt(namespaceValue?['maxDepth']);
+  }
+
+  /// Extracts the configured maximum parallel tool calls from an agent
+  /// execution loop namespace payload, or `null` when unset.
+  int? readMaxParallelToolCalls(Map<String, dynamic>? namespaceValue) {
+    final codec = _fieldCodec;
+    if (codec != null) return codec.readMaxParallelToolCalls(namespaceValue);
+    return _parseOptionalInt(namespaceValue?['maxParallelToolCalls']);
+  }
+
+  /// Extracts the number of configured MCP servers from an MCP manager
+  /// namespace payload.
+  int readConfiguredMcpServerCount(Map<String, dynamic>? namespaceValue) {
+    final codec = _fieldCodec;
+    if (codec != null) return codec.readConfiguredMcpServerCount(namespaceValue);
+    final servers = namespaceValue?['servers'];
+    return servers is Map ? servers.length : 0;
+  }
+
+  /// Returns true when session telemetry upload is enabled in the telemetry
+  /// namespace payload.
+  bool readSessionTelemetryEnabled(Map<String, dynamic>? namespaceValue) {
+    final codec = _fieldCodec;
+    if (codec != null) return codec.readSessionTelemetryEnabled(namespaceValue);
+    return namespaceValue?['enabled'] == true;
+  }
+
+  /// Builds the kernel-specific patch payload toggling session telemetry upload.
+  Map<String, dynamic> buildSessionTelemetryTogglePatch(bool enabled) {
+    final codec = _fieldCodec;
+    if (codec != null) return codec.buildSessionTelemetryTogglePatch(enabled);
+    return <String, dynamic>{'enabled': enabled};
+  }
+
+  /// Extracts the configured default permission preset identifier from a
+  /// permissions namespace payload, or `null` when unset/blank.
+  String? readDefaultPermissionPreset(Map<String, dynamic>? namespaceValue) {
+    final codec = _fieldCodec;
+    if (codec != null) return codec.readDefaultPermissionPreset(namespaceValue);
+    final raw = namespaceValue?['defaultPreset'];
+    if (raw is! String) return null;
+    final trimmed = raw.trim();
+    return trimmed.isEmpty ? null : trimmed;
+  }
+
+  /// Dynamic schema option key (`<namespace>.<fieldKey>`) for the default
+  /// permission preset selector.
+  String get defaultPermissionPresetOptionKey =>
+      _fieldCodec?.defaultPermissionPresetOptionKey ??
+      dynamicOptionKey(SettingsDomain.permissions, 'defaultPreset');
+
+  /// Dynamic schema option key (`<namespace>.<fieldKey>`) for the default
+  /// agent preset selector.
+  String get defaultPresetOptionKey =>
+      _fieldCodec?.defaultPresetOptionKey ??
+      dynamicOptionKey(SettingsDomain.presetRegistry, 'selectedDefault');
+}
+
 /// Kernel-agnostic bundle visibility & built-in preset compatibility policy.
 abstract interface class KernelBundlePolicy {
   /// Core host-infrastructure bundle IDs hidden from the user-facing plugins list.

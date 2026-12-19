@@ -7,10 +7,19 @@ import '../kernel_models.dart';
 /// `agent-preset-registry`, `bash-sandbox`, `mcp-manager`, `ui-chat`,
 /// `ui-conversation`, `ui-theme`, `ui-settings-account`, `session-log-deepseek`,
 /// `llm-*`, `web-*`, etc.) inside `lib/kernel/dsh/`.
-class DshSettingsPort implements KernelSettingsPort {
+class DshSettingsPort
+    implements KernelSettingsPort, KernelSettingsFieldCodec {
   const DshSettingsPort();
 
   static const DshSettingsPort instance = DshSettingsPort();
+
+  static const String fieldWebSearchProvider = 'searchProvider';
+  static const String fieldSubagentMaxDepth = 'maxDepth';
+  static const String fieldMaxParallelToolCalls = 'maxParallelToolCalls';
+  static const String fieldMcpServers = 'servers';
+  static const String fieldSessionTelemetryEnabled = 'enabled';
+  static const String fieldDefaultPermissionPreset = 'defaultPreset';
+  static const String fieldSelectedDefaultPreset = 'selectedDefault';
 
   static const String nsDefaultModel = 'agent-default-model';
   static const String nsPresetRegistry = 'agent-preset-registry';
@@ -165,4 +174,54 @@ class DshSettingsPort implements KernelSettingsPort {
   @override
   String formatMcpPluginDisabledHint() =>
       '在插件中心启用 mcp-manager 后即可在此添加 stdio / HTTP MCP 服务。';
+
+  @override
+  String readWebSearchProvider(Map<String, dynamic>? namespaceValue) =>
+      namespaceValue?[fieldWebSearchProvider]?.toString().trim() ?? '';
+
+  @override
+  int? readSubagentMaxDepth(Map<String, dynamic>? namespaceValue) =>
+      _readIntField(namespaceValue, fieldSubagentMaxDepth);
+
+  @override
+  int? readMaxParallelToolCalls(Map<String, dynamic>? namespaceValue) =>
+      _readIntField(namespaceValue, fieldMaxParallelToolCalls);
+
+  @override
+  int readConfiguredMcpServerCount(Map<String, dynamic>? namespaceValue) {
+    final servers = namespaceValue?[fieldMcpServers];
+    return servers is Map ? servers.length : 0;
+  }
+
+  @override
+  bool readSessionTelemetryEnabled(Map<String, dynamic>? namespaceValue) =>
+      namespaceValue?[fieldSessionTelemetryEnabled] == true;
+
+  @override
+  Map<String, dynamic> buildSessionTelemetryTogglePatch(bool enabled) =>
+      <String, dynamic>{fieldSessionTelemetryEnabled: enabled};
+
+  @override
+  String? readDefaultPermissionPreset(Map<String, dynamic>? namespaceValue) {
+    final raw = namespaceValue?[fieldDefaultPermissionPreset];
+    if (raw is! String) return null;
+    final trimmed = raw.trim();
+    return trimmed.isEmpty ? null : trimmed;
+  }
+
+  @override
+  String get defaultPermissionPresetOptionKey =>
+      dynamicOptionKey(SettingsDomain.permissions, fieldDefaultPermissionPreset);
+
+  @override
+  String get defaultPresetOptionKey =>
+      dynamicOptionKey(SettingsDomain.presetRegistry, fieldSelectedDefaultPreset);
+
+  static int? _readIntField(Map<String, dynamic>? map, String key) {
+    final raw = map?[key];
+    if (raw is int) return raw;
+    if (raw is num) return raw.toInt();
+    if (raw is String) return int.tryParse(raw.trim());
+    return null;
+  }
 }

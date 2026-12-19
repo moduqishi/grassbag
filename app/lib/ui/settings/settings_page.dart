@@ -848,19 +848,27 @@ class _SettingsNavList extends ConsumerWidget {
                 : (state.effectiveActiveModelEntry?.name ??
                     (state.modelName.isEmpty ? '未配置' : state.modelName))),
         SettingsSection.webSearch => () {
-            final sp = nsMap[kernel.webSearchExtensionId]?.value['searchProvider']?.toString() ?? '';
+            final sp = kernel.settingsPort.readWebSearchProvider(
+              nsMap[kernel.webSearchExtensionId]?.value,
+            );
             return sp.isNotEmpty ? sp : '按需配置';
           }(),
         SettingsSection.agentRuntime => () {
-            final depth = nsMap[kernel.subagentExtensionId]?.value['maxDepth'];
-            final par = nsMap[kernel.agentLoopExtensionId]?.value['maxParallelToolCalls'];
+            final depth = kernel.settingsPort.readSubagentMaxDepth(
+              nsMap[kernel.subagentExtensionId]?.value,
+            );
+            final par = kernel.settingsPort.readMaxParallelToolCalls(
+              nsMap[kernel.agentLoopExtensionId]?.value,
+            );
             if (depth != null || par != null) {
               return '深度 ${depth ?? '-'} · 并发 ${par ?? '-'}';
             }
             return '子代理与终端';
           }(),
         SettingsSection.mcp => () {
-            final cfgCount = (nsMap[kernel.mcpExtensionId]?.value['servers'] as Map?)?.length ?? 0;
+            final cfgCount = kernel.settingsPort.readConfiguredMcpServerCount(
+              nsMap[kernel.mcpExtensionId]?.value,
+            );
             final liveCount = state.mcpServers.length;
             final total = liveCount > cfgCount ? liveCount : cfgCount;
             return total > 0 ? '$total 个服务' : '未配置';

@@ -10,9 +10,10 @@ String _effectiveDefaultPermissionId(
   if (flagged != null) return flagged.id;
   final permNsKey =
       state.kernel.settingsPort.namespaceFor(SettingsDomain.permissions);
-  final nsDefault = namespaces[permNsKey]?.value['defaultPreset'];
-  if (nsDefault is String && nsDefault.trim().isNotEmpty && nsDefault.trim() != 'auto') {
-    return nsDefault.trim();
+  final nsDefault = state.kernel.settingsPort
+      .readDefaultPermissionPreset(namespaces[permNsKey]?.value);
+  if (nsDefault != null && nsDefault != 'auto') {
+    return nsDefault;
   }
   return state.activePermissionId == 'auto' ? 'workspace-write' : state.activePermissionId;
 }
@@ -287,10 +288,11 @@ class DshSettingsViewport extends ConsumerWidget {
                 'log',
                 '使用官方 API 时上传 Session Log',
                 '帮助改进 ${kernelDesc.effectiveAccountDisplayName} 模型与产品体验',
-                log.value['enabled'] == true,
+                settingsPort.readSessionTelemetryEnabled(log.value),
                 log.writable && state.isDshConnected
                     ? (v) => ctrl.patchDshNamespace(
-                        sessionLogNsKey, {'enabled': v})
+                        sessionLogNsKey,
+                        settingsPort.buildSessionTelemetryTogglePatch(v))
                     : null),
         ]),
       ]);

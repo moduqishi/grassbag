@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:ui' as ui show ImageFilter;
+import 'dart:ui' as ui show ImageFilter, TileMode;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
@@ -10179,6 +10179,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                             filter: ui.ImageFilter.blur(
                                               sigmaX: blurSigma,
                                               sigmaY: blurSigma,
+                                              tileMode: ui.TileMode.clamp,
                                             ),
                                             child: CustomPaint(
                                               foregroundPainter: GrassBagFresnelRimPainter(

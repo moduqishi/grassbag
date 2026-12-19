@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:ui' as ui show ImageFilter;
+import 'dart:ui' as ui show ImageFilter, TileMode;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
@@ -3209,7 +3209,11 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
         child: ClipRSuperellipse(
           borderRadius: BorderRadius.circular(28),
           child: BackdropFilter(
-            filter: ui.ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+            filter: ui.ImageFilter.blur(
+              sigmaX: 16,
+              sigmaY: 16,
+              tileMode: ui.TileMode.clamp,
+            ),
             child: GrassBagFresnelGlassSurface(
               borderRadius: 28,
               elevated: false,

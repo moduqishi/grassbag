@@ -9251,10 +9251,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return false;
     }
     if (package != null) {
-      if (package.importedCopy) {
-        showToast('外部源码不会自动提供给 AI，请选择要分享的代码片段', tone: ToastTone.warn);
-        return false;
-      }
       final registry = GbMiniAppRegistry.instance;
       await registry.ensureLoaded();
       if (!stillHere()) return false;
@@ -9359,14 +9355,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final tempLink = _temporaryReviewedChatProject;
       if (tempLink == null || tempLink.scope != state.chatScope) return null;
       final pkg = GbMiniAppRegistry.instance.findById(tempLink.id);
-      return pkg != null && pkg.isScripting && !pkg.builtIn && !pkg.importedCopy &&
+      return pkg != null && pkg.isScripting && !pkg.builtIn &&
           pkg.updatedAtMs == tempLink.revision ? pkg : null;
     }
     final links = _hostContexts[state.activeHostId]?['miniAppProjects'];
     final link = links is Map ? links[session] : null;
     if (link is! Map || link['id'] is! String) return null;
     final pkg = GbMiniAppRegistry.instance.findById(link['id'] as String);
-    return pkg != null && pkg.isScripting && !pkg.builtIn && !pkg.importedCopy &&
+    return pkg != null && pkg.isScripting && !pkg.builtIn &&
         pkg.updatedAtMs == link['revision'] ? pkg : null;
   }
 
@@ -9375,7 +9371,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (session == null) return;
     final package = GbMiniAppRegistry.instance.findById(id);
     if (package == null || !package.isScripting || package.builtIn ||
-        package.importedCopy || package.updatedAtMs != revision) {
+        package.updatedAtMs != revision) {
       return;
     }
     if (state.isTemporaryChat || isEphemeralSessionId(session)) {
@@ -9479,8 +9475,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final active = state.activePermissionId;
       final permissionGen = _permissionSelectionGen;
       final studio = _studioTarget;
-      final handoff = studio != null && originSession.isNotEmpty &&
-          studio.matches(hostId, originSession, lifetime, request) ? studio : null;
+      final handoff = studio != null &&
+              originSession.isNotEmpty &&
+              (studio.matches(hostId, originSession, lifetime, request) ||
+                  studio.matchesImportedSession(hostId, originSession, lifetime))
+          ? studio
+          : null;
       GbMiniAppPackage? target() => handoff == null ? chatProject
           : handoff.id == null ? null : handoff.resolve(GbMiniAppRegistry.instance.findById(handoff.id!));
       final original = target();
@@ -22070,8 +22070,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             if (created.id.isNotEmpty) {
               sessionId = created.id;
               final studio = _studioTarget;
-              if (stillOnTemp && studio != null &&
-                  studio.matches(state.activeHostId, null, _temporaryLifetime, trimmed)) {
+              if (stillOnTemp &&
+                  studio != null &&
+                  (studio.matches(state.activeHostId, null, _temporaryLifetime, trimmed) ||
+                      studio.matchesImportedSession(state.activeHostId, null, _temporaryLifetime))) {
                 studio.session = sessionId;
               }
               if (isLocalHostSend &&

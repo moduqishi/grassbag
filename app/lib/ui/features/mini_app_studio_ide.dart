@@ -399,10 +399,6 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
     bool includeDiagnostics = true,
   }) async {
     final appCtrl = ref.read(appProvider.notifier);
-    if (_project.package.importedCopy) {
-      appCtrl.showToast('外部副本不会自动传递源码，请手动选择代码片段', tone: ToastTone.info);
-      return;
-    }
     if (appCtrl.getComposerDraftForActiveHost().trim().isNotEmpty) {
       appCtrl.showToast('主对话有未发送的草稿，请先处理，未覆盖原内容', tone: ToastTone.warn);
       return;
@@ -444,12 +440,19 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
       // Leave Studio on the stack: an invalid draft must not be thrown away.
       return;
     }
+    final consoleErrLines = includeDiagnostics
+        ? _consoleLogs
+            .where((e) => e.level == 'error')
+            .map((e) => e.message.trim())
+            .where((m) => m.isNotEmpty)
+            .toList(growable: false)
+        : const <String>[];
     final prompt = GbMiniAppAiSkill.buildMainChatPrompt(
       userInstruction: instruction,
       package: _project.package,
       activeFile: _project.activeFile,
       diagnostics: diagLines,
-      consoleErrors: const [],
+      consoleErrors: consoleErrLines,
       testReport: includeDiagnostics ? _lastTestReport : null,
       preferScripting: _project.isScripting,
     );

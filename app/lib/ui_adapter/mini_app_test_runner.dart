@@ -1615,7 +1615,11 @@ class GbMiniAppTestRunner {
       return {'ok': false, 'saved': false, 'retryable': false, 'error': '对话已变化，未继续操作'};
     }
     final targetId = (payload['appId'] ?? payload['id'] ?? '').toString().trim();
-    if (op != 'list' && op != 'call_skill' && op != 'preview_push' && targetId.startsWith(GbMiniAppRegistry.importPrefix)) {
+    if (op != 'list' &&
+        op != 'call_skill' &&
+        op != 'preview_push' &&
+        targetId.startsWith(GbMiniAppRegistry.importPrefix) &&
+        editScope?.allowsImportedTarget(targetId) != true) {
       return {'ok': false, 'saved': false, 'retryable': false, 'error': '外部副本需由你在工坊内预览；不会自动读取、修改或运行'};
     }
     switch (op) {
@@ -1718,8 +1722,12 @@ class GbMiniAppTestRunner {
             'entryFile': pkg.entryFile,
             'widgetFile': pkg.widgetFile,
             'builtIn': pkg.builtIn,
+            'importedCopy': pkg.importedCopy,
+            'permissions': pkg.permissions,
             'revision': pkg.updatedAtMs,
           },
+          if (!pkg.files.containsKey('script.json') && pkg.scriptingMeta.isNotEmpty)
+            'manifest': pkg.scriptingMeta,
           'fileNames': pkg.files.keys.toList(),
           if (longFiles) 'readFiles': '使用 miniapp_inspect 的 file、revision 和 nextOffset 分页读取源码。',
           'skills': [for (final s in skills) s.toJson()],
@@ -1797,12 +1805,13 @@ class GbMiniAppTestRunner {
   /// proposal would bypass the user's intervening changes.
   static Map<String, dynamic> _buildRevisionConflict(
     String id,
-    GbMiniAppPackage? installed,
-  ) {
+    GbMiniAppPackage? installed, {
+    bool allowImported = false,
+  }) {
     final canInspect = installed != null &&
         installed.isScripting &&
         !installed.builtIn &&
-        !installed.importedCopy;
+        (!installed.importedCopy || allowImported);
     return {
       'ok': false,
       'saved': false,
@@ -1868,7 +1877,11 @@ class GbMiniAppTestRunner {
     if (editScope?.allowsTarget(existing) == false) {
       return reject('只能修改当前选择的小程序。请先核对 miniapp_list 的 activeProject 并重新读取，不要新建副本。');
     }
-    if (existing != null && (existing.builtIn || !existing.isScripting || existing.importedCopy)) {
+    final importedAuthorized = existing != null &&
+        existing.importedCopy &&
+        editScope?.allowsImportedTarget(existing.id) == true;
+    if (existing != null &&
+        (existing.builtIn || !existing.isScripting || (existing.importedCopy && !importedAuthorized))) {
       return reject('原始项目不能由此工具覆盖，请使用新 ID 创建副本');
     }
     if (reviews != null && existing != null && !payload.containsKey('baseRevision')) {
@@ -1894,7 +1907,11 @@ class GbMiniAppTestRunner {
     if (payload.containsKey('baseRevision') && payload['baseRevision'] != existing?.updatedAtMs) {
       return rawId.isEmpty
           ? reject('baseRevision 必须和已安装项目的 appId 一起提供。')
-          : _buildRevisionConflict(rawId, existing);
+          : _buildRevisionConflict(
+              rawId,
+              existing,
+              allowImported: editScope?.allowsImportedTarget(rawId) == true,
+            );
     }
     if (rawFiles is! Map ||
         rawFiles.length > 256 ||
@@ -2022,7 +2039,11 @@ class GbMiniAppTestRunner {
       final installed = registry.findById(existing.id);
       return installed?.updatedAtMs == existing.updatedAtMs
           ? null
-          : _buildRevisionConflict(existing.id, installed);
+          : _buildRevisionConflict(
+              existing.id,
+              installed,
+              allowImported: importedAuthorized,
+            );
     }
 
     // Tests may not opt out of validation, see real user data or write the
@@ -2108,7 +2129,11 @@ class GbMiniAppTestRunner {
       if (installed?.updatedAtMs == existing?.updatedAtMs) return null;
       return existing == null
           ? reject('新项目 ID 已被占用，未保存。请勿覆盖现有项目。')
-          : _buildRevisionConflict(existing.id, installed);
+          : _buildRevisionConflict(
+              existing.id,
+              installed,
+              allowImported: existing.importedCopy,
+            );
     }
 
     if (stillCurrent?.call() == false) return reject('对话已变化，未保存。');

@@ -949,6 +949,25 @@ export function runTests() {
       sb.writeln(cleanReq);
     }
 
+    if (package.importedCopy) {
+      sb.writeln();
+      sb.writeln('来源：外部导入小程序（用户已主动发起 AI 协作修复，可调用 miniapp_inspect / miniapp_test / miniapp_build 读取、验证并提交审阅写回）。');
+    }
+
+    if (package.files.isNotEmpty) {
+      final sortedFiles = package.files.keys.toList()..sort();
+      final previewFiles = sortedFiles.take(24).map((f) => '`$f`').join('、');
+      final moreFiles = sortedFiles.length > 24 ? ' 等共 ${sortedFiles.length} 个文件' : '';
+      sb.writeln('项目结构：入口 `${package.entryFile}`；文件：$previewFiles$moreFiles。');
+      final externalDeps = _collectExternalDependencies(package);
+      if (externalDeps.isNotEmpty) {
+        sb.writeln('外部依赖/导入模块：${externalDeps.take(16).map((d) => '`$d`').join('、')}。');
+      }
+    }
+    if (package.permissions.isNotEmpty) {
+      sb.writeln('已声明权限：${package.permissions.map((p) => '`$p`').join('、')}。');
+    }
+
     if (diagnostics.isNotEmpty) {
       sb.writeln();
       sb.writeln('当前语法/校验报错：');
@@ -984,6 +1003,44 @@ export function runTests() {
       '请先调用 `miniapp_inspect({ appId: "${package.id}" })` 读取保存版本，把 app.revision 作为 baseRevision 传给 `miniapp_build`，保留无关文件和现有权限，补齐回归测试。只在 retryable=true 时按文件行号修复，最多两轮；如拒绝、超时或冲突请停止。只有 saved=true 才算完成。需要运行时用 miniapp_open 的 run 模式，不发布。',
     );
     return sb.toString().trim();
+  }
+
+  static final _externalImportPattern = RegExp(
+    r'''(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"\n]+)['"]|require\(\s*['"]([^'"\n]+)['"]\s*\)''',
+  );
+
+  static List<String> _collectExternalDependencies(GbMiniAppPackage package) {
+    final deps = <String>{};
+    for (final key in const ['dependencies', 'npmDependencies', 'externalDependencies']) {
+      final raw = package.scriptingMeta[key];
+      if (raw is Map) {
+        for (final entry in raw.entries) {
+          final name = entry.key.toString().trim();
+          if (name.isNotEmpty) deps.add(name);
+        }
+      } else if (raw is List) {
+        for (final item in raw) {
+          final name = item.toString().trim();
+          if (name.isNotEmpty) deps.add(name);
+        }
+      }
+    }
+    for (final entry in package.files.entries) {
+      final lower = entry.key.toLowerCase();
+      if (!lower.endsWith('.ts') &&
+          !lower.endsWith('.tsx') &&
+          !lower.endsWith('.js') &&
+          !lower.endsWith('.jsx')) {
+        continue;
+      }
+      for (final m in _externalImportPattern.allMatches(entry.value)) {
+        final spec = (m.group(1) ?? m.group(2) ?? '').trim();
+        if (spec.isEmpty || spec.startsWith('.') || spec.startsWith('/')) continue;
+        deps.add(spec);
+      }
+    }
+    final list = deps.toList()..sort();
+    return list;
   }
 
   /// Installs the built-in Skill into local `~/.dsh/skills/grassbag-miniapp-builder/SKILL.md`

@@ -345,12 +345,6 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
   }
 
   Future<void> _handOffMiniAppToMainChat(GbMiniAppPackage pkg, String ctxPrompt) async {
-    if (pkg.importedCopy) {
-      ref
-          .read(appProvider.notifier)
-          .showToast('外部程序不自动分享源码，请手动选择想分享的片段', tone: ToastTone.info);
-      return;
-    }
     final hasError = ctxPrompt.contains('出现以下问题');
     final prompt = GbMiniAppAiSkill.buildMainChatPrompt(
       userInstruction: hasError ? ctxPrompt : '',

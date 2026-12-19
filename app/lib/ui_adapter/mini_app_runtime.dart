@@ -2005,14 +2005,21 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
                 if (!_canUseRunner()) return;
                 final engine = _scriptingEngine;
                 final errText = engine?.lastError?.trim() ?? '';
-                final errLogs = engine?.consoleEntries
+                final errLogsList = engine?.consoleEntries
                         .where((e) => e.level == 'error')
-                        .map((e) => e.message)
-                        .take(5)
-                        .join('\n') ??
-                    '';
-                final ctxPrompt = (errText.isNotEmpty || errLogs.isNotEmpty)
-                    ? '运行「${pkg.name}」时出现以下问题，请定位并修复后通过自测：\n$errText\n$errLogs'.trim()
+                        .map((e) => e.message.trim())
+                        .where((m) => m.isNotEmpty && m != errText)
+                        .toList(growable: false) ??
+                    const <String>[];
+                final errLogs = errLogsList.length > 8
+                    ? errLogsList.sublist(errLogsList.length - 8).join('\n')
+                    : errLogsList.join('\n');
+                final errorDetail = [
+                  if (errText.isNotEmpty) errText,
+                  if (errLogs.isNotEmpty) errLogs,
+                ].join('\n');
+                final ctxPrompt = errorDetail.isNotEmpty
+                    ? '运行「${pkg.name}」时出现以下问题，请定位并修复后通过自测：\n$errorDetail'
                     : '请帮我调优「${pkg.name}」的手机端界面排版与交互体验：';
                 widget.onAiTune!(ctxPrompt);
               },

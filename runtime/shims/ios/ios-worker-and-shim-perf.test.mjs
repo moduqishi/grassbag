@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -15,6 +17,25 @@ import {
   handleWorkerControlMessage,
   isIosFullWebUiEnabled,
 } from './ios-engine-worker.mjs';
+
+import {
+  MAX_NATIVE_JSON_RESPONSE_BYTES,
+  postNativeJson,
+  spawnIshCommand,
+} from './ios-ish-rpc.mjs';
+
+import {
+  DEFAULT_INLINE_MAX_OLD_MB,
+  DEFAULT_INLINE_MAX_YOUNG_MB,
+  MAX_INLINE_MAX_OLD_MB,
+  MIN_INLINE_MAX_OLD_MB,
+  createSupervisorServer,
+  readJsonBody,
+  resolveInlineWorkerResourceLimits,
+  runInlineNodeScript,
+  startEngineWorker,
+  stopActiveWorker,
+} from './ios-node-supervisor.mjs';
 
 import {
   DEFAULT_RG_MAX_FILE_BYTES,
@@ -757,6 +778,342 @@ test('ios-ish-subprocess-plugin reuses native rg fast path and iSH concurrency s
     if (prevTok === undefined) delete process.env.IOS_NATIVE_RPC_TOKEN;
     else process.env.IOS_NATIVE_RPC_TOKEN = prevTok;
     fs.rmSync(tmp, { recursive: true, force: true });
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('ios-node-supervisor startEngineWorker validates config, enforces generation fence, and stopActiveWorker clears killTimer', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gb-ios-sup-gen-'));
+  const makeCfg = (name) => ({
+    homeDir: path.join(tmp, `${name}-home`),
+    dshHome: path.join(tmp, `${name}-dsh`),
+    engineDir: path.join(tmp, `${name}-engine`),
+    bridgeToken: 'tok',
+  });
+
+  const createdWorkers = [];
+  class FakeWorker extends EventEmitter {
+    constructor(entry, opts) {
+      super();
+      this.entry = entry;
+      this.opts = opts;
+      this.stdout = null;
+      this.stderr = null;
+      this.terminateCount = 0;
+      this.shutdownMessages = 0;
+      this.shutdownDelayMs = opts?.workerData?._shutdownDelayMs ?? 15;
+      this.ignoreShutdown = Boolean(opts?.workerData?._ignoreShutdown);
+      createdWorkers.push(this);
+      if (typeof opts?.workerData?._onConstruct === 'function') {
+        opts.workerData._onConstruct(this);
+      }
+    }
+    postMessage(msg) {
+      if (msg?.type === 'shutdown') {
+        this.shutdownMessages += 1;
+        if (!this.ignoreShutdown) {
+          setTimeout(() => this.emit('exit', 0), this.shutdownDelayMs);
+        }
+      }
+    }
+    terminate() {
+      this.terminateCount += 1;
+      setImmediate(() => this.emit('exit', 1));
+      return Promise.resolve(1);
+    }
+  }
+
+  try {
+    // 1. Missing required fields rejected with 400 before touching active worker
+    await assert.rejects(
+      () => startEngineWorker({}, { WorkerCtor: FakeWorker }),
+      (err) => err.statusCode === 400 && /homeDir/.test(err.message),
+    );
+    await assert.rejects(
+      () => startEngineWorker({ homeDir: tmp }, { WorkerCtor: FakeWorker }),
+      (err) => err.statusCode === 400 && /dshHome/.test(err.message),
+    );
+    assert.equal(createdWorkers.length, 0);
+
+    // 2. Start initial worker (w0), then race two concurrent startEngineWorker calls while w0 shuts down
+    const r0 = await startEngineWorker({ ...makeCfg('w0'), _shutdownDelayMs: 40 }, { WorkerCtor: FakeWorker });
+    assert.equal(r0.ok, true);
+    const w0 = createdWorkers[0];
+
+    const [r1, r2] = await Promise.all([
+      startEngineWorker(makeCfg('w1'), { WorkerCtor: FakeWorker }),
+      startEngineWorker(makeCfg('w2'), { WorkerCtor: FakeWorker }),
+    ]);
+    assert.equal(r1.ok, false);
+    assert.equal(r1.superseded, true);
+    assert.equal(r2.ok, true);
+    assert.equal(w0.shutdownMessages, 1, 'initial worker should only be shut down once');
+    assert.equal(createdWorkers.length, 2, 'superseded start must not spawn an orphan Worker');
+
+    // 3. stopActiveWorker clears killTimer on normal exit (no spurious terminate after killTimeoutMs)
+    const wActive = createdWorkers[1];
+    await stopActiveWorker({ killTimeoutMs: 60 });
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(wActive.shutdownMessages, 1);
+    assert.equal(wActive.terminateCount, 0, 'normal exit must clear killTimer and avoid terminate()');
+
+    // 4. Hung worker ignoring shutdown is terminated once when killTimer fires
+    const rHung = await startEngineWorker({ ...makeCfg('whung'), _ignoreShutdown: true }, { WorkerCtor: FakeWorker });
+    assert.equal(rHung.ok, true);
+    const wHung = createdWorkers[2];
+    await stopActiveWorker({ killTimeoutMs: 40 });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(wHung.terminateCount, 1, 'hung worker must be force-terminated once');
+
+    // 5. Generation mismatch detected immediately after new Worker() triggers immediate terminate()
+    const rRace = await startEngineWorker(
+      {
+        ...makeCfg('wrace'),
+        _onConstruct: () => {
+          // Simulate a concurrent stop arriving during construction
+          stopActiveWorker({ killTimeoutMs: 40 });
+        },
+      },
+      { WorkerCtor: FakeWorker },
+    );
+    assert.equal(rRace.ok, false);
+    assert.equal(rRace.superseded, true);
+    const wRace = createdWorkers[3];
+    assert.equal(wRace.terminateCount, 1, 'superseded constructed worker must be terminated immediately');
+  } finally {
+    await stopActiveWorker({ killTimeoutMs: 50 });
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('ios-node-supervisor readJsonBody handles aborted/close/invalid JSON (400) and /v1/worker/install-dsh avoids 409 deadlock', async () => {
+  // 1. Direct unit tests for readJsonBody
+  const abortedReq = new EventEmitter();
+  const pAbort = readJsonBody(abortedReq);
+  abortedReq.emit('data', Buffer.from('{"partial":'));
+  abortedReq.emit('aborted');
+  await assert.rejects(pAbort, (err) => err.aborted === true && err.code === 'ECONNRESET');
+
+  const closedReq = new EventEmitter();
+  closedReq.complete = false;
+  const pClose = readJsonBody(closedReq);
+  closedReq.emit('data', Buffer.from('{"partial":'));
+  closedReq.emit('close');
+  await assert.rejects(pClose, (err) => err.aborted === true && err.code === 'ECONNRESET');
+
+  const badJsonReq = new EventEmitter();
+  const pBad = readJsonBody(badJsonReq);
+  badJsonReq.emit('data', Buffer.from('{not-json'));
+  badJsonReq.emit('end');
+  await assert.rejects(pBad, (err) => err.statusCode === 400);
+
+  // 2. HTTP integration tests for 400 on bad JSON & /v1/worker/install-dsh mid-body disconnect recovery
+  const token = 'r18-install-deadlock-token';
+  let installCalls = 0;
+  const server = createSupervisorServer(token, {
+    onEvent: () => {},
+    installDsh: async ({ version, stageDir }) => {
+      installCalls += 1;
+      return { ok: true, version, stageDir };
+    },
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+
+  try {
+    // Malformed JSON -> 400 (not 500)
+    const badRes = await fetch(`${base}/v1/worker/thermal`, {
+      method: 'POST',
+      headers,
+      body: '{invalid-json',
+    });
+    assert.equal(badRes.status, 400);
+
+    // Missing homeDir on /v1/worker/start -> 400
+    const missingCfgRes = await fetch(`${base}/v1/worker/start`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(missingCfgRes.status, 400);
+
+    // Abruptly disconnect raw TCP client mid-body on /v1/worker/install-dsh
+    await new Promise((resolve, reject) => {
+      const sock = net.connect({ host: '127.0.0.1', port }, () => {
+        sock.write(
+          `POST /v1/worker/install-dsh HTTP/1.1\r\n` +
+            `Host: 127.0.0.1:${port}\r\n` +
+            `Authorization: Bearer ${token}\r\n` +
+            `Content-Type: application/json\r\n` +
+            `Content-Length: 200\r\n` +
+            `\r\n` +
+            `{"version":"1.2.3","stageDir":"/tmp/half`,
+        );
+        setTimeout(() => {
+          sock.destroy();
+          resolve();
+        }, 30);
+      });
+      sock.on('error', reject);
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Invalid install payload (400) must also never leak activeInstall
+    const badInstall = await fetch(`${base}/v1/worker/install-dsh`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ version: '1.2.3' }),
+    });
+    assert.equal(badInstall.status, 400);
+
+    // Subsequent valid install MUST succeed with 200 (not 409 install_in_progress!)
+    const okInstall = await fetch(`${base}/v1/worker/install-dsh`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ version: '1.2.3', stageDir: '/tmp/stage' }),
+    });
+    assert.equal(okInstall.status, 200);
+    const okBody = await okInstall.json();
+    assert.equal(okBody.ok, true);
+    assert.equal(installCalls, 1);
+
+    const healthRes = await fetch(`${base}/v1/health`, { headers: { authorization: `Bearer ${token}` } });
+    const health = await healthRes.json();
+    assert.equal(health.installInProgress, false);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('ios-node-supervisor runInlineNodeScript injects bounded resourceLimits into inline Worker', async () => {
+  assert.deepEqual(resolveInlineWorkerResourceLimits({ env: {} }), {
+    maxOldGenerationSizeMb: DEFAULT_INLINE_MAX_OLD_MB,
+    maxYoungGenerationSizeMb: DEFAULT_INLINE_MAX_YOUNG_MB,
+  });
+  assert.deepEqual(
+    resolveInlineWorkerResourceLimits({
+      env: { GB_IOS_INLINE_WORKER_MAX_OLD_MB: '9999', GB_IOS_INLINE_WORKER_MAX_YOUNG_MB: '1' },
+    }),
+    {
+      maxOldGenerationSizeMb: MAX_INLINE_MAX_OLD_MB,
+      maxYoungGenerationSizeMb: 8,
+    },
+  );
+  assert.deepEqual(
+    resolveInlineWorkerResourceLimits({
+      resourceLimits: { maxOldGenerationSizeMb: 10, maxYoungGenerationSizeMb: 999 },
+    }),
+    {
+      maxOldGenerationSizeMb: MIN_INLINE_MAX_OLD_MB,
+      maxYoungGenerationSizeMb: 32,
+    },
+  );
+
+  const res = await runInlineNodeScript({
+    argv: ['-p', "JSON.stringify(require('node:worker_threads').resourceLimits)"],
+    resourceLimits: { maxOldGenerationSizeMb: 96, maxYoungGenerationSizeMb: 16 },
+    timeoutMs: 10_000,
+  });
+  assert.equal(res.ok, true, res.stderr);
+  assert.equal(res.exitCode, 0);
+  const limits = JSON.parse(res.stdout.trim());
+  assert.equal(limits.maxOldGenerationSizeMb, 96);
+  assert.equal(limits.maxYoungGenerationSizeMb, 16);
+});
+
+test('ios-ish-rpc postNativeJson enforces response size cap and handles premature close, and spawnIshCommand.kill converges done', async () => {
+  assert.equal(MAX_NATIVE_JSON_RESPONSE_BYTES, 2 * 1024 * 1024);
+
+  const openStreams = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', (c) => {
+      body += c;
+    });
+    req.on('end', () => {
+      if (req.url === '/v1/test/oversize') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data: 'x'.repeat(8 * 1024) }));
+        return;
+      }
+      if (req.url === '/v1/test/premature-close') {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': '500' });
+        res.write('{"partial":true');
+        setTimeout(() => {
+          res.socket?.destroy();
+        }, 15);
+        return;
+      }
+      if (req.url === '/v1/ish/exec-stream') {
+        openStreams.push(res);
+        res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+        res.write(`${JSON.stringify({ type: 'stdout', dataBase64: Buffer.from('alive\n').toString('base64') })}\n`);
+        // Intentionally never ends stream to test kill() convergence
+        return;
+      }
+      if (req.url === '/v1/ish/kill') {
+        // Intentionally ignore kill and do not close exec-stream
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const prevPort = process.env.IOS_NATIVE_RPC_PORT;
+  const prevTok = process.env.IOS_NATIVE_RPC_TOKEN;
+  try {
+    process.env.IOS_NATIVE_RPC_PORT = String(port);
+    process.env.IOS_NATIVE_RPC_TOKEN = 'rpc-hardening-token';
+
+    // 1. Oversized JSON response rejected with ERR_RESPONSE_TOO_LARGE
+    await assert.rejects(
+      () => postNativeJson('/v1/test/oversize', {}, 5_000, { maxResponseBytes: 1024 }),
+      (err) => err.code === 'ERR_RESPONSE_TOO_LARGE',
+    );
+
+    // 2. Prematurely closed response rejected with ECONNRESET instead of hanging
+    await assert.rejects(
+      () => postNativeJson('/v1/test/premature-close', {}, 5_000),
+      (err) => err.code === 'ECONNRESET' || /closed|socket hang up/i.test(err.message),
+    );
+
+    // 3. spawnIshCommand.kill('SIGTERM') converges done via abortTimer even when stream ignores kill
+    const hTerm = spawnIshCommand({
+      argv: ['/bin/sleep', '60'],
+      cwd: os.tmpdir(),
+      env: {},
+      abortGraceMs: 60,
+    });
+    setTimeout(() => hTerm.kill('SIGTERM'), 20);
+    const outTerm = await hTerm.done;
+    assert.deepEqual(outTerm, { exitCode: null, signal: 'SIGTERM' });
+
+    // 4. spawnIshCommand.kill('SIGKILL') destroys req and converges done promptly
+    const hKill = spawnIshCommand({
+      argv: ['/bin/sleep', '60'],
+      cwd: os.tmpdir(),
+      env: {},
+      abortGraceMs: 300,
+    });
+    setTimeout(() => hKill.kill('SIGKILL'), 20);
+    const outKill = await hKill.done;
+    assert.deepEqual(outKill, { exitCode: null, signal: 'SIGKILL' });
+  } finally {
+    for (const r of openStreams) {
+      try {
+        r.destroy();
+      } catch {}
+    }
+    if (prevPort === undefined) delete process.env.IOS_NATIVE_RPC_PORT;
+    else process.env.IOS_NATIVE_RPC_PORT = prevPort;
+    if (prevTok === undefined) delete process.env.IOS_NATIVE_RPC_TOKEN;
+    else process.env.IOS_NATIVE_RPC_TOKEN = prevTok;
     await new Promise((resolve) => server.close(resolve));
   }
 });

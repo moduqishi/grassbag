@@ -33,6 +33,42 @@ export const MAX_WORKER_MAX_OLD_MB = 512;
 export const DEFAULT_WORKER_MAX_YOUNG_MB = 32;
 export const MIN_WORKER_MAX_YOUNG_MB = 16;
 export const MAX_WORKER_MAX_YOUNG_MB = 64;
+export const DEFAULT_INLINE_MAX_OLD_MB = 128;
+export const MIN_INLINE_MAX_OLD_MB = 64;
+export const MAX_INLINE_MAX_OLD_MB = 256;
+export const DEFAULT_INLINE_MAX_YOUNG_MB = 16;
+export const MIN_INLINE_MAX_YOUNG_MB = 8;
+export const MAX_INLINE_MAX_YOUNG_MB = 32;
+
+export function resolveInlineWorkerResourceLimits({
+  env = process.env,
+  resourceLimits = {},
+} = {}) {
+  const rawOld = resourceLimits?.maxOldGenerationSizeMb ?? env?.GB_IOS_INLINE_WORKER_MAX_OLD_MB;
+  const parsedOld = rawOld !== undefined && rawOld !== '' ? Number(rawOld) : NaN;
+  const maxOldGenerationSizeMb = Math.max(
+    MIN_INLINE_MAX_OLD_MB,
+    Math.min(
+      MAX_INLINE_MAX_OLD_MB,
+      Number.isFinite(parsedOld) && parsedOld > 0 ? Math.floor(parsedOld) : DEFAULT_INLINE_MAX_OLD_MB,
+    ),
+  );
+
+  const rawYoung = resourceLimits?.maxYoungGenerationSizeMb ?? env?.GB_IOS_INLINE_WORKER_MAX_YOUNG_MB;
+  const parsedYoung = rawYoung !== undefined && rawYoung !== '' ? Number(rawYoung) : NaN;
+  const maxYoungGenerationSizeMb = Math.max(
+    MIN_INLINE_MAX_YOUNG_MB,
+    Math.min(
+      MAX_INLINE_MAX_YOUNG_MB,
+      Number.isFinite(parsedYoung) && parsedYoung > 0 ? Math.floor(parsedYoung) : DEFAULT_INLINE_MAX_YOUNG_MB,
+    ),
+  );
+
+  return {
+    maxOldGenerationSizeMb,
+    maxYoungGenerationSizeMb,
+  };
+}
 
 export function resolveWorkerResourceLimits({
   env = process.env,
@@ -129,6 +165,7 @@ function createCappedOutputCollector(limitBytes) {
 let activeWorker = null;
 let workerGen = 0;
 let workerMeta = null;
+let activeStopPromise = null;
 
 export function notifySwiftEvent(
   eventType,
@@ -222,32 +259,95 @@ function emitLogLine(line) {
   notifySwiftEvent('engine_log', { line: clean });
 }
 
-async function stopActiveWorker() {
-  const w = activeWorker;
-  activeWorker = null;
-  workerMeta = null;
-  if (!w) return;
-  workerGen += 1;
-  await new Promise((resolve) => {
+function validateWorkerConfig(cfg) {
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
+    const err = new Error('Invalid worker config: expected JSON object');
+    err.statusCode = 400;
+    throw err;
+  }
+  const missing = [];
+  for (const field of ['homeDir', 'dshHome', 'engineDir']) {
+    if (typeof cfg[field] !== 'string' || cfg[field].trim().length === 0) {
+      missing.push(field);
+    }
+  }
+  if (missing.length > 0) {
+    const err = new Error(`Missing required worker config field(s): ${missing.join(', ')}`);
+    err.statusCode = 400;
+    throw err;
+  }
+}
+
+function terminateWorkerGracefully(w, killTimeoutMs = 1_800) {
+  const effectiveKillTimeoutMs =
+    Number.isFinite(Number(killTimeoutMs)) && Number(killTimeoutMs) > 0
+      ? Math.floor(Number(killTimeoutMs))
+      : 1_800;
+  return new Promise((resolve) => {
     let done = false;
+    let killTimer = null;
     const finish = () => {
       if (done) return;
       done = true;
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
       resolve();
     };
     w.once('exit', finish);
     try {
       w.postMessage({ type: 'shutdown' });
     } catch {}
-    setTimeout(() => {
-      w.terminate().then(finish, finish);
-    }, 1_800).unref?.();
+    if (!done) {
+      killTimer = setTimeout(() => {
+        killTimer = null;
+        if (done) return;
+        Promise.resolve(w.terminate()).then(finish, finish);
+      }, effectiveKillTimeoutMs);
+      killTimer.unref?.();
+    }
   });
 }
 
-async function startEngineWorker(cfg) {
-  await stopActiveWorker();
+export async function stopActiveWorker({ incrementGen = true, killTimeoutMs = 1_800 } = {}) {
+  if (incrementGen) {
+    workerGen += 1;
+  }
+  const w = activeWorker;
+  activeWorker = null;
+  workerMeta = null;
+  const prevStop = activeStopPromise;
+  if (!w && !prevStop) return;
+
+  let thisStop;
+  const combined = (async () => {
+    if (prevStop) {
+      try {
+        await prevStop;
+      } catch {}
+    }
+    if (w) {
+      await terminateWorkerGracefully(w, killTimeoutMs);
+    }
+  })();
+  thisStop = combined.finally(() => {
+    if (activeStopPromise === thisStop) {
+      activeStopPromise = null;
+    }
+  });
+  activeStopPromise = thisStop;
+  await thisStop;
+}
+
+export async function startEngineWorker(cfg, { WorkerCtor = Worker, killTimeoutMs = 1_800 } = {}) {
+  validateWorkerConfig(cfg);
   const gen = ++workerGen;
+  await stopActiveWorker({ incrementGen: false, killTimeoutMs });
+  if (workerGen !== gen) {
+    return { ok: false, superseded: true, error: 'worker_start_superseded', generation: gen };
+  }
+
   const shimUrl = pathToFileURL(path.join(shimsDir, 'ios-shim.mjs')).href;
   const workerEntry = path.join(shimsDir, 'ios-engine-worker.mjs');
   const compileCacheDir = path.join(cfg.homeDir, '.cache', 'v8-compile-cache');
@@ -317,7 +417,11 @@ async function startEngineWorker(cfg) {
     } catch {}
   }
 
-  const w = new Worker(workerEntry, {
+  if (workerGen !== gen) {
+    return { ok: false, superseded: true, error: 'worker_start_superseded', generation: gen };
+  }
+
+  const w = new WorkerCtor(workerEntry, {
     workerData: cfg,
     env: workerEnv,
     execArgv: ['--expose-internals', `--import=${shimUrl}`],
@@ -326,6 +430,13 @@ async function startEngineWorker(cfg) {
     stderr: true,
     trackUnmanagedFds: false,
   });
+
+  if (workerGen !== gen) {
+    try {
+      await w.terminate();
+    } catch {}
+    return { ok: false, superseded: true, error: 'worker_start_superseded', generation: gen };
+  }
 
   activeWorker = w;
   workerMeta = {
@@ -384,6 +495,7 @@ export function runInlineNodeScript({
   stdinText = '',
   timeoutMs = DEFAULT_INLINE_TIMEOUT_MS,
   maxOutputBytes = DEFAULT_INLINE_MAX_OUTPUT_BYTES,
+  resourceLimits,
 } = {}) {
   const effectiveTimeoutMs =
     Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
@@ -427,11 +539,16 @@ export function runInlineNodeScript({
       }
     `;
     const workerEnv = sanitizeInlineWorkerEnv(env);
+    const effectiveResourceLimits = resolveInlineWorkerResourceLimits({
+      env: workerEnv,
+      resourceLimits,
+    });
     const w = new Worker(runnerCode, {
       eval: true,
       workerData: { argv: Array.isArray(argv) ? argv : [], cwd },
       env: workerEnv,
       execArgv: ['--expose-internals', `--import=${shimUrl}`],
+      resourceLimits: effectiveResourceLimits,
       stdin: true,
       stdout: true,
       stderr: true,
@@ -483,7 +600,7 @@ export function runInlineNodeScript({
   });
 }
 
-function readJsonBody(req) {
+export function readJsonBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
@@ -495,15 +612,16 @@ function readJsonBody(req) {
     };
     req.on('data', (c) => {
       if (settled) return;
-      size += c.length;
+      const buf = Buffer.isBuffer(c) ? c : Buffer.from(String(c), 'utf8');
+      size += buf.length;
       if (size > 2 * 1024 * 1024) {
         const err = new Error('Request body too large');
         err.statusCode = 413;
         fail(err);
-        req.destroy(err);
+        req.destroy?.(err);
         return;
       }
-      chunks.push(c);
+      chunks.push(buf);
     });
     req.on('end', () => {
       if (settled) return;
@@ -512,7 +630,26 @@ function readJsonBody(req) {
         const raw = Buffer.concat(chunks).toString('utf8');
         resolve(raw ? JSON.parse(raw) : {});
       } catch (e) {
-        reject(e);
+        const err = new Error(`Invalid JSON body: ${e?.message || String(e)}`);
+        err.statusCode = 400;
+        err.cause = e;
+        reject(err);
+      }
+    });
+    req.on('aborted', () => {
+      const err = new Error('Request aborted');
+      err.statusCode = 499;
+      err.code = 'ECONNRESET';
+      err.aborted = true;
+      fail(err);
+    });
+    req.on('close', () => {
+      if (!settled && !req.complete) {
+        const err = new Error('Request closed prematurely');
+        err.statusCode = 499;
+        err.code = 'ECONNRESET';
+        err.aborted = true;
+        fail(err);
       }
     });
     req.on('error', fail);
@@ -662,7 +799,7 @@ export function createSupervisorServer(
       if (req.method === 'POST' && req.url === '/v1/worker/start') {
         const cfg = await readJsonBody(req);
         const result = await startEngineWorker(cfg);
-        sendJson(200, result);
+        sendJson(result?.superseded ? 409 : 200, result);
         return;
       }
 
@@ -688,8 +825,28 @@ export function createSupervisorServer(
           });
           return;
         }
+        const body = await readJsonBody(req);
+        const version = typeof body?.version === 'string' ? body.version.trim() : '';
+        const stageDir = typeof body?.stageDir === 'string' ? body.stageDir.trim() : '';
+        const registries = Array.isArray(body?.registries) ? body.registries : undefined;
+        if (!version || !stageDir) {
+          sendJson(400, { ok: false, error: '缺少必填参数 version 或 stageDir' });
+          return;
+        }
+        if (activeInstall !== null) {
+          sendJson(409, {
+            ok: false,
+            error: 'install_in_progress',
+            message: '已有正在进行的 DSH 核心安装任务',
+          });
+          return;
+        }
+        if (req.aborted || res.destroyed || res.writableEnded) {
+          return;
+        }
+
         const controller = new AbortController();
-        const installToken = { controller, version: '', stageDir: '', startedAt: Date.now() };
+        const installToken = { controller, version, stageDir, startedAt: Date.now() };
         activeInstall = installToken;
         const onResClose = () => {
           if (!res.writableEnded && !controller.signal.aborted) {
@@ -701,17 +858,6 @@ export function createSupervisorServer(
         let lastProgressAt = 0;
         let lastPhase = '';
         try {
-          const body = await readJsonBody(req);
-          const version = typeof body?.version === 'string' ? body.version.trim() : '';
-          const stageDir = typeof body?.stageDir === 'string' ? body.stageDir.trim() : '';
-          const registries = Array.isArray(body?.registries) ? body.registries : undefined;
-          if (!version || !stageDir) {
-            sendJson(400, { ok: false, error: '缺少必填参数 version 或 stageDir' });
-            return;
-          }
-          installToken.version = version;
-          installToken.stageDir = stageDir;
-
           const result = await installDsh({
             version,
             stageDir,

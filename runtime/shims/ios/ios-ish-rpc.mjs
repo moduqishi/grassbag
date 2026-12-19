@@ -7,6 +7,7 @@ import http from 'node:http';
 import { buildGuestEnvironment, hostPathToGuest, translateArgForGuest } from './ios-path-map.mjs';
 
 export const MAX_NDJSON_LINE_BYTES = 512 * 1024; // 512 KiB
+export const MAX_NATIVE_JSON_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB
 const MAX_ERROR_BODY_BYTES = 64 * 1024; // 64 KiB
 
 function rpcConfig() {
@@ -18,10 +19,30 @@ function rpcConfig() {
   return { port, token };
 }
 
-export function postNativeJson(pathname, payload, timeoutMs = 15_000) {
+export function postNativeJson(
+  pathname,
+  payload,
+  timeoutMs = 15_000,
+  { maxResponseBytes = MAX_NATIVE_JSON_RESPONSE_BYTES } = {},
+) {
   const { port, token } = rpcConfig();
   const body = Buffer.from(JSON.stringify(payload), 'utf8');
+  const limitBytes =
+    Number.isFinite(Number(maxResponseBytes)) && Number(maxResponseBytes) > 0
+      ? Math.floor(Number(maxResponseBytes))
+      : MAX_NATIVE_JSON_RESPONSE_BYTES;
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const doneResolve = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    const doneReject = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
     const req = http.request(
       {
         host: '127.0.0.1',
@@ -37,19 +58,48 @@ export function postNativeJson(pathname, payload, timeoutMs = 15_000) {
       },
       (res) => {
         const chunks = [];
-        res.on('data', (c) => chunks.push(c));
+        let totalBytes = 0;
+        let ended = false;
+        res.on('data', (c) => {
+          if (settled) return;
+          const buf = Buffer.isBuffer(c) ? c : Buffer.from(String(c), 'utf8');
+          totalBytes += buf.length;
+          if (totalBytes > limitBytes) {
+            const err = new Error(`iOS RPC ${pathname} response exceeded ${limitBytes} bytes`);
+            err.code = 'ERR_RESPONSE_TOO_LARGE';
+            doneReject(err);
+            res.destroy(err);
+            req.destroy(err);
+            return;
+          }
+          chunks.push(buf);
+        });
         res.on('end', () => {
+          ended = true;
+          if (settled) return;
           const text = Buffer.concat(chunks).toString('utf8');
           try {
-            resolve({ statusCode: res.statusCode || 500, body: JSON.parse(text || '{}') });
+            doneResolve({ statusCode: res.statusCode || 500, body: JSON.parse(text || '{}') });
           } catch {
-            resolve({ statusCode: res.statusCode || 500, body: { ok: false, error: text } });
+            doneResolve({ statusCode: res.statusCode || 500, body: { ok: false, error: text } });
+          }
+        });
+        res.on('error', doneReject);
+        res.on('close', () => {
+          if (!settled && !ended && !res.complete) {
+            const err = new Error(`iOS RPC ${pathname} response closed prematurely`);
+            err.code = 'ECONNRESET';
+            doneReject(err);
           }
         });
       },
     );
-    req.on('timeout', () => req.destroy(new Error(`iOS RPC ${pathname} timed out`)));
-    req.on('error', reject);
+    req.on('timeout', () => {
+      const err = new Error(`iOS RPC ${pathname} timed out`);
+      doneReject(err);
+      req.destroy(err);
+    });
+    req.on('error', doneReject);
     req.end(body);
   });
 }
@@ -66,6 +116,7 @@ export function spawnIshCommand({
   signal,
   onStdout,
   onStderr,
+  abortGraceMs = 450,
 }) {
   const { port, token } = rpcConfig();
   const jobId = `ish-${crypto.randomUUID()}`;
@@ -88,8 +139,14 @@ export function spawnIshCommand({
 
   let settled = false;
   let aborted = false;
+  let abortSignal = 'SIGTERM';
   let req = null;
   let abortTimer = null;
+  let finishRef = null;
+  const effectiveAbortGraceMs =
+    Number.isFinite(Number(abortGraceMs)) && Number(abortGraceMs) > 0
+      ? Math.floor(Number(abortGraceMs))
+      : 450;
 
   const safeOnStdout = (buf) => {
     if (!settled) onStdout?.(buf);
@@ -98,8 +155,24 @@ export function spawnIshCommand({
     if (!settled) onStderr?.(buf);
   };
 
-  const killRemote = (sigName = 'SIGTERM') => {
+  const killRemote = (sigName = 'SIGTERM') =>
     postNativeJson('/v1/ish/kill', { jobId, signal: sigName }, 4_000).catch(() => {});
+
+  const armAbortTimer = () => {
+    if (settled) return;
+    if (abortTimer) {
+      clearTimeout(abortTimer);
+      abortTimer = null;
+    }
+    abortTimer = setTimeout(() => {
+      abortTimer = null;
+      if (settled) return;
+      if (req && !req.destroyed) {
+        req.destroy();
+      }
+      finishRef?.({ exitCode: null, signal: abortSignal });
+    }, effectiveAbortGraceMs);
+    abortTimer.unref?.();
   };
 
   const done = new Promise((resolve) => {
@@ -116,17 +189,16 @@ export function spawnIshCommand({
       }
       resolve(outcome);
     };
+    finishRef = finish;
 
     const onAbort = () => {
       aborted = true;
+      abortSignal = 'SIGTERM';
       killRemote('SIGTERM');
       if (req && !req.destroyed) {
         req.destroy();
       }
-      abortTimer = setTimeout(() => {
-        if (!settled) finish({ exitCode: null, signal: 'SIGTERM' });
-      }, 450);
-      abortTimer.unref?.();
+      armAbortTimer();
     };
 
     if (signal?.aborted) {
@@ -193,7 +265,7 @@ export function spawnIshCommand({
               safeOnStderr(Buffer.from(evt.dataBase64, 'base64'));
             } else if (evt.type === 'exit') {
               exitOutcome = aborted
-                ? { exitCode: null, signal: 'SIGTERM' }
+                ? { exitCode: null, signal: abortSignal }
                 : {
                     exitCode: typeof evt.exitCode === 'number' ? evt.exitCode : 0,
                     signal: evt.signal || null,
@@ -237,7 +309,7 @@ export function spawnIshCommand({
           if (exitOutcome) {
             finish(exitOutcome);
           } else if (aborted) {
-            finish({ exitCode: null, signal: 'SIGTERM' });
+            finish({ exitCode: null, signal: abortSignal });
           } else {
             safeOnStderr(Buffer.from('iSH stream ended unexpectedly without exit event\n', 'utf8'));
             finish({ exitCode: 1, signal: null });
@@ -250,7 +322,7 @@ export function spawnIshCommand({
           if (exitOutcome) {
             finish(exitOutcome);
           } else if (aborted) {
-            finish({ exitCode: null, signal: 'SIGTERM' });
+            finish({ exitCode: null, signal: abortSignal });
           } else {
             safeOnStderr(Buffer.from('iSH stream closed unexpectedly without exit event\n', 'utf8'));
             finish({ exitCode: 1, signal: null });
@@ -261,7 +333,7 @@ export function spawnIshCommand({
           if (!aborted) {
             safeOnStderr(Buffer.from(`iSH stream error: ${err.message}\n`, 'utf8'));
           }
-          finish(aborted ? { exitCode: null, signal: 'SIGTERM' } : { exitCode: 1, signal: null });
+          finish(aborted ? { exitCode: null, signal: abortSignal } : { exitCode: 1, signal: null });
         });
       },
     );
@@ -271,12 +343,12 @@ export function spawnIshCommand({
       if (!aborted) {
         safeOnStderr(Buffer.from(`iSH RPC connection error: ${err.message}\n`, 'utf8'));
       }
-      finish(aborted ? { exitCode: null, signal: 'SIGTERM' } : { exitCode: 127, signal: null });
+      finish(aborted ? { exitCode: null, signal: abortSignal } : { exitCode: 127, signal: null });
     });
 
     req.on('close', () => {
       if (!settled && aborted) {
-        finish({ exitCode: null, signal: 'SIGTERM' });
+        finish({ exitCode: null, signal: abortSignal });
       }
     });
 
@@ -287,8 +359,19 @@ export function spawnIshCommand({
     jobId,
     done,
     kill: (sig = 'SIGTERM') => {
+      if (settled) return;
+      const sigName = typeof sig === 'string' && sig.length > 0 ? sig : 'SIGTERM';
       aborted = true;
-      killRemote(sig);
+      abortSignal = sigName;
+      const killPromise = killRemote(sigName);
+      armAbortTimer();
+      if (sigName === 'SIGKILL') {
+        killPromise.finally(() => {
+          if (!settled && req && !req.destroyed) {
+            req.destroy();
+          }
+        });
+      }
     },
   };
 }

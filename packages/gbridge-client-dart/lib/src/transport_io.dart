@@ -830,13 +830,24 @@ class GbridgeHttpTransport {
     HttpClientRequest? activeReq;
     StreamSubscription<List<int>>? activeSub;
     Completer<int>? streamCompleter;
+    Timer? idleTimer;
+    void Function()? cancelActiveRead;
+
+    void cancelIdleTimer() {
+      idleTimer?.cancel();
+      idleTimer = null;
+    }
 
     void triggerCancel() {
       if (finished || cancelled) return;
       cancelled = true;
+      cancelIdleTimer();
       try {
         activeReq?.abort();
       } catch (_) {}
+      final cancelRead = cancelActiveRead;
+      cancelActiveRead = null;
+      cancelRead?.call();
       final sub = activeSub;
       activeSub = null;
       if (sub != null) {
@@ -855,6 +866,7 @@ class GbridgeHttpTransport {
     Future<T> raceCancel<T>(Future<T> op) {
       if (cancelSignal == null) return op;
       if (cancelled) {
+        op.ignore();
         return Future<T>.error(const GbridgeException(
           status: 0,
           code: 'gbridge/cancelled',
@@ -895,6 +907,30 @@ class GbridgeHttpTransport {
       return comp.future;
     }
 
+    Future<Uint8List> readErrorBytes(HttpClientResponse res) {
+      if (cancelled) {
+        unawaited(res.listen((_) {}).cancel().catchError((_) {}));
+        return Future<Uint8List>.error(const GbridgeException(
+          status: 0,
+          code: 'gbridge/cancelled',
+          message: 'download cancelled',
+        ));
+      }
+      return raceCancel(
+        _readResponseBytes(
+          res,
+          const Duration(seconds: 3),
+          maxBytes: 64 * 1024,
+          registerCancel: (cb) {
+            cancelActiveRead = cb;
+            if (cancelled) cb();
+          },
+        ),
+      ).whenComplete(() {
+        cancelActiveRead = null;
+      });
+    }
+
     if (cancelSignal != null) {
       unawaited(cancelSignal.then((_) => triggerCancel(), onError: (_) => triggerCancel()));
     }
@@ -932,10 +968,14 @@ class GbridgeHttpTransport {
         throw TimeoutException('HTTP response headers timed out', timeout);
       }
       final res = await raceCancel(_closeRequestWithTimeout(req, closeBudget));
+      if (cancelled) {
+        unawaited(res.listen((_) {}).cancel().catchError((_) {}));
+        throw const GbridgeException(status: 0, code: 'gbridge/cancelled', message: 'download cancelled');
+      }
       _captureCookies(_safeCookies(res), res.headers[HttpHeaders.setCookieHeader]);
 
       if (res.statusCode == 503) {
-        final errBytes = await _readResponseBytes(res, const Duration(seconds: 3), maxBytes: 64 * 1024);
+        final errBytes = await readErrorBytes(res);
         final rawErr = _RawHttpResponse(
           statusCode: res.statusCode,
           contentType: res.headers.contentType?.mimeType ?? '',
@@ -976,7 +1016,7 @@ class GbridgeHttpTransport {
           retryAuth &&
           !endpoint.isUnixSocket &&
           (endpoint.token?.isNotEmpty ?? false)) {
-        final errBytes = await _readResponseBytes(res, const Duration(seconds: 3), maxBytes: 64 * 1024);
+        final errBytes = await readErrorBytes(res);
         finished = true;
         if (_cookieHeader != null && _cookieHeader != usedCookie) {
           if (_closed) {
@@ -1046,7 +1086,7 @@ class GbridgeHttpTransport {
         );
       }
       if (res.statusCode >= 400) {
-        final errBytes = await _readResponseBytes(res, const Duration(seconds: 3), maxBytes: 64 * 1024);
+        final errBytes = await readErrorBytes(res);
         _throwResponseError(_RawHttpResponse(
           statusCode: res.statusCode,
           contentType: res.headers.contentType?.mimeType ?? '',
@@ -1064,14 +1104,19 @@ class GbridgeHttpTransport {
         );
       }
 
+      if (cancelled) {
+        unawaited(res.listen((_) {}).cancel().catchError((_) {}));
+        throw const GbridgeException(status: 0, code: 'gbridge/cancelled', message: 'download cancelled');
+      }
+
       final comp = Completer<int>();
       streamCompleter = comp;
       var received = 0;
-      Timer? idleTimer;
 
       void resetIdleTimer() {
-        idleTimer?.cancel();
+        cancelIdleTimer();
         idleTimer = Timer(timeout, () {
+          idleTimer = null;
           final sub = activeSub;
           activeSub = null;
           if (sub != null) unawaited(sub.cancel().catchError((_) {}));
@@ -1085,7 +1130,7 @@ class GbridgeHttpTransport {
       activeSub = res.listen(
         (chunk) {
           if (cancelled || _closed) {
-            idleTimer?.cancel();
+            cancelIdleTimer();
             final sub = activeSub;
             activeSub = null;
             if (sub != null) unawaited(sub.cancel().catchError((_) {}));
@@ -1099,7 +1144,7 @@ class GbridgeHttpTransport {
           resetIdleTimer();
           received += chunk.length;
           if (maxBytes != null && received > maxBytes) {
-            idleTimer?.cancel();
+            cancelIdleTimer();
             final sub = activeSub;
             activeSub = null;
             if (sub != null) unawaited(sub.cancel().catchError((_) {}));
@@ -1112,15 +1157,25 @@ class GbridgeHttpTransport {
             }
             return;
           }
-          sink.add(chunk);
-          onProgress?.call(received, totalHeader);
+          try {
+            sink.add(chunk);
+            onProgress?.call(received, totalHeader);
+          } catch (err, st) {
+            cancelIdleTimer();
+            final sub = activeSub;
+            activeSub = null;
+            if (sub != null) unawaited(sub.cancel().catchError((_) {}));
+            if (!comp.isCompleted) {
+              comp.completeError(err, st);
+            }
+          }
         },
         onError: (Object err, StackTrace st) {
-          idleTimer?.cancel();
+          cancelIdleTimer();
           if (!comp.isCompleted) comp.completeError(err, st);
         },
         onDone: () {
-          idleTimer?.cancel();
+          cancelIdleTimer();
           if (closeSink) {
             try {
               sink.close();
@@ -1141,6 +1196,8 @@ class GbridgeHttpTransport {
       rethrow;
     } finally {
       finished = true;
+      cancelActiveRead = null;
+      cancelIdleTimer();
     }
   }
 

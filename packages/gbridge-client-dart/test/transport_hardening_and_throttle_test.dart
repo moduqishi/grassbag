@@ -25,6 +25,20 @@ class _CollectingSink implements Sink<List<int>> {
   Uint8List takeBytes() => _builder.toBytes();
 }
 
+class _ThrowingSink implements Sink<List<int>> {
+  _ThrowingSink(this._errorBuilder);
+
+  final Object Function() _errorBuilder;
+
+  @override
+  void add(List<int> data) {
+    throw _errorBuilder();
+  }
+
+  @override
+  void close() {}
+}
+
 void main() {
   group('GbridgeHttpTransport size tiers, downloadToSink & lifecycle hardening', () {
     test('requestJson enforces 16 MiB default cap while requestBytes allows configurable maxBytes', () async {
@@ -192,6 +206,253 @@ void main() {
       );
       expect(sawFirstChunk, isTrue);
       expect(cancelSink.takeBytes().length, lessThan(chunk.length * 20));
+    });
+
+    test('downloadToSink cancels idleTimer immediately on cancelSignal with zero leaked timers', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      final holdStream = Completer<void>();
+      addTearDown(() {
+        if (!holdStream.isCompleted) holdStream.complete();
+      });
+
+      final chunk = Uint8List.fromList(List<int>.generate(512, (i) => i % 251));
+      server.listen((req) async {
+        req.response.bufferOutput = false;
+        req.response.statusCode = 200;
+        req.response.contentLength = chunk.length * 10;
+        try {
+          req.response.add(chunk);
+          await req.response.flush();
+          await holdStream.future;
+          await req.response.close();
+        } catch (_) {}
+      });
+
+      const idleTimeout = Duration(seconds: 17);
+      final transport = GbridgeHttpTransport(
+        HostEndpoint.http(baseUri: Uri.parse('http://127.0.0.1:${server.port}')),
+        timeout: idleTimeout,
+      );
+      addTearDown(() => transport.close(force: true));
+
+      final createdIdleTimers = <Timer>[];
+      final cancelCompleter = Completer<void>();
+      final sink = _CollectingSink();
+
+      await runZoned(
+        () async {
+          await expectLater(
+            transport.downloadToSink(
+              'GET',
+              '/gbridge/v1/download/idle-cancel',
+              sink,
+              cancelSignal: cancelCompleter.future,
+              onProgress: (r, _) {
+                if (r >= chunk.length && !cancelCompleter.isCompleted) {
+                  cancelCompleter.complete();
+                }
+              },
+            ),
+            throwsA(isA<GbridgeException>().having((e) => e.code, 'code', 'gbridge/cancelled')),
+          );
+        },
+        zoneSpecification: ZoneSpecification(
+          createTimer: (self, parent, zone, duration, f) {
+            final timer = parent.createTimer(zone, duration, f);
+            if (duration == idleTimeout) {
+              createdIdleTimers.add(timer);
+            }
+            return timer;
+          },
+        ),
+      );
+
+      expect(createdIdleTimers, isNotEmpty, reason: 'expected downloadToSink to arm idleTimer');
+      expect(
+        createdIdleTimers.every((t) => !t.isActive),
+        isTrue,
+        reason: 'cancelling downloadToSink must cancel idleTimer immediately without leaking it',
+      );
+    });
+
+    test('downloadToSink propagates synchronous sink.add and onProgress errors promptly without hanging', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      final holdStream = Completer<void>();
+      addTearDown(() {
+        if (!holdStream.isCompleted) holdStream.complete();
+      });
+
+      final chunk = Uint8List.fromList(List<int>.generate(256, (i) => i % 251));
+      server.listen((req) async {
+        req.response.bufferOutput = false;
+        req.response.statusCode = 200;
+        req.response.contentLength = chunk.length * 10;
+        try {
+          req.response.add(chunk);
+          await req.response.flush();
+          await holdStream.future;
+          await req.response.close();
+        } catch (_) {}
+      });
+
+      const idleTimeout = Duration(seconds: 15);
+      final transport = GbridgeHttpTransport(
+        HostEndpoint.http(baseUri: Uri.parse('http://127.0.0.1:${server.port}')),
+        timeout: idleTimeout,
+      );
+      addTearDown(() => transport.close(force: true));
+
+      // Case 1: sink.add throws synchronously
+      final sinkTimers = <Timer>[];
+      final swSink = Stopwatch()..start();
+      await runZoned(
+        () async {
+          await expectLater(
+            transport.downloadToSink(
+              'GET',
+              '/gbridge/v1/download/sink-throws',
+              _ThrowingSink(() => StateError('disk full')),
+            ),
+            throwsA(isA<StateError>().having((e) => e.message, 'message', 'disk full')),
+          );
+        },
+        zoneSpecification: ZoneSpecification(
+          createTimer: (self, parent, zone, duration, f) {
+            final timer = parent.createTimer(zone, duration, f);
+            if (duration == idleTimeout) sinkTimers.add(timer);
+            return timer;
+          },
+        ),
+      );
+      swSink.stop();
+      expect(swSink.elapsedMilliseconds, lessThan(2000));
+      expect(sinkTimers, isNotEmpty);
+      expect(sinkTimers.every((t) => !t.isActive), isTrue);
+
+      // Case 2: onProgress throws synchronously
+      final progressTimers = <Timer>[];
+      final swProgress = Stopwatch()..start();
+      await runZoned(
+        () async {
+          await expectLater(
+            transport.downloadToSink(
+              'GET',
+              '/gbridge/v1/download/progress-throws',
+              _CollectingSink(),
+              onProgress: (_, __) => throw const FormatException('bad progress callback'),
+            ),
+            throwsA(isA<FormatException>().having((e) => e.message, 'message', 'bad progress callback')),
+          );
+        },
+        zoneSpecification: ZoneSpecification(
+          createTimer: (self, parent, zone, duration, f) {
+            final timer = parent.createTimer(zone, duration, f);
+            if (duration == idleTimeout) progressTimers.add(timer);
+            return timer;
+          },
+        ),
+      );
+      swProgress.stop();
+      expect(swProgress.elapsedMilliseconds, lessThan(2000));
+      expect(progressTimers, isNotEmpty);
+      expect(progressTimers.every((t) => !t.isActive), isTrue);
+    });
+
+    test('downloadToSink aborts 503, 401, and 4xx error body reads immediately on cancelSignal', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      final holdResponses = Completer<void>();
+      addTearDown(() {
+        if (!holdResponses.isCompleted) holdResponses.complete();
+      });
+      Completer<void>? bodyStarted;
+
+      server.listen((req) async {
+        final status = switch (req.uri.path) {
+          '/gbridge/v1/err-503' => 503,
+          '/gbridge/v1/err-401' => 401,
+          '/gbridge/v1/err-404' => 404,
+          _ => 200,
+        };
+        req.response.statusCode = status;
+        req.response.headers.contentType = ContentType.json;
+        try {
+          req.response.write('{"error":{"code":"gbridge/stalled"');
+          await req.response.flush();
+          final started = bodyStarted;
+          if (started != null && !started.isCompleted) {
+            started.complete();
+          }
+          await holdResponses.future;
+          await req.response.close();
+        } catch (_) {}
+      });
+
+      final transport = GbridgeHttpTransport(
+        HostEndpoint.http(
+          baseUri: Uri.parse('http://127.0.0.1:${server.port}'),
+          token: 'tok-cancel-err',
+        ),
+      );
+      addTearDown(() => transport.close(force: true));
+
+      for (final path in const [
+        '/gbridge/v1/err-503',
+        '/gbridge/v1/err-401',
+        '/gbridge/v1/err-404',
+      ]) {
+        bodyStarted = Completer<void>();
+        final cancelCompleter = Completer<void>();
+        final readTimers = <Timer>[];
+        late Stopwatch cancelSw;
+
+        await runZoned(
+          () async {
+            final fut = transport.downloadToSink(
+              'GET',
+              path,
+              _CollectingSink(),
+              cancelSignal: cancelCompleter.future,
+            );
+            await bodyStarted!.future;
+            // Give the client a moment to enter _readResponseBytes on the stalled error body.
+            await Future<void>.delayed(const Duration(milliseconds: 25));
+            cancelSw = Stopwatch()..start();
+            cancelCompleter.complete();
+            await expectLater(
+              fut,
+              throwsA(isA<GbridgeException>().having((e) => e.code, 'code', 'gbridge/cancelled')),
+            );
+            cancelSw.stop();
+          },
+          zoneSpecification: ZoneSpecification(
+            createTimer: (self, parent, zone, duration, f) {
+              final timer = parent.createTimer(zone, duration, f);
+              if (duration == const Duration(seconds: 3)) {
+                readTimers.add(timer);
+              }
+              return timer;
+            },
+          ),
+        );
+
+        expect(
+          cancelSw.elapsedMilliseconds,
+          lessThan(1000),
+          reason: '$path error body read must abort promptly on cancelSignal instead of waiting 3s',
+        );
+        expect(readTimers, isNotEmpty, reason: 'expected _readResponseBytes 3s timer on $path');
+        expect(
+          readTimers.every((t) => !t.isActive),
+          isTrue,
+          reason: 'cancelling $path error body read must also cancel the 3s read timer',
+        );
+      }
     });
 
     test('requestJson, requestBytes, and requestPreview throw gbridge/client_closed if closed during exchangeAuthToken', () async {

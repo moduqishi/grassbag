@@ -55,7 +55,14 @@ function getCommitLines(previousTag) {
 function readRuntimeInfo(manifestPath) {
   if (!manifestPath || !fs.existsSync(manifestPath)) return null;
   try {
-    return JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    const runtime = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    if (runtime?.schemaVersion !== 4 || runtime.arch !== 'arm64'
+        || (runtime.platform !== undefined && runtime.platform !== 'android')
+        || !['bundled', 'remote'].includes(runtime.delivery)
+        || ![runtime.artifacts?.baseRootfs, runtime.artifacts?.engineInit].every(
+          (artifact) => Number.isSafeInteger(artifact?.bytes) && artifact.bytes > 0,
+        )) return null;
+    return runtime;
   } catch {
     return null;
   }
@@ -93,7 +100,8 @@ function main() {
   const commits = getCommitLines(previousTag);
   const runtime = readRuntimeInfo(manifestPath);
 
-  const targetArchList = ['Android arm64-v8a'];
+  const targetArchList = [];
+  if (apkName || runtime) targetArchList.push('Android arm64-v8a');
   if (macosName) targetArchList.push('macOS Universal');
   if (iosName) targetArchList.push('iOS / iPadOS arm64');
 
@@ -103,8 +111,10 @@ function main() {
     '',
     `- 版本：\`${versionLabel}\``,
     `- 发布标签：\`${currentTag}\``,
-    `- 目标架构：\`${targetArchList.join(' · ')}\``,
   ];
+  if (targetArchList.length) {
+    lines.push(`- 目标架构：\`${targetArchList.join(' · ')}\``);
+  }
 
   if (previousTag) {
     lines.push(`- 对比基线：\`${previousTag}\``);
@@ -117,9 +127,9 @@ function main() {
     const runtimeLabel = `\`${runtime.containerVersion || 'Ubuntu 24.04.5'}\` · \`Node ${runtime.nodeVersion || '24.22.3'}\` · \`DSH ${dshVersion}\``;
     if (runtime.delivery === 'remote') {
       const tagSuffix = runtime.runtimeTag ? `（资产标签 \`${runtime.runtimeTag}\`，约 ${totalMb || 188} MB，支持镜像加速与断点续传）` : '';
-      lines.push(`- 本机运行时（按需在线下载）：${runtimeLabel}${tagSuffix}`);
+      lines.push(`- Android 本机运行时（按需在线下载）：${runtimeLabel}${tagSuffix}`);
     } else {
-      lines.push(`- 内置运行时：${runtimeLabel}`);
+      lines.push(`- Android 内置运行时：${runtimeLabel}`);
     }
   }
   if (apkName) {
@@ -136,6 +146,7 @@ function main() {
   }
   if (iosName) {
     lines.push(`- iOS / iPadOS 安装包：\`${iosName}\``);
+    lines.push('- iPhone / iPad：IPA 需自行签名。本机首次运行可能需要下载引擎，也可连接远程主机。');
   }
   if (iosSha) {
     lines.push(`- iOS / iPadOS SHA-256：\`${iosSha}\``);

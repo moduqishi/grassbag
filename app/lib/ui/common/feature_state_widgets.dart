@@ -199,7 +199,16 @@ class GrassBagFeatureEmptyCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final highContrast = MediaQuery.highContrastOf(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+    final effectiveTier = (highContrast ||
+            tier == GrassBagGlassTier.solid ||
+            ambientTier == GrassBagGlassTier.solid)
+        ? GrassBagGlassTier.solid
+        : (tier == GrassBagGlassTier.frosted ||
+                ambientTier == GrassBagGlassTier.frosted)
+            ? GrassBagGlassTier.frosted
+            : GrassBagGlassTier.liquid;
     final accent = accentColor ?? t.primary;
     final hasMain = actionLabel != null && onAction != null;
     final hasSecondary =
@@ -215,6 +224,7 @@ class GrassBagFeatureEmptyCard extends StatelessWidget {
               icon: icon,
               accent: accent,
               tokens: t,
+              tier: effectiveTier,
               highContrast: highContrast,
             ),
             const SizedBox(height: 16),
@@ -265,7 +275,7 @@ class GrassBagFeatureEmptyCard extends StatelessWidget {
                             icon: actionIcon,
                             height: 40,
                             padding: const EdgeInsets.symmetric(horizontal: 18),
-                            tier: tier,
+                            tier: effectiveTier,
                             insideGlass: true,
                             onTap: onAction!,
                           )
@@ -273,6 +283,7 @@ class GrassBagFeatureEmptyCard extends StatelessWidget {
                             label: actionLabel!,
                             icon: actionIcon,
                             accentForeground: true,
+                            tier: effectiveTier,
                             highContrast: highContrast,
                             onTap: onAction!,
                           ),
@@ -281,6 +292,7 @@ class GrassBagFeatureEmptyCard extends StatelessWidget {
                       label: secondaryActionLabel!,
                       icon: secondaryActionIcon,
                       accentForeground: false,
+                      tier: effectiveTier,
                       highContrast: highContrast,
                       onTap: onSecondaryAction!,
                     ),
@@ -301,30 +313,38 @@ class _FloatingLiquidGlassHeroBadge extends StatelessWidget {
     required this.icon,
     required this.accent,
     required this.tokens,
+    required this.tier,
     required this.highContrast,
   });
 
   final IconData icon;
   final Color accent;
   final GrassBagTokens tokens;
+  final GrassBagGlassTier tier;
   final bool highContrast;
 
   @override
   Widget build(BuildContext context) {
     final t = tokens;
     final isDark = t.isDark;
+    final isSolid = highContrast || tier == GrassBagGlassTier.solid;
+    final isFrosted = !isSolid && tier == GrassBagGlassTier.frosted;
     const double size = 70.0;
     const double radius = 21.5;
 
-    final auraColor = isDark
-        ? t.primaryHi
-        : Color.lerp(t.glowTopRight, accent, 0.26)!;
-    final glassFill = isDark
-        ? Color.lerp(t.cardSolid, accent, 0.22)!.withValues(alpha: 0.58)
-        : Colors.white.withValues(alpha: 0.82);
+    // Pure neutral clear white glass in liquid/frosted (zero primary/accent dirty tint);
+    // crisp t.cardSolid in solid & highContrast tiers.
+    final Color glassFill = isSolid
+        ? t.cardSolid
+        : (isDark
+            ? Colors.white.withValues(alpha: isFrosted ? 0.125 : 0.082)
+            : Colors.white.withValues(alpha: isFrosted ? 0.84 : 0.66));
     final glyphColor = isDark
-        ? Color.lerp(accent, Colors.white, 0.28)!
+        ? (highContrast ? Colors.white : Color.lerp(accent, Colors.white, 0.28)!)
         : accent;
+    final auraPeak = isDark
+        ? (isFrosted ? 0.08 : 0.11)
+        : (isFrosted ? 0.34 : 0.44);
 
     return SizedBox(
       width: 132,
@@ -332,24 +352,26 @@ class _FloatingLiquidGlassHeroBadge extends StatelessWidget {
       child: Stack(
         alignment: Alignment.center,
         children: [
-          // Soft ambient radial glow behind the floating superellipse
-          Positioned.fill(
-            child: IgnorePointer(
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  gradient: RadialGradient(
-                    colors: [
-                      auraColor.withValues(alpha: isDark ? 0.28 : 0.28),
-                      auraColor.withValues(alpha: isDark ? 0.10 : 0.10),
-                      auraColor.withValues(alpha: 0.0),
-                    ],
-                    stops: const [0.0, 0.52, 1.0],
+          // Soft neutral ambient radial glow behind the floating superellipse
+          // (disabled in solid & high-contrast modes).
+          if (!isSolid)
+            Positioned.fill(
+              child: IgnorePointer(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    gradient: RadialGradient(
+                      colors: [
+                        Colors.white.withValues(alpha: auraPeak),
+                        Colors.white.withValues(alpha: auraPeak * 0.32),
+                        Colors.white.withValues(alpha: 0.0),
+                      ],
+                      stops: const [0.0, 0.52, 1.0],
+                    ),
                   ),
                 ),
               ),
             ),
-          ),
           // Pure exterior-clipped Liquid Glass floating badge on a uniform clear base
           SizedBox(
             width: size,
@@ -359,8 +381,9 @@ class _FloatingLiquidGlassHeroBadge extends StatelessWidget {
               fillColor: glassFill,
               accent: accent,
               isDark: isDark,
+              tier: tier,
               highContrast: highContrast,
-              elevated: true,
+              elevated: false,
               child: Center(
                 child: Icon(icon, size: 30, color: glyphColor),
               ),
@@ -380,6 +403,7 @@ class _FloatingGlassActionPill extends StatelessWidget {
     required this.onTap,
     this.icon,
     this.accentForeground = false,
+    required this.tier,
     required this.highContrast,
   });
 
@@ -387,21 +411,32 @@ class _FloatingGlassActionPill extends StatelessWidget {
   final IconData? icon;
   final VoidCallback onTap;
   final bool accentForeground;
+  final GrassBagGlassTier tier;
   final bool highContrast;
 
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final isSolid = highContrast || tier == GrassBagGlassTier.solid;
+    final isFrosted = !isSolid && tier == GrassBagGlassTier.frosted;
     final fg = accentForeground
-        ? (t.isDark ? t.primaryHi : t.primary)
+        ? (t.isDark ? (highContrast ? Colors.white : t.primaryHi) : t.primary)
         : t.text;
-    final fill = accentForeground
-        ? (t.isDark
-            ? Color.lerp(Colors.white, t.primary, 0.36)!.withValues(alpha: 0.16)
-            : Color.lerp(Colors.white, t.primary, 0.10)!.withValues(alpha: 0.74))
+    // Pure neutral clear white glass in liquid/frosted (zero t.primary dirty tint);
+    // solid opaque t.cardSolid in solid & high-contrast modes.
+    final Color fill = isSolid
+        ? t.cardSolid
         : (t.isDark
-            ? Colors.white.withValues(alpha: 0.09)
-            : Colors.white.withValues(alpha: 0.70));
+            ? Colors.white.withValues(
+                alpha: isFrosted
+                    ? (accentForeground ? 0.145 : 0.125)
+                    : (accentForeground ? 0.105 : 0.085),
+              )
+            : Colors.white.withValues(
+                alpha: isFrosted
+                    ? (accentForeground ? 0.88 : 0.84)
+                    : (accentForeground ? 0.72 : 0.66),
+              ));
 
     return Semantics(
       button: true,
@@ -418,6 +453,7 @@ class _FloatingGlassActionPill extends StatelessWidget {
           fillColor: fill,
           accent: t.primaryHi,
           isDark: t.isDark,
+          tier: tier,
           highContrast: highContrast,
           child: SizedBox(
             height: 40,
@@ -457,6 +493,7 @@ class _FloatingFresnelSquircleSurface extends StatelessWidget {
     required this.fillColor,
     required this.accent,
     required this.isDark,
+    required this.tier,
     required this.highContrast,
     this.elevated = false,
     required this.child,
@@ -466,19 +503,26 @@ class _FloatingFresnelSquircleSurface extends StatelessWidget {
   final Color fillColor;
   final Color accent;
   final bool isDark;
+  final GrassBagGlassTier tier;
   final bool highContrast;
   final bool elevated;
   final Widget child;
 
   @override
   Widget build(BuildContext context) {
-    return GrassBagFresnelGlassSurface(
-      borderRadius: borderRadius,
-      elevated: elevated,
-      paintTopSheen: false,
-      tintColor: fillColor,
-      clipBehavior: Clip.antiAlias,
-      child: child,
+    final effectiveTier =
+        highContrast ? GrassBagGlassTier.solid : tier;
+    final isSolid = effectiveTier == GrassBagGlassTier.solid;
+    return GrassBagGlassTierScope(
+      tier: effectiveTier,
+      child: GrassBagFresnelGlassSurface(
+        borderRadius: borderRadius,
+        elevated: isSolid ? false : elevated,
+        paintTopSheen: false,
+        tintColor: fillColor,
+        clipBehavior: Clip.antiAlias,
+        child: child,
+      ),
     );
   }
 }
@@ -488,6 +532,7 @@ class _FloatingFresnelPillSurface extends StatelessWidget {
     required this.fillColor,
     required this.accent,
     required this.isDark,
+    required this.tier,
     required this.highContrast,
     required this.child,
   });
@@ -495,18 +540,24 @@ class _FloatingFresnelPillSurface extends StatelessWidget {
   final Color fillColor;
   final Color accent;
   final bool isDark;
+  final GrassBagGlassTier tier;
   final bool highContrast;
   final Widget child;
 
   @override
   Widget build(BuildContext context) {
-    return GrassBagFresnelGlassSurface(
-      isPill: true,
-      elevated: false,
-      paintTopSheen: false,
-      tintColor: fillColor,
-      clipBehavior: Clip.antiAlias,
-      child: child,
+    final effectiveTier =
+        highContrast ? GrassBagGlassTier.solid : tier;
+    return GrassBagGlassTierScope(
+      tier: effectiveTier,
+      child: GrassBagFresnelGlassSurface(
+        isPill: true,
+        elevated: false,
+        paintTopSheen: false,
+        tintColor: fillColor,
+        clipBehavior: Clip.antiAlias,
+        child: child,
+      ),
     );
   }
 }

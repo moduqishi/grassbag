@@ -9815,11 +9815,13 @@ class _PendingInboxBannerPill extends ConsumerWidget {
 /// Refined Apple iOS 27 Liquid Glass skeleton while cold-loading a conversation's
 /// turn history.
 ///
-/// Renders a calm, airy 2-group conversation rhythm (right-aligned tinted glass
-/// user capsules + left-aligned frosted AI response rows with hairline `0.55px`
-/// inner specular rims) swept by a single-controller staggered luminous shimmer
-/// wave. Automatically pauses its ticker and renders a calm static glass state
-/// when `reduceMotion`, off-route, or disabled [TickerMode] is active.
+/// Adapts across all three glass tiers (`liquid` / `frosted` / `solid` +
+/// `highContrast`): pure calm opaque surfaces with zero shimmer/shadow in
+/// `solid` & `highContrast`, and crystal-clear neutral white glass swept by a
+/// strictly horizontal luminous wave (zero `t.primary` dirty tint, zero
+/// `BoxShadow`, zero diagonal tilt, zero harsh static border) in `liquid` &
+/// `frosted`. Automatically pauses its ticker when `reduceMotion`, off-route,
+/// `solid`, `highContrast`, or disabled [TickerMode] is active.
 class _ChatLoadingSkeleton extends StatefulWidget {
   const _ChatLoadingSkeleton({
     super.key,
@@ -9843,7 +9845,11 @@ class _ChatLoadingSkeletonState extends State<_ChatLoadingSkeleton>
   bool _running = false;
 
   void _syncAnim() {
-    final shouldRun = TickerMode.valuesOf(context).enabled &&
+    final ambientTier = resolveAmbientGlassTier(context);
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+    final isSolid = highContrast || ambientTier == GrassBagGlassTier.solid;
+    final shouldRun = !isSolid &&
+        TickerMode.valuesOf(context).enabled &&
         (ModalRoute.of(context)?.isCurrent ?? true) &&
         !GrassBagMotion.reduceMotion(context) &&
         !MediaQuery.disableAnimationsOf(context);
@@ -9868,7 +9874,7 @@ class _ChatLoadingSkeletonState extends State<_ChatLoadingSkeleton>
     super.dispose();
   }
 
-  LinearGradient _liquidGlassSweepGradient({
+  LinearGradient? _liquidGlassSweepGradient({
     required Color base,
     required Color edgeSheen,
     required Color peak,
@@ -9876,34 +9882,17 @@ class _ChatLoadingSkeletonState extends State<_ChatLoadingSkeleton>
     required double phase,
     required bool animated,
   }) {
-    if (!animated) {
-      return LinearGradient(
-        begin: Alignment.topCenter,
-        end: Alignment.bottomCenter,
-        colors: [
-          Color.lerp(base, edgeSheen, 0.22)!,
-          base,
-        ],
-      );
-    }
+    if (!animated) return null;
     final local = (progress - phase) % 1.0;
     const sweepWindow = 0.72;
-    if (local > sweepWindow) {
-      return LinearGradient(
-        begin: Alignment.topCenter,
-        end: Alignment.bottomCenter,
-        colors: [
-          Color.lerp(base, edgeSheen, 0.16)!,
-          base,
-        ],
-      );
-    }
-    final t = Curves.easeInOutCubic.transform((local / sweepWindow).clamp(0.0, 1.0));
-    final cx = -1.65 + t * 3.30;
+    if (local > sweepWindow) return null;
+    final eased = Curves.easeInOutCubic.transform((local / sweepWindow).clamp(0.0, 1.0));
+    final cx = -1.65 + eased * 3.30;
     const halfSpan = 0.82;
+    // Strictly horizontal luminous sweep (y = 0.0) — zero diagonal tilt!
     return LinearGradient(
-      begin: Alignment(cx - halfSpan, -0.22),
-      end: Alignment(cx + halfSpan, 0.22),
+      begin: Alignment(cx - halfSpan, 0.0),
+      end: Alignment(cx + halfSpan, 0.0),
       colors: [
         base,
         edgeSheen,
@@ -9919,46 +9908,50 @@ class _ChatLoadingSkeletonState extends State<_ChatLoadingSkeleton>
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final isDark = t.isDark;
+    final ambientTier = resolveAmbientGlassTier(context);
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+    final isSolid = highContrast || ambientTier == GrassBagGlassTier.solid;
+    final isFrosted = !isSolid && ambientTier == GrassBagGlassTier.frosted;
+    final useFresnelRim = !isSolid;
 
-    // Luminous translucent neutral frosted glass (never muddy flat gray).
-    final aiBase = isDark
-        ? Color.alphaBlend(t.primary.withValues(alpha: 0.04), Colors.white.withValues(alpha: 0.068))
-        : Color.alphaBlend(t.primary.withValues(alpha: 0.045), Colors.white.withValues(alpha: 0.60));
-    final aiEdge = isDark
-        ? Color.lerp(Colors.white, t.primary, 0.24)!.withValues(alpha: 0.15)
-        : Color.lerp(Colors.white, t.primary, 0.10)!.withValues(alpha: 0.82);
-    final aiPeak = isDark
-        ? Colors.white.withValues(alpha: 0.26)
-        : Colors.white.withValues(alpha: 0.96);
-    final aiRim = Colors.white.withValues(alpha: isDark ? 0.14 : 0.82);
-    final aiShadows = <BoxShadow>[
-      BoxShadow(
-        color: isDark
-            ? Colors.black.withValues(alpha: 0.14)
-            : t.primary.withValues(alpha: 0.055),
-        blurRadius: 8,
-        offset: const Offset(0, 2),
-      ),
-    ];
+    // Pure neutral clear white glass in liquid/frosted (zero t.primary dirty tint,
+    // zero BoxShadow); calm opaque tonal fills in solid & highContrast tiers.
+    final Color aiBase = isSolid
+        ? Color.lerp(t.cardSolid, t.text, isDark ? 0.045 : 0.032)!
+        : (isDark
+            ? Colors.white.withValues(alpha: isFrosted ? 0.095 : 0.062)
+            : Colors.white.withValues(alpha: isFrosted ? 0.72 : 0.52));
+    final Color aiEdge = isDark
+        ? Colors.white.withValues(alpha: isFrosted ? 0.160 : 0.115)
+        : Colors.white.withValues(alpha: isFrosted ? 0.82 : 0.68);
+    final Color aiPeak = isDark
+        ? Colors.white.withValues(alpha: isFrosted ? 0.235 : 0.190)
+        : Colors.white.withValues(alpha: isFrosted ? 0.94 : 0.84);
 
-    // Whisper-soft primary-tinted liquid glass user capsules.
-    final userBase = isDark
-        ? Color.alphaBlend(t.primary.withValues(alpha: 0.20), Colors.white.withValues(alpha: 0.06))
-        : Color.alphaBlend(t.primary.withValues(alpha: 0.13), Colors.white.withValues(alpha: 0.54));
-    final userEdge = isDark
-        ? Color.lerp(Colors.white, t.primary, 0.30)!.withValues(alpha: 0.29)
-        : Color.lerp(Colors.white, t.primary, 0.22)!.withValues(alpha: 0.78);
-    final userPeak = isDark
-        ? Color.lerp(Colors.white, t.primary, 0.14)!.withValues(alpha: 0.38)
-        : Colors.white.withValues(alpha: 0.92);
-    final userRim = Colors.white.withValues(alpha: isDark ? 0.22 : 0.80);
-    final userShadows = <BoxShadow>[
-      BoxShadow(
-        color: t.primary.withValues(alpha: isDark ? 0.12 : 0.08),
-        blurRadius: 12,
-        offset: const Offset(0, 3),
-      ),
-    ];
+    final Color userBase = isSolid
+        ? Color.lerp(t.cardSolid, t.text, isDark ? 0.090 : 0.060)!
+        : (isDark
+            ? Colors.white.withValues(alpha: isFrosted ? 0.135 : 0.090)
+            : Colors.white.withValues(alpha: isFrosted ? 0.82 : 0.62));
+    final Color userEdge = isDark
+        ? Colors.white.withValues(alpha: isFrosted ? 0.205 : 0.150)
+        : Colors.white.withValues(alpha: isFrosted ? 0.90 : 0.76);
+    final Color userPeak = isDark
+        ? Colors.white.withValues(alpha: isFrosted ? 0.285 : 0.230)
+        : Colors.white.withValues(alpha: isFrosted ? 0.98 : 0.90);
+
+    // Whisper-light 0.5px neutral contour in liquid/frosted (replaces harsh static
+    // white wireframe); crisp semantic boundary in solid (0.65px) and highContrast (1.0px).
+    final BorderSide skeletonSide = highContrast
+        ? BorderSide(color: t.sepStrong, width: 1.0)
+        : (isSolid
+            ? BorderSide(color: t.sep, width: 0.65)
+            : BorderSide(
+                color: isDark
+                    ? Colors.white.withValues(alpha: 0.055)
+                    : const Color(0x0C0E1E32),
+                width: 0.5,
+              ));
 
     const userTailRadius = BorderRadius.only(
       topLeft: Radius.circular(20),
@@ -9975,6 +9968,7 @@ class _ChatLoadingSkeletonState extends State<_ChatLoadingSkeleton>
           GrassBagActivityIndicator(
             radius: 7.0,
             color: t.text2.withValues(alpha: isDark ? 0.80 : 0.70),
+            animating: !isSolid,
           ),
           const SizedBox(width: 8),
           Text(
@@ -10003,98 +9997,142 @@ class _ChatLoadingSkeletonState extends State<_ChatLoadingSkeleton>
                 child: staticFooter,
                 builder: (_, footer) {
                   final p = _ctrl.value;
-                  Widget aiBar(double widthFactor, double height, double phase) =>
-                      FractionallySizedBox(
-                        widthFactor: widthFactor,
+                  final isSweeping = _running && !isSolid;
+
+                  Widget wrapFresnel({
+                    required Widget child,
+                    double borderRadius = 0,
+                    BorderRadius? customBorderRadius,
+                    bool isPill = false,
+                  }) {
+                    if (!useFresnelRim) return child;
+                    return CustomPaint(
+                      foregroundPainter: GrassBagFresnelRimPainter(
+                        isDark: isDark,
+                        borderRadius: borderRadius,
+                        customBorderRadius: customBorderRadius,
+                        isPill: isPill,
+                        frosted: isFrosted,
+                        paintTopSheen: false,
+                        strokeWidth: 0.5,
+                      ),
+                      child: child,
+                    );
+                  }
+
+                  Widget aiBar(double widthFactor, double height, double phase) {
+                    final grad = _liquidGlassSweepGradient(
+                      base: aiBase,
+                      edgeSheen: aiEdge,
+                      peak: aiPeak,
+                      progress: p,
+                      phase: phase,
+                      animated: isSweeping,
+                    );
+                    return FractionallySizedBox(
+                      widthFactor: widthFactor,
+                      child: wrapFresnel(
+                        isPill: true,
                         child: Container(
                           height: height,
                           decoration: ShapeDecoration(
-                            gradient: _liquidGlassSweepGradient(
-                              base: aiBase,
-                              edgeSheen: aiEdge,
-                              peak: aiPeak,
-                              progress: p,
-                              phase: phase,
-                              animated: _running,
-                            ),
-                            shape: StadiumBorder(
-                              side: BorderSide(color: aiRim, width: 0.6),
-                            ),
-                            shadows: aiShadows,
+                            color: grad == null ? aiBase : null,
+                            gradient: grad,
+                            shape: StadiumBorder(side: skeletonSide),
                           ),
                         ),
-                      );
+                      ),
+                    );
+                  }
 
-                  Widget userBubble(double width, double height, double phase) => Align(
-                        alignment: Alignment.centerRight,
+                  Widget userBubble(double width, double height, double phase) {
+                    final grad = _liquidGlassSweepGradient(
+                      base: userBase,
+                      edgeSheen: userEdge,
+                      peak: userPeak,
+                      progress: p,
+                      phase: phase,
+                      animated: isSweeping,
+                    );
+                    return Align(
+                      alignment: Alignment.centerRight,
+                      child: wrapFresnel(
+                        customBorderRadius: userTailRadius,
                         child: Container(
                           width: width,
                           height: height,
                           decoration: ShapeDecoration(
-                            gradient: _liquidGlassSweepGradient(
-                              base: userBase,
-                              edgeSheen: userEdge,
-                              peak: userPeak,
-                              progress: p,
-                              phase: phase,
-                              animated: _running,
-                            ),
+                            color: grad == null ? userBase : null,
+                            gradient: grad,
                             shape: RoundedSuperellipseBorder(
                               borderRadius: userTailRadius,
-                              side: BorderSide(color: userRim, width: 0.6),
+                              side: skeletonSide,
                             ),
-                            shadows: userShadows,
                           ),
                         ),
-                      );
+                      ),
+                    );
+                  }
 
-                  Widget aiHeader(double labelWidth, double phase) => Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Container(
+                  Widget aiHeader(double labelWidth, double phase) {
+                    final iconGrad = _liquidGlassSweepGradient(
+                      base: userBase,
+                      edgeSheen: userEdge,
+                      peak: userPeak,
+                      progress: p,
+                      phase: phase,
+                      animated: isSweeping,
+                    );
+                    final labelGrad = _liquidGlassSweepGradient(
+                      base: aiBase,
+                      edgeSheen: aiEdge,
+                      peak: aiPeak,
+                      progress: p,
+                      phase: phase + 0.02,
+                      animated: isSweeping,
+                    );
+                    return Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        wrapFresnel(
+                          borderRadius: 6.5,
+                          child: Container(
                             width: 19,
                             height: 19,
                             alignment: Alignment.center,
                             decoration: ShapeDecoration(
-                              gradient: _liquidGlassSweepGradient(
-                                base: userBase,
-                                edgeSheen: userEdge,
-                                peak: userPeak,
-                                progress: p,
-                                phase: phase,
-                                animated: _running,
-                              ),
+                              color: iconGrad == null ? userBase : null,
+                              gradient: iconGrad,
                               shape: RoundedSuperellipseBorder(
                                 borderRadius: BorderRadius.circular(6.5),
-                                side: BorderSide(color: userRim, width: 0.55),
+                                side: skeletonSide,
                               ),
                             ),
                             child: Icon(
                               CupertinoIcons.sparkles,
                               size: 10,
-                              color: t.primary.withValues(alpha: isDark ? 0.78 : 0.72),
+                              color: highContrast
+                                  ? t.text2
+                                  : t.text2.withValues(alpha: isDark ? 0.72 : 0.64),
                             ),
                           ),
-                          const SizedBox(width: 8),
-                          Container(
+                        ),
+                        const SizedBox(width: 8),
+                        wrapFresnel(
+                          isPill: true,
+                          child: Container(
                             width: labelWidth,
                             height: 10.5,
                             decoration: ShapeDecoration(
-                              gradient: _liquidGlassSweepGradient(
-                                base: aiBase,
-                                edgeSheen: aiEdge,
-                                peak: aiPeak,
-                                progress: p,
-                                phase: phase + 0.02,
-                                animated: _running,
-                              ),
-                              shape: StadiumBorder(
-                                side: BorderSide(color: aiRim, width: 0.55),
-                              ),
+                              color: labelGrad == null ? aiBase : null,
+                              gradient: labelGrad,
+                              shape: StadiumBorder(side: skeletonSide),
                             ),
                           ),
-                        ],
-                      );
+                        ),
+                      ],
+                    );
+                  }
 
                   return Column(
                     mainAxisAlignment: MainAxisAlignment.center,

@@ -1884,8 +1884,8 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 }
             }
             "webview.getCookies" -> {
-                val url = call.argument<String>("url") ?: ""
-                if (url.isBlank()) {
+                val validatedUrl = validateWebViewCookieUrl(call.argument<String>("url"))
+                if (validatedUrl == null) {
                     replySafe(result) { it.success(null) }
                     return
                 }
@@ -1899,41 +1899,28 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     runBg(guarded) {
                         val cookies = runCatching {
                             cm.flush()
-                            cm.getCookie(url)
+                            cm.getCookie(validatedUrl.url)
                         }.getOrNull()
                         replySafe(guarded) { it.success(cookies) }
                     }
                 }
             }
             "webview.setCookies" -> {
-                val url = call.argument<String>("url") ?: ""
-                val header = call.argument<String>("cookieHeader") ?: ""
-                if (url.isBlank() || header.isBlank()) {
+                val request = validateWebViewCookieSetRequest(
+                    rawUrl = call.argument<String>("url"),
+                    rawHeader = call.argument<String>("cookieHeader"),
+                )
+                if (request == null) {
                     replySafe(result) { it.success(false) }
                     return
                 }
                 val guarded = wrapOnce(result)
-                val secureSuffix = if (url.startsWith("https://", ignoreCase = true)) "; Secure" else ""
-                val ignoredAttrs = setOf("path", "domain", "expires", "max-age", "samesite", "priority")
-                val pairs = header.split(";").mapNotNull { part ->
-                    val trimmed = part.trim()
-                    val eq = trimmed.indexOf('=')
-                    if (eq <= 0) return@mapNotNull null
-                    val key = trimmed.substring(0, eq).trim().lowercase()
-                    if (key in ignoredAttrs) return@mapNotNull null
-                    trimmed
-                }
+                val secureSuffix = if (request.isSecure) "; Secure" else ""
+                val pairs = request.pairs
                 mainHandler.post {
                     runCatching {
                         val cm = CookieManager.getInstance()
                         cm.setAcceptCookie(true)
-                        if (pairs.isEmpty()) {
-                            runBg(guarded) {
-                                runCatching { cm.flush() }
-                                replySafe(guarded) { it.success(true) }
-                            }
-                            return@post
-                        }
                         val remaining = java.util.concurrent.atomic.AtomicInteger(pairs.size)
                         val settled = java.util.concurrent.atomic.AtomicBoolean(false)
                         val finishSet = {
@@ -1945,7 +1932,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                             }
                         }
                         for (pair in pairs) {
-                            cm.setCookie(url, "$pair; Path=/$secureSuffix") {
+                            cm.setCookie(request.url, "${pair.asHeaderPair()}; Path=/$secureSuffix") {
                                 if (remaining.decrementAndGet() <= 0) finishSet()
                             }
                         }
@@ -4461,6 +4448,107 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             val requiresAuth: Boolean,
             val surface: String?,
         )
+
+        internal data class WebViewCookiePair(
+            val name: String,
+            val value: String,
+        ) {
+            fun asHeaderPair(): String = "$name=$value"
+        }
+
+        internal data class ValidatedWebViewCookieUrl(
+            val url: String,
+            val host: String,
+            val isSecure: Boolean,
+        )
+
+        internal data class ValidatedWebViewCookieRequest(
+            val url: String,
+            val host: String,
+            val isSecure: Boolean,
+            val pairs: List<WebViewCookiePair>,
+        )
+
+        private val WEBVIEW_COOKIE_ATTRIBUTE_KEYS = setOf(
+            "path",
+            "domain",
+            "expires",
+            "max-age",
+            "samesite",
+            "priority",
+            "httponly",
+            "secure",
+            "partitioned",
+        )
+
+        private fun containsCookieHeaderControlChar(s: String): Boolean {
+            var i = 0
+            while (i < s.length) {
+                val cp = s.codePointAt(i)
+                if (cp != 0x09 && (cp < 0x20 || cp == 0x7F || Character.getType(cp) == Character.CONTROL.toInt())) {
+                    return true
+                }
+                i += Character.charCount(cp)
+            }
+            return false
+        }
+
+        internal fun validateWebViewCookieUrl(rawUrl: String?): ValidatedWebViewCookieUrl? {
+            if (rawUrl == null || containsControlChar(rawUrl)) return null
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty()) return null
+            if (trimmed.any { it.isWhitespace() || it == '\\' }) return null
+
+            val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+            val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
+            if (scheme != "http" && scheme != "https") return null
+
+            val rawAuthority = uri.rawAuthority?.trim() ?: return null
+            if (rawAuthority.isEmpty() || rawAuthority.contains('/') || rawAuthority.contains('\\')) return null
+
+            val host = uri.host?.trim() ?: return null
+            if (host.isEmpty() || host.contains('/') || host.contains('\\')) return null
+            if (host.any { it.isWhitespace() } || containsControlChar(host)) return null
+
+            return ValidatedWebViewCookieUrl(
+                url = trimmed,
+                host = host,
+                isSecure = scheme == "https",
+            )
+        }
+
+        internal fun parseWebViewCookieHeader(rawHeader: String?): List<WebViewCookiePair> {
+            if (rawHeader == null || containsCookieHeaderControlChar(rawHeader)) return emptyList()
+            if (rawHeader.isBlank()) return emptyList()
+
+            val pairs = mutableListOf<WebViewCookiePair>()
+            for (rawPart in rawHeader.split(";")) {
+                val part = rawPart.trim()
+                val eq = part.indexOf('=')
+                if (eq <= 0) continue
+                val name = part.substring(0, eq).trim()
+                if (name.isEmpty()) continue
+                if (name.lowercase(Locale.ROOT) in WEBVIEW_COOKIE_ATTRIBUTE_KEYS) continue
+                val value = part.substring(eq + 1).trim()
+                pairs.add(WebViewCookiePair(name = name, value = value))
+            }
+            return pairs
+        }
+
+        internal fun validateWebViewCookieSetRequest(
+            rawUrl: String?,
+            rawHeader: String?,
+        ): ValidatedWebViewCookieRequest? {
+            val validatedUrl = validateWebViewCookieUrl(rawUrl) ?: return null
+            val pairs = parseWebViewCookieHeader(rawHeader)
+            if (pairs.isEmpty()) return null
+            return ValidatedWebViewCookieRequest(
+                url = validatedUrl.url,
+                host = validatedUrl.host,
+                isSecure = validatedUrl.isSecure,
+                pairs = pairs,
+            )
+        }
 
         private fun containsControlChar(s: String): Boolean {
             var i = 0

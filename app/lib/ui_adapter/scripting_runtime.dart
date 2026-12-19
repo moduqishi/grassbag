@@ -3656,8 +3656,8 @@ class ScriptingEngine extends ChangeNotifier {
     });
 
     env.define('Number', <String, Object?>{
-      '__call__': ScriptingHostFunction.sync((a) => _toNum(a.firstOrNull)),
-      '__ctor__': ScriptingHostFunction.sync((a) => _toNum(a.firstOrNull)),
+      '__call__': ScriptingHostFunction.sync((a) => a.isEmpty ? 0 : _jsToNumber(a.first)),
+      '__ctor__': ScriptingHostFunction.sync((a) => a.isEmpty ? 0 : _jsToNumber(a.first)),
       'MAX_SAFE_INTEGER': 9007199254740991,
       'MIN_SAFE_INTEGER': -9007199254740991,
       'MAX_VALUE': double.maxFinite,
@@ -3732,10 +3732,10 @@ class ScriptingEngine extends ChangeNotifier {
     env.define('parseInt', ScriptingHostFunction.sync((a) => _jsParseInt(a.firstOrNull, a.length > 1 ? a[1] : null)));
     env.define('parseFloat', ScriptingHostFunction.sync((a) => _jsParseFloat(a.firstOrNull)));
     env.define('isNaN', ScriptingHostFunction.sync((a) {
-      final v = _toNum(a.firstOrNull);
+      final v = _jsToNumber(a.firstOrNull);
       return v is double && v.isNaN;
     }));
-    env.define('isFinite', ScriptingHostFunction.sync((a) => _toNum(a.firstOrNull).isFinite));
+    env.define('isFinite', ScriptingHostFunction.sync((a) => _jsToNumber(a.firstOrNull).isFinite));
     env.define('encodeURIComponent', ScriptingHostFunction.sync(
       (a) => Uri.encodeComponent(a.firstOrNull?.toString() ?? ''),
     ));
@@ -9092,36 +9092,51 @@ class ScriptingEngine extends ChangeNotifier {
       return;
     }
     if (stmt is ScTryStmt) {
+      var abortedByResourceLimit = false;
       try {
         _execBlockSync(stmt.block, _JsEnv(env));
       } on ScriptingJsException catch (err) {
         if (stmt.catchBlock != null) {
           final cEnv = _JsEnv(env);
-          if (stmt.catchPattern != null) {
-            _bindPatternSync(stmt.catchPattern!, err.value, cEnv, isConst: false);
-          } else if (stmt.catchParam != null) {
-            cEnv.define(stmt.catchParam!, err.value);
+          try {
+            if (stmt.catchPattern != null) {
+              _bindPatternSync(stmt.catchPattern!, err.value, cEnv, isConst: false);
+            } else if (stmt.catchParam != null) {
+              cEnv.define(stmt.catchParam!, err.value);
+            }
+            _execBlockSync(stmt.catchBlock!, cEnv);
+          } on _ScriptingResourceLimitError {
+            abortedByResourceLimit = true;
+            rethrow;
           }
-          _execBlockSync(stmt.catchBlock!, cEnv);
         } else {
           rethrow;
         }
       } catch (err) {
+        if (err is _ScriptingResourceLimitError) {
+          abortedByResourceLimit = true;
+          rethrow;
+        }
         if (err is _ReturnSignal || err is _BreakSignal || err is _ContinueSignal) rethrow;
         if (stmt.catchBlock != null) {
           final cEnv = _JsEnv(env);
           final errObj = <String, Object?>{'message': err.toString()};
-          if (stmt.catchPattern != null) {
-            _bindPatternSync(stmt.catchPattern!, errObj, cEnv, isConst: false);
-          } else if (stmt.catchParam != null) {
-            cEnv.define(stmt.catchParam!, errObj);
+          try {
+            if (stmt.catchPattern != null) {
+              _bindPatternSync(stmt.catchPattern!, errObj, cEnv, isConst: false);
+            } else if (stmt.catchParam != null) {
+              cEnv.define(stmt.catchParam!, errObj);
+            }
+            _execBlockSync(stmt.catchBlock!, cEnv);
+          } on _ScriptingResourceLimitError {
+            abortedByResourceLimit = true;
+            rethrow;
           }
-          _execBlockSync(stmt.catchBlock!, cEnv);
         } else {
           rethrow;
         }
       } finally {
-        if (stmt.finallyBlock != null) {
+        if (!abortedByResourceLimit && stmt.finallyBlock != null) {
           _execBlockSync(stmt.finallyBlock!, _JsEnv(env));
         }
       }
@@ -9808,36 +9823,51 @@ class ScriptingEngine extends ChangeNotifier {
       return;
     }
     if (stmt is ScTryStmt) {
+      var abortedByResourceLimit = false;
       try {
         await _execBlockAsync(stmt.block, _JsEnv(env));
       } on ScriptingJsException catch (err) {
         if (stmt.catchBlock != null) {
           final cEnv = _JsEnv(env);
-          if (stmt.catchPattern != null) {
-            await _bindPatternAsync(stmt.catchPattern!, err.value, cEnv, isConst: false);
-          } else if (stmt.catchParam != null) {
-            cEnv.define(stmt.catchParam!, err.value);
+          try {
+            if (stmt.catchPattern != null) {
+              await _bindPatternAsync(stmt.catchPattern!, err.value, cEnv, isConst: false);
+            } else if (stmt.catchParam != null) {
+              cEnv.define(stmt.catchParam!, err.value);
+            }
+            await _execBlockAsync(stmt.catchBlock!, cEnv);
+          } on _ScriptingResourceLimitError {
+            abortedByResourceLimit = true;
+            rethrow;
           }
-          await _execBlockAsync(stmt.catchBlock!, cEnv);
         } else {
           rethrow;
         }
       } catch (err) {
+        if (err is _ScriptingResourceLimitError) {
+          abortedByResourceLimit = true;
+          rethrow;
+        }
         if (err is _ReturnSignal || err is _BreakSignal || err is _ContinueSignal) rethrow;
         if (stmt.catchBlock != null) {
           final cEnv = _JsEnv(env);
           final errObj = <String, Object?>{'message': err.toString()};
-          if (stmt.catchPattern != null) {
-            await _bindPatternAsync(stmt.catchPattern!, errObj, cEnv, isConst: false);
-          } else if (stmt.catchParam != null) {
-            cEnv.define(stmt.catchParam!, errObj);
+          try {
+            if (stmt.catchPattern != null) {
+              await _bindPatternAsync(stmt.catchPattern!, errObj, cEnv, isConst: false);
+            } else if (stmt.catchParam != null) {
+              cEnv.define(stmt.catchParam!, errObj);
+            }
+            await _execBlockAsync(stmt.catchBlock!, cEnv);
+          } on _ScriptingResourceLimitError {
+            abortedByResourceLimit = true;
+            rethrow;
           }
-          await _execBlockAsync(stmt.catchBlock!, cEnv);
         } else {
           rethrow;
         }
       } finally {
-        if (stmt.finallyBlock != null) {
+        if (!abortedByResourceLimit && stmt.finallyBlock != null) {
           await _execBlockAsync(stmt.finallyBlock!, _JsEnv(env));
         }
       }
@@ -11287,9 +11317,23 @@ class ScriptingEngine extends ChangeNotifier {
               'message': 'String.prototype.matchAll called with a non-global RegExp argument',
             });
           }
-          final re = arg is _ScRegExp
-              ? arg.regex
-              : (arg is RegExp ? arg : RegExp(arg?.toString() ?? ''));
+          final RegExp re;
+          if (arg is _ScRegExp) {
+            re = arg.regex;
+          } else if (arg is RegExp) {
+            re = arg;
+          } else {
+            final pattern = arg == null ? '' : _toJsString(arg);
+            try {
+              re = RegExp(pattern);
+            } on FormatException catch (e) {
+              throw _JsThrown(<String, Object?>{
+                '__gb_error__': true,
+                'name': 'SyntaxError',
+                'message': 'Invalid regular expression: ${e.message}',
+              });
+            }
+          }
           return [
             for (final m in re.allMatches(s)) _ScRegExpMatch.fromDartMatch(m, s),
           ];
@@ -11299,25 +11343,155 @@ class ScriptingEngine extends ChangeNotifier {
     }
   }
 
+  static Never _throwJsRangeError(String message) {
+    throw _JsThrown(<String, Object?>{
+      '__gb_error__': true,
+      'name': 'RangeError',
+      'message': message,
+    });
+  }
+
+  static String _numToBase10String(num n) {
+    if (n.isNaN) return 'NaN';
+    if (n == double.infinity) return 'Infinity';
+    if (n == double.negativeInfinity) return '-Infinity';
+    if (n == 0) return '0';
+    if (n is double && n == n.truncateToDouble() && n.abs() <= 9007199254740991.0) {
+      return n.toInt().toString();
+    }
+    return n.toString();
+  }
+
+  static String _doubleToRadixString(double value, int radix) {
+    if (value == 0) return '0';
+    final negative = value < 0;
+    final absVal = value.abs();
+    final intPart = absVal.truncateToDouble();
+    var frac = absVal - intPart;
+    final String intStr;
+    if (intPart <= 9007199254740991.0) {
+      intStr = intPart.toInt().toRadixString(radix);
+    } else {
+      intStr = BigInt.from(intPart).toRadixString(radix);
+    }
+    if (frac == 0) {
+      return negative ? '-$intStr' : intStr;
+    }
+    const digits = '0123456789abcdefghijklmnopqrstuvwxyz';
+    final sb = StringBuffer(negative ? '-$intStr.' : '$intStr.');
+    for (var i = 0; i < 52 && frac > 0; i++) {
+      frac *= radix;
+      final d = frac.floor();
+      sb.write(digits[d]);
+      frac -= d;
+    }
+    return sb.toString();
+  }
+
   ScriptingHostFunction? _numberMethod(num n, String name) {
     switch (name) {
       case 'toFixed':
-        return ScriptingHostFunction.sync(
-          (a) => n.toStringAsFixed(_toNum(a.firstOrNull).toInt().clamp(0, 12)),
-        );
+        return ScriptingHostFunction.sync((a) {
+          final int digits;
+          if (a.isEmpty || a.first == null) {
+            digits = 0;
+          } else {
+            final raw = _jsToNumber(a.first);
+            if (raw.isNaN) {
+              digits = 0;
+            } else if (!raw.isFinite) {
+              _throwJsRangeError('toFixed() digits argument must be between 0 and 100');
+            } else {
+              final trunc = raw.truncateToDouble();
+              if (trunc < 0 || trunc > 100) {
+                _throwJsRangeError('toFixed() digits argument must be between 0 and 100');
+              }
+              digits = trunc.toInt();
+            }
+          }
+          if (!n.isFinite) return _numToBase10String(n);
+          final normalized = n == 0 ? 0 : n;
+          if (digits <= 20) return normalized.toStringAsFixed(digits);
+          return '${normalized.toStringAsFixed(20)}${'0' * (digits - 20)}';
+        });
       case 'toString':
         return ScriptingHostFunction.sync((a) {
-          if (a.isNotEmpty && n is int) {
-            return n.toRadixString(_toNum(a.first).toInt().clamp(2, 36));
+          if (a.isEmpty || a.first == null) {
+            return _numToBase10String(n);
           }
-          return n.toString();
+          final raw = _jsToNumber(a.first);
+          if (raw.isNaN || !raw.isFinite) {
+            _throwJsRangeError('toString() radix argument must be between 2 and 36');
+          }
+          final trunc = raw.truncateToDouble();
+          if (trunc < 2 || trunc > 36) {
+            _throwJsRangeError('toString() radix argument must be between 2 and 36');
+          }
+          final radix = trunc.toInt();
+          if (!n.isFinite) return _numToBase10String(n);
+          if (radix == 10) return _numToBase10String(n);
+          if (n == 0) return '0';
+          if (n is int) return n.toRadixString(radix);
+          return _doubleToRadixString(n.toDouble(), radix);
         });
       case 'toPrecision':
-        return ScriptingHostFunction.sync(
-          (a) => a.isEmpty ? n.toString() : n.toStringAsPrecision(_toNum(a.first).toInt().clamp(1, 21)),
-        );
+        return ScriptingHostFunction.sync((a) {
+          if (a.isEmpty || a.first == null) {
+            return _numToBase10String(n);
+          }
+          final raw = _jsToNumber(a.first);
+          if (!n.isFinite) return _numToBase10String(n);
+          if (raw.isNaN || !raw.isFinite) {
+            _throwJsRangeError('toPrecision() argument must be between 1 and 100');
+          }
+          final trunc = raw.truncateToDouble();
+          if (trunc < 1 || trunc > 100) {
+            _throwJsRangeError('toPrecision() argument must be between 1 and 100');
+          }
+          final precision = trunc.toInt();
+          final normalized = n == 0 ? 0 : n;
+          if (precision <= 21) return normalized.toStringAsPrecision(precision);
+          final base = normalized.toStringAsPrecision(21);
+          final expIdx = base.indexOf('e');
+          final pad = '0' * (precision - 21);
+          if (expIdx >= 0) {
+            final mantissa = base.substring(0, expIdx);
+            final exp = base.substring(expIdx);
+            return '${mantissa.contains('.') ? mantissa : '$mantissa.'}$pad$exp';
+          }
+          return '${base.contains('.') ? base : '$base.'}$pad';
+        });
+      case 'toExponential':
+        return ScriptingHostFunction.sync((a) {
+          if (a.isEmpty || a.first == null) {
+            if (!n.isFinite) return _numToBase10String(n);
+            final normalized = n == 0 ? 0 : n;
+            return normalized.toStringAsExponential();
+          }
+          final raw = _jsToNumber(a.first);
+          if (!n.isFinite) return _numToBase10String(n);
+          final int digits;
+          if (raw.isNaN) {
+            digits = 0;
+          } else if (!raw.isFinite) {
+            _throwJsRangeError('toExponential() argument must be between 0 and 100');
+          } else {
+            final trunc = raw.truncateToDouble();
+            if (trunc < 0 || trunc > 100) {
+              _throwJsRangeError('toExponential() argument must be between 0 and 100');
+            }
+            digits = trunc.toInt();
+          }
+          final normalized = n == 0 ? 0 : n;
+          if (digits <= 20) return normalized.toStringAsExponential(digits);
+          final base = normalized.toStringAsExponential(20);
+          final expIdx = base.indexOf('e');
+          return '${base.substring(0, expIdx)}${'0' * (digits - 20)}${base.substring(expIdx)}';
+        });
+      case 'valueOf':
+        return ScriptingHostFunction.sync((_) => n);
       case 'toLocaleString':
-        return ScriptingHostFunction.sync((_) => n.toString());
+        return ScriptingHostFunction.sync((_) => _numToBase10String(n));
       default:
         return null;
     }
@@ -11594,6 +11768,12 @@ class ScriptingEngine extends ChangeNotifier {
 
   static double _jsParseFloat(Object? raw) {
     final s = raw?.toString().trimLeft() ?? '';
+    if (s.startsWith('Infinity') || s.startsWith('+Infinity')) {
+      return double.infinity;
+    }
+    if (s.startsWith('-Infinity')) {
+      return double.negativeInfinity;
+    }
     final m = RegExp(r'^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?').firstMatch(s);
     if (m == null) return double.nan;
     return double.tryParse(m.group(0)!) ?? double.nan;
@@ -11613,6 +11793,49 @@ class ScriptingEngine extends ChangeNotifier {
       return v['__call__'] as ScriptingCallable;
     }
     return null;
+  }
+
+  static num _jsToNumber(Object? v) {
+    if (v == null) return double.nan;
+    if (v is num) return v;
+    if (v is bool) return v ? 1 : 0;
+    final String raw;
+    if (v is String) {
+      raw = v;
+    } else if (v is List) {
+      raw = v.map((e) => e == null ? '' : _toJsString(e)).join(',');
+    } else {
+      return double.nan;
+    }
+    final s = raw.trim();
+    if (s.isEmpty) return 0;
+    if (s == 'Infinity' || s == '+Infinity') return double.infinity;
+    if (s == '-Infinity') return double.negativeInfinity;
+    if (s.length > 2 && s[0] == '0') {
+      final prefix = s[1];
+      if (prefix == 'x' || prefix == 'X') {
+        final digits = s.substring(2);
+        if (!RegExp(r'^[0-9a-fA-F]+$').hasMatch(digits)) return double.nan;
+        return int.tryParse(digits, radix: 16) ?? BigInt.parse(digits, radix: 16).toDouble();
+      }
+      if (prefix == 'b' || prefix == 'B') {
+        final digits = s.substring(2);
+        if (!RegExp(r'^[01]+$').hasMatch(digits)) return double.nan;
+        return int.tryParse(digits, radix: 2) ?? BigInt.parse(digits, radix: 2).toDouble();
+      }
+      if (prefix == 'o' || prefix == 'O') {
+        final digits = s.substring(2);
+        if (!RegExp(r'^[0-7]+$').hasMatch(digits)) return double.nan;
+        return int.tryParse(digits, radix: 8) ?? BigInt.parse(digits, radix: 8).toDouble();
+      }
+    }
+    if (RegExp(r'^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$').hasMatch(s)) {
+      final parsed = num.tryParse(s);
+      if (parsed != null) {
+        return (parsed == 0 && s.startsWith('-')) ? -0.0 : parsed;
+      }
+    }
+    return double.nan;
   }
 
   static num _toNum(Object? v) {

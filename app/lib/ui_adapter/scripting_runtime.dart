@@ -3523,7 +3523,9 @@ class ScriptingEngine extends ChangeNotifier {
         if (val is Future) return ScriptingPromise(val.then<Object?>((v) => v));
         return ScriptingPromise(Future<Object?>.value(val));
       }),
-      'reject': ScriptingHostFunction.async((a) async => throw _JsThrown(a.firstOrNull ?? 'Rejected')),
+      'reject': ScriptingHostFunction.sync(
+        (a) => ScriptingPromise(Future<Object?>.error(_JsThrown(a.isEmpty ? null : a.first))),
+      ),
       'withResolvers': ScriptingHostFunction.sync((_) {
         final completer = Completer<Object?>();
         final resolveFn = ScriptingHostFunction.sync((rArgs) {
@@ -3595,7 +3597,7 @@ class ScriptingEngine extends ChangeNotifier {
               }
             },
             onError: (Object err, StackTrace st) {
-              final reason = err is ScriptingJsException ? err.value : err.toString();
+              final reason = _unwrapJsError(err);
               results[idx] = <String, Object?>{'status': 'rejected', 'reason': reason};
               remaining--;
               if (remaining == 0 && !completer.isCompleted) {
@@ -3643,7 +3645,7 @@ class ScriptingEngine extends ChangeNotifier {
               }
             },
             onError: (Object err, StackTrace st) {
-              errors[idx] = err is ScriptingJsException ? err.value : err.toString();
+              errors[idx] = _unwrapJsError(err);
               remaining--;
               if (remaining == 0 && !completer.isCompleted) {
                 completer.completeError(_JsThrown(makeAggregateError(errors)));
@@ -5107,7 +5109,11 @@ class ScriptingEngine extends ChangeNotifier {
               final first = a.firstOrNull;
               final enc = a.length > 1 ? (a[1]?.toString().toLowerCase() ?? 'utf8') : 'utf8';
               if (first is String) {
-                if (enc == 'base64') return _createUint8Array(base64Decode(first));
+                if (enc == 'base64' || enc == 'base64url') {
+                  return _createUint8Array(
+                    _decodeBase64Bytes(first, isUrl: enc == 'base64url'),
+                  );
+                }
                 if (enc == 'hex') {
                   final out = <int>[];
                   for (var i = 0; i + 1 < first.length; i += 2) {
@@ -9289,7 +9295,7 @@ class ScriptingEngine extends ChangeNotifier {
     _tickStep();
     if (expr is ScLiteralExpr) return expr.value;
     if (expr is ScRegexLiteralExpr) {
-      return _ScRegExp(expr.pattern, expr.flags);
+      return _createScRegExp(<Object?>[expr.pattern, expr.flags], isConstructor: true);
     }
     if (expr is ScIdentExpr) return env.get(expr.name);
     if (expr is ScTemplateLiteralExpr) {
@@ -11313,10 +11319,7 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'search':
         return ScriptingHostFunction.sync((a) {
-          final arg = a.firstOrNull;
-          final re = arg is _ScRegExp
-              ? arg.regex
-              : (arg is RegExp ? arg : RegExp(arg?.toString() ?? ''));
+          final re = _coerceToDartRegExp(a.firstOrNull);
           final m = re.firstMatch(s);
           return m?.start ?? -1;
         });
@@ -11324,12 +11327,11 @@ class ScriptingEngine extends ChangeNotifier {
         return ScriptingHostFunction.sync((a) {
           final arg = a.firstOrNull;
           if (arg is _ScRegExp && arg.global) {
+            arg.lastIndex = 0;
             final all = arg.regex.allMatches(s).map((m) => m.group(0)).toList();
             return all.isEmpty ? null : all;
           }
-          final re = arg is _ScRegExp
-              ? arg.regex
-              : (arg is RegExp ? arg : RegExp(arg?.toString() ?? ''));
+          final re = _coerceToDartRegExp(arg);
           final m = re.firstMatch(s);
           if (m == null) return null;
           return _ScRegExpMatch.fromDartMatch(m, s);
@@ -11977,6 +11979,66 @@ class ScriptingEngine extends ChangeNotifier {
       return true;
     }
     return false;
+  }
+
+  static Object? _unwrapJsError(Object err) {
+    if (err is _JsThrown) return err.value;
+    if (err is ScriptingJsException) return err.value;
+    return err.toString();
+  }
+
+  static RegExp _coerceToDartRegExp(Object? arg) {
+    if (arg is _ScRegExp) return arg.regex;
+    if (arg is RegExp) return arg;
+    final pattern = arg == null ? '' : _toJsString(arg);
+    try {
+      return RegExp(pattern);
+    } on FormatException catch (e) {
+      throw _JsThrown(<String, Object?>{
+        '__gb_error__': true,
+        'name': 'SyntaxError',
+        'message': 'Invalid regular expression: ${e.message}',
+      });
+    }
+  }
+
+  static List<int> _decodeBase64Bytes(String raw, {required bool isUrl}) {
+    final encoding = isUrl ? 'base64url' : 'base64';
+    var cleaned = raw.replaceAll(RegExp(r'\s+'), '');
+    if (cleaned.isEmpty) return const <int>[];
+    cleaned = cleaned.replaceAll('-', '+').replaceAll('_', '/');
+    if (!RegExp(r'^[A-Za-z0-9+/]*={0,2}$').hasMatch(cleaned)) {
+      throw _JsThrown(<String, Object?>{
+        '__gb_error__': true,
+        'name': 'TypeError',
+        'message': 'Invalid $encoding string',
+      });
+    }
+    var body = cleaned;
+    while (body.endsWith('=')) {
+      body = body.substring(0, body.length - 1);
+    }
+    if (body.isEmpty || body.length % 4 == 1) {
+      throw _JsThrown(<String, Object?>{
+        '__gb_error__': true,
+        'name': 'TypeError',
+        'message': 'Invalid $encoding string',
+      });
+    }
+    final padded = switch (body.length % 4) {
+      2 => '$body==',
+      3 => '$body=',
+      _ => body,
+    };
+    try {
+      return base64Decode(padded);
+    } on FormatException catch (e) {
+      throw _JsThrown(<String, Object?>{
+        '__gb_error__': true,
+        'name': 'TypeError',
+        'message': 'Invalid $encoding string: ${e.message}',
+      });
+    }
   }
 
   static _ScRegExp _createScRegExp(List<Object?> args, {required bool isConstructor}) {

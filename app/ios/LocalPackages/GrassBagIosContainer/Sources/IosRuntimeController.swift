@@ -2150,6 +2150,63 @@ public final class IosRuntimeController {
     return false
   }
 
+  private final class LoopbackNoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+      _ session: URLSession,
+      task: URLSessionTask,
+      willPerformHTTPRedirection response: HTTPURLResponse,
+      newRequest request: URLRequest,
+      completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+      completionHandler(nil)
+    }
+  }
+
+  private final class OneShotResultBox<Value> {
+    private let lock = NSLock()
+    private let sem = DispatchSemaphore(value: 0)
+    private var settled = false
+    private var value: Value
+
+    init(defaultValue: Value) {
+      self.value = defaultValue
+    }
+
+    @discardableResult
+    func resolve(_ newValue: Value) -> Bool {
+      lock.lock()
+      if settled {
+        lock.unlock()
+        return false
+      }
+      settled = true
+      value = newValue
+      lock.unlock()
+      sem.signal()
+      return true
+    }
+
+    func wait(timeout: DispatchTime, onTimeout: () -> Void) -> (value: Value, timedOut: Bool) {
+      if sem.wait(timeout: timeout) == .success {
+        lock.lock()
+        let result = value
+        lock.unlock()
+        return (result, false)
+      }
+      lock.lock()
+      if settled {
+        let result = value
+        lock.unlock()
+        return (result, false)
+      }
+      settled = true
+      let fallback = value
+      lock.unlock()
+      onTimeout()
+      return (fallback, true)
+    }
+  }
+
   private func callSupervisor(method: String, path: String, body: [String: Any]?, timeoutSec: TimeInterval) -> [String: Any]? {
     let supPort = currentSupervisorPort()
     guard supPort > 0, let url = URL(string: "http://127.0.0.1:\(supPort)\(path)") else {
@@ -2164,19 +2221,32 @@ public final class IosRuntimeController {
     }
     let cfg = URLSessionConfiguration.ephemeral
     cfg.timeoutIntervalForRequest = timeoutSec
-    let session = URLSession(configuration: cfg)
-    defer { session.finishTasksAndInvalidate() }
+    cfg.timeoutIntervalForResource = timeoutSec + 0.5
+    cfg.connectionProxyDictionary = [:]
+    let delegate = LoopbackNoRedirectDelegate()
+    let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
 
-    let sem = DispatchSemaphore(value: 0)
-    var out: [String: Any]?
-    session.dataTask(with: req) { data, _, _ in
-      if let data, let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-        out = obj
+    let box = OneShotResultBox<[String: Any]?>(defaultValue: nil)
+    let task = session.dataTask(with: req) { data, resp, _ in
+      var parsed: [String: Any]?
+      if let http = resp as? HTTPURLResponse,
+         !(300...399).contains(http.statusCode),
+         let data,
+         let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+        parsed = obj
       }
-      sem.signal()
-    }.resume()
-    _ = sem.wait(timeout: .now() + timeoutSec + 0.5)
-    return out
+      _ = box.resolve(parsed)
+    }
+    task.resume()
+
+    let outcome = box.wait(timeout: .now() + timeoutSec + 0.5) {
+      task.cancel()
+      session.invalidateAndCancel()
+    }
+    if !outcome.timedOut {
+      session.finishTasksAndInvalidate()
+    }
+    return outcome.value
   }
 
   private func probeGbridgeCapabilitiesInfo(baseUrl: String, token: String) -> (ok: Bool, dshVersion: String?) {
@@ -2187,13 +2257,15 @@ public final class IosRuntimeController {
     }
     let cfg = URLSessionConfiguration.ephemeral
     cfg.timeoutIntervalForRequest = 1.6
-    let session = URLSession(configuration: cfg)
-    defer { session.finishTasksAndInvalidate() }
+    cfg.timeoutIntervalForResource = 1.8
+    cfg.connectionProxyDictionary = [:]
+    let delegate = LoopbackNoRedirectDelegate()
+    let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
 
-    let sem = DispatchSemaphore(value: 0)
-    var ok = false
-    var detectedVersion: String?
-    session.dataTask(with: req) { data, resp, _ in
+    let box = OneShotResultBox<(ok: Bool, dshVersion: String?)>(defaultValue: (false, nil))
+    let task = session.dataTask(with: req) { data, resp, _ in
+      var ok = false
+      var detectedVersion: String?
       if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
         ok = true
         if let data,
@@ -2205,10 +2277,18 @@ public final class IosRuntimeController {
           }
         }
       }
-      sem.signal()
-    }.resume()
-    _ = sem.wait(timeout: .now() + 1.8)
-    return (ok, detectedVersion)
+      _ = box.resolve((ok, detectedVersion))
+    }
+    task.resume()
+
+    let outcome = box.wait(timeout: .now() + 1.8) {
+      task.cancel()
+      session.invalidateAndCancel()
+    }
+    if !outcome.timedOut {
+      session.finishTasksAndInvalidate()
+    }
+    return outcome.value
   }
 
   private func probeGbridgeCapabilities(baseUrl: String, token: String) -> Bool {

@@ -2559,6 +2559,18 @@ final class GrassBagIosBridge: NSObject,
     task.resume()
   }
 
+  private final class LanProbeNoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+      _ session: URLSession,
+      task: URLSessionTask,
+      willPerformHTTPRedirection response: HTTPURLResponse,
+      newRequest request: URLRequest,
+      completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+      completionHandler(nil)
+    }
+  }
+
   private func scanLanHosts(port: Int, result: @escaping FlutterResult) {
     let token = LanScanCancelToken()
     lanScanLock.lock()
@@ -2572,7 +2584,10 @@ final class GrassBagIosBridge: NSObject,
     cfg.timeoutIntervalForRequest = 0.55
     cfg.timeoutIntervalForResource = 0.65
     cfg.httpMaximumConnectionsPerHost = 4
-    let session = URLSession(configuration: cfg)
+    cfg.connectionProxyDictionary = [:]
+    let noRedirectDelegate = LanProbeNoRedirectDelegate()
+    let session = URLSession(configuration: cfg, delegate: noRedirectDelegate, delegateQueue: nil)
+    token.addCancelHandler { session.invalidateAndCancel() }
 
     let overallBudget = DispatchWorkItem { [weak token] in
       token?.cancel()
@@ -2630,7 +2645,11 @@ final class GrassBagIosBridge: NSObject,
             self.activeLanScanToken = nil
           }
           self.lanScanLock.unlock()
-          session.finishTasksAndInvalidate()
+          if token.isCancelled {
+            session.invalidateAndCancel()
+          } else {
+            session.finishTasksAndInvalidate()
+          }
           discovered.sort { (($0["latencyMs"] as? Int) ?? 999) < (($1["latencyMs"] as? Int) ?? 999) }
           DispatchQueue.main.async { result(discovered) }
         }

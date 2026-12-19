@@ -333,7 +333,7 @@ class _ScRegExp {
       lastIndex = 0;
       return null;
     }
-    lastIndex = m.end == m.start ? m.end + 1 : m.end;
+    lastIndex = m.end;
     return m;
   }
 
@@ -2991,16 +2991,67 @@ class ScriptingEngine extends ChangeNotifier {
 
     env.define('JSON', <String, Object?>{
       'parse': ScriptingHostFunction.sync((args) {
-        if (args.isEmpty) return null;
-        return jsonDecode(args.first.toString());
+        if (args.isEmpty) {
+          throw _JsThrown(<String, Object?>{
+            '__gb_error__': true,
+            'name': 'SyntaxError',
+            'message': 'Unexpected end of JSON input',
+          });
+        }
+        final rawText = args.first == null ? 'null' : _toJsString(args.first);
+        Object? parsed;
+        try {
+          parsed = jsonDecode(rawText);
+        } on FormatException catch (e) {
+          throw _JsThrown(<String, Object?>{
+            '__gb_error__': true,
+            'name': 'SyntaxError',
+            'message': 'Unexpected JSON syntax: ${e.message}',
+          });
+        }
+        final reviver = args.length >= 2 ? _asCallable(args[1]) : null;
+        if (reviver != null) {
+          final root = <String, Object?>{'': parsed};
+          return _reviveJson(root, '', reviver);
+        }
+        return parsed;
       }),
       'stringify': ScriptingHostFunction.sync((args) {
-        if (args.isEmpty) return '';
-        final space = args.length >= 3 ? args[2] : null;
-        final enc = space is num && space.toInt() > 0
-            ? JsonEncoder.withIndent(' ' * space.toInt().clamp(1, 8))
-            : const JsonEncoder();
-        return enc.convert(_toJsonSafe(args.first));
+        if (args.isEmpty) return null;
+        final value = args.first;
+        final replacerArg = args.length >= 2 ? args[1] : null;
+        final replacerFn = _asCallable(replacerArg);
+        final List<String>? whitelist = replacerFn == null && replacerArg is List
+            ? <String>{
+                for (final item in replacerArg)
+                  if (item is String || item is num) _toJsString(item),
+              }.toList()
+            : null;
+        final spaceArg = args.length >= 3 ? args[2] : null;
+        String? indent;
+        if (spaceArg is num) {
+          if (!spaceArg.isNaN && spaceArg > 0) {
+            final count = spaceArg.isInfinite ? 10 : spaceArg.truncate().clamp(0, 10);
+            if (count > 0) indent = ' ' * count;
+          }
+        } else if (spaceArg is String && spaceArg.isNotEmpty) {
+          indent = spaceArg.length > 10 ? spaceArg.substring(0, 10) : spaceArg;
+        }
+        final enc = indent != null ? JsonEncoder.withIndent(indent) : const JsonEncoder();
+        if (replacerFn != null || whitelist != null) {
+          final holder = <String, Object?>{'': value};
+          final prepared = _prepareJsonValue(
+            holder,
+            '',
+            value,
+            replacerFn: replacerFn,
+            whitelist: whitelist,
+          );
+          if (identical(prepared, _jsonOmitSentinel)) return null;
+          return enc.convert(prepared);
+        }
+        if (_isJsFunction(value)) return null;
+        return enc.convert(_toJsonSafe(value));
       }),
     });
 
@@ -3014,10 +3065,10 @@ class ScriptingEngine extends ChangeNotifier {
       'SQRT2': math.sqrt2,
       'SQRT1_2': math.sqrt1_2,
       'abs': ScriptingHostFunction.sync((a) => _toNum(a.firstOrNull).abs()),
-      'floor': ScriptingHostFunction.sync((a) => _toNum(a.firstOrNull).floor()),
-      'ceil': ScriptingHostFunction.sync((a) => _toNum(a.firstOrNull).ceil()),
-      'round': ScriptingHostFunction.sync((a) => _toNum(a.firstOrNull).round()),
-      'trunc': ScriptingHostFunction.sync((a) => _toNum(a.firstOrNull).truncate()),
+      'floor': ScriptingHostFunction.sync((a) => _jsMathFloor(_toNum(a.firstOrNull))),
+      'ceil': ScriptingHostFunction.sync((a) => _jsMathCeil(_toNum(a.firstOrNull))),
+      'round': ScriptingHostFunction.sync((a) => _jsMathRound(_toNum(a.firstOrNull))),
+      'trunc': ScriptingHostFunction.sync((a) => _jsMathTrunc(_toNum(a.firstOrNull))),
       'sqrt': ScriptingHostFunction.sync((a) => math.sqrt(_toNum(a.firstOrNull))),
       'cbrt': ScriptingHostFunction.sync((a) {
         final v = _toNum(a.firstOrNull).toDouble();
@@ -3026,12 +3077,30 @@ class ScriptingEngine extends ChangeNotifier {
       'pow': ScriptingHostFunction.sync(
         (a) => math.pow(_toNum(a.firstOrNull), _toNum(a.length > 1 ? a[1] : 1)),
       ),
-      'min': ScriptingHostFunction.sync(
-        (a) => a.isEmpty ? double.infinity : a.map(_toNum).reduce((x, y) => x < y ? x : y),
-      ),
-      'max': ScriptingHostFunction.sync(
-        (a) => a.isEmpty ? double.negativeInfinity : a.map(_toNum).reduce((x, y) => x > y ? x : y),
-      ),
+      'min': ScriptingHostFunction.sync((a) {
+        if (a.isEmpty) return double.infinity;
+        num best = double.infinity;
+        for (final raw in a) {
+          final v = _toNum(raw);
+          if (v.isNaN) return double.nan;
+          if (v < best || (v == 0 && best == 0 && v.isNegative)) {
+            best = v;
+          }
+        }
+        return best;
+      }),
+      'max': ScriptingHostFunction.sync((a) {
+        if (a.isEmpty) return double.negativeInfinity;
+        num best = double.negativeInfinity;
+        for (final raw in a) {
+          final v = _toNum(raw);
+          if (v.isNaN) return double.nan;
+          if (v > best || (v == 0 && best == 0 && !v.isNegative && best.isNegative)) {
+            best = v;
+          }
+        }
+        return best;
+      }),
       'sin': ScriptingHostFunction.sync((a) => math.sin(_toNum(a.firstOrNull))),
       'cos': ScriptingHostFunction.sync((a) => math.cos(_toNum(a.firstOrNull))),
       'tan': ScriptingHostFunction.sync((a) => math.tan(_toNum(a.firstOrNull))),
@@ -3149,8 +3218,39 @@ class ScriptingEngine extends ChangeNotifier {
       'is': ScriptingHostFunction.sync((a) {
         final x = a.isNotEmpty ? a[0] : null;
         final y = a.length > 1 ? a[1] : null;
-        if (x is num && y is num && x.isNaN && y.isNaN) return true;
+        if (x is num && y is num) {
+          if (x.isNaN && y.isNaN) return true;
+          if (x == 0 && y == 0) return x.isNegative == y.isNegative;
+          return x == y;
+        }
         return _strictEq(x, y);
+      }),
+      'groupBy': ScriptingHostFunction.sync((a) {
+        final src = a.isNotEmpty ? a[0] : null;
+        final items = _extractIterable(src) ?? (src is String ? src.split('') : null);
+        if (items == null) {
+          throw _JsThrown(<String, Object?>{
+            '__gb_error__': true,
+            'name': 'TypeError',
+            'message': 'Object.groupBy requires an iterable first argument',
+          });
+        }
+        final cb = a.length > 1 ? _asCallable(a[1]) : null;
+        if (cb == null) {
+          throw _JsThrown(<String, Object?>{
+            '__gb_error__': true,
+            'name': 'TypeError',
+            'message': 'Object.groupBy callback must be a function',
+          });
+        }
+        final out = <String, Object?>{};
+        for (var i = 0; i < items.length; i++) {
+          final item = items[i];
+          final rawKey = cb.callSync([item, i]);
+          final key = rawKey == null ? 'undefined' : _toJsString(rawKey);
+          (out.putIfAbsent(key, () => <Object?>[]) as List<Object?>).add(item);
+        }
+        return out;
       }),
       'getOwnPropertyNames': ScriptingHostFunction.sync(
         (a) => a.isNotEmpty ? _ownKeysOf(a.first) : <Object?>[],
@@ -3590,11 +3690,23 @@ class ScriptingEngine extends ChangeNotifier {
       '__call__': ScriptingHostFunction.sync((a) => _toJsString(a.firstOrNull)),
       '__ctor__': ScriptingHostFunction.sync((a) => _toJsString(a.firstOrNull)),
       'fromCharCode': ScriptingHostFunction.sync(
-        (a) => String.fromCharCodes([for (final c in a) _toNum(c).toInt() & 0xFFFF]),
+        (a) => String.fromCharCodes([for (final c in a) _toUint32(_toNum(c)) & 0xFFFF]),
       ),
-      'fromCodePoint': ScriptingHostFunction.sync(
-        (a) => String.fromCharCodes([for (final c in a) _toNum(c).toInt()]),
-      ),
+      'fromCodePoint': ScriptingHostFunction.sync((a) {
+        final codePoints = <int>[];
+        for (final c in a) {
+          final n = _toNum(c);
+          if (!n.isFinite || n != n.truncateToDouble() || n < 0 || n > 0x10FFFF) {
+            throw _JsThrown(<String, Object?>{
+              '__gb_error__': true,
+              'name': 'RangeError',
+              'message': 'Invalid code point $n',
+            });
+          }
+          codePoints.add(n.toInt());
+        }
+        return String.fromCharCodes(codePoints);
+      }),
       'raw': ScriptingHostFunction.sync((a) {
         if (a.isEmpty) return '';
         final first = a[0];
@@ -3722,12 +3834,8 @@ class ScriptingEngine extends ChangeNotifier {
     // TextEncoder, TextDecoder, AbortController, Intl
     env.define('RegExp', <String, Object?>{
       '__gb_builtin_type__': 'RegExp',
-      '__call__': ScriptingHostFunction.sync(
-        (a) => _ScRegExp(a.firstOrNull?.toString() ?? '', a.length > 1 ? (a[1]?.toString() ?? '') : ''),
-      ),
-      '__ctor__': ScriptingHostFunction.sync(
-        (a) => _ScRegExp(a.firstOrNull?.toString() ?? '', a.length > 1 ? (a[1]?.toString() ?? '') : ''),
-      ),
+      '__call__': ScriptingHostFunction.sync((a) => _createScRegExp(a, isConstructor: false)),
+      '__ctor__': ScriptingHostFunction.sync((a) => _createScRegExp(a, isConstructor: true)),
     });
 
     env.define('Map', <String, Object?>{
@@ -11282,11 +11390,13 @@ class ScriptingEngine extends ChangeNotifier {
       case '!':
         return !_isTruthy(v);
       case '-':
-        return -_toNum(v);
+        final n = _toNum(v);
+        if (n == 0) return n.isNegative ? 0.0 : -0.0;
+        return -n;
       case '+':
         return _toNum(v);
       case '~':
-        return ~_toNum(v).toInt();
+        return ~_toInt32(_toNum(v));
       case 'void':
         return null;
       case 'typeof':
@@ -11322,8 +11432,7 @@ class ScriptingEngine extends ChangeNotifier {
       case '*':
         return _toNum(l) * _toNum(r);
       case '/':
-        final rv = _toNum(r);
-        return rv == 0 ? double.nan : _toNum(l) / rv;
+        return _toNum(l) / _toNum(r);
       case '%':
         final rv = _toNum(r);
         return rv == 0 ? double.nan : _toNum(l) % rv;
@@ -11350,17 +11459,17 @@ class ScriptingEngine extends ChangeNotifier {
         if (l is String && r is String) return l.compareTo(r) >= 0;
         return _toNum(l) >= _toNum(r);
       case '|':
-        return _toNum(l).toInt() | _toNum(r).toInt();
+        return _toInt32(_toNum(l)) | _toInt32(_toNum(r));
       case '^':
-        return _toNum(l).toInt() ^ _toNum(r).toInt();
+        return _toInt32(_toNum(l)) ^ _toInt32(_toNum(r));
       case '&':
-        return _toNum(l).toInt() & _toNum(r).toInt();
+        return _toInt32(_toNum(l)) & _toInt32(_toNum(r));
       case '<<':
-        return (_toNum(l).toInt() << (_toNum(r).toInt() & 0x1F)).toSigned(32);
+        return (_toInt32(_toNum(l)) << (_toUint32(_toNum(r)) & 0x1F)).toSigned(32);
       case '>>':
-        return _toNum(l).toInt().toSigned(32) >> (_toNum(r).toInt() & 0x1F);
+        return _toInt32(_toNum(l)) >> (_toUint32(_toNum(r)) & 0x1F);
       case '>>>':
-        return (_toNum(l).toInt() & 0xFFFFFFFF) >>> (_toNum(r).toInt() & 0x1F);
+        return _toUint32(_toNum(l)) >>> (_toUint32(_toNum(r)) & 0x1F);
       case 'in':
         return r is Map && r.containsKey(l?.toString());
       case 'instanceof':
@@ -11459,7 +11568,7 @@ class ScriptingEngine extends ChangeNotifier {
     } else if (s.startsWith('+')) {
       s = s.substring(1);
     }
-    var radix = radixArg != null ? _toNum(radixArg).toInt() : 0;
+    var radix = radixArg != null ? _toInt32(_toNum(radixArg)) : 0;
     if (radix == 0) {
       if (s.startsWith('0x') || s.startsWith('0X')) {
         radix = 16;
@@ -11513,10 +11622,205 @@ class ScriptingEngine extends ChangeNotifier {
     return num.tryParse(v.toString().trim()) ?? 0;
   }
 
-  static int _toInt32(num v) {
+  static int _toUint32(num v) {
     if (v.isNaN || v.isInfinite || v == 0) return 0;
-    final truncated = v.truncate() & 0xFFFFFFFF;
-    return truncated >= 0x80000000 ? truncated - 0x100000000 : truncated;
+    if (v is int) return v & 0xFFFFFFFF;
+    final d = v.truncateToDouble();
+    final mod = d.remainder(4294967296.0).toInt();
+    return mod & 0xFFFFFFFF;
+  }
+
+  static int _toInt32(num v) {
+    final u = _toUint32(v);
+    return u >= 0x80000000 ? u - 0x100000000 : u;
+  }
+
+  static num _jsMathFloor(num v) {
+    if (!v.isFinite || v == 0) return v;
+    if (v is int) return v;
+    if (v.abs() >= 9007199254740992.0) return v;
+    return v.floor();
+  }
+
+  static num _jsMathCeil(num v) {
+    if (!v.isFinite || v == 0) return v;
+    if (v is int) return v;
+    if (v < 0 && v > -1) return -0.0;
+    if (v.abs() >= 9007199254740992.0) return v;
+    return v.ceil();
+  }
+
+  static num _jsMathTrunc(num v) {
+    if (!v.isFinite || v == 0) return v;
+    if (v is int) return v;
+    if (v < 0 && v > -1) return -0.0;
+    if (v.abs() >= 9007199254740992.0) return v;
+    return v.truncate();
+  }
+
+  static num _jsMathRound(num v) {
+    if (!v.isFinite || v == 0) return v;
+    if (v is int) return v;
+    final d = v.toDouble();
+    if (d >= -0.5 && d < 0) return -0.0;
+    if (d > 0 && d < 0.5) return 0;
+    if (d.abs() >= 4503599627370496.0) return d;
+    final f = d.floor();
+    return (d - f) >= 0.5 ? f + 1 : f;
+  }
+
+  static bool _isJsFunction(Object? v) {
+    if (v is ScriptingCallable) return true;
+    if (v is Map && (v['__call__'] is ScriptingCallable || v['__gb_class__'] is _ScClassDef)) {
+      return true;
+    }
+    return false;
+  }
+
+  static _ScRegExp _createScRegExp(List<Object?> args, {required bool isConstructor}) {
+    final patternArg = args.isNotEmpty ? args[0] : null;
+    final hasFlagsArg = args.length > 1 && args[1] != null;
+    if (!isConstructor && patternArg is _ScRegExp && !hasFlagsArg) {
+      return patternArg;
+    }
+    final String pattern;
+    final String flags;
+    if (patternArg is _ScRegExp) {
+      pattern = patternArg.source;
+      flags = hasFlagsArg ? _toJsString(args[1]) : patternArg.flags;
+    } else if (patternArg is RegExp) {
+      pattern = patternArg.pattern;
+      if (hasFlagsArg) {
+        flags = _toJsString(args[1]);
+      } else {
+        final sb = StringBuffer();
+        if (!patternArg.isCaseSensitive) sb.write('i');
+        if (patternArg.isMultiLine) sb.write('m');
+        if (patternArg.isDotAll) sb.write('s');
+        if (patternArg.isUnicode) sb.write('u');
+        flags = sb.toString();
+      }
+    } else {
+      pattern = patternArg == null ? '' : _toJsString(patternArg);
+      flags = hasFlagsArg ? _toJsString(args[1]) : '';
+    }
+    const validFlags = 'dgimsuvy';
+    final seen = <int>{};
+    for (var i = 0; i < flags.length; i++) {
+      final ch = flags[i];
+      if (!validFlags.contains(ch) || !seen.add(flags.codeUnitAt(i))) {
+        throw _JsThrown(<String, Object?>{
+          '__gb_error__': true,
+          'name': 'SyntaxError',
+          'message': 'Invalid flags supplied to RegExp constructor \'$flags\'',
+        });
+      }
+    }
+    try {
+      return _ScRegExp(pattern, flags);
+    } on FormatException catch (e) {
+      throw _JsThrown(<String, Object?>{
+        '__gb_error__': true,
+        'name': 'SyntaxError',
+        'message': 'Invalid regular expression: ${e.message}',
+      });
+    }
+  }
+
+  static final Object _jsonOmitSentinel = Object();
+
+  static Object? _reviveJson(Object holder, String name, ScriptingCallable reviver) {
+    final val = holder is Map ? holder[name] : (holder as List)[int.parse(name)];
+    if (val is List) {
+      for (var i = 0; i < val.length; i++) {
+        val[i] = _reviveJson(val, '$i', reviver);
+      }
+    } else if (val is Map) {
+      final keys = val.keys.map((k) => k.toString()).toList();
+      for (final k in keys) {
+        final oldVal = val[k];
+        final newEl = _reviveJson(val, k, reviver);
+        if (newEl == null) {
+          if (oldVal != null) val.remove(k);
+        } else {
+          val[k] = newEl;
+        }
+      }
+    }
+    return reviver.callSync([name, val], thisObj: holder);
+  }
+
+  static Object? _prepareJsonValue(
+    Object holder,
+    String key,
+    Object? rawVal, {
+    ScriptingCallable? replacerFn,
+    List<String>? whitelist,
+    int depth = 0,
+  }) {
+    if (depth > 64) return null;
+    var val = rawVal;
+    if (val is Map) {
+      final toJsonFn = val['toJSON'];
+      if (toJsonFn is ScriptingCallable) {
+        final converted = toJsonFn.callSync([key], thisObj: val);
+        if (!identical(converted, val)) {
+          val = converted;
+        }
+      }
+    }
+    if (replacerFn != null) {
+      final before = val;
+      val = replacerFn.callSync([key, val], thisObj: holder);
+      if (val == null && before != null) {
+        return _jsonOmitSentinel;
+      }
+    }
+    if (_isJsFunction(val)) return _jsonOmitSentinel;
+    if (val == null || val is bool || val is String) return val;
+    if (val is num) {
+      if (val is double && (val.isNaN || val.isInfinite)) return null;
+      return val;
+    }
+    if (val is List) {
+      final out = <Object?>[];
+      for (var i = 0; i < val.length; i++) {
+        final el = _prepareJsonValue(
+          val,
+          '$i',
+          val[i],
+          replacerFn: replacerFn,
+          whitelist: whitelist,
+          depth: depth + 1,
+        );
+        out.add(identical(el, _jsonOmitSentinel) ? null : el);
+      }
+      return out;
+    }
+    if (val is Map) {
+      final mapVal = val;
+      final out = <String, Object?>{};
+      final Iterable<String> keys = whitelist != null
+          ? whitelist.where((k) => mapVal.containsKey(k) && !k.startsWith('__gb_'))
+          : mapVal.keys.map((k) => k.toString()).where((k) => !k.startsWith('__gb_'));
+      for (final k in keys) {
+        final propVal = mapVal[k];
+        if (replacerFn == null && _isJsFunction(propVal)) continue;
+        final prepared = _prepareJsonValue(
+          mapVal,
+          k,
+          propVal,
+          replacerFn: replacerFn,
+          whitelist: whitelist,
+          depth: depth + 1,
+        );
+        if (!identical(prepared, _jsonOmitSentinel)) {
+          out[k] = prepared;
+        }
+      }
+      return out;
+    }
+    return val.toString();
   }
 
   static String _toJsString(Object? v) {
@@ -11599,7 +11903,11 @@ class ScriptingEngine extends ChangeNotifier {
       if (v is double && (v.isNaN || v.isInfinite)) return null;
       return v;
     }
-    if (v is List) return [for (final e in v) _toJsonSafe(e, depth: depth + 1)];
+    if (v is List) {
+      return [
+        for (final e in v) _isJsFunction(e) ? null : _toJsonSafe(e, depth: depth + 1),
+      ];
+    }
     if (v is Map) {
       final toJsonFn = v['toJSON'];
       if (toJsonFn is ScriptingCallable) {
@@ -11610,7 +11918,7 @@ class ScriptingEngine extends ChangeNotifier {
       }
       return <String, Object?>{
         for (final e in v.entries)
-          if (!e.key.toString().startsWith('__gb_') && e.value is! ScriptingCallable)
+          if (!e.key.toString().startsWith('__gb_') && !_isJsFunction(e.value))
             e.key.toString(): _toJsonSafe(e.value, depth: depth + 1),
       };
     }

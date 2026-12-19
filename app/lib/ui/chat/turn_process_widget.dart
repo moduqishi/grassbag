@@ -169,6 +169,129 @@ Widget _attachmentThumbnailImage({
   );
 }
 
+/// Resolves the effective ambient glass tier and high-contrast flag for
+/// chat-flow micro-surfaces (attachment rims, capsules, footnote blocks).
+({GrassBagGlassTier tier, bool isSolid, bool isLiquid, bool highContrast})
+    _resolveTurnGlassSpec(BuildContext context) {
+  final tier = resolveAmbientGlassTier(context);
+  final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+  return (
+    tier: tier,
+    isSolid: tier == GrassBagGlassTier.solid,
+    isLiquid: tier == GrassBagGlassTier.liquid,
+    highContrast: highContrast,
+  );
+}
+
+/// Wraps an attachment/image thumbnail in a delicate Fresnel specular glass rim
+/// for `liquid` / `frosted` tiers, reserving hard solid outlines exclusively
+/// for `solid` and `highContrast` accessibility modes.
+Widget _wrapAttachmentThumbRim({
+  required BuildContext context,
+  required GrassBagTokens t,
+  required double borderRadius,
+  required double solidBorderWidth,
+  required Widget child,
+}) {
+  final spec = _resolveTurnGlassSpec(context);
+  if (spec.isSolid || spec.highContrast) {
+    return DecoratedBox(
+      position: DecorationPosition.foreground,
+      decoration: ShapeDecoration(
+        shape: RoundedSuperellipseBorder(
+          borderRadius: BorderRadius.circular(borderRadius),
+          side: BorderSide(
+            color: spec.highContrast
+                ? t.text.withValues(alpha: t.isDark ? 0.44 : 0.34)
+                : t.sepStrong,
+            width: spec.highContrast ? solidBorderWidth + 0.25 : solidBorderWidth,
+          ),
+        ),
+      ),
+      child: child,
+    );
+  }
+  return CustomPaint(
+    foregroundPainter: GrassBagFresnelRimPainter(
+      isDark: t.isDark,
+      borderRadius: borderRadius,
+      frosted: spec.tier == GrassBagGlassTier.frosted,
+      paintTopSheen: false,
+      strokeWidth: spec.isLiquid ? 0.5 : 0.58,
+    ),
+    child: child,
+  );
+}
+
+/// Builds a crisp neutral iOS 27 Liquid Glass `ShapeDecoration` using
+/// `RoundedSuperellipseBorder` for chat-flow capsules, live subagent peek
+/// strips, and Markdown footnote blocks — zero brand/dusk dirty tinting,
+/// borderless in `liquid` / `frosted` tiers, and clean light hairlines in
+/// `solid` / `highContrast`.
+ShapeDecoration _buildTurnNeutralGlassDecoration({
+  required BuildContext context,
+  required GrassBagTokens t,
+  required double borderRadius,
+  Color? solidColor,
+  double solidBorderWidth = 0.55,
+}) {
+  final spec = _resolveTurnGlassSpec(context);
+  final Color fill;
+  if (spec.isSolid || spec.highContrast) {
+    fill = solidColor ?? t.fill1;
+  } else if (t.isDark) {
+    fill = Colors.white.withValues(alpha: spec.isLiquid ? 0.06 : 0.10);
+  } else {
+    fill = Colors.white.withValues(alpha: spec.isLiquid ? 0.58 : 0.78);
+  }
+  final BorderSide side;
+  if (spec.highContrast) {
+    side = BorderSide(
+      color: t.text.withValues(alpha: t.isDark ? 0.42 : 0.30),
+      width: solidBorderWidth + 0.25,
+    );
+  } else if (spec.isSolid) {
+    side = BorderSide(color: t.sep, width: solidBorderWidth);
+  } else {
+    side = BorderSide.none;
+  }
+  return ShapeDecoration(
+    color: fill,
+    shape: RoundedSuperellipseBorder(
+      borderRadius: BorderRadius.circular(borderRadius),
+      side: side,
+    ),
+  );
+}
+
+/// Wraps a neutral glass surface with a delicate Fresnel specular rim when
+/// rendered in `liquid` / `frosted` tiers (no-op in `solid` / `highContrast`).
+Widget _wrapTurnNeutralFresnelRim({
+  required BuildContext context,
+  required GrassBagTokens t,
+  required double borderRadius,
+  bool innerWell = false,
+  bool isPill = false,
+  required Widget child,
+}) {
+  final spec = _resolveTurnGlassSpec(context);
+  if (spec.isSolid || spec.highContrast) {
+    return child;
+  }
+  return CustomPaint(
+    foregroundPainter: GrassBagFresnelRimPainter(
+      isDark: t.isDark,
+      borderRadius: borderRadius,
+      isPill: isPill,
+      innerWell: innerWell,
+      frosted: spec.tier == GrassBagGlassTier.frosted,
+      paintTopSheen: false,
+      strokeWidth: spec.isLiquid ? 0.48 : 0.56,
+    ),
+    child: child,
+  );
+}
+
 class _AsyncAttachmentThumb extends ConsumerStatefulWidget {
   const _AsyncAttachmentThumb({
     required this.cacheKey,
@@ -254,14 +377,11 @@ class _AsyncAttachmentThumbState extends ConsumerState<_AsyncAttachmentThumb> {
       child: SizedBox(
         width: 76,
         height: 76,
-        child: DecoratedBox(
-          position: DecorationPosition.foreground,
-          decoration: ShapeDecoration(
-            shape: RoundedSuperellipseBorder(
-              borderRadius: BorderRadius.circular(12),
-              side: BorderSide(color: t.sepStrong, width: 0.7),
-            ),
-          ),
+        child: _wrapAttachmentThumbRim(
+          context: context,
+          t: t,
+          borderRadius: 12,
+          solidBorderWidth: 0.7,
           child: ClipRSuperellipse(
             borderRadius: BorderRadius.circular(12),
             child: ColoredBox(
@@ -3601,14 +3721,11 @@ class _UserMessageContent extends ConsumerWidget {
                                 child: SizedBox(
                                   width: 76,
                                   height: 76,
-                                  child: DecoratedBox(
-                                    position: DecorationPosition.foreground,
-                                    decoration: ShapeDecoration(
-                                      shape: RoundedSuperellipseBorder(
-                                        borderRadius: BorderRadius.circular(12),
-                                        side: BorderSide(color: t.sepStrong, width: 0.7),
-                                      ),
-                                    ),
+                                  child: _wrapAttachmentThumbRim(
+                                    context: ctx,
+                                    t: t,
+                                    borderRadius: 12,
+                                    solidBorderWidth: 0.7,
                                     child: ClipRSuperellipse(
                                       borderRadius: BorderRadius.circular(12),
                                       child: imgBytes != null
@@ -3667,43 +3784,45 @@ class _UserMessageContent extends ConsumerWidget {
                               : (rawLocalFileBytes is List<int>
                                   ? Uint8List.fromList(rawLocalFileBytes)
                                   : null);
-                          final chip = Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4.5),
-                            decoration: ShapeDecoration(
-                              color: t.isDark
-                                  ? Colors.white.withValues(alpha: 0.08)
-                                  : Colors.white.withValues(alpha: 0.74),
-                              shape: RoundedSuperellipseBorder(
-                                borderRadius: BorderRadius.circular(10),
-                                side: BorderSide(color: t.sep, width: 0.5),
+                          final chip = _wrapTurnNeutralFresnelRim(
+                            context: ctx,
+                            t: t,
+                            borderRadius: 10,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4.5),
+                              decoration: _buildTurnNeutralGlassDecoration(
+                                context: ctx,
+                                t: t,
+                                borderRadius: 10,
+                                solidBorderWidth: 0.5,
                               ),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(previewFileIcon(name, mimeType: mime), size: 12.5, color: t.primary),
-                                const SizedBox(width: 5),
-                                ConstrainedBox(
-                                  constraints: const BoxConstraints(maxWidth: 160),
-                                  child: Text(
-                                    name,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w500, color: t.text2),
-                                  ),
-                                ),
-                                if (sizeStr.isNotEmpty) ...[
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(previewFileIcon(name, mimeType: mime), size: 12.5, color: t.primary),
                                   const SizedBox(width: 5),
-                                  Text(
-                                    sizeStr,
-                                    style: TextStyle(
-                                      fontSize: 10.5,
-                                      fontFeatures: const [FontFeature.tabularFigures()],
-                                      color: t.text3,
+                                  ConstrainedBox(
+                                    constraints: const BoxConstraints(maxWidth: 160),
+                                    child: Text(
+                                      name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w500, color: t.text2),
                                     ),
                                   ),
+                                  if (sizeStr.isNotEmpty) ...[
+                                    const SizedBox(width: 5),
+                                    Text(
+                                      sizeStr,
+                                      style: TextStyle(
+                                        fontSize: 10.5,
+                                        fontFeatures: const [FontFeature.tabularFigures()],
+                                        color: t.text3,
+                                      ),
+                                    ),
+                                  ],
                                 ],
-                              ],
+                              ),
                             ),
                           );
                           if (attPath.isNotEmpty) {
@@ -3971,14 +4090,11 @@ class _RemoteAttachmentThumbState extends ConsumerState<_RemoteAttachmentThumb> 
       child: SizedBox(
         width: 76,
         height: 76,
-        child: DecoratedBox(
-          position: DecorationPosition.foreground,
-          decoration: ShapeDecoration(
-            shape: RoundedSuperellipseBorder(
-              borderRadius: BorderRadius.circular(12),
-              side: BorderSide(color: t.sepStrong, width: 0.7),
-            ),
-          ),
+        child: _wrapAttachmentThumbRim(
+          context: context,
+          t: t,
+          borderRadius: 12,
+          solidBorderWidth: 0.7,
           child: ClipRSuperellipse(
             borderRadius: BorderRadius.circular(12),
             child: ColoredBox(
@@ -5817,6 +5933,7 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
   }
 
   Widget _buildMiniGlassAction({
+    required BuildContext context,
     required GrassBagTokens t,
     required IconData icon,
     Widget? iconWidget,
@@ -5832,40 +5949,40 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
       pressedScale: 0.94,
       enablePointerGlow: false,
       haptic: true,
-      child: Container(
-        constraints: const BoxConstraints(minHeight: 30),
-        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4.5),
-        decoration: BoxDecoration(
-          color: t.isDark
-              ? Colors.white.withValues(alpha: 0.06)
-              : t.primary.withValues(alpha: 0.055),
-          borderRadius: BorderRadius.circular(99),
-          border: Border.all(
-            color: t.isDark
-                ? Colors.white.withValues(alpha: 0.09)
-                : t.sep.withValues(alpha: 0.34),
-            width: 0.55,
+      child: _wrapTurnNeutralFresnelRim(
+        context: context,
+        t: t,
+        borderRadius: 999,
+        isPill: true,
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 30),
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4.5),
+          decoration: _buildTurnNeutralGlassDecoration(
+            context: context,
+            t: t,
+            borderRadius: 999,
+            solidBorderWidth: 0.55,
           ),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (loading)
-              GrassBagActivityIndicator(radius: 5.5, color: color)
-            else if (iconWidget != null)
-              iconWidget
-            else
-              Icon(icon, size: 11.5, color: color),
-            const SizedBox(width: 4),
-            Text(
-              label,
-              style: TextStyle(
-                fontSize: 11,
-                fontWeight: FontWeight.w600,
-                color: color,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (loading)
+                GrassBagActivityIndicator(radius: 5.5, color: color)
+              else if (iconWidget != null)
+                iconWidget
+              else
+                Icon(icon, size: 11.5, color: color),
+              const SizedBox(width: 4),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  color: color,
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -5998,7 +6115,10 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
           animateOnMount: isLiveThinking,
           builder: () {
             final thinkTier = resolveAmbientGlassTier(context);
+            final thinkHighContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
             final thinkSolid = thinkTier == GrassBagGlassTier.solid;
+            final thinkSolidLike = thinkSolid || thinkHighContrast;
+            final thinkIsLiquid = thinkTier == GrassBagGlassTier.liquid;
 
             Widget buildLiveTickerView() {
               String tickerText = bodyText.trimRight();
@@ -6145,29 +6265,40 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
 
               final cardSurface = Container(
                 decoration: ShapeDecoration(
-                  color: thinkSolid ? t.cardSolid : null,
-                  gradient: thinkSolid
+                  color: thinkSolidLike ? t.cardSolid : null,
+                  gradient: thinkSolidLike
                       ? null
                       : LinearGradient(
                           begin: Alignment.topCenter,
                           end: Alignment.bottomCenter,
                           colors: t.isDark
                               ? [
-                                  Color.lerp(t.cardSolid, Colors.white, 0.04)!
-                                      .withValues(alpha: 0.68),
-                                  t.bgGrouped.withValues(alpha: 0.56),
+                                  Colors.white.withValues(
+                                    alpha: thinkIsLiquid ? 0.065 : 0.105,
+                                  ),
+                                  Colors.white.withValues(
+                                    alpha: thinkIsLiquid ? 0.032 : 0.060,
+                                  ),
                                 ]
                               : [
-                                  t.cardSolid.withValues(alpha: 0.84),
-                                  Color.lerp(t.cardSolid, t.bgGrouped, 0.55)!
-                                      .withValues(alpha: 0.70),
+                                  Colors.white.withValues(
+                                    alpha: thinkIsLiquid ? 0.68 : 0.84,
+                                  ),
+                                  Colors.white.withValues(
+                                    alpha: thinkIsLiquid ? 0.50 : 0.70,
+                                  ),
                                 ],
                         ),
                   shape: RoundedSuperellipseBorder(
                     borderRadius: BorderRadius.circular(18),
-                    side: thinkSolid
-                        ? BorderSide(color: t.sep, width: 0.65)
-                        : BorderSide.none,
+                    side: thinkHighContrast
+                        ? BorderSide(
+                            color: t.text.withValues(alpha: t.isDark ? 0.42 : 0.30),
+                            width: 0.9,
+                          )
+                        : thinkSolid
+                            ? BorderSide(color: t.sep, width: 0.65)
+                            : BorderSide.none,
                   ),
                 ),
                 child: Column(
@@ -6235,6 +6366,7 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
                               children: [
                                 if (cleanBody.isNotEmpty)
                                   _buildMiniGlassAction(
+                                    context: context,
                                     t: t,
                                     icon: _copied ? CupertinoIcons.checkmark : CupertinoIcons.doc_on_doc,
                                     iconWidget: GrassBagCopyMorphIcon(
@@ -6249,6 +6381,7 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
                                   ),
                                 if (charCount > 220 || '\n'.allMatches(cleanBody).length >= 7)
                                   _buildMiniGlassAction(
+                                    context: context,
                                     t: t,
                                     icon: CupertinoIcons.arrow_up_left_arrow_down_right,
                                     label: '全屏',
@@ -6434,6 +6567,7 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
                                   if (cleanBody.isNotEmpty &&
                                       (charCount >= 160 || '\n'.allMatches(cleanBody).length >= 5)) ...[
                                     _buildMiniGlassAction(
+                                      context: context,
                                       t: t,
                                       icon: _copied
                                           ? CupertinoIcons.checkmark
@@ -6450,6 +6584,7 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
                                     ),
                                     const SizedBox(width: 5),
                                     _buildMiniGlassAction(
+                                      context: context,
                                       t: t,
                                       icon: CupertinoIcons.quote_bubble,
                                       label: '引用',
@@ -6475,42 +6610,42 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
                                       enablePointerGlow: false,
                                       haptic: true,
                                       onTap: _handleBottomCollapse,
-                                      child: Container(
-                                        constraints: const BoxConstraints(minHeight: 30),
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 10.5,
-                                          vertical: 5,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: t.isDark
-                                              ? Colors.white.withValues(alpha: 0.065)
-                                              : t.primary.withValues(alpha: 0.06),
-                                          borderRadius: BorderRadius.circular(99),
-                                          border: Border.all(
-                                            color: t.isDark
-                                                ? Colors.white.withValues(alpha: 0.10)
-                                                : t.sep.withValues(alpha: 0.36),
-                                            width: 0.55,
+                                      child: _wrapTurnNeutralFresnelRim(
+                                        context: context,
+                                        t: t,
+                                        borderRadius: 999,
+                                        isPill: true,
+                                        child: Container(
+                                          constraints: const BoxConstraints(minHeight: 30),
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 10.5,
+                                            vertical: 5,
                                           ),
-                                        ),
-                                        child: Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            Icon(
-                                              CupertinoIcons.chevron_up,
-                                              size: 11.5,
-                                              color: t.text2,
-                                            ),
-                                            const SizedBox(width: 4),
-                                            Text(
-                                              '收起思考',
-                                              style: TextStyle(
-                                                fontSize: 11.2,
-                                                fontWeight: FontWeight.w600,
+                                          decoration: _buildTurnNeutralGlassDecoration(
+                                            context: context,
+                                            t: t,
+                                            borderRadius: 999,
+                                            solidBorderWidth: 0.55,
+                                          ),
+                                          child: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Icon(
+                                                CupertinoIcons.chevron_up,
+                                                size: 11.5,
                                                 color: t.text2,
                                               ),
-                                            ),
-                                          ],
+                                              const SizedBox(width: 4),
+                                              Text(
+                                                '收起思考',
+                                                style: TextStyle(
+                                                  fontSize: 11.2,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: t.text2,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
                                         ),
                                       ),
                                     ),
@@ -6528,7 +6663,7 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
               return Padding(
                 key: const ValueKey('thinking-expanded-card'),
                 padding: const EdgeInsets.only(left: 6, top: 4, bottom: 10),
-                child: thinkSolid
+                child: thinkSolidLike
                     ? cardSurface
                     : CustomPaint(
                         foregroundPainter: GrassBagFresnelRimPainter(
@@ -8408,14 +8543,11 @@ class _ToolResultSingleThumbState extends ConsumerState<_ToolResultSingleThumb> 
       child: SizedBox(
         width: 88,
         height: 88,
-        child: DecoratedBox(
-          position: DecorationPosition.foreground,
-          decoration: ShapeDecoration(
-            shape: RoundedSuperellipseBorder(
-              borderRadius: BorderRadius.circular(12),
-              side: BorderSide(color: t.sepStrong, width: 0.7),
-            ),
-          ),
+        child: _wrapAttachmentThumbRim(
+          context: context,
+          t: t,
+          borderRadius: 12,
+          solidBorderWidth: 0.7,
           child: ClipRSuperellipse(
             borderRadius: BorderRadius.circular(12),
             child: ColoredBox(
@@ -8494,19 +8626,19 @@ class _InlineSubagentLivePeekRow extends ConsumerWidget {
                 worktree: matchedSub?.worktreeBranch,
               );
         },
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5.5),
-          decoration: ShapeDecoration(
-            color: t.dusk.withValues(alpha: t.isDark ? 0.16 : 0.08),
-            shape: RoundedSuperellipseBorder(
-              borderRadius: BorderRadius.circular(11),
-              side: BorderSide(
-                color: t.dusk.withValues(alpha: t.isDark ? 0.28 : 0.18),
-                width: 0.6,
-              ),
+        child: _wrapTurnNeutralFresnelRim(
+          context: context,
+          t: t,
+          borderRadius: 11,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5.5),
+            decoration: _buildTurnNeutralGlassDecoration(
+              context: context,
+              t: t,
+              borderRadius: 11,
+              solidBorderWidth: 0.6,
             ),
-          ),
-          child: Row(
+            child: Row(
             children: [
               GrassBagStatusDot(
                 color: isSubRunning ? t.primary : t.ok,
@@ -8565,6 +8697,7 @@ class _InlineSubagentLivePeekRow extends ConsumerWidget {
               ],
             ],
           ),
+        ),
         ),
       ),
     );
@@ -12340,37 +12473,45 @@ class _AssistantBodyState extends State<_AssistantBody>
         return Padding(
           key: key,
           padding: const EdgeInsets.only(top: 6, bottom: 10),
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              color: t.fill1,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: t.sep, width: 0.6),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  for (var fi = 0; fi < blk.tableLines.length; fi++)
-                    Padding(
-                      padding: EdgeInsets.only(bottom: fi + 1 < blk.tableLines.length ? 4 : 0),
-                      child: Text.rich(
-                        TextSpan(
-                          style: TextStyle(fontSize: 12.6, height: 1.52, color: t.text2),
-                          children: _buildMarkdownSpans(
-                            blk.tableLines[fi],
-                            t,
-                            recognizers,
-                            showCursor: showCursor && fi == blk.tableLines.length - 1,
-                            previewContext: context,
-                            searchQuery: _activeSearchQuery,
-                            isActiveSearchTurn: _activeSearchIsFocused,
+          child: _wrapTurnNeutralFresnelRim(
+            context: context,
+            t: t,
+            borderRadius: 12,
+            innerWell: true,
+            child: DecoratedBox(
+              decoration: _buildTurnNeutralGlassDecoration(
+                context: context,
+                t: t,
+                borderRadius: 12,
+                solidColor: t.fill1,
+                solidBorderWidth: 0.6,
+              ),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    for (var fi = 0; fi < blk.tableLines.length; fi++)
+                      Padding(
+                        padding: EdgeInsets.only(bottom: fi + 1 < blk.tableLines.length ? 4 : 0),
+                        child: Text.rich(
+                          TextSpan(
+                            style: TextStyle(fontSize: 12.6, height: 1.52, color: t.text2),
+                            children: _buildMarkdownSpans(
+                              blk.tableLines[fi],
+                              t,
+                              recognizers,
+                              showCursor: showCursor && fi == blk.tableLines.length - 1,
+                              previewContext: context,
+                              searchQuery: _activeSearchQuery,
+                              isActiveSearchTurn: _activeSearchIsFocused,
+                            ),
                           ),
                         ),
                       ),
-                    ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
@@ -15834,7 +15975,10 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
     final barOk = t.isDark ? const Color(0xFF34D399) : t.ok;
 
     final codeTier = resolveAmbientGlassTier(context);
+    final codeHighContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
     final codeSolid = codeTier == GrassBagGlassTier.solid;
+    final codeSolidLike = codeSolid || codeHighContrast;
+    final codeIsLiquid = codeTier == GrassBagGlassTier.liquid;
     final codeBox = DecoratedBox(
       decoration: ShapeDecoration(
         color: t.codeBg,
@@ -15904,15 +16048,29 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
                                       vertical: 2.5,
                                     ),
                                     decoration: ShapeDecoration(
-                                      color: t.isDark
-                                          ? Colors.white.withValues(alpha: 0.055)
-                                          : Colors.black.withValues(alpha: 0.04),
+                                      color: codeSolidLike
+                                          ? (t.isDark
+                                              ? Color.lerp(t.codeBar, Colors.white, 0.06)!
+                                              : t.fill1)
+                                          : (t.isDark
+                                              ? Colors.white.withValues(
+                                                  alpha: codeIsLiquid ? 0.06 : 0.095,
+                                                )
+                                              : Colors.white.withValues(
+                                                  alpha: codeIsLiquid ? 0.56 : 0.74,
+                                                )),
                                       shape: StadiumBorder(
                                         side: BorderSide(
-                                          color: dotColor.withValues(
-                                            alpha: t.isDark ? 0.30 : 0.24,
-                                          ),
-                                          width: 0.55,
+                                          color: codeHighContrast
+                                              ? t.text.withValues(alpha: t.isDark ? 0.44 : 0.32)
+                                              : codeSolid
+                                                  ? t.sep.withValues(
+                                                      alpha: t.isDark ? 0.70 : 0.90,
+                                                    )
+                                                  : dotColor.withValues(
+                                                      alpha: t.isDark ? 0.24 : 0.20,
+                                                    ),
+                                          width: codeHighContrast ? 0.85 : 0.5,
                                         ),
                                       ),
                                     ),
@@ -15925,14 +16083,16 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
                                           decoration: BoxDecoration(
                                             color: dotColor,
                                             shape: BoxShape.circle,
-                                            boxShadow: [
-                                              BoxShadow(
-                                                color: dotColor.withValues(
-                                                  alpha: t.isDark ? 0.45 : 0.25,
-                                                ),
-                                                blurRadius: 4,
-                                              ),
-                                            ],
+                                            boxShadow: codeSolidLike
+                                                ? null
+                                                : [
+                                                    BoxShadow(
+                                                      color: dotColor.withValues(
+                                                        alpha: t.isDark ? 0.45 : 0.25,
+                                                      ),
+                                                      blurRadius: 4,
+                                                    ),
+                                                  ],
                                           ),
                                         ),
                                         const SizedBox(width: 5.5),
@@ -18760,14 +18920,11 @@ class _WorkspaceImageMiniThumbState extends ConsumerState<_WorkspaceImageMiniThu
     return SizedBox(
       width: 38,
       height: 38,
-      child: DecoratedBox(
-        position: DecorationPosition.foreground,
-        decoration: ShapeDecoration(
-          shape: RoundedSuperellipseBorder(
-            borderRadius: BorderRadius.circular(11),
-            side: BorderSide(color: t.sepStrong, width: 0.6),
-          ),
-        ),
+      child: _wrapAttachmentThumbRim(
+        context: context,
+        t: t,
+        borderRadius: 11,
+        solidBorderWidth: 0.6,
         child: ClipRSuperellipse(
           borderRadius: BorderRadius.circular(11),
           child: owner.chat.temporary

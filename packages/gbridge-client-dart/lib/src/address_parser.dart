@@ -53,12 +53,16 @@ final RegExp _envTokenRe = RegExp(
 
 final RegExp _ipv4HostRe = RegExp(r'^(\d{1,3}\.){3}\d{1,3}$');
 
+const int _maxParseRecursionDepth = 2;
+
 /// Parse arbitrary user input (URL, IP, `dsh web` stdout line, or pasted block)
 /// into a normalized remote host address + optional extracted token.
 ///
 /// When [strictQr] is `true` (camera QR scanner), bare words and unrelated consumer
 /// web URLs are rejected unless they carry a `grassbag://pair` scheme, JSON pairing
 /// payload, `?token=` param, explicit port, IP/LAN host, or DSH/gbridge path/host hint.
+/// URLs carrying `userInfo` credentials are also rejected in [strictQr] mode to prevent
+/// QR credential/host spoofing.
 ///
 /// Returns `null` if no valid HTTP(S) host can be parsed.
 ParsedRemoteHostInput? parseRemoteHostInput(
@@ -67,10 +71,66 @@ ParsedRemoteHostInput? parseRemoteHostInput(
   int defaultDshPort = 3080,
   bool strictQr = false,
 }) {
+  return _parseRemoteHostInput(
+    rawInput,
+    explicitToken: explicitToken,
+    defaultDshPort: defaultDshPort,
+    strictQr: strictQr,
+    rejectUserInfo: strictQr,
+    depth: 0,
+  );
+}
+
+ParsedRemoteHostInput? _parseRemoteHostInput(
+  String rawInput, {
+  String? explicitToken,
+  int defaultDshPort = 3080,
+  bool strictQr = false,
+  bool rejectUserInfo = false,
+  int depth = 0,
+}) {
+  if (depth > _maxParseRecursionDepth) return null;
+
   final trimmed = rawInput.trim();
   if (trimmed.isEmpty) return null;
 
-  // 0a) Dedicated GrassBag QR pairing scheme: `grassbag://pair?url=http%3A%2F%2F...&token=...&name=...`
+  // 0a) JSON QR payload (`{"url":"http://...","token":"...","name":"..."}`)
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      final decoded = jsonDecode(trimmed);
+      if (decoded is Map) {
+        final rawUrl = (decoded['url'] ?? decoded['address'] ?? decoded['host'])?.toString().trim();
+        if (rawUrl != null && rawUrl.isNotEmpty) {
+          final jsonTok = decoded['token']?.toString().trim();
+          final jsonName = (decoded['name'] ?? decoded['hostName'])?.toString().trim();
+          final jsonPair =
+              (decoded['p'] ?? decoded['pair'] ?? decoded['pairCode'])?.toString().trim();
+          final nested = _parseRemoteHostInput(
+            rawUrl,
+            explicitToken: (explicitToken != null && explicitToken.trim().isNotEmpty)
+                ? explicitToken
+                : jsonTok,
+            defaultDshPort: defaultDshPort,
+            rejectUserInfo: rejectUserInfo || strictQr,
+            depth: depth + 1,
+          );
+          if (nested == null) return null;
+          return ParsedRemoteHostInput(
+            address: nested.address,
+            token: nested.token,
+            suggestedName: (jsonName != null && jsonName.isNotEmpty)
+                ? jsonName
+                : nested.suggestedName,
+            pairCode: (jsonPair != null && jsonPair.isNotEmpty) ? jsonPair : nested.pairCode,
+            wasAutoPorted: nested.wasAutoPorted,
+            wasExtractedFromText: true,
+          );
+        }
+      }
+    } catch (_) {}
+  }
+
+  // 0b) Dedicated GrassBag QR pairing scheme: `grassbag://pair?url=http%3A%2F%2F...&token=...&name=...`
   final pairSchemeMatch = RegExp(r'grassbag://pair\?[^\s<>"\x27`]+', caseSensitive: false)
       .firstMatch(trimmed);
   if (pairSchemeMatch != null) {
@@ -83,61 +143,27 @@ ParsedRemoteHostInput? parseRemoteHostInput(
               pairUri?.queryParameters['pair'] ??
               pairUri?.queryParameters['pairCode'])
           ?.trim();
-      final nested = parseRemoteHostInput(
+      final nested = _parseRemoteHostInput(
         innerUrl,
         explicitToken: (explicitToken != null && explicitToken.trim().isNotEmpty)
             ? explicitToken
             : innerTok,
         defaultDshPort: defaultDshPort,
+        rejectUserInfo: rejectUserInfo || strictQr,
+        depth: depth + 1,
       );
-      if (nested != null) {
-        return ParsedRemoteHostInput(
-          address: nested.address,
-          token: nested.token,
-          suggestedName: (innerName != null && innerName.isNotEmpty)
-              ? innerName
-              : nested.suggestedName,
-          pairCode: (innerPair != null && innerPair.isNotEmpty) ? innerPair : nested.pairCode,
-          wasAutoPorted: nested.wasAutoPorted,
-          wasExtractedFromText: true,
-        );
-      }
+      if (nested == null) return null;
+      return ParsedRemoteHostInput(
+        address: nested.address,
+        token: nested.token,
+        suggestedName: (innerName != null && innerName.isNotEmpty)
+            ? innerName
+            : nested.suggestedName,
+        pairCode: (innerPair != null && innerPair.isNotEmpty) ? innerPair : nested.pairCode,
+        wasAutoPorted: nested.wasAutoPorted,
+        wasExtractedFromText: true,
+      );
     }
-  }
-
-  // 0b) JSON QR payload (`{"url":"http://...","token":"...","name":"..."}`)
-  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-    try {
-      final decoded = jsonDecode(trimmed);
-      if (decoded is Map) {
-        final rawUrl = (decoded['url'] ?? decoded['address'] ?? decoded['host'])?.toString().trim();
-        if (rawUrl != null && rawUrl.isNotEmpty) {
-          final jsonTok = decoded['token']?.toString().trim();
-          final jsonName = (decoded['name'] ?? decoded['hostName'])?.toString().trim();
-          final jsonPair =
-              (decoded['p'] ?? decoded['pair'] ?? decoded['pairCode'])?.toString().trim();
-          final nested = parseRemoteHostInput(
-            rawUrl,
-            explicitToken: (explicitToken != null && explicitToken.trim().isNotEmpty)
-                ? explicitToken
-                : jsonTok,
-            defaultDshPort: defaultDshPort,
-          );
-          if (nested != null) {
-            return ParsedRemoteHostInput(
-              address: nested.address,
-              token: nested.token,
-              suggestedName: (jsonName != null && jsonName.isNotEmpty)
-                  ? jsonName
-                  : nested.suggestedName,
-              pairCode: (jsonPair != null && jsonPair.isNotEmpty) ? jsonPair : nested.pairCode,
-              wasAutoPorted: nested.wasAutoPorted,
-              wasExtractedFromText: true,
-            );
-          }
-        }
-      }
-    } catch (_) {}
   }
 
   var candidate = trimmed;
@@ -239,6 +265,10 @@ ParsedRemoteHostInput? parseRemoteHostInput(
     return null;
   }
 
+  if ((strictQr || rejectUserInfo) && parsed.userInfo.isNotEmpty) {
+    return null;
+  }
+
   final hadExplicitPort = parsed.hasPort;
   // 3) Auto-append default DSH port `:3080` when user types a bare IP / localhost without a port
   //    (e.g., `192.168.1.8` or `http://100.64.0.5`), because stock `dsh web` defaults to `:3080`.
@@ -301,7 +331,7 @@ ParsedRemoteHostInput? parseRemoteHostInput(
   }
   final cleanUri = Uri(
     scheme: parsed.scheme,
-    userInfo: parsed.userInfo,
+    userInfo: (strictQr || rejectUserInfo) ? '' : parsed.userInfo,
     host: parsed.host,
     port: parsed.hasPort ? parsed.port : null,
     path: cleanPath,
@@ -390,29 +420,104 @@ bool _isLocalOrIpHost(String host, {bool allowSingleLabelLanHost = false}) {
   return false;
 }
 
-/// Returns true for loopback / unspecified addresses (`localhost`, `127.*`, `::1`, `0.0.0.0`, `::`).
-bool isLoopbackHost(String rawHost) {
+String _normalizeHost(String rawHost) {
   var h = rawHost.trim().toLowerCase();
   if (h.startsWith('[') && h.endsWith(']') && h.length >= 2) {
     h = h.substring(1, h.length - 1);
   }
   final zoneIdx = h.indexOf('%');
-  if (zoneIdx > 0) h = h.substring(0, zoneIdx);
-  if (h.startsWith('::ffff:')) {
-    h = h.substring('::ffff:'.length);
+  if (zoneIdx >= 0) {
+    h = h.substring(0, zoneIdx);
   }
+  while (h.endsWith('.')) {
+    h = h.substring(0, h.length - 1);
+  }
+  return h;
+}
+
+List<int>? _tryParseIpv4(String host) {
+  if (host.isEmpty || !host.contains('.')) return null;
+  try {
+    final bytes = Uri.parseIPv4Address(host);
+    return bytes.length == 4 ? bytes : null;
+  } on FormatException {
+    return null;
+  }
+}
+
+List<int>? _tryParseIpv6(String host) {
+  if (host.isEmpty || !host.contains(':')) return null;
+  try {
+    final bytes = Uri.parseIPv6Address(host);
+    return bytes.length == 16 ? bytes : null;
+  } on FormatException {
+    return null;
+  }
+}
+
+bool _isIpv4MappedIpv6(List<int> bytes) {
+  if (bytes.length != 16) return false;
+  for (var i = 0; i < 10; i++) {
+    if (bytes[i] != 0) return false;
+  }
+  return bytes[10] == 0xff && bytes[11] == 0xff;
+}
+
+String _canonicalizeHostForComparison(String rawHost) {
+  final h = _normalizeHost(rawHost);
+  if (h.isEmpty) return '';
+
+  final ipv4 = _tryParseIpv4(h);
+  if (ipv4 != null) {
+    return '${ipv4[0]}.${ipv4[1]}.${ipv4[2]}.${ipv4[3]}';
+  }
+
+  final ipv6 = _tryParseIpv6(h);
+  if (ipv6 != null) {
+    if (_isIpv4MappedIpv6(ipv6)) {
+      return '${ipv6[12]}.${ipv6[13]}.${ipv6[14]}.${ipv6[15]}';
+    }
+    final groups = List<String>.generate(
+      8,
+      (i) => ((ipv6[i * 2] << 8) | ipv6[i * 2 + 1]).toRadixString(16),
+    );
+    return groups.join(':');
+  }
+
+  return h;
+}
+
+/// Returns true for loopback / unspecified addresses (`localhost`, `*.localhost`,
+/// `127.0.0.0/8`, `0.0.0.0/8`, `::1`, `::`, and IPv4-mapped IPv6 equivalents).
+bool isLoopbackHost(String rawHost) {
+  final h = _normalizeHost(rawHost);
   if (h.isEmpty) return false;
-  if (h == 'localhost' ||
-      h.endsWith('.localhost') ||
-      h == '::1' ||
-      h == '0:0:0:0:0:0:0:1' ||
-      h == '0.0.0.0' ||
-      h == '::' ||
-      h == '0:0:0:0:0:0:0:0') {
+  if (h == 'localhost' || (h.endsWith('.localhost') && h.length > '.localhost'.length)) {
     return true;
   }
-  if (h.startsWith('127.')) return true;
-  if (h.startsWith('::ffff:127.')) return true;
+
+  final ipv4 = _tryParseIpv4(h);
+  if (ipv4 != null) {
+    return ipv4[0] == 127 || ipv4[0] == 0;
+  }
+
+  final ipv6 = _tryParseIpv6(h);
+  if (ipv6 != null) {
+    var first15Zero = true;
+    for (var i = 0; i < 15; i++) {
+      if (ipv6[i] != 0) {
+        first15Zero = false;
+        break;
+      }
+    }
+    if (first15Zero && (ipv6[15] == 0 || ipv6[15] == 1)) {
+      return true;
+    }
+    if (_isIpv4MappedIpv6(ipv6)) {
+      return ipv6[12] == 127 || ipv6[12] == 0;
+    }
+  }
+
   return false;
 }
 
@@ -429,21 +534,13 @@ bool isSelfDeviceUri(
   required bool isAndroidNative,
   Uri? localHostUri,
 }) {
-  var h = uri.host.trim().toLowerCase();
-  if (h.startsWith('[') && h.endsWith(']') && h.length >= 2) {
-    h = h.substring(1, h.length - 1);
-  }
-  final zoneIdx = h.indexOf('%');
-  if (zoneIdx > 0) h = h.substring(0, zoneIdx);
-  if (h.startsWith('::ffff:')) {
-    h = h.substring('::ffff:'.length);
-  }
+  final h = _canonicalizeHostForComparison(uri.host);
   if (h.isEmpty) return false;
 
   if (isAndroidNative) {
     if (isLoopbackHost(h)) return true;
     for (final ip in deviceIps) {
-      if (ip.trim().toLowerCase() == h) return true;
+      if (_canonicalizeHostForComparison(ip) == h) return true;
     }
     return false;
   }
@@ -454,12 +551,12 @@ bool isSelfDeviceUri(
         : (localHostUri.scheme == 'https' ? 443 : 80);
     final uriPort = uri.hasPort ? uri.port : (uri.scheme == 'https' ? 443 : 80);
     if (uriPort == localPort) {
-      final lh = localHostUri.host.trim().toLowerCase();
-      if (h == lh || (isLoopbackHost(h) && isLoopbackHost(lh))) {
+      final lh = _canonicalizeHostForComparison(localHostUri.host);
+      if (lh.isNotEmpty && (h == lh || (isLoopbackHost(h) && isLoopbackHost(lh)))) {
         return true;
       }
       for (final ip in deviceIps) {
-        if (ip.trim().toLowerCase() == h) return true;
+        if (_canonicalizeHostForComparison(ip) == h) return true;
       }
     }
   }

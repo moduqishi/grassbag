@@ -2031,18 +2031,19 @@ class _FloatingLiquidGlassFrame extends StatelessWidget {
         ? <BoxShadow>[
             if (!t.isDark)
               const BoxShadow(
-                color: Color(0x0A0E1E32),
-                blurRadius: 10,
-                offset: Offset(0, 2),
+                color: Color(0x070E1E32),
+                blurRadius: 8,
+                spreadRadius: -2,
+                offset: Offset(0, 1.5),
               ),
           ]
         : <BoxShadow>[
             if (!t.isDark)
               BoxShadow(
-                color: const Color(0x0B0E2238),
-                blurRadius: isPill ? 12 : 16,
+                color: const Color(0x070E2238),
+                blurRadius: isPill ? 9 : 11,
                 spreadRadius: -4,
-                offset: Offset(0, isPill ? 3 : 4),
+                offset: Offset(0, isPill ? 2 : 2.5),
               ),
           ];
 

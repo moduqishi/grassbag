@@ -6856,28 +6856,13 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                                 constraints: const BoxConstraints(minHeight: 44),
                                                                 alignment: Alignment.centerLeft,
                                                                 decoration: ShapeDecoration(
-                                                                  gradient: LinearGradient(
-                                                                    begin: Alignment.topLeft,
-                                                                    end: Alignment.bottomRight,
-                                                                    colors: active
-                                                                        ? [
-                                                                            t.primary.withValues(alpha: t.isDark ? 0.24 : 0.14),
-                                                                            t.primary.withValues(alpha: t.isDark ? 0.12 : 0.07),
-                                                                          ]
-                                                                        : [
-                                                                            t.primary.withValues(alpha: 0.0),
-                                                                            t.primary.withValues(alpha: 0.0),
-                                                                          ],
+                                                                  color: t.primary.withValues(
+                                                                    alpha: active
+                                                                        ? (t.isDark ? 0.18 : 0.11)
+                                                                        : 0.0,
                                                                   ),
                                                                   shape: RoundedSuperellipseBorder(
                                                                     borderRadius: BorderRadius.circular(13),
-                                                                    side: BorderSide(
-                                                                      color: active
-                                                                          ? t.primary.withValues(
-                                                                              alpha: t.isDark ? 0.34 : 0.24)
-                                                                          : t.primary.withValues(alpha: 0.0),
-                                                                      width: 0.65,
-                                                                    ),
                                                                   ),
                                                                 ),
                                                                 padding: const EdgeInsets.symmetric(
@@ -7169,28 +7154,13 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                               constraints: const BoxConstraints(minHeight: 42),
                                                               alignment: Alignment.centerLeft,
                                                               decoration: ShapeDecoration(
-                                                                gradient: LinearGradient(
-                                                                  begin: Alignment.topLeft,
-                                                                  end: Alignment.bottomRight,
-                                                                  colors: active
-                                                                      ? [
-                                                                          t.primary.withValues(alpha: t.isDark ? 0.24 : 0.14),
-                                                                          t.primary.withValues(alpha: t.isDark ? 0.12 : 0.07),
-                                                                        ]
-                                                                      : [
-                                                                          t.primary.withValues(alpha: 0.0),
-                                                                          t.primary.withValues(alpha: 0.0),
-                                                                        ],
+                                                                color: t.primary.withValues(
+                                                                  alpha: active
+                                                                      ? (t.isDark ? 0.18 : 0.11)
+                                                                      : 0.0,
                                                                 ),
                                                                 shape: RoundedSuperellipseBorder(
                                                                   borderRadius: BorderRadius.circular(13),
-                                                                  side: BorderSide(
-                                                                    color: active
-                                                                        ? t.primary.withValues(
-                                                                            alpha: t.isDark ? 0.34 : 0.24)
-                                                                        : t.primary.withValues(alpha: 0.0),
-                                                                    width: 0.65,
-                                                                  ),
                                                                 ),
                                                               ),
                                                               padding: const EdgeInsets.only(
@@ -10088,15 +10058,17 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                 decoration: ShapeDecoration(
                                                   color: t.primary.withValues(alpha: alpha),
                                                   shape: const CircleBorder(),
-                                                  shadows: [
-                                                    BoxShadow(
-                                                      color: t.primary.withValues(
-                                                        alpha: (t.isDark ? 0.24 : 0.16) * alpha,
-                                                      ),
-                                                      blurRadius: 8,
-                                                      offset: const Offset(0, 2),
-                                                    ),
-                                                  ],
+                                                  shadows: t.isDark
+                                                      ? const <BoxShadow>[]
+                                                      : [
+                                                          BoxShadow(
+                                                            color: Colors.black.withValues(
+                                                              alpha: 0.08 * alpha,
+                                                            ),
+                                                            blurRadius: 5,
+                                                            offset: const Offset(0, 1.5),
+                                                          ),
+                                                        ],
                                                 ),
                                               );
                                             },
@@ -10165,11 +10137,11 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                           shadows: [
                                             BoxShadow(
                                               color: t.isDark
-                                                  ? const Color(0x2C060B15)
-                                                  : const Color(0x140E2238),
-                                              blurRadius: 22,
+                                                  ? const Color(0x18000000)
+                                                  : const Color(0x0D0E2238),
+                                              blurRadius: 14,
                                               spreadRadius: -4,
-                                              offset: const Offset(0, 8),
+                                              offset: const Offset(0, 4),
                                             ),
                                           ],
                                         ),

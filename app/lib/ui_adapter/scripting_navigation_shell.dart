@@ -2099,6 +2099,8 @@ class ScriptingInteractiveSheet extends StatefulWidget {
     this.tier = GrassBagGlassTier.liquid,
     this.bounded = true,
     this.overlayMode = false,
+    this.showDragIndicator = true,
+    this.interactiveDismissDisabled = false,
   });
 
   final Widget backgroundChild;
@@ -2113,6 +2115,8 @@ class ScriptingInteractiveSheet extends StatefulWidget {
   final GrassBagGlassTier tier;
   final bool bounded;
   final bool overlayMode;
+  final bool showDragIndicator;
+  final bool interactiveDismissDisabled;
 
   @override
   State<ScriptingInteractiveSheet> createState() =>
@@ -2188,6 +2192,9 @@ class _ScriptingInteractiveSheetState extends State<ScriptingInteractiveSheet> {
           next = _dragDeltaY + dy * 0.22;
         }
       }
+      if (next > 0 && widget.interactiveDismissDisabled && _activeDetent == ordered.first) {
+        next = _dragDeltaY + dy * 0.18;
+      }
       _dragDeltaY = next.clamp(-viewportHeight * 0.45, viewportHeight * 0.85);
     });
   }
@@ -2227,8 +2234,9 @@ class _ScriptingInteractiveSheetState extends State<ScriptingInteractiveSheet> {
     }
 
     final dismissThreshold = math.max(82.0, baseHeight * 0.22);
-    final shouldDismiss =
-        _dragDeltaY > dismissThreshold || velocityY > (canCollapse ? 1100.0 : 460.0);
+    final shouldDismiss = !widget.interactiveDismissDisabled &&
+        (_dragDeltaY > dismissThreshold ||
+            velocityY > (canCollapse ? 1100.0 : 460.0));
 
     setState(() {
       _dragDeltaY = 0.0;
@@ -2351,6 +2359,7 @@ class _ScriptingInteractiveSheetState extends State<ScriptingInteractiveSheet> {
                   key: const ValueKey('scripting-interactive-sheet-backdrop'),
                   behavior: HitTestBehavior.opaque,
                   onTap: () {
+                    if (widget.interactiveDismissDisabled) return;
                     HapticFeedback.selectionClick();
                     widget.onDismiss?.call();
                   },
@@ -2408,9 +2417,10 @@ class _ScriptingInteractiveSheetState extends State<ScriptingInteractiveSheet> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (!widget.fullScreenCover)
+          if (!widget.fullScreenCover && widget.showDragIndicator)
             Center(
               child: Container(
+                key: const ValueKey('scripting-interactive-sheet-drag-indicator'),
                 margin: const EdgeInsets.only(top: 10.0, bottom: 6.0),
                 width: 36.0,
                 height: 4.0,
@@ -2422,6 +2432,8 @@ class _ScriptingInteractiveSheetState extends State<ScriptingInteractiveSheet> {
                 ),
               ),
             )
+          else if (!widget.fullScreenCover)
+            const SizedBox(height: 10.0)
           else
             SizedBox(height: MediaQuery.paddingOf(context).top + 6.0),
           Padding(

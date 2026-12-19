@@ -709,7 +709,11 @@ export function runTests() {
 - 注册：征得同意在 `script.json` `skills` 声明 `id`/`name`/`description`/`entry`/`handler`/`mode`/`parameters`，`skills.ts` 导出函数；默认禁用。
 - 调用：核对已启用技能与参数，仅用户要求时调 `miniapp_call_skill({ appId, skillId, args })`，缺必填先问；等本次允许，只报真实结果，`foreground` 非已完成，不明勿重放。
 - 草案：无工具或导出说明「尚未在设备检查或保存」，输出完整 `gb-miniapp-patch` JSON 块（`summary`/`entryFile`/`files`/可选 `deleteFiles`）。声明式 JSON 走原协议。工具流与草案流二选一。
+''';
 
+  /// GrassBag Superpowers v4 SDK & Phase 3-A/4-A Native System Channels reference
+  /// injected into Studio IDE prompts so AI knows all newly wired capabilities.
+  static const String superpowersV4Guide = r'''
 ## 系统原生通道与 GrassBag Superpowers v4 SDK
 按最小权限原则在 `script.json` 的 `permissions` 声明所需作用域，平台不支持或未连主机时必须处理结构化降级返回（`ok: false` / `unsupported: true`）：
 - **原生系统能力**：
@@ -752,6 +756,7 @@ export function runTests() {
     final sb = StringBuffer();
     if (includeFullSkill) sb.writeln(skillMarkdown.trim());
     sb.writeln(compactSkillDirectives.trim());
+    sb.writeln(superpowersV4Guide.trim());
     sb.writeln();
 
     if (presetName != null && presetName.trim().isNotEmpty) {

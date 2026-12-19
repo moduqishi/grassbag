@@ -824,7 +824,7 @@ await GrassBag.mesh.kv.get("k");
         'LocalAuth',
         'Vision',
       ]) {
-        expect(GbMiniAppAiSkill.skillMarkdown, contains(token));
+        expect(GbMiniAppAiSkill.superpowersV4Guide, contains(token));
       }
     });
   });

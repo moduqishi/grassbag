@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:typed_data';
+import 'dart:ui' show Locale;
 
 import '../ui/common/archive_preview_utils.dart';
 import 'mini_app_io.dart';
@@ -8,6 +9,189 @@ import 'mini_app_theme.dart';
 import 'scripting_modules.dart';
 import 'scripting_parser.dart';
 import 'ui_protocol.dart';
+
+/// Parsed `remoteResource` metadata from an official iOS Scripting `script.json`.
+class ScriptingRemoteResource {
+  const ScriptingRemoteResource({
+    required this.url,
+    this.autoUpdateInterval,
+    this.hash,
+    this.extra = const <String, dynamic>{},
+  });
+
+  final String url;
+  final num? autoUpdateInterval;
+  final String? hash;
+  final Map<String, dynamic> extra;
+
+  static ScriptingRemoteResource? tryParse(Object? raw) {
+    if (raw is! Map) return null;
+    final map = Map<String, dynamic>.from(raw);
+    final url = map['url']?.toString().trim() ?? '';
+    if (url.isEmpty) return null;
+    final rawInterval = map['autoUpdateInterval'];
+    final num? interval = rawInterval is num
+        ? rawInterval
+        : (rawInterval is String ? num.tryParse(rawInterval.trim()) : null);
+    final hash = map['hash']?.toString().trim();
+    final extra = Map<String, dynamic>.from(map)
+      ..remove('url')
+      ..remove('autoUpdateInterval')
+      ..remove('hash');
+    return ScriptingRemoteResource(
+      url: url,
+      autoUpdateInterval: interval,
+      hash: (hash != null && hash.isNotEmpty) ? hash : null,
+      extra: extra,
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        ...extra,
+        'url': url,
+        if (autoUpdateInterval != null) 'autoUpdateInterval': autoUpdateInterval,
+        if (hash != null) 'hash': hash,
+      };
+}
+
+/// Parsed author / contributor entry from `script.json`.
+class ScriptingContributor {
+  const ScriptingContributor({
+    required this.name,
+    this.email,
+    this.homepage,
+  });
+
+  final String name;
+  final String? email;
+  final String? homepage;
+
+  static ScriptingContributor? tryParse(Object? raw) {
+    if (raw is String) {
+      final n = raw.trim();
+      return n.isEmpty ? null : ScriptingContributor(name: n);
+    }
+    if (raw is! Map) return null;
+    final name = raw['name']?.toString().trim() ?? '';
+    if (name.isEmpty) return null;
+    final email = raw['email']?.toString().trim();
+    final homepage = raw['homepage']?.toString().trim();
+    return ScriptingContributor(
+      name: name,
+      email: (email != null && email.isNotEmpty) ? email : null,
+      homepage: (homepage != null && homepage.isNotEmpty) ? homepage : null,
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'name': name,
+        if (email != null) 'email': email,
+        if (homepage != null) 'homepage': homepage,
+      };
+}
+
+/// Structured official iOS Scripting `script.json` metadata retained across
+/// import, runtime inspection, and `.scripting` re-export.
+class ScriptingManifestMetadata {
+  const ScriptingManifestMetadata({
+    this.rawColor,
+    required this.accentBucket,
+    this.remoteResource,
+    this.contributors = const <ScriptingContributor>[],
+    this.runInBackground = false,
+    this.intentInputTypes = const <String>[],
+    this.localizedNames = const <String, String>{},
+    this.localizedDescriptions = const <String, String>{},
+    this.author,
+  });
+
+  /// Exact author-specified color string (`#RRGGBB`, `rgb(...)`, or SwiftUI color name).
+  final String? rawColor;
+
+  /// Backward-compatible 5-bucket accent (`indigo` | `emerald` | `amber` | `rose` | `teal`).
+  final String accentBucket;
+
+  final ScriptingRemoteResource? remoteResource;
+  final List<ScriptingContributor> contributors;
+  final bool runInBackground;
+  final List<String> intentInputTypes;
+  final Map<String, String> localizedNames;
+  final Map<String, String> localizedDescriptions;
+  final ScriptingContributor? author;
+}
+
+/// Parsed L10n dictionary bundle extracted from `l10n.json`, `strings/*.json`,
+/// `locales/*.json`, and `*.lproj/Localizable.strings`, ready for runtime
+/// `L10n` global injection.
+class ScriptingL10nBundle {
+  const ScriptingL10nBundle({
+    this.locales = const <String, Map<String, String>>{},
+    this.resolvedLocale,
+    this.strings = const <String, String>{},
+  });
+
+  /// All parsed locale tables keyed by locale tag (e.g. `en`, `zh-Hans`, `ja-JP`).
+  final Map<String, Map<String, String>> locales;
+
+  /// Best-matched locale tag for the requested device [Locale].
+  final String? resolvedLocale;
+
+  /// Flattened active string table for [resolvedLocale] with `base`/`en` fallback.
+  final Map<String, String> strings;
+
+  bool get isEmpty => locales.isEmpty && strings.isEmpty;
+  bool get isNotEmpty => !isEmpty;
+
+  /// Looks up [key] in [strings] and optionally interpolates `{name}`, `{{name}}`,
+  /// or positional `%@` placeholders.
+  String? translate(String key, {Map<String, Object?>? args, List<Object?>? positionalArgs}) {
+    var value = strings[key];
+    if (value == null) return null;
+    if (args != null && args.isNotEmpty) {
+      for (final entry in args.entries) {
+        final replacement = entry.value?.toString() ?? '';
+        value = value!
+            .replaceAll('{{${entry.key}}}', replacement)
+            .replaceAll('{${entry.key}}', replacement);
+      }
+    }
+    if (positionalArgs != null && positionalArgs.isNotEmpty) {
+      for (final arg in positionalArgs) {
+        value = value!.replaceFirst('%@', arg?.toString() ?? '');
+      }
+    }
+    return value;
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        if (resolvedLocale != null) 'resolvedLocale': resolvedLocale,
+        'availableLocales': locales.keys.toList(growable: false),
+        'strings': strings,
+      };
+}
+
+/// Result of materializing binary/resource assets from a [GbMiniAppPackage]
+/// into the Mini-App's sandboxed `Script.directory`.
+class ScriptingAssetMaterializationResult {
+  const ScriptingAssetMaterializationResult({
+    required this.rootDirectory,
+    required this.writtenPaths,
+    required this.rejectedPaths,
+    required this.totalBytesWritten,
+  });
+
+  /// Sandbox root directory (`Script.directory`).
+  final String rootDirectory;
+
+  /// Map of package-relative path -> absolute materialized path inside [rootDirectory].
+  final Map<String, String> writtenPaths;
+
+  /// Map of rejected/unsafe relative paths -> rejection reason.
+  final Map<String, String> rejectedPaths;
+
+  /// Total decoded bytes written to the sandbox.
+  final int totalBytesWritten;
+}
 
 /// Result of importing a `.scripting` archive, `.zip` bundle, `.tsx`/`.ts`/`.js` script,
 /// `scripting://` URL, or GrassBag declarative JSON Mini-App.
@@ -64,7 +248,32 @@ abstract final class ScriptingPackageImporter {
     '.yaml',
     '.yml',
     '.csv',
+    '.tsv',
     '.sql',
+    '.strings',
+    '.ini',
+    '.conf',
+    '.log',
+  };
+  static const _materializableAssetExtensions = <String>{
+    '.png',
+    '.jpg',
+    '.jpeg',
+    '.webp',
+    '.gif',
+    '.ico',
+    '.bmp',
+    '.svg',
+    '.pdf',
+    '.mp3',
+    '.wav',
+    '.m4a',
+    '.ogg',
+    '.ttf',
+    '.otf',
+    '.woff',
+    '.woff2',
+    '.bin',
   };
   static const _binaryAssetMimes = <String, String>{
     '.png': 'image/png',
@@ -216,12 +425,17 @@ abstract final class ScriptingPackageImporter {
     return (downloadUrl: trimmed, subdirFilter: null, fallbackZipUrl: null);
   }
 
+  static const Locale _kDefaultImportLocale =
+      Locale.fromSubtags(languageCode: 'zh', scriptCode: 'Hans', countryCode: 'CN');
+
   /// Unpacks a real `.scripting` or `.zip` archive (single OR multi-script bundle) into
   /// one or more reviewable [GbMiniAppPackage] instances (not a runtime guarantee).
   static ScriptingImportResult importFromArchiveBytes(
     Uint8List bytes, {
     String? fileName,
     String? subdirFilter,
+    Locale? locale,
+    String? localeTag,
   }) {
     if (bytes.isEmpty) {
       return const ScriptingImportResult(
@@ -237,10 +451,21 @@ abstract final class ScriptingPackageImporter {
         if (bytes.length > 2 * 1024 * 1024 || bytes.contains(0)) {
           return _failure('不支持的文件格式，请选择未加密的 ZIP 或 UTF-8 源码');
         }
-        return importFromText(utf8.decode(bytes), suggestedName: fileName);
+        return importFromText(
+          utf8.decode(bytes),
+          suggestedName: fileName,
+          locale: locale,
+          localeTag: localeTag,
+        );
       }
       final rawFiles = readCheckedScriptZip(bytes, crc32: _crc32);
-      return _importCheckedFiles(rawFiles, fileName: fileName, subdirFilter: subdirFilter);
+      return _importCheckedFiles(
+        rawFiles,
+        fileName: fileName,
+        subdirFilter: subdirFilter,
+        locale: locale,
+        localeTag: localeTag,
+      );
     } on FormatException catch (e) {
       return _failure(e.message);
     } catch (_) {
@@ -251,8 +476,14 @@ abstract final class ScriptingPackageImporter {
   static ScriptingImportResult _failure(String detail) =>
       ScriptingImportResult(ok: false, errors: [detail], sourceFormat: 'scripting_archive');
 
-  static ScriptingImportResult _importCheckedFiles(Map<String, Uint8List> rawFiles,
-      {String? fileName, String? subdirFilter, bool nested = false}) {
+  static ScriptingImportResult _importCheckedFiles(
+    Map<String, Uint8List> rawFiles, {
+    String? fileName,
+    String? subdirFilter,
+    Locale? locale,
+    String? localeTag,
+    bool nested = false,
+  }) {
     final realFiles = rawFiles.keys.where((path) {
       final segments = path.split('/');
       return !segments.contains('__MACOSX') &&
@@ -339,7 +570,13 @@ abstract final class ScriptingPackageImporter {
         final inner =
             readCheckedScriptZip(rawFiles[item.origPath]!, crc32: _crc32, maxTotal: budget);
         budget -= inner.values.fold<int>(0, (sum, e) => sum + e.length);
-        final sub = _importCheckedFiles(inner, fileName: item.relPath, nested: true);
+        final sub = _importCheckedFiles(
+          inner,
+          fileName: item.relPath,
+          locale: locale,
+          localeTag: localeTag,
+          nested: true,
+        );
         notes.addAll([...sub.errors, ...sub.warnings].map((e) => '[${item.relPath}] $e'));
         if (sub.ok) packages.addAll(sub.allPackages);
         if (packages.length > 64) return _failure('合集超过 64 个应用，请分批导入');
@@ -371,6 +608,8 @@ abstract final class ScriptingPackageImporter {
           rawFiles: rawFiles,
           entries: subset,
           fallbackName: _cleanBaseName(dir.split('/').last),
+          locale: locale,
+          localeTag: localeTag,
         );
         allWarnings.addAll(subRes.warnings.map((e) => '[$dir] $e'));
         if (subRes.ok && subRes.package != null) {
@@ -409,6 +648,8 @@ abstract final class ScriptingPackageImporter {
         rawFiles: rawFiles,
         entries: subset,
         fallbackName: _cleanBaseName(dir.split('/').last),
+        locale: locale,
+        localeTag: localeTag,
       );
     }
 
@@ -420,13 +661,41 @@ abstract final class ScriptingPackageImporter {
             ? stripPrefix.replaceAll('/', '')
             : (fileName ?? 'Imported Script'),
       ),
+      locale: locale,
+      localeTag: localeTag,
     );
+  }
+
+  static String _decodeUtf16Bytes(Uint8List bytes, {required bool littleEndian}) {
+    final codeUnits = <int>[];
+    for (var i = 2; i + 1 < bytes.length; i += 2) {
+      final unit = littleEndian
+          ? (bytes[i] | (bytes[i + 1] << 8))
+          : ((bytes[i] << 8) | bytes[i + 1]);
+      codeUnits.add(unit);
+    }
+    return String.fromCharCodes(codeUnits);
+  }
+
+  static bool _containsBinaryControlBytes(Uint8List bytes) {
+    for (final b in bytes) {
+      if (b == 0x00 ||
+          (b < 0x09) ||
+          b == 0x0B ||
+          b == 0x0C ||
+          (b >= 0x0E && b <= 0x1F)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   static ScriptingImportResult _buildSingleScriptFromEntries({
     required Map<String, Uint8List> rawFiles,
     required List<({String relPath, String origPath})> entries,
     required String fallbackName,
+    Locale? locale,
+    String? localeTag,
   }) {
     final extractedFiles = <String, String>{};
     final warnings = <String>[];
@@ -437,10 +706,28 @@ abstract final class ScriptingPackageImporter {
       final ext = _extensionOf(lower);
       final raw = rawFiles[entry.origPath]!;
       if (_textExtensions.contains(ext)) {
+        final isStrictUtf8 = _codeExtensions.contains(ext) || lower == 'script.json';
         try {
           extractedFiles[relPath] = _stripBom(utf8.decode(raw));
         } on FormatException {
-          return _failure('$relPath: 需要 UTF-8 编码，请转换后重试');
+          if (isStrictUtf8) {
+            return _failure('$relPath: 需要 UTF-8 编码，请转换后重试');
+          }
+          // Tolerant decoding for non-code text/resource files (UTF-16 BOM, Latin1/GBK, or binary fallback).
+          if (raw.length >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) {
+            extractedFiles[relPath] = _stripBom(_decodeUtf16Bytes(raw, littleEndian: true));
+            warnings.add('$relPath: 检测到 UTF-16LE 编码，已自动转换导入');
+          } else if (raw.length >= 2 && raw[0] == 0xFE && raw[1] == 0xFF) {
+            extractedFiles[relPath] = _stripBom(_decodeUtf16Bytes(raw, littleEndian: false));
+            warnings.add('$relPath: 检测到 UTF-16BE 编码，已自动转换导入');
+          } else if (_containsBinaryControlBytes(raw)) {
+            final mime = _binaryAssetMimes[ext] ?? 'application/octet-stream';
+            extractedFiles[relPath] = 'data:$mime;base64,${base64Encode(raw)}';
+            warnings.add('$relPath: 非 UTF-8 文本且包含二进制字节，已按二进制资源安全保留');
+          } else {
+            extractedFiles[relPath] = _stripBom(latin1.decode(raw));
+            warnings.add('$relPath: 非 UTF-8 文本编码，已宽容解码导入');
+          }
         }
       } else {
         // Keep unknown assets opaque for a lossless export, never evaluate them.
@@ -504,6 +791,8 @@ abstract final class ScriptingPackageImporter {
       widgetFile: widgetFile,
       scriptMeta: scriptMeta,
       fallbackName: fallbackName,
+      locale: locale,
+      localeTag: localeTag,
     );
 
     return ScriptingImportResult(
@@ -522,6 +811,8 @@ abstract final class ScriptingPackageImporter {
   static ScriptingImportResult importFromText(
     String rawInput, {
     String? suggestedName,
+    Locale? locale,
+    String? localeTag,
   }) {
     if (rawInput.length > 16 * 1024 * 1024 || utf8.encode(rawInput).length > 16 * 1024 * 1024) {
       return _failure('文本包上限 16 MiB');
@@ -606,6 +897,8 @@ abstract final class ScriptingPackageImporter {
                 widgetFile: _pickWidgetFile(files),
                 scriptMeta: meta,
                 fallbackName: suggestedName ?? 'Scripting 小程序',
+                locale: locale,
+                localeTag: localeTag,
               ),
               sourceFormat: 'scripting_tsx',
             );
@@ -651,6 +944,8 @@ abstract final class ScriptingPackageImporter {
       entryFile: 'index.tsx',
       scriptMeta: meta,
       fallbackName: inferredName,
+      locale: locale,
+      localeTag: localeTag,
     );
 
     return ScriptingImportResult(
@@ -663,7 +958,11 @@ abstract final class ScriptingPackageImporter {
 
   /// Imports one or more scripts / `.scripting` packages from a `scripting://`,
   /// `https://scripting.fun/import_scripts?urls=[...]`, GitHub raw/blob URL, or direct `.scripting`/`.zip`/`.tsx` URL!
-  static Future<ScriptingImportResult> importFromUrl(String rawUrl) async {
+  static Future<ScriptingImportResult> importFromUrl(
+    String rawUrl, {
+    Locale? locale,
+    String? localeTag,
+  }) async {
     final trimmed = rawUrl.trim();
     final downloadUrls = extractDownloadUrlsFromScriptingLink(trimmed);
     if (downloadUrls.isEmpty || downloadUrls.length > 8 || !downloadUrls.every(acceptsDownload)) {
@@ -725,8 +1024,15 @@ abstract final class ScriptingPackageImporter {
                 bytes,
                 fileName: nameHint,
                 subdirFilter: resolved.subdirFilter,
+                locale: locale,
+                localeTag: localeTag,
               )
-            : importFromArchiveBytes(bytes, fileName: nameHint);
+            : importFromArchiveBytes(
+                bytes,
+                fileName: nameHint,
+                locale: locale,
+                localeTag: localeTag,
+              );
         warnings.addAll(subRes.warnings);
         if (subRes.ok) {
           collected.addAll(subRes.allPackages);
@@ -812,13 +1118,28 @@ abstract final class ScriptingPackageImporter {
   static Map<String, dynamic> buildScriptJson(GbMiniAppPackage pkg) {
     final base = Map<String, dynamic>.from(pkg.scriptingMeta);
     base.remove('_gbAiReview');
+    base.remove('_gbL10n');
     base['name'] = pkg.name;
     if (pkg.isScripting) base['entry'] = pkg.entryFile;
     base['description'] = pkg.subtitle;
     base['version'] = pkg.version;
     base['icon'] = pkg.icon;
-    base['color'] = pkg.accent;
-    base['author'] = <String, dynamic>{'name': pkg.author};
+    final origColor = pkg.scriptingMeta['color']?.toString().trim();
+    if (origColor != null &&
+        origColor.isNotEmpty &&
+        _normalizeAccent(origColor) == pkg.accent) {
+      base['color'] = origColor;
+    } else {
+      base['color'] = pkg.accent;
+    }
+    final existingAuthor = base['author'];
+    if (existingAuthor is Map) {
+      final authorMap = Map<String, dynamic>.from(existingAuthor);
+      authorMap['name'] = pkg.author;
+      base['author'] = authorMap;
+    } else {
+      base['author'] = <String, dynamic>{'name': pkg.author};
+    }
     if (pkg.permissions.isNotEmpty) {
       base['permissions'] = pkg.permissions;
     }
@@ -829,6 +1150,64 @@ abstract final class ScriptingPackageImporter {
     }
     return base;
   }
+
+  /// Parses full structured metadata (`rawColor`, `remoteResource`, `contributors`,
+  /// `runInBackground`, `intentInputTypes`, `localizedNames`, `localizedDescriptions`)
+  /// from an official `script.json` map.
+  static ScriptingManifestMetadata parseManifestMetadata(Map<String, dynamic> scriptMeta) {
+    final rawColor = scriptMeta['color']?.toString().trim();
+    final remoteResource = ScriptingRemoteResource.tryParse(scriptMeta['remoteResource']);
+    final contributors = <ScriptingContributor>[];
+    final rawContributors = scriptMeta['contributors'];
+    if (rawContributors is List) {
+      for (final item in rawContributors) {
+        final parsed = ScriptingContributor.tryParse(item);
+        if (parsed != null) contributors.add(parsed);
+      }
+    }
+    final intentInputTypes = <String>[];
+    final rawIntents = scriptMeta['intentInputTypes'];
+    if (rawIntents is List) {
+      for (final item in rawIntents) {
+        final s = item?.toString().trim() ?? '';
+        if (s.isNotEmpty) intentInputTypes.add(s);
+      }
+    }
+    final localizedNames = <String, String>{};
+    if (scriptMeta['localizedNames'] is Map) {
+      for (final e in (scriptMeta['localizedNames'] as Map).entries) {
+        final k = e.key.toString().trim();
+        final v = e.value?.toString().trim() ?? '';
+        if (k.isNotEmpty && v.isNotEmpty) localizedNames[k] = v;
+      }
+    }
+    final localizedDescriptions = <String, String>{};
+    if (scriptMeta['localizedDescriptions'] is Map) {
+      for (final e in (scriptMeta['localizedDescriptions'] as Map).entries) {
+        final k = e.key.toString().trim();
+        final v = e.value?.toString().trim() ?? '';
+        if (k.isNotEmpty && v.isNotEmpty) localizedDescriptions[k] = v;
+      }
+    }
+    final rawBg = scriptMeta['runInBackground'];
+    final runInBackground = rawBg == true ||
+        (rawBg is String && rawBg.trim().toLowerCase() == 'true');
+    return ScriptingManifestMetadata(
+      rawColor: (rawColor != null && rawColor.isNotEmpty) ? rawColor : null,
+      accentBucket: legacyAccentBucket(rawColor),
+      remoteResource: remoteResource,
+      contributors: List<ScriptingContributor>.unmodifiable(contributors),
+      runInBackground: runInBackground,
+      intentInputTypes: List<String>.unmodifiable(intentInputTypes),
+      localizedNames: Map<String, String>.unmodifiable(localizedNames),
+      localizedDescriptions: Map<String, String>.unmodifiable(localizedDescriptions),
+      author: ScriptingContributor.tryParse(scriptMeta['author']),
+    );
+  }
+
+  /// Convenience wrapper around [parseManifestMetadata] for an imported [GbMiniAppPackage].
+  static ScriptingManifestMetadata parsePackageMetadata(GbMiniAppPackage pkg) =>
+      parseManifestMetadata(pkg.scriptingMeta);
 
   /// Exports a Scripting Mini-App as a valid pure-Dart uncompressed `.scripting` ZIP archive
   /// containing `<id>/script.json` + all source files AND raw binary assets — directly importable
@@ -859,25 +1238,136 @@ abstract final class ScriptingPackageImporter {
     return _buildStoredZip(entries);
   }
 
+  /// Resolves [relativePath] inside [rootDirectory] with strict zero-traversal
+  /// validation. Returns `null` if [relativePath] is empty, absolute, contains
+  /// `..`/`.`/backslashes/colons/control chars, or escapes [rootDirectory].
+  static String? resolveSafeAssetTargetPath(String rootDirectory, String relativePath) {
+    final cleanRoot = rootDirectory.replaceAll('\\', '/').trim();
+    if (cleanRoot.isEmpty || cleanRoot.contains('\u0000')) return null;
+    var normRoot = cleanRoot;
+    while (normRoot.length > 1 && normRoot.endsWith('/')) {
+      if (normRoot.length == 3 && normRoot[1] == ':') break;
+      normRoot = normRoot.substring(0, normRoot.length - 1);
+    }
+    final cleanRel = relativePath.trim();
+    if (!isSafeScriptingPath(cleanRel)) return null;
+    final candidate = '$normRoot/$cleanRel';
+    // Verify lexical normalization does not alter or escape the root prefix.
+    final segs = cleanRel.split('/');
+    for (final seg in segs) {
+      if (seg.isEmpty || seg == '.' || seg == '..') return null;
+    }
+    if (candidate == normRoot || !candidate.startsWith('$normRoot/')) return null;
+    return candidate;
+  }
+
+  static bool _shouldMaterializeEntry(String relPath, String value, {required bool includeTextFiles}) {
+    if (includeTextFiles) return true;
+    if (value.startsWith('data:') && value.contains(';base64,')) return true;
+    final ext = _extensionOf(relPath.toLowerCase());
+    return _materializableAssetExtensions.contains(ext);
+  }
+
+  /// Materializes binary & media/font assets (or all files when [includeTextFiles]
+  /// is `true`) from [pkg] into the Mini-App's sandboxed `Script.directory` via
+  /// [MiniAppFileSandbox], strictly rejecting any path-traversal attempts.
+  ///
+  /// Does not mutate [pkg.files], so [exportAsScriptingZipBytes] stays lossless.
+  static Future<ScriptingAssetMaterializationResult> materializePackageAssetsToDirectory(
+    GbMiniAppPackage pkg, {
+    MiniAppFileSandbox? sandbox,
+    bool includeTextFiles = false,
+    bool overwriteExisting = true,
+    int maxTotalBytes = 32 * 1024 * 1024,
+  }) async {
+    final effectiveSandbox = sandbox ?? MiniAppFileSandbox(pkg.id);
+    final rootDir = effectiveSandbox.rootPath;
+    final written = <String, String>{};
+    final rejected = <String, String>{};
+    var totalBytes = 0;
+
+    for (final entry in pkg.files.entries) {
+      final relPath = entry.key;
+      final val = entry.value;
+      final targetPath = resolveSafeAssetTargetPath(rootDir, relPath);
+      if (targetPath == null) {
+        rejected[relPath] = '非法或越界资源路径，已拦截';
+        continue;
+      }
+      if (!_shouldMaterializeEntry(relPath, val, includeTextFiles: includeTextFiles)) {
+        continue;
+      }
+
+      final Uint8List decodedBytes;
+      if (val.startsWith('data:') && val.contains(';base64,')) {
+        try {
+          final b64 = val.substring(val.indexOf(';base64,') + 8);
+          decodedBytes = base64Decode(b64);
+        } catch (_) {
+          rejected[relPath] = 'Base64 资源编码损坏，跳过写入';
+          continue;
+        }
+      } else {
+        decodedBytes = Uint8List.fromList(utf8.encode(val));
+      }
+
+      if (totalBytes + decodedBytes.length > maxTotalBytes) {
+        rejected[relPath] = '超出沙盒资源提取体积上限';
+        continue;
+      }
+
+      if (!overwriteExisting && await effectiveSandbox.exists(targetPath)) {
+        written[relPath] = targetPath;
+        continue;
+      }
+
+      try {
+        await effectiveSandbox.writeAsBytes(targetPath, decodedBytes);
+        totalBytes += decodedBytes.length;
+        written[relPath] = targetPath;
+      } catch (e) {
+        rejected[relPath] = '沙盒写入被拦截：$e';
+      }
+    }
+
+    return ScriptingAssetMaterializationResult(
+      rootDirectory: rootDir,
+      writtenPaths: Map<String, String>.unmodifiable(written),
+      rejectedPaths: Map<String, String>.unmodifiable(rejected),
+      totalBytesWritten: totalBytes,
+    );
+  }
+
   static GbMiniAppPackage _buildScriptingPackage({
     required Map<String, String> files,
     required String entryFile,
     String? widgetFile,
     required Map<String, dynamic> scriptMeta,
     required String fallbackName,
+    Locale? locale,
+    String? localeTag,
   }) {
+    final effectiveLocale =
+        (locale == null && (localeTag == null || localeTag.trim().isEmpty))
+            ? _kDefaultImportLocale
+            : locale;
     final name = _resolveLocalizedField(
           scriptMeta['localizedNames'],
           scriptMeta['name']?.toString(),
+          locale: effectiveLocale,
+          localeTag: localeTag,
         ) ??
         fallbackName;
     final subtitle = _resolveLocalizedField(
           scriptMeta['localizedDescriptions'],
           scriptMeta['description']?.toString(),
+          locale: effectiveLocale,
+          localeTag: localeTag,
         ) ??
         'Scripting TSX 原生小程序';
     final rawIcon = scriptMeta['icon']?.toString().trim() ?? 'sparkles';
-    final rawAccent = _normalizeAccent(scriptMeta['color']?.toString());
+    final rawColorStr = scriptMeta['color']?.toString().trim();
+    final rawAccent = _normalizeAccent(rawColorStr);
     final version = scriptMeta['version']?.toString().trim().isNotEmpty == true
         ? scriptMeta['version'].toString().trim()
         : '1.0.0';
@@ -899,6 +1389,36 @@ abstract final class ScriptingPackageImporter {
       }
     }
 
+    // Clone and preserve rich script.json metadata cleanly.
+    final normalizedMeta = Map<String, dynamic>.from(scriptMeta);
+    final parsedMeta = parseManifestMetadata(normalizedMeta);
+    if (parsedMeta.rawColor != null) {
+      normalizedMeta['color'] = parsedMeta.rawColor;
+    }
+    if (parsedMeta.remoteResource != null) {
+      normalizedMeta['remoteResource'] = parsedMeta.remoteResource!.toJson();
+    }
+    if (parsedMeta.contributors.isNotEmpty) {
+      normalizedMeta['contributors'] =
+          parsedMeta.contributors.map((c) => c.toJson()).toList(growable: false);
+    }
+    if (normalizedMeta.containsKey('runInBackground')) {
+      normalizedMeta['runInBackground'] = parsedMeta.runInBackground;
+    }
+    if (parsedMeta.intentInputTypes.isNotEmpty) {
+      normalizedMeta['intentInputTypes'] = parsedMeta.intentInputTypes;
+    }
+
+    // Extract package L10n dictionaries (l10n.json, strings/*.json, locales/*.json, *.lproj/Localizable.strings).
+    final l10nBundle = extractL10nBundle(
+      files,
+      locale: effectiveLocale,
+      localeTag: localeTag,
+    );
+    if (l10nBundle.isNotEmpty) {
+      normalizedMeta['_gbL10n'] = l10nBundle.toJson();
+    }
+
     // Ensure script.json is included in files map for Studio IDE multi-file editing
     final enrichedFiles = Map<String, String>.from(files);
     final parsedTheme = MiniAppThemeConfig.tryParse(scriptMeta['theme']);
@@ -918,7 +1438,7 @@ abstract final class ScriptingPackageImporter {
       widgetFile: widgetFile,
       files: enrichedFiles,
       permissions: declaredPerms,
-      scriptingMeta: scriptMeta,
+      scriptingMeta: normalizedMeta,
       updatedAtMs: DateTime.now().millisecondsSinceEpoch,
     );
 
@@ -933,30 +1453,569 @@ abstract final class ScriptingPackageImporter {
     return finalPkg.copyWith(files: enrichedFiles);
   }
 
-  static String? _resolveLocalizedField(Object? localized, String? fallback) {
-    if (localized is Map) {
-      for (final k in const ['zh', 'zh-Hans', 'zh-CN', 'zh_CN', 'en']) {
-        final v = localized[k]?.toString().trim();
-        if (v != null && v.isNotEmpty) return v;
+  static String _normalizeLocaleKey(String raw) =>
+      raw.trim().replaceAll('_', '-').toLowerCase();
+
+  static ({String lang, String? script, String? country})? _parseLocaleParts({
+    Locale? locale,
+    String? localeTag,
+  }) {
+    if (localeTag != null && localeTag.trim().isNotEmpty) {
+      final parts = _normalizeLocaleKey(localeTag)
+          .split('-')
+          .where((p) => p.isNotEmpty)
+          .toList();
+      if (parts.isEmpty) return null;
+      final lang = parts.first;
+      String? script;
+      String? country;
+      for (final seg in parts.skip(1)) {
+        if (seg.length == 4 && script == null) {
+          script = seg;
+        } else if ((seg.length == 2 || seg.length == 3) && country == null) {
+          country = seg;
+        }
       }
-      for (final v in localized.values) {
-        final s = v?.toString().trim();
-        if (s != null && s.isNotEmpty) return s;
+      return (lang: lang, script: script, country: country);
+    }
+    if (locale != null && locale.languageCode.trim().isNotEmpty) {
+      final lang = locale.languageCode.trim().toLowerCase();
+      final script = locale.scriptCode?.trim().toLowerCase();
+      final country = locale.countryCode?.trim().toLowerCase();
+      return (
+        lang: lang,
+        script: (script != null && script.isNotEmpty) ? script : null,
+        country: (country != null && country.isNotEmpty) ? country : null,
+      );
+    }
+    return null;
+  }
+
+  static List<String> _buildLocaleCandidateOrder({
+    Locale? locale,
+    String? localeTag,
+  }) {
+    final candidates = <String>[];
+    void addUnique(String? tag) {
+      if (tag == null || tag.isEmpty) return;
+      final norm = _normalizeLocaleKey(tag);
+      if (norm.isNotEmpty && !candidates.contains(norm)) {
+        candidates.add(norm);
       }
+    }
+
+    final parsed = _parseLocaleParts(locale: locale, localeTag: localeTag);
+    if (parsed != null) {
+      final lang = parsed.lang;
+      final script = parsed.script;
+      final country = parsed.country;
+      if (script != null && country != null) {
+        addUnique('$lang-$script-$country');
+      }
+      if (country != null) {
+        addUnique('$lang-$country');
+      }
+      if (script != null) {
+        addUnique('$lang-$script');
+      }
+      // Common Chinese script <-> region equivalences (e.g. zh-CN <-> zh-Hans, zh-TW/HK <-> zh-Hant).
+      if (lang == 'zh') {
+        if (script == 'hans' || country == 'cn' || country == 'sg') {
+          addUnique('zh-hans');
+          addUnique('zh-cn');
+        } else if (script == 'hant' ||
+            country == 'tw' ||
+            country == 'hk' ||
+            country == 'mo') {
+          addUnique('zh-hant');
+          addUnique('zh-tw');
+          addUnique('zh-hk');
+        }
+      }
+      addUnique(lang);
+    }
+    addUnique('en');
+    addUnique('en-us');
+    return candidates;
+  }
+
+  /// Dynamically resolves a localized field map (`localizedNames`, `localizedDescriptions`)
+  /// using the caller's [locale] / [localeTag]:
+  /// exact language+script/region match -> language match -> `en` -> first available key -> [fallback].
+  static String? resolveLocalizedField(
+    Object? localized,
+    String? fallback, {
+    Locale? locale,
+    String? localeTag,
+  }) =>
+      _resolveLocalizedField(
+        localized,
+        fallback,
+        locale: locale,
+        localeTag: localeTag,
+      );
+
+  static String? _resolveLocalizedField(
+    Object? localized,
+    String? fallback, {
+    Locale? locale,
+    String? localeTag,
+  }) {
+    if (localized is Map && localized.isNotEmpty) {
+      final normalizedMap = <String, String>{};
+      String? firstAvailable;
+      for (final entry in localized.entries) {
+        final val = entry.value?.toString().trim() ?? '';
+        if (val.isEmpty) continue;
+        firstAvailable ??= val;
+        final normKey = _normalizeLocaleKey(entry.key.toString());
+        if (normKey.isNotEmpty && !normalizedMap.containsKey(normKey)) {
+          normalizedMap[normKey] = val;
+        }
+      }
+
+      final candidates =
+          _buildLocaleCandidateOrder(locale: locale, localeTag: localeTag);
+      for (final cand in candidates) {
+        final hit = normalizedMap[cand];
+        if (hit != null && hit.isNotEmpty) return hit;
+      }
+
+      // Secondary prefix match on requested language (e.g. `fr` matching `fr-ca`).
+      final parsed = _parseLocaleParts(locale: locale, localeTag: localeTag);
+      if (parsed != null) {
+        final langPrefix = '${parsed.lang}-';
+        for (final entry in normalizedMap.entries) {
+          if (entry.key.startsWith(langPrefix)) return entry.value;
+        }
+      }
+      // English prefix fallback (`en-*`)
+      for (final entry in normalizedMap.entries) {
+        if (entry.key.startsWith('en-')) return entry.value;
+      }
+      if (firstAvailable != null) return firstAvailable;
     }
     final f = fallback?.trim();
     return (f != null && f.isNotEmpty) ? f : null;
   }
 
-  static String _normalizeAccent(String? raw) {
+  /// Parses an Apple `*.lproj/Localizable.strings` file into a key-value map.
+  ///
+  /// Supports `/* ... */` and `// ...` comments, quoted/unquoted keys, and
+  /// standard escapes (`\n`, `\r`, `\t`, `\"`, `\\`, `\uXXXX`, `\UXXXX`).
+  static Map<String, String> parseLocalizableStrings(String content) {
+    final result = <String, String>{};
+    final s = _stripBom(content);
+    var i = 0;
+
+    void skipWhitespaceAndComments() {
+      while (i < s.length) {
+        final ch = s[i];
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+          i++;
+          continue;
+        }
+        if (ch == '/' && i + 1 < s.length) {
+          if (s[i + 1] == '/') {
+            i += 2;
+            while (i < s.length && s[i] != '\n') {
+              i++;
+            }
+            continue;
+          }
+          if (s[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < s.length && !(s[i] == '*' && s[i + 1] == '/')) {
+              i++;
+            }
+            i = (i + 1 < s.length) ? i + 2 : s.length;
+            continue;
+          }
+        }
+        break;
+      }
+    }
+
+    String? readQuotedString() {
+      if (i >= s.length || s[i] != '"') return null;
+      i++; // consume opening quote
+      final buf = StringBuffer();
+      while (i < s.length) {
+        final ch = s[i++];
+        if (ch == '"') return buf.toString();
+        if (ch == r'\' && i < s.length) {
+          final esc = s[i++];
+          switch (esc) {
+            case 'n':
+              buf.write('\n');
+            case 'r':
+              buf.write('\r');
+            case 't':
+              buf.write('\t');
+            case '"':
+              buf.write('"');
+            case r'\':
+              buf.write(r'\');
+            case 'u' || 'U':
+              if (i + 4 <= s.length) {
+                final hex = s.substring(i, i + 4);
+                final code = int.tryParse(hex, radix: 16);
+                if (code != null) {
+                  buf.writeCharCode(code);
+                  i += 4;
+                } else {
+                  buf.write(esc);
+                }
+              } else {
+                buf.write(esc);
+              }
+            default:
+              buf.write(esc);
+          }
+        } else {
+          buf.write(ch);
+        }
+      }
+      return null;
+    }
+
+    String? readToken() {
+      if (i >= s.length) return null;
+      if (s[i] == '"') return readQuotedString();
+      final start = i;
+      while (i < s.length &&
+          s[i] != '=' &&
+          s[i] != ';' &&
+          s[i] != ' ' &&
+          s[i] != '\t' &&
+          s[i] != '\r' &&
+          s[i] != '\n') {
+        i++;
+      }
+      return i > start ? s.substring(start, i) : null;
+    }
+
+    while (i < s.length) {
+      skipWhitespaceAndComments();
+      if (i >= s.length) break;
+      final key = readToken();
+      if (key == null || key.isEmpty) {
+        i++;
+        continue;
+      }
+      skipWhitespaceAndComments();
+      if (i >= s.length || s[i] != '=') {
+        while (i < s.length && s[i] != ';') {
+          i++;
+        }
+        if (i < s.length) i++;
+        continue;
+      }
+      i++; // consume '='
+      skipWhitespaceAndComments();
+      final value = readToken();
+      skipWhitespaceAndComments();
+      if (i < s.length && s[i] == ';') i++;
+      if (value != null) {
+        result[key] = value;
+      }
+    }
+    return result;
+  }
+
+  static bool _looksLikeLocaleTagKey(String raw) {
+    final norm = _normalizeLocaleKey(raw);
+    if (norm == 'base' || norm == 'default') return true;
+    return RegExp(r'^[a-z]{2,3}(?:-[a-z0-9]{2,8}){0,2}$').hasMatch(norm);
+  }
+
+  static void _flattenJsonStrings(
+    Map<dynamic, dynamic> source,
+    Map<String, String> target, {
+    String prefix = '',
+  }) {
+    for (final entry in source.entries) {
+      final seg = entry.key.toString().trim();
+      if (seg.isEmpty) continue;
+      final fullKey = prefix.isEmpty ? seg : '$prefix.$seg';
+      final val = entry.value;
+      if (val is Map) {
+        _flattenJsonStrings(val, target, prefix: fullKey);
+      } else if (val != null) {
+        target[fullKey] = val.toString();
+      }
+    }
+  }
+
+  /// Extracts L10n dictionaries from `l10n.json`, `strings/*.json`, `locales/*.json`,
+  /// and `*.lproj/Localizable.strings`, returning a [ScriptingL10nBundle] ready
+  /// for runtime `L10n` global injection.
+  static ScriptingL10nBundle extractL10nBundle(
+    Map<String, String> files, {
+    Locale? locale,
+    String? localeTag,
+  }) {
+    final tables = <String, Map<String, String>>{};
+    Map<String, String> bucketFor(String loc) {
+      final clean = loc.trim();
+      final key = clean.isEmpty ? 'default' : clean;
+      return tables.putIfAbsent(key, () => <String, String>{});
+    }
+
+    for (final entry in files.entries) {
+      final path = entry.key;
+      final lower = path.toLowerCase();
+      final raw = entry.value;
+
+      // 1. Root `l10n.json`
+      if (lower == 'l10n.json') {
+        try {
+          final decoded = jsonDecode(raw);
+          if (decoded is Map && decoded.isNotEmpty) {
+            final mapValues = decoded.values.whereType<Map>().toList();
+            final topAllMaps = mapValues.length == decoded.length;
+            final topKeysLookLocale =
+                decoded.keys.every((k) => _looksLikeLocaleTagKey(k.toString()));
+            if (topAllMaps && topKeysLookLocale) {
+              // Locale-keyed: { "en": { "hello": "Hello" }, "zh-Hans": { "hello": "你好" } }
+              for (final e in decoded.entries) {
+                _flattenJsonStrings(
+                  e.value as Map,
+                  bucketFor(e.key.toString()),
+                );
+              }
+            } else if (topAllMaps &&
+                mapValues.every((m) =>
+                    m.isNotEmpty &&
+                    m.keys.every((k) => _looksLikeLocaleTagKey(k.toString())) &&
+                    m.values.every((v) => v is! Map))) {
+              // Key-first: { "hello": { "en": "Hello", "zh": "你好" } }
+              for (final e in decoded.entries) {
+                final strKey = e.key.toString().trim();
+                if (strKey.isEmpty) continue;
+                for (final locEntry in (e.value as Map).entries) {
+                  if (locEntry.value != null) {
+                    bucketFor(locEntry.key.toString())[strKey] =
+                        locEntry.value.toString();
+                  }
+                }
+              }
+            } else {
+              _flattenJsonStrings(decoded, bucketFor('default'));
+            }
+          }
+        } catch (_) {}
+        continue;
+      }
+
+      // 2. `strings/<locale>.json`, `locales/<locale>.json`, or `locales/<locale>/<ns>.json`
+      final jsonDirMatch = RegExp(
+        r'^(?:strings|locales)/([^/]+)(?:/([^/]+))?\.json$',
+        caseSensitive: false,
+      ).firstMatch(path);
+      if (jsonDirMatch != null) {
+        final loc = jsonDirMatch.group(1)!;
+        final ns = jsonDirMatch.group(2);
+        try {
+          final decoded = jsonDecode(raw);
+          if (decoded is Map) {
+            final prefix = (ns != null &&
+                    ns.isNotEmpty &&
+                    ns.toLowerCase() != 'translation' &&
+                    ns.toLowerCase() != 'common' &&
+                    ns.toLowerCase() != 'index')
+                ? ns
+                : '';
+            _flattenJsonStrings(decoded, bucketFor(loc), prefix: prefix);
+          }
+        } catch (_) {}
+        continue;
+      }
+
+      // 3. `*.lproj/Localizable.strings` (at root or under a subdirectory like `Resources/`)
+      final lprojMatch = RegExp(
+        r'(?:^|/)([^/]+)\.lproj/localizable\.strings$',
+        caseSensitive: false,
+      ).firstMatch(path);
+      if (lprojMatch != null) {
+        final loc = lprojMatch.group(1)!;
+        final parsed = parseLocalizableStrings(raw);
+        if (parsed.isNotEmpty) {
+          bucketFor(loc).addAll(parsed);
+        }
+      }
+    }
+
+    if (tables.isEmpty) {
+      return const ScriptingL10nBundle();
+    }
+
+    // Build normalized lookup index -> original locale key.
+    final normToOriginal = <String, String>{};
+    for (final key in tables.keys) {
+      final norm = _normalizeLocaleKey(key);
+      normToOriginal.putIfAbsent(norm, () => key);
+    }
+
+    String? pickLocaleKey() {
+      final candidates =
+          _buildLocaleCandidateOrder(locale: locale, localeTag: localeTag);
+      for (final cand in candidates) {
+        final hit = normToOriginal[cand];
+        if (hit != null) return hit;
+      }
+      final parsed = _parseLocaleParts(locale: locale, localeTag: localeTag);
+      if (parsed != null) {
+        final prefix = '${parsed.lang}-';
+        for (final entry in normToOriginal.entries) {
+          if (entry.key.startsWith(prefix)) return entry.value;
+        }
+      }
+      for (final fallbackKey in const ['en', 'en-us', 'base', 'default']) {
+        final hit = normToOriginal[fallbackKey];
+        if (hit != null) return hit;
+      }
+      return tables.keys.first;
+    }
+
+    final resolvedKey = pickLocaleKey();
+    final mergedStrings = <String, String>{};
+    // Seed fallback base (`default` -> `base` -> `en` -> `en-us`) so missing keys degrade cleanly.
+    for (final seedKey in const ['default', 'base', 'en', 'en-us']) {
+      final orig = normToOriginal[seedKey];
+      if (orig != null && orig != resolvedKey) {
+        mergedStrings.addAll(tables[orig]!);
+      }
+    }
+    if (resolvedKey != null) {
+      mergedStrings.addAll(tables[resolvedKey]!);
+    }
+
+    final frozenLocales = <String, Map<String, String>>{
+      for (final e in tables.entries) e.key: Map<String, String>.unmodifiable(e.value),
+    };
+    return ScriptingL10nBundle(
+      locales: Map<String, Map<String, String>>.unmodifiable(frozenLocales),
+      resolvedLocale: resolvedKey,
+      strings: Map<String, String>.unmodifiable(mergedStrings),
+    );
+  }
+
+  static const Set<String> _kPreservedSwiftUiColorNames = <String>{
+    'systemblue',
+    'systemgreen',
+    'systemindigo',
+    'systemorange',
+    'systempink',
+    'systempurple',
+    'systemred',
+    'systemteal',
+    'systemyellow',
+    'systemcyan',
+    'systemmint',
+    'systembrown',
+    'systemgray',
+    'systemgray2',
+    'systemgray3',
+    'systemgray4',
+    'systemgray5',
+    'systemgray6',
+    'blue',
+    'purple',
+    'pink',
+    'yellow',
+    'cyan',
+    'mint',
+    'brown',
+    'gray',
+    'grey',
+    'violet',
+    'coral',
+    'magenta',
+    'crimson',
+    'terracotta',
+    'accentcolor',
+    'primary',
+    'secondary',
+    'label',
+    'secondarylabel',
+    'white',
+    'black',
+  };
+
+  /// Maps any color string (hex, CSS rgb/rgba, SwiftUI name, or GrassBag accent)
+  /// into one of the 5 legacy GrassBag accent buckets for backward compatibility.
+  static String legacyAccentBucket(String? raw) {
     final s = (raw ?? '').trim().toLowerCase();
     if (s.isEmpty) return 'indigo';
     if (s.contains('purple') || s.contains('indigo') || s.contains('violet')) return 'indigo';
     if (s.contains('green') || s.contains('mint') || s.contains('emerald')) return 'emerald';
-    if (s.contains('orange') || s.contains('yellow') || s.contains('amber')) return 'amber';
-    if (s.contains('red') || s.contains('pink') || s.contains('rose')) return 'rose';
+    if (s.contains('orange') || s.contains('yellow') || s.contains('amber') || s.contains('brown')) {
+      return 'amber';
+    }
+    if (s.contains('red') ||
+        s.contains('pink') ||
+        s.contains('rose') ||
+        s.contains('coral') ||
+        s.contains('crimson') ||
+        s.contains('magenta')) {
+      return 'rose';
+    }
     if (s.contains('teal') || s.contains('cyan') || s.contains('blue')) return 'teal';
+    final parsed = MiniAppThemeColorUtils.parseColor(raw);
+    if (parsed != null) {
+      final r = (parsed.r * 255).round();
+      final g = (parsed.g * 255).round();
+      final b = (parsed.b * 255).round();
+      if (g >= r && g >= b && g - r >= 24) return 'emerald';
+      if (r >= g && r >= b) {
+        return (g >= 120 && r - b >= 40) ? 'amber' : 'rose';
+      }
+      if (b >= r && b >= g) {
+        return (g >= 110 && g > r) ? 'teal' : 'indigo';
+      }
+    }
     return 'indigo';
+  }
+
+  static String _normalizeAccent(String? raw) {
+    final trimmed = (raw ?? '').trim();
+    if (trimmed.isEmpty) return 'indigo';
+    final lower = trimmed.toLowerCase();
+
+    // 1. Preserve exact CSS hex colors (#RGB, #RGBA, #RRGGBB, #RRGGBBAA) & 0xAARRGGBB.
+    if (RegExp(r'^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$')
+            .hasMatch(trimmed) ||
+        RegExp(r'^0[xX][0-9a-fA-F]{8}$').hasMatch(trimmed)) {
+      return trimmed;
+    }
+
+    // 2. Preserve exact CSS rgb(...) / rgba(...) colors.
+    if (RegExp(
+      r'^rgba?\(\s*\d+(?:\.\d+)?\s*,\s*\d+(?:\.\d+)?\s*,\s*\d+(?:\.\d+)?(?:\s*,\s*\d+(?:\.\d+)?)?\s*\)$',
+      caseSensitive: false,
+    ).hasMatch(trimmed)) {
+      return trimmed;
+    }
+
+    // 3. Keep legacy 5-bucket canonical names & existing simple aliases backward-compatible.
+    switch (lower) {
+      case 'indigo' || 'emerald' || 'amber' || 'rose' || 'teal':
+        return lower;
+      case 'green':
+        return 'emerald';
+      case 'orange':
+        return 'amber';
+      case 'red':
+        return 'rose';
+    }
+
+    // 4. Preserve exact SwiftUI / iOS semantic color names (e.g. systemBlue, systemPink, mint, coral).
+    if (_kPreservedSwiftUiColorNames.contains(lower)) {
+      return trimmed;
+    }
+
+    return legacyAccentBucket(trimmed);
   }
 
   static String _slugifyId(String raw) {

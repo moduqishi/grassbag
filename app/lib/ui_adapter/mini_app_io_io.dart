@@ -143,14 +143,34 @@ bool isMiniAppLinkLocalAddress(InternetAddress addr) {
   return false;
 }
 
-/// Returns `true` if [addr] is loopback (`127.0.0.0/8`, `::1`, `0.0.0.0/8`, `::`)
-/// or link-local (`169.254.0.0/16`, `fe80::/10`), including IPv4-mapped IPv6 forms.
-bool isMiniAppLoopbackOrLinkLocalAddress(InternetAddress addr) {
-  if (isMiniAppLinkLocalAddress(addr)) return true;
+/// Returns `true` if [addr] is a loopback address (`127.0.0.0/8`, `::1`,
+/// or IPv4-mapped IPv6 loopback `::ffff:127.0.0.0/104`).
+bool isMiniAppLoopbackAddress(InternetAddress addr) {
   if (addr.isLoopback) return true;
   final raw = addr.rawAddress;
   if (addr.type == InternetAddressType.IPv4 && raw.length == 4) {
-    return raw[0] == 127 || raw[0] == 0;
+    return raw[0] == 127;
+  }
+  if (addr.type == InternetAddressType.IPv6 && raw.length == 16) {
+    final isV4Mapped = raw.sublist(0, 10).every((b) => b == 0) &&
+        raw[10] == 0xff &&
+        raw[11] == 0xff;
+    if (isV4Mapped) {
+      return raw[12] == 127;
+    }
+  }
+  return false;
+}
+
+/// Returns `true` if [addr] is loopback (`127.0.0.0/8`, `::1`, `0.0.0.0/8`, `::`)
+/// or link-local (`169.254.0.0/16`, `fe80::/10`), including IPv4-mapped IPv6 forms.
+bool isMiniAppLoopbackOrLinkLocalAddress(InternetAddress addr) {
+  if (isMiniAppLinkLocalAddress(addr) || isMiniAppLoopbackAddress(addr)) {
+    return true;
+  }
+  final raw = addr.rawAddress;
+  if (addr.type == InternetAddressType.IPv4 && raw.length == 4) {
+    return raw[0] == 0;
   }
   if (addr.type == InternetAddressType.IPv6 && raw.length == 16) {
     if (raw.every((b) => b == 0)) return true; // ::
@@ -158,7 +178,7 @@ bool isMiniAppLoopbackOrLinkLocalAddress(InternetAddress addr) {
         raw[10] == 0xff &&
         raw[11] == 0xff;
     if (isV4Mapped) {
-      return raw[12] == 127 || raw[12] == 0;
+      return raw[12] == 0;
     }
   }
   return false;
@@ -173,15 +193,47 @@ bool isMiniAppLinkLocalHost(String rawHost) {
   return false;
 }
 
+/// Returns `true` if [rawHost] syntactically identifies a loopback host
+/// (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`, or IPv4-mapped IPv6
+/// loopback such as `::ffff:127.0.0.1` / `::ffff:7f00:1`).
+bool isMiniAppLoopbackHost(String rawHost) {
+  final h = _normalizeHostLiteral(rawHost);
+  if (h.isEmpty) return false;
+  if (h == 'localhost' ||
+      (h.endsWith('.localhost') && h.length > '.localhost'.length)) {
+    return true;
+  }
+  final ip = InternetAddress.tryParse(h);
+  if (ip != null) return isMiniAppLoopbackAddress(ip);
+  return false;
+}
+
 /// Returns `true` if [rawHost] syntactically identifies localhost, loopback,
 /// unspecified (`0.0.0.0`/`::`), or link-local (`169.254.0.0/16`/`fe80::/10`).
 bool isMiniAppLoopbackOrLinkLocalHost(String rawHost) {
+  if (isMiniAppLoopbackHost(rawHost)) return true;
   final h = _normalizeHostLiteral(rawHost);
   if (h.isEmpty) return false;
-  if (h == 'localhost' || h.endsWith('.localhost')) return true;
+  if (h.endsWith('.localhost')) return true;
   final ip = InternetAddress.tryParse(h);
   if (ip != null) return isMiniAppLoopbackOrLinkLocalAddress(ip);
   return false;
+}
+
+/// Resolves the proxy policy for mini-app HTTP/WebSocket [uri]:
+/// - Always returns `'DIRECT'` for loopback hosts (`127.0.0.0/8`, `localhost`,
+///   `*.localhost`, `::1`, and IPv4-mapped IPv6 loopback forms such as
+///   `::ffff:127.0.0.1` / `::ffff:7f00:1`) so system/VPN proxies cannot hijack
+///   local loopback requests or receive local credentials.
+/// - Falls back to [HttpClient.findProxyFromEnvironment] for non-loopback hosts.
+String resolveMiniAppProxyForUri(
+  Uri uri, {
+  Map<String, String>? environment,
+}) {
+  if (isMiniAppLoopbackHost(uri.host)) {
+    return 'DIRECT';
+  }
+  return HttpClient.findProxyFromEnvironment(uri, environment: environment);
 }
 
 /// Asynchronous DNS host resolver signature (defaults to [InternetAddress.lookup],
@@ -329,6 +381,7 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
   int maxRedirects = 5,
   bool treatInitialHostAsExternalForTest = false,
   MiniAppHostResolver? hostResolver,
+  HttpClient Function()? httpClientFactory,
 }) async {
   final initialUri = Uri.tryParse(url.trim());
   if (initialUri == null ||
@@ -371,7 +424,10 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
     },
   );
 
-  final client = HttpClient()..connectionTimeout = timeout;
+  final client = httpClientFactory != null
+      ? httpClientFactory()
+      : (HttpClient()..findProxy = resolveMiniAppProxyForUri);
+  client.connectionTimeout = timeout;
   try {
     var currentUri = initialUri;
     var currentMethod = method.toUpperCase();
@@ -1177,8 +1233,10 @@ class MiniAppWebSocketHandle {
       }
 
       final budget = remainingBudget();
-      final client = (httpClientFactory?.call() ?? HttpClient())
-        ..connectionTimeout = budget;
+      final client = httpClientFactory != null
+          ? httpClientFactory()
+          : (HttpClient()..findProxy = resolveMiniAppProxyForUri);
+      client.connectionTimeout = budget;
       _connectingClient = client;
 
       var handshakeAbandoned = false;

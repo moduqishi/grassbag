@@ -269,6 +269,161 @@ void main() {
       expect(errors, isEmpty);
       expect(handle.readyState, 3);
     });
+
+    test('default WebSocket HttpClient mounts resolveMiniAppProxyForUri for loopback bypass', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      server.listen((HttpRequest req) async {
+        final ws = await WebSocketTransformer.upgrade(req);
+        ws.listen((dynamic data) => ws.add('ws:$data'));
+      });
+
+      final spy = _WsProxySpyHttpClient(HttpClient());
+      final capturedClient = Completer<HttpClient?>();
+      final opened = Completer<void>();
+      final message = Completer<Object>();
+      final closed = Completer<int>();
+
+      await HttpOverrides.runZoned(
+        () async {
+          final handle = MiniAppWebSocketHandle.connect(
+            'ws://127.0.0.1:${server.port}/proxy-default',
+            connectTimeout: const Duration(seconds: 5),
+            webSocketConnector: (
+              String url, {
+              Iterable<String>? protocols,
+              HttpClient? customClient,
+            }) {
+              if (!capturedClient.isCompleted) {
+                capturedClient.complete(customClient);
+              }
+              return WebSocket.connect(
+                url,
+                protocols: protocols,
+                customClient: customClient,
+              );
+            },
+            onOpen: () {
+              if (!opened.isCompleted) opened.complete();
+            },
+            onMessage: (Object data) {
+              if (!message.isCompleted) message.complete(data);
+            },
+            onClose: (int code, String reason) {
+              if (!closed.isCompleted) closed.complete(code);
+            },
+          );
+
+          await opened.future.timeout(const Duration(seconds: 5));
+          final usedClient = await capturedClient.future.timeout(const Duration(seconds: 5));
+          expect(identical(usedClient, spy), isTrue);
+          expect(spy.findProxySetterCalls, 1);
+          expect(identical(spy.assignedFindProxy, resolveMiniAppProxyForUri), isTrue);
+
+          handle.send('hi');
+          expect(await message.future.timeout(const Duration(seconds: 5)), 'ws:hi');
+          handle.close(1000, 'done');
+          expect(await closed.future.timeout(const Duration(seconds: 5)), 1000);
+        },
+        createHttpClient: (_) => spy,
+      );
+    });
+
+    test('external httpClientFactory custom findProxy is never overwritten by MiniAppWebSocketHandle', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      server.listen((HttpRequest req) async {
+        final ws = await WebSocketTransformer.upgrade(req);
+        ws.listen((dynamic data) => ws.add('custom:$data'));
+      });
+
+      final seenUris = <Uri>[];
+      String callerFindProxy(Uri uri) {
+        seenUris.add(uri);
+        return 'DIRECT';
+      }
+
+      final customClient = _WsProxySpyHttpClient(HttpClient())
+        ..findProxy = callerFindProxy;
+      expect(customClient.findProxySetterCalls, 1);
+
+      final opened = Completer<void>();
+      final message = Completer<Object>();
+      final closed = Completer<int>();
+      final errors = <String>[];
+
+      final handle = MiniAppWebSocketHandle.connect(
+        'ws://127.0.0.1:${server.port}/proxy-custom',
+        connectTimeout: const Duration(seconds: 5),
+        httpClientFactory: () => customClient,
+        onOpen: () {
+          if (!opened.isCompleted) opened.complete();
+        },
+        onMessage: (Object data) {
+          if (!message.isCompleted) message.complete(data);
+        },
+        onError: errors.add,
+        onClose: (int code, String reason) {
+          if (!closed.isCompleted) closed.complete(code);
+        },
+      );
+
+      await opened.future.timeout(const Duration(seconds: 5));
+      expect(customClient.findProxySetterCalls, 1);
+      expect(identical(customClient.assignedFindProxy, callerFindProxy), isTrue);
+      expect(seenUris, isNotEmpty);
+      expect(seenUris.first.host, '127.0.0.1');
+
+      handle.send('ok');
+      expect(await message.future.timeout(const Duration(seconds: 5)), 'custom:ok');
+      handle.close(1000, 'done');
+      expect(await closed.future.timeout(const Duration(seconds: 5)), 1000);
+      expect(errors, isEmpty);
+    });
+
+    test('resolveMiniAppProxyForUri isolates loopback and IPv4-mapped IPv6 loopback from system proxy', () {
+      const env = <String, String>{
+        'http_proxy': 'http://127.0.0.1:7890',
+        'https_proxy': 'http://127.0.0.1:7890',
+      };
+
+      expect(
+        resolveMiniAppProxyForUri(Uri.parse('ws://127.0.0.1:8080/ws'), environment: env),
+        'DIRECT',
+      );
+      expect(
+        resolveMiniAppProxyForUri(Uri.parse('wss://localhost:8443/ws'), environment: env),
+        'DIRECT',
+      );
+      expect(
+        resolveMiniAppProxyForUri(Uri.parse('ws://dev.localhost:8080/ws'), environment: env),
+        'DIRECT',
+      );
+      expect(
+        resolveMiniAppProxyForUri(Uri.parse('ws://[::1]:8080/ws'), environment: env),
+        'DIRECT',
+      );
+      expect(
+        resolveMiniAppProxyForUri(Uri.parse('ws://[::ffff:127.0.0.1]:8080/ws'), environment: env),
+        'DIRECT',
+      );
+      expect(
+        resolveMiniAppProxyForUri(Uri.parse('ws://[::ffff:7f00:1]:8080/ws'), environment: env),
+        'DIRECT',
+      );
+
+      final externalHttp = Uri.parse('http://example.com/ws');
+      expect(
+        resolveMiniAppProxyForUri(externalHttp, environment: env),
+        HttpClient.findProxyFromEnvironment(externalHttp, environment: env),
+      );
+      expect(
+        resolveMiniAppProxyForUri(externalHttp, environment: env),
+        contains('PROXY 127.0.0.1:7890'),
+      );
+    });
   });
 
   group('MiniAppFileSandbox same-path moveFile / moveFileSync & root protection', () {
@@ -462,4 +617,40 @@ void main() {
       expect(sandbox.readAsStringSync('Documents/keep.txt'), 'keep-doc');
     });
   });
+}
+
+class _WsProxySpyHttpClient implements HttpClient {
+  _WsProxySpyHttpClient(this._inner);
+
+  final HttpClient _inner;
+  String Function(Uri url)? assignedFindProxy;
+  int findProxySetterCalls = 0;
+
+  @override
+  set findProxy(String Function(Uri url)? f) {
+    findProxySetterCalls++;
+    assignedFindProxy = f;
+    _inner.findProxy = f;
+  }
+
+  @override
+  Duration? get connectionTimeout => _inner.connectionTimeout;
+
+  @override
+  set connectionTimeout(Duration? value) {
+    _inner.connectionTimeout = value;
+  }
+
+  @override
+  Future<HttpClientRequest> openUrl(String method, Uri url) =>
+      _inner.openUrl(method, url);
+
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) => _inner.getUrl(url);
+
+  @override
+  void close({bool force = false}) => _inner.close(force: force);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

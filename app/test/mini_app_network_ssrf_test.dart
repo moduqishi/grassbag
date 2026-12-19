@@ -433,4 +433,174 @@ void main() {
       expect(resMeta.ok, isFalse);
     });
   });
+
+  group('resolveMiniAppProxyForUri & HTTP proxy hardening', () {
+    const proxyEnv = <String, String>{
+      'http_proxy': 'http://proxy.example.invalid:8080',
+      'https_proxy': 'http://secure-proxy.example.invalid:8443',
+      'HTTP_PROXY': 'http://proxy.example.invalid:8080',
+      'HTTPS_PROXY': 'http://secure-proxy.example.invalid:8443',
+    };
+
+    test('forces DIRECT for loopback hosts (127/8, localhost, *.localhost, ::1, IPv4-mapped IPv6)', () {
+      const loopbackUris = <String>[
+        'http://127.0.0.1:8080/api',
+        'https://127.0.0.1:8443/api',
+        'http://127.0.0.2/api',
+        'http://127.255.255.254:9000/api',
+        'http://localhost:3000/api',
+        'https://LOCALHOST.:3000/api',
+        'http://sub.localhost:8080/api',
+        'https://a.b.LOCALHOST./api',
+        'http://[::1]:8080/api',
+        'https://[0:0:0:0:0:0:0:1]:8443/api',
+        'http://[::1%25lo0]:8080/api',
+        'http://[::ffff:127.0.0.1]:8080/api',
+        'https://[::ffff:127.1.2.3]:8443/api',
+        'http://[::ffff:7f00:1]:8080/api',
+        'http://[::ffff:7f00:0001]:8080/api',
+        'http://[0:0:0:0:0:ffff:127.0.0.1]:8080/api',
+        'ws://127.0.0.1:8080/ws',
+        'wss://localhost:8443/ws',
+        'ws://[::1]:8080/ws',
+        'ws://[::ffff:7f00:1]:8080/ws',
+      ];
+
+      for (final raw in loopbackUris) {
+        final uri = Uri.parse(raw);
+        expect(
+          resolveMiniAppProxyForUri(uri, environment: proxyEnv),
+          'DIRECT',
+          reason: 'Loopback URI "$raw" must bypass proxy and return DIRECT',
+        );
+      }
+    });
+
+    test('falls back to HttpClient.findProxyFromEnvironment for non-loopback hosts', () {
+      const nonLoopbackHttpUris = <String>[
+        'http://api.example.com/v1',
+        'http://notlocalhost/v1',
+        'http://localhost.example.com/v1',
+        'http://128.0.0.1/v1',
+        'http://10.0.0.1/v1',
+        'http://93.184.216.34/v1',
+        'http://[2606:2800:220:1:248:1893:25c8:1946]/v1',
+        'http://[::ffff:128.0.0.1]/v1',
+        'http://[::ffff:93.184.216.34]/v1',
+      ];
+
+      for (final raw in nonLoopbackHttpUris) {
+        final uri = Uri.parse(raw);
+        expect(
+          resolveMiniAppProxyForUri(uri, environment: proxyEnv),
+          HttpClient.findProxyFromEnvironment(uri, environment: proxyEnv),
+          reason: 'Non-loopback HTTP URI "$raw" must delegate to findProxyFromEnvironment',
+        );
+        expect(
+          resolveMiniAppProxyForUri(uri, environment: proxyEnv),
+          contains('PROXY proxy.example.invalid:8080'),
+        );
+      }
+
+      final httpsUri = Uri.parse('https://api.example.com/v1');
+      expect(
+        resolveMiniAppProxyForUri(httpsUri, environment: proxyEnv),
+        HttpClient.findProxyFromEnvironment(httpsUri, environment: proxyEnv),
+      );
+      expect(
+        resolveMiniAppProxyForUri(httpsUri, environment: proxyEnv),
+        contains('PROXY secure-proxy.example.invalid:8443'),
+      );
+
+      // Respects no_proxy from environment for non-loopback hosts.
+      final noProxyEnv = <String, String>{
+        ...proxyEnv,
+        'no_proxy': 'api.example.com',
+      };
+      expect(
+        resolveMiniAppProxyForUri(httpsUri, environment: noProxyEnv),
+        'DIRECT',
+      );
+      expect(
+        resolveMiniAppProxyForUri(httpsUri, environment: const <String, String>{}),
+        'DIRECT',
+      );
+    });
+
+    test('miniAppHttpFetch mounts resolveMiniAppProxyForUri by default and preserves custom httpClientFactory', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      server.listen((req) {
+        req.response
+          ..statusCode = 200
+          ..write('proxy-ok')
+          ..close();
+      });
+
+      // 1. Default HttpClient (no httpClientFactory) gets resolveMiniAppProxyForUri.
+      final defaultSpy = _ProxySpyHttpClient(HttpClient());
+      final defaultResp = await HttpOverrides.runZoned(
+        () => miniAppHttpFetch('http://127.0.0.1:${server.port}/default'),
+        createHttpClient: (_) => defaultSpy,
+      );
+      expect(defaultResp.status, 200);
+      expect(defaultResp.bodyText, 'proxy-ok');
+      expect(defaultSpy.findProxySetterCalls, 1);
+      expect(identical(defaultSpy.assignedFindProxy, resolveMiniAppProxyForUri), isTrue);
+
+      // 2. External httpClientFactory must NOT have its findProxy silently overwritten.
+      final seenUris = <Uri>[];
+      String customFindProxy(Uri uri) {
+        seenUris.add(uri);
+        return 'DIRECT';
+      }
+
+      final customSpy = _ProxySpyHttpClient(HttpClient())..findProxy = customFindProxy;
+      expect(customSpy.findProxySetterCalls, 1);
+
+      final customResp = await miniAppHttpFetch(
+        'http://127.0.0.1:${server.port}/custom',
+        httpClientFactory: () => customSpy,
+      );
+      expect(customResp.status, 200);
+      expect(customResp.bodyText, 'proxy-ok');
+      expect(customSpy.findProxySetterCalls, 1);
+      expect(identical(customSpy.assignedFindProxy, customFindProxy), isTrue);
+      expect(seenUris, isNotEmpty);
+      expect(seenUris.first.host, '127.0.0.1');
+    });
+  });
+}
+
+class _ProxySpyHttpClient implements HttpClient {
+  _ProxySpyHttpClient(this._inner);
+
+  final HttpClient _inner;
+  String Function(Uri url)? assignedFindProxy;
+  int findProxySetterCalls = 0;
+
+  @override
+  set findProxy(String Function(Uri url)? f) {
+    findProxySetterCalls++;
+    assignedFindProxy = f;
+    _inner.findProxy = f;
+  }
+
+  @override
+  Duration? get connectionTimeout => _inner.connectionTimeout;
+
+  @override
+  set connectionTimeout(Duration? value) {
+    _inner.connectionTimeout = value;
+  }
+
+  @override
+  Future<HttpClientRequest> openUrl(String method, Uri url) =>
+      _inner.openUrl(method, url);
+
+  @override
+  void close({bool force = false}) => _inner.close(force: force);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

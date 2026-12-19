@@ -72,6 +72,12 @@ export function assertContainedWorkspacePath(baseDir, requestedPath) {
   return { realBase, fullPath: realTarget };
 }
 
+export function isProtectedGitPath(relPath) {
+  const normalized = String(relPath ?? '').replace(/\\/g, '/');
+  if (!normalized || normalized === '.') return false;
+  return normalized.split('/').some((seg) => seg.toLowerCase() === '.git');
+}
+
 export function assertContainedWorkspaceLeafPath(baseDir, requestedPath) {
   const { realBase, candidate, reqIsAbs } = resolveContainedCandidate(baseDir, requestedPath);
   if (candidate === realBase) {
@@ -1455,8 +1461,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     if (!rel || rel === '.') {
       throw new GbridgeError(400, 'gbridge/protected_path', 'cannot overwrite or delete workspace root directory');
     }
-    const segments = rel.split('/');
-    if (segments.some((seg) => seg.toLowerCase() === '.git')) {
+    if (isProtectedGitPath(rel)) {
       throw new GbridgeError(403, 'gbridge/protected_path', 'direct mutation of .git internals is forbidden');
     }
     return rel;
@@ -1800,11 +1805,13 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     for (const p of rawPaths) {
       const clean = String(p ?? '').trim();
       if (!clean) continue;
-      const { realBase, fullPath } = assertContainedWorkspacePath(baseDir, clean);
+      const { realBase, fullPath } = assertContainedWorkspaceLeafPath(baseDir, clean);
       const rel = relative(realBase, fullPath).replace(/\\/g, '/');
-      if (rel && rel !== '.' && rel !== '.git' && !rel.startsWith('.git/')) {
-        out.push(rel);
+      if (!rel || rel === '.') continue;
+      if (isProtectedGitPath(rel)) {
+        throw new GbridgeError(403, 'gbridge/protected_path', 'direct git operation on .git internals is forbidden');
       }
+      out.push(rel);
     }
     return [...new Set(out)];
   }
@@ -1962,8 +1969,8 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     if (paths.length === 0) {
       throw new GbridgeError(400, 'gbridge/validation_error', 'paths array is required for discard');
     }
-    const untrackedRaw = await runGitAsync(['-c', 'core.quotepath=false', 'ls-files', '--others', '--exclude-standard', '--', ...paths], execOpts).catch(() => '');
-    const untrackedSet = new Set(untrackedRaw.split('\n').map((s) => s.trim()).filter(Boolean));
+    const untrackedRaw = await runGitAsync(['ls-files', '-z', '--others', '--exclude-standard', '--', ...paths], execOpts).catch(() => '');
+    const untrackedSet = new Set(untrackedRaw.split('\0').filter(Boolean));
     const tracked = paths.filter((p) => !untrackedSet.has(p));
     if (tracked.length > 0) {
       await runGitAsync(['checkout', 'HEAD', '--', ...tracked], execOpts).catch(async () => {
@@ -1971,8 +1978,26 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       });
     }
     for (const unt of untrackedSet) {
-      const { fullPath } = assertContainedWorkspacePath(dir, unt);
-      await rm(fullPath, { recursive: true, force: true });
+      const { realBase, fullPath } = assertContainedWorkspaceLeafPath(dir, unt);
+      const rel = relative(realBase, fullPath).replace(/\\/g, '/');
+      if (fullPath === realBase || !rel || rel === '.') {
+        throw new GbridgeError(400, 'gbridge/protected_path', 'cannot discard workspace root directory');
+      }
+      if (isProtectedGitPath(rel)) {
+        throw new GbridgeError(403, 'gbridge/protected_path', 'direct mutation of .git internals is forbidden');
+      }
+      let targetStat;
+      try {
+        targetStat = await lstat(fullPath);
+      } catch (err) {
+        if (err?.code === 'ENOENT') continue;
+        throw err;
+      }
+      if (targetStat.isSymbolicLink()) {
+        await unlink(fullPath);
+      } else {
+        await rm(fullPath, { recursive: true, force: true });
+      }
     }
     SAFE_REALPATH_CACHE.clear();
     sendJson(res, 200, { v: 1, discarded: true, count: paths.length });
@@ -2039,9 +2064,13 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
 
   router.post('/workspaces/:id/git/checkout', async (req, res, { params, searchParams, peer }) => {
     const body = await readJsonBody(req);
-    const branch = String(body.branch ?? '').trim();
+    const rawBranch = typeof body.branch === 'string' ? body.branch : String(body.branch ?? '');
+    const branch = rawBranch.trim();
     if (!branch) {
       throw new GbridgeError(400, 'gbridge/validation_error', 'branch name is required');
+    }
+    if (branch.startsWith('-') || /[\x00-\x1f\x7f]/.test(rawBranch)) {
+      throw new GbridgeError(400, 'gbridge/invalid_branch_name', `invalid Git branch name: ${branch}`);
     }
     const { execOpts } = await resolveGitRepoDirOrThrow(params.id, body.sessionId || searchParams.get('sessionId'), peer);
     await runGitAsync(['check-ref-format', '--branch', branch], execOpts).catch(() => {

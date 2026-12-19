@@ -13560,6 +13560,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         if (rawTool is Map) {
           final map = Map<String, dynamic>.from(rawTool);
           final outVal = map['output'] ?? map['stdout'];
+          final stdoutRaw = map['stdout'];
+          final stderrRaw = map['stderr'];
+          final exitCodeVal = map['exitCode'] ?? map['exit_code'] ?? map['returnCode'] ?? map['returncode'];
+          final cwdVal = map['cwd'] ?? map['workdir'] ?? map['working_dir'] ?? map['workingDirectory'];
           Future<String> formatJsonLike(Object? v) async {
             if (v == null) return '';
             if (v is String) {
@@ -13592,6 +13596,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             }
           }
           final outStr = await formatJsonLike(outVal);
+          final stdoutStr = stdoutRaw != null ? await formatJsonLike(stdoutRaw) : '';
+          final stderrStr = stderrRaw != null ? await formatJsonLike(stderrRaw) : '';
           final argsVal = map['args'];
           final argsStr = argsVal == null || (argsVal is Map && argsVal.isEmpty)
               ? ''
@@ -13603,6 +13609,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             'args': argsVal is Map ? Map<String, dynamic>.from(argsVal) : const <String, dynamic>{},
             'argsText': argsStr,
             'outputText': outStr,
+            if (stdoutStr.isNotEmpty) 'stdout': stdoutStr,
+            if (stderrStr.isNotEmpty) 'stderr': stderrStr,
+            if (exitCodeVal != null) 'exitCode': exitCodeVal,
+            if (cwdVal != null && cwdVal.toString().trim().isNotEmpty)
+              'cwd': cwdVal.toString().trim(),
           };
           if (status != 'running') {
             _toolDetailCache.remove(cacheKey);

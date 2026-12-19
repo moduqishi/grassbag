@@ -181,6 +181,262 @@ function validateQuery(rawQuery) {
   return rawQuery;
 }
 
+const ASCII_ALL = (1n << 128n) - 1n;
+const maskRange = (fn) => {
+  let m = 0n;
+  for (let c = 0; c < 128; c++) if (fn(c)) m |= 1n << BigInt(c);
+  return m;
+};
+const DIGIT_MASK = maskRange((c) => c >= 48 && c <= 57);
+const WORD_MASK = maskRange((c) => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95);
+const SPACE_MASK = maskRange((c) => c === 32 || (c >= 9 && c <= 13));
+const DOT_MASK = ASCII_ALL & ~(1n << 10n) & ~(1n << 13n);
+
+const emptyCS = () => ({ m: 0n, u: new Set(), any: false });
+const mkCS = (m, any = false) => ({ m, u: new Set(), any });
+
+function addCode(cs, code, csSens) {
+  if (code < 128) {
+    cs.m |= 1n << BigInt(code);
+    if (!csSens) {
+      if (code >= 65 && code <= 90) cs.m |= 1n << BigInt(code + 32);
+      else if (code >= 97 && code <= 122) cs.m |= 1n << BigInt(code - 32);
+    }
+  } else {
+    const ch = String.fromCodePoint(code);
+    if (csSens) cs.u.add(ch);
+    else { cs.u.add(ch.toLowerCase()); cs.u.add(ch.toUpperCase()); }
+  }
+}
+
+function mergeCS(dst, src) {
+  dst.m |= src.m;
+  if (src.any) dst.any = true;
+  else if (!dst.any) for (const ch of src.u) dst.u.add(ch);
+}
+
+function csOverlap(a, b) {
+  if ((a.m & b.m) !== 0n || (a.any && (b.any || b.u.size > 0)) || (b.any && a.u.size > 0)) return true;
+  for (const ch of a.u) if (b.u.has(ch)) return true;
+  return false;
+}
+
+function shorthandCS(ch) {
+  if (ch === 'd') return mkCS(DIGIT_MASK);
+  if (ch === 'D') return mkCS(ASCII_ALL & ~DIGIT_MASK, true);
+  if (ch === 'w') return mkCS(WORD_MASK);
+  if (ch === 'W') return mkCS(ASCII_ALL & ~WORD_MASK, true);
+  if (ch === 's') return mkCS(SPACE_MASK, true);
+  if (ch === 'S') return mkCS(ASCII_ALL & ~SPACE_MASK, true);
+  return null;
+}
+
+const regexErr = (msg) => new GbridgeError(400, 'gbridge/invalid_regex', msg);
+const mkAtom = (firstSet, nullable = false, isZeroWidth = false) => ({
+  kind: 'atom', firstSet, nullable, isZeroWidth, hasUnb: false, hasVar: false, hasOvl: false,
+});
+
+export function assertSafeSearchRegex(pattern, { caseSensitive = false } = {}) {
+  if (typeof pattern !== 'string') throw regexErr('regular expression must be a string');
+  let pos = 0;
+  const len = pattern.length;
+  const escMap = { n: 10, r: 13, t: 9, f: 12, v: 11, '0': 0, b: 8 };
+
+  function readEsc() {
+    pos += 1;
+    if (pos >= len) return { code: 92 };
+    const ch = pattern[pos++];
+    const sh = shorthandCS(ch);
+    if (sh) return { set: sh };
+    if ((ch === 'p' || ch === 'P') && pattern[pos] === '{') {
+      const end = pattern.indexOf('}', pos + 1);
+      if (end !== -1) pos = end + 1;
+      return { set: mkCS(ASCII_ALL, true) };
+    }
+    if (escMap[ch] !== undefined) return { code: escMap[ch] };
+    if (ch === 'x' && /^[0-9a-fA-F]{2}/.test(pattern.slice(pos, pos + 2))) {
+      const code = parseInt(pattern.slice(pos, pos + 2), 16);
+      pos += 2;
+      return { code };
+    }
+    if (ch === 'u') {
+      if (pattern[pos] === '{') {
+        const end = pattern.indexOf('}', pos + 1);
+        const hex = end !== -1 ? pattern.slice(pos + 1, end) : '';
+        if (/^[0-9a-fA-F]+$/.test(hex)) {
+          pos = end + 1;
+          const code = parseInt(hex, 16);
+          if (code <= 0x10ffff) return { code };
+        }
+      } else if (/^[0-9a-fA-F]{4}/.test(pattern.slice(pos, pos + 4))) {
+        const code = parseInt(pattern.slice(pos, pos + 4), 16);
+        pos += 4;
+        return { code };
+      }
+    }
+    if (ch === 'c' && pos < len && /[a-zA-Z]/.test(pattern[pos])) return { code: pattern.charCodeAt(pos++) % 32 };
+    return { code: ch.codePointAt(0) };
+  }
+
+  function parseClass() {
+    pos += 1;
+    const cs = emptyCS();
+    const neg = pos < len && pattern[pos] === '^';
+    if (neg) pos += 1;
+    const nextItem = () => {
+      if (pattern[pos] === '\\') return readEsc();
+      const code = pattern.codePointAt(pos);
+      pos += code > 0xffff ? 2 : 1;
+      return { code };
+    };
+    while (pos < len && pattern[pos] !== ']') {
+      const a = nextItem();
+      if (a.code !== undefined && pos + 1 < len && pattern[pos] === '-' && pattern[pos + 1] !== ']') {
+        pos += 1;
+        const b = nextItem();
+        if (b.code !== undefined && b.code >= a.code) {
+          for (let c = a.code, hi = Math.min(b.code, 127); c <= hi; c++) addCode(cs, c, caseSensitive);
+          if (b.code >= 128) cs.any = true;
+        } else if (b.set) {
+          addCode(cs, a.code, caseSensitive);
+          addCode(cs, 45, caseSensitive);
+          mergeCS(cs, b.set);
+        }
+      } else if (a.code !== undefined) addCode(cs, a.code, caseSensitive);
+      else mergeCS(cs, a.set);
+    }
+    if (pos < len && pattern[pos] === ']') pos += 1;
+    return mkAtom(neg ? mkCS(ASCII_ALL & ~cs.m, true) : cs);
+  }
+
+  function parseEscAtom() {
+    const ch = pattern[pos + 1];
+    if (ch >= '1' && ch <= '9') throw regexErr('unsafe regular expression: backreferences are not allowed');
+    if (ch === 'k' && pattern[pos + 2] === '<') throw regexErr('unsafe regular expression: named backreferences are not allowed');
+    if (ch === 'b' || ch === 'B') { pos += 2; return mkAtom(emptyCS(), true, true); }
+    const item = readEsc();
+    if (item.set) return mkAtom(item.set);
+    const cs = emptyCS();
+    addCode(cs, item.code, caseSensitive);
+    return mkAtom(cs);
+  }
+
+  function parseQuant() {
+    if (pos >= len) return null;
+    const ch = pattern[pos];
+    let q = null;
+    if (ch === '*') { pos += 1; q = { min: 0, max: Infinity }; }
+    else if (ch === '+') { pos += 1; q = { min: 1, max: Infinity }; }
+    else if (ch === '?') { pos += 1; q = { min: 0, max: 1 }; }
+    else if (ch === '{') {
+      const m = /^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(pos));
+      if (m) {
+        pos += m[0].length;
+        q = { min: Number(m[1]), max: m[2] === undefined ? Number(m[1]) : (m[2] === '' ? Infinity : Number(m[2])) };
+      }
+    }
+    if (q && pos < len && pattern[pos] === '?') pos += 1;
+    return q;
+  }
+
+  function parseGroup() {
+    pos += 1;
+    if (pattern[pos] === '?') {
+      const n = pattern[pos + 1];
+      if (n === '=' || n === '!') throw regexErr('unsafe regular expression: lookaround assertions are not allowed');
+      if (n === '<') {
+        if (pattern[pos + 2] === '=' || pattern[pos + 2] === '!') {
+          throw regexErr('unsafe regular expression: lookaround assertions are not allowed');
+        }
+        const gt = pattern.indexOf('>', pos + 2);
+        pos = gt !== -1 ? gt + 1 : pos + 2;
+      } else pos += n === ':' ? 2 : 1;
+    }
+    const inner = parseAlt(true);
+    if (pos < len && pattern[pos] === ')') pos += 1;
+    return inner;
+  }
+
+  function parseBranch(inParen) {
+    let nullable = true, prefixOpen = true, hasUnb = false, hasVar = false, hasOvl = false;
+    const firstSet = emptyCS(), prefixSets = [];
+    while (pos < len && pattern[pos] !== '|' && (!inParen || pattern[pos] !== ')')) {
+      const ch = pattern[pos];
+      let node;
+      if (ch === '\\') node = parseEscAtom();
+      else if (ch === '[') node = parseClass();
+      else if (ch === '(') node = parseGroup();
+      else if (ch === '.') { pos += 1; node = mkAtom(mkCS(DOT_MASK, true)); }
+      else if (ch === '^' || ch === '$') { pos += 1; node = mkAtom(emptyCS(), true, true); }
+      else {
+        const code = pattern.codePointAt(pos);
+        pos += code > 0xffff ? 2 : 1;
+        const cs = emptyCS();
+        addCode(cs, code, caseSensitive);
+        node = mkAtom(cs);
+      }
+      const q = parseQuant();
+      if (q) {
+        const isUnb = q.max === Infinity;
+        if (node.kind === 'group' && q.max > 1) {
+          if (node.hasUnb || (node.hasVar && (isUnb || q.max > 4))) {
+            throw regexErr('unsafe regular expression: nested repeating quantifiers are not allowed');
+          }
+          if (node.hasOvl) {
+            throw regexErr('unsafe regular expression: overlapping alternation with repetition is not allowed');
+          }
+        }
+        if (isUnb) hasUnb = true;
+        if (!isUnb && q.max > 1 && q.max > q.min) hasVar = true;
+      }
+      hasUnb ||= node.hasUnb;
+      hasVar ||= node.hasVar;
+      hasOvl ||= node.hasOvl;
+      if (prefixOpen && !node.isZeroWidth) {
+        if (node.kind === 'atom' && (!q || (q.min === 1 && q.max === 1))) prefixSets.push(node.firstSet);
+        else prefixOpen = false;
+      }
+      if (nullable) {
+        if (!node.isZeroWidth) mergeCS(firstSet, node.firstSet);
+        if (!node.nullable && !(q && q.min === 0)) nullable = false;
+      }
+    }
+    return { firstSet, prefixSets: prefixSets.length ? prefixSets : [firstSet], nullable, hasUnb, hasVar, hasOvl };
+  }
+
+  function branchesOverlap(a, b) {
+    if (a.nullable || b.nullable) return true;
+    const n = Math.min(a.prefixSets.length, b.prefixSets.length);
+    for (let k = 0; k < n; k++) if (!csOverlap(a.prefixSets[k], b.prefixSets[k])) return false;
+    return true;
+  }
+
+  function parseAlt(inParen) {
+    const branches = [parseBranch(inParen)];
+    while (pos < len && pattern[pos] === '|') { pos += 1; branches.push(parseBranch(inParen)); }
+    const firstSet = emptyCS();
+    let nullable = false, hasUnb = false, hasVar = false, hasOvl = false;
+    for (const b of branches) {
+      mergeCS(firstSet, b.firstSet);
+      nullable ||= b.nullable;
+      hasUnb ||= b.hasUnb;
+      hasVar ||= b.hasVar;
+      hasOvl ||= b.hasOvl;
+    }
+    if (branches.length > 1 && !hasOvl) {
+      hasOvl = nullable;
+      for (let i = 0; i < branches.length && !hasOvl; i++) {
+        for (let j = i + 1; j < branches.length; j++) {
+          if (branchesOverlap(branches[i], branches[j])) { hasOvl = true; break; }
+        }
+      }
+    }
+    return { kind: 'group', firstSet, nullable, isZeroWidth: false, hasUnb, hasVar, hasOvl };
+  }
+
+  parseAlt(false);
+}
+
 function compileSearchRegExp(query, { regex, caseSensitive }) {
   const flags = caseSensitive ? 'g' : 'gi';
   if (!regex) {
@@ -193,6 +449,7 @@ function compileSearchRegExp(query, { regex, caseSensitive }) {
       `regular expression exceeds maximum length of ${MAX_REGEX_LENGTH}`,
     );
   }
+  assertSafeSearchRegex(query, { caseSensitive });
   try {
     return new RegExp(query, flags);
   } catch (err) {
@@ -238,94 +495,153 @@ export function validateGlobs(rawGlob) {
   return normalized;
 }
 
-function globBodyToRegExp(pattern) {
-  // Collapse consecutive wildcards to avoid exponential backtracking.
+function compileGlobCharClass(cls) {
+  const neg = cls[0] === '!' || cls[0] === '^';
+  let idx = neg ? 1 : 0;
+  if (idx >= cls.length) throw new GbridgeError(400, 'gbridge/invalid_glob', 'empty character class in glob pattern');
+  const singles = new Set(), ranges = [];
+  while (idx < cls.length) {
+    const lo = cls.charCodeAt(idx);
+    if (idx + 2 < cls.length && cls[idx + 1] === '-') {
+      const hi = cls.charCodeAt(idx + 2);
+      if (lo > hi) throw new GbridgeError(400, 'gbridge/invalid_glob', 'invalid character range in glob pattern');
+      ranges.push([lo, hi]);
+      idx += 3;
+    } else { singles.add(lo); idx += 1; }
+  }
+  return (ch) => {
+    if (ch === '/') return false;
+    const c = ch.charCodeAt(0);
+    let hit = singles.has(c) || ranges.some(([lo, hi]) => c >= lo && c <= hi);
+    return neg ? !hit : hit;
+  };
+}
+
+function scanGlobBrace(str, openIdx) {
+  let depth = 0, inCls = false, start = openIdx + 1;
+  const alts = [];
+  for (let i = openIdx; i < str.length; i++) {
+    const ch = str[i];
+    if (inCls) { if (ch === ']') inCls = false; continue; }
+    if (ch === '[') { inCls = true; continue; }
+    if (ch === '{') { if (++depth > 8) return null; }
+    else if (ch === '}') {
+      if (--depth === 0) { alts.push(str.slice(start, i)); return { close: i, alts }; }
+    } else if (ch === ',' && depth === 1) { alts.push(str.slice(start, i)); start = i + 1; }
+  }
+  return null;
+}
+
+// Thompson NFA glob matcher: strictly O(N * M) with zero backtracking.
+function compileGlobBodyNfa(pattern) {
   const collapsed = pattern.replace(/\*{3,}/g, '**');
   const hasSlash = collapsed.includes('/');
   const clean = collapsed.replace(/^\.\//, '');
+  const states = [];
+  const node = (t, o1 = -1, o2 = -1, v = null) => (states.push({ t, o1, o2, v }) - 1);
 
-  let out = '';
-  let i = 0;
-  while (i < clean.length) {
-    const ch = clean[i];
-    if (ch === '*') {
-      if (clean[i + 1] === '*') {
-        // Consume '**' and optional trailing '/'
-        if (clean[i + 2] === '/') {
-          out += '(?:.*/)?';
-          i += 3;
+  function build(seg, depth) {
+    const start = node(1);
+    let tail = start;
+    const link = (s, e) => { states[tail].o1 = s; tail = e; };
+    for (let i = 0; i < seg.length; ) {
+      const ch = seg[i];
+      if (ch === '*') {
+        if (seg[i + 1] === '*') {
+          if (seg[i + 2] === '/') {
+            const sp = node(1), lp = node(1), any = node(4, lp), sl = node(2, -1, -1, '/'), end = node(1);
+            states[lp].o1 = any; states[lp].o2 = sl; states[sl].o1 = end; states[sp].o1 = lp; states[sp].o2 = end;
+            link(sp, end); i += 3;
+          } else {
+            const lp = node(1), any = node(4, lp), end = node(1);
+            states[lp].o1 = any; states[lp].o2 = end;
+            link(lp, end); i += 2;
+          }
         } else {
-          out += '.*';
-          i += 2;
+          const lp = node(1), any = node(3, lp), end = node(1);
+          states[lp].o1 = any; states[lp].o2 = end;
+          link(lp, end); i += 1;
         }
+      } else if (ch === '?') {
+        const end = node(1); link(node(3, end), end); i += 1;
+      } else if (ch === '{' && depth < 8) {
+        const br = scanGlobBrace(seg, i);
+        if (br && br.close > i + 1) {
+          const end = node(1);
+          let head = -1;
+          for (let a = br.alts.length - 1; a >= 0; a--) {
+            const f = build(br.alts[a], depth + 1);
+            states[f.end].o1 = end;
+            head = head === -1 ? f.start : node(1, f.start, head);
+          }
+          link(head, end); i = br.close + 1;
+        } else { const end = node(1); link(node(2, end, -1, ch), end); i += 1; }
+      } else if (ch === '[') {
+        const close = seg.indexOf(']', i + 1);
+        if (close > i + 1) {
+          const end = node(1); link(node(5, end, -1, compileGlobCharClass(seg.slice(i + 1, close))), end); i = close + 1;
+        } else { const end = node(1); link(node(2, end, -1, ch), end); i += 1; }
       } else {
-        out += '[^/]*';
-        i += 1;
-      }
-      continue;
-    }
-    if (ch === '?') {
-      out += '[^/]';
-      i += 1;
-      continue;
-    }
-    if (ch === '{') {
-      const close = clean.indexOf('}', i + 1);
-      if (close > i + 1 && !clean.slice(i + 1, close).includes('{')) {
-        const alts = clean
-          .slice(i + 1, close)
-          .split(',')
-          .map((part) => escapeRegExp(part))
-          .join('|');
-        out += `(?:${alts})`;
-        i = close + 1;
-        continue;
+        const end = node(1); link(node(2, end, -1, ch), end); i += 1;
       }
     }
-    if (ch === '[') {
-      const close = clean.indexOf(']', i + 1);
-      if (close > i + 1) {
-        let cls = clean.slice(i + 1, close);
-        if (cls.startsWith('!')) cls = `^${cls.slice(1)}`;
-        // Disallow path separator inside char class for safety.
-        out += `[${cls.replace(/\\/g, '\\\\')}]`;
-        i = close + 1;
-        continue;
-      }
-    }
-    out += escapeRegExp(ch);
-    i += 1;
+    return { start, end: tail };
   }
 
-  try {
-    return {
-      matchBasename: !hasSlash,
-      regex: new RegExp(`^${out}$`),
-    };
-  } catch (err) {
-    throw new GbridgeError(400, 'gbridge/invalid_glob', `invalid glob pattern: ${err?.message || 'syntax error'}`);
-  }
+  const root = build(clean, 0);
+  states[root.end].o1 = node(0);
+  const seen = new Int32Array(states.length), stack = [];
+  let gen = 0, cur = [], nxt = [];
+  const bump = () => { if (++gen >= 0x7fffffff) { seen.fill(0); gen = 1; } };
+  const addEps = (list, id) => {
+    stack.push(id);
+    while (stack.length) {
+      const s = stack.pop();
+      if (s === -1 || seen[s] === gen) continue;
+      seen[s] = gen;
+      const st = states[s];
+      if (st.t === 1) { if (st.o2 !== -1) stack.push(st.o2); if (st.o1 !== -1) stack.push(st.o1); }
+      else list.push(s);
+    }
+  };
+  return {
+    matchBasename: !hasSlash,
+    test(input) {
+      bump(); cur.length = 0; addEps(cur, root.start);
+      for (let i = 0; i < input.length; i++) {
+        if (!cur.length) return false;
+        const ch = input[i];
+        bump(); nxt.length = 0;
+        for (let j = 0; j < cur.length; j++) {
+          const st = states[cur[j]];
+          if ((st.t === 2 && st.v === ch) || st.t === 4 || (st.t === 3 && ch !== '/') || (st.t === 5 && ch !== '/' && st.v(ch))) {
+            addEps(nxt, st.o1);
+          }
+        }
+        [cur, nxt] = [nxt, cur];
+      }
+      return cur.some((id) => states[id].t === 0);
+    },
+  };
 }
 
-function compileGlobMatcher(globs) {
+export function compileGlobMatcher(globs) {
   if (!globs || globs.length === 0) return () => true;
   const rules = globs.map((g) => {
     const negated = g.startsWith('!');
     const body = negated ? g.slice(1) : g;
-    const { matchBasename, regex } = globBodyToRegExp(body);
-    return { negated, matchBasename, regex };
+    const { matchBasename, test } = compileGlobBodyNfa(body);
+    return { negated, matchBasename, test };
   });
   const hasPositive = rules.some((r) => !r.negated);
   return (relPosixPath, fileBaseName, relFromTargetPosix = null) => {
     let included = !hasPositive;
     for (const rule of rules) {
       if (rule.matchBasename) {
-        if (rule.regex.test(fileBaseName)) {
-          included = !rule.negated;
-        }
+        if (rule.test(fileBaseName)) included = !rule.negated;
       } else if (
-        rule.regex.test(relPosixPath) ||
-        (relFromTargetPosix && relFromTargetPosix !== relPosixPath && rule.regex.test(relFromTargetPosix))
+        rule.test(relPosixPath) ||
+        (relFromTargetPosix && relFromTargetPosix !== relPosixPath && rule.test(relFromTargetPosix))
       ) {
         included = !rule.negated;
       }

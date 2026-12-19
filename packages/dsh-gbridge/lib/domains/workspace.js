@@ -2648,6 +2648,22 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
           return fwdParams.toString();
         })();
     const targetPath = `${restPath}${qs ? `?${qs}` : ''}`;
+    if (/[\x00-\x1f\x7f]/.test(targetPath)) {
+      throw new GbridgeError(400, 'gbridge/validation_error', 'preview target path must not contain control characters');
+    }
+
+    const sanitizePreviewHeaderValue = (raw) => {
+      if (typeof raw !== 'string') return '';
+      if (/[\r\n]/.test(raw)) return '';
+      const cleaned = raw.replace(/[\x00-\x1f\x7f]+/g, '').trim();
+      if (!cleaned || /[^\x20-\x7e\x80-\xff]/.test(cleaned)) return '';
+      return cleaned;
+    };
+
+    const rawTotalTimeout = Number(process.env.GBRIDGE_PREVIEW_TOTAL_TIMEOUT_MS);
+    const previewTotalTimeoutMs = Number.isFinite(rawTotalTimeout) && rawTotalTimeout > 0
+      ? Math.floor(rawTotalTimeout)
+      : 20_000;
 
     const method = (req.method || 'GET').toUpperCase();
     const hasBody = method !== 'GET' && method !== 'HEAD';
@@ -2666,10 +2682,15 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       fwdHeaders['content-length'] = String(bodyBuf.length);
     }
 
-    const proxyToHost = (hostname) => new Promise((resolveProxy, rejectProxy) => {
+    const proxyToHost = (hostname, totalTimeoutMs = previewTotalTimeoutMs) => new Promise((resolveProxy, rejectProxy) => {
       let settled = false;
       let activeUpstreamRes = null;
+      let totalTimer = null;
       const cleanup = () => {
+        if (totalTimer !== null) {
+          clearTimeout(totalTimer);
+          totalTimer = null;
+        }
         res.removeListener('close', onClientClose);
       };
       const succeedProxy = () => {
@@ -2719,17 +2740,50 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
             chunks.push(c);
           });
           upstreamRes.on('error', (err) => {
+            if (!upstreamRes.complete) {
+              failProxy(
+                new GbridgeError(
+                  502,
+                  'gbridge/preview_upstream_aborted',
+                  `local server ${hostname}:${port} aborted response stream: ${err?.code || err?.message || 'aborted'}`,
+                ),
+              );
+              return;
+            }
             failProxy(err);
+          });
+          upstreamRes.on('close', () => {
+            if (!settled && !upstreamRes.complete) {
+              failProxy(
+                new GbridgeError(
+                  502,
+                  'gbridge/preview_upstream_aborted',
+                  `local server ${hostname}:${port} closed response stream prematurely`,
+                ),
+              );
+            }
           });
           upstreamRes.on('end', () => {
             if (settled) return;
+            if (!upstreamRes.complete) {
+              failProxy(
+                new GbridgeError(
+                  502,
+                  'gbridge/preview_upstream_aborted',
+                  `local server ${hostname}:${port} ended response stream before completion`,
+                ),
+              );
+              return;
+            }
             const payload = Buffer.concat(chunks, total);
+            const safeContentType = sanitizePreviewHeaderValue(upstreamRes.headers['content-type']) || 'application/octet-stream';
             const outHeaders = securityHeaders({
-              'content-type': upstreamRes.headers['content-type'] || 'application/octet-stream',
+              'content-type': safeContentType,
               'content-length': payload.length,
             });
-            if (typeof upstreamRes.headers.location === 'string') {
-              outHeaders['x-gbridge-upstream-location'] = upstreamRes.headers.location;
+            const safeLocation = sanitizePreviewHeaderValue(upstreamRes.headers.location);
+            if (safeLocation) {
+              outHeaders['x-gbridge-upstream-location'] = safeLocation;
             }
             if (!res.headersSent && !res.writableEnded) {
               res.writeHead(upstreamRes.statusCode || 200, outHeaders);
@@ -2739,6 +2793,16 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
           });
         },
       );
+      totalTimer = setTimeout(() => {
+        failProxy(
+          new GbridgeError(
+            504,
+            'gbridge/preview_timeout',
+            `local server ${hostname}:${port} exceeded total preview timeout (${totalTimeoutMs}ms)`,
+          ),
+        );
+      }, totalTimeoutMs);
+      totalTimer.unref?.();
       const onClientClose = () => {
         if (!res.writableEnded) {
           try { activeUpstreamRes?.destroy(); } catch (destroyErr) { ignoreCleanupError(destroyErr); }
@@ -2768,6 +2832,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
           await proxyToHost('::1');
           return;
         } catch (_v6Err) {
+          if (_v6Err instanceof GbridgeError) throw _v6Err;
           // Report original 502 unreachable error below.
         }
       }

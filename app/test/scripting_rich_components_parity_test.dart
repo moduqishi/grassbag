@@ -513,7 +513,9 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('WWDC Keynote Preview'), findsOneWidget);
-      expect(find.text('IDLE'), findsOneWidget);
+      expect(find.text('IDLE'), findsNothing);
+      final playerFinder = find.byType(ScriptingVideoPlayerView);
+      expect(tester.getSemantics(playerFinder).value, 'IDLE');
       expect(find.text('1x'), findsOneWidget);
 
       // Cycle playback rate: 1x -> 1.5x -> 2x
@@ -533,7 +535,7 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('scripting-video-play-btn')));
       await tester.pump();
       expect(played, 1);
-      expect(find.text('PLAYING'), findsOneWidget);
+      expect(tester.getSemantics(playerFinder).value, 'PLAYING');
 
       // Advance 500ms at 2x speed -> 1s elapsed
       await tester.pump(const Duration(milliseconds: 500));
@@ -543,13 +545,13 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('scripting-video-play-btn')));
       await tester.pump();
       expect(paused, 1);
-      expect(find.text('PAUSED'), findsOneWidget);
+      expect(tester.getSemantics(playerFinder).value, 'PAUSED');
 
       // Resume until ended
       await tester.tap(find.byKey(const ValueKey('scripting-video-play-btn')));
       await tester.pump(const Duration(milliseconds: 1200));
       expect(ended, 1);
-      expect(find.text('ENDED'), findsOneWidget);
+      expect(tester.getSemantics(playerFinder).value, 'ENDED');
 
       // Unmount cleanly (no pending timers)
       await tester.pumpWidget(const SizedBox.shrink());
@@ -582,14 +584,15 @@ void main() {
       final capturePath = Platform.environment['P3B_CAPTURE_PATH'] ?? '';
       final isCapturing = capturePath.isNotEmpty;
 
-      tester.view.physicalSize = const Size(1280, 1060);
+      tester.view.physicalSize = const Size(1280, 1156);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
 
       final boundaryKey = GlobalKey();
-      const c1 = ScriptingMapCoordinate(latitude: 37.3346, longitude: -122.0090);
-      const c2 = ScriptingMapCoordinate(latitude: 37.3385, longitude: -122.0032);
-      const c3 = ScriptingMapCoordinate(latitude: 37.3318, longitude: -122.0020);
+      const c1 = ScriptingMapCoordinate(latitude: 37.3346, longitude: -122.0084);
+      const c2 = ScriptingMapCoordinate(latitude: 37.3372, longitude: -122.0032);
+      const c3 = ScriptingMapCoordinate(latitude: 37.3330, longitude: -122.0008);
+      const mapCenter = ScriptingMapCoordinate(latitude: 37.3338, longitude: -122.0048);
 
       Widget buildColumn({required bool isDark}) {
         final tokens = GrassBagTokens.resolve(
@@ -606,6 +609,14 @@ void main() {
               )
             : baseTheme;
 
+        final canvasBg = isDark ? const Color(0xFF000000) : const Color(0xFFF2F2F7);
+        final headerText = isDark ? Colors.white : const Color(0xFF1C1C1E);
+        final cardText = isDark ? Colors.white : const Color(0xFF1C1C1E);
+        final cardSub = isDark ? const Color(0xFF8E8E93) : const Color(0xFF6E6E73);
+        final trackOuter = isDark ? 'rgba(10, 132, 255, 0.22)' : 'rgba(0, 122, 255, 0.14)';
+        final trackInner = isDark ? 'rgba(48, 209, 88, 0.22)' : 'rgba(52, 199, 89, 0.14)';
+        final canvasGrid = isDark ? 'rgba(255, 255, 255, 0.10)' : 'rgba(0, 0, 0, 0.07)';
+
         return Theme(
           data: theme,
           child: DefaultTextStyle.merge(
@@ -616,9 +627,14 @@ void main() {
             child: Container(
               padding: const EdgeInsets.all(20),
               decoration: BoxDecoration(
-                color: tokens.bgTop,
-                borderRadius: BorderRadius.circular(24),
-                border: Border.all(color: tokens.sep),
+                color: canvasBg,
+                borderRadius: BorderRadius.circular(28),
+                border: Border.all(
+                  color: isDark
+                      ? Colors.white.withValues(alpha: 0.10)
+                      : Colors.black.withValues(alpha: 0.06),
+                  width: 0.5,
+                ),
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -628,36 +644,38 @@ void main() {
                       Icon(
                         isDark ? CupertinoIcons.moon_stars_fill : CupertinoIcons.sun_max_fill,
                         size: 16,
-                        color: tokens.primary,
+                        color: const Color(0xFF007AFF),
                       ),
                       const SizedBox(width: 8),
                       Text(
                         isDark
-                            ? 'Phase 3-B 富组件深色模式 (Dark)'
-                            : 'Phase 3-B 富组件浅色模式 (Light)',
+                            ? 'iOS 27 原生质感 · 深色模式 (Dark)'
+                            : 'iOS 27 原生质感 · 浅色模式 (Light)',
                         style: TextStyle(
                           fontSize: 15,
-                          fontWeight: FontWeight.w700,
-                          color: tokens.text,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: -0.2,
+                          color: headerText,
                         ),
                       ),
                     ],
                   ),
                   const SizedBox(height: 14),
-                  // 1. Swift Charts multi-mark + crosshair
+                  // 1. Swift Charts (Apple Health KPI header + nice ticks + floating glass popover)
                   GbMiniChartView(
-                    title: 'Swift Charts · 多系列组合与目标线',
+                    title: '服务请求量与成功率',
                     kind: 'composed',
-                    height: 175,
-                    chartLegend: GbChartLegendPosition.top,
+                    height: 196,
+                    accent: const Color(0xFF007AFF),
+                    chartLegend: GbChartLegendPosition.hidden,
                     chartForegroundStyleScale: const {
                       '请求量': Color(0xFF007AFF),
                       '成功率': Color(0xFF34C759),
                       '峰值': Color(0xFFFF9500),
                     },
-                    chartYScale: const GbChartScaleDomain(min: 0, max: 110),
+                    chartYScale: const GbChartScaleDomain(min: 0, max: 100),
                     chartYAxis: GbChartAxisConfig(
-                      tickCount: 4,
+                      tickCount: 3,
                       valueFormatter: (v) => '${v.round()}%',
                     ),
                     rules: const [
@@ -678,74 +696,172 @@ void main() {
                     ],
                   ),
                   const SizedBox(height: 14),
-                  // 2. Canvas 2D gradient + bezier + dash + shadow + text
+                  // 2. Canvas 2D (Apple Fitness / Watch precision instrument panel)
                   GbCanvasView(
-                    height: 138,
+                    height: 148,
+                    cornerRadius: 22,
+                    backgroundColor: isDark ? const Color(0xFF1C1C1E) : Colors.white,
                     commands: [
+                      // Activity Ring gradients (no muddy shadow blur)
                       {
                         'op': 'createLinearGradient',
-                        'id': 'dialBg',
-                        'x0': 0,
-                        'y0': 0,
-                        'x1': 560,
-                        'y1': 138,
-                        'stops': isDark
-                            ? [
-                                {'offset': 0.0, 'color': '#111A2E'},
-                                {'offset': 1.0, 'color': '#1D2944'},
-                              ]
-                            : [
-                                {'offset': 0.0, 'color': '#EEF5FF'},
-                                {'offset': 1.0, 'color': '#E3ECFF'},
-                              ],
+                        'id': 'outerRingGrad',
+                        'x0': 30,
+                        'y0': 28,
+                        'x1': 118,
+                        'y1': 118,
+                        'stops': [
+                          {'offset': 0.0, 'color': '#0A84FF'},
+                          {'offset': 1.0, 'color': '#5AC8FA'},
+                        ],
                       },
-                      {'op': 'fillStyle', 'value': 'dialBg'},
-                      {'op': 'fillRect', 'x': 0, 'y': 0, 'w': 600, 'h': 138},
-                      {'op': 'save'},
-                      {'op': 'shadowBlur', 'value': 10},
-                      {'op': 'shadowColor', 'value': 'rgba(0, 122, 255, 0.32)'},
-                      {'op': 'shadowOffsetY', 'value': 3},
+                      {
+                        'op': 'createLinearGradient',
+                        'id': 'innerRingGrad',
+                        'x0': 42,
+                        'y0': 42,
+                        'x1': 106,
+                        'y1': 106,
+                        'stops': [
+                          {'offset': 0.0, 'color': '#30D158'},
+                          {'offset': 1.0, 'color': '#64D2FF'},
+                        ],
+                      },
+                      {
+                        'op': 'createLinearGradient',
+                        'id': 'waveStroke',
+                        'x0': 160,
+                        'y0': 0,
+                        'x1': 540,
+                        'y1': 0,
+                        'stops': [
+                          {'offset': 0.0, 'color': '#30D158'},
+                          {'offset': 0.55, 'color': '#0A84FF'},
+                          {'offset': 1.0, 'color': '#5AC8FA'},
+                        ],
+                      },
+                      {
+                        'op': 'createLinearGradient',
+                        'id': 'waveFill',
+                        'x0': 0,
+                        'y0': 42,
+                        'x1': 0,
+                        'y1': 114,
+                        'stops': [
+                          {'offset': 0.0, 'color': isDark ? 'rgba(48, 209, 88, 0.24)' : 'rgba(10, 132, 255, 0.16)'},
+                          {'offset': 1.0, 'color': 'rgba(10, 132, 255, 0.0)'},
+                        ],
+                      },
+                      // Outer Activity Ring track & progress (78%)
                       {'op': 'lineCap', 'value': 'round'},
+                      {'op': 'lineWidth', 'value': 10},
+                      {'op': 'strokeStyle', 'value': trackOuter},
+                      {'op': 'beginPath'},
+                      {'op': 'arc', 'x': 74, 'y': 74, 'r': 46, 'startAngle': 0, 'endAngle': math.pi * 2},
+                      {'op': 'stroke'},
+                      {'op': 'strokeStyle', 'value': 'outerRingGrad'},
+                      {'op': 'beginPath'},
+                      {'op': 'arc', 'x': 74, 'y': 74, 'r': 46, 'startAngle': -math.pi / 2, 'endAngle': -math.pi / 2 + math.pi * 2 * 0.78},
+                      {'op': 'stroke'},
+                      // Inner Activity Ring track & progress (62%)
                       {'op': 'lineWidth', 'value': 8},
-                      {'op': 'strokeStyle', 'value': isDark ? '#2B3A57' : '#D0DEF5'},
+                      {'op': 'strokeStyle', 'value': trackInner},
                       {'op': 'beginPath'},
-                      {'op': 'arc', 'x': 76, 'y': 72, 'r': 40, 'startAngle': math.pi * 0.78, 'endAngle': math.pi * 2.22},
+                      {'op': 'arc', 'x': 74, 'y': 74, 'r': 33, 'startAngle': 0, 'endAngle': math.pi * 2},
                       {'op': 'stroke'},
-                      {'op': 'strokeStyle', 'value': '#007AFF'},
+                      {'op': 'strokeStyle', 'value': 'innerRingGrad'},
                       {'op': 'beginPath'},
-                      {'op': 'arc', 'x': 76, 'y': 72, 'r': 40, 'startAngle': math.pi * 0.78, 'endAngle': math.pi * 1.92},
+                      {'op': 'arc', 'x': 74, 'y': 74, 'r': 33, 'startAngle': -math.pi / 2, 'endAngle': -math.pi / 2 + math.pi * 2 * 0.62},
                       {'op': 'stroke'},
-                      {'op': 'restore'},
-                      {'op': 'setLineDash', 'segments': [6, 4]},
-                      {'op': 'strokeStyle', 'value': '#34C759'},
-                      {'op': 'lineWidth', 'value': 2.5},
-                      {'op': 'beginPath'},
-                      {'op': 'moveTo', 'x': 150, 'y': 95},
-                      {'op': 'bezierCurveTo', 'cp1x': 210, 'cp1y': 20, 'cp2x': 290, 'cp2y': 115, 'x': 370, 'y': 42},
-                      {'op': 'bezierCurveTo', 'cp1x': 420, 'cp1y': 15, 'cp2x': 480, 'cp2y': 70, 'x': 530, 'y': 36},
-                      {'op': 'stroke'},
-                      {'op': 'font', 'value': 'bold 16px sans-serif'},
+                      // Precision centered tabular KPI inside ring
+                      {'op': 'font', 'value': 'bold 18px sans-serif'},
                       {'op': 'textAlign', 'value': 'center'},
                       {'op': 'textBaseline', 'value': 'middle'},
-                      {'op': 'fillText', 'text': '78%', 'x': 76, 'y': 72, 'color': isDark ? '#FFFFFF' : '#0F172A'},
-                      {'op': 'font', 'value': '600 12px sans-serif'},
+                      {'op': 'fillText', 'text': '78%', 'x': 74, 'y': 68, 'color': cardText},
+                      {'op': 'font', 'value': '500 8.5px sans-serif'},
+                      {'op': 'fillText', 'text': '目标达成', 'x': 74, 'y': 85, 'color': cardSub},
+                      // Vertical hairline divider separating ring & waveform
+                      {'op': 'lineWidth', 'value': 0.6},
+                      {'op': 'strokeStyle', 'value': canvasGrid},
+                      {'op': 'beginPath'},
+                      {'op': 'moveTo', 'x': 142, 'y': 22},
+                      {'op': 'lineTo', 'x': 142, 'y': 126},
+                      {'op': 'stroke'},
+                      // Right header
+                      {'op': 'font', 'value': '600 12.5px sans-serif'},
                       {'op': 'textAlign', 'value': 'left'},
-                      {'op': 'fillText', 'text': 'Canvas 2D · 渐变 / 贝塞尔 / 虚线 / 阴影', 'x': 150, 'y': 22, 'color': isDark ? '#CBD5E1' : '#334155'},
+                      {'op': 'textBaseline', 'value': 'middle'},
+                      {'op': 'fillText', 'text': '实时负载波形', 'x': 162, 'y': 26, 'color': cardText},
+                      {'op': 'font', 'value': '500 10.5px sans-serif'},
+                      {'op': 'textAlign', 'value': 'right'},
+                      {'op': 'fillText', 'text': '峰值 68% · 60fps', 'x': 540, 'y': 26, 'color': cardSub},
+                      // Subtle horizontal reference gridlines
+                      {'op': 'lineWidth', 'value': 0.5},
+                      {'op': 'strokeStyle', 'value': canvasGrid},
+                      {'op': 'beginPath'},
+                      {'op': 'moveTo', 'x': 162, 'y': 50},
+                      {'op': 'lineTo', 'x': 540, 'y': 50},
+                      {'op': 'stroke'},
+                      {'op': 'beginPath'},
+                      {'op': 'moveTo', 'x': 162, 'y': 82},
+                      {'op': 'lineTo', 'x': 540, 'y': 82},
+                      {'op': 'stroke'},
+                      {'op': 'beginPath'},
+                      {'op': 'moveTo', 'x': 162, 'y': 114},
+                      {'op': 'lineTo', 'x': 540, 'y': 114},
+                      {'op': 'stroke'},
+                      // Smooth gradient area fill beneath curve
+                      {'op': 'beginPath'},
+                      {'op': 'moveTo', 'x': 162, 'y': 98},
+                      {'op': 'bezierCurveTo', 'cp1x': 210, 'cp1y': 96, 'cp2x': 230, 'cp2y': 64, 'x': 274, 'y': 68},
+                      {'op': 'bezierCurveTo', 'cp1x': 318, 'cp1y': 72, 'cp2x': 338, 'cp2y': 92, 'x': 380, 'y': 78},
+                      {'op': 'bezierCurveTo', 'cp1x': 424, 'cp1y': 64, 'cp2x': 446, 'cp2y': 44, 'x': 492, 'y': 52},
+                      {'op': 'bezierCurveTo', 'cp1x': 514, 'cp1y': 56, 'cp2x': 526, 'cp2y': 62, 'x': 540, 'y': 58},
+                      {'op': 'lineTo', 'x': 540, 'y': 114},
+                      {'op': 'lineTo', 'x': 162, 'y': 114},
+                      {'op': 'closePath'},
+                      {'op': 'fillStyle', 'value': 'waveFill'},
+                      {'op': 'fill'},
+                      // Crisp gradient curve stroke
+                      {'op': 'lineCap', 'value': 'round'},
+                      {'op': 'lineJoin', 'value': 'round'},
+                      {'op': 'lineWidth', 'value': 2.5},
+                      {'op': 'strokeStyle', 'value': 'waveStroke'},
+                      {'op': 'beginPath'},
+                      {'op': 'moveTo', 'x': 162, 'y': 98},
+                      {'op': 'bezierCurveTo', 'cp1x': 210, 'cp1y': 96, 'cp2x': 230, 'cp2y': 64, 'x': 274, 'y': 68},
+                      {'op': 'bezierCurveTo', 'cp1x': 318, 'cp1y': 72, 'cp2x': 338, 'cp2y': 92, 'x': 380, 'y': 78},
+                      {'op': 'bezierCurveTo', 'cp1x': 424, 'cp1y': 64, 'cp2x': 446, 'cp2y': 44, 'x': 492, 'y': 52},
+                      {'op': 'bezierCurveTo', 'cp1x': 514, 'cp1y': 56, 'cp2x': 526, 'cp2y': 62, 'x': 540, 'y': 58},
+                      {'op': 'stroke'},
+                      // Highlight jewel keypoint at peak
+                      {'op': 'fillCircle', 'cx': 492, 'cy': 52, 'r': 8.0, 'color': isDark ? 'rgba(10, 132, 255, 0.24)' : 'rgba(10, 132, 255, 0.16)'},
+                      {'op': 'fillCircle', 'cx': 492, 'cy': 52, 'r': 5.2, 'color': isDark ? '#1C1C1E' : '#FFFFFF'},
+                      {'op': 'fillCircle', 'cx': 492, 'cy': 52, 'r': 3.3, 'color': '#0A84FF'},
+                      // Subtle time axis labels
+                      {'op': 'font', 'value': '500 9.5px sans-serif'},
+                      {'op': 'textAlign', 'value': 'left'},
+                      {'op': 'fillText', 'text': '00:00', 'x': 162, 'y': 129, 'color': cardSub},
+                      {'op': 'textAlign', 'value': 'center'},
+                      {'op': 'fillText', 'text': '12:00', 'x': 351, 'y': 129, 'color': cardSub},
+                      {'op': 'textAlign', 'value': 'right'},
+                      {'op': 'fillText', 'text': '24:00', 'x': 540, 'y': 129, 'color': cardSub},
                     ],
                   ),
                   const SizedBox(height: 14),
-                  // 3. Interactive Map with Marker, Annotation, Polyline, Circle
+                  // 3. Apple Maps iOS 27 style interactive map
                   ScriptingMapView(
-                    height: 195,
-                    tier: GrassBagGlassTier.solid,
-                    cameraPosition: const ScriptingMapCameraPosition(center: c1, zoom: 14.2),
+                    height: 226,
+                    cornerRadius: 22,
+                    tier: GrassBagGlassTier.liquid,
+                    cameraPosition: const ScriptingMapCameraPosition(center: mapCenter, zoom: 13.7),
                     selectedMarkerId: 'hq',
                     markers: const [
                       ScriptingMapMarker(
                         id: 'hq',
                         coordinate: c1,
                         title: 'Apple Park',
-                        subtitle: 'Web Mercator · 轨迹与围栏',
+                        subtitle: 'One Apple Park Way · Cupertino',
                         color: Color(0xFF007AFF),
                       ),
                       ScriptingMapMarker(
@@ -765,12 +881,20 @@ void main() {
                           decoration: BoxDecoration(
                             color: const Color(0xFF34C759),
                             borderRadius: BorderRadius.circular(999),
+                            border: Border.all(color: Colors.white, width: 1.2),
+                            boxShadow: [
+                              BoxShadow(
+                                color: Colors.black.withValues(alpha: 0.16),
+                                blurRadius: 6,
+                                offset: const Offset(0, 2),
+                              ),
+                            ],
                           ),
                           child: const Text(
-                            'POI',
+                            '充电站',
                             style: TextStyle(
                               fontSize: 9.5,
-                              fontWeight: FontWeight.w700,
+                              fontWeight: FontWeight.w600,
                               color: Colors.white,
                             ),
                           ),
@@ -780,30 +904,31 @@ void main() {
                     polylines: const [
                       ScriptingMapPolyline(
                         points: [c1, c2, c3],
-                        color: Color(0xFF34C759),
-                        strokeWidth: 3.4,
+                        color: Color(0xFF007AFF),
+                        strokeWidth: 3.8,
                       ),
                     ],
                     circles: const [
                       ScriptingMapCircle(
                         center: c1,
-                        radiusMeters: 380,
+                        radiusMeters: 300,
                         strokeColor: Color(0xFF007AFF),
                       ),
                     ],
                   ),
                   const SizedBox(height: 14),
-                  // 4. Interactive VideoPlayer controller shell
+                  // 4. Apple AVKit dark frosted glass player (identical glass in light & dark)
                   ScriptingVideoPlayerView(
                     url: 'https://cdn.example.com/scripting-demo.mp4',
-                    title: 'AVPlayerView · 交互式播放控制壳',
-                    subtitle: '4K HDR · 60fps · 1.5x',
-                    aspectRatio: 16 / 7.2,
+                    title: 'WWDC26 Keynote Preview',
+                    subtitle: '4K HDR · 60fps · Spatial Audio',
+                    aspectRatio: 16 / 7.6,
+                    cornerRadius: 22,
                     duration: const Duration(minutes: 3, seconds: 45),
                     initialPosition: const Duration(minutes: 1, seconds: 18),
                     initialPlaybackRate: 1.5,
                     loop: true,
-                    tier: GrassBagGlassTier.solid,
+                    tier: GrassBagGlassTier.liquid,
                   ),
                 ],
               ),

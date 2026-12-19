@@ -2166,7 +2166,7 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
     List<GbChartDatum> plotData,
     Color baseColor,
   ) {
-    final entries = <({String label, Color color})>[];
+    final entries = <({String label, Color color, GbChartMarkType? mark})>[];
     if (seriesOrder.isNotEmpty) {
       for (var i = 0; i < seriesOrder.length; i++) {
         final s = seriesOrder[i];
@@ -2180,11 +2180,12 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
         entries.add((
           label: s,
           color: _resolveSeriesColor(s, sample?.color, i, baseColor),
+          mark: sample?.markType,
         ));
       }
     } else if (widget.chartForegroundStyleScale.isNotEmpty) {
       for (final e in widget.chartForegroundStyleScale.entries) {
-        entries.add((label: e.key, color: e.value));
+        entries.add((label: e.key, color: e.value, mark: null));
       }
     } else {
       for (var i = 0; i < plotData.length && i < 6; i++) {
@@ -2192,34 +2193,59 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
           label: plotData[i].label,
           color: plotData[i].color ??
               GbMiniChartView._palette[i % GbMiniChartView._palette.length],
+          mark: plotData[i].markType,
         ));
       }
     }
     if (entries.isEmpty) return const SizedBox.shrink();
     return Wrap(
       key: const ValueKey('gb-chart-legend'),
-      spacing: 12,
+      spacing: 14,
       runSpacing: 6,
+      crossAxisAlignment: WrapCrossAlignment.center,
       children: [
         for (final entry in entries)
           Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Container(
-                width: 8,
-                height: 8,
-                decoration: BoxDecoration(
-                  color: entry.color,
-                  shape: BoxShape.circle,
+              if (entry.mark == GbChartMarkType.line ||
+                  entry.mark == GbChartMarkType.area)
+                Container(
+                  width: 10,
+                  height: 2.5,
+                  decoration: BoxDecoration(
+                    color: entry.color,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                )
+              else if (entry.mark == GbChartMarkType.bar)
+                Container(
+                  width: 6,
+                  height: 9,
+                  decoration: BoxDecoration(
+                    color: entry.color,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                )
+              else
+                Container(
+                  width: 6.5,
+                  height: 6.5,
+                  decoration: BoxDecoration(
+                    color: entry.color,
+                    shape: BoxShape.circle,
+                  ),
                 ),
-              ),
               const SizedBox(width: 5),
               Text(
                 entry.label,
                 style: style.textStyle(
                   fontSize: 11,
                   fontWeight: FontWeight.w500,
-                  color: style.textSecondary,
+                  letterSpacing: -0.1,
+                  color: style.isDark
+                      ? const Color(0xFF98989D)
+                      : const Color(0xFF6E6E73),
                 ),
               ),
             ],
@@ -2234,104 +2260,126 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
     List<String> seriesOrder,
     Color baseColor,
     double maxWidth,
+    double centerPx,
   ) {
-    final bubbleWidth = math.min(maxWidth - 8, 172.0);
-    final rawLeft = sel.normalizedX * maxWidth - bubbleWidth / 2;
-    final clampedLeft =
-        rawLeft.clamp(4.0, math.max(4.0, maxWidth - bubbleWidth - 4.0)).toDouble();
-
-    return Positioned(
-      left: clampedLeft,
-      top: 4,
-      child: IgnorePointer(
-        child: Container(
-          key: const ValueKey('gb-chart-crosshair-tooltip'),
-          width: bubbleWidth,
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-          decoration: ShapeDecoration(
-            color: style.isDark
-                ? style.surfaceSolid.withValues(alpha: 0.92)
-                : Colors.white.withValues(alpha: 0.94),
-            shape: RoundedSuperellipseBorder(
-              borderRadius: BorderRadius.circular(12),
-              side: BorderSide(
-                color: style.isDark
-                    ? Colors.white.withValues(alpha: 0.14)
-                    : Colors.black.withValues(alpha: 0.08),
-                width: 0.6,
-              ),
+    final items = sel.matchedData.take(3).toList();
+    final content = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (var i = 0; i < items.length; i++) ...[
+          if (i > 0)
+            Container(
+              width: 0.5,
+              height: 22,
+              margin: const EdgeInsets.symmetric(horizontal: 9),
+              color: style.isDark
+                  ? Colors.white.withValues(alpha: 0.14)
+                  : Colors.black.withValues(alpha: 0.10),
             ),
-            shadows: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: style.isDark ? 0.34 : 0.10),
-                blurRadius: 14,
-                offset: const Offset(0, 4),
-              ),
-            ],
-          ),
-          child: Column(
+          Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 5.5,
+                    height: 5.5,
+                    decoration: BoxDecoration(
+                      color: _resolveDatumColor(
+                        items[i],
+                        sel.index,
+                        seriesOrder,
+                        baseColor,
+                      ),
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Text(
+                    (items[i].series != null && items[i].series!.isNotEmpty)
+                        ? items[i].series!
+                        : _fmtX(sel.xLabel),
+                    style: style.textStyle(
+                      fontSize: 9.5,
+                      fontWeight: FontWeight.w500,
+                      letterSpacing: -0.05,
+                      color: style.isDark
+                          ? const Color(0xFFAEAEB2)
+                          : const Color(0xFF6E6E73),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 1),
               Text(
-                _fmtX(sel.xLabel),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
+                _fmt(items[i].value),
                 style: style.textStyle(
-                  fontSize: 10.5,
-                  fontWeight: FontWeight.w600,
-                  color: style.textMuted,
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: -0.25,
+                  height: 1.08,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                  color: style.isDark ? Colors.white : const Color(0xFF1C1C1E),
                 ),
               ),
-              const SizedBox(height: 3),
-              for (var i = 0; i < sel.matchedData.length && i < 4; i++)
-                Padding(
-                  padding: EdgeInsets.only(top: i == 0 ? 0 : 2),
-                  child: Row(
-                    children: [
-                      Container(
-                        width: 7,
-                        height: 7,
-                        decoration: BoxDecoration(
-                          color: _resolveDatumColor(
-                            sel.matchedData[i],
-                            sel.index,
-                            seriesOrder,
-                            baseColor,
-                          ),
-                          shape: BoxShape.circle,
-                        ),
-                      ),
-                      const SizedBox(width: 5),
-                      if (sel.matchedData[i].series != null &&
-                          sel.matchedData[i].series!.isNotEmpty)
-                        Expanded(
-                          child: Text(
-                            sel.matchedData[i].series!,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: style.textStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.w500,
-                              color: style.textSecondary,
-                            ),
-                          ),
-                        )
-                      else
-                        const Spacer(),
-                      Text(
-                        _fmt(sel.matchedData[i].value),
-                        style: style.textStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w700,
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                          color: style.text,
-                        ),
-                      ),
-                    ],
+            ],
+          ),
+        ],
+      ],
+    );
+
+    final approxW = (items.length * 64.0 + 22.0).clamp(96.0, maxWidth - 8.0);
+    final rawLeft = centerPx - approxW / 2;
+    final clampedLeft = rawLeft
+        .clamp(0.0, math.max(0.0, maxWidth - approxW))
+        .toDouble();
+
+    return Positioned(
+      left: clampedLeft,
+      top: 0,
+      child: IgnorePointer(
+        child: Container(
+          key: const ValueKey('gb-chart-crosshair-tooltip'),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(11),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: style.isDark ? 0.36 : 0.08),
+                blurRadius: 16,
+                offset: const Offset(0, 4),
+              ),
+              BoxShadow(
+                color: Colors.black.withValues(alpha: style.isDark ? 0.20 : 0.03),
+                blurRadius: 3,
+                offset: const Offset(0, 1),
+              ),
+            ],
+          ),
+          child: ClipRSuperellipse(
+            borderRadius: BorderRadius.circular(11),
+            child: BackdropFilter(
+              filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5.5),
+                decoration: ShapeDecoration(
+                  color: style.isDark
+                      ? const Color(0xCC2C2C2E)
+                      : const Color(0xE6FFFFFF),
+                  shape: RoundedSuperellipseBorder(
+                    borderRadius: BorderRadius.circular(11),
+                    side: BorderSide(
+                      color: style.isDark
+                          ? Colors.white.withValues(alpha: 0.16)
+                          : Colors.black.withValues(alpha: 0.07),
+                      width: 0.5,
+                    ),
                   ),
                 ),
-            ],
+                child: content,
+              ),
+            ),
           ),
         ),
       ),
@@ -2387,66 +2435,154 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
 
     final showTopLegend = widget.chartLegend == GbChartLegendPosition.top;
     final showBottomLegend = widget.chartLegend == GbChartLegendPosition.bottom;
+    final primaryTextColor =
+        style.isDark ? Colors.white : const Color(0xFF1C1C1E);
+    final secondaryTextColor =
+        style.isDark ? const Color(0xFFA1A1A6) : const Color(0xFF6E6E73);
+    final hasBarsInSeries = plotData.any(
+      (d) =>
+          d.markType == GbChartMarkType.bar ||
+          (d.markType == null && normKind == 'bar'),
+    );
+
+    // Resolve Apple Health KPI headline value + concise subtitle
+    String? kpiValueText;
+    String? kpiMetaText;
+    if (!isPieOrDonut && plotData.isNotEmpty) {
+      if (activeSelection != null) {
+        kpiValueText = _fmt(activeSelection.primaryDatum.value);
+        final extraPoint = activeSelection.matchedData
+            .where((d) =>
+                d.markType == GbChartMarkType.point ||
+                d.value > activeSelection.primaryDatum.value)
+            .fold<GbChartDatum?>(
+              null,
+              (best, cur) =>
+                  best == null || cur.value > best.value ? cur : best,
+            );
+        if (extraPoint != null &&
+            extraPoint != activeSelection.primaryDatum) {
+          final extraTag = (extraPoint.series != null &&
+                  extraPoint.series!.isNotEmpty)
+              ? extraPoint.series!
+              : '峰值';
+          kpiMetaText =
+              '${_fmtX(activeSelection.xLabel)} · $extraTag ${_fmt(extraPoint.value)}';
+        } else {
+          kpiMetaText = _fmtX(activeSelection.xLabel);
+        }
+      } else {
+        final primarySeries =
+            seriesOrder.isNotEmpty ? seriesOrder.first : null;
+        final candidates = primarySeries != null
+            ? [
+                for (final d in plotData)
+                  if (d.series?.trim() == primarySeries) d,
+              ]
+            : plotData;
+        final latest = candidates.isNotEmpty ? candidates.last : plotData.last;
+        final peak = plotData.reduce((a, b) => a.value >= b.value ? a : b);
+        kpiValueText = _fmt(latest.value);
+        kpiMetaText = (peak.value > latest.value)
+            ? '${_fmtX(latest.label)} · 峰值 ${_fmt(peak.value)}'
+            : '${_fmtX(latest.label)} · 当前';
+      }
+    }
 
     final chartBody = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
         if ((widget.title != null && widget.title!.isNotEmpty) ||
-            activeSelection != null) ...[
+            kpiValueText != null ||
+            (isPieOrDonut && activeSelection != null)) ...[
           Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              if (widget.title != null && widget.title!.isNotEmpty)
-                Expanded(
-                  child: Text(
-                    widget.title!,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: style.textStyle(
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w600,
-                      color: style.text,
-                    ),
-                  ),
-                )
-              else
-                const Spacer(),
-              if (activeSelection != null)
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
-                  decoration: ShapeDecoration(
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (widget.title != null && widget.title!.isNotEmpty)
+                      Text(
+                        widget.title!,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: style.textStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                          letterSpacing: -0.1,
+                          color: secondaryTextColor,
+                        ),
+                      ),
+                    if (kpiValueText != null) ...[
+                      const SizedBox(height: 2),
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.baseline,
+                        textBaseline: TextBaseline.alphabetic,
+                        children: [
+                          Text(
+                            kpiValueText,
+                            style: style.textStyle(
+                              fontSize: 27,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: -0.8,
+                              height: 1.08,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                              color: primaryTextColor,
+                            ),
+                          ),
+                          if (kpiMetaText != null &&
+                              kpiMetaText.isNotEmpty) ...[
+                            const SizedBox(width: 8),
+                            Flexible(
+                              child: Text(
+                                kpiMetaText,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: style.textStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w500,
+                                  letterSpacing: -0.1,
+                                  fontFeatures: const [
+                                    FontFeature.tabularFigures(),
+                                  ],
+                                  color: secondaryTextColor,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              if (isPieOrDonut && activeSelection != null && totalSum > 0)
+                Text(
+                  '${_fmtX(activeSelection.primaryDatum.label)} ${(activeSelection.primaryDatum.value.abs() / totalSum * 100).toStringAsFixed(0)}%',
+                  style: style.textStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    fontFeatures: const [FontFeature.tabularFigures()],
                     color: _resolveDatumColor(
                       activeSelection.primaryDatum,
                       activeSelection.index,
                       seriesOrder,
                       baseColor,
-                    ).withValues(alpha: style.isDark ? 0.24 : 0.14),
-                    shape: const StadiumBorder(),
-                  ),
-                  child: Text(
-                    isPieOrDonut && totalSum > 0
-                        ? '${_fmtX(activeSelection.primaryDatum.label)} · ${_fmt(activeSelection.primaryDatum.value)} (${(activeSelection.primaryDatum.value.abs() / totalSum * 100).toStringAsFixed(1)}%)'
-                        : '${_fmtX(activeSelection.xLabel)} · ${_fmt(activeSelection.primaryDatum.value)}',
-                    style: style.textStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w700,
-                      fontFeatures: const [FontFeature.tabularFigures()],
-                      color: _resolveDatumColor(
-                        activeSelection.primaryDatum,
-                        activeSelection.index,
-                        seriesOrder,
-                        baseColor,
-                      ),
                     ),
                   ),
                 ),
             ],
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 6),
         ],
         if (showTopLegend) ...[
           _buildLegendRow(style, seriesOrder, plotData, baseColor),
-          const SizedBox(height: 10),
+          const SizedBox(height: 8),
         ],
         if (isPieOrDonut)
           Row(
@@ -2627,9 +2763,24 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
             normKind == 'point') ...[
           LayoutBuilder(
             builder: (ctx, box) {
-              final chartH = math.max(88.0, widget.height - (widget.chartXAxis.visible ? 30.0 : 8.0));
-              final rightAxisGutter = widget.chartYAxis.visible ? 36.0 : 6.0;
-              final plotW = math.max(24.0, box.maxWidth - 12.0 - rightAxisGutter);
+              final chartH = math.max(
+                104.0,
+                widget.height - (widget.chartXAxis.visible ? 26.0 : 4.0),
+              );
+              final rightAxisGutter = widget.chartYAxis.visible ? 36.0 : 4.0;
+              const padLeft = 4.0;
+              final plotW = math.max(24.0, box.maxWidth - padLeft - rightAxisGutter);
+              final hasTooltipSpace = activeSelection != null;
+              final plotTop = hasTooltipSpace ? 56.0 : 12.0;
+
+              double slotCenterPx(int idx) {
+                if (categories.length <= 1) return padLeft + plotW / 2;
+                if (hasBarsInSeries) {
+                  return padLeft +
+                      ((idx + 0.5) / categories.length) * plotW;
+                }
+                return padLeft + (idx / (categories.length - 1)) * plotW;
+              }
 
               void selectAtDx(double dx, {bool toggle = false}) {
                 if (categories.isEmpty) return;
@@ -2637,14 +2788,18 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                   _setSelected(0, categories, plotData, toggle: toggle);
                   return;
                 }
-                final frac = ((dx - 6.0) / plotW).clamp(0.0, 1.0);
-                final idx = (frac * (categories.length - 1))
-                    .round()
-                    .clamp(0, categories.length - 1);
+                final frac = ((dx - padLeft) / plotW).clamp(0.0, 1.0);
+                final idx = hasBarsInSeries
+                    ? (frac * categories.length)
+                        .floor()
+                        .clamp(0, categories.length - 1)
+                    : (frac * (categories.length - 1))
+                        .round()
+                        .clamp(0, categories.length - 1);
                 _setSelected(idx, categories, plotData, toggle: toggle);
               }
 
-              final currentSel = _buildSelection(
+              final currentSelLocal = _buildSelection(
                 activeIdx,
                 categories,
                 plotData,
@@ -2682,9 +2837,12 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                             seriesOrder: seriesOrder,
                             colorScale: widget.chartForegroundStyleScale,
                             color: baseColor,
+                            isDark: style.isDark,
                             gridColor: widget.chartYAxis.gridColor ??
-                                style.border.withValues(alpha: 0.75),
-                            axisLabelColor: style.textMuted,
+                                (style.isDark
+                                    ? Colors.white.withValues(alpha: 0.14)
+                                    : Colors.black.withValues(alpha: 0.11)),
+                            axisLabelColor: secondaryTextColor,
                             fontFamily: defaultFontFamily,
                             ruleColor: style.warn,
                             kind: hasMixedMarks ? 'composed' : normKind,
@@ -2693,21 +2851,24 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                             xAxis: widget.chartXAxis,
                             yAxis: widget.chartYAxis,
                             yScale: widget.chartYScale,
+                            padTop: plotTop,
+                            padLeft: padLeft,
                           ),
                         ),
                       ),
-                      if (currentSel != null)
+                      if (currentSelLocal != null)
                         _buildCrosshairTooltip(
                           style,
-                          currentSel,
+                          currentSelLocal,
                           seriesOrder,
                           baseColor,
                           box.maxWidth,
+                          slotCenterPx(currentSelLocal.index),
                         ),
                       if (widget.chartOverlay != null)
                         Positioned.fill(
                           child: IgnorePointer(
-                            child: widget.chartOverlay!(ctx, currentSel),
+                            child: widget.chartOverlay!(ctx, currentSelLocal),
                           ),
                         ),
                     ],
@@ -2717,25 +2878,55 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
             },
           ),
           if (widget.chartXAxis.visible) ...[
-            const SizedBox(height: 8),
-            Row(
+            const SizedBox(height: 6),
+            Padding(
               key: const ValueKey('gb-chart-x-axis'),
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                for (var i = 0; i < categories.length && i < 8; i++)
-                  Flexible(
-                    child: Text(
-                      _fmtX(categories[i]),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: style.textStyle(
-                        fontSize: 10.5,
-                        fontWeight: activeIdx == i ? FontWeight.w700 : FontWeight.w400,
-                        color: activeIdx == i ? baseColor : style.textMuted,
-                      ),
-                    ),
-                  ),
-              ],
+              padding: EdgeInsets.only(
+                left: 4.0,
+                right: widget.chartYAxis.visible ? 36.0 : 4.0,
+              ),
+              child: Row(
+                mainAxisAlignment: hasBarsInSeries
+                    ? MainAxisAlignment.spaceAround
+                    : MainAxisAlignment.spaceBetween,
+                children: [
+                  for (var i = 0; i < categories.length && i < 8; i++)
+                    hasBarsInSeries
+                        ? Expanded(
+                            child: Text(
+                              _fmtX(categories[i]),
+                              textAlign: TextAlign.center,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: style.textStyle(
+                                fontSize: 10.5,
+                                fontWeight: activeIdx == i
+                                    ? FontWeight.w600
+                                    : FontWeight.w400,
+                                color: activeIdx == i
+                                    ? primaryTextColor
+                                    : secondaryTextColor,
+                              ),
+                            ),
+                          )
+                        : Flexible(
+                            child: Text(
+                              _fmtX(categories[i]),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: style.textStyle(
+                                fontSize: 10.5,
+                                fontWeight: activeIdx == i
+                                    ? FontWeight.w600
+                                    : FontWeight.w400,
+                                color: activeIdx == i
+                                    ? primaryTextColor
+                                    : secondaryTextColor,
+                              ),
+                            ),
+                          ),
+                ],
+              ),
             ),
           ],
         ] else
@@ -2991,6 +3182,9 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                           seriesOrder,
                           baseColor,
                           box.maxWidth,
+                          ((currentSel.index + 0.5) /
+                                  math.max(1, plotData.length)) *
+                              box.maxWidth,
                         ),
                       if (widget.chartOverlay != null)
                         Positioned.fill(
@@ -3018,8 +3212,13 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
       );
     }
     return GrassBagNeutralGlassCard(
-      borderRadius: style.scaleRadius(18),
-      padding: const EdgeInsets.all(14),
+      borderRadius: style.scaleRadius(22),
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+      backgroundColor: style.isDark ? const Color(0xFF1C1C1E) : Colors.white,
+      borderColor: style.isDark
+          ? Colors.white.withValues(alpha: 0.08)
+          : Colors.black.withValues(alpha: 0.06),
+      borderWidth: 0.5,
       child: chartBody,
     );
   }
@@ -3032,6 +3231,7 @@ class _SeriesChartPainter extends CustomPainter {
     required this.seriesOrder,
     required this.colorScale,
     required this.color,
+    required this.isDark,
     required this.gridColor,
     required this.axisLabelColor,
     this.fontFamily,
@@ -3042,6 +3242,8 @@ class _SeriesChartPainter extends CustomPainter {
     this.xAxis = const GbChartAxisConfig(),
     this.yAxis = const GbChartAxisConfig(),
     this.yScale,
+    this.padTop = 12.0,
+    this.padLeft = 4.0,
   });
 
   final List<GbChartDatum> data;
@@ -3049,6 +3251,7 @@ class _SeriesChartPainter extends CustomPainter {
   final List<String> seriesOrder;
   final Map<String, Color> colorScale;
   final Color color;
+  final bool isDark;
   final Color gridColor;
   final Color axisLabelColor;
   final String? fontFamily;
@@ -3059,6 +3262,8 @@ class _SeriesChartPainter extends CustomPainter {
   final GbChartAxisConfig xAxis;
   final GbChartAxisConfig yAxis;
   final GbChartScaleDomain? yScale;
+  final double padTop;
+  final double padLeft;
 
   Color _resolveColor(GbChartDatum d, int seriesIdx) {
     if (d.series != null && colorScale.containsKey(d.series)) {
@@ -3082,12 +3287,61 @@ class _SeriesChartPainter extends CustomPainter {
     };
   }
 
+  /// Computes crisp, human-friendly Apple Health Y-axis ticks (e.g. `0, 50, 100`).
+  ({double min, double max, List<double> ticks}) _computeNiceTicks({
+    required double rawMin,
+    required double rawMax,
+    required double dataMax,
+    required int requestedCount,
+  }) {
+    final safeSpan = (rawMax - rawMin).abs() < 1e-9 ? 1.0 : (rawMax - rawMin);
+    if (rawMin == 0.0 && rawMax >= 90.0 && rawMax <= 115.0 && dataMax <= 100.0) {
+      return (min: 0.0, max: 100.0, ticks: const [0.0, 50.0, 100.0]);
+    }
+    final intervals = requestedCount.clamp(2, 5) - 1;
+    final roughStep = safeSpan / intervals;
+    final exp = (math.log(roughStep) / math.ln10).floor();
+    final mag = math.pow(10.0, exp).toDouble();
+    final norm = roughStep / mag;
+    double stepMult;
+    if (norm <= 1.0) {
+      stepMult = 1.0;
+    } else if (norm <= 2.0) {
+      stepMult = 2.0;
+    } else if (norm <= 2.5) {
+      stepMult = 2.5;
+    } else if (norm <= 4.0) {
+      stepMult = 4.0;
+    } else if (norm <= 5.0) {
+      stepMult = 5.0;
+    } else {
+      stepMult = 10.0;
+    }
+    final step = stepMult * mag;
+    final axisMin = (rawMin / step).floor() * step;
+    final axisMax = (rawMax / step).ceil() * step;
+    final ticks = <double>[];
+    for (var v = axisMin; v <= axisMax + step * 0.01; v += step) {
+      ticks.add(v);
+    }
+    if (ticks.length > 5 && ticks.length.isOdd) {
+      // Thin out to keep Apple-grade minimal gridlines (e.g. 0 / 50 / 100)
+      return (
+        min: ticks.first,
+        max: ticks.last,
+        ticks: [for (var i = 0; i < ticks.length; i += 2) ticks[i]],
+      );
+    }
+    return (min: axisMin, max: math.max(axisMin + step, axisMax), ticks: ticks);
+  }
+
   @override
   void paint(Canvas canvas, Size size) {
     if (data.isEmpty || categories.isEmpty || size.width <= 4 || size.height <= 4) {
       return;
     }
 
+    final hasBars = data.any((d) => _effectiveMark(d) == GbChartMarkType.bar);
     final vals = <double>[
       for (final d in data) d.value,
       for (final d in data)
@@ -3095,53 +3349,71 @@ class _SeriesChartPainter extends CustomPainter {
       for (final r in rules)
         if (r.y != null) r.y!,
     ];
-    var minV = yScale?.min ?? vals.reduce(math.min);
-    var maxV = yScale?.max ?? vals.reduce(math.max);
-    if (data.any((d) => _effectiveMark(d) == GbChartMarkType.bar) &&
-        yScale?.min == null &&
-        minV > 0) {
-      minV = 0.0;
+    final dataMax = vals.reduce(math.max);
+    var rawMin = yScale?.min ?? vals.reduce(math.min);
+    var rawMax = yScale?.max ?? dataMax;
+    if (hasBars && yScale?.min == null && rawMin > 0) {
+      rawMin = 0.0;
     }
+
+    final niceScale = _computeNiceTicks(
+      rawMin: rawMin,
+      rawMax: rawMax,
+      dataMax: dataMax,
+      requestedCount: yAxis.tickCount,
+    );
+    final minV = niceScale.min;
+    final maxV = niceScale.max;
     final range = (maxV - minV).abs() < 1e-9 ? 1.0 : (maxV - minV);
-    const padY = 14.0;
-    const padX = 6.0;
-    final rightAxisGutter = yAxis.visible ? 36.0 : 6.0;
-    final usableH = math.max(1.0, size.height - padY * 2);
-    final plotW = math.max(24.0, size.width - padX - rightAxisGutter);
+
+    const padBottom = 6.0;
+    final rightAxisGutter = yAxis.visible ? 36.0 : 4.0;
+    final usableH = math.max(16.0, size.height - padTop - padBottom);
+    final plotW = math.max(24.0, size.width - padLeft - rightAxisGutter);
 
     double xForSlot(int slotIdx) {
-      if (categories.length <= 1) return padX + plotW / 2;
-      return padX + (slotIdx / (categories.length - 1)) * plotW;
+      if (categories.length <= 1) return padLeft + plotW / 2;
+      if (hasBars) {
+        return padLeft + ((slotIdx + 0.5) / categories.length) * plotW;
+      }
+      return padLeft + (slotIdx / (categories.length - 1)) * plotW;
     }
 
     double yForVal(double v) {
       final norm = ((v - minV) / range).clamp(0.0, 1.0);
-      return padY + (1.0 - norm) * usableH;
+      return padTop + (1.0 - norm) * usableH;
     }
 
-    // 1. Horizontal grid lines + trailing Y-axis tick labels
+    // 1. Minimal Apple Health horizontal hairline dashed gridlines + trailing labels
     if (yAxis.visible) {
-      final ticks = math.max(2, yAxis.tickCount);
       final gridPaint = Paint()
         ..color = gridColor
-        ..strokeWidth = 0.6;
-      for (var i = 0; i < ticks; i++) {
-        final frac = i / (ticks - 1);
-        final y = padY + frac * usableH;
+        ..strokeWidth = 0.5;
+      final rightEdge = padLeft + plotW;
+      for (final tickVal in niceScale.ticks) {
+        final y = yForVal(tickVal);
         if (yAxis.showGridLines) {
-          if (yAxis.dashedGridLines) {
-            for (double x = 0; x < plotW + padX; x += 6) {
+          final isBaseline = (tickVal - minV).abs() < 1e-6;
+          if (yAxis.dashedGridLines && !isBaseline) {
+            for (double x = padLeft; x < rightEdge; x += 6) {
               canvas.drawLine(
                 Offset(x, y),
-                Offset(math.min(x + 3.0, plotW + padX), y),
+                Offset(math.min(x + 3.0, rightEdge), y),
                 gridPaint,
               );
             }
           } else {
-            canvas.drawLine(Offset(0, y), Offset(plotW + padX, y), gridPaint);
+            canvas.drawLine(
+              Offset(padLeft, y),
+              Offset(rightEdge, y),
+              isBaseline
+                  ? (Paint()
+                    ..color = gridColor.withValues(alpha: (gridColor.a * 1.4).clamp(0.0, 1.0))
+                    ..strokeWidth = 0.6)
+                  : gridPaint,
+            );
           }
         }
-        final tickVal = maxV - frac * range;
         final tickText = yAxis.valueFormatter != null
             ? yAxis.valueFormatter!(tickVal)
             : (tickVal == tickVal.roundToDouble()
@@ -3152,7 +3424,7 @@ class _SeriesChartPainter extends CustomPainter {
             text: tickText,
             style: TextStyle(
               fontFamily: fontFamily,
-              fontSize: 10,
+              fontSize: 9.5,
               fontWeight: FontWeight.w500,
               fontFeatures: const [FontFeature.tabularFigures()],
               color: axisLabelColor,
@@ -3164,7 +3436,7 @@ class _SeriesChartPainter extends CustomPainter {
           canvas,
           Offset(
             size.width - tp.width,
-            (y - tp.height * 0.5).clamp(0.0, size.height - tp.height),
+            (y - tp.height * 0.5).clamp(padTop - 6.0, size.height - tp.height),
           ),
         );
       }
@@ -3195,7 +3467,7 @@ class _SeriesChartPainter extends CustomPainter {
       }
     }
 
-    // 2. Render AreaMarks first (background layer)
+    // 2. Render AreaMarks (subtle vertical fade + crisp stroke)
     var sCounter = 0;
     for (final entry in areaGroups.entries) {
       final pts = <Offset>[];
@@ -3211,38 +3483,38 @@ class _SeriesChartPainter extends CustomPainter {
       final path = _buildSmoothPath(pts);
       if (pts.length >= 2) {
         final area = Path.from(path)
-          ..lineTo(pts.last.dx, padY + usableH)
-          ..lineTo(pts.first.dx, padY + usableH)
+          ..lineTo(pts.last.dx, padTop + usableH)
+          ..lineTo(pts.first.dx, padTop + usableH)
           ..close();
         final fillPaint = Paint()
           ..shader = LinearGradient(
             begin: Alignment.topCenter,
             end: Alignment.bottomCenter,
             colors: [
-              seriesColor.withValues(alpha: 0.30),
-              seriesColor.withValues(alpha: 0.02),
+              seriesColor.withValues(alpha: isDark ? 0.16 : 0.12),
+              seriesColor.withValues(alpha: 0.0),
             ],
-          ).createShader(Rect.fromLTWH(0, padY, size.width, usableH));
+          ).createShader(Rect.fromLTWH(0, padTop, size.width, usableH));
         canvas.drawPath(area, fillPaint);
       }
       canvas.drawPath(
         path,
         Paint()
-          ..color = seriesColor
+          ..color = seriesColor.withValues(alpha: isDark ? 0.92 : 0.96)
           ..style = PaintingStyle.stroke
           ..strokeWidth = 2.0
           ..strokeCap = StrokeCap.round
-          ..strokeJoin = StrokeJoin.round,
+          ..strokeJoin = StrokeJoin.round
+          ..isAntiAlias = true,
       );
     }
 
-    // 3. Render BarMarks (grouped across series per category)
+    // 3. Render BarMarks (6pt top radius, refined vertical gradient, crisp active state)
     if (barGroups.isNotEmpty) {
       final groupKeys = barGroups.keys.toList();
-      final slotSpan = categories.length <= 1
-          ? plotW * 0.45
-          : (plotW / categories.length) * 0.66;
-      final barW = (slotSpan / groupKeys.length).clamp(5.0, 26.0);
+      final slotW = plotW / math.max(1, categories.length);
+      final totalBarBand = (slotW * 0.50).clamp(8.0, 28.0);
+      final barW = (totalBarBand / groupKeys.length).clamp(6.0, 26.0);
       final totalGroupW = barW * groupKeys.length;
       final baseY = yForVal(minV < 0 && maxV > 0 ? 0.0 : minV);
 
@@ -3254,29 +3526,44 @@ class _SeriesChartPainter extends CustomPainter {
           final slot = categories.indexOf(d.label);
           if (slot < 0) continue;
           final cx = xForSlot(slot);
-          final left = cx - totalGroupW / 2 + gIdx * barW + 1.0;
+          final left = cx - totalGroupW / 2 + gIdx * barW + (groupKeys.length > 1 ? 1.0 : 0.0);
           final topY = yForVal(d.value);
           final bottomY = d.yStart != null ? yForVal(d.yStart!) : baseY;
           final rect = Rect.fromLTRB(
             left,
             math.min(topY, bottomY),
-            left + math.max(3.0, barW - 2.0),
+            left + math.max(4.0, barW - (groupKeys.length > 1 ? 2.0 : 0.0)),
             math.max(topY, bottomY),
           );
           final barColor = _resolveColor(d, seriesIdx >= 0 ? seriesIdx : gIdx);
-          final dimmed = selectedIndex != null && selectedIndex != slot;
-          canvas.drawRRect(
-            RRect.fromRectAndCorners(
-              rect,
-              topLeft: const Radius.circular(4.5),
-              topRight: const Radius.circular(4.5),
-              bottomLeft: const Radius.circular(1.5),
-              bottomRight: const Radius.circular(1.5),
-            ),
-            Paint()
-              ..color = dimmed ? barColor.withValues(alpha: 0.36) : barColor
-              ..style = PaintingStyle.fill,
+          final isSelected = selectedIndex == slot;
+          final dimmed = selectedIndex != null && !isSelected;
+
+          final rrect = RRect.fromRectAndCorners(
+            rect,
+            topLeft: const Radius.circular(6.0),
+            topRight: const Radius.circular(6.0),
+            bottomLeft: const Radius.circular(1.5),
+            bottomRight: const Radius.circular(1.5),
           );
+          final paint = Paint()
+            ..isAntiAlias = true
+            ..shader = LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: dimmed
+                  ? [
+                      barColor.withValues(alpha: isDark ? 0.28 : 0.26),
+                      barColor.withValues(alpha: isDark ? 0.14 : 0.14),
+                    ]
+                  : [
+                      isSelected
+                          ? Color.lerp(barColor, Colors.white, isDark ? 0.16 : 0.08)!
+                          : barColor.withValues(alpha: 0.90),
+                      barColor.withValues(alpha: isSelected ? 0.94 : 0.72),
+                    ],
+            ).createShader(rect);
+          canvas.drawRRect(rrect, paint);
         }
       }
     }
@@ -3299,49 +3586,51 @@ class _SeriesChartPainter extends CustomPainter {
         Paint()
           ..color = seriesColor
           ..style = PaintingStyle.stroke
-          ..strokeWidth = 2.2
+          ..strokeWidth = 2.0
           ..strokeCap = StrokeCap.round
-          ..strokeJoin = StrokeJoin.round,
+          ..strokeJoin = StrokeJoin.round
+          ..isAntiAlias = true,
       );
       if (pts.length == 1) {
-        canvas.drawCircle(pts.first, 3.8, Paint()..color = seriesColor);
+        canvas.drawCircle(pts.first, 3.6, Paint()..color = seriesColor);
       } else {
-        canvas.drawCircle(pts.last, 3.4, Paint()..color = seriesColor);
+        canvas.drawCircle(pts.last, 3.2, Paint()..color = seriesColor);
       }
     }
 
-    // 5. Render PointMarks
+    // 5. Render PointMarks (refined white-ringed jewel dots)
     for (final item in pointItems) {
       final slot = categories.indexOf(item.datum.label);
       if (slot < 0) continue;
       final pt = Offset(xForSlot(slot), yForVal(item.datum.value));
       final ptColor = _resolveColor(item.datum, item.seriesIdx);
-      canvas.drawCircle(pt, 4.4, Paint()..color = ptColor);
       canvas.drawCircle(
         pt,
-        2.0,
-        Paint()..color = Colors.white.withValues(alpha: 0.75),
+        5.0,
+        Paint()..color = isDark ? const Color(0xFF1C1C1E) : Colors.white,
       );
+      canvas.drawCircle(pt, 3.4, Paint()..color = ptColor);
     }
 
-    // 6. Render RuleMarks (horizontal & vertical)
+    // 6. Render RuleMarks (delicate dashed hairline + unobtrusive caption)
+    final rightEdge = padLeft + plotW;
     for (final r in rules) {
-      final rColor = (r.color ?? ruleColor).withValues(alpha: 0.88);
+      final rColor = (r.color ?? ruleColor).withValues(alpha: 0.72);
       final rPaint = Paint()
         ..color = rColor
-        ..strokeWidth = r.strokeWidth;
+        ..strokeWidth = 1.0;
       if (r.y != null) {
         final ry = yForVal(r.y!);
         if (r.dashed) {
-          for (double x = 0; x < plotW + padX; x += 8) {
+          for (double x = padLeft; x < rightEdge; x += 7) {
             canvas.drawLine(
               Offset(x, ry),
-              Offset(math.min(x + 4.5, plotW + padX), ry),
+              Offset(math.min(x + 3.5, rightEdge), ry),
               rPaint,
             );
           }
         } else {
-          canvas.drawLine(Offset(0, ry), Offset(plotW + padX, ry), rPaint);
+          canvas.drawLine(Offset(padLeft, ry), Offset(rightEdge, ry), rPaint);
         }
         if (r.label != null && r.label!.isNotEmpty) {
           final tp = TextPainter(
@@ -3349,42 +3638,51 @@ class _SeriesChartPainter extends CustomPainter {
               text: r.label,
               style: TextStyle(
                 fontFamily: fontFamily,
-                fontSize: 9.5,
-                fontWeight: FontWeight.w700,
+                fontSize: 9.0,
+                fontWeight: FontWeight.w600,
                 color: rColor,
               ),
             ),
             textDirection: TextDirection.ltr,
           )..layout();
-          tp.paint(canvas, Offset(padX + 2, (ry - tp.height - 2).clamp(0.0, size.height - tp.height)));
+          tp.paint(
+            canvas,
+            Offset(
+              padLeft + 2,
+              (ry - tp.height - 2.5).clamp(padTop - 2.0, size.height - tp.height),
+            ),
+          );
         }
       }
       if (r.xIndex != null && r.xIndex! >= 0 && r.xIndex! < categories.length) {
         final rx = xForSlot(r.xIndex!);
         if (r.dashed) {
-          for (double y = padY; y < padY + usableH; y += 6) {
+          for (double y = padTop; y < padTop + usableH; y += 6) {
             canvas.drawLine(
               Offset(rx, y),
-              Offset(rx, math.min(y + 3.5, padY + usableH)),
+              Offset(rx, math.min(y + 3.0, padTop + usableH)),
               rPaint,
             );
           }
         } else {
-          canvas.drawLine(Offset(rx, padY), Offset(rx, padY + usableH), rPaint);
+          canvas.drawLine(Offset(rx, padTop), Offset(rx, padTop + usableH), rPaint);
         }
       }
     }
 
-    // 7. Interactive crosshair vertical hairline + highlighted data points
+    // 7. Vertical crosshair hairline connecting popover cleanly down to baseline
     if (selectedIndex != null &&
         selectedIndex! >= 0 &&
         selectedIndex! < categories.length) {
       final sx = xForSlot(selectedIndex!);
       final selLabel = categories[selectedIndex!];
+      final guideTop = padTop > 24.0 ? padTop - 8.0 : padTop;
       final guidePaint = Paint()
-        ..color = color.withValues(alpha: 0.55)
-        ..strokeWidth = 1.1;
-      canvas.drawLine(Offset(sx, padY), Offset(sx, size.height - 2), guidePaint);
+        ..color = isDark
+            ? Colors.white.withValues(alpha: 0.24)
+            : Colors.black.withValues(alpha: 0.14)
+        ..strokeWidth = 1.0;
+      canvas.drawLine(Offset(sx, guideTop), Offset(sx, padTop + usableH), guidePaint);
 
       for (var i = 0; i < data.length; i++) {
         final d = data[i];
@@ -3392,9 +3690,15 @@ class _SeriesChartPainter extends CustomPainter {
         final sIdx = d.series != null ? seriesOrder.indexOf(d.series!.trim()) : 0;
         final ptColor = _resolveColor(d, sIdx >= 0 ? sIdx : i);
         final pt = Offset(sx, yForVal(d.value));
-        canvas.drawCircle(pt, 8.5, Paint()..color = ptColor.withValues(alpha: 0.22));
-        canvas.drawCircle(pt, 5.0, Paint()..color = ptColor);
-        canvas.drawCircle(pt, 2.2, Paint()..color = Colors.white);
+        final mark = _effectiveMark(d);
+        if (mark == GbChartMarkType.bar) continue;
+        canvas.drawCircle(pt, 7.5, Paint()..color = ptColor.withValues(alpha: 0.18));
+        canvas.drawCircle(
+          pt,
+          4.8,
+          Paint()..color = isDark ? const Color(0xFF1C1C1E) : Colors.white,
+        );
+        canvas.drawCircle(pt, 3.2, Paint()..color = ptColor);
       }
     }
   }
@@ -3415,11 +3719,14 @@ class _SeriesChartPainter extends CustomPainter {
       old.data != data ||
       old.categories != categories ||
       old.color != color ||
+      old.isDark != isDark ||
       old.kind != kind ||
       old.selectedIndex != selectedIndex ||
       old.rules != rules ||
       old.yAxis != yAxis ||
-      old.yScale != yScale;
+      old.yScale != yScale ||
+      old.padTop != padTop ||
+      old.padLeft != padLeft;
 }
 
 class _PieChartPainter extends CustomPainter {
@@ -4386,7 +4693,8 @@ class GbCanvasView extends StatelessWidget {
   Widget build(BuildContext context) {
     final style = GrassBagIos27Style.of(context);
     final resolvedR = style.scaleRadius(cornerRadius);
-    final bg = backgroundColor ?? style.surfaceSolid;
+    final bg = backgroundColor ??
+        (style.isDark ? const Color(0xFF1C1C1E) : Colors.white);
     final defaultFontFamily =
         style.fontFamily ?? DefaultTextStyle.of(context).style.fontFamily;
     return ClipRSuperellipse(
@@ -4398,14 +4706,19 @@ class GbCanvasView extends StatelessWidget {
           color: bg,
           shape: RoundedSuperellipseBorder(
             borderRadius: BorderRadius.circular(resolvedR),
-            side: BorderSide(color: style.border, width: style.borderWidth),
+            side: BorderSide(
+              color: style.isDark
+                  ? Colors.white.withValues(alpha: 0.08)
+                  : Colors.black.withValues(alpha: 0.06),
+              width: 0.5,
+            ),
           ),
         ),
         child: CustomPaint(
           painter: _GbCanvasPainter(
             commands: commands,
             defaultColor: style.primary,
-            defaultTextColor: style.text,
+            defaultTextColor: style.isDark ? Colors.white : const Color(0xFF1C1C1E),
             defaultFontFamily: defaultFontFamily,
             clearColor: bg,
           ),
@@ -4932,6 +5245,7 @@ class _GbCanvasPainter extends CustomPainter {
             fontSize: fontSize,
             fontWeight: weight,
             fontFamily: cmd['fontFamily']?.toString() ?? st.fontFamily,
+            fontFeatures: const [FontFeature.tabularFigures()],
             color: textPaint == null
                 ? baseColor.withValues(alpha: (baseColor.a * st.globalAlpha).clamp(0.0, 1.0))
                 : null,

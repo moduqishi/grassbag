@@ -112,13 +112,6 @@ Widget _wrapComposer({
   );
 }
 
-Text _findContextPctText(WidgetTester tester, String label) {
-  final btn = find.byKey(const ValueKey('composer-context-ring-btn'));
-  final match = find.descendant(of: btn, matching: find.text(label));
-  expect(match, findsOneWidget);
-  return tester.widget<Text>(match);
-}
-
 void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues({});
@@ -128,99 +121,100 @@ void main() {
     final modeName = brightness == Brightness.dark ? 'dark' : 'light';
 
     testWidgets(
-      '[$modeName] always displays crisp percentage without chart_pie across 0/18/56/78/94%',
+      '[$modeName] renders pure 36x36 circular orb with zero digits and no chart_pie across 0/18/56/78/94/100%',
       (tester) async {
         final prev = debugDefaultTargetPlatformOverride;
         debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
         try {
+          final tokens = GrassBagTokens.resolve(GrassBagAccent.teal, brightness);
+          Size? plusVisualSize;
 
-        final tokens = GrassBagTokens.resolve(GrassBagAccent.teal, brightness);
-        final cases = <(int pct, Color expectedText, FontWeight expectedWeight)>[
-          (0, tokens.text3, FontWeight.w600),
-          (18, tokens.text2, FontWeight.w600),
-          (56, tokens.text2, FontWeight.w600),
-          (78, tokens.warn, FontWeight.w700),
-          (94, tokens.err, FontWeight.w700),
-        ];
+          for (final pct in [0, 18, 56, 78, 94, 100]) {
+            final container = ProviderContainer(
+              overrides: [
+                appProvider.overrideWith(
+                  (_) => _ContextButtonTestController(pct: pct),
+                ),
+              ],
+            );
+            final textCtrl = TextEditingController();
+            final focusNode = FocusNode();
 
-        for (final entry in cases) {
-          final container = ProviderContainer(
-            overrides: [
-              appProvider.overrideWith(
-                (_) => _ContextButtonTestController(pct: entry.$1),
+            await tester.pumpWidget(
+              _wrapComposer(
+                container: container,
+                controller: textCtrl,
+                focusNode: focusNode,
+                brightness: brightness,
               ),
-            ],
-          );
-          final textCtrl = TextEditingController();
-          final focusNode = FocusNode();
+            );
+            await tester.pumpAndSettle();
 
-          await tester.pumpWidget(
-            _wrapComposer(
-              container: container,
-              controller: textCtrl,
-              focusNode: focusNode,
-              brightness: brightness,
-            ),
-          );
-          await tester.pumpAndSettle();
+            final btn = find.byKey(const ValueKey('composer-context-ring-btn'));
+            final plusBtn = find.byKey(const ValueKey('composer-plus-btn'));
+            expect(btn, findsOneWidget, reason: 'pct=$pct% should render');
 
-          final btn = find.byKey(const ValueKey('composer-context-ring-btn'));
-          expect(btn, findsOneWidget, reason: 'pct=${entry.$1}% should render');
+            // Never render any numeric text or chart_pie icon on the orb.
+            expect(
+              find.descendant(of: btn, matching: find.byType(Text)),
+              findsNothing,
+              reason: 'pct=$pct% must not render percentage text',
+            );
+            expect(
+              find.descendant(of: btn, matching: find.byIcon(CupertinoIcons.chart_pie)),
+              findsNothing,
+              reason: 'pct=$pct% must never render chart_pie',
+            );
 
-          // Never regress back to the mysterious chart_pie icon.
-          expect(
-            find.descendant(of: btn, matching: find.byIcon(CupertinoIcons.chart_pie)),
-            findsNothing,
-          );
-
-          final pctText = _findContextPctText(tester, '${entry.$1}%');
-          expect(pctText.style?.color, entry.$2, reason: 'pct=${entry.$1}% color');
-          expect(
-            pctText.style?.fontWeight,
-            entry.$3,
-            reason: 'pct=${entry.$1}% fontWeight',
-          );
-          expect(
-            pctText.style?.fontFeatures,
-            contains(const FontFeature.tabularFigures()),
-          );
-
-          // Consistent capsule height aligned with sibling composer controls.
-          final surface = tester.widget<GrassBagFresnelGlassSurface>(
-            find.descendant(
+            // Pure 36x36 circle matching the adjacent '+' orb identically.
+            final ctxSurfaceFinder = find.descendant(
               of: btn,
               matching: find.byType(GrassBagFresnelGlassSurface),
-            ),
-          );
-          expect(surface.height, 36.0);
-          expect(surface.isPill, isTrue);
-          expect(surface.innerWell, isTrue);
+            );
+            final plusSurfaceFinder = find.descendant(
+              of: plusBtn,
+              matching: find.byType(GrassBagFresnelGlassSurface),
+            );
+            final surface = tester.widget<GrassBagFresnelGlassSurface>(ctxSurfaceFinder);
+            final ctxSize = tester.getSize(ctxSurfaceFinder);
+            final plusSize = tester.getSize(plusSurfaceFinder);
+            plusVisualSize ??= plusSize;
 
-          // Neutral well below 70%, soft semantic tint at >=70% and >=90%.
-          if (entry.$1 < 70) {
-            expect(surface.tintColor, isNull);
-          } else if (entry.$1 < 90) {
-            expect(surface.tintColor, isNotNull);
+            expect(surface.isCircle, isTrue, reason: 'pct=$pct% should be pure circle');
+            expect(surface.innerWell, isTrue);
+            expect(surface.height, 36.0);
+            expect(ctxSize, const Size(36, 36), reason: 'pct=$pct% fixed 36x36 geometry');
+            expect(ctxSize, plusVisualSize, reason: 'pct=$pct% matches + orb size');
+
+            // Clean neutral glass below 70%, calibrated semantic wash at >=70% and >=90%.
+            if (pct < 70) {
+              expect(surface.tintColor, isNull, reason: 'pct=$pct% neutral glass well');
+            } else if (pct < 90) {
+              expect(
+                surface.tintColor?.toARGB32(),
+                tokens.warn.withValues(alpha: tokens.isDark ? 0.18 : 0.11).toARGB32(),
+              );
+            } else {
+              expect(
+                surface.tintColor?.toARGB32(),
+                tokens.err.withValues(alpha: tokens.isDark ? 0.18 : 0.11).toARGB32(),
+              );
+            }
+
+            // Semantics retains exact numeric detail for assistive tech.
+            final usedK = ((128 * pct) / 100.0).round();
             expect(
-              surface.tintColor!.toARGB32(),
-              tokens.warn.withValues(alpha: tokens.isDark ? 0.18 : 0.11).toARGB32(),
+              find.bySemanticsLabel('上下文占用 $pct%（${usedK}K / 128K）'),
+              findsOneWidget,
             );
-          } else {
-            expect(surface.tintColor, isNotNull);
-            expect(
-              surface.tintColor!.toARGB32(),
-              tokens.err.withValues(alpha: tokens.isDark ? 0.18 : 0.11).toARGB32(),
-            );
+            expect(tester.takeException(), isNull);
+
+            await tester.pumpWidget(const SizedBox.shrink());
+            await tester.pump();
+            textCtrl.dispose();
+            focusNode.dispose();
+            container.dispose();
           }
-
-          expect(tester.takeException(), isNull);
-
-          await tester.pumpWidget(const SizedBox.shrink());
-          await tester.pump();
-          textCtrl.dispose();
-          focusNode.dispose();
-          container.dispose();
-        }
         } finally {
           debugDefaultTargetPlatformOverride = prev;
         }
@@ -228,7 +222,7 @@ void main() {
     );
   }
 
-  testWidgets('compacting state shows activity indicator and status label', (tester) async {
+  testWidgets('compacting state renders pure 36x36 orb with centered activity indicator and no text', (tester) async {
     final container = ProviderContainer(
       overrides: [
         appProvider.overrideWith(
@@ -260,54 +254,75 @@ void main() {
       findsOneWidget,
     );
     expect(
-      find.descendant(of: btn, matching: find.text('精简中')),
-      findsOneWidget,
+      find.descendant(of: btn, matching: find.byType(Text)),
+      findsNothing,
+    );
+    expect(
+      tester.getSize(
+        find.descendant(of: btn, matching: find.byType(GrassBagFresnelGlassSurface)),
+      ),
+      const Size(36, 36),
     );
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('renders cleanly across liquid/frosted/solid tiers and narrow widths without overflow', (tester) async {
-    for (final tier in GrassBagGlassTier.values) {
-      for (final width in [320.0, 360.0, 402.0]) {
-        final container = ProviderContainer(
-          overrides: [
-            appProvider.overrideWith(
-              (_) => _ContextButtonTestController(pct: 78, tier: tier),
+  testWidgets('renders cleanly across liquid/frosted/solid tiers and narrow widths with consistent spacing', (tester) async {
+    final prev = debugDefaultTargetPlatformOverride;
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    try {
+      for (final tier in GrassBagGlassTier.values) {
+        for (final width in [320.0, 360.0, 402.0]) {
+          final container = ProviderContainer(
+            overrides: [
+              appProvider.overrideWith(
+                (_) => _ContextButtonTestController(pct: 0, tier: tier),
+              ),
+            ],
+          );
+          final textCtrl = TextEditingController();
+          final focusNode = FocusNode();
+
+          await tester.binding.setSurfaceSize(Size(width, 260));
+          await tester.pumpWidget(
+            _wrapComposer(
+              container: container,
+              controller: textCtrl,
+              focusNode: focusNode,
+              brightness: Brightness.light,
+              width: width,
             ),
-          ],
-        );
-        final textCtrl = TextEditingController();
-        final focusNode = FocusNode();
+          );
+          await tester.pumpAndSettle();
 
-        await tester.binding.setSurfaceSize(Size(width, 260));
-        await tester.pumpWidget(
-          _wrapComposer(
-            container: container,
-            controller: textCtrl,
-            focusNode: focusNode,
-            brightness: Brightness.light,
-            width: width,
-          ),
-        );
-        await tester.pumpAndSettle();
+          final ctxOrb = find.descendant(
+            of: find.byKey(const ValueKey('composer-context-ring-btn')),
+            matching: find.byType(GrassBagFresnelGlassSurface),
+          );
+          final actionOrb = find.descendant(
+            of: find.byKey(const ValueKey('composer-action-btn')),
+            matching: find.byType(GrassBagFresnelGlassSurface),
+          );
+          final ctxRect = tester.getRect(ctxOrb);
+          final actionRect = tester.getRect(actionOrb);
+          expect(ctxRect.size, const Size(36, 36));
+          expect(actionRect.left - ctxRect.right, closeTo(8.0, 0.5));
+          expect(
+            tester.takeException(),
+            isNull,
+            reason: 'No overflow or error at tier=$tier width=$width',
+          );
 
-        final btn = find.byKey(const ValueKey('composer-context-ring-btn'));
-        expect(btn, findsOneWidget, reason: 'tier=$tier width=$width');
-        _findContextPctText(tester, '78%');
-        expect(
-          tester.takeException(),
-          isNull,
-          reason: 'No overflow or error at tier=$tier width=$width',
-        );
-
-        await tester.pumpWidget(const SizedBox.shrink());
-        await tester.pump();
-        textCtrl.dispose();
-        focusNode.dispose();
-        container.dispose();
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          textCtrl.dispose();
+          focusNode.dispose();
+          container.dispose();
+        }
       }
+      await tester.binding.setSurfaceSize(null);
+    } finally {
+      debugDefaultTargetPlatformOverride = prev;
     }
-    await tester.binding.setSurfaceSize(null);
   });
 
   testWidgets('tap opens context sheet and long-press opens quick menu', (tester) async {

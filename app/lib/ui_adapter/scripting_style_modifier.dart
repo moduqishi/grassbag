@@ -74,6 +74,11 @@ class ScriptingStyleSpec {
     this.fontSize,
     this.fontWeight,
     this.fontFamily,
+    this.letterSpacing,
+    this.lineHeight,
+    this.fontStyle,
+    this.decoration,
+    this.monospacedDigit = false,
   });
 
   final EdgeInsets? padding;
@@ -101,6 +106,11 @@ class ScriptingStyleSpec {
   final double? fontSize;
   final FontWeight? fontWeight;
   final String? fontFamily;
+  final double? letterSpacing;
+  final double? lineHeight;
+  final FontStyle? fontStyle;
+  final TextDecoration? decoration;
+  final bool monospacedDigit;
 
   bool get isEmpty =>
       padding == null &&
@@ -127,13 +137,23 @@ class ScriptingStyleSpec {
       textColor == null &&
       fontSize == null &&
       fontWeight == null &&
-      fontFamily == null;
+      fontFamily == null &&
+      letterSpacing == null &&
+      lineHeight == null &&
+      fontStyle == null &&
+      decoration == null &&
+      !monospacedDigit;
 
   bool get hasTextOverrides =>
       textColor != null ||
       fontSize != null ||
       fontWeight != null ||
-      fontFamily != null;
+      fontFamily != null ||
+      letterSpacing != null ||
+      lineHeight != null ||
+      fontStyle != null ||
+      decoration != null ||
+      monospacedDigit;
 
   bool get hasBoxVisuals =>
       surfaceStyle != null ||
@@ -258,8 +278,42 @@ abstract final class ScriptingStyleModifier {
       max: kMaxFontSize,
       rejectNonPositive: true,
     );
-    final fontWeight = _parseFontWeight(rawStyle['fontWeight']);
+    final fontWeight = _parseFontWeight(rawStyle['fontWeight']) ??
+        (rawStyle['bold'] == true ? FontWeight.w700 : null);
     final fontFamily = _parseFontFamily(rawStyle['fontFamily'] ?? rawStyle['fontDesign']);
+    final letterSpacing = _parseClampedFinite(
+      rawStyle['letterSpacing'] ?? rawStyle['tracking'] ?? rawStyle['kerning'],
+      min: -10.0,
+      max: 32.0,
+    );
+    final lineSpacingVal = _parseClampedFinite(
+      rawStyle['lineSpacing'],
+      min: 0.0,
+      max: 64.0,
+    );
+    final rawLineHeight = _parseClampedFinite(
+      rawStyle['lineHeight'],
+      min: 0.8,
+      max: 4.0,
+    );
+    final lineHeight = rawLineHeight ??
+        (lineSpacingVal != null
+            ? (1.0 + lineSpacingVal / math.max(10.0, fontSize ?? 17.0))
+            : null);
+    final fontStyle = rawStyle['italic'] == true ||
+            rawStyle['fontStyle']?.toString().trim().toLowerCase() == 'italic'
+        ? FontStyle.italic
+        : null;
+    final decorations = <TextDecoration>[
+      if (rawStyle['underline'] == true) TextDecoration.underline,
+      if (rawStyle['strikethrough'] == true) TextDecoration.lineThrough,
+    ];
+    final decoration = decorations.isEmpty
+        ? null
+        : (decorations.length == 1
+            ? decorations.first
+            : TextDecoration.combine(decorations));
+    final monospacedDigit = rawStyle['monospacedDigit'] == true;
 
     final spec = ScriptingStyleSpec(
       padding: padding,
@@ -287,6 +341,11 @@ abstract final class ScriptingStyleModifier {
       fontSize: fontSize,
       fontWeight: fontWeight,
       fontFamily: fontFamily,
+      letterSpacing: letterSpacing,
+      lineHeight: lineHeight,
+      fontStyle: fontStyle,
+      decoration: decoration,
+      monospacedDigit: monospacedDigit,
     );
 
     return spec.isEmpty ? null : spec;
@@ -310,7 +369,7 @@ abstract final class ScriptingStyleModifier {
 
     var w = child;
 
-    // 1. Optional inherited text overrides (color / fontSize / fontWeight / fontFamily)
+    // 1. Optional inherited text overrides (color / fontSize / fontWeight / fontFamily / typography)
     if (spec.hasTextOverrides) {
       w = DefaultTextStyle.merge(
         style: TextStyle(
@@ -318,6 +377,13 @@ abstract final class ScriptingStyleModifier {
           fontSize: spec.fontSize,
           fontWeight: spec.fontWeight,
           fontFamily: spec.fontFamily,
+          letterSpacing: spec.letterSpacing,
+          height: spec.lineHeight,
+          fontStyle: spec.fontStyle,
+          decoration: spec.decoration,
+          fontFeatures: spec.monospacedDigit
+              ? const [FontFeature.tabularFigures()]
+              : null,
         ),
         child: w,
       );

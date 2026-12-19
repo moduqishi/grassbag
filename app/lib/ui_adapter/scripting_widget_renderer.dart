@@ -6,6 +6,8 @@ import 'dart:ui' as ui;
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
 import '../services/native_bridge.dart';
@@ -81,6 +83,47 @@ class ScriptingListStyleScope extends InheritedWidget {
   @override
   bool updateShouldNotify(covariant ScriptingListStyleScope oldWidget) =>
       oldWidget.style != style || oldWidget.insideList != insideList;
+}
+
+/// Propagates SwiftUI `.scrollDisabled(true)` to descendant ScrollViews/Lists.
+class ScriptingScrollDisabledScope extends InheritedWidget {
+  const ScriptingScrollDisabledScope({
+    super.key,
+    required this.disabled,
+    required super.child,
+  });
+
+  final bool disabled;
+
+  static bool isDisabled(BuildContext context) {
+    return context
+            .dependOnInheritedWidgetOfExactType<ScriptingScrollDisabledScope>()
+            ?.disabled ==
+        true;
+  }
+
+  @override
+  bool updateShouldNotify(covariant ScriptingScrollDisabledScope oldWidget) =>
+      oldWidget.disabled != disabled;
+}
+
+/// Propagates value-based navigation routing from an enclosing `NavigationStack`
+/// down to descendant `NavigationLink(value: ...)` widgets.
+class _ScriptingNavDestinationScope extends InheritedWidget {
+  const _ScriptingNavDestinationScope({
+    required this.onPushValue,
+    required super.child,
+  });
+
+  final void Function(Object? value, {String? fallbackTitle}) onPushValue;
+
+  static _ScriptingNavDestinationScope? maybeOf(BuildContext context) {
+    return context.dependOnInheritedWidgetOfExactType<_ScriptingNavDestinationScope>();
+  }
+
+  @override
+  bool updateShouldNotify(covariant _ScriptingNavDestinationScope oldWidget) =>
+      oldWidget.onPushValue != onPushValue;
 }
 
 /// Renders a resolved [ScriptingVNode] tree produced by [ScriptingEngine] into native
@@ -625,8 +668,12 @@ class _ScNodeWidget extends StatelessWidget {
           core = _buildGauge(context, t, backend);
         case 'Spacer' || 'ToolbarSpacer':
           core = _buildSpacer();
-        case 'NavigationDestination' || 'DefaultToolbarItem':
-          core = const SizedBox.shrink();
+        case 'TimelineView':
+          core = _buildTimelineView(context, t, effectiveFg);
+        case 'ViewThatFits':
+          core = _buildViewThatFits(context, t, effectiveFg);
+        case 'NavigationDestination':
+          core = _buildNavigationDestination(context, t, effectiveFg);
         case 'Divider':
           core = Divider(height: 1, thickness: 0.7, color: t.sep);
         case 'Menu':
@@ -908,6 +955,105 @@ class _ScNodeWidget extends StatelessWidget {
   }
 
   Widget _buildNavigationStack(BuildContext context, GrassBagTokens t, Color? fg) {
+    final destinations = _collectNavigationDestinations(node);
+    final hasPathProp = props.containsKey('path');
+    if (hasPathProp || destinations.isNotEmpty) {
+      return _ScriptingNavigationStackPathHost(
+        node: node,
+        engine: engine,
+        tier: tier,
+        destinations: destinations,
+        rootTitle: props['navigationTitle']?.toString() ??
+            _findDescendantProp(node.children, 'navigationTitle')?.toString() ??
+            '返回',
+        rootBuilder: (ctx) => _buildNavigationStackContent(ctx, t, fg),
+        destinationBuilder: (ctx, destNode) => _ScNodeWidget(
+          node: destNode,
+          engine: engine,
+          tier: tier,
+          onPushRoute: onPushRoute,
+          onCopied: onCopied,
+          inheritedForeground: fg,
+        ),
+      );
+    }
+    return _buildNavigationStackContent(context, t, fg);
+  }
+
+  List<_ScriptingNavDestinationRule> _collectNavigationDestinations(ScriptingVNode root) {
+    final rules = <_ScriptingNavDestinationRule>[];
+
+    void addFromMap(Map cfg) {
+      final isPresentedRaw = cfg['isPresented'];
+      final matchFor = cfg['for'] ?? cfg['type'] ?? cfg['route'];
+      final hasExplicitValue = cfg.containsKey('value');
+      final matchValue = cfg['value'];
+      final builder = cfg['destination'] ?? cfg['content'] ?? cfg['builder'] ?? cfg['render'];
+      final title = cfg['title']?.toString();
+      final onDismiss = cfg['onDismiss'] ?? cfg['onChanged'];
+      if (builder != null) {
+        rules.add(
+          _ScriptingNavDestinationRule(
+            matchFor: matchFor?.toString(),
+            hasMatchValue: hasExplicitValue,
+            matchValue: matchValue,
+            isPresentedRaw: isPresentedRaw,
+            onDismiss: onDismiss,
+            builder: builder,
+            title: title,
+          ),
+        );
+      }
+    }
+
+    void visit(ScriptingVNode n, int depth) {
+      if (depth < 0) return;
+      final mod = n.props['navigationDestination'];
+      if (mod is Map) {
+        addFromMap(mod);
+      } else if (mod is List) {
+        for (final item in mod) {
+          if (item is Map) addFromMap(item);
+        }
+      }
+      if (n.tag == 'NavigationDestination') {
+        final childDest = n.children.where((c) => c != null && c is! bool).toList();
+        final builder = n.props['destination'] ??
+            n.props['content'] ??
+            n.props['builder'] ??
+            n.props['render'] ??
+            (childDest.length == 1
+                ? childDest.first
+                : (childDest.isNotEmpty
+                    ? ScriptingVNode(tag: 'VStack', props: const {}, children: childDest)
+                    : null));
+        if (builder != null) {
+          rules.add(
+            _ScriptingNavDestinationRule(
+              matchFor: (n.props['for'] ?? n.props['type'] ?? n.props['route'])?.toString(),
+              hasMatchValue: n.props.containsKey('value'),
+              matchValue: n.props['value'],
+              isPresentedRaw: n.props['isPresented'],
+              onDismiss: n.props['onDismiss'] ?? n.props['onChanged'],
+              builder: builder,
+              title: n.props['title']?.toString(),
+            ),
+          );
+        }
+        return;
+      }
+      for (final c in n.children) {
+        if (c is ScriptingVNode && c.tag != 'NavigationStack' && c.tag != 'NavigationView') {
+          visit(c, depth - 1);
+        }
+      }
+    }
+
+    visit(root, 6);
+    return rules;
+  }
+
+  Widget _buildNavigationStackContent(BuildContext context, GrassBagTokens t, Color? fg) {
     final shellTheme = resolveMiniAppShellTheme(context, tier: tier);
     final navTitle = props['navigationTitle']?.toString() ??
         _findDescendantProp(node.children, 'navigationTitle')?.toString();
@@ -937,7 +1083,7 @@ class _ScNodeWidget extends StatelessWidget {
 
     final validChildren = [
       for (final c in node.children)
-        if (c != null && c is! bool) c,
+        if (c != null && c is! bool && !(c is ScriptingVNode && c.tag == 'NavigationDestination')) c,
     ];
     final singleZStack = validChildren.length == 1 &&
         validChildren.first is ScriptingVNode &&
@@ -1370,11 +1516,16 @@ class _ScNodeWidget extends StatelessWidget {
     final subtitle = props['subtitle']?.toString();
     final iconName = (props['systemImage'] ?? props['icon'])?.toString();
     final dest = props['destination'];
+    final hasLinkValue = props.containsKey('value') && props['value'] != null;
+    final linkValue = _unwrapProp(props['value']);
+    final navDestScope = _ScriptingNavDestinationScope.maybeOf(context);
     final plain = (props['buttonStyle'] ?? '').toString().toLowerCase() == 'plain';
 
     void handleTap() {
       if (dest is ScriptingVNode) {
         onPushRoute(title.isNotEmpty ? title : '详情', dest);
+      } else if (hasLinkValue && navDestScope != null) {
+        navDestScope.onPushValue(linkValue, fallbackTitle: title.isNotEmpty ? title : null);
       } else {
         final cb = _callbackProp(['action', 'onTap', 'onPress']);
         if (cb != null) _fire(cb);
@@ -1503,6 +1654,12 @@ class _ScNodeWidget extends StatelessWidget {
       for (final c in node.children)
         if (c != null && c is! bool) c,
     ];
+    final maxPriority = validChildren.fold<double>(
+      0.0,
+      (prev, c) => c is ScriptingVNode
+          ? math.max(prev, _asDouble(c.props['layoutPriority']) ?? 0.0)
+          : prev,
+    );
     final hasSpacer = validChildren.any((c) => c is ScriptingVNode && c.tag == 'Spacer');
     final hasFlex = validChildren.any(
       (c) =>
@@ -1541,10 +1698,16 @@ class _ScNodeWidget extends StatelessWidget {
         nonSpacerCount++;
         final built = _renderChild(c, fg: fg, inHorizontal: true);
         final flexVal = c is ScriptingVNode ? (c.props['flex'] as num?)?.toInt() : null;
+        final priority = c is ScriptingVNode ? (_asDouble(c.props['layoutPriority']) ?? 0.0) : 0.0;
+        final isHighestPriority = maxPriority > 0.0 && priority >= maxPriority;
         if (canExpand && flexVal != null && flexVal > 0) {
           children.add(Expanded(flex: flexVal, child: built));
+        } else if (canExpand && isHighestPriority) {
+          // Highest layoutPriority child gets its intrinsic size before lower-priority siblings shrink.
+          children.add(built);
         } else if (canExpand && c is ScriptingVNode && _wantsFlexibleInRow(c)) {
-          children.add(Flexible(child: built));
+          final flexWeight = priority > 0.0 ? (priority * 10).round().clamp(1, 100) : 1;
+          children.add(Flexible(flex: flexWeight, child: built));
         } else {
           children.add(built);
         }
@@ -1682,11 +1845,30 @@ class _ScNodeWidget extends StatelessWidget {
 
   Widget _buildZStack(BuildContext context, GrassBagTokens t, Color? fg) {
     final alignment = _parseAlignment(props['alignment']);
-    final validChildren = [
+    final rawChildren = [
       for (final c in node.children)
         if (c != null && c is! bool) c,
     ];
-    if (validChildren.isEmpty) return const SizedBox.shrink();
+    if (rawChildren.isEmpty) return const SizedBox.shrink();
+
+    // Stable sort by SwiftUI `.zIndex(...)` (default 0.0) so higher zIndex renders on top.
+    final indexed = [
+      for (var i = 0; i < rawChildren.length; i++)
+        (
+          index: i,
+          z: rawChildren[i] is ScriptingVNode
+              ? (_asDouble((rawChildren[i] as ScriptingVNode).props['zIndex']) ?? 0.0)
+              : 0.0,
+          child: rawChildren[i],
+        ),
+    ];
+    if (indexed.any((e) => e.z != 0.0)) {
+      indexed.sort((a, b) {
+        final cmp = a.z.compareTo(b.z);
+        return cmp != 0 ? cmp : a.index.compareTo(b.index);
+      });
+    }
+    final validChildren = [for (final e in indexed) e.child];
 
     final hasBackdrop = validChildren.any((c) => c is ScriptingVNode && _isFullBleedBackdrop(c));
     final allBackdrops = validChildren.every((c) => c is ScriptingVNode && _isFullBleedBackdrop(c));
@@ -1929,19 +2111,49 @@ class _ScNodeWidget extends StatelessWidget {
     );
   }
 
+  Widget _wrapScrollIndicators(BuildContext context, Widget scrollable) {
+    final raw = props['scrollIndicators'] ?? props['showsIndicators'];
+    if (raw == null) return scrollable;
+    final key = raw.toString().trim().toLowerCase();
+    if (raw == false || key == 'hidden' || key == 'never' || key == 'none') {
+      return ScrollConfiguration(
+        behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
+        child: scrollable,
+      );
+    }
+    if (raw == true || key == 'visible' || key == 'always') {
+      return Scrollbar(
+        thumbVisibility: true,
+        child: scrollable,
+      );
+    }
+    return scrollable;
+  }
+
   Widget _buildScrollView(BuildContext context, GrassBagTokens t, Color? fg) {
     final axes = (props['axes'] ?? props['axis'] ?? 'vertical').toString().toLowerCase();
     final isHorizontal = axes.contains('horizontal') || axes == 'x';
     final refreshCb = _callbackProp(['refreshable', 'onRefresh']);
     final searchCfg = suppressSearchable ? null : props['searchable'];
+    final isScrollDisabled =
+        _asBool(props['scrollDisabled']) || ScriptingScrollDisabledScope.isDisabled(context);
+    final ScrollPhysics horizontalPhysics = isScrollDisabled
+        ? const NeverScrollableScrollPhysics()
+        : const BouncingScrollPhysics();
+    final ScrollPhysics verticalPhysics = isScrollDisabled
+        ? const NeverScrollableScrollPhysics()
+        : const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics());
 
     if (isHorizontal) {
-      final scroll = SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        clipBehavior: Clip.none,
-        padding: const EdgeInsets.symmetric(vertical: 2),
-        physics: const BouncingScrollPhysics(),
-        child: _buildHStack(context, t, fg: fg, unboundedWidth: true),
+      final scroll = _wrapScrollIndicators(
+        context,
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          clipBehavior: Clip.none,
+          padding: const EdgeInsets.symmetric(vertical: 2),
+          physics: horizontalPhysics,
+          child: _buildHStack(context, t, fg: fg, unboundedWidth: true),
+        ),
       );
       bool containsGlassControl(List<Object?> kids, {int depth = 2}) {
         if (depth < 0) return false;
@@ -2008,19 +2220,22 @@ class _ScNodeWidget extends StatelessWidget {
       ],
     );
     Widget buildCupertinoScroll(Widget sliverBody) {
-      return CustomScrollView(
-        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-        physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
-        slivers: [
-          if (refreshCb != null)
-            CupertinoSliverRefreshControl(
-              onRefresh: () async {
-                HapticFeedback.lightImpact();
-                await engine.invokeCallback(refreshCb);
-              },
-            ),
-          SliverToBoxAdapter(child: sliverBody),
-        ],
+      return _wrapScrollIndicators(
+        context,
+        CustomScrollView(
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          physics: verticalPhysics,
+          slivers: [
+            if (refreshCb != null)
+              CupertinoSliverRefreshControl(
+                onRefresh: () async {
+                  HapticFeedback.lightImpact();
+                  await engine.invokeCallback(refreshCb);
+                },
+              ),
+            SliverToBoxAdapter(child: sliverBody),
+          ],
+        ),
       );
     }
 
@@ -2091,14 +2306,16 @@ class _ScNodeWidget extends StatelessWidget {
   Widget _buildListRowContent(
     Widget child, {
     double horizontalPadding = 16.0,
+    EdgeInsets? customInsets,
   }) {
     return ConstrainedBox(
       constraints: const BoxConstraints(minHeight: 44.0),
       child: Padding(
-        padding: EdgeInsets.symmetric(
-          horizontal: horizontalPadding,
-          vertical: 10.0,
-        ),
+        padding: customInsets ??
+            EdgeInsets.symmetric(
+              horizontal: horizontalPadding,
+              vertical: 10.0,
+            ),
         child: Align(
           alignment: Alignment.centerLeft,
           child: child,
@@ -2203,11 +2420,15 @@ class _ScNodeWidget extends StatelessWidget {
         );
       }
 
+      final customRowInsets = entry.raw is ScriptingVNode
+          ? _parseEdgeInsets((entry.raw as ScriptingVNode).props['listRowInsets'])
+          : null;
       final rowWidget = GbGroupedCardScope(
         insideGroupedCard: !isPlain && !isInset,
         child: _buildListRowContent(
           _renderChild(entry.raw, fg: fg),
           horizontalPadding: isInset ? 0.0 : 16.0,
+          customInsets: customRowInsets,
         ),
       );
       final indent = _rowSeparatorIndent(entry.raw);
@@ -2337,12 +2558,18 @@ class _ScNodeWidget extends StatelessWidget {
             );
           }
 
-          final scrollView = CustomScrollView(
-            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-            physics: const BouncingScrollPhysics(
-              parent: AlwaysScrollableScrollPhysics(),
-            ),
-            slivers: [
+          final isScrollDisabled = _asBool(props['scrollDisabled']) ||
+              ScriptingScrollDisabledScope.isDisabled(ctx);
+          final scrollView = _wrapScrollIndicators(
+            ctx,
+            CustomScrollView(
+              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+              physics: isScrollDisabled
+                  ? const NeverScrollableScrollPhysics()
+                  : const BouncingScrollPhysics(
+                      parent: AlwaysScrollableScrollPhysics(),
+                    ),
+              slivers: [
               if (refreshCb != null)
                 CupertinoSliverRefreshControl(
                   onRefresh: () async {
@@ -2382,6 +2609,7 @@ class _ScNodeWidget extends StatelessWidget {
                 ),
               ),
             ],
+          ),
           );
 
           if (!isGroupedBg) return scrollView;
@@ -2456,6 +2684,9 @@ class _ScNodeWidget extends StatelessWidget {
             _buildListRowContent(
               children[i],
               horizontalPadding: rowHPad,
+              customInsets: validRaw[i] is ScriptingVNode
+                  ? _parseEdgeInsets((validRaw[i] as ScriptingVNode).props['listRowInsets'])
+                  : null,
             ),
           ],
         ],
@@ -2638,13 +2869,41 @@ class _ScNodeWidget extends StatelessWidget {
       'trailing' || 'right' => TextAlign.right,
       _ => TextAlign.left,
     };
-    return Text(
-      text,
-      maxLines: limit,
-      overflow: limit != null ? TextOverflow.ellipsis : TextOverflow.visible,
-      textAlign: textAlign,
-      style: style,
-    );
+    final selectableRaw = props['textSelection'];
+    final isSelectable = selectableRaw == true ||
+        (selectableRaw is String &&
+            selectableRaw.trim().toLowerCase() == 'enabled') ||
+        (selectableRaw is Map && _asBool(selectableRaw['enabled'], fallback: true));
+    final minScale = _asDouble(props['minimumScaleFactor']);
+
+    Widget textWidget = isSelectable
+        ? SelectableText(
+            text,
+            maxLines: limit,
+            textAlign: textAlign,
+            style: style,
+          )
+        : Text(
+            text,
+            maxLines: limit,
+            overflow: limit != null ? TextOverflow.ellipsis : TextOverflow.visible,
+            textAlign: textAlign,
+            style: style,
+          );
+
+    if (minScale != null && minScale > 0.0 && minScale < 1.0) {
+      final fitAlign = switch (textAlign) {
+        TextAlign.center => Alignment.center,
+        TextAlign.right => Alignment.centerRight,
+        _ => Alignment.centerLeft,
+      };
+      textWidget = FittedBox(
+        fit: BoxFit.scaleDown,
+        alignment: fitAlign,
+        child: textWidget,
+      );
+    }
+    return textWidget;
   }
 
   Widget _buildTimerText(
@@ -2841,14 +3100,48 @@ class _ScNodeWidget extends StatelessWidget {
         ? (1.0 + lineSpacing / math.max(10.0, size))
         : (lineHeight != null ? (lineHeight / math.max(1.0, size)) : (22.0 / 17.0));
 
+    final strikeRaw = props['strikethrough'];
+    final underlineRaw = props['underline'];
+    final hasStrike = strikeRaw is Map
+        ? _asBool(strikeRaw['active'] ?? strikeRaw['isActive'], fallback: true)
+        : _asBool(strikeRaw);
+    final hasUnderline = underlineRaw is Map
+        ? _asBool(underlineRaw['active'] ?? underlineRaw['isActive'], fallback: true)
+        : _asBool(underlineRaw);
+    final decorations = <TextDecoration>[
+      if (hasStrike) TextDecoration.lineThrough,
+      if (hasUnderline) TextDecoration.underline,
+    ];
+    final combinedDecoration = decorations.isEmpty
+        ? TextDecoration.none
+        : (decorations.length == 1
+            ? decorations.first
+            : TextDecoration.combine(decorations));
+    Color? decorationColor;
+    TextDecorationStyle? decorationStyle;
+    final decMap = (strikeRaw is Map && hasStrike)
+        ? strikeRaw
+        : ((underlineRaw is Map && hasUnderline) ? underlineRaw : null);
+    if (decMap != null) {
+      decorationColor = GrassBagUiAdapter.resolveColor(decMap['color'], t);
+      final pat = decMap['pattern']?.toString().trim().toLowerCase();
+      decorationStyle = switch (pat) {
+        'dot' || 'dotted' => TextDecorationStyle.dotted,
+        'dash' || 'dashed' => TextDecorationStyle.dashed,
+        'double' => TextDecorationStyle.double,
+        'wavy' => TextDecorationStyle.wavy,
+        _ => TextDecorationStyle.solid,
+      };
+    }
+
     return TextStyle(
       fontSize: size,
       fontWeight: weight,
       letterSpacing: customTracking ?? tracking,
       fontStyle: _asBool(props['italic']) ? FontStyle.italic : FontStyle.normal,
-      decoration: _asBool(props['strikethrough'])
-          ? TextDecoration.lineThrough
-          : (_asBool(props['underline']) ? TextDecoration.underline : TextDecoration.none),
+      decoration: combinedDecoration,
+      decorationColor: decorationColor,
+      decorationStyle: decorationStyle,
       fontFamily: fontFamily,
       fontFamilyFallback: fallbackFamilies,
       fontFeatures: tabular ? const [FontFeature.tabularFigures()] : null,
@@ -5630,10 +5923,87 @@ class _ScNodeWidget extends StatelessWidget {
   Widget _applyModifiers(BuildContext context, GrassBagTokens t, Widget child) {
     var w = child;
 
+    // 0. Container-level typography inheritance & textSelection
+    if (node.tag != 'Text') {
+      final hasTypoOverride = props['bold'] != null ||
+          props['italic'] != null ||
+          props['underline'] != null ||
+          props['strikethrough'] != null ||
+          props['kerning'] != null ||
+          props['tracking'] != null ||
+          props['lineSpacing'] != null ||
+          props['monospacedDigit'] != null;
+      if (hasTypoOverride) {
+        final strikeRaw = props['strikethrough'];
+        final underlineRaw = props['underline'];
+        final hasStrike = strikeRaw is Map
+            ? _asBool(strikeRaw['active'] ?? strikeRaw['isActive'], fallback: true)
+            : _asBool(strikeRaw);
+        final hasUnderline = underlineRaw is Map
+            ? _asBool(underlineRaw['active'] ?? underlineRaw['isActive'], fallback: true)
+            : _asBool(underlineRaw);
+        final decs = <TextDecoration>[
+          if (hasStrike) TextDecoration.lineThrough,
+          if (hasUnderline) TextDecoration.underline,
+        ];
+        final lineSp = _asDouble(props['lineSpacing']);
+        w = DefaultTextStyle.merge(
+          style: TextStyle(
+            fontWeight: _asBool(props['bold']) ? FontWeight.w700 : null,
+            fontStyle: _asBool(props['italic']) ? FontStyle.italic : null,
+            letterSpacing: _asDouble(props['tracking'] ?? props['kerning']),
+            height: lineSp != null ? (1.0 + lineSp / 17.0) : null,
+            decoration: decs.isEmpty
+                ? null
+                : (decs.length == 1 ? decs.first : TextDecoration.combine(decs)),
+            fontFeatures: _asBool(props['monospacedDigit'])
+                ? const [FontFeature.tabularFigures()]
+                : null,
+          ),
+          child: w,
+        );
+      }
+      final selRaw = props['textSelection'];
+      final containerSelectable = selRaw == true ||
+          (selRaw is String && selRaw.trim().toLowerCase() == 'enabled') ||
+          (selRaw is Map && _asBool(selRaw['enabled'], fallback: true));
+      if (containerSelectable) {
+        w = SelectionArea(child: w);
+      }
+    }
+
+    // Check whether an implicit `animation` modifier is active on this node.
+    final animSpec = _parseAnimationSpec(props['animation']);
+    final useImplicitAnim = animSpec != null;
+
     // 1. padding
     final pad = _parseEdgeInsets(props['padding']);
     if (pad != null) {
       w = Padding(padding: pad, child: w);
+    }
+
+    // 1.5. fixedSize (horizontal / vertical / both)
+    final fixedRaw = props['fixedSize'];
+    if (fixedRaw == true) {
+      w = UnconstrainedBox(alignment: Alignment.center, child: w);
+    } else if (fixedRaw is Map) {
+      final fixH = _asBool(fixedRaw['horizontal']);
+      final fixV = _asBool(fixedRaw['vertical']);
+      if (fixH && fixV) {
+        w = UnconstrainedBox(alignment: Alignment.center, child: w);
+      } else if (fixH) {
+        w = UnconstrainedBox(
+          alignment: Alignment.center,
+          constrainedAxis: Axis.vertical,
+          child: w,
+        );
+      } else if (fixV) {
+        w = UnconstrainedBox(
+          alignment: Alignment.center,
+          constrainedAxis: Axis.horizontal,
+          child: w,
+        );
+      }
     }
 
     // 2. aspectRatio (MediaCard applies aspectRatio natively to its cover artwork)
@@ -5649,6 +6019,9 @@ class _ScNodeWidget extends StatelessWidget {
 
     // 3. frame (SwiftUI semantics: explicit width/height/maxWidth=infinity defaults alignment to center!)
     final frame = props['frame'];
+    double? animFrameWidth;
+    double? animFrameHeight;
+    Alignment animFrameAlign = Alignment.center;
     if (frame is Map) {
       final width = _asDouble(frame['width']);
       final height = _asDouble(frame['height']);
@@ -5664,27 +6037,33 @@ class _ScNodeWidget extends StatelessWidget {
       if (width != null || height != null) {
         final safeW = (width != null && width.isFinite) ? width : null;
         final safeH = (height != null && height.isFinite) ? height : null;
-        // SwiftUI `.frame(width: W, height: H)` allows content taller than H to lay out cleanly
-        // without triggering a Flutter RenderFlex overflow assertion; clip neatly when height is fixed.
-        final inner = (safeH != null &&
-                const <String>{'VStack', 'LazyVStack', 'Group', 'ZStack', 'HStack', 'LazyHStack', 'WidgetPreview'}
-                    .contains(node.tag))
-            ? ClipRect(
-                child: OverflowBox(
-                  alignment: align,
-                  minWidth: 0,
-                  maxWidth: safeW ?? double.infinity,
-                  minHeight: 0,
-                  maxHeight: double.infinity,
-                  child: w,
-                ),
-              )
-            : Align(alignment: align, child: w);
-        w = SizedBox(
-          width: safeW,
-          height: safeH,
-          child: inner,
-        );
+        if (useImplicitAnim) {
+          animFrameWidth = safeW;
+          animFrameHeight = safeH;
+          animFrameAlign = align;
+        } else {
+          // SwiftUI `.frame(width: W, height: H)` allows content taller than H to lay out cleanly
+          // without triggering a Flutter RenderFlex overflow assertion; clip neatly when height is fixed.
+          final inner = (safeH != null &&
+                  const <String>{'VStack', 'LazyVStack', 'Group', 'ZStack', 'HStack', 'LazyHStack', 'WidgetPreview'}
+                      .contains(node.tag))
+              ? ClipRect(
+                  child: OverflowBox(
+                    alignment: align,
+                    minWidth: 0,
+                    maxWidth: safeW ?? double.infinity,
+                    minHeight: 0,
+                    maxHeight: double.infinity,
+                    child: w,
+                  ),
+                )
+              : Align(alignment: align, child: w);
+          w = SizedBox(
+            width: safeW,
+            height: safeH,
+            child: inner,
+          );
+        }
       } else if (expandW || expandH) {
         final innerForExpand = w;
         w = LayoutBuilder(
@@ -5922,7 +6301,15 @@ class _ScNodeWidget extends StatelessWidget {
       ];
     }
 
-    if (bgColor != null || bgGradient != null || borderWidth > 0 || shadows != null) {
+    final bool deferBoxToImplicitAnim = useImplicitAnim &&
+        bgGradient == null &&
+        !bgShape.isCircle &&
+        borderWidth <= 0 &&
+        shadows == null &&
+        (bgColor != null || (cornerRadius != null && cornerRadius > 0));
+
+    if (!deferBoxToImplicitAnim &&
+        (bgColor != null || bgGradient != null || borderWidth > 0 || shadows != null)) {
       final decRadius = bgShape.radius ?? cornerRadius;
       w = DecoratedBox(
         decoration: BoxDecoration(
@@ -5958,13 +6345,19 @@ class _ScNodeWidget extends StatelessWidget {
     final clipSpec = _parseShapeSpec(props['clipShape']);
     if (clipSpec.isCircle) {
       w = ClipOval(child: w);
-    } else if (cornerRadius != null && cornerRadius > 0) {
+    } else if (!deferBoxToImplicitAnim && cornerRadius != null && cornerRadius > 0) {
       w = ClipRRect(borderRadius: BorderRadius.circular(cornerRadius), child: w);
     } else if (_asBool(props['clipped'])) {
       w = ClipRect(child: w);
     }
 
-    // 8. blur
+    // 7.5. mask modifier (VNode or { content, alignment })
+    final maskRaw = props['mask'];
+    if (maskRaw != null) {
+      w = _applyMaskModifier(context, t, w, maskRaw);
+    }
+
+    // 8. blur & visual color filters (brightness, contrast, saturation, grayscale, blendMode, redacted)
     final blurRaw = props['blur'];
     final blurRadius = blurRaw is num
         ? blurRaw.toDouble()
@@ -5977,40 +6370,148 @@ class _ScNodeWidget extends StatelessWidget {
       );
     }
 
-    // 9. scaleEffect, rotationEffect, offset
-    final scaleRaw = props['scaleEffect'];
-    if (scaleRaw is num && scaleRaw != 1) {
-      w = Transform.scale(scale: scaleRaw.toDouble(), child: w);
-    } else if (scaleRaw is Map) {
-      w = Transform.scale(
-        scaleX: _asDouble(scaleRaw['x']) ?? 1.0,
-        scaleY: _asDouble(scaleRaw['y']) ?? 1.0,
+    final brightnessVal = _asDouble(props['brightness']);
+    final contrastVal = _asDouble(props['contrast']);
+    final saturationVal = _asDouble(props['saturation']);
+    final grayscaleVal = _asDouble(props['grayscale']);
+    if (brightnessVal != null ||
+        contrastVal != null ||
+        saturationVal != null ||
+        grayscaleVal != null) {
+      final matrix = _composeColorFilterMatrix(
+        brightness: brightnessVal,
+        contrast: contrastVal,
+        saturation: saturationVal,
+        grayscale: grayscaleVal,
+      );
+      w = ColorFiltered(
+        colorFilter: ColorFilter.matrix(matrix),
         child: w,
       );
     }
 
-    final rotRaw = props['rotationEffect'];
-    if (rotRaw is num && rotRaw != 0) {
-      w = Transform.rotate(angle: rotRaw.toDouble() * math.pi / 180.0, child: w);
-    } else if (rotRaw is Map) {
-      final rad = _asDouble(rotRaw['radians']) ??
-          ((_asDouble(rotRaw['degrees']) ?? 0.0) * math.pi / 180.0);
-      if (rad != 0) w = Transform.rotate(angle: rad, child: w);
-    }
-
-    final offsetRaw = props['offset'];
-    if (offsetRaw is Map) {
-      final ox = _asDouble(offsetRaw['x']) ?? 0.0;
-      final oy = _asDouble(offsetRaw['y']) ?? 0.0;
-      if (ox != 0 || oy != 0) {
-        w = Transform.translate(offset: Offset(ox, oy), child: w);
+    final blendRaw = props['blendMode'];
+    if (blendRaw != null) {
+      final mode = _parseBlendMode(blendRaw);
+      if (mode != null) {
+        w = _ScriptingBlendMode(blendMode: mode, child: w);
       }
     }
 
-    // 10. opacity
-    final opacity = _asDouble(props['opacity']);
-    if (opacity != null && opacity < 1.0) {
-      w = Opacity(opacity: opacity.clamp(0.0, 1.0), child: w);
+    final redactedRaw = props['redacted'];
+    final isRedacted = redactedRaw == true ||
+        (redactedRaw is String &&
+            redactedRaw.trim().isNotEmpty &&
+            redactedRaw.trim().toLowerCase() != 'none' &&
+            redactedRaw.trim().toLowerCase() != 'false') ||
+        (redactedRaw is Map &&
+            _asBool(redactedRaw['active'] ?? redactedRaw['isActive'], fallback: true) &&
+            (redactedRaw['reason']?.toString().toLowerCase() != 'none'));
+    if (isRedacted) {
+      w = _ScriptingRedactedBox(
+        isDark: t.isDark,
+        cornerRadius: cornerRadius ?? 8.0,
+        child: w,
+      );
+    }
+
+    // 9. scaleEffect, rotationEffect, rotation3DEffect, offset & 10. opacity
+    final scaleRaw = props['scaleEffect'];
+    double scaleX = 1.0;
+    double scaleY = 1.0;
+    if (scaleRaw is num) {
+      scaleX = scaleRaw.toDouble();
+      scaleY = scaleRaw.toDouble();
+    } else if (scaleRaw is Map) {
+      scaleX = _asDouble(scaleRaw['x']) ?? _asDouble(scaleRaw['width']) ?? 1.0;
+      scaleY = _asDouble(scaleRaw['y']) ?? _asDouble(scaleRaw['height']) ?? 1.0;
+    }
+
+    final rotRaw = props['rotationEffect'];
+    double rotRad = 0.0;
+    if (rotRaw is num) {
+      rotRad = rotRaw.toDouble() * math.pi / 180.0;
+    } else if (rotRaw is Map) {
+      rotRad = _asDouble(rotRaw['radians']) ??
+          ((_asDouble(rotRaw['degrees']) ?? 0.0) * math.pi / 180.0);
+    }
+
+    final offsetRaw = props['offset'];
+    double offsetX = 0.0;
+    double offsetY = 0.0;
+    if (offsetRaw is Map) {
+      offsetX = _asDouble(offsetRaw['x']) ?? _asDouble(offsetRaw['width']) ?? 0.0;
+      offsetY = _asDouble(offsetRaw['y']) ?? _asDouble(offsetRaw['height']) ?? 0.0;
+    }
+
+    final opacity = (_asDouble(props['opacity']) ?? 1.0).clamp(0.0, 1.0);
+
+    // rotation3DEffect
+    final rot3dRaw = props['rotation3DEffect'];
+    if (rot3dRaw is Map) {
+      final rad3d = _asDouble(rot3dRaw['radians']) ??
+          ((_asDouble(rot3dRaw['degrees'] ?? rot3dRaw['angle']) ?? 0.0) * math.pi / 180.0);
+      final axis = rot3dRaw['axis'];
+      double ax = 0.0;
+      double ay = 1.0;
+      double az = 0.0;
+      if (axis is Map) {
+        ax = _asDouble(axis['x']) ?? 0.0;
+        ay = _asDouble(axis['y']) ?? 0.0;
+        az = _asDouble(axis['z']) ?? 0.0;
+      }
+      final perspective = (_asDouble(rot3dRaw['perspective']) ?? 0.0015).clamp(0.0, 0.02);
+      if (rad3d != 0.0) {
+        final m = Matrix4.identity()..setEntry(3, 2, perspective);
+        if (ax != 0.0) m.rotateX(rad3d * ax);
+        if (ay != 0.0) m.rotateY(rad3d * ay);
+        if (az != 0.0) m.rotateZ(rad3d * az);
+        final anchor = rot3dRaw['anchor'] != null
+            ? _parseAlignment(rot3dRaw['anchor'])
+            : Alignment.center;
+        w = Transform(alignment: anchor, transform: m, child: w);
+      }
+    }
+
+    if (useImplicitAnim) {
+      w = _ScriptingImplicitAnimationBox(
+        spec: animSpec,
+        opacity: opacity,
+        scaleX: scaleX,
+        scaleY: scaleY,
+        rotationRadians: rotRad,
+        offsetX: offsetX,
+        offsetY: offsetY,
+        frameWidth: animFrameWidth,
+        frameHeight: animFrameHeight,
+        frameAlignment: animFrameAlign,
+        backgroundColor: deferBoxToImplicitAnim ? bgColor : null,
+        cornerRadius: deferBoxToImplicitAnim ? cornerRadius : null,
+        child: w,
+      );
+    } else {
+      if (scaleX != 1.0 || scaleY != 1.0) {
+        w = Transform.scale(scaleX: scaleX, scaleY: scaleY, child: w);
+      }
+      if (rotRad != 0.0) {
+        w = Transform.rotate(angle: rotRad, child: w);
+      }
+      if (offsetX != 0.0 || offsetY != 0.0) {
+        w = Transform.translate(offset: Offset(offsetX, offsetY), child: w);
+      }
+      if (opacity < 1.0) {
+        w = Opacity(opacity: opacity, child: w);
+      }
+    }
+
+    // 10.2. transition modifier (opacity / scale / slide / move)
+    final transitionRaw = props['transition'];
+    if (transitionRaw != null && transitionRaw != false) {
+      w = _ScriptingTransitionPresenter(
+        transitionSpec: transitionRaw,
+        animationSpec: animSpec,
+        child: w,
+      );
     }
 
     // 10.5. Unified `style={{ ... }}` safe override pipeline
@@ -6023,9 +6524,35 @@ class _ScNodeWidget extends StatelessWidget {
       );
     }
 
-    // 11. disabled
+    // 11. disabled, contentShape & scrollDisabled
     if (_asBool(props['disabled'])) {
       w = IgnorePointer(child: Opacity(opacity: 0.48, child: w));
+    }
+    if (props['contentShape'] != null) {
+      w = GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        child: w,
+      );
+    }
+    if (_asBool(props['scrollDisabled']) &&
+        node.tag != 'ScrollView' &&
+        node.tag != 'List' &&
+        node.tag != 'Form') {
+      w = ScriptingScrollDisabledScope(disabled: true, child: w);
+    }
+
+    // 11.5. ignoresSafeArea (edges / regions)
+    final ignoresSafeRaw = props['ignoresSafeArea'];
+    if (ignoresSafeRaw != null && ignoresSafeRaw != false) {
+      w = _applyIgnoresSafeArea(context, w, ignoresSafeRaw);
+    }
+
+    // 11.8. Advanced Gestures: gesture / simultaneousGesture / highPriorityGesture
+    final hasAdvancedGestures = props['gesture'] != null ||
+        props['simultaneousGesture'] != null ||
+        props['highPriorityGesture'] != null;
+    if (hasAdvancedGestures) {
+      w = _applyAdvancedGestures(w);
     }
 
     // 12. onTapGesture, onLongPressGesture & contextMenu (authentic iOS 26 floating Liquid Glass menu!)
@@ -6102,6 +6629,12 @@ class _ScNodeWidget extends StatelessWidget {
         ],
         child: w,
       );
+    }
+
+    // 13.5. allowsHitTesting (must wrap outside gesture/tap/swipe handlers so
+    // `allowsHitTesting={false}` blocks hit-testing for the entire view).
+    if (props.containsKey('allowsHitTesting') && !_asBool(props['allowsHitTesting'], fallback: true)) {
+      w = IgnorePointer(ignoring: true, child: w);
     }
 
     // 14. alert (authentic iOS UIAlertControllerStyle.alert) & confirmationDialog (iOS ActionSheet)
@@ -6183,6 +6716,18 @@ class _ScNodeWidget extends StatelessWidget {
           sheetNode.props['presentationDetents'] ??
           sheetNode.props['detents'];
       final detents = ScriptingSheetDetent.parseList(detentsRaw);
+      final dragIndicatorRaw = sheetCfg['presentationDragIndicator'] ??
+          sheetNode.props['presentationDragIndicator'] ??
+          props['presentationDragIndicator'];
+      final showDragIndicator = dragIndicatorRaw == null
+          ? true
+          : (dragIndicatorRaw != false &&
+              dragIndicatorRaw.toString().trim().toLowerCase() != 'hidden');
+      final dismissDisabled = _asBool(
+        sheetCfg['interactiveDismissDisabled'] ??
+            sheetNode.props['interactiveDismissDisabled'] ??
+            props['interactiveDismissDisabled'],
+      );
       final baseW = w;
       w = _ScriptingOverlayPresenter(
         key: ValueKey('scripting-overlay-${isFullCover ? 'fullscreen' : 'sheet'}-$sheetTitle'),
@@ -6199,10 +6744,42 @@ class _ScNodeWidget extends StatelessWidget {
             tier: tier,
             bounded: true,
             overlayMode: true,
+            showDragIndicator: showDragIndicator,
+            interactiveDismissDisabled: dismissDisabled,
           ),
         ),
         child: baseW,
       );
+    }
+
+    // 15.5. Declarative `popover` modifier (Overlay with boundary avoidance & outside-tap dismiss)
+    final popoverCfg = props['popover'];
+    if (popoverCfg is Map &&
+        _unwrapBoolProp(popoverCfg['isPresented']) &&
+        popoverCfg['content'] is ScriptingVNode) {
+      final popNode = popoverCfg['content'] as ScriptingVNode;
+      final onDismiss = popoverCfg['onDismiss'] ?? popoverCfg['onChanged'];
+      final arrowEdge = (popoverCfg['arrowEdge'] ?? popoverCfg['edge'] ?? 'bottom')
+          .toString()
+          .trim()
+          .toLowerCase();
+      final maxPopWidth = _asDouble(popoverCfg['width'] ?? popoverCfg['maxWidth']) ?? 280.0;
+      final baseW = w;
+      w = _ScriptingPopoverPresenter(
+        isPresented: true,
+        arrowEdge: arrowEdge,
+        maxWidth: maxPopWidth,
+        tier: tier,
+        onDismiss: () => _dismissPresentedFlag(popoverCfg['isPresented'], onDismiss),
+        popoverContentBuilder: (_) => _renderChild(popNode),
+        child: baseW,
+      );
+    }
+
+    // 15.8. `safeAreaInset` modifier (pinned top/bottom floating bar + MediaQuery padding)
+    final safeInsetRaw = props['safeAreaInset'];
+    if (safeInsetRaw != null) {
+      w = _applySafeAreaInset(context, w, safeInsetRaw);
     }
 
     // 16. Official Scripting `toast` modifier (boolean or Observable<boolean>)
@@ -6264,6 +6841,27 @@ class _ScNodeWidget extends StatelessWidget {
         t,
         w,
         (modChain['__gb_modifiers_ops__'] as List).whereType<Map<String, Object?>>().toList(),
+      );
+    }
+
+    // 18. View Lifecycle Modifiers: `onAppear`, `onDisappear`, `task` (with optional `id`), `onChange`
+    final onAppearCb = _callbackProp(['onAppear']);
+    final onDisappearCb = _callbackProp(['onDisappear']);
+    final taskSpec = _parseTaskSpec();
+    final onChangeSpecs = _parseOnChangeSpecs();
+    if (onAppearCb != null ||
+        onDisappearCb != null ||
+        taskSpec != null ||
+        onChangeSpecs.isNotEmpty) {
+      w = _ScriptingLifecycleWrapper(
+        engine: engine,
+        onAppear: onAppearCb,
+        onDisappear: onDisappearCb,
+        taskCallback: taskSpec?.callback,
+        taskId: taskSpec?.id,
+        hasTaskId: taskSpec?.hasId ?? false,
+        onChangeSpecs: onChangeSpecs,
+        child: w,
       );
     }
 
@@ -6669,9 +7267,540 @@ class _ScNodeWidget extends StatelessWidget {
           if (_asBool(val, fallback: true)) w = const SizedBox.shrink();
         case 'disabled':
           if (_asBool(val, fallback: true)) w = IgnorePointer(child: Opacity(opacity: 0.45, child: w));
+        case 'allowsHitTesting':
+          if (!_asBool(val, fallback: true)) w = IgnorePointer(ignoring: true, child: w);
+        case 'scrollDisabled':
+          if (_asBool(val, fallback: true)) w = ScriptingScrollDisabledScope(disabled: true, child: w);
+        case 'ignoresSafeArea':
+          if (val != false) w = _applyIgnoresSafeArea(context, w, val ?? true);
+        case 'blendMode':
+          final bm = _parseBlendMode(val);
+          if (bm != null) w = _ScriptingBlendMode(blendMode: bm, child: w);
+        case 'brightness':
+          final b = _asDouble(val);
+          if (b != null) {
+            w = ColorFiltered(
+              colorFilter: ColorFilter.matrix(_composeColorFilterMatrix(brightness: b)),
+              child: w,
+            );
+          }
+        case 'contrast':
+          final c = _asDouble(val);
+          if (c != null) {
+            w = ColorFiltered(
+              colorFilter: ColorFilter.matrix(_composeColorFilterMatrix(contrast: c)),
+              child: w,
+            );
+          }
+        case 'saturation':
+          final s = _asDouble(val);
+          if (s != null) {
+            w = ColorFiltered(
+              colorFilter: ColorFilter.matrix(_composeColorFilterMatrix(saturation: s)),
+              child: w,
+            );
+          }
+        case 'grayscale':
+          final g = _asDouble(val);
+          if (g != null) {
+            w = ColorFiltered(
+              colorFilter: ColorFilter.matrix(_composeColorFilterMatrix(grayscale: g)),
+              child: w,
+            );
+          }
+        case 'redacted':
+          if (val != false && val?.toString().toLowerCase() != 'none') {
+            w = _ScriptingRedactedBox(isDark: t.isDark, cornerRadius: 8.0, child: w);
+          }
+        case 'onAppear':
+          if (val is ScriptingCallable) {
+            w = _ScriptingLifecycleWrapper(engine: engine, onAppear: val, child: w);
+          }
+        case 'onDisappear':
+          if (val is ScriptingCallable) {
+            w = _ScriptingLifecycleWrapper(engine: engine, onDisappear: val, child: w);
+          }
       }
     }
     return w;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Phase 2-A Helpers: Lifecycle, Filters, SafeAreaInset, Animation, Gestures,
+  // TimelineView, ViewThatFits, NavigationDestination
+  // ---------------------------------------------------------------------------
+
+  ({Object callback, Object? id, bool hasId})? _parseTaskSpec() {
+    final raw = props['task'];
+    if (raw == null) return null;
+    if (raw is ScriptingCallable) {
+      final hasSiblingId = props.containsKey('taskId');
+      return (
+        callback: raw,
+        id: hasSiblingId ? _unwrapProp(props['taskId']) : null,
+        hasId: hasSiblingId,
+      );
+    }
+    if (raw is Map) {
+      final cb = raw['action'] ?? raw['task'] ?? raw['run'] ?? raw['handler'] ?? raw['perform'];
+      if (cb is ScriptingCallable) {
+        final hasId = raw.containsKey('id');
+        return (
+          callback: cb,
+          id: hasId ? _unwrapProp(raw['id']) : null,
+          hasId: hasId,
+        );
+      }
+    }
+    return null;
+  }
+
+  List<_ScriptingOnChangeSpec> _parseOnChangeSpecs() {
+    final specs = <_ScriptingOnChangeSpec>[];
+
+    void parseMap(Map cfg) {
+      final cb = cfg['action'] ?? cfg['handler'] ?? cfg['perform'] ?? cfg['onChange'] ?? cfg['onChanged'];
+      if (cb is! ScriptingCallable) return;
+      final val = _unwrapProp(cfg.containsKey('of') ? cfg['of'] : cfg['value']);
+      final initial = _asBool(cfg['initial']);
+      specs.add(_ScriptingOnChangeSpec(value: val, initial: initial, callback: cb));
+    }
+
+    final raw = props['onChange'];
+    if (raw is Map) {
+      parseMap(raw);
+    } else if (raw is List) {
+      for (final item in raw) {
+        if (item is Map) parseMap(item);
+      }
+    }
+    final rawOf = props['onChangeOf'];
+    if (rawOf is Map) {
+      parseMap(rawOf);
+    }
+    return specs;
+  }
+
+  _ScriptingAnimationSpec? _parseAnimationSpec(Object? raw) {
+    if (raw == null || raw == false) return null;
+    Object? animObj = raw;
+    bool hasValue = false;
+    Object? value;
+    if (raw is Map && (raw.containsKey('value') || raw.containsKey('animation'))) {
+      if (raw['animation'] == null && raw.containsKey('animation')) {
+        return null;
+      }
+      hasValue = raw.containsKey('value');
+      value = _unwrapProp(raw['value']);
+      animObj = raw['animation'] ?? raw;
+    }
+    if (animObj == null || animObj == false) return null;
+
+    String kind = 'default';
+    double durationSec = 0.28;
+    double delaySec = 0.0;
+    double speed = 1.0;
+
+    if (animObj is String) {
+      kind = animObj.trim().toLowerCase();
+    } else if (animObj is Map) {
+      kind = (animObj['kind'] ?? animObj['curve'] ?? animObj['type'] ?? 'default')
+          .toString()
+          .trim()
+          .toLowerCase();
+      final d = _asDouble(animObj['duration'] ?? animObj['response']);
+      if (d != null && d >= 0) durationSec = d;
+      final dl = _asDouble(animObj['delay']);
+      if (dl != null && dl > 0) delaySec = dl;
+      final sp = _asDouble(animObj['speed']);
+      if (sp != null && sp > 0) speed = sp;
+    }
+
+    final effectiveMs = ((durationSec / speed) * 1000.0).round().clamp(0, 5000);
+    final delayMs = (delaySec * 1000.0).round().clamp(0, 5000);
+    final Curve curve = switch (kind) {
+      'linear' => Curves.linear,
+      'easein' || 'ease_in' || 'ease-in' => Curves.easeIn,
+      'easeout' || 'ease_out' || 'ease-out' => Curves.easeOut,
+      'easeinout' || 'ease_in_out' || 'ease-in-out' => Curves.easeInOut,
+      'spring' || 'bouncy' || 'interactivespring' || 'interpolatingspring' =>
+        Curves.easeOutBack,
+      'snappy' => Curves.easeOutCubic,
+      'smooth' => Curves.easeInOutCubic,
+      _ => Curves.easeInOut,
+    };
+
+    return _ScriptingAnimationSpec(
+      duration: Duration(milliseconds: effectiveMs),
+      delay: Duration(milliseconds: delayMs),
+      curve: curve,
+      hasValue: hasValue,
+      value: value,
+    );
+  }
+
+  Widget _applyIgnoresSafeArea(BuildContext context, Widget child, Object raw) {
+    var top = false;
+    var bottom = false;
+    var left = false;
+    var right = false;
+    var ignoreKeyboard = false;
+
+    void parseEdgeToken(String token) {
+      switch (token.trim().toLowerCase()) {
+        case 'all' || '':
+          top = bottom = left = right = true;
+        case 'top':
+          top = true;
+        case 'bottom':
+          bottom = true;
+        case 'leading' || 'left':
+          left = true;
+        case 'trailing' || 'right':
+          right = true;
+        case 'vertical':
+          top = bottom = true;
+        case 'horizontal':
+          left = right = true;
+      }
+    }
+
+    if (raw == true) {
+      top = bottom = left = right = true;
+    } else if (raw is String) {
+      parseEdgeToken(raw);
+    } else if (raw is List) {
+      for (final e in raw) {
+        parseEdgeToken(e?.toString() ?? '');
+      }
+    } else if (raw is Map) {
+      final edges = raw['edges'] ?? raw['edge'] ?? 'all';
+      if (edges is List) {
+        for (final e in edges) {
+          parseEdgeToken(e?.toString() ?? '');
+        }
+      } else {
+        parseEdgeToken(edges.toString());
+      }
+      final regions = (raw['regions'] ?? raw['region'] ?? '').toString().trim().toLowerCase();
+      if (regions == 'keyboard' || regions == 'all') {
+        ignoreKeyboard = true;
+      }
+    }
+
+    var res = MediaQuery.removePadding(
+      context: context,
+      removeTop: top,
+      removeBottom: bottom,
+      removeLeft: left,
+      removeRight: right,
+      child: child,
+    );
+    if (ignoreKeyboard) {
+      res = MediaQuery.removeViewInsets(
+        context: context,
+        removeBottom: true,
+        child: res,
+      );
+    }
+    return res;
+  }
+
+  Widget _applyMaskModifier(
+    BuildContext context,
+    GrassBagTokens t,
+    Widget child,
+    Object maskRaw,
+  ) {
+    final ScriptingVNode? maskNode = maskRaw is ScriptingVNode
+        ? maskRaw
+        : (maskRaw is Map && maskRaw['content'] is ScriptingVNode
+            ? maskRaw['content'] as ScriptingVNode
+            : null);
+    if (maskNode == null) return child;
+    switch (maskNode.tag) {
+      case 'Circle':
+        return ClipOval(child: child);
+      case 'Capsule':
+        return ClipRRect(borderRadius: BorderRadius.circular(999.0), child: child);
+      case 'RoundedRectangle':
+        final r = _asDouble(maskNode.props['cornerRadius']) ?? 12.0;
+        return ClipRRect(borderRadius: BorderRadius.circular(r), child: child);
+      case 'Rectangle':
+        return ClipRect(child: child);
+      case 'LinearGradient' || 'RadialGradient' || 'AngularGradient':
+        final grad = _parseGradientMap(maskNode.props, t);
+        if (grad != null) {
+          return ShaderMask(
+            shaderCallback: (bounds) => grad.createShader(bounds),
+            blendMode: BlendMode.dstIn,
+            child: child,
+          );
+        }
+        return child;
+      default:
+        final radius = _asDouble(maskNode.props['cornerRadius']);
+        if (radius != null && radius > 0) {
+          return ClipRRect(borderRadius: BorderRadius.circular(radius), child: child);
+        }
+        return ClipRect(child: child);
+    }
+  }
+
+  static List<double> _composeColorFilterMatrix({
+    double? brightness,
+    double? contrast,
+    double? saturation,
+    double? grayscale,
+  }) {
+    // Start with 4x5 identity color matrix.
+    var m = <double>[
+      1, 0, 0, 0, 0,
+      0, 1, 0, 0, 0,
+      0, 0, 1, 0, 0,
+      0, 0, 0, 1, 0,
+    ];
+
+    List<double> mul(List<double> a, List<double> b) {
+      final out = List<double>.filled(20, 0.0);
+      for (var row = 0; row < 4; row++) {
+        for (var col = 0; col < 5; col++) {
+          var sum = 0.0;
+          for (var k = 0; k < 4; k++) {
+            sum += a[row * 5 + k] * b[k * 5 + col];
+          }
+          if (col == 4) sum += a[row * 5 + 4];
+          out[row * 5 + col] = sum;
+        }
+      }
+      return out;
+    }
+
+    if (grayscale != null) {
+      final g = grayscale.clamp(0.0, 1.0);
+      final inv = 1.0 - g;
+      const lr = 0.2126;
+      const lg = 0.7152;
+      const lb = 0.0722;
+      m = mul(<double>[
+        inv + g * lr, g * lg, g * lb, 0, 0,
+        g * lr, inv + g * lg, g * lb, 0, 0,
+        g * lr, g * lg, inv + g * lb, 0, 0,
+        0, 0, 0, 1, 0,
+      ], m);
+    }
+
+    if (saturation != null) {
+      final s = saturation.clamp(0.0, 4.0);
+      final inv = 1.0 - s;
+      const lr = 0.2126;
+      const lg = 0.7152;
+      const lb = 0.0722;
+      m = mul(<double>[
+        inv * lr + s, inv * lg, inv * lb, 0, 0,
+        inv * lr, inv * lg + s, inv * lb, 0, 0,
+        inv * lr, inv * lg, inv * lb + s, 0, 0,
+        0, 0, 0, 1, 0,
+      ], m);
+    }
+
+    if (contrast != null) {
+      final c = contrast.clamp(0.0, 4.0);
+      final tOffset = 128.0 * (1.0 - c);
+      m = mul(<double>[
+        c, 0, 0, 0, tOffset,
+        0, c, 0, 0, tOffset,
+        0, 0, c, 0, tOffset,
+        0, 0, 0, 1, 0,
+      ], m);
+    }
+
+    if (brightness != null) {
+      final b = (brightness.clamp(-1.0, 1.0)) * 255.0;
+      m = mul(<double>[
+        1, 0, 0, 0, b,
+        0, 1, 0, 0, b,
+        0, 0, 1, 0, b,
+        0, 0, 0, 1, 0,
+      ], m);
+    }
+
+    return m;
+  }
+
+  static BlendMode? _parseBlendMode(Object? raw) {
+    final key = raw
+            ?.toString()
+            .trim()
+            .toLowerCase()
+            .replaceAll('_', '')
+            .replaceAll('-', '') ??
+        '';
+    return switch (key) {
+      'normal' || 'srcover' => BlendMode.srcOver,
+      'multiply' => BlendMode.multiply,
+      'screen' => BlendMode.screen,
+      'overlay' => BlendMode.overlay,
+      'darken' => BlendMode.darken,
+      'lighten' => BlendMode.lighten,
+      'colordodge' => BlendMode.colorDodge,
+      'colorburn' => BlendMode.colorBurn,
+      'softlight' => BlendMode.softLight,
+      'hardlight' => BlendMode.hardLight,
+      'difference' => BlendMode.difference,
+      'exclusion' => BlendMode.exclusion,
+      'hue' => BlendMode.hue,
+      'saturation' => BlendMode.saturation,
+      'color' => BlendMode.color,
+      'luminosity' => BlendMode.luminosity,
+      'pluslighter' || 'plus' => BlendMode.plus,
+      'plusdarker' => BlendMode.darken,
+      'sourceatop' || 'srcatop' => BlendMode.srcATop,
+      'destinationover' || 'dstover' => BlendMode.dstOver,
+      'destinationout' || 'dstout' => BlendMode.dstOut,
+      'clear' => BlendMode.clear,
+      'xor' => BlendMode.xor,
+      _ => null,
+    };
+  }
+
+  Widget _applyAdvancedGestures(Widget child) {
+    var w = child;
+    void applyLayer(Object? raw, {required bool simultaneous, required bool highPriority}) {
+      if (raw == null) return;
+      final list = <Map<String, Object?>>[];
+      if (raw is Map) {
+        list.add(Map<String, Object?>.from(raw));
+      } else if (raw is List) {
+        for (final item in raw) {
+          if (item is Map) list.add(Map<String, Object?>.from(item));
+        }
+      }
+      if (list.isEmpty) return;
+      w = _ScriptingGestureWrapper(
+        engine: engine,
+        gestures: list,
+        simultaneous: simultaneous,
+        highPriority: highPriority,
+        child: w,
+      );
+    }
+
+    applyLayer(props['gesture'], simultaneous: false, highPriority: false);
+    applyLayer(props['simultaneousGesture'], simultaneous: true, highPriority: false);
+    applyLayer(props['highPriorityGesture'], simultaneous: false, highPriority: true);
+    return w;
+  }
+
+  Widget _applySafeAreaInset(BuildContext context, Widget child, Object raw) {
+    final configs = <Map<String, Object?>>[];
+    if (raw is ScriptingVNode) {
+      configs.add({'edge': 'bottom', 'content': raw});
+    } else if (raw is Map) {
+      configs.add(Map<String, Object?>.from(raw));
+    } else if (raw is List) {
+      for (final item in raw) {
+        if (item is ScriptingVNode) {
+          configs.add({'edge': 'bottom', 'content': item});
+        } else if (item is Map) {
+          configs.add(Map<String, Object?>.from(item));
+        }
+      }
+    }
+
+    var w = child;
+    for (final cfg in configs) {
+      final insetNode = cfg['content'] ?? cfg['view'];
+      if (insetNode is! ScriptingVNode) continue;
+      final edge = (cfg['edge'] ?? 'bottom').toString().trim().toLowerCase();
+      final spacing = _asDouble(cfg['spacing']) ?? 0.0;
+      final alignment = cfg['alignment'] != null
+          ? _parseAlignment(cfg['alignment'])
+          : Alignment.center;
+      w = _ScriptingSafeAreaInsetHost(
+        edge: edge,
+        spacing: spacing,
+        alignment: alignment,
+        insetChild: _renderChild(insetNode),
+        child: w,
+      );
+    }
+    return w;
+  }
+
+  Widget _buildTimelineView(BuildContext context, GrassBagTokens t, Color? fg) {
+    final schedule = props['schedule'] ?? props['mode'] ?? 'periodic';
+    final renderFn = props['content'] is ScriptingCallable
+        ? props['content'] as ScriptingCallable
+        : (props['builder'] is ScriptingCallable
+            ? props['builder'] as ScriptingCallable
+            : (props['children'] is ScriptingCallable
+                ? props['children'] as ScriptingCallable
+                : (node.children.isNotEmpty && node.children.first is ScriptingCallable
+                    ? node.children.first as ScriptingCallable
+                    : null)));
+    return _ScriptingTimelineView(
+      schedule: schedule,
+      builder: (ctx, now) {
+        if (renderFn != null) {
+          final timelineCtx = <String, Object?>{
+            'date': now.toIso8601String(),
+            'timestamp': now.millisecondsSinceEpoch,
+            'cadence': 'live',
+            '__gb_date__': now,
+          };
+          final produced = renderFn.callSync([timelineCtx]);
+          return _renderChild(produced, fg: fg);
+        }
+        return _buildVStack(ctx, t, spacing: 8, fg: fg);
+      },
+    );
+  }
+
+  Widget _buildViewThatFits(BuildContext context, GrassBagTokens t, Color? fg) {
+    final rawAxes = (props['in'] ?? props['axes'] ?? 'both').toString().trim().toLowerCase();
+    final checkHorizontal = rawAxes != 'vertical';
+    final checkVertical = rawAxes != 'horizontal';
+    final candidates = <Widget>[
+      for (final c in node.children)
+        if (c != null && c is! bool) _renderChild(c, fg: fg),
+    ];
+    if (candidates.isEmpty) return const SizedBox.shrink();
+    if (candidates.length == 1) return candidates.first;
+    return LayoutBuilder(
+      builder: (_, box) => _ScriptingViewThatFits(
+        checkHorizontal: checkHorizontal,
+        checkVertical: checkVertical,
+        availableSize: Size(
+          box.hasBoundedWidth ? box.maxWidth : double.infinity,
+          box.hasBoundedHeight ? box.maxHeight : double.infinity,
+        ),
+        children: candidates,
+      ),
+    );
+  }
+
+  Widget _buildNavigationDestination(BuildContext context, GrassBagTokens t, Color? fg) {
+    // When hosted inside a NavigationStack, the stack itself collects and pushes
+    // NavigationDestination rules on demand.
+    if (_ScriptingNavDestinationScope.maybeOf(context) != null) {
+      return const SizedBox.shrink();
+    }
+    // Standalone boolean-driven NavigationDestination fallback.
+    if (_unwrapBoolProp(props['isPresented'])) {
+      final dest = props['destination'] ?? props['content'];
+      if (dest is ScriptingVNode) return _renderChild(dest, fg: fg);
+      if (dest is ScriptingCallable) {
+        return _renderChild(dest.callSync(const []), fg: fg);
+      }
+      final validKids = [
+        for (final c in node.children)
+          if (c != null && c is! bool) c,
+      ];
+      if (validKids.length == 1) return _renderChild(validKids.first, fg: fg);
+      if (validKids.isNotEmpty) return _buildVStack(context, t, fg: fg);
+    }
+    return const SizedBox.shrink();
   }
 
   // ---------------------------------------------------------------------------
@@ -8196,6 +9325,1657 @@ class _ScriptingOverlayPresenterState extends State<_ScriptingOverlayPresenter> 
         child: widget.overlayBuilder(overlayCtx),
       ),
       child: widget.child,
+    );
+  }
+}
+
+// =============================================================================
+// Phase 2-A Engine Widgets: Lifecycle, Popover, SafeAreaInset, Filters,
+// Implicit Animation, Transitions, Advanced Gestures, TimelineView,
+// ViewThatFits, and NavigationDestination Path Routing
+// =============================================================================
+
+bool _scriptingDeepEquals(Object? a, Object? b) {
+  if (identical(a, b)) return true;
+  if (a == null || b == null) return false;
+  if (a is List && b is List) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (!_scriptingDeepEquals(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (a is Map && b is Map) {
+    if (a.length != b.length) return false;
+    for (final k in a.keys) {
+      if (!b.containsKey(k) || !_scriptingDeepEquals(a[k], b[k])) return false;
+    }
+    return true;
+  }
+  return a == b;
+}
+
+class _ScriptingOnChangeSpec {
+  const _ScriptingOnChangeSpec({
+    required this.value,
+    required this.initial,
+    required this.callback,
+  });
+
+  final Object? value;
+  final bool initial;
+  final Object callback;
+}
+
+class _ScriptingTaskToken {
+  bool cancelled = false;
+  final List<void Function()> _listeners = <void Function()>[];
+
+  void cancel() {
+    if (cancelled) return;
+    cancelled = true;
+    for (final fn in List<void Function()>.of(_listeners)) {
+      fn();
+    }
+    _listeners.clear();
+  }
+
+  Map<String, Object?> toJsSignal() {
+    return <String, Object?>{
+      'aborted': cancelled,
+      'isCancelled': ScriptingHostFunction.sync((_) => cancelled),
+      'addEventListener': ScriptingHostFunction.sync((args) {
+        if (args.length > 1 && args[1] is ScriptingCallable) {
+          final cb = args[1] as ScriptingCallable;
+          if (cancelled) {
+            cb.callSync(const []);
+          } else {
+            _listeners.add(() => cb.callSync(const []));
+          }
+        }
+        return null;
+      }),
+    };
+  }
+}
+
+/// Manages SwiftUI `onAppear`, `onDisappear`, `task` (with optional `id`),
+/// and View-level `onChange` lifecycle hooks safely outside Flutter build phases.
+class _ScriptingLifecycleWrapper extends StatefulWidget {
+  const _ScriptingLifecycleWrapper({
+    required this.engine,
+    required this.child,
+    this.onAppear,
+    this.onDisappear,
+    this.taskCallback,
+    this.taskId,
+    this.hasTaskId = false,
+    this.onChangeSpecs = const <_ScriptingOnChangeSpec>[],
+  });
+
+  final ScriptingEngine engine;
+  final Widget child;
+  final Object? onAppear;
+  final Object? onDisappear;
+  final Object? taskCallback;
+  final Object? taskId;
+  final bool hasTaskId;
+  final List<_ScriptingOnChangeSpec> onChangeSpecs;
+
+  @override
+  State<_ScriptingLifecycleWrapper> createState() =>
+      _ScriptingLifecycleWrapperState();
+}
+
+class _ScriptingLifecycleWrapperState extends State<_ScriptingLifecycleWrapper> {
+  _ScriptingTaskToken? _activeTaskToken;
+  late List<Object?> _lastOnChangeValues;
+
+  @override
+  void initState() {
+    super.initState();
+    _lastOnChangeValues = [for (final s in widget.onChangeSpecs) s.value];
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (widget.onAppear != null) {
+        unawaited(widget.engine.invokeCallback(widget.onAppear!, const []));
+      }
+      if (widget.taskCallback != null) {
+        _startTask();
+      }
+      for (final spec in widget.onChangeSpecs) {
+        if (spec.initial) {
+          unawaited(
+            widget.engine.invokeCallback(spec.callback, [spec.value, spec.value]),
+          );
+        }
+      }
+    });
+  }
+
+  void _startTask() {
+    _activeTaskToken?.cancel();
+    final cb = widget.taskCallback;
+    if (cb == null || !mounted) return;
+    final token = _ScriptingTaskToken();
+    _activeTaskToken = token;
+    final signal = token.toJsSignal();
+    unawaited(widget.engine.invokeCallback(cb, [signal]));
+  }
+
+  @override
+  void didUpdateWidget(covariant _ScriptingLifecycleWrapper oldWidget) {
+    super.didUpdateWidget(oldWidget);
+
+    // Restart task when `id` dependency changes (or task newly attached).
+    if (widget.taskCallback == null) {
+      _activeTaskToken?.cancel();
+      _activeTaskToken = null;
+    } else if (oldWidget.taskCallback == null ||
+        (widget.hasTaskId && !_scriptingDeepEquals(oldWidget.taskId, widget.taskId))) {
+      _activeTaskToken?.cancel();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _startTask();
+      });
+    }
+
+    // Check View-level onChange specs.
+    final changes = <({Object cb, Object? oldVal, Object? newVal})>[];
+    final nextValues = <Object?>[];
+    for (var i = 0; i < widget.onChangeSpecs.length; i++) {
+      final spec = widget.onChangeSpecs[i];
+      nextValues.add(spec.value);
+      if (i < _lastOnChangeValues.length) {
+        final prevVal = _lastOnChangeValues[i];
+        if (!_scriptingDeepEquals(prevVal, spec.value)) {
+          changes.add((cb: spec.callback, oldVal: prevVal, newVal: spec.value));
+        }
+      } else if (spec.initial) {
+        changes.add((cb: spec.callback, oldVal: spec.value, newVal: spec.value));
+      }
+    }
+    _lastOnChangeValues = nextValues;
+
+    if (changes.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        for (final ch in changes) {
+          unawaited(widget.engine.invokeCallback(ch.cb, [ch.oldVal, ch.newVal]));
+        }
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _activeTaskToken?.cancel();
+    _activeTaskToken = null;
+    if (widget.onDisappear != null) {
+      unawaited(widget.engine.invokeCallback(widget.onDisappear!, const []));
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
+
+/// iOS-style floating Popover presented via [OverlayPortal] with anchor
+/// positioning, automatic viewport boundary avoidance, soft shadow, and
+/// outside-tap dismissal.
+class _ScriptingPopoverPresenter extends StatefulWidget {
+  const _ScriptingPopoverPresenter({
+    required this.isPresented,
+    required this.arrowEdge,
+    required this.maxWidth,
+    required this.tier,
+    required this.onDismiss,
+    required this.popoverContentBuilder,
+    required this.child,
+  });
+
+  final bool isPresented;
+  final String arrowEdge;
+  final double maxWidth;
+  final GrassBagGlassTier tier;
+  final VoidCallback onDismiss;
+  final WidgetBuilder popoverContentBuilder;
+  final Widget child;
+
+  @override
+  State<_ScriptingPopoverPresenter> createState() =>
+      _ScriptingPopoverPresenterState();
+}
+
+class _ScriptingPopoverPresenterState extends State<_ScriptingPopoverPresenter> {
+  final OverlayPortalController _controller = OverlayPortalController();
+  final GlobalKey _anchorKey = GlobalKey();
+  Rect? _anchorRect;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.isPresented) {
+      _controller.show();
+      WidgetsBinding.instance.addPostFrameCallback((_) => _measureAnchor());
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _ScriptingPopoverPresenter oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.isPresented != widget.isPresented) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (widget.isPresented) {
+          _measureAnchor();
+          if (!_controller.isShowing) _controller.show();
+        } else {
+          if (_controller.isShowing) _controller.hide();
+        }
+      });
+    }
+  }
+
+  void _measureAnchor() {
+    if (!mounted) return;
+    final ro = _anchorKey.currentContext?.findRenderObject();
+    if (ro is RenderBox && ro.hasSize && ro.attached) {
+      final rect = ro.localToGlobal(Offset.zero) & ro.size;
+      if (_anchorRect != rect) {
+        setState(() => _anchorRect = rect);
+      }
+    }
+  }
+
+  Widget _buildPopoverOverlay(BuildContext overlayCtx) {
+    final theme = resolveMiniAppShellTheme(overlayCtx, tier: widget.tier);
+    final mq = MediaQuery.of(overlayCtx);
+    final viewport = mq.size;
+    final safePad = mq.padding;
+    const edgeMargin = 12.0;
+    final popW = math.min(widget.maxWidth, math.max(120.0, viewport.width - edgeMargin * 2));
+    final anchor = _anchorRect ??
+        Rect.fromCenter(
+          center: Offset(viewport.width / 2, viewport.height / 2),
+          width: 40,
+          height: 40,
+        );
+
+    final preferAbove = widget.arrowEdge == 'bottom' &&
+        (anchor.top - safePad.top > 180.0 || viewport.height - anchor.bottom < 160.0);
+    final double left = (anchor.center.dx - popW / 2)
+        .clamp(edgeMargin, math.max(edgeMargin, viewport.width - popW - edgeMargin));
+    final double? top = preferAbove
+        ? null
+        : (anchor.bottom + 8.0)
+            .clamp(safePad.top + edgeMargin, math.max(safePad.top + edgeMargin, viewport.height - 120.0));
+    final double? bottom = preferAbove
+        ? (viewport.height - anchor.top + 8.0)
+            .clamp(safePad.bottom + edgeMargin, math.max(safePad.bottom + edgeMargin, viewport.height - 120.0))
+        : null;
+
+    final card = Container(
+      key: const ValueKey('scripting-popover-card'),
+      constraints: BoxConstraints(
+        maxWidth: popW,
+        maxHeight: math.max(140.0, viewport.height * 0.6),
+      ),
+      decoration: BoxDecoration(
+        color: theme.colors.surfaceSolid,
+        borderRadius: BorderRadius.circular(16.0),
+        border: Border.all(
+          color: theme.isDark
+              ? Colors.white.withValues(alpha: 0.14)
+              : Colors.black.withValues(alpha: 0.08),
+          width: 0.5,
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: theme.isDark ? 0.42 : 0.16),
+            blurRadius: 24,
+            offset: const Offset(0, 10),
+          ),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(16.0),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(14.0),
+          child: widget.popoverContentBuilder(overlayCtx),
+        ),
+      ),
+    );
+
+    return SizedBox.expand(
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: GestureDetector(
+              key: const ValueKey('scripting-popover-backdrop'),
+              behavior: HitTestBehavior.opaque,
+              onTap: widget.onDismiss,
+              child: const ColoredBox(color: Colors.transparent),
+            ),
+          ),
+          Positioned(
+            left: left,
+            top: top,
+            bottom: bottom,
+            child: GestureDetector(
+              onTap: () {},
+              child: card,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final anchorChild = KeyedSubtree(key: _anchorKey, child: widget.child);
+    if (Overlay.maybeOf(context) == null) {
+      if (!widget.isPresented) return anchorChild;
+      return Stack(
+        fit: StackFit.passthrough,
+        children: [
+          anchorChild,
+          Positioned.fill(child: _buildPopoverOverlay(context)),
+        ],
+      );
+    }
+    return OverlayPortal(
+      controller: _controller,
+      overlayChildBuilder: (overlayCtx) => Material(
+        type: MaterialType.transparency,
+        child: _buildPopoverOverlay(overlayCtx),
+      ),
+      child: anchorChild,
+    );
+  }
+}
+
+/// Pins a floating bar to the top/bottom safe area edge and automatically
+/// augments [MediaQuery.padding] for the main content so scrollable/inset-aware
+/// children clear the bar without overlap.
+class _ScriptingSafeAreaInsetHost extends StatefulWidget {
+  const _ScriptingSafeAreaInsetHost({
+    required this.edge,
+    required this.spacing,
+    required this.alignment,
+    required this.insetChild,
+    required this.child,
+  });
+
+  final String edge;
+  final double spacing;
+  final Alignment alignment;
+  final Widget insetChild;
+  final Widget child;
+
+  @override
+  State<_ScriptingSafeAreaInsetHost> createState() =>
+      _ScriptingSafeAreaInsetHostState();
+}
+
+class _ScriptingSafeAreaInsetHostState
+    extends State<_ScriptingSafeAreaInsetHost> {
+  final GlobalKey _barKey = GlobalKey();
+  double _measuredExtent = 56.0;
+
+  void _scheduleMeasure() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final ro = _barKey.currentContext?.findRenderObject();
+      if (ro is RenderBox && ro.hasSize && ro.attached) {
+        final isVertical = widget.edge == 'top' || widget.edge == 'bottom';
+        final next = isVertical ? ro.size.height : ro.size.width;
+        if ((next - _measuredExtent).abs() > 0.5) {
+          setState(() => _measuredExtent = next);
+        }
+      }
+    });
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _scheduleMeasure();
+  }
+
+  @override
+  void didUpdateWidget(covariant _ScriptingSafeAreaInsetHost oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _scheduleMeasure();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isTop = widget.edge == 'top';
+    final isBottom = widget.edge == 'bottom' || (!isTop && widget.edge != 'leading' && widget.edge != 'trailing');
+    final isLeading = widget.edge == 'leading';
+    final mq = MediaQuery.of(context);
+    final totalInset = _measuredExtent + widget.spacing;
+
+    final augmentedPadding = mq.padding.copyWith(
+      top: isTop ? mq.padding.top + totalInset : mq.padding.top,
+      bottom: isBottom ? mq.padding.bottom + totalInset : mq.padding.bottom,
+      left: isLeading ? mq.padding.left + totalInset : mq.padding.left,
+      right: (!isTop && !isBottom && !isLeading) ? mq.padding.right + totalInset : mq.padding.right,
+    );
+
+    final pinnedBar = KeyedSubtree(
+      key: _barKey,
+      child: Align(
+        alignment: widget.alignment,
+        child: widget.insetChild,
+      ),
+    );
+
+    return LayoutBuilder(
+      builder: (ctx, box) {
+        if (!box.hasBoundedHeight) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (isTop) ...[
+                pinnedBar,
+                if (widget.spacing > 0) SizedBox(height: widget.spacing),
+              ],
+              widget.child,
+              if (isBottom) ...[
+                if (widget.spacing > 0) SizedBox(height: widget.spacing),
+                pinnedBar,
+              ],
+            ],
+          );
+        }
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            Positioned.fill(
+              child: MediaQuery(
+                data: mq.copyWith(padding: augmentedPadding),
+                child: widget.child,
+              ),
+            ),
+            if (isTop)
+              Positioned(
+                top: mq.padding.top,
+                left: 0,
+                right: 0,
+                child: pinnedBar,
+              )
+            else if (isBottom)
+              Positioned(
+                bottom: mq.padding.bottom,
+                left: 0,
+                right: 0,
+                child: pinnedBar,
+              )
+            else if (isLeading)
+              Positioned(
+                top: 0,
+                bottom: 0,
+                left: mq.padding.left,
+                child: pinnedBar,
+              )
+            else
+              Positioned(
+                top: 0,
+                bottom: 0,
+                right: mq.padding.right,
+                child: pinnedBar,
+              ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// Applies an arbitrary [BlendMode] compositing layer around [child].
+class _ScriptingBlendMode extends SingleChildRenderObjectWidget {
+  const _ScriptingBlendMode({
+    required this.blendMode,
+    required super.child,
+  });
+
+  final BlendMode blendMode;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderScriptingBlendMode(blendMode);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    covariant _RenderScriptingBlendMode renderObject,
+  ) {
+    renderObject.blendMode = blendMode;
+  }
+}
+
+class _RenderScriptingBlendMode extends RenderProxyBox {
+  _RenderScriptingBlendMode(this._blendMode);
+
+  BlendMode _blendMode;
+  set blendMode(BlendMode value) {
+    if (_blendMode == value) return;
+    _blendMode = value;
+    markNeedsPaint();
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    context.canvas.saveLayer(offset & size, Paint()..blendMode = _blendMode);
+    super.paint(context, offset);
+    context.canvas.restore();
+  }
+}
+
+/// Renders a SwiftUI `.redacted(reason: .placeholder)` skeleton mask while
+/// preserving the underlying child's exact layout geometry.
+class _ScriptingRedactedBox extends StatelessWidget {
+  const _ScriptingRedactedBox({
+    required this.isDark,
+    required this.cornerRadius,
+    required this.child,
+  });
+
+  final bool isDark;
+  final double cornerRadius;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final fillColor = isDark
+        ? Colors.white.withValues(alpha: 0.14)
+        : Colors.black.withValues(alpha: 0.09);
+    return IgnorePointer(
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: fillColor,
+          borderRadius: BorderRadius.circular(cornerRadius.clamp(4.0, 24.0)),
+        ),
+        child: Opacity(opacity: 0.0, child: child),
+      ),
+    );
+  }
+}
+
+class _ScriptingAnimationSpec {
+  const _ScriptingAnimationSpec({
+    required this.duration,
+    required this.delay,
+    required this.curve,
+    required this.hasValue,
+    required this.value,
+  });
+
+  final Duration duration;
+  final Duration delay;
+  final Curve curve;
+  final bool hasValue;
+  final Object? value;
+}
+
+/// Implicit SwiftUI animation engine: smoothly interpolates `opacity`,
+/// `scaleEffect`, `offset`, `rotationEffect`, `frame`, `background`, and
+/// `cornerRadius` whenever the watched `value` (or animatable props) change.
+class _ScriptingImplicitAnimationBox extends StatefulWidget {
+  const _ScriptingImplicitAnimationBox({
+    required this.spec,
+    required this.opacity,
+    required this.scaleX,
+    required this.scaleY,
+    required this.rotationRadians,
+    required this.offsetX,
+    required this.offsetY,
+    required this.frameWidth,
+    required this.frameHeight,
+    required this.frameAlignment,
+    required this.backgroundColor,
+    required this.cornerRadius,
+    required this.child,
+  });
+
+  final _ScriptingAnimationSpec spec;
+  final double opacity;
+  final double scaleX;
+  final double scaleY;
+  final double rotationRadians;
+  final double offsetX;
+  final double offsetY;
+  final double? frameWidth;
+  final double? frameHeight;
+  final Alignment frameAlignment;
+  final Color? backgroundColor;
+  final double? cornerRadius;
+  final Widget child;
+
+  @override
+  State<_ScriptingImplicitAnimationBox> createState() =>
+      _ScriptingImplicitAnimationBoxState();
+}
+
+class _ScriptingImplicitAnimationBoxState
+    extends State<_ScriptingImplicitAnimationBox>
+    with SingleTickerProviderStateMixin {
+  late AnimationController _controller;
+  late Animation<double> _curved;
+  Timer? _delayTimer;
+
+  late double _fromOpacity;
+  late double _fromScaleX;
+  late double _fromScaleY;
+  late double _fromRot;
+  late double _fromOffsetX;
+  late double _fromOffsetY;
+  double? _fromWidth;
+  double? _fromHeight;
+  Color? _fromBg;
+  double? _fromRadius;
+
+  late double _curOpacity;
+  late double _curScaleX;
+  late double _curScaleY;
+  late double _curRot;
+  late double _curOffsetX;
+  late double _curOffsetY;
+  double? _curWidth;
+  double? _curHeight;
+  Color? _curBg;
+  double? _curRadius;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: widget.spec.duration,
+      value: 1.0,
+    );
+    _curved = CurvedAnimation(parent: _controller, curve: widget.spec.curve);
+    _controller.addListener(_tick);
+    _snapToTarget();
+  }
+
+  void _snapToTarget() {
+    _fromOpacity = _curOpacity = widget.opacity;
+    _fromScaleX = _curScaleX = widget.scaleX;
+    _fromScaleY = _curScaleY = widget.scaleY;
+    _fromRot = _curRot = widget.rotationRadians;
+    _fromOffsetX = _curOffsetX = widget.offsetX;
+    _fromOffsetY = _curOffsetY = widget.offsetY;
+    _fromWidth = _curWidth = widget.frameWidth;
+    _fromHeight = _curHeight = widget.frameHeight;
+    _fromBg = _curBg = widget.backgroundColor;
+    _fromRadius = _curRadius = widget.cornerRadius;
+  }
+
+  void _tick() {
+    final t = _curved.value;
+    setState(() {
+      _curOpacity = ui.lerpDouble(_fromOpacity, widget.opacity, t)!.clamp(0.0, 1.0);
+      _curScaleX = ui.lerpDouble(_fromScaleX, widget.scaleX, t)!;
+      _curScaleY = ui.lerpDouble(_fromScaleY, widget.scaleY, t)!;
+      _curRot = ui.lerpDouble(_fromRot, widget.rotationRadians, t)!;
+      _curOffsetX = ui.lerpDouble(_fromOffsetX, widget.offsetX, t)!;
+      _curOffsetY = ui.lerpDouble(_fromOffsetY, widget.offsetY, t)!;
+      _curWidth = (_fromWidth != null && widget.frameWidth != null)
+          ? ui.lerpDouble(_fromWidth, widget.frameWidth, t)
+          : widget.frameWidth;
+      _curHeight = (_fromHeight != null && widget.frameHeight != null)
+          ? ui.lerpDouble(_fromHeight, widget.frameHeight, t)
+          : widget.frameHeight;
+      _curBg = Color.lerp(_fromBg, widget.backgroundColor, t);
+      _curRadius = (_fromRadius != null || widget.cornerRadius != null)
+          ? ui.lerpDouble(_fromRadius ?? 0.0, widget.cornerRadius ?? 0.0, t)
+          : null;
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant _ScriptingImplicitAnimationBox oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final propsChanged = oldWidget.opacity != widget.opacity ||
+        oldWidget.scaleX != widget.scaleX ||
+        oldWidget.scaleY != widget.scaleY ||
+        oldWidget.rotationRadians != widget.rotationRadians ||
+        oldWidget.offsetX != widget.offsetX ||
+        oldWidget.offsetY != widget.offsetY ||
+        oldWidget.frameWidth != widget.frameWidth ||
+        oldWidget.frameHeight != widget.frameHeight ||
+        oldWidget.backgroundColor != widget.backgroundColor ||
+        oldWidget.cornerRadius != widget.cornerRadius;
+
+    final valueChanged = !widget.spec.hasValue ||
+        !_scriptingDeepEquals(oldWidget.spec.value, widget.spec.value);
+
+    final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    if (!propsChanged) return;
+
+    if (!valueChanged || reduceMotion || widget.spec.duration == Duration.zero) {
+      _delayTimer?.cancel();
+      _controller.stop();
+      _snapToTarget();
+      return;
+    }
+
+    _fromOpacity = _curOpacity;
+    _fromScaleX = _curScaleX;
+    _fromScaleY = _curScaleY;
+    _fromRot = _curRot;
+    _fromOffsetX = _curOffsetX;
+    _fromOffsetY = _curOffsetY;
+    _fromWidth = _curWidth;
+    _fromHeight = _curHeight;
+    _fromBg = _curBg;
+    _fromRadius = _curRadius;
+
+    _controller.duration = widget.spec.duration;
+    _curved = CurvedAnimation(parent: _controller, curve: widget.spec.curve);
+    _delayTimer?.cancel();
+    if (widget.spec.delay > Duration.zero) {
+      _delayTimer = Timer(widget.spec.delay, () {
+        if (mounted) _controller.forward(from: 0.0);
+      });
+    } else {
+      _controller.forward(from: 0.0);
+    }
+  }
+
+  @override
+  void dispose() {
+    _delayTimer?.cancel();
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    var w = widget.child;
+
+    if (_curWidth != null || _curHeight != null) {
+      w = SizedBox(
+        width: _curWidth,
+        height: _curHeight,
+        child: Align(alignment: widget.frameAlignment, child: w),
+      );
+    }
+
+    final rad = (_curRadius != null && _curRadius! > 0.0) ? _curRadius! : null;
+    if (_curBg != null) {
+      w = DecoratedBox(
+        decoration: BoxDecoration(
+          color: _curBg,
+          borderRadius: rad != null ? BorderRadius.circular(rad) : null,
+        ),
+        child: w,
+      );
+    }
+    if (rad != null) {
+      w = ClipRRect(borderRadius: BorderRadius.circular(rad), child: w);
+    }
+    if (_curScaleX != 1.0 || _curScaleY != 1.0) {
+      w = Transform.scale(scaleX: _curScaleX, scaleY: _curScaleY, child: w);
+    }
+    if (_curRot != 0.0) {
+      w = Transform.rotate(angle: _curRot, child: w);
+    }
+    if (_curOffsetX != 0.0 || _curOffsetY != 0.0) {
+      w = Transform.translate(offset: Offset(_curOffsetX, _curOffsetY), child: w);
+    }
+    if (_curOpacity < 1.0) {
+      w = Opacity(opacity: _curOpacity, child: w);
+    }
+    return w;
+  }
+}
+
+/// Presents SwiftUI `.transition(...)` (`opacity` / `scale` / `slide` / `move`)
+/// entry animations linked with `animation` / `withAnimation`.
+class _ScriptingTransitionPresenter extends StatefulWidget {
+  const _ScriptingTransitionPresenter({
+    required this.transitionSpec,
+    required this.animationSpec,
+    required this.child,
+  });
+
+  final Object transitionSpec;
+  final _ScriptingAnimationSpec? animationSpec;
+  final Widget child;
+
+  @override
+  State<_ScriptingTransitionPresenter> createState() =>
+      _ScriptingTransitionPresenterState();
+}
+
+class _ScriptingTransitionPresenterState
+    extends State<_ScriptingTransitionPresenter>
+    with SingleTickerProviderStateMixin {
+  late AnimationController _controller;
+  late Animation<double> _anim;
+
+  @override
+  void initState() {
+    super.initState();
+    final dur = widget.animationSpec?.duration ?? const Duration(milliseconds: 260);
+    final curve = widget.animationSpec?.curve ?? Curves.easeOutCubic;
+    _controller = AnimationController(vsync: this, duration: dur);
+    _anim = CurvedAnimation(parent: _controller, curve: curve);
+    _controller.forward();
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    if (reduceMotion) return widget.child;
+
+    String kind = 'opacity';
+    String edge = 'bottom';
+    double initialScale = 0.88;
+
+    final raw = widget.transitionSpec;
+    if (raw is String) {
+      kind = raw.trim().toLowerCase();
+    } else if (raw is Map) {
+      kind = (raw['kind'] ?? raw['type'] ?? 'opacity').toString().trim().toLowerCase();
+      edge = (raw['edge'] ?? 'bottom').toString().trim().toLowerCase();
+      if (raw['scale'] is num) {
+        initialScale = (raw['scale'] as num).toDouble().clamp(0.01, 2.0);
+      }
+    }
+
+    return switch (kind) {
+      'identity' => widget.child,
+      'scale' => ScaleTransition(
+          scale: Tween<double>(begin: initialScale, end: 1.0).animate(_anim),
+          child: FadeTransition(opacity: _anim, child: widget.child),
+        ),
+      'slide' => SlideTransition(
+          position: Tween<Offset>(
+            begin: const Offset(-0.25, 0.0),
+            end: Offset.zero,
+          ).animate(_anim),
+          child: FadeTransition(opacity: _anim, child: widget.child),
+        ),
+      'move' || 'push' => SlideTransition(
+          position: Tween<Offset>(
+            begin: switch (edge) {
+              'top' => const Offset(0.0, -0.35),
+              'leading' || 'left' => const Offset(-0.35, 0.0),
+              'trailing' || 'right' => const Offset(0.35, 0.0),
+              _ => const Offset(0.0, 0.35),
+            },
+            end: Offset.zero,
+          ).animate(_anim),
+          child: FadeTransition(opacity: _anim, child: widget.child),
+        ),
+      _ => FadeTransition(opacity: _anim, child: widget.child),
+    };
+  }
+}
+
+/// Advanced SwiftUI gesture engine supporting `DragGesture`,
+/// `MagnifyGesture`/`MagnificationGesture`, `RotateGesture`/`RotationGesture`,
+/// `SpatialTapGesture`, and `LongPressGesture`.
+class _ScriptingGestureWrapper extends StatefulWidget {
+  const _ScriptingGestureWrapper({
+    required this.engine,
+    required this.gestures,
+    required this.simultaneous,
+    required this.highPriority,
+    required this.child,
+  });
+
+  final ScriptingEngine engine;
+  final List<Map<String, Object?>> gestures;
+  final bool simultaneous;
+  final bool highPriority;
+  final Widget child;
+
+  @override
+  State<_ScriptingGestureWrapper> createState() =>
+      _ScriptingGestureWrapperState();
+}
+
+class _ScriptingGestureWrapperState extends State<_ScriptingGestureWrapper> {
+  Offset _dragStartLocal = Offset.zero;
+  Offset _dragLastLocal = Offset.zero;
+  double _lastScale = 1.0;
+  double _lastRotation = 0.0;
+
+  void _fire(Object? cb, List<Object?> args) {
+    if (cb is ScriptingCallable) {
+      unawaited(widget.engine.invokeCallback(cb, args));
+    }
+  }
+
+  Map<String, Object?> _dragPayload(
+    Offset local, {
+    Offset velocity = Offset.zero,
+  }) {
+    final dx = local.dx - _dragStartLocal.dx;
+    final dy = local.dy - _dragStartLocal.dy;
+    final predX = local.dx + velocity.dx * 0.15;
+    final predY = local.dy + velocity.dy * 0.15;
+    return <String, Object?>{
+      'translation': <String, Object?>{'width': dx, 'height': dy},
+      'location': <String, Object?>{'x': local.dx, 'y': local.dy},
+      'startLocation': <String, Object?>{
+        'x': _dragStartLocal.dx,
+        'y': _dragStartLocal.dy,
+      },
+      'predictedEndLocation': <String, Object?>{'x': predX, 'y': predY},
+      'predictedEndTranslation': <String, Object?>{
+        'width': predX - _dragStartLocal.dx,
+        'height': predY - _dragStartLocal.dy,
+      },
+      'velocity': <String, Object?>{'width': velocity.dx, 'height': velocity.dy},
+      'time': DateTime.now().millisecondsSinceEpoch,
+    };
+  }
+
+  Map<String, Object?> _magnifyPayload(double scale) => <String, Object?>{
+        'magnification': scale,
+        'scale': scale,
+      };
+
+  Map<String, Object?> _rotatePayload(double radians) => <String, Object?>{
+        'angle': <String, Object?>{
+          'radians': radians,
+          'degrees': radians * 180.0 / math.pi,
+        },
+        'radians': radians,
+        'degrees': radians * 180.0 / math.pi,
+      };
+
+  @override
+  Widget build(BuildContext context) {
+    Map<String, Object?>? dragCfg;
+    Map<String, Object?>? magnifyCfg;
+    Map<String, Object?>? rotateCfg;
+    Map<String, Object?>? spatialTapCfg;
+    Map<String, Object?>? longPressCfg;
+
+    for (final g in widget.gestures) {
+      final kind = (g['kind'] ?? g['type'] ?? g['name'] ?? '')
+          .toString()
+          .trim()
+          .toLowerCase();
+      switch (kind) {
+        case 'drag' || 'draggesture' || 'pan':
+          dragCfg = g;
+        case 'magnify' || 'magnification' || 'magnifygesture' || 'magnificationgesture' || 'scale':
+          magnifyCfg = g;
+        case 'rotate' || 'rotation' || 'rotategesture' || 'rotationgesture':
+          rotateCfg = g;
+        case 'spatialtap' || 'spatialtapgesture' || 'tap' || 'tapgesture':
+          spatialTapCfg = g;
+        case 'longpress' || 'longpressgesture':
+          longPressCfg = g;
+      }
+    }
+
+    final usesScale = magnifyCfg != null || rotateCfg != null;
+    final behavior = widget.simultaneous
+        ? HitTestBehavior.translucent
+        : HitTestBehavior.opaque;
+
+    return GestureDetector(
+      behavior: behavior,
+      onTapUp: spatialTapCfg != null
+          ? (d) {
+              final payload = <String, Object?>{
+                'location': <String, Object?>{
+                  'x': d.localPosition.dx,
+                  'y': d.localPosition.dy,
+                },
+                'x': d.localPosition.dx,
+                'y': d.localPosition.dy,
+              };
+              _fire(
+                spatialTapCfg!['onEnded'] ??
+                    spatialTapCfg['onTap'] ??
+                    spatialTapCfg['action'],
+                [payload],
+              );
+            }
+          : null,
+      onLongPressStart: longPressCfg != null
+          ? (d) {
+              _fire(longPressCfg!['onChanged'], [
+                <String, Object?>{
+                  'location': {
+                    'x': d.localPosition.dx,
+                    'y': d.localPosition.dy,
+                  },
+                },
+              ]);
+            }
+          : null,
+      onLongPressEnd: longPressCfg != null
+          ? (d) {
+              _fire(
+                longPressCfg!['onEnded'] ?? longPressCfg['action'],
+                [
+                  <String, Object?>{
+                    'location': {
+                      'x': d.localPosition.dx,
+                      'y': d.localPosition.dy,
+                    },
+                  },
+                ],
+              );
+            }
+          : null,
+      onPanStart: (!usesScale && dragCfg != null)
+          ? (d) {
+              _dragStartLocal = d.localPosition;
+              _dragLastLocal = d.localPosition;
+              _fire(dragCfg!['onChanged'], [_dragPayload(d.localPosition)]);
+            }
+          : null,
+      onPanUpdate: (!usesScale && dragCfg != null)
+          ? (d) {
+              _dragLastLocal = d.localPosition;
+              _fire(dragCfg!['onChanged'], [_dragPayload(d.localPosition)]);
+            }
+          : null,
+      onPanEnd: (!usesScale && dragCfg != null)
+          ? (d) {
+              _fire(
+                dragCfg!['onEnded'],
+                [_dragPayload(_dragLastLocal, velocity: d.velocity.pixelsPerSecond)],
+              );
+            }
+          : null,
+      onScaleStart: usesScale
+          ? (d) {
+              _dragStartLocal = d.localFocalPoint;
+              _dragLastLocal = d.localFocalPoint;
+              _lastScale = 1.0;
+              _lastRotation = 0.0;
+              if (dragCfg != null) {
+                _fire(dragCfg['onChanged'], [_dragPayload(d.localFocalPoint)]);
+              }
+            }
+          : null,
+      onScaleUpdate: usesScale
+          ? (d) {
+              _dragLastLocal = d.localFocalPoint;
+              _lastScale = d.scale;
+              _lastRotation = d.rotation;
+              if (dragCfg != null) {
+                _fire(dragCfg['onChanged'], [_dragPayload(d.localFocalPoint)]);
+              }
+              if (magnifyCfg != null) {
+                _fire(magnifyCfg['onChanged'], [_magnifyPayload(d.scale)]);
+              }
+              if (rotateCfg != null) {
+                _fire(rotateCfg['onChanged'], [_rotatePayload(d.rotation)]);
+              }
+            }
+          : null,
+      onScaleEnd: usesScale
+          ? (d) {
+              if (dragCfg != null) {
+                _fire(
+                  dragCfg['onEnded'],
+                  [_dragPayload(_dragLastLocal, velocity: d.velocity.pixelsPerSecond)],
+                );
+              }
+              if (magnifyCfg != null) {
+                _fire(magnifyCfg['onEnded'], [_magnifyPayload(_lastScale)]);
+              }
+              if (rotateCfg != null) {
+                _fire(rotateCfg['onEnded'], [_rotatePayload(_lastRotation)]);
+              }
+            }
+          : null,
+      child: widget.child,
+    );
+  }
+}
+
+/// SwiftUI `TimelineView` supporting `periodic`, `everyMinute`, and `animation`
+/// schedules, strictly disposing its [Timer] or [Ticker] on unmount.
+class _ScriptingTimelineView extends StatefulWidget {
+  const _ScriptingTimelineView({
+    required this.schedule,
+    required this.builder,
+  });
+
+  final Object? schedule;
+  final Widget Function(BuildContext context, DateTime date) builder;
+
+  @override
+  State<_ScriptingTimelineView> createState() => _ScriptingTimelineViewState();
+}
+
+class _ScriptingTimelineViewState extends State<_ScriptingTimelineView>
+    with SingleTickerProviderStateMixin {
+  DateTime _now = DateTime.now();
+  Timer? _timer;
+  Ticker? _ticker;
+  Duration _lastTickerElapsed = Duration.zero;
+
+  @override
+  void initState() {
+    super.initState();
+    _configureSchedule();
+  }
+
+  @override
+  void didUpdateWidget(covariant _ScriptingTimelineView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_scriptingDeepEquals(oldWidget.schedule, widget.schedule)) {
+      _stopSchedule();
+      _configureSchedule();
+    }
+  }
+
+  void _stopSchedule() {
+    _timer?.cancel();
+    _timer = null;
+    _ticker?.stop();
+    _ticker?.dispose();
+    _ticker = null;
+  }
+
+  void _configureSchedule() {
+    String kind = 'periodic';
+    double intervalSec = 1.0;
+    bool paused = false;
+
+    final raw = widget.schedule;
+    if (raw is String) {
+      kind = raw.trim().toLowerCase();
+    } else if (raw is Map) {
+      kind = (raw['kind'] ?? raw['type'] ?? raw['mode'] ?? 'periodic')
+          .toString()
+          .trim()
+          .toLowerCase();
+      final byVal = raw['by'] ?? raw['interval'] ?? raw['every'] ?? raw['minimumInterval'];
+      if (byVal is num && byVal > 0) {
+        intervalSec = byVal.toDouble();
+      }
+      if (raw['paused'] == true) paused = true;
+    } else if (raw is num && raw > 0) {
+      kind = 'periodic';
+      intervalSec = raw.toDouble();
+    }
+
+    if (paused) return;
+
+    if (kind == 'animation') {
+      final minIntervalMs = raw is Map && raw['minimumInterval'] is num
+          ? ((raw['minimumInterval'] as num).toDouble() * 1000.0).round().clamp(0, 60000)
+          : 0;
+      _lastTickerElapsed = Duration.zero;
+      _ticker = createTicker((elapsed) {
+        if (!mounted) return;
+        if (minIntervalMs > 0 &&
+            (elapsed - _lastTickerElapsed).inMilliseconds < minIntervalMs) {
+          return;
+        }
+        _lastTickerElapsed = elapsed;
+        setState(() => _now = DateTime.now());
+      })
+        ..start();
+    } else if (kind == 'everyminute' || kind == 'every_minute' || kind == 'minute') {
+      final now = DateTime.now();
+      final nextMinute = DateTime(now.year, now.month, now.day, now.hour, now.minute + 1);
+      final initialDelay = nextMinute.difference(now);
+      _timer = Timer(initialDelay, () {
+        if (!mounted) return;
+        setState(() => _now = DateTime.now());
+        _timer = Timer.periodic(const Duration(minutes: 1), (_) {
+          if (!mounted) return;
+          setState(() => _now = DateTime.now());
+        });
+      });
+    } else {
+      final ms = (intervalSec * 1000.0).round().clamp(16, 3600000);
+      _timer = Timer.periodic(Duration(milliseconds: ms), (_) {
+        if (!mounted) return;
+        setState(() => _now = DateTime.now());
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _stopSchedule();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(context, _now);
+}
+
+/// SwiftUI `ViewThatFits`: measures each child's ideal size and renders the
+/// first child that fits within the parent's available width/height (falling
+/// back to the last child if none fit).
+class _ScriptingViewThatFits extends MultiChildRenderObjectWidget {
+  const _ScriptingViewThatFits({
+    required this.checkHorizontal,
+    required this.checkVertical,
+    required this.availableSize,
+    required super.children,
+  });
+
+  final bool checkHorizontal;
+  final bool checkVertical;
+  final Size availableSize;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) {
+    return _RenderViewThatFits(
+      checkHorizontal: checkHorizontal,
+      checkVertical: checkVertical,
+      availableSize: availableSize,
+    );
+  }
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    covariant _RenderViewThatFits renderObject,
+  ) {
+    renderObject
+      ..checkHorizontal = checkHorizontal
+      ..checkVertical = checkVertical
+      ..availableSize = availableSize;
+  }
+}
+
+class _ViewThatFitsParentData extends ContainerBoxParentData<RenderBox> {}
+
+class _RenderViewThatFits extends RenderBox
+    with
+        ContainerRenderObjectMixin<RenderBox, _ViewThatFitsParentData>,
+        RenderBoxContainerDefaultsMixin<RenderBox, _ViewThatFitsParentData> {
+  _RenderViewThatFits({
+    required bool checkHorizontal,
+    required bool checkVertical,
+    required Size availableSize,
+  })  : _checkHorizontal = checkHorizontal,
+        _checkVertical = checkVertical,
+        _availableSize = availableSize;
+
+  bool _checkHorizontal;
+  set checkHorizontal(bool v) {
+    if (_checkHorizontal == v) return;
+    _checkHorizontal = v;
+    markNeedsLayout();
+  }
+
+  bool _checkVertical;
+  set checkVertical(bool v) {
+    if (_checkVertical == v) return;
+    _checkVertical = v;
+    markNeedsLayout();
+  }
+
+  Size _availableSize;
+  set availableSize(Size v) {
+    if (_availableSize == v) return;
+    _availableSize = v;
+    markNeedsLayout();
+  }
+
+  RenderBox? _selectedChild;
+
+  @override
+  void setupParentData(RenderBox child) {
+    if (child.parentData is! _ViewThatFitsParentData) {
+      child.parentData = _ViewThatFitsParentData();
+    }
+  }
+
+  @override
+  void performLayout() {
+    final maxW = constraints.hasBoundedWidth
+        ? constraints.maxWidth
+        : _availableSize.width;
+    final maxH = constraints.hasBoundedHeight
+        ? constraints.maxHeight
+        : _availableSize.height;
+
+    final measureConstraints = BoxConstraints(
+      minWidth: 0.0,
+      maxWidth: _checkHorizontal ? double.infinity : maxW,
+      minHeight: 0.0,
+      maxHeight: _checkVertical ? double.infinity : maxH,
+    );
+
+    RenderBox? picked;
+    RenderBox? lastChildBox;
+    var child = firstChild;
+    while (child != null) {
+      lastChildBox = child;
+      child.layout(measureConstraints, parentUsesSize: true);
+      final fitsW = !_checkHorizontal || !maxW.isFinite || child.size.width <= maxW + 0.5;
+      final fitsH = !_checkVertical || !maxH.isFinite || child.size.height <= maxH + 0.5;
+      if (picked == null && fitsW && fitsH) {
+        picked = child;
+      }
+      child = childAfter(child);
+    }
+
+    _selectedChild = picked ?? lastChildBox;
+    if (_selectedChild == null) {
+      size = constraints.smallest;
+      return;
+    }
+
+    // Re-layout selected child with real parent constraints so it never overflows.
+    _selectedChild!.layout(constraints.loosen(), parentUsesSize: true);
+    (_selectedChild!.parentData as _ViewThatFitsParentData).offset = Offset.zero;
+    size = constraints.constrain(_selectedChild!.size);
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final sel = _selectedChild;
+    if (sel != null) {
+      context.paintChild(sel, offset);
+    }
+  }
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) {
+    final sel = _selectedChild;
+    if (sel == null) return false;
+    return sel.hitTest(result, position: position);
+  }
+}
+
+class _ScriptingNavDestinationRule {
+  const _ScriptingNavDestinationRule({
+    required this.matchFor,
+    required this.hasMatchValue,
+    required this.matchValue,
+    required this.isPresentedRaw,
+    required this.onDismiss,
+    required this.builder,
+    required this.title,
+  });
+
+  final String? matchFor;
+  final bool hasMatchValue;
+  final Object? matchValue;
+  final Object? isPresentedRaw;
+  final Object? onDismiss;
+  final Object builder;
+  final String? title;
+
+  bool matchesValue(Object? routeValue) {
+    if (isPresentedRaw != null && !hasMatchValue && matchFor == null) {
+      return false;
+    }
+    if (hasMatchValue) {
+      return _scriptingDeepEquals(matchValue, routeValue);
+    }
+    if (matchFor != null && matchFor!.trim().isNotEmpty) {
+      final key = matchFor!.trim().toLowerCase();
+      if (key == 'any' || key == '*') return true;
+      if (key == 'string' && routeValue is String) return true;
+      if ((key == 'number' || key == 'int' || key == 'double') && routeValue is num) {
+        return true;
+      }
+      if (key == 'boolean' || key == 'bool') return routeValue is bool;
+      if (routeValue is String && routeValue.trim().toLowerCase() == key) {
+        return true;
+      }
+      if (routeValue is Map) {
+        final vType = (routeValue['type'] ?? routeValue['route'] ?? routeValue['kind'])
+            ?.toString()
+            .trim()
+            .toLowerCase();
+        if (vType == key) return true;
+      }
+      return false;
+    }
+    // Catch-all destination builder (e.g. `<NavigationDestination destination={(v) => ...} />`).
+    return true;
+  }
+
+  ScriptingVNode? resolveNode(Object? routeValue) {
+    if (builder is ScriptingVNode) return builder as ScriptingVNode;
+    if (builder is ScriptingCallable) {
+      final res = (builder as ScriptingCallable).callSync(
+        routeValue == null ? const [] : [routeValue],
+      );
+      if (res is ScriptingVNode) return res;
+      if (res != null && res is! bool) {
+        return ScriptingVNode(tag: 'Text', props: const {}, children: [res.toString()]);
+      }
+    }
+    return null;
+  }
+}
+
+/// Hosts `NavigationStack(path: ...)` and `NavigationDestination` value-based
+/// push/pop routing using [ScriptingNestedNavHost].
+class _ScriptingNavigationStackPathHost extends StatefulWidget {
+  const _ScriptingNavigationStackPathHost({
+    required this.node,
+    required this.engine,
+    required this.tier,
+    required this.destinations,
+    required this.rootTitle,
+    required this.rootBuilder,
+    required this.destinationBuilder,
+  });
+
+  final ScriptingVNode node;
+  final ScriptingEngine engine;
+  final GrassBagGlassTier tier;
+  final List<_ScriptingNavDestinationRule> destinations;
+  final String rootTitle;
+  final WidgetBuilder rootBuilder;
+  final Widget Function(BuildContext context, ScriptingVNode destNode) destinationBuilder;
+
+  @override
+  State<_ScriptingNavigationStackPathHost> createState() =>
+      _ScriptingNavigationStackPathHostState();
+}
+
+class _ScriptingNavigationStackPathHostState
+    extends State<_ScriptingNavigationStackPathHost> {
+  final List<({Object? value, String? title})> _localValueStack =
+      <({Object? value, String? title})>[];
+
+  ScriptingObservable? _extractPathObservable() {
+    final raw = widget.node.props['path'];
+    if (raw is Map && raw['__gb_observable__'] is ScriptingObservable) {
+      return raw['__gb_observable__'] as ScriptingObservable;
+    }
+    return null;
+  }
+
+  List<Object?> _extractDeclarativePath() {
+    final obs = _extractPathObservable();
+    final raw = obs != null ? obs.value : widget.node.props['path'];
+    if (raw is List) return List<Object?>.from(raw);
+    if (raw is Map) {
+      final inner = raw['items'] ?? raw['path'];
+      if (inner is List) return List<Object?>.from(inner);
+    }
+    if (raw != null && raw is! bool) return <Object?>[raw];
+    return const <Object?>[];
+  }
+
+  void _pushValue(Object? value, {String? fallbackTitle}) {
+    final obs = _extractPathObservable();
+    if (obs != null) {
+      final current = _extractDeclarativePath();
+      obs.setValue(<Object?>[...current, value]);
+      return;
+    }
+    final onPathChanged = widget.node.props['onPathChanged'] ?? widget.node.props['onChange'];
+    if (onPathChanged is ScriptingCallable && widget.node.props.containsKey('path')) {
+      final current = _extractDeclarativePath();
+      unawaited(widget.engine.invokeCallback(onPathChanged, [<Object?>[...current, value]]));
+      return;
+    }
+    setState(() {
+      _localValueStack.add((value: value, title: fallbackTitle));
+    });
+  }
+
+  bool _isRulePresented(_ScriptingNavDestinationRule rule) {
+    final raw = rule.isPresentedRaw;
+    if (raw == null) return false;
+    final unwrapped = (raw is Map && raw['__gb_observable__'] is ScriptingObservable)
+        ? (raw['__gb_observable__'] as ScriptingObservable).value
+        : raw;
+    return unwrapped == true;
+  }
+
+  void _dismissRule(_ScriptingNavDestinationRule rule) {
+    final raw = rule.isPresentedRaw;
+    if (raw is Map && raw['__gb_observable__'] is ScriptingObservable) {
+      (raw['__gb_observable__'] as ScriptingObservable).setValue(false);
+    }
+    if (rule.onDismiss is ScriptingCallable) {
+      unawaited(widget.engine.invokeCallback(rule.onDismiss!, [false]));
+    }
+  }
+
+  void _handlePop() {
+    // 1. Pop local link-pushed value if present.
+    if (_localValueStack.isNotEmpty) {
+      setState(() => _localValueStack.removeLast());
+      return;
+    }
+    // 2. Pop boolean-presented NavigationDestination if active.
+    for (final rule in widget.destinations.reversed) {
+      if (_isRulePresented(rule)) {
+        _dismissRule(rule);
+        return;
+      }
+    }
+    // 3. Pop declarative path item.
+    final current = _extractDeclarativePath();
+    if (current.isEmpty) return;
+    final next = current.sublist(0, current.length - 1);
+    final obs = _extractPathObservable();
+    if (obs != null) {
+      obs.setValue(next);
+      return;
+    }
+    final onPathChanged = widget.node.props['onPathChanged'] ?? widget.node.props['onChange'];
+    if (onPathChanged is ScriptingCallable) {
+      unawaited(widget.engine.invokeCallback(onPathChanged, [next]));
+    }
+  }
+
+  ScriptingVNode? _resolveDestinationNode(Object? routeValue) {
+    for (final rule in widget.destinations) {
+      if (rule.matchesValue(routeValue)) {
+        final node = rule.resolveNode(routeValue);
+        if (node != null) return node;
+      }
+    }
+    return null;
+  }
+
+  String _titleForNode(ScriptingVNode destNode, Object? routeValue, {String? fallback}) {
+    final navTitle = destNode.props['navigationTitle']?.toString().trim();
+    if (navTitle != null && navTitle.isNotEmpty) return navTitle;
+    if (fallback != null && fallback.trim().isNotEmpty) return fallback.trim();
+    if (routeValue is String && routeValue.trim().isNotEmpty) return routeValue.trim();
+    if (routeValue is Map && routeValue['title'] != null) {
+      return routeValue['title'].toString();
+    }
+    return '详情';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final entries = <ScriptingNavEntry>[];
+
+    // 1. Declarative `path` entries
+    final declarativePath = _extractDeclarativePath();
+    for (var i = 0; i < declarativePath.length; i++) {
+      final val = declarativePath[i];
+      final destNode = _resolveDestinationNode(val);
+      if (destNode != null) {
+        entries.add(
+          ScriptingNavEntry(
+            id: 'path-$i-${val.hashCode}',
+            title: _titleForNode(destNode, val),
+            builder: (ctx) => _ScriptingNavDestinationScope(
+              onPushValue: _pushValue,
+              child: widget.destinationBuilder(ctx, destNode),
+            ),
+          ),
+        );
+      }
+    }
+
+    // 2. Boolean-driven `NavigationDestination(isPresented: true)` entries
+    for (var i = 0; i < widget.destinations.length; i++) {
+      final rule = widget.destinations[i];
+      if (_isRulePresented(rule)) {
+        final destNode = rule.resolveNode(null);
+        if (destNode != null) {
+          entries.add(
+            ScriptingNavEntry(
+              id: 'presented-$i',
+              title: _titleForNode(destNode, null, fallback: rule.title),
+              builder: (ctx) => _ScriptingNavDestinationScope(
+                onPushValue: _pushValue,
+                child: widget.destinationBuilder(ctx, destNode),
+              ),
+            ),
+          );
+        }
+      }
+    }
+
+    // 3. Locally pushed `NavigationLink(value: ...)` entries
+    for (var i = 0; i < _localValueStack.length; i++) {
+      final item = _localValueStack[i];
+      final destNode = _resolveDestinationNode(item.value);
+      if (destNode != null) {
+        entries.add(
+          ScriptingNavEntry(
+            id: 'local-$i-${item.value.hashCode}',
+            title: _titleForNode(destNode, item.value, fallback: item.title),
+            builder: (ctx) => _ScriptingNavDestinationScope(
+              onPushValue: _pushValue,
+              child: widget.destinationBuilder(ctx, destNode),
+            ),
+          ),
+        );
+      }
+    }
+
+    return _ScriptingNavDestinationScope(
+      onPushValue: _pushValue,
+      child: ScriptingNestedNavHost(
+        rootTitle: widget.rootTitle,
+        tier: widget.tier,
+        onPop: _handlePop,
+        rootBuilder: widget.rootBuilder,
+        entries: entries,
+      ),
     );
   }
 }

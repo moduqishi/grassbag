@@ -20,13 +20,147 @@ const DEFAULT_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
 const DEFAULT_IDLE_RETRY_MS = 30_000;
 const MAX_TEXT_BYTES = 2 * 1024 * 1024;
 const MAX_TARBALL_BYTES = 32 * 1024 * 1024;
+const DEFAULT_MAX_REDIRECTS = 5;
 const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
 const HEX64_RE = /^[a-f0-9]{64}$/i;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const ALLOWED_GITHUB_ASSET_HOSTS = new Set([
   'github.com',
   'objects.githubusercontent.com',
   'release-assets.githubusercontent.com',
 ]);
+const ALLOWED_REDIRECT_HOSTS = new Set([
+  'github.com',
+  'api.github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+  'github-releases.githubusercontent.com',
+  'gh-proxy.com',
+]);
+
+function isBlockedIpv4Octets(a, b, c, d) {
+  if (
+    !Number.isInteger(a) || !Number.isInteger(b) || !Number.isInteger(c) || !Number.isInteger(d) ||
+    a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255
+  ) {
+    return false;
+  }
+  if (a === 0) return true; // 0.0.0.0/8 (unspecified)
+  if (a === 10) return true; // 10.0.0.0/8 (private)
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
+  if (a === 127) return true; // 127.0.0.0/8 (loopback)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / cloud metadata)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (private)
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 (private)
+  if (a >= 224) return true; // multicast / reserved / broadcast
+  return false;
+}
+
+function parseIpv6Hextets(rawAddr) {
+  let addr = rawAddr.toLowerCase();
+  if (addr.includes('.')) {
+    const lastColon = addr.lastIndexOf(':');
+    if (lastColon === -1) return null;
+    const v4Part = addr.slice(lastColon + 1);
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(v4Part);
+    if (!m) return null;
+    const octets = m.slice(1).map(Number);
+    if (octets.some((n) => n < 0 || n > 255)) return null;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const doubleColonParts = addr.split('::');
+  if (doubleColonParts.length > 2) return null;
+  let groups;
+  if (doubleColonParts.length === 2) {
+    const left = doubleColonParts[0] ? doubleColonParts[0].split(':') : [];
+    const right = doubleColonParts[1] ? doubleColonParts[1].split(':') : [];
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    groups = [...left, ...Array(missing).fill('0'), ...right];
+  } else {
+    groups = addr.split(':');
+    if (groups.length !== 8) return null;
+  }
+  const hextets = [];
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    hextets.push(parseInt(g, 16));
+  }
+  return hextets;
+}
+
+function isBlockedIpOrLocalHost(hostname) {
+  const normalized = String(hostname || '').trim().toLowerCase().replace(/\.+$/, '');
+  if (!normalized) return true;
+  if (normalized === 'localhost' || normalized.endsWith('.localhost')) return true;
+
+  const v4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(normalized);
+  if (v4Match) {
+    return isBlockedIpv4Octets(
+      Number(v4Match[1]),
+      Number(v4Match[2]),
+      Number(v4Match[3]),
+      Number(v4Match[4]),
+    );
+  }
+
+  const unbracketed = normalized.startsWith('[') && normalized.endsWith(']')
+    ? normalized.slice(1, -1)
+    : normalized;
+  if (unbracketed.includes(':')) {
+    const zoneStripped = unbracketed.split('%')[0];
+    const hextets = parseIpv6Hextets(zoneStripped);
+    if (!hextets) return true; // Malformed IPv6 literal -> fail closed
+    const [g0, g1, g2, g3, g4, g5, g6, g7] = hextets;
+    const allZeroPrefix6 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0;
+    if (allZeroPrefix6 && g6 === 0 && (g7 === 0 || g7 === 1)) return true; // :: or ::1
+    if ((g0 & 0xffc0) === 0xfe80) return true; // fe80::/10 (link-local)
+    if ((g0 & 0xfe00) === 0xfc00) return true; // fc00::/7 (ULA / private)
+    if ((g0 & 0xff00) === 0xff00) return true; // ff00::/8 (multicast)
+    // IPv4-mapped IPv6 (::ffff:0:0/96) or IPv4-compatible IPv6 (::/96)
+    const isIpv4Mapped = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff;
+    if (isIpv4Mapped || allZeroPrefix6) {
+      const a = (g6 >> 8) & 0xff;
+      const b = g6 & 0xff;
+      const c = (g7 >> 8) & 0xff;
+      const d = g7 & 0xff;
+      if (isBlockedIpv4Octets(a, b, c, d)) return true;
+    }
+  }
+  return false;
+}
+
+export function validateRedirectTargetUrl(rawLocation, baseUrl) {
+  const raw = String(rawLocation || '').trim();
+  if (!raw) {
+    return { ok: false, reason: 'missing redirect Location header' };
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw, baseUrl);
+  } catch {
+    return { ok: false, reason: 'malformed redirect URL' };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, reason: `non-HTTPS redirect protocol (${parsed.protocol})` };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, reason: 'redirect URL must not contain credentials' };
+  }
+  if (parsed.port && parsed.port !== '443') {
+    return { ok: false, reason: `non-default port in redirect URL (${parsed.port})` };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (isBlockedIpOrLocalHost(host)) {
+    return { ok: false, reason: `blocked loopback/private/link-local redirect host (${host})` };
+  }
+  if (!ALLOWED_REDIRECT_HOSTS.has(host)) {
+    return { ok: false, reason: `untrusted redirect host (${host})` };
+  }
+  return { ok: true, url: parsed.href };
+}
 
 export function validateReleaseAssetUrl(rawUrl, expectedRepo = DEFAULT_GITHUB_REPO) {
   const raw = String(rawUrl || '').trim();
@@ -353,8 +487,31 @@ export function createPluginAutoUpdater({
     try { Promise.resolve(s?.cancel?.(reason)).catch(() => {}); } catch (e) { ignoreCleanupError(e); }
   };
 
-  const fetchWithTimeout = async (url, { timeoutMs = textTimeoutMs, headers = {}, maxBytes = textMaxBytes, requireNonEmpty = false } = {}) => {
+  const cancelStreamAndWait = async (s, reason) => {
+    if (!s || typeof s.cancel !== 'function') return;
+    try {
+      await Promise.race([
+        Promise.resolve(s.cancel(reason)),
+        new Promise((r) => setTimeout(r, 50).unref?.()),
+      ]);
+    } catch (e) {
+      ignoreCleanupError(e);
+    }
+  };
+
+  const getHeaderValue = (respHeaders, name) => {
+    if (!respHeaders) return null;
+    if (typeof respHeaders.get === 'function') return respHeaders.get(name);
+    const lower = name.toLowerCase();
+    for (const [k, v] of Object.entries(respHeaders)) {
+      if (k.toLowerCase() === lower) return v;
+    }
+    return null;
+  };
+
+  const fetchWithTimeout = async (url, { timeoutMs = textTimeoutMs, headers = {}, maxBytes = textMaxBytes, requireNonEmpty = false, maxRedirects = DEFAULT_MAX_REDIRECTS } = {}) => {
     if (typeof fetchImpl !== 'function') throw new Error('fetch implementation unavailable');
+    const redirectLimit = Number.isInteger(maxRedirects) && maxRedirects >= 0 ? maxRedirects : DEFAULT_MAX_REDIRECTS;
     const controller = new AbortController();
     const timeoutErr = Object.assign(new Error(`request timed out after ${timeoutMs}ms: ${url}`), { name: 'AbortError' });
     let activeReader = null;
@@ -371,18 +528,41 @@ export function createPluginAutoUpdater({
     const timer = setTimeout(() => { timedOut = true; abortNow(timeoutErr); }, timeoutMs);
     timer.unref?.();
     try {
-      const fp = Promise.resolve().then(() => fetchImpl(url, {
-        method: 'GET',
-        headers: { 'user-agent': `GrassBag-Gbridge/${bridgeVersion}`, ...headers },
-        signal: controller.signal,
-      }));
-      fp.then((r) => { if (controller.signal.aborted) cancelStream(r?.body, controller.signal.reason); }, () => {});
-      const resp = await race(fp);
-      if (!resp?.ok) { cancelStream(resp?.body); throw new Error(`HTTP ${resp?.status ?? 'unknown'} from ${url}`); }
+      let currentUrl = String(url);
+      let resp = null;
+      for (let redirectCount = 0; ; redirectCount += 1) {
+        if (timedOut || controller.signal.aborted) {
+          throw timedOut ? timeoutErr : (controller.signal.reason || new Error('aborted'));
+        }
+        const fp = Promise.resolve().then(() => fetchImpl(currentUrl, {
+          method: 'GET',
+          headers: { 'user-agent': `GrassBag-Gbridge/${bridgeVersion}`, ...headers },
+          redirect: 'manual',
+          signal: controller.signal,
+        }));
+        fp.then((r) => { if (controller.signal.aborted) cancelStream(r?.body, controller.signal.reason); }, () => {});
+        resp = await race(fp);
 
-      const rawCl = typeof resp.headers?.get === 'function'
-        ? resp.headers.get('content-length')
-        : (resp.headers?.['content-length'] ?? resp.headers?.['Content-Length']);
+        const status = Number(resp?.status);
+        if (REDIRECT_STATUSES.has(status)) {
+          await cancelStreamAndWait(resp?.body);
+          if (redirectCount >= redirectLimit) {
+            throw new Error(`too many redirects (max ${redirectLimit}) from ${url}`);
+          }
+          const location = getHeaderValue(resp?.headers, 'location');
+          const check = validateRedirectTargetUrl(location, currentUrl);
+          if (!check.ok) {
+            throw new Error(`blocked redirect from ${currentUrl}: ${check.reason}`);
+          }
+          currentUrl = check.url;
+          continue;
+        }
+        break;
+      }
+
+      if (!resp?.ok) { cancelStream(resp?.body); throw new Error(`HTTP ${resp?.status ?? 'unknown'} from ${currentUrl}`); }
+
+      const rawCl = getHeaderValue(resp.headers, 'content-length');
       const cl = rawCl != null && String(rawCl).trim() !== '' ? Number(rawCl) : NaN;
       if (Number.isFinite(cl) && cl > maxBytes) {
         const err = new Error(`response Content-Length (${cl} bytes) exceeds limit (${maxBytes} bytes)`);

@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, wr
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { createPluginAutoUpdater, validateReleaseAssetUrl } from '../lib/plugin-auto-update.js';
+import { createPluginAutoUpdater, validateRedirectTargetUrl, validateReleaseAssetUrl } from '../lib/plugin-auto-update.js';
 
 function createDesktopFixtures({ prevTgzPath = '' } = {}) {
   const pmOps = [];
@@ -681,6 +681,254 @@ test('plugin-auto-update: downloadAndVerifyBridgeTarball cleans up .tmp.* file w
       assert.deepEqual(leftoverTmpFiles, [], 'must clean up .tmp.* file when renameSync fails');
     } finally {
       updater.dispose();
+    }
+  } finally {
+    rmSync(dshHome, { recursive: true, force: true });
+  }
+});
+
+test('plugin-auto-update: validateRedirectTargetUrl enforces HTTPS, no credentials/non-default port, blocks loopback/private/link-local/IPv6-mapped IPs, and allows trusted hosts', () => {
+  const base = 'https://github.com/moduqishi/grassbag/releases/download/v1.9.1/dsh-gbridge.tgz';
+
+  const allowedCases = [
+    ['https://objects.githubusercontent.com/github-production-release-asset-2e65be/1234/dsh-gbridge.tgz', base],
+    ['https://release-assets.githubusercontent.com/github-production-release-asset/1234/dsh-gbridge.tgz', base],
+    ['https://github-releases.githubusercontent.com/1234/dsh-gbridge.tgz', base],
+    ['https://github.com/moduqishi/grassbag/releases/download/v1.9.2/dsh-gbridge.tgz', base],
+    ['https://api.github.com/repos/moduqishi/grassbag/releases/latest', base],
+    ['https://gh-proxy.com/https://github.com/moduqishi/grassbag/releases/download/v1.9.1/dsh-gbridge.tgz', base],
+    ['https://objects.githubusercontent.com:443/github-production-release-asset/1234/dsh-gbridge.tgz', base],
+    ['/github-production-release-asset/999/dsh-gbridge.tgz', 'https://objects.githubusercontent.com/old'],
+  ];
+  for (const [loc, cur] of allowedCases) {
+    const res = validateRedirectTargetUrl(loc, cur);
+    assert.equal(res.ok, true, `expected redirect to be allowed: ${loc} (reason: ${res.reason})`);
+  }
+
+  const rejectedCases = [
+    ['', base, /missing redirect Location/i],
+    [null, base, /missing redirect Location/i],
+    ['http://objects.githubusercontent.com/asset', base, /non-HTTPS/i],
+    ['http://github.com/moduqishi/grassbag/releases/download/v1.9.1/dsh-gbridge.tgz', base, /non-HTTPS/i],
+    ['file:///etc/passwd', base, /non-HTTPS/i],
+    ['https://user:pass@objects.githubusercontent.com/asset', base, /credentials/i],
+    ['https://token@github.com/asset', base, /credentials/i],
+    ['https://objects.githubusercontent.com:8443/asset', base, /non-default port/i],
+    ['https://github.com:80/asset', base, /non-default port/i],
+    ['https://localhost/secret', base, /loopback|private|link-local/i],
+    ['https://sub.localhost/secret', base, /loopback|private|link-local/i],
+    ['https://localhost./secret', base, /loopback|private|link-local/i],
+    ['https://127.0.0.1/secret', base, /loopback|private|link-local/i],
+    ['https://127.255.0.1/secret', base, /loopback|private|link-local/i],
+    ['https://169.254.169.254/latest/meta-data/', base, /loopback|private|link-local/i],
+    ['https://0.0.0.0/secret', base, /loopback|private|link-local/i],
+    ['https://10.0.0.1/internal', base, /loopback|private|link-local/i],
+    ['https://172.16.0.1/internal', base, /loopback|private|link-local/i],
+    ['https://172.31.255.254/internal', base, /loopback|private|link-local/i],
+    ['https://192.168.1.1/internal', base, /loopback|private|link-local/i],
+    ['https://[::]/secret', base, /loopback|private|link-local/i],
+    ['https://[::1]/secret', base, /loopback|private|link-local/i],
+    ['https://[fe80::1]/secret', base, /loopback|private|link-local/i],
+    ['https://[fc00::1]/secret', base, /loopback|private|link-local/i],
+    ['https://[fd12:3456::1]/secret', base, /loopback|private|link-local/i],
+    ['https://[::ffff:127.0.0.1]/secret', base, /loopback|private|link-local/i],
+    ['https://[::ffff:169.254.169.254]/latest/meta-data/', base, /loopback|private|link-local/i],
+    ['https://[::ffff:10.0.0.1]/internal', base, /loopback|private|link-local/i],
+    ['https://[::ffff:172.16.0.1]/internal', base, /loopback|private|link-local/i],
+    ['https://[::ffff:192.168.1.1]/internal', base, /loopback|private|link-local/i],
+    ['https://[::ffff:0.0.0.0]/internal', base, /loopback|private|link-local/i],
+    ['https://evil.example/dsh-gbridge.tgz', base, /untrusted redirect host/i],
+    ['//evil.example/dsh-gbridge.tgz', base, /untrusted redirect host/i],
+    ['https://raw.githubusercontent.com/attacker/evil/main/dsh-gbridge.tgz', base, /untrusted redirect host/i],
+  ];
+  for (const [loc, cur, pattern] of rejectedCases) {
+    const res = validateRedirectTargetUrl(loc, cur);
+    assert.equal(res.ok, false, `expected redirect to be rejected: ${loc}`);
+    assert.match(String(res.reason || ''), pattern, `unexpected reason for ${loc}: ${res.reason}`);
+  }
+});
+
+test('plugin-auto-update: fetchWithTimeout uses redirect manual, cancels redirect streams, blocks SSRF/downgrade/loop, and falls back on malicious mirror redirect', async () => {
+  const dshHome = mkdtempSync(join(tmpdir(), 'gb-autoupdate-redirect-'));
+  try {
+    const validTgz = gzipSync(Buffer.from('gbridge-0.2.12-redirect-verified', 'utf8'));
+    const validSha = createHash('sha256').update(validTgz).digest('hex');
+    const releasePayload = makeReleasePayload({ version: '0.2.12', sha256: validSha });
+
+    const makeRedirectResponse = (location, onCancel) => {
+      const body = new ReadableStream({
+        start() {},
+        cancel() {
+          onCancel?.();
+        },
+      });
+      return new Response(body, {
+        status: 302,
+        headers: { location },
+      });
+    };
+
+    // 1. Block malicious 302 targets (HTTP downgrade, loopback, metadata, credentials, private IP, IPv4-mapped IPv6)
+    const maliciousTargets = [
+      { label: 'http downgrade', location: 'http://objects.githubusercontent.com/releases/latest', pattern: /non-HTTPS/i },
+      { label: 'loopback 127.0.0.1', location: 'https://127.0.0.1/latest', pattern: /loopback|private|link-local/i },
+      { label: 'cloud metadata 169.254.169.254', location: 'https://169.254.169.254/latest/meta-data/', pattern: /loopback|private|link-local/i },
+      { label: 'credentials in URL', location: 'https://user:pass@objects.githubusercontent.com/latest', pattern: /credentials/i },
+      { label: 'private IP 10.0.0.1', location: 'https://10.0.0.1/internal', pattern: /loopback|private|link-local/i },
+      { label: 'private IP 192.168.1.1', location: 'https://192.168.1.1/internal', pattern: /loopback|private|link-local/i },
+      { label: 'IPv4-mapped IPv6 loopback', location: 'https://[::ffff:127.0.0.1]/secret', pattern: /loopback|private|link-local/i },
+    ];
+
+    for (const tc of maliciousTargets) {
+      const seenUrls = [];
+      const seenRedirectModes = [];
+      let redirectBodyCanceled = false;
+      const mockFetch = async (url, init = {}) => {
+        seenUrls.push(String(url));
+        seenRedirectModes.push(init.redirect);
+        if (String(url) === 'https://gh-proxy.com/https://api.github.com/repos/moduqishi/grassbag/releases/latest') {
+          return makeRedirectResponse(tc.location, () => {
+            redirectBodyCanceled = true;
+          });
+        }
+        throw new Error(`unexpected fetch to blocked target: ${url}`);
+      };
+
+      const { ctx, hub } = createDesktopFixtures();
+      const updater = createPluginAutoUpdater({
+        ctx,
+        hub,
+        bridgeVersion: '0.2.11',
+        dshHome,
+        releaseApiUrls: ['https://gh-proxy.com/https://api.github.com/repos/moduqishi/grassbag/releases/latest'],
+        fetchImpl: mockFetch,
+        enableTimers: false,
+      });
+      try {
+        const st = await updater.checkForUpdates();
+        assert.equal(st.phase, 'error', `${tc.label}: must fail`);
+        assert.match(String(st.lastError || ''), tc.pattern, `${tc.label}: unexpected error ${st.lastError}`);
+        assert.deepEqual(seenRedirectModes, ['manual'], `${tc.label}: must pass redirect: 'manual'`);
+        assert.equal(seenUrls.length, 1, `${tc.label}: must never follow blocked redirect target`);
+        assert.equal(redirectBodyCanceled, true, `${tc.label}: must cancel redirect response body stream`);
+      } finally {
+        updater.dispose();
+      }
+    }
+
+    // 2. Reject redirect chains exceeding maxRedirects (5 hops)
+    {
+      let hops = 0;
+      let canceledStreams = 0;
+      const mockFetch = async (url, init = {}) => {
+        assert.equal(init.redirect, 'manual');
+        hops += 1;
+        return makeRedirectResponse(
+          `https://objects.githubusercontent.com/hop-${hops}`,
+          () => { canceledStreams += 1; },
+        );
+      };
+
+      const { ctx, hub } = createDesktopFixtures();
+      const updater = createPluginAutoUpdater({
+        ctx,
+        hub,
+        bridgeVersion: '0.2.11',
+        dshHome,
+        releaseApiUrls: ['https://api.github.com/repos/moduqishi/grassbag/releases/latest'],
+        fetchImpl: mockFetch,
+        enableTimers: false,
+      });
+      try {
+        const st = await updater.checkForUpdates();
+        assert.equal(st.phase, 'error');
+        assert.match(String(st.lastError || ''), /too many redirects/i);
+        // Initial request + 5 followed hops = 6 total requests, then 6th 302 hits maxRedirects=5
+        assert.equal(hops, 6, `expected exactly 6 requests (initial + 5 redirects), got ${hops}`);
+        assert.equal(canceledStreams, 6, 'all redirect response streams must be canceled');
+      } finally {
+        updater.dispose();
+      }
+    }
+
+    // 3. Legitimate HTTPS redirects succeed AND malicious mirror 302 falls back to direct GitHub candidate
+    {
+      const fetchedUrls = [];
+      const seenRedirectModes = [];
+      let mirrorCanceled = false;
+      let githubRedirectCanceled = false;
+
+      const mockFetch = async (url, init = {}) => {
+        const u = String(url);
+        fetchedUrls.push(u);
+        seenRedirectModes.push(init.redirect);
+
+        // Release API: gh-proxy redirects maliciously to 169.254.169.254 -> blocked -> falls back to direct api.github.com
+        if (u === 'https://gh-proxy.com/https://api.github.com/repos/moduqishi/grassbag/releases/latest') {
+          return makeRedirectResponse('http://169.254.169.254/latest/meta-data/', () => {
+            mirrorCanceled = true;
+          });
+        }
+        if (u === 'https://api.github.com/repos/moduqishi/grassbag/releases/latest') {
+          return new Response(JSON.stringify(releasePayload), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+
+        // SHA256SUMS.txt: direct GitHub 302 -> release-assets.githubusercontent.com
+        if (u === 'https://github.com/moduqishi/grassbag/releases/download/v1.9.1/SHA256SUMS.txt') {
+          return makeRedirectResponse('https://release-assets.githubusercontent.com/github-production-release-asset/100/SHA256SUMS.txt');
+        }
+        if (u === 'https://release-assets.githubusercontent.com/github-production-release-asset/100/SHA256SUMS.txt') {
+          return new Response(`${validSha}  dsh-gbridge.tgz\n`, { status: 200 });
+        }
+
+        // Tarball: gh-proxy maliciously 302 -> 127.0.0.1 -> blocked -> falls back to direct github.com -> 302 -> objects.githubusercontent.com
+        if (u === 'https://gh-proxy.com/https://github.com/moduqishi/grassbag/releases/download/v1.9.1/dsh-gbridge.tgz') {
+          return makeRedirectResponse('https://127.0.0.1/dsh-gbridge.tgz');
+        }
+        if (u === 'https://github.com/moduqishi/grassbag/releases/download/v1.9.1/dsh-gbridge.tgz') {
+          return makeRedirectResponse(
+            'https://objects.githubusercontent.com/github-production-release-asset-2e65be/200/dsh-gbridge.tgz?sig=ok',
+            () => { githubRedirectCanceled = true; },
+          );
+        }
+        if (u === 'https://objects.githubusercontent.com/github-production-release-asset-2e65be/200/dsh-gbridge.tgz?sig=ok') {
+          return new Response(validTgz, { status: 200 });
+        }
+
+        throw new Error(`unexpected URL fetched: ${u}`);
+      };
+
+      const { ctx, hub } = createDesktopFixtures();
+      const updater = createPluginAutoUpdater({
+        ctx,
+        hub,
+        bridgeVersion: '0.2.11',
+        dshHome,
+        fetchImpl: mockFetch,
+        enableTimers: false,
+      });
+      try {
+        const checkRes = await updater.checkForUpdates();
+        assert.equal(checkRes.phase, 'idle');
+        assert.equal(checkRes.bridgeUpdate.updateAvailable, true);
+        assert.equal(mirrorCanceled, true, 'blocked mirror redirect body must be canceled');
+
+        const applyRes = await updater.applyUpdates({ target: 'bridge' });
+        assert.equal(applyRes.ok, true);
+        assert.equal(applyRes.bridge.ok, true);
+        assert.equal(githubRedirectCanceled, true, 'followed GitHub redirect body must be canceled');
+        assert.ok(seenRedirectModes.every((m) => m === 'manual'), 'every fetch must set redirect: manual');
+        assert.equal(
+          fetchedUrls.some((u) => u.includes('169.254.169.254') || u.includes('127.0.0.1')),
+          false,
+          'must never fetch blocked SSRF redirect targets',
+        );
+      } finally {
+        updater.dispose();
+      }
     }
   } finally {
     rmSync(dshHome, { recursive: true, force: true });

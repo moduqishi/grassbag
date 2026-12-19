@@ -10,6 +10,7 @@ export const MODELS_DEV_MEMORY_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
 export const MODELS_DEV_DISK_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000; // 14 days offline fallback
 export const MODELS_DEV_FAILURE_BACKOFF_MS = 2 * 60 * 1000; // 2 min offline negative-cache backoff
 export const MODELS_DEV_CACHE_FILENAME = '.gbridge-models-dev-cache-v1.json';
+export const MODELS_DEV_MAX_RESPONSE_BYTES = 16 * 1024 * 1024; // 16 MiB
 
 /**
  * Every thinking level accepted by `@deepseek-ai/dsh-llm-pi-ai` (`THINKING_LEVELS`).
@@ -1442,7 +1443,81 @@ const catalogState = {
   inflight: null,
   inflightController: null,
   customFetcher: null,
+  requestSeq: 0,
 };
+
+function getResponseHeader(res, name) {
+  const headers = res?.headers;
+  if (!headers) return null;
+  if (typeof headers.get === 'function') {
+    return headers.get(name);
+  }
+  if (typeof headers === 'object') {
+    const target = name.toLowerCase();
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === target) {
+        return Array.isArray(v) ? v.join(', ') : (v == null ? null : String(v));
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Read a JSON fetch response with Content-Type validation and a streaming byte-size ceiling.
+ * Preserves backward compatibility for mock fetchers that omit `headers` or only provide `res.json()`.
+ */
+export async function readBoundedJsonResponse(res, { maxBytes = MODELS_DEV_MAX_RESPONSE_BYTES } = {}) {
+  const rawContentType = getResponseHeader(res, 'content-type');
+  if (typeof rawContentType === 'string' && rawContentType.trim()) {
+    const mediaType = rawContentType.split(';', 1)[0].trim().toLowerCase();
+    const isJson = mediaType === 'application/json' || (mediaType.includes('/') && mediaType.endsWith('+json'));
+    if (!isJson) {
+      try { await res.body?.cancel?.(); } catch (err) { ignoreCleanupError(err); }
+      throw new Error(`models.dev unexpected Content-Type: ${mediaType || rawContentType.trim()}`);
+    }
+  }
+
+  const rawContentLength = getResponseHeader(res, 'content-length');
+  if (typeof rawContentLength === 'string' && rawContentLength.trim()) {
+    const declaredBytes = Number(rawContentLength.trim());
+    if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+      try { await res.body?.cancel?.(); } catch (err) { ignoreCleanupError(err); }
+      throw new Error(`models.dev response exceeds maximum size of ${maxBytes} bytes`);
+    }
+  }
+
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value == null) continue;
+        const chunk = value instanceof Uint8Array
+          ? value
+          : (typeof value === 'string' ? Buffer.from(value, 'utf8') : new Uint8Array(value));
+        totalBytes += chunk.byteLength;
+        if (totalBytes > maxBytes) {
+          try { await reader.cancel(); } catch (err) { ignoreCleanupError(err); }
+          throw new Error(`models.dev response exceeds maximum size of ${maxBytes} bytes`);
+        }
+        chunks.push(chunk);
+      }
+    } finally {
+      try { reader.releaseLock?.(); } catch (err) { ignoreCleanupError(err); }
+    }
+    const text = Buffer.concat(chunks, totalBytes).toString('utf8');
+    return JSON.parse(text);
+  }
+
+  if (typeof res.json === 'function') {
+    return await res.json();
+  }
+  throw new Error('models.dev response has no readable body or json() method');
+}
 
 function resolveCacheFilePath(dshHome) {
   const home = dshHome || process.env.DSH_HOME || join(homedir(), '.dsh');
@@ -1489,6 +1564,7 @@ export function seedModelsDevCatalogForTest(rawPayloadOrSpecs, { fetcher = undef
     catalogState.customFetcher = fetcher;
   }
   if (rawPayloadOrSpecs === null) {
+    catalogState.requestSeq += 1;
     catalogState.indexed = null;
     catalogState.loadedAt = 0;
     catalogState.lastFailureAt = 0;
@@ -1499,6 +1575,9 @@ export function seedModelsDevCatalogForTest(rawPayloadOrSpecs, { fetcher = undef
   }
   const specs = parseModelsDevCatalog(rawPayloadOrSpecs);
   const indexed = buildIndexedCatalog(specs, { source: 'test-seed', updatedAt: Date.now() });
+  catalogState.requestSeq += 1;
+  try { catalogState.inflightController?.abort?.(); } catch (err) { ignoreCleanupError(err); }
+  catalogState.inflightController = null;
   catalogState.indexed = indexed;
   catalogState.loadedAt = Date.now();
   catalogState.lastFailureAt = 0;
@@ -1507,6 +1586,7 @@ export function seedModelsDevCatalogForTest(rawPayloadOrSpecs, { fetcher = undef
 }
 
 export function resetModelsDevCatalogForTest() {
+  catalogState.requestSeq += 1;
   catalogState.indexed = null;
   catalogState.loadedAt = 0;
   catalogState.lastFailureAt = 0;
@@ -1569,6 +1649,7 @@ export async function ensureModelsDevCatalog({
   }
 
   if (!catalogState.inflight || forceRefresh) {
+    const reqToken = ++catalogState.requestSeq;
     if (forceRefresh && catalogState.inflightController) {
       try { catalogState.inflightController.abort(); } catch (err) { ignoreCleanupError(err); }
     }
@@ -1584,27 +1665,33 @@ export async function ensureModelsDevCatalog({
           signal: controller.signal,
         });
         if (!res || !res.ok) {
+          try { await res?.body?.cancel?.(); } catch (err) { ignoreCleanupError(err); }
           throw new Error(`models.dev HTTP ${res ? res.status : 'ERR'}`);
         }
-        const decoded = await res.json();
+        const decoded = await readBoundedJsonResponse(res);
         const specs = parseModelsDevCatalog(decoded);
         if (specs.length === 0) {
           throw new Error('models.dev returned 0 valid specs');
         }
         const fresh = buildIndexedCatalog(specs, { source: 'models.dev', updatedAt: Date.now() });
+        if (reqToken !== catalogState.requestSeq) {
+          return catalogState.indexed || fresh;
+        }
         catalogState.indexed = fresh;
         catalogState.loadedAt = Date.now();
         catalogState.lastFailureAt = 0;
         await persistDiskCacheAsync(cacheFile, specs);
         return fresh;
       } catch (err) {
-        catalogState.lastFailureAt = Date.now();
+        if (reqToken === catalogState.requestSeq) {
+          catalogState.lastFailureAt = Date.now();
+        }
         logSuppressed(logger, 'models-dev', err, { level: 'debug', detail: 'models.dev fetch fallback' });
         const fallback =
           catalogState.indexed ||
           tryLoadDiskCache(cacheFile, { allowStale: true }) ||
           FALLBACK_INDEXED_CATALOG;
-        if (!catalogState.indexed && fallback !== FALLBACK_INDEXED_CATALOG) {
+        if (reqToken === catalogState.requestSeq && !catalogState.indexed && fallback !== FALLBACK_INDEXED_CATALOG) {
           catalogState.indexed = fallback;
           catalogState.loadedAt = Date.now();
         }

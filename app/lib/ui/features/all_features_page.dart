@@ -460,8 +460,16 @@ class AllFeaturesPage extends ConsumerWidget {
       }
     }
 
-    return GrassBagGlassPage(
-      child: Scaffold(
+    final ambientTier = resolveAmbientGlassTier(context);
+    final effectiveTier = resolveEffectiveGlassTier(context, state.glassTier);
+    final resolvedGlassTier = effectiveTier.index > ambientTier.index
+        ? effectiveTier
+        : ambientTier;
+
+    return GrassBagGlassTierScope(
+      tier: resolvedGlassTier,
+      child: GrassBagGlassPage(
+        child: Scaffold(
         backgroundColor: Colors.transparent,
         body: GrassBagScrollProgressHost(
           builder: (context, scrollProgress) => Stack(
@@ -519,6 +527,7 @@ class AllFeaturesPage extends ConsumerWidget {
             ],
           ),
         ),
+      ),
       ),
     );
   }
@@ -726,7 +735,8 @@ class _FeatureFullWidthTile extends StatelessWidget {
 
 /// Calm, airy Apple Control-Center / iOS 27 translucent Liquid Glass surface.
 /// Uses native [GrassBagFresnelGlassSurface] (`elevated: false`,
-/// `paintTopSheen: false`) with uniform translucency and zero diagonal glossy
+/// `paintTopSheen: false`) with three-tier translucency (`liquid` / `frosted` /
+/// `solid`), high-contrast outline restoration, and zero diagonal glossy
 /// gradients, heavy drop shadows, or nested inner glass layers.
 class _FeatureNeutralGlassCard extends StatelessWidget {
   const _FeatureNeutralGlassCard({
@@ -744,13 +754,16 @@ class _FeatureNeutralGlassCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final isSolid = resolveAmbientGlassTier(context) == GrassBagGlassTier.solid;
-    final highContrast = MediaQuery.highContrastOf(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
     final fill = isSolid
         ? t.cardSolid
         : (t.isDark
-            ? Color.lerp(t.cardSolid, Colors.white, 0.06)!.withValues(alpha: 0.52)
-            : Colors.white.withValues(alpha: 0.74));
+            ? Color.lerp(t.cardSolid, Colors.white, isLiquid ? 0.06 : 0.05)!
+                .withValues(alpha: isLiquid ? 0.48 : 0.68)
+            : Colors.white.withValues(alpha: isLiquid ? 0.68 : 0.84));
 
     if (highContrast) {
       return DecoratedBox(
@@ -777,8 +790,9 @@ class _FeatureNeutralGlassCard extends StatelessWidget {
   }
 }
 
-/// Flat-translucent status pill inside feature cards with uniform `0.5px`
-/// micro-border — eliminates secondary nested glass surfaces inside cards.
+/// Flat-translucent status pill inside feature cards — borderless in
+/// `liquid` / `frosted` tiers (eliminating nested hard rings inside cards) and
+/// restoring crisp outlines in `solid` and `highContrast` modes.
 class _FeatureStatusPill extends StatelessWidget {
   const _FeatureStatusPill({
     required this.label,
@@ -793,24 +807,41 @@ class _FeatureStatusPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
     final isNeutral = accent == null || accent == t.text3;
     final fg = isNeutral
-        ? t.text3
+        ? (highContrast ? t.text2 : t.text3)
         : (t.isDark ? Color.lerp(accent!, Colors.white, 0.22)! : accent!);
+    final tintSource = background ?? accent;
     final bg = isNeutral
-        ? (t.isDark ? Colors.white.withValues(alpha: 0.065) : const Color(0x0D0E1E32))
-        : (background ?? accent!.withValues(alpha: t.isDark ? 0.16 : 0.10));
-    final rim = isNeutral
-        ? (t.isDark ? Colors.white.withValues(alpha: 0.10) : const Color(0x140E1E32))
-        : accent!.withValues(alpha: t.isDark ? 0.28 : 0.18);
+        ? (t.isDark
+            ? Colors.white.withValues(alpha: isSolid ? 0.14 : (isLiquid ? 0.065 : 0.10))
+            : const Color(0xFF0E1E32)
+                .withValues(alpha: isSolid ? 0.10 : (isLiquid ? 0.05 : 0.075)))
+        : tintSource!.withValues(
+            alpha: t.isDark
+                ? (isSolid ? 0.26 : (isLiquid ? 0.15 : 0.205))
+                : (isSolid ? 0.18 : (isLiquid ? 0.095 : 0.135)),
+          );
+    final side = highContrast
+        ? BorderSide(color: t.sepStrong, width: 1.0)
+        : (isSolid
+            ? BorderSide(
+                color: isNeutral
+                    ? t.sep
+                    : accent!.withValues(alpha: t.isDark ? 0.34 : 0.24),
+                width: 0.65,
+              )
+            : BorderSide.none);
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
       decoration: ShapeDecoration(
         color: bg,
-        shape: StadiumBorder(
-          side: BorderSide(color: rim, width: 0.5),
-        ),
+        shape: StadiumBorder(side: side),
       ),
       child: Text(
         label,

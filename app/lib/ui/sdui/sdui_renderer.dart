@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 import '../../services/native_bridge.dart';
 import '../../theme/grassbag_glass.dart';
@@ -477,13 +478,43 @@ class SduiNodeRenderer extends StatelessWidget {
     );
   }
 
+  static GrassBagGlassTier _resolveTier(
+    BuildContext context,
+    GrassBagGlassTier requested,
+  ) =>
+      GrassBagGlassTierScope.maybeOf(context) != null
+          ? resolveAmbientGlassTier(context)
+          : resolveEffectiveGlassTier(context, requested);
+
+  static ({Color color, double thickness}) _dividerStyle(
+    BuildContext context,
+    GrassBagGlassTier requested,
+  ) {
+    final t = GrassBagTokens.of(context);
+    final ambientTier = _resolveTier(context, requested);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+    if (highContrast) {
+      return (color: t.sepStrong, thickness: 1.0);
+    }
+    if (isSolid) {
+      return (color: t.sep, thickness: 0.65);
+    }
+    return (
+      color: t.sep.withValues(alpha: t.sep.a * (isLiquid ? 0.64 : 0.84)),
+      thickness: 0.5,
+    );
+  }
+
   Widget _buildMetric(BuildContext context, Map<String, dynamic> target) {
     final t = GrassBagTokens.of(context);
     final label = target['label']?.toString() ?? '';
     final value = target['value']?.toString() ?? '-';
     final delta = target['delta']?.toString();
     final color = _toneColor(t, target['tone']?.toString());
-    return GrassBagCard(
+    return _SduiGlassCard(
+      tier: tier,
       borderRadius: 18,
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
       child: Column(
@@ -508,6 +539,7 @@ class SduiNodeRenderer extends StatelessWidget {
 
   Widget _buildKvList(BuildContext context, Map<String, dynamic> target) {
     final t = GrassBagTokens.of(context);
+    final divider = _dividerStyle(context, tier);
     final raw = _mapList(target['items']);
     final truncatedCount = target['_sduiTruncatedCount'] is int
         ? target['_sduiTruncatedCount'] as int
@@ -516,7 +548,7 @@ class SduiNodeRenderer extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       children: [
         for (var i = 0; i < raw.length; i++) ...[
-          if (i > 0) Divider(height: 14, thickness: 0.5, color: t.sep),
+          if (i > 0) Divider(height: 14, thickness: divider.thickness, color: divider.color),
           Row(
             children: [
               Expanded(
@@ -612,14 +644,32 @@ class SduiNodeRenderer extends StatelessWidget {
 
   Widget _buildBadge(BuildContext context, Map<String, dynamic> target) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = _resolveTier(context, tier);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
     final tone = _toneColor(t, target['tone']?.toString());
+    final fill = tone.withValues(
+      alpha: t.isDark
+          ? (isSolid ? 0.28 : (isLiquid ? 0.16 : 0.22))
+          : (isSolid ? 0.19 : (isLiquid ? 0.10 : 0.145)),
+    );
+    final side = highContrast
+        ? BorderSide(color: t.sepStrong, width: 1.0)
+        : (isSolid
+            ? BorderSide(
+                color: tone.withValues(alpha: t.isDark ? 0.34 : 0.24),
+                width: 0.65,
+              )
+            : BorderSide.none);
     return Align(
       alignment: Alignment.centerLeft,
-      child: GrassBagFresnelGlassSurface(
-        isPill: true,
-        innerWell: true,
-        tintColor: tone.withValues(alpha: t.isDark ? 0.22 : 0.12),
+      child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        decoration: ShapeDecoration(
+          color: fill,
+          shape: StadiumBorder(side: side),
+        ),
         child: Text(
           target['label']?.toString() ?? '',
           style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: tone),
@@ -630,6 +680,7 @@ class SduiNodeRenderer extends StatelessWidget {
 
   Widget _buildTable(BuildContext context, Map<String, dynamic> target) {
     final t = GrassBagTokens.of(context);
+    final divider = _dividerStyle(context, tier);
     final rawCols = target['columns'];
     final cols = rawCols is List
         ? rawCols.take(kSduiMaxTableColumns).map((e) => e?.toString() ?? '').toList()
@@ -679,7 +730,7 @@ class SduiNodeRenderer extends StatelessWidget {
             ),
           ),
         for (final row in rows) ...[
-          Divider(height: 1, thickness: 0.5, color: t.sep),
+          Divider(height: 1, thickness: divider.thickness, color: divider.color),
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 8),
             child: Row(
@@ -792,7 +843,10 @@ class SduiNodeRenderer extends StatelessWidget {
               seriesList: [for (final s in parsedSeries) s.points],
               palette: palette,
               labelColor: t.text3,
-              gridColor: t.sep,
+              gridColor: _dividerStyle(context, tier).color,
+              gridStrokeWidth: _dividerStyle(context, tier).thickness,
+              fontFamily: DefaultTextStyle.of(context).style.fontFamily,
+              fontFamilyFallback: DefaultTextStyle.of(context).style.fontFamilyFallback,
             ),
             child: const SizedBox.expand(),
           ),
@@ -829,6 +883,11 @@ class SduiNodeRenderer extends StatelessWidget {
 
   Widget _buildCodeDiff(BuildContext context, Map<String, dynamic> target) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = _resolveTier(context, tier);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+    final isNested = _SduiCardScope.isInside(context);
     final path = target['path']?.toString() ?? 'diff';
     final diff = target['diff']?.toString() ?? '';
     final lines = diff.split('\n');
@@ -842,6 +901,20 @@ class SduiNodeRenderer extends StatelessWidget {
       if (cols > maxCols) maxCols = cols;
     }
     final contentWidth = (maxCols * 7.4 + 28.0).clamp(280.0, 2600.0);
+    final diffBorder = highContrast
+        ? BorderSide(color: t.sepStrong, width: 1.0)
+        : (isSolid
+            ? BorderSide(color: t.sep, width: 0.65)
+            : BorderSide.none);
+    final copyPillFill = t.isDark
+        ? Colors.white.withValues(alpha: isSolid ? 0.14 : (isLiquid ? 0.08 : 0.11))
+        : const Color(0xFF0E1E32)
+            .withValues(alpha: isSolid ? 0.10 : (isLiquid ? 0.055 : 0.08));
+    final copyPillSide = highContrast
+        ? BorderSide(color: t.sepStrong, width: 1.0)
+        : (isSolid
+            ? BorderSide(color: t.sep, width: 0.65)
+            : BorderSide.none);
 
     final diffCard = ClipRSuperellipse(
       borderRadius: BorderRadius.circular(16),
@@ -850,12 +923,7 @@ class SduiNodeRenderer extends StatelessWidget {
           color: t.codeBg,
           shape: RoundedSuperellipseBorder(
             borderRadius: BorderRadius.circular(16),
-            side: tier == GrassBagGlassTier.solid
-                ? BorderSide(
-                    color: t.isDark ? Colors.white.withValues(alpha: 0.08) : t.sep,
-                    width: 0.65,
-                  )
-                : BorderSide.none,
+            side: diffBorder,
           ),
         ),
         child: Column(
@@ -883,11 +951,12 @@ class SduiNodeRenderer extends StatelessWidget {
                         Clipboard.setData(ClipboardData(text: diff));
                         onCopied?.call('已复制 Diff · $path');
                       },
-                      child: GrassBagFresnelGlassSurface(
-                        isPill: true,
-                        innerWell: true,
-                        interactive: true,
+                      child: Container(
                         padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 3.5),
+                        decoration: ShapeDecoration(
+                          color: copyPillFill,
+                          shape: StadiumBorder(side: copyPillSide),
+                        ),
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
@@ -974,16 +1043,16 @@ class SduiNodeRenderer extends StatelessWidget {
       ),
     );
     return RepaintBoundary(
-      child: tier == GrassBagGlassTier.solid
+      child: (isSolid || highContrast || isNested)
           ? diffCard
           : CustomPaint(
               foregroundPainter: GrassBagFresnelRimPainter(
                 isDark: t.isDark,
                 borderRadius: 16,
                 innerWell: true,
-                frosted: tier == GrassBagGlassTier.frosted,
+                frosted: ambientTier == GrassBagGlassTier.frosted,
                 paintTopSheen: false,
-                strokeWidth: 0.78,
+                strokeWidth: isLiquid ? 0.68 : 0.58,
               ),
               child: diffCard,
             ),
@@ -997,7 +1066,7 @@ class SduiNodeRenderer extends StatelessWidget {
     return SchemasteryForm(
       schema: schema,
       initialValues: values,
-      tier: tier,
+      tier: _resolveTier(context, tier),
       insideGlass: true,
       onSubmit: (v) async {
         final violation = sduiValidateAction(actionId: submitId);
@@ -1056,7 +1125,7 @@ class SduiNodeRenderer extends StatelessWidget {
       confirmText: confirmText,
       itemMeta: item,
       payload: payload,
-      tier: tier,
+      tier: _resolveTier(context, tier),
       onAction: onAction,
     );
   }
@@ -1217,6 +1286,98 @@ class _SduiActionButtonState extends State<_SduiActionButton> {
   }
 }
 
+class _SduiCardScope extends InheritedWidget {
+  const _SduiCardScope({required super.child});
+
+  static bool isInside(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<_SduiCardScope>() != null;
+
+  @override
+  bool updateShouldNotify(covariant _SduiCardScope oldWidget) => false;
+}
+
+/// Three-tier Apple iOS 27 SDUI container card (`liquid` / `frosted` / `solid`).
+/// Top-level cards render luminous borderless glass with a subtle Fresnel rim
+/// (zero hard 0.5px borders or dirty shadows); nested cards/metrics degrade to
+/// quiet borderless tonal recessed wells (zero box-in-box nesting). `solid` and
+/// `highContrast` restore crisp structural outlines.
+class _SduiGlassCard extends StatelessWidget {
+  const _SduiGlassCard({
+    required this.tier,
+    required this.child,
+    this.borderRadius = 22.0,
+    this.padding,
+  });
+
+  final GrassBagGlassTier tier;
+  final Widget child;
+  final double borderRadius;
+  final EdgeInsetsGeometry? padding;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final ambientTier = SduiNodeRenderer._resolveTier(context, tier);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+    final isNested = _SduiCardScope.isInside(context);
+
+    final Color fill;
+    if (isNested) {
+      fill = t.isDark
+          ? Colors.white.withValues(alpha: isSolid ? 0.11 : (isLiquid ? 0.055 : 0.08))
+          : const Color(0xFF0E1E32)
+              .withValues(alpha: isSolid ? 0.075 : (isLiquid ? 0.035 : 0.055));
+    } else if (isSolid) {
+      fill = t.cardSolid;
+    } else {
+      fill = t.isDark
+          ? Color.lerp(t.cardSolid, Colors.white, isLiquid ? 0.055 : 0.04)!
+              .withValues(alpha: isLiquid ? 0.52 : 0.72)
+          : Colors.white.withValues(alpha: isLiquid ? 0.68 : 0.84);
+    }
+
+    final side = highContrast
+        ? BorderSide(color: t.sepStrong, width: 1.0)
+        : (isSolid
+            ? BorderSide(color: t.sep, width: 0.65)
+            : BorderSide.none);
+
+    final body = InheritedGlassSurfaceStyle(
+      surfaceStyle: GlassSurfaceStyle.solid,
+      child: _SduiCardScope(
+        child: padding != null ? Padding(padding: padding!, child: child) : child,
+      ),
+    );
+
+    final decorated = DecoratedBox(
+      decoration: ShapeDecoration(
+        color: fill,
+        shape: RoundedSuperellipseBorder(
+          borderRadius: BorderRadius.circular(borderRadius),
+          side: side,
+        ),
+      ),
+      child: body,
+    );
+
+    final useFresnelRim = !isSolid && !highContrast && !isNested;
+    return CustomPaint(
+      foregroundPainter: useFresnelRim
+          ? GrassBagFresnelRimPainter(
+              isDark: t.isDark,
+              borderRadius: borderRadius,
+              frosted: !isLiquid,
+              paintTopSheen: false,
+              strokeWidth: isLiquid ? 0.68 : 0.58,
+            )
+          : null,
+      child: decorated,
+    );
+  }
+}
+
 class _SduiCardSection extends StatefulWidget {
   const _SduiCardSection({
     required this.node,
@@ -1263,7 +1424,8 @@ class _SduiCardSectionState extends State<_SduiCardSection> {
     final collapsible = widget.node['collapsible'] == true;
     final children = SduiNodeRenderer._mapList(widget.node['children']);
 
-    return GrassBagCard(
+    return _SduiGlassCard(
+      tier: widget.tier,
       borderRadius: 22,
       padding: const EdgeInsets.all(15),
       child: Column(
@@ -1393,7 +1555,7 @@ class _SduiTabsNodeState extends State<_SduiTabsNode> {
         GrassBagSegmentedControl(
           labels: [for (final it in items) it['label']?.toString() ?? ''],
           selectedIndex: safeIdx,
-          tier: widget.tier,
+          tier: SduiNodeRenderer._resolveTier(context, widget.tier),
           onSelected: (i) => setState(() {
             _prevIdx = _idx;
             _idx = i;
@@ -1425,6 +1587,9 @@ class _SduiChartPainter extends CustomPainter {
     required this.palette,
     required this.labelColor,
     required this.gridColor,
+    this.gridStrokeWidth = 0.5,
+    this.fontFamily,
+    this.fontFamilyFallback,
   });
 
   final String chartType;
@@ -1432,6 +1597,9 @@ class _SduiChartPainter extends CustomPainter {
   final List<Color> palette;
   final Color labelColor;
   final Color gridColor;
+  final double gridStrokeWidth;
+  final String? fontFamily;
+  final List<String>? fontFamilyFallback;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -1453,7 +1621,7 @@ class _SduiChartPainter extends CustomPainter {
     // Subtle baseline grid + compact Y-axis reference labels (max & mid) for scale readability
     final gridPaint = Paint()
       ..color = gridColor
-      ..strokeWidth = 0.6;
+      ..strokeWidth = gridStrokeWidth;
     canvas.drawLine(Offset(0, plotBottom), Offset(size.width, plotBottom), gridPaint);
     canvas.drawLine(Offset(0, plotTop + plotH * 0.5), Offset(size.width, plotTop + plotH * 0.5), gridPaint);
     String fmtTick(double v) {
@@ -1468,6 +1636,8 @@ class _SduiChartPainter extends CustomPainter {
           text: fmtTick(tickVal),
           style: TextStyle(
             fontSize: 9.5,
+            fontFamily: fontFamily,
+            fontFamilyFallback: fontFamilyFallback,
             fontFeatures: const [FontFeature.tabularFigures()],
             color: labelColor.withValues(alpha: 0.78),
           ),
@@ -1554,7 +1724,15 @@ class _SduiChartPainter extends CustomPainter {
       final lbl = primaryPoints[i]['x']?.toString() ?? '';
       if (lbl.isEmpty) continue;
       final tp = TextPainter(
-        text: TextSpan(text: lbl, style: TextStyle(fontSize: 10.5, color: labelColor)),
+        text: TextSpan(
+          text: lbl,
+          style: TextStyle(
+            fontSize: 10.5,
+            fontFamily: fontFamily,
+            fontFamilyFallback: fontFamilyFallback,
+            color: labelColor,
+          ),
+        ),
         textDirection: TextDirection.ltr,
         maxLines: 1,
         ellipsis: '…',
@@ -1574,5 +1752,8 @@ class _SduiChartPainter extends CustomPainter {
       old.seriesList != seriesList ||
       old.palette != palette ||
       old.labelColor != labelColor ||
-      old.gridColor != gridColor;
+      old.gridColor != gridColor ||
+      old.gridStrokeWidth != gridStrokeWidth ||
+      old.fontFamily != fontFamily ||
+      old.fontFamilyFallback != fontFamilyFallback;
 }

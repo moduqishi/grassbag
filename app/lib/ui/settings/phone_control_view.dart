@@ -202,6 +202,7 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
     final style = GrassBagIos27Style.of(context);
+    final effectiveTier = resolveEffectiveGlassTier(context, slice.glassTier);
     final native = GrassBagNativeBridge.instance;
     final isAndroid = widget.isAndroidOverride ?? native.isAndroidNative;
     final perms = slice.perms;
@@ -350,6 +351,7 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
 
               // Live Visual Preview of Top Slim Liquid Glass Capsule + Organic Screen Edge Aurora
               _OverlayLivePreviewStrip(
+                glassTier: effectiveTier,
                 glowEnabled: slice.phoneShowEdgeAurora,
                 isListening: slice.phoneSupplementInputActive,
                 isStopped: slice.emergencyStopped,
@@ -364,48 +366,10 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
               // Live Action Controls (Takeover / Pause / Hand-Back-AI + inline supplement bar)
               if (slice.phoneLiveActive) ...[
                 if (needsTakeover || slice.phoneLivePaused) ...[
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                    decoration: BoxDecoration(
-                      color: t.warn.withValues(alpha: t.isDark ? 0.16 : 0.10),
-                      borderRadius: BorderRadius.circular(14),
-                      border: Border.all(
-                        color: t.warn.withValues(alpha: t.isDark ? 0.40 : 0.30),
-                      ),
-                    ),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Icon(CupertinoIcons.hand_raised_fill, size: 17, color: t.warn),
-                        const SizedBox(width: 9),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                needsTakeover ? 'AI 请求你接管操作' : '已暂停 · 由你接管',
-                                style: style.textStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w700,
-                                  color: t.warn,
-                                ),
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                needsTakeover
-                                    ? slice.phoneHandoffReason
-                                    : '已暂停自动触控与截屏，完成后可一键交还 AI 继续。',
-                                style: style.textStyle(
-                                  fontSize: 12,
-                                  height: 1.38,
-                                  color: style.text,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
+                  _TakeoverStatusBanner(
+                    glassTier: effectiveTier,
+                    needsTakeover: needsTakeover,
+                    reason: slice.phoneHandoffReason,
                   ),
                   const SizedBox(height: 10),
                 ],
@@ -1308,10 +1272,100 @@ class _InlineStatusPill extends StatelessWidget {
   }
 }
 
+/// Borderless semantic recessed surface for AI takeover / paused state.
+/// Blends seamlessly inside the outer [GrassBagNeutralGlassCard] across Liquid / Frosted / Solid
+/// tiers without introducing hard `Border.all` wireframes or box-in-box clutter.
+class _TakeoverStatusBanner extends StatelessWidget {
+  const _TakeoverStatusBanner({
+    required this.glassTier,
+    required this.needsTakeover,
+    required this.reason,
+  });
+
+  final GrassBagGlassTier glassTier;
+  final bool needsTakeover;
+  final String reason;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final style = GrassBagIos27Style.of(context);
+    final isDark = t.isDark;
+    final fillColor = switch (glassTier) {
+      GrassBagGlassTier.liquid => t.warn.withValues(alpha: isDark ? 0.14 : 0.09),
+      GrassBagGlassTier.frosted => t.warn.withValues(alpha: isDark ? 0.16 : 0.105),
+      GrassBagGlassTier.solid => Color.alphaBlend(
+          t.warn.withValues(alpha: isDark ? 0.19 : 0.12),
+          t.cardSolid,
+        ),
+    };
+    final accentFg = isDark ? Color.lerp(t.warn, Colors.white, 0.22)! : t.warn;
+    final iconWellColor = t.warn.withValues(alpha: isDark ? 0.18 : 0.13);
+
+    return Container(
+      key: const ValueKey('phone-control-takeover-banner'),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: ShapeDecoration(
+        color: fillColor,
+        shape: RoundedSuperellipseBorder(
+          borderRadius: BorderRadius.circular(14),
+        ),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            width: 24,
+            height: 24,
+            margin: const EdgeInsets.only(top: 1),
+            decoration: BoxDecoration(
+              color: iconWellColor,
+              shape: BoxShape.circle,
+            ),
+            alignment: Alignment.center,
+            child: Icon(CupertinoIcons.hand_raised_fill, size: 13.5, color: accentFg),
+          ),
+          const SizedBox(width: 9),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  needsTakeover ? 'AI 请求你接管操作' : '已暂停 · 由你接管',
+                  style: style.textStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                    color: accentFg,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  needsTakeover
+                      ? reason
+                      : '已暂停自动触控与截屏，完成后可一键交还 AI 继续。',
+                  style: style.textStyle(
+                    fontSize: 12,
+                    height: 1.38,
+                    color: style.text,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 /// Miniature visual showcase strip showing the v2 Apple Intelligence physical-corner silk edge
-/// glow and top-safe-zone real-blur liquid glass capsule (with keyboard supplement button).
+/// glow and top-safe-zone clear liquid glass capsule (with keyboard supplement button).
+///
+/// Adapts across Light/Dark themes and [GrassBagGlassTier] (`liquid` / `frosted` / `solid`)
+/// using continuous `ClipRSuperellipse` corners and borderless tonal inner button wells.
 class _OverlayLivePreviewStrip extends StatelessWidget {
   const _OverlayLivePreviewStrip({
+    required this.glassTier,
     required this.glowEnabled,
     required this.isListening,
     required this.isStopped,
@@ -1319,6 +1373,7 @@ class _OverlayLivePreviewStrip extends StatelessWidget {
     required this.onPreviewTap,
   });
 
+  final GrassBagGlassTier glassTier;
   final bool glowEnabled;
   final bool isListening;
   final bool isStopped;
@@ -1327,155 +1382,330 @@ class _OverlayLivePreviewStrip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
     final style = GrassBagIos27Style.of(context);
     final isDark = style.isDark;
-    final viewportTop = isDark ? const Color(0xFF0A1018) : const Color(0xFF101724);
-    final viewportBottom = isDark ? const Color(0xFF101824) : const Color(0xFF182233);
+    final isLiquid = glassTier == GrassBagGlassTier.liquid;
+    final isFrosted = glassTier == GrassBagGlassTier.frosted;
+    final isSolid = glassTier == GrassBagGlassTier.solid;
+
+    final viewportColors = switch ((isDark, glassTier)) {
+      (true, GrassBagGlassTier.liquid) => const [Color(0xFF192434), Color(0xFF141E2B)],
+      (true, GrassBagGlassTier.frosted) => const [Color(0xFF1E2735), Color(0xFF19222E)],
+      (true, GrassBagGlassTier.solid) => [
+          Color.alphaBlend(Colors.white.withValues(alpha: 0.055), t.cardSolid),
+          Color.alphaBlend(Colors.white.withValues(alpha: 0.04), t.cardSolid),
+        ],
+      (false, GrassBagGlassTier.liquid) => const [Color(0xFFE9F2FC), Color(0xFFDFECF9)],
+      (false, GrassBagGlassTier.frosted) => const [Color(0xFFECF2F8), Color(0xFFE5EEF6)],
+      (false, GrassBagGlassTier.solid) => [
+          Color.alphaBlend(t.primary.withValues(alpha: 0.055), t.fill1),
+          Color.alphaBlend(t.primary.withValues(alpha: 0.035), t.fill1),
+        ],
+    };
+
+    final capsuleGradient = switch ((isDark, glassTier)) {
+      (true, GrassBagGlassTier.liquid) => LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [
+            const Color(0xFF2D3C52).withValues(alpha: 0.78),
+            const Color(0xFF1D2838).withValues(alpha: 0.84),
+          ],
+        ),
+      (true, GrassBagGlassTier.frosted) => LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [
+            const Color(0xFF283345).withValues(alpha: 0.88),
+            const Color(0xFF222C3B).withValues(alpha: 0.90),
+          ],
+        ),
+      (true, GrassBagGlassTier.solid) => null,
+      (false, GrassBagGlassTier.liquid) => LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [
+            Colors.white.withValues(alpha: 0.88),
+            Colors.white.withValues(alpha: 0.68),
+          ],
+        ),
+      (false, GrassBagGlassTier.frosted) => LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [
+            Colors.white.withValues(alpha: 0.92),
+            const Color(0xFFF6F9FC).withValues(alpha: 0.88),
+          ],
+        ),
+      (false, GrassBagGlassTier.solid) => null,
+    };
+
+    final capsuleSolidColor = isDark
+        ? Color.alphaBlend(Colors.white.withValues(alpha: 0.095), t.cardSolid)
+        : t.cardSolid;
+
+    final capsuleRim = switch ((isDark, glassTier)) {
+      (true, GrassBagGlassTier.liquid) => BorderSide(
+          color: Colors.white.withValues(alpha: 0.16),
+          width: 0.5,
+        ),
+      (true, GrassBagGlassTier.frosted) => BorderSide(
+          color: Colors.white.withValues(alpha: 0.09),
+          width: 0.5,
+        ),
+      (true, GrassBagGlassTier.solid) => BorderSide(
+          color: style.border,
+          width: 0.5,
+        ),
+      (false, GrassBagGlassTier.liquid) => BorderSide(
+          color: Colors.white.withValues(alpha: 0.95),
+          width: 0.5,
+        ),
+      (false, GrassBagGlassTier.frosted) => const BorderSide(
+          color: Color(0x140E1E32),
+          width: 0.5,
+        ),
+      (false, GrassBagGlassTier.solid) => BorderSide(
+          color: style.border,
+          width: 0.5,
+        ),
+    };
+
+    final capsuleShadows = isSolid
+        ? null
+        : [
+            BoxShadow(
+              color: isDark
+                  ? Colors.black.withValues(alpha: isLiquid ? 0.24 : 0.15)
+                  : const Color(0xFF0E223A).withValues(alpha: isLiquid ? 0.09 : 0.055),
+              blurRadius: isLiquid ? 12 : 8,
+              offset: Offset(0, isLiquid ? 3 : 2),
+            ),
+          ];
+
+    final statusDotColor = isStopped
+        ? (isDark ? const Color(0xFFF47C84) : t.err)
+        : (isListening
+            ? (isDark ? const Color(0xFFF6D396) : t.warn)
+            : (isDark ? const Color(0xFF7BC4FF) : t.primary));
+
+    final capsuleFg = isDark ? const Color(0xFFF4F8FC) : style.text;
+    final hintFg = isDark
+        ? const Color(0xFFA9BACD)
+        : style.textSecondary.withValues(alpha: 0.90);
+
+    final keyboardWellBg = isDark
+        ? Colors.white.withValues(alpha: isLiquid ? 0.14 : (isFrosted ? 0.11 : 0.10))
+        : const Color(0xFF0E1E32).withValues(alpha: isLiquid ? 0.07 : (isFrosted ? 0.06 : 0.085));
+    final stopAccent = isDark ? const Color(0xFFF47C84) : t.err;
+    final stopWellBg = stopAccent.withValues(
+      alpha: isDark
+          ? (isLiquid ? 0.22 : (isFrosted ? 0.18 : 0.20))
+          : (isLiquid ? 0.13 : (isFrosted ? 0.11 : 0.14)),
+    );
+    final stopIconFg = isDark ? const Color(0xFFF99CA3) : t.err;
+
+    final outerShape = RoundedSuperellipseBorder(
+      borderRadius: BorderRadius.circular(20),
+      side: glowEnabled
+          ? BorderSide.none
+          : BorderSide(
+              color: isSolid
+                  ? style.border
+                  : (isDark
+                      ? Colors.white.withValues(alpha: 0.08)
+                      : const Color(0x140E1E32)),
+              width: 0.5,
+            ),
+    );
 
     return GrassBagSpringTap(
       onTap: onPreviewTap,
       pressedScale: 0.985,
       borderRadius: 20,
       enablePointerGlow: false,
-      child: ClipRRect(
+      child: ClipRSuperellipse(
+        key: const ValueKey('phone-control-overlay-preview'),
         borderRadius: BorderRadius.circular(20),
         child: CustomPaint(
           foregroundPainter: glowEnabled
               ? _MiniEdgeAuroraPainter(
+                  isDark: isDark,
+                  glassTier: glassTier,
                   isListening: isListening,
                   isStopped: isStopped,
                 )
               : null,
           child: Container(
-            height: 84,
-            decoration: BoxDecoration(
+            height: 86,
+            decoration: ShapeDecoration(
               gradient: LinearGradient(
                 begin: Alignment.topCenter,
                 end: Alignment.bottomCenter,
-                colors: [viewportTop, viewportBottom],
+                colors: viewportColors,
               ),
-              borderRadius: BorderRadius.circular(20),
+              shape: outerShape,
             ),
-            padding: const EdgeInsets.fromLTRB(12, 11, 12, 10),
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            child: Stack(
               children: [
-                // Top-safe-zone translucent smoked Liquid Glass capsule preview
-                Center(
-                  child: Container(
-                    height: 34,
-                    padding: const EdgeInsets.fromLTRB(6, 0, 5, 0),
-                    decoration: ShapeDecoration(
-                      gradient: const LinearGradient(
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                        colors: [Color(0xB8182436), Color(0xCC0D1522)],
+                if (!isSolid)
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: RadialGradient(
+                            center: const Alignment(-0.72, -0.85),
+                            radius: 1.05,
+                            colors: [
+                              (isStopped
+                                      ? const Color(0xFFF48B82)
+                                      : (isListening
+                                          ? const Color(0xFFF5C97B)
+                                          : const Color(0xFF7BC4FF)))
+                                  .withValues(
+                                alpha: isDark
+                                    ? (isLiquid ? 0.18 : 0.09)
+                                    : (isLiquid ? 0.24 : 0.10),
+                              ),
+                              Colors.transparent,
+                            ],
+                          ),
+                        ),
                       ),
-                      shape: StadiumBorder(
-                        side: BorderSide(
-                          color: Colors.white.withValues(alpha: 0.22),
-                          width: 0.65,
-                        ),
-                      ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Container(
-                          width: 22,
-                          height: 22,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: (isStopped
-                                    ? const Color(0xFFF47C84)
-                                    : (isListening
-                                        ? const Color(0xFFF6D396)
-                                        : const Color(0xFF8AC7FF)))
-                                .withValues(alpha: 0.20),
-                          ),
-                          alignment: Alignment.center,
-                          child: Container(
-                            width: 7.5,
-                            height: 7.5,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: isStopped
-                                  ? const Color(0xFFF47C84)
-                                  : (isListening
-                                      ? const Color(0xFFF6D396)
-                                      : const Color(0xFF8AC7FF)),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 7),
-                        Flexible(
-                          child: Text(
-                            activeAction,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: style.textStyle(
-                              fontSize: 11.4,
-                              fontWeight: FontWeight.w600,
-                              color: const Color(0xFFF4F8FC),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Container(
-                          width: 23,
-                          height: 23,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: Colors.white.withValues(alpha: 0.12),
-                            border: Border.all(
-                              color: Colors.white.withValues(alpha: 0.16),
-                              width: 0.5,
-                            ),
-                          ),
-                          child: const Icon(
-                            CupertinoIcons.keyboard,
-                            size: 11.5,
-                            color: Color(0xFFF4F8FC),
-                          ),
-                        ),
-                        const SizedBox(width: 4),
-                        Container(
-                          width: 23,
-                          height: 23,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: const Color(0xFFF47C84).withValues(alpha: 0.22),
-                            border: Border.all(
-                              color: const Color(0xFFF47C84).withValues(alpha: 0.36),
-                              width: 0.5,
-                            ),
-                          ),
-                          child: const Icon(
-                            CupertinoIcons.stop_fill,
-                            size: 9.5,
-                            color: Color(0xFFF47C84),
-                          ),
-                        ),
-                      ],
                     ),
                   ),
-                ),
-                // Bottom hint row
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Text(
-                      glowEnabled
-                          ? '贴物理圆角液态丝光 · 真实背景模糊悬浮胶囊 · 轻点预览'
-                          : '已关闭边缘流光 · 顶部硬件模糊液态玻璃胶囊已就绪',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: style.textStyle(
-                        fontSize: 10.5,
-                        color: const Color(0xFFA3B4C8),
+                if (!isSolid)
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: RadialGradient(
+                            center: const Alignment(0.76, -0.55),
+                            radius: 0.95,
+                            colors: [
+                              (isStopped
+                                      ? const Color(0xFFF59B7E)
+                                      : (isListening
+                                          ? const Color(0xFFF9E0B0)
+                                          : const Color(0xFF8BE2D6)))
+                                  .withValues(
+                                alpha: isDark
+                                    ? (isLiquid ? 0.13 : 0.06)
+                                    : (isLiquid ? 0.20 : 0.08),
+                              ),
+                              Colors.transparent,
+                            ],
+                          ),
+                        ),
                       ),
                     ),
-                  ],
+                  ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 12, 12, 10),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      // Top-safe-zone clear Liquid Glass capsule preview
+                      Center(
+                        child: Container(
+                          key: const ValueKey('phone-control-overlay-capsule'),
+                          height: 34,
+                          padding: const EdgeInsets.fromLTRB(6, 0, 5, 0),
+                          decoration: ShapeDecoration(
+                            color: capsuleGradient == null ? capsuleSolidColor : null,
+                            gradient: capsuleGradient,
+                            shape: StadiumBorder(side: capsuleRim),
+                            shadows: capsuleShadows,
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Container(
+                                width: 22,
+                                height: 22,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: statusDotColor.withValues(alpha: isDark ? 0.22 : 0.14),
+                                ),
+                                alignment: Alignment.center,
+                                child: Container(
+                                  width: 7.5,
+                                  height: 7.5,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color: statusDotColor,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 7),
+                              Flexible(
+                                child: Text(
+                                  activeAction,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: style.textStyle(
+                                    fontSize: 11.4,
+                                    fontWeight: FontWeight.w600,
+                                    color: capsuleFg,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Container(
+                                key: const ValueKey('phone-control-overlay-keyboard-btn'),
+                                width: 23,
+                                height: 23,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: keyboardWellBg,
+                                ),
+                                child: Icon(
+                                  CupertinoIcons.keyboard,
+                                  size: 11.5,
+                                  color: capsuleFg,
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                              Container(
+                                key: const ValueKey('phone-control-overlay-stop-btn'),
+                                width: 23,
+                                height: 23,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: stopWellBg,
+                                ),
+                                child: Icon(
+                                  CupertinoIcons.stop_fill,
+                                  size: 9.5,
+                                  color: stopIconFg,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      // Bottom hint row
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Flexible(
+                            child: Text(
+                              glowEnabled
+                                  ? '贴物理圆角液态丝光 · 真实背景模糊悬浮胶囊 · 轻点预览'
+                                  : '已关闭边缘流光 · 顶部硬件模糊液态玻璃胶囊已就绪',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: style.textStyle(
+                                fontSize: 10.5,
+                                color: hintFg,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
                 ),
               ],
             ),
@@ -1488,46 +1718,97 @@ class _OverlayLivePreviewStrip extends StatelessWidget {
 
 class _MiniEdgeAuroraPainter extends CustomPainter {
   const _MiniEdgeAuroraPainter({
+    required this.isDark,
+    required this.glassTier,
     required this.isListening,
     required this.isStopped,
   });
 
+  final bool isDark;
+  final GrassBagGlassTier glassTier;
   final bool isListening;
   final bool isStopped;
 
   @override
   void paint(Canvas canvas, Size size) {
     final rect = Offset.zero & size;
-    final rrect = RRect.fromRectAndRadius(rect.deflate(1.0), const Radius.circular(19.0));
-    final colors = isStopped
-        ? const [
-            Color(0x40F48B82),
-            Color(0xE8F59B7E),
-            Color(0xFFFFF0EE),
-            Color(0xDCF47C84),
-            Color(0x44F59B7E),
-            Color(0xE0F8B4A8),
-            Color(0x40F48B82),
-          ]
-        : (isListening
+    final outerPath = RoundedSuperellipseBorder(
+      borderRadius: BorderRadius.circular(20.0),
+    ).getOuterPath(rect);
+    final rimPath = RoundedSuperellipseBorder(
+      borderRadius: BorderRadius.circular(19.2),
+    ).getOuterPath(rect.deflate(0.8));
+
+    final isLiquid = glassTier == GrassBagGlassTier.liquid;
+    final isSolid = glassTier == GrassBagGlassTier.solid;
+    final alphaScale = isSolid ? 0.55 : (isLiquid ? 1.0 : 0.62);
+
+    final baseColors = isStopped
+        ? (isDark
             ? const [
-                Color(0x40F4D098),
-                Color(0xE8F6D396),
-                Color(0xFFFFFAF0),
-                Color(0xDCF0B98C),
-                Color(0x44F7DFBE),
-                Color(0xE4F9E3BA),
-                Color(0x40F4D098),
+                Color(0x40F48B82),
+                Color(0xE8F59B7E),
+                Color(0xFFFFF0EE),
+                Color(0xDCF47C84),
+                Color(0x44F59B7E),
+                Color(0xE0F8B4A8),
+                Color(0x40F48B82),
               ]
             : const [
-                Color(0x4488C8FF),
-                Color(0xEB8AC7FF),
-                Color(0xFFF6FAFF),
-                Color(0xD8B4A6FF),
-                Color(0x469AD4FF),
-                Color(0xE47CE8DC),
-                Color(0x4488C8FF),
-              ]);
+                Color(0x44E66F72),
+                Color(0xCCF29584),
+                Color(0xBBFFFFFF),
+                Color(0xCCE0626E),
+                Color(0x44F29584),
+                Color(0xCCF2A699),
+                Color(0x44E66F72),
+              ])
+        : (isListening
+            ? (isDark
+                ? const [
+                    Color(0x40F4D098),
+                    Color(0xE8F6D396),
+                    Color(0xFFFFFAF0),
+                    Color(0xDCF0B98C),
+                    Color(0x44F7DFBE),
+                    Color(0xE4F9E3BA),
+                    Color(0x40F4D098),
+                  ]
+                : const [
+                    Color(0x44E8B25E),
+                    Color(0xCCE6B463),
+                    Color(0xBBFFFFFF),
+                    Color(0xCCDD9F5D),
+                    Color(0x44F2CFA0),
+                    Color(0xCCEAC587),
+                    Color(0x44E8B25E),
+                  ])
+            : (isDark
+                ? const [
+                    Color(0x4488C8FF),
+                    Color(0xEB8AC7FF),
+                    Color(0xFFF6FAFF),
+                    Color(0xD8B4A6FF),
+                    Color(0x469AD4FF),
+                    Color(0xE47CE8DC),
+                    Color(0x4488C8FF),
+                  ]
+                : const [
+                    Color(0x4460A8EC),
+                    Color(0xCC5BA8EE),
+                    Color(0xBBFFFFFF),
+                    Color(0xBB9E90F0),
+                    Color(0x4475BFF0),
+                    Color(0xCC4FCBC0),
+                    Color(0x4460A8EC),
+                  ]));
+
+    final colors = alphaScale >= 0.999
+        ? baseColors
+        : [
+            for (final c in baseColors) c.withValues(alpha: (c.a * alphaScale).clamp(0.0, 1.0)),
+          ];
+
     final shader = SweepGradient(
       colors: colors,
       stops: const [0.0, 0.16, 0.30, 0.50, 0.66, 0.84, 1.0],
@@ -1535,31 +1816,36 @@ class _MiniEdgeAuroraPainter extends CustomPainter {
     ).createShader(rect);
 
     canvas.save();
-    canvas.clipRRect(RRect.fromRectAndRadius(rect, const Radius.circular(20)));
+    canvas.clipPath(outerPath);
 
-    // Tight delicate inner feather (never muddies center preview)
-    final innerPaint = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 6.5
-      ..shader = shader
-      ..color = Colors.white.withValues(alpha: 0.18)
-      ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 4.5);
-    canvas.drawRRect(rrect, innerPaint);
+    // Delicate inner feather (omitted completely in Solid tier for crisp zero-blur rendering)
+    if (!isSolid) {
+      final innerPaint = Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = isLiquid ? 5.5 : 3.5
+        ..shader = shader
+        ..color = Colors.white.withValues(alpha: isDark ? 0.18 : 0.22)
+        ..maskFilter = MaskFilter.blur(BlurStyle.normal, isLiquid ? 4.0 : 2.5);
+      canvas.drawPath(rimPath, innerPaint);
+    }
 
-    // Razor-fine crystalline outer silk filament
+    // Razor-fine crystalline outer silk filament hugging the continuous superellipse corner
     final rimPaint = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.9
+      ..strokeWidth = isSolid ? 1.1 : (isLiquid ? 1.65 : 1.15)
       ..shader = shader
-      ..color = Colors.white.withValues(alpha: 0.88);
-    canvas.drawRRect(rrect, rimPaint);
+      ..color = Colors.white.withValues(alpha: isDark ? 0.88 : 0.82);
+    canvas.drawPath(rimPath, rimPaint);
 
     canvas.restore();
   }
 
   @override
   bool shouldRepaint(covariant _MiniEdgeAuroraPainter oldDelegate) =>
-      oldDelegate.isListening != isListening || oldDelegate.isStopped != isStopped;
+      oldDelegate.isDark != isDark ||
+      oldDelegate.glassTier != glassTier ||
+      oldDelegate.isListening != isListening ||
+      oldDelegate.isStopped != isStopped;
 }
 
 /// Compact single-line inline supplement instruction bar shown inside PhoneControlView when

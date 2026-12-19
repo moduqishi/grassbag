@@ -219,7 +219,11 @@ void main() {
         final solidBox = tester.widget<DecoratedBox>(solidFinder);
         final decoration = solidBox.decoration as ShapeDecoration;
         expect(decoration.color, equals(tokens.cardSolid));
-        expect(decoration.shadows, isNull);
+        expect(decoration.shadows, isNotNull);
+        expect(decoration.shadows!.length, equals(1));
+        expect(decoration.shadows!.first.blurRadius, inInclusiveRange(16.0, 18.0));
+        expect(decoration.shadows!.first.blurRadius, lessThan(24.0));
+        expect(decoration.shadows!.first.spreadRadius, equals(0.0));
         final border = decoration.shape as RoundedSuperellipseBorder;
         expect(border.side.width, equals(0.5));
         expect(border.side.color, equals(tokens.sep));

@@ -162,15 +162,12 @@ function normalizeVirtualPath(rawPath, baseParts = []) {
   for (const seg of rawPath.split('/')) {
     if (!seg || seg === '.') continue;
     if (seg === '..') {
-      if (parts.length === 0) return { traversal: true, normalized: null };
+      if (!parts.length) return { traversal: true, normalized: null };
       parts.pop();
-    } else {
-      parts.push(seg);
-    }
+    } else parts.push(seg);
   }
   const joined = parts.join('/');
-  if (joined && !isSafeMiniAppPath(joined)) return { traversal: true, normalized: null };
-  return { traversal: false, normalized: joined };
+  return joined && !isSafeMiniAppPath(joined) ? { traversal: true, normalized: null } : { traversal: false, normalized: joined };
 }
 
 function probeVirtualFile(base, files) {
@@ -192,202 +189,93 @@ function probeVirtualFile(base, files) {
 }
 
 function resolveRelative(spec, from, files) {
-  const fromParts = from.split('/').slice(0, -1);
-  const norm = normalizeVirtualPath(spec, fromParts);
-  if (norm.traversal) return { traversal: true, resolved: null };
-  return { traversal: false, resolved: probeVirtualFile(norm.normalized, files) };
+  const norm = normalizeVirtualPath(spec, from.split('/').slice(0, -1));
+  return norm.traversal ? { traversal: true, resolved: null } : { traversal: false, resolved: probeVirtualFile(norm.normalized, files) };
 }
 
 function stripJsonc(raw) {
-  let noComments = '';
-  let inString = false;
-  let escaped = false;
-  let i = 0;
-  while (i < raw.length) {
-    const ch = raw[i];
-    if (inString) {
-      noComments += ch;
-      if (escaped) escaped = false;
-      else if (ch === '\\') escaped = true;
-      else if (ch === '"') inString = false;
-      i++;
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      noComments += ch;
-      i++;
-      continue;
-    }
-    if (ch === '/' && raw[i + 1] === '/') {
-      i += 2;
-      while (i < raw.length && raw[i] !== '\n') i++;
-      continue;
-    }
-    if (ch === '/' && raw[i + 1] === '*') {
-      i += 2;
-      while (i + 1 < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) i++;
-      i = i + 1 < raw.length ? i + 2 : raw.length;
-      continue;
-    }
-    noComments += ch;
-    i++;
-  }
-  let out = '';
-  inString = false;
-  escaped = false;
-  for (let idx = 0; idx < noComments.length; idx++) {
-    const ch = noComments[idx];
-    if (inString) {
-      out += ch;
-      if (escaped) escaped = false;
-      else if (ch === '\\') escaped = true;
-      else if (ch === '"') inString = false;
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      out += ch;
-      continue;
-    }
-    if (ch === ',') {
-      let la = idx + 1;
-      while (la < noComments.length && /\s/.test(noComments[la])) la++;
-      if (la < noComments.length && (noComments[la] === '}' || noComments[la] === ']')) continue;
-    }
-    out += ch;
-  }
-  return out;
+  return raw
+    .replace(/"(?:\\.|[^"\\])*"|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (m) => (m[0] === '"' ? m : ''))
+    .replace(/"(?:\\.|[^"\\])*"|,\s*(?=[}\]])/g, (m) => (m[0] === '"' ? m : ''));
 }
 
 function parseTsconfigPaths(files) {
-  let raw = null;
-  for (const name of ['tsconfig.json', 'jsconfig.json']) {
-    for (const key of Object.keys(files)) {
-      if (key.toLowerCase() === name && typeof files[key] === 'string') {
-        raw = files[key];
-        break;
-      }
-    }
-    if (raw !== null) break;
-  }
-  if (!raw || !raw.trim()) return null;
-  let parsed = null;
+  const key = Object.keys(files).find((k) => /^(?:ts|js)config\.json$/i.test(k) && typeof files[k] === 'string');
+  if (!key || !files[key].trim()) return null;
+  let opts = null;
   try {
-    parsed = JSON.parse(stripJsonc(raw));
+    const parsed = JSON.parse(stripJsonc(files[key]));
+    opts = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed.compilerOptions : null;
   } catch {
     return null;
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-  const compilerOptions = parsed.compilerOptions;
-  if (!compilerOptions || typeof compilerOptions !== 'object' || Array.isArray(compilerOptions)) return null;
+  if (!opts || typeof opts !== 'object' || Array.isArray(opts)) return null;
 
-  let baseParts = [];
-  let hasBaseUrl = false;
-  let baseUrlTraversal = false;
-  if (typeof compilerOptions.baseUrl === 'string' && compilerOptions.baseUrl.trim()) {
+  let baseParts = [], hasBaseUrl = false, baseUrlTraversal = false;
+  if (typeof opts.baseUrl === 'string' && opts.baseUrl.trim()) {
     hasBaseUrl = true;
-    const normBase = normalizeVirtualPath(compilerOptions.baseUrl.trim());
-    if (normBase.traversal) {
-      baseUrlTraversal = true;
-    } else if (normBase.normalized) {
-      baseParts = normBase.normalized.split('/');
-    }
+    const normBase = normalizeVirtualPath(opts.baseUrl.trim());
+    if (normBase.traversal) baseUrlTraversal = true;
+    else if (normBase.normalized) baseParts = normBase.normalized.split('/');
   }
 
-  const exact = new Map();
-  const wildcards = [];
-  const rawPaths = compilerOptions.paths;
-  if (rawPaths && typeof rawPaths === 'object' && !Array.isArray(rawPaths)) {
-    for (const [patternRaw, value] of Object.entries(rawPaths)) {
-      const pattern = patternRaw.trim();
-      const targets = typeof value === 'string'
-        ? (value.trim() ? [value.trim()] : [])
-        : Array.isArray(value)
-          ? value.filter((v) => typeof v === 'string' && v.trim()).map((v) => v.trim())
-          : [];
-      if (!pattern || targets.length === 0) continue;
-      const star = pattern.indexOf('*');
-      if (star < 0) {
-        exact.set(pattern, targets);
-      } else if (pattern.indexOf('*', star + 1) < 0) {
-        wildcards.push({
-          prefix: pattern.slice(0, star),
-          suffix: pattern.slice(star + 1),
-          targets,
-        });
-      }
+  const exact = new Map(), wildcards = [];
+  if (opts.paths && typeof opts.paths === 'object' && !Array.isArray(opts.paths)) {
+    for (const [patRaw, val] of Object.entries(opts.paths)) {
+      const pat = patRaw.trim();
+      const targets = (Array.isArray(val) ? val : [val]).filter((v) => typeof v === 'string' && v.trim()).map((v) => v.trim());
+      if (!pat || !targets.length) continue;
+      const star = pat.indexOf('*');
+      if (star < 0) exact.set(pat, targets);
+      else if (pat.indexOf('*', star + 1) < 0) wildcards.push({ prefix: pat.slice(0, star), suffix: pat.slice(star + 1), targets });
     }
     wildcards.sort((a, b) => b.prefix.length - a.prefix.length);
   }
-
   return { baseParts, hasBaseUrl, baseUrlTraversal, exact, wildcards };
 }
 
-function resolveAliasImport(spec, files, tsConfig) {
-  // 1) tsconfig.json / jsconfig.json compilerOptions.paths
-  if (tsConfig) {
-    const candidates = [];
-    if (tsConfig.exact.has(spec)) {
-      candidates.push(...tsConfig.exact.get(spec));
-    }
-    for (const wc of tsConfig.wildcards) {
-      if (
-        spec.startsWith(wc.prefix) &&
-        spec.endsWith(wc.suffix) &&
-        spec.length >= wc.prefix.length + wc.suffix.length
-      ) {
-        const captured = spec.slice(wc.prefix.length, spec.length - wc.suffix.length);
-        for (const t of wc.targets) {
-          candidates.push(t.replaceAll('*', captured));
-        }
+function resolveAliasImport(spec, files, ts) {
+  if (ts) {
+    const cands = [...(ts.exact.get(spec) || [])];
+    for (const w of ts.wildcards) {
+      if (spec.startsWith(w.prefix) && spec.endsWith(w.suffix) && spec.length >= w.prefix.length + w.suffix.length) {
+        const cap = spec.slice(w.prefix.length, spec.length - w.suffix.length);
+        for (const t of w.targets) cands.push(t.replaceAll('*', cap));
       }
     }
-    if (candidates.length > 0) {
-      if (tsConfig.baseUrlTraversal) {
-        return { matched: true, traversal: true, resolved: null };
-      }
+    if (cands.length) {
+      if (ts.baseUrlTraversal) return { matched: true, traversal: true, resolved: null };
       let sawTraversal = false;
-      for (const target of candidates) {
-        const norm = normalizeVirtualPath(target, tsConfig.baseParts);
-        if (norm.traversal) {
-          sawTraversal = true;
-          continue;
-        }
+      for (const target of cands) {
+        const norm = normalizeVirtualPath(target, ts.baseParts);
+        if (norm.traversal) { sawTraversal = true; continue; }
         const hit = probeVirtualFile(norm.normalized, files);
         if (hit) return { matched: true, traversal: false, resolved: hit };
       }
       return { matched: true, traversal: sawTraversal, resolved: null };
     }
   }
-
-  // 2) Built-in `@/` and `~/` alias conventions (`src/<rest>` then `<rest>`)
   if (spec.startsWith('@/') || spec.startsWith('~/')) {
     const rest = spec.slice(2);
     if (!rest) return { matched: true, traversal: false, resolved: null };
-    // Reject alias-escaping segments like `@/../outside` or `~/../../secret`
     const restNorm = normalizeVirtualPath(rest);
-    if (restNorm.traversal) {
-      return { matched: true, traversal: true, resolved: null };
-    }
+    if (restNorm.traversal) return { matched: true, traversal: true, resolved: null };
     for (const prefix of ['src/', '']) {
       const norm = normalizeVirtualPath(`${prefix}${restNorm.normalized}`);
-      if (norm.traversal) continue;
-      const hit = probeVirtualFile(norm.normalized, files);
-      if (hit) return { matched: true, traversal: false, resolved: hit };
+      if (!norm.traversal) {
+        const hit = probeVirtualFile(norm.normalized, files);
+        if (hit) return { matched: true, traversal: false, resolved: hit };
+      }
     }
     return { matched: true, traversal: false, resolved: null };
   }
-
-  // 3) Explicit tsconfig.json compilerOptions.baseUrl fallback
-  if (tsConfig?.hasBaseUrl && !tsConfig.baseUrlTraversal) {
-    const norm = normalizeVirtualPath(spec, tsConfig.baseParts);
+  if (ts?.hasBaseUrl && !ts.baseUrlTraversal) {
+    const norm = normalizeVirtualPath(spec, ts.baseParts);
     if (!norm.traversal) {
       const hit = probeVirtualFile(norm.normalized, files);
       if (hit) return { matched: true, traversal: false, resolved: hit };
     }
   }
-
   return { matched: false, traversal: false, resolved: null };
 }
 

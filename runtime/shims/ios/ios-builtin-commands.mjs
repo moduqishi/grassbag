@@ -271,14 +271,78 @@ function assertSymlinkChainWithinSandbox(linkPath, state, rawLabel) {
   throw new SandboxPathError(`EACCES: permission denied (too many symbolic link levels): ${rawLabel}`);
 }
 
+function expandAndResolveCandidate(rawPath, state) {
+  const input = String(rawPath ?? '');
+  let expanded = input;
+  if (expanded === '~' || expanded.startsWith('~/')) {
+    const home = state.allowedRoots[0] || state.cwd;
+    expanded = expanded === '~' ? home : path.join(home, expanded.slice(2));
+  }
+  const mapped = mapGuestIfConfigured(expanded, state.env);
+  return path.isAbsolute(mapped) ? path.resolve(mapped) : path.resolve(state.cwd, mapped);
+}
+
+/**
+ * Walk a directory path segment-by-segment from root to target, validating every
+ * existing ancestor and the final target so that neither valid nor dangling
+ * symlinks can escape `state.allowedRoots`.
+ */
+function validateSafeDirectoryPath(rawPath, state, rawLabel = rawPath) {
+  const candidate = expandAndResolveCandidate(rawPath, state);
+  const parsedRoot = path.parse(candidate).root || path.sep;
+  const rel = path.relative(parsedRoot, candidate);
+  const segments = rel ? rel.split(path.sep).filter(Boolean) : [];
+
+  let current = parsedRoot;
+  for (let i = 0; i < segments.length; i += 1) {
+    const next = path.join(current, segments[i]);
+    let st;
+    try {
+      st = fs.lstatSync(next);
+    } catch (err) {
+      if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+        current = path.join(current, ...segments.slice(i));
+        break;
+      }
+      throw err;
+    }
+
+    if (st.isSymbolicLink()) {
+      if (isWithinAllowedRoots(current, state.allowedRoots)) {
+        current = assertSymlinkChainWithinSandbox(next, state, rawLabel);
+      } else {
+        try {
+          current = fs.realpathSync(next);
+        } catch {
+          current = path.join(next, ...segments.slice(i + 1));
+          break;
+        }
+      }
+    } else {
+      current = next;
+    }
+  }
+
+  const canonical = canonicalizePath(current);
+  if (!isWithinAllowedRoots(canonical, state.allowedRoots)) {
+    throw new SandboxPathError(`EACCES: permission denied (outside sandbox root): ${rawLabel}`);
+  }
+  return canonical;
+}
+
 /**
  * Validate a write/overwrite destination path:
- * 1. Parent directory realpath must be within `state.allowedRoots`.
+ * 1. Parent directory realpath (and all existing ancestors) must be within `state.allowedRoots`.
  * 2. Target must not be a protected root.
  * 3. If target already exists as a symlink, reject if `rejectAnySymlink` is set
  *    or if the symlink target (including dangling links) escapes the sandbox or hits a protected root.
  */
 function validateSafeWriteTarget(targetPath, state, rawLabel, { rejectAnySymlink = false } = {}) {
+  const candidate = expandAndResolveCandidate(targetPath, state);
+  const parentDir = path.dirname(candidate);
+  if (!state.allowedRoots.includes(canonicalizePath(candidate))) {
+    validateSafeDirectoryPath(parentDir, state, rawLabel);
+  }
   const safeTarget = resolveSafeLinkPath(targetPath, state);
   if (isProtectedRoot(safeTarget, state.allowedRoots)) {
     throw new SandboxPathError(`EACCES: refusing to overwrite protected root: ${rawLabel}`);
@@ -1170,7 +1234,7 @@ function cmdTouch(args, state) {
   if (files.length === 0) return makeResult(1, '', 'touch: missing file operand\n');
   const now = new Date();
   for (const f of files) {
-    const abs = resolveSafePath(f, state);
+    const abs = validateSafeWriteTarget(f, state, f);
     if (fs.existsSync(abs)) {
       fs.utimesSync(abs, now, now);
     } else if (!noCreate) {
@@ -1189,7 +1253,7 @@ function cmdMkdir(args, state) {
   }
   if (dirs.length === 0) return makeResult(1, '', 'mkdir: missing operand\n');
   for (const d of dirs) {
-    const abs = resolveSafePath(d, state);
+    const abs = validateSafeDirectoryPath(d, state, d);
     fs.mkdirSync(abs, { recursive });
   }
   return makeResult(0);
@@ -1339,8 +1403,8 @@ function cmdTee(args, state, stdinBuf) {
     else if (!a.startsWith('-')) files.push(a);
   }
   for (const f of files) {
-    const abs = resolveSafePath(f, state, { allowDevNull: true });
-    if (abs === '/dev/null') continue;
+    if (f === '/dev/null') continue;
+    const abs = validateSafeWriteTarget(f, state, f);
     if (append) fs.appendFileSync(abs, stdinBuf);
     else fs.writeFileSync(abs, stdinBuf);
   }
@@ -1353,7 +1417,8 @@ function cmdChmod(args, state) {
   const modeSpec = clean[0];
   const files = clean.slice(1);
   for (const f of files) {
-    const abs = resolveSafePath(f, state);
+    const linkPath = resolveSafeLinkPath(f, state);
+    const abs = assertSymlinkChainWithinSandbox(linkPath, state, f);
     if (/^[0-7]{3,4}$/.test(modeSpec)) {
       fs.chmodSync(abs, Number.parseInt(modeSpec, 8));
     } else {
@@ -2145,7 +2210,7 @@ function cmdSed(args, state, stdinBuf) {
 
   if (inPlace && files.length > 0) {
     for (const f of files) {
-      const abs = resolveSafePath(f, state);
+      const abs = validateSafeWriteTarget(f, state, f);
       const updated = runOnText(fs.readFileSync(abs, 'utf8'));
       fs.writeFileSync(abs, updated, 'utf8');
     }
@@ -3366,7 +3431,7 @@ function cmdTar(args, state, stdinBuf) {
   }
 
   if (!mode) return makeResult(1, '', 'tar: must specify one of -c, -x, or -t\n');
-  const baseDir = chdir ? resolveSafePath(chdir, state) : state.cwd;
+  const baseDir = chdir ? validateSafeDirectoryPath(chdir, state, chdir) : state.cwd;
 
   if (mode === 'c') {
     if (items.length === 0) return makeResult(1, '', 'tar: Cowardly refusing to create an empty archive\n');
@@ -3403,7 +3468,8 @@ function cmdTar(args, state, stdinBuf) {
     const rawTar = Buffer.concat(chunks);
     const payload = useGzip ? zlib.gzipSync(rawTar) : rawTar;
     if (archiveFile && archiveFile !== '-') {
-      fs.writeFileSync(resolveSafePath(archiveFile, state), payload);
+      const archiveTarget = validateSafeWriteTarget(archiveFile, state, archiveFile);
+      fs.writeFileSync(archiveTarget, payload);
       return makeResult(0, out.length > 0 ? `${out.join('\n')}\n` : '');
     }
     return makeResult(0, payload);
@@ -3428,15 +3494,24 @@ function cmdTar(args, state, stdinBuf) {
       throw new SandboxPathError(`tar: refusing symlink/hardlink entry in archive: ${entry.name}`);
     }
     const safeRel = sanitizeTarEntryName(entry.name);
-    const destAbs = resolveSafePath(path.join(baseDir, safeRel), state);
-    if (!destAbs.startsWith(`${baseDir}${path.sep}`) && destAbs !== baseDir) {
-      throw new SandboxPathError(`tar: extracted path escapes target directory: ${entry.name}`);
-    }
+    const rawDest = path.join(baseDir, safeRel);
     if (entry.typeFlag === '5' || entry.name.endsWith('/')) {
-      fs.mkdirSync(destAbs, { recursive: true });
+      const safeDir = validateSafeDirectoryPath(rawDest, state, entry.name);
+      if (!safeDir.startsWith(`${baseDir}${path.sep}`) && safeDir !== baseDir) {
+        throw new SandboxPathError(`tar: extracted path escapes target directory: ${entry.name}`);
+      }
+      fs.mkdirSync(safeDir, { recursive: true });
     } else {
-      fs.mkdirSync(path.dirname(destAbs), { recursive: true });
-      fs.writeFileSync(destAbs, entry.data);
+      const safeParent = validateSafeDirectoryPath(path.dirname(rawDest), state, entry.name);
+      if (!safeParent.startsWith(`${baseDir}${path.sep}`) && safeParent !== baseDir) {
+        throw new SandboxPathError(`tar: extracted path escapes target directory: ${entry.name}`);
+      }
+      const safeFile = validateSafeWriteTarget(path.join(safeParent, path.basename(rawDest)), state, entry.name);
+      if (!safeFile.startsWith(`${baseDir}${path.sep}`) && safeFile !== baseDir) {
+        throw new SandboxPathError(`tar: extracted path escapes target directory: ${entry.name}`);
+      }
+      fs.mkdirSync(safeParent, { recursive: true });
+      fs.writeFileSync(safeFile, entry.data);
     }
     if (verbose) out.push(entry.name);
   }
@@ -3662,6 +3737,10 @@ async function cmdCurl(args, state) {
     return makeResult(1, '', `${initialCheck.error}\n`);
   }
 
+  if (outputPath && outputPath !== '/dev/null') {
+    validateSafeWriteTarget(outputPath, state, outputPath);
+  }
+
   const signals = [AbortSignal.timeout(Math.round(maxTimeSec * 1000))];
   if (state.signal) signals.push(state.signal);
   const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
@@ -3771,8 +3850,10 @@ async function cmdCurl(args, state) {
       : bodyBuf;
 
   if (outputPath) {
-    const abs = resolveSafePath(outputPath, state, { allowDevNull: true });
-    if (abs !== '/dev/null') fs.writeFileSync(abs, outBuf);
+    if (outputPath !== '/dev/null') {
+      const abs = validateSafeWriteTarget(outputPath, state, outputPath);
+      fs.writeFileSync(abs, outBuf);
+    }
     outBuf = Buffer.alloc(0);
   }
   if (writeOut) {
@@ -4493,7 +4574,8 @@ async function executeSimpleCommandNode(node, state, stdinBuf) {
 
   const resolveRedirTarget = (targetWord) => {
     const target = expandWord(targetWord, cmdEnv, state.lastExitCode, state.positionalArgs).text;
-    return resolveSafePath(target, state, { allowDevNull: true });
+    if (target === '/dev/null') return '/dev/null';
+    return validateSafeWriteTarget(target, state, target);
   };
 
   try {
@@ -4554,8 +4636,9 @@ async function executeSimpleCommandNode(node, state, stdinBuf) {
 
     const writeBuf = (dest, data) => {
       if (!dest || dest.abs === '/dev/null') return;
-      if (dest.append) fs.appendFileSync(dest.abs, data);
-      else fs.writeFileSync(dest.abs, data);
+      const safeDest = validateSafeWriteTarget(dest.abs, state, dest.abs);
+      if (dest.append) fs.appendFileSync(safeDest, data);
+      else fs.writeFileSync(safeDest, data);
     };
 
     if (mergeErrToOut && stdoutDest && stderrDest && stdoutDest.abs === stderrDest.abs) {

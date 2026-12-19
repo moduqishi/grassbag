@@ -2689,42 +2689,49 @@ class _MiniAppAiBuilderSheetContentState
         // ── Bottom Action Bar ──────────────────────────────────────────────
         Row(
           children: [
-            Semantics(
-              button: true,
-              enabled: !widget.isTemporaryChat && goalReady,
-              label: '复制 AI 指令',
-              child: Tooltip(
-                message: '复制 AI 指令',
-                child: Opacity(
-                  opacity: (!widget.isTemporaryChat && goalReady) ? 1.0 : 0.42,
-                  child: GrassBagSpringTap(
-                    key: const ValueKey('ai-builder-copy'),
-                    onTap: (!widget.isTemporaryChat && goalReady)
-                        ? () => unawaited(_handleCopy())
-                        : () {},
-                    pressedScale: 0.95,
-                    borderRadius: 22,
-                    child: Container(
-                      width: 44,
-                      height: 44,
-                      alignment: Alignment.center,
-                      decoration: ShapeDecoration(
-                        color: t.isDark
-                            ? Colors.white.withValues(alpha: 0.08)
-                            : Colors.white.withValues(alpha: 0.78),
-                        shape: CircleBorder(
-                          side: BorderSide(color: hairline, width: 0.5),
+            Builder(
+              builder: (context) {
+                final copyEnabled = !widget.isTemporaryChat && goalReady;
+                final copyFill = t.isDark
+                    ? Colors.white.withValues(alpha: copyEnabled ? 0.08 : 0.034)
+                    : Colors.white.withValues(alpha: copyEnabled ? 0.78 : 0.36);
+                final copyRim = copyEnabled
+                    ? hairline
+                    : hairline.withValues(alpha: hairline.a * 0.48);
+                final copyIconColor = copyEnabled
+                    ? t.text2
+                    : t.text2.withValues(alpha: t.text2.a * 0.42);
+                return Semantics(
+                  button: true,
+                  enabled: copyEnabled,
+                  label: '复制 AI 指令',
+                  child: Tooltip(
+                    message: '复制 AI 指令',
+                    child: GrassBagSpringTap(
+                      key: const ValueKey('ai-builder-copy'),
+                      onTap: copyEnabled ? () => unawaited(_handleCopy()) : () {},
+                      pressedScale: 0.95,
+                      borderRadius: 22,
+                      child: Container(
+                        width: 44,
+                        height: 44,
+                        alignment: Alignment.center,
+                        decoration: ShapeDecoration(
+                          color: copyFill,
+                          shape: CircleBorder(
+                            side: BorderSide(color: copyRim, width: 0.5),
+                          ),
                         ),
-                      ),
-                      child: Icon(
-                        CupertinoIcons.doc_on_doc,
-                        size: 17,
-                        color: t.text2,
+                        child: Icon(
+                          CupertinoIcons.doc_on_doc,
+                          size: 17,
+                          color: copyIconColor,
+                        ),
                       ),
                     ),
                   ),
-                ),
-              ),
+                );
+              },
             ),
             const SizedBox(width: 10),
             Expanded(
@@ -2864,19 +2871,22 @@ class _MiniPillChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final bg = selected
+    final baseBg = selected
         ? accent.withValues(alpha: t.isDark ? 0.20 : 0.12)
         : (t.isDark
             ? Colors.white.withValues(alpha: 0.065)
             : const Color(0x0B0E1E32));
-    final rim = selected
+    final baseRim = selected
         ? accent.withValues(alpha: t.isDark ? 0.36 : 0.24)
         : (t.isDark
             ? Colors.white.withValues(alpha: 0.07)
             : const Color(0x100E1E32));
-    final fg = selected
+    final baseFg = selected
         ? (t.isDark ? Color.lerp(accent, Colors.white, 0.28)! : accent)
         : t.text2;
+    final bg = enabled ? baseBg : baseBg.withValues(alpha: baseBg.a * 0.48);
+    final rim = enabled ? baseRim : baseRim.withValues(alpha: baseRim.a * 0.48);
+    final fg = enabled ? baseFg : baseFg.withValues(alpha: baseFg.a * 0.48);
 
     final chip = Container(
       padding: EdgeInsets.symmetric(
@@ -2909,7 +2919,7 @@ class _MiniPillChip extends StatelessWidget {
       ),
     );
 
-    if (!enabled) return Opacity(opacity: 0.48, child: chip);
+    if (!enabled) return chip;
     return GrassBagSpringTap(
       onTap: onTap,
       pressedScale: 0.96,
@@ -3018,7 +3028,7 @@ class _MiniAppThemePresetCard extends StatelessWidget {
       ),
     );
 
-    if (!enabled) return Opacity(opacity: 0.48, child: body);
+    if (!enabled) return GrassBagControlledOpacity(opacity: 0.48, child: body);
     return Semantics(
       button: true,
       selected: selected,
@@ -3082,8 +3092,8 @@ class _MiniAppThemePresetThumbnail extends StatelessWidget {
     return DecoratedBox(
       decoration: BoxDecoration(
         gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
           colors: [topBg, botBg],
         ),
       ),
@@ -3492,22 +3502,43 @@ class _AccentSwatchDot extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final ringColor = color ?? t.primary;
+    final alphaScale = enabled ? 1.0 : 0.45;
+    final baseRingColor = color ?? t.primary;
+    final ringColor = enabled
+        ? baseRingColor
+        : baseRingColor.withValues(alpha: baseRingColor.a * alphaScale);
+    final baseFill = color ??
+        (t.isDark
+            ? Colors.white.withValues(alpha: 0.10)
+            : const Color(0x140E1E32));
+    final fillColor =
+        enabled ? baseFill : baseFill.withValues(alpha: baseFill.a * alphaScale);
+    final baseInnerBorder = t.isDark
+        ? Colors.white.withValues(alpha: 0.22)
+        : const Color(0x280E1E32);
+    final innerBorderColor = enabled
+        ? baseInnerBorder
+        : baseInnerBorder.withValues(alpha: baseInnerBorder.a * alphaScale);
+    final baseIconColor = selected ? t.primary : t.text3;
+    final iconColor = enabled
+        ? baseIconColor
+        : baseIconColor.withValues(alpha: baseIconColor.a * alphaScale);
+    final baseDotColor =
+        color == null ? null : MiniAppThemeColorUtils.accessibleOnColor(color!);
+    final dotColor = baseDotColor == null || enabled
+        ? baseDotColor
+        : baseDotColor.withValues(alpha: baseDotColor.a * alphaScale);
+
     final inner = Container(
       width: 24,
       height: 24,
       alignment: Alignment.center,
       decoration: BoxDecoration(
-        color: color ??
-            (t.isDark
-                ? Colors.white.withValues(alpha: 0.10)
-                : const Color(0x140E1E32)),
+        color: fillColor,
         shape: BoxShape.circle,
-        border: color == null
+        border: (color == null && !selected)
             ? Border.all(
-                color: t.isDark
-                    ? Colors.white.withValues(alpha: 0.22)
-                    : const Color(0x280E1E32),
+                color: innerBorderColor,
                 width: 0.8,
               )
             : null,
@@ -3516,14 +3547,14 @@ class _AccentSwatchDot extends StatelessWidget {
           ? Icon(
               CupertinoIcons.sparkles,
               size: 12,
-              color: selected ? t.primary : t.text3,
+              color: iconColor,
             )
           : (selected
               ? Container(
                   width: 7,
                   height: 7,
                   decoration: BoxDecoration(
-                    color: MiniAppThemeColorUtils.accessibleOnColor(color!),
+                    color: dotColor,
                     shape: BoxShape.circle,
                   ),
                 )
@@ -3554,7 +3585,7 @@ class _AccentSwatchDot extends StatelessWidget {
                 borderRadius: 99,
                 child: framed,
               )
-            : Opacity(opacity: 0.45, child: framed),
+            : framed,
       ),
     );
   }
@@ -3586,48 +3617,58 @@ class _CapabilityToggleRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    return Opacity(
-      opacity: enabled ? 1.0 : 0.48,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 7),
-        child: Row(
-          children: [
-            Icon(
-              icon,
-              size: 16,
-              color: value ? accent : t.text3,
-            ),
-            const SizedBox(width: 9),
-            Expanded(
-              child: Text(
-                title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 13.2,
-                  fontWeight: FontWeight.w500,
-                  color: t.text,
-                ),
-              ),
-            ),
-            const SizedBox(width: 6),
-            Text(
-              value ? '已开' : caption,
+    final baseIconColor = value ? accent : t.text3;
+    final baseTitleColor = t.text;
+    final baseCaptionColor = value ? accent : t.text3;
+    final iconColor = enabled
+        ? baseIconColor
+        : baseIconColor.withValues(alpha: baseIconColor.a * 0.48);
+    final titleColor = enabled
+        ? baseTitleColor
+        : baseTitleColor.withValues(alpha: baseTitleColor.a * 0.48);
+    final captionColor = enabled
+        ? baseCaptionColor
+        : baseCaptionColor.withValues(alpha: baseCaptionColor.a * 0.48);
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 7),
+      child: Row(
+        children: [
+          Icon(
+            icon,
+            size: 16,
+            color: iconColor,
+          ),
+          const SizedBox(width: 9),
+          Expanded(
+            child: Text(
+              title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: TextStyle(
-                fontSize: 11,
-                fontWeight: value ? FontWeight.w600 : FontWeight.w400,
-                color: value ? accent : t.text3,
+                fontSize: 13.2,
+                fontWeight: FontWeight.w500,
+                color: titleColor,
               ),
             ),
-            const SizedBox(width: 8),
-            GrassBagGlassSwitch(
-              key: switchKey,
-              value: value,
-              tier: tier,
-              onChanged: enabled ? onChanged : null,
+          ),
+          const SizedBox(width: 6),
+          Text(
+            value ? '已开' : caption,
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: value ? FontWeight.w600 : FontWeight.w400,
+              color: captionColor,
             ),
-          ],
-        ),
+          ),
+          const SizedBox(width: 8),
+          GrassBagGlassSwitch(
+            key: switchKey,
+            value: value,
+            tier: tier,
+            onChanged: enabled ? onChanged : null,
+          ),
+        ],
       ),
     );
   }

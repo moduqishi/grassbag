@@ -645,13 +645,6 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
                                         darkTokens.primary.withValues(alpha: 0.0),
                                       ],
                                     ),
-                                    boxShadow: [
-                                      BoxShadow(
-                                        color: darkTokens.primary.withValues(alpha: 0.55),
-                                        blurRadius: 12,
-                                        spreadRadius: 1,
-                                      ),
-                                    ],
                                   ),
                                 ),
                               ),
@@ -720,9 +713,9 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
                             tier: tier,
                             size: 44,
                             iconSize: 18,
-                            iconColor: torchOn ? const Color(0xFFFDE68A) : Colors.white,
+                            iconColor: torchOn ? darkTokens.warn : Colors.white,
                             tintColor: torchOn
-                                ? const Color(0x52D97706)
+                                ? darkTokens.warn.withValues(alpha: 0.22)
                                 : Colors.black.withValues(alpha: 0.46),
                             platformViewBackdrop: true,
                             onTap: _toggleTorch,
@@ -882,21 +875,13 @@ class _ScannerCutoutPainter extends CustomPainter {
       Paint()..color = Colors.black.withValues(alpha: 0.56),
     );
 
-    // Subtle 135° Fresnel glass rim
+    // Uniform translucent neutral hairline rim so the circular-arc brackets stay prominent
     canvas.drawRRect(
       rrect,
       Paint()
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.2
-        ..shader = LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [
-            Colors.white.withValues(alpha: 0.56),
-            Colors.white.withValues(alpha: 0.18),
-            Colors.white.withValues(alpha: 0.36),
-          ],
-        ).createShader(rect),
+        ..strokeWidth = 0.8
+        ..color = Colors.white.withValues(alpha: 0.24),
     );
 
     // Crisp luminous circular-arc corner brackets matching the exact 26pt cutout radius

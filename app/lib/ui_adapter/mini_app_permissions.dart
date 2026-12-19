@@ -125,12 +125,49 @@ enum GbMiniAppPermission {
     icon: CupertinoIcons.lock_shield_fill,
     risk: GbPermissionRisk.medium,
   ),
+  biometrics(
+    id: 'biometrics',
+    label: '生物识别验证',
+    description: '调起 Face ID / Touch ID / 指纹或设备锁屏验证身份（LocalAuth）',
+    icon: CupertinoIcons.lock_circle_fill,
+    risk: GbPermissionRisk.medium,
+  ),
+  calendar(
+    id: 'calendar',
+    label: '系统日历与提醒',
+    description: '读取、创建与管理设备原生系统日历日程与提醒事项（Calendar / Reminder）',
+    icon: CupertinoIcons.calendar,
+    risk: GbPermissionRisk.medium,
+  ),
+  contacts(
+    id: 'contacts',
+    label: '系统通讯录',
+    description: '检索与读取设备系统通讯录联系人信息（Contacts）',
+    icon: CupertinoIcons.person_2_fill,
+    risk: GbPermissionRisk.medium,
+  ),
   ai(
     id: 'ai',
     label: 'GrassBag AI 对话与模型',
     description: '读取当前模型/会话列表，或向 GrassBag AI 对话发送指令',
     icon: CupertinoIcons.sparkles,
     risk: GbPermissionRisk.medium,
+    isGrassBagExclusive: true,
+  ),
+  agent(
+    id: 'agent',
+    label: '自主多轮 Agent 引擎',
+    description: '运行多轮自主推理 Agent 并在授权范围内回调小程序自定义工具（GrassBag.agent）',
+    icon: CupertinoIcons.bolt_circle_fill,
+    risk: GbPermissionRisk.medium,
+    isGrassBagExclusive: true,
+  ),
+  mcp(
+    id: 'mcp',
+    label: '宿主 MCP 工具调用',
+    description: '高危权限：枚举并调用宿主机已接入的 MCP 外部工具服务（GrassBag.mcp）',
+    icon: CupertinoIcons.wrench_fill,
+    risk: GbPermissionRisk.high,
     isGrassBagExclusive: true,
   ),
   workspace(
@@ -141,12 +178,28 @@ enum GbMiniAppPermission {
     risk: GbPermissionRisk.medium,
     isGrassBagExclusive: true,
   ),
+  workspaceWrite(
+    id: 'workspace_write',
+    label: '工作区写入与 Git 变更',
+    description: '高危权限：向宿主机工作区写入文件、应用补丁或暂存 Git 变更（GrassBag.workspace）',
+    icon: CupertinoIcons.pencil_ellipsis_rectangle,
+    risk: GbPermissionRisk.high,
+    isGrassBagExclusive: true,
+  ),
   hostRpc(
     id: 'host_rpc',
     label: '主机遥测与控制',
     description: '读取已连接主机状态、服务能力与调用授权 SDUI 动作',
     icon: CupertinoIcons.desktopcomputer,
     risk: GbPermissionRisk.medium,
+    isGrassBagExclusive: true,
+  ),
+  hostExec(
+    id: 'host_exec',
+    label: '宿主机安全命令执行',
+    description: '高危权限：在宿主机工作区执行受控终端命令（GrassBag.host.exec）',
+    icon: CupertinoIcons.chevron_left_slash_chevron_right,
+    risk: GbPermissionRisk.high,
     isGrassBagExclusive: true,
   ),
   automation(
@@ -157,10 +210,18 @@ enum GbMiniAppPermission {
     risk: GbPermissionRisk.medium,
     isGrassBagExclusive: true,
   ),
+  mesh(
+    id: 'mesh',
+    label: '跨设备 Mesh 同步与接力',
+    description: '在已配对设备间同步键值状态并发起小程序跨端接力（GrassBag.mesh）',
+    icon: CupertinoIcons.arrow_2_circlepath_circle_fill,
+    risk: GbPermissionRisk.medium,
+    isGrassBagExclusive: true,
+  ),
   phoneControl(
     id: 'phone_control',
     label: '本机设备高级控制 / ADB',
-    description: '高危权限：查询系统权限状态、ADB/Shizuku 通道并执行特权命令',
+    description: '高危权限：查询系统权限状态、ADB/Shizuku 通道、UI 自动化控制与特权命令',
     icon: CupertinoIcons.shield_lefthalf_fill,
     risk: GbPermissionRisk.high,
     isGrassBagExclusive: true,
@@ -192,18 +253,26 @@ enum GbMiniAppPermission {
       if (p.id == norm || p.name.toLowerCase() == norm) return p;
     }
     return switch (norm) {
-      'http' || 'internet' || 'fetch' || 'websocket' => GbMiniAppPermission.network,
+      'http' || 'internet' || 'fetch' || 'websocket' || 'eventsource' => GbMiniAppPermission.network,
       'pasteboard' => GbMiniAppPermission.clipboard,
       'notification' || 'notify' => GbMiniAppPermission.notifications,
       'file' || 'filemanager' || 'fs' || 'document' => GbMiniAppPermission.files,
-      'photo' || 'photos' || 'gallery' => GbMiniAppPermission.media,
+      'photo' || 'photos' || 'gallery' || 'vision' || 'ocr' => GbMiniAppPermission.media,
       'mic' || 'microphone' || 'tts' => GbMiniAppPermission.speech,
       'gps' || 'geo' || 'geolocation' => GbMiniAppPermission.location,
       'safari' || 'url' => GbMiniAppPermission.browser,
       'secret' || 'secrets' || 'vault' => GbMiniAppPermission.keychain,
+      'localauth' || 'local_auth' || 'biometric' || 'faceid' || 'touchid' => GbMiniAppPermission.biometrics,
+      'calendars' || 'reminder' || 'reminders' || 'eventkit' => GbMiniAppPermission.calendar,
+      'contact' || 'addressbook' => GbMiniAppPermission.contacts,
+      'agent_loop' || 'autonomous_agent' => GbMiniAppPermission.agent,
+      'mcp_tools' || 'mcp_call' => GbMiniAppPermission.mcp,
+      'workspace_edit' || 'workspace_patch' || 'git' => GbMiniAppPermission.workspaceWrite,
       'host' || 'rpc' || 'dsh' => GbMiniAppPermission.hostRpc,
+      'host_command' || 'exec' => GbMiniAppPermission.hostExec,
       'cron' || 'schedule' || 'schedules' => GbMiniAppPermission.automation,
-      'phone' || 'adb' || 'shell' || 'terminal' => GbMiniAppPermission.phoneControl,
+      'handoff' || 'mesh_sync' => GbMiniAppPermission.mesh,
+      'phone' || 'adb' || 'shell' || 'terminal' || 'phonecontrol' => GbMiniAppPermission.phoneControl,
       _ => null,
     };
   }
@@ -622,23 +691,32 @@ class GbMiniAppPermissionManager extends ChangeNotifier {
       match(RegExp(r'\bStorage\b'), GbMiniAppPermission.storage);
       match(RegExp(r'\bHapticFeedback\b|\bhaptic\b'), GbMiniAppPermission.haptics);
       match(RegExp(r'\bDevice\b'), GbMiniAppPermission.device);
-      match(RegExp(r'\b(fetch|Network|WebSocket|SSHClient|WebScraper)\b'),
+      match(RegExp(r'\b(fetch|Network|WebSocket|EventSource|SSHClient|WebScraper)\b'),
           GbMiniAppPermission.network);
       match(RegExp(r'\b(Pasteboard|Clipboard)\b'), GbMiniAppPermission.clipboard);
       match(RegExp(r'\bNotification\b'), GbMiniAppPermission.notifications);
       match(RegExp(r'\b(FileManager|DocumentPicker)\b'), GbMiniAppPermission.files);
-      match(RegExp(r'\b(Photo|Photos)\b'), GbMiniAppPermission.media);
+      match(RegExp(r'\b(Photo|Photos|Vision)\b'), GbMiniAppPermission.media);
       match(RegExp(r'\bCamera\b'), GbMiniAppPermission.camera);
       match(RegExp(r'\bSpeech\b'), GbMiniAppPermission.speech);
       match(RegExp(r'\bLocation\.'), GbMiniAppPermission.location);
       match(RegExp(r'\b(Safari|Browser)\b'), GbMiniAppPermission.browser);
       match(RegExp(r'\bShareSheet\b'), GbMiniAppPermission.share);
       match(RegExp(r'\bKeychain\b'), GbMiniAppPermission.keychain);
+      match(RegExp(r'\bLocalAuth\b'), GbMiniAppPermission.biometrics);
+      match(RegExp(r'\b(Calendar|Reminder|Reminders)\b'), GbMiniAppPermission.calendar);
+      match(RegExp(r'\b(Contacts|Contact)\b'), GbMiniAppPermission.contacts);
       match(RegExp(r'\b(GrassBag|gb)\.ai\b'), GbMiniAppPermission.ai);
+      match(RegExp(r'\b(GrassBag|gb)\.agent\b'), GbMiniAppPermission.agent);
+      match(RegExp(r'\b(GrassBag|gb)\.mcp\b'), GbMiniAppPermission.mcp);
       match(RegExp(r'\b(GrassBag|gb)\.workspace\b'), GbMiniAppPermission.workspace);
+      match(RegExp(r'\b(GrassBag|gb)\.workspace\.(writeFile|applyPatch|git)\b'),
+          GbMiniAppPermission.workspaceWrite);
       match(RegExp(r'\b(GrassBag|gb)\.host\b'), GbMiniAppPermission.hostRpc);
+      match(RegExp(r'\b(GrassBag|gb)\.host\.exec\b'), GbMiniAppPermission.hostExec);
       match(RegExp(r'\b(GrassBag|gb)\.cron\b'), GbMiniAppPermission.automation);
-      match(RegExp(r'\b(GrassBag|gb)\.phone\b'), GbMiniAppPermission.phoneControl);
+      match(RegExp(r'\b(GrassBag|gb)\.mesh\b'), GbMiniAppPermission.mesh);
+      match(RegExp(r'\b(GrassBag|gb)\.(phone|phoneControl)\b'), GbMiniAppPermission.phoneControl);
     }
     return found.toList(growable: false);
   }

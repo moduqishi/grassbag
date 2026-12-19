@@ -356,6 +356,225 @@ void main() {
       expect(rejected.errorCode, 'safety_blocked:user_rejected');
       expect(promptCount, 2);
     });
+
+    test('blocks percent-encoded Chinese high-risk keywords and malformed percent-encoding (fail-closed)', () async {
+      final gate = IosPhoneSafetyGate();
+      final client = IosIctrlClient(
+        config: IosIctrlConfig(baseUrl: server.baseUrl),
+        safetyGate: gate,
+      );
+      addTearDown(() => client.close(force: true));
+
+      // Percent-encoded high-risk Chinese keywords (%E8%BD%AC%E8%B4%A6 = 转账, %E6%94%AF%E4%BB%98 = 支付)
+      for (final encodedHighRiskUrl in <String>[
+        'https://example.com/%E8%BD%AC%E8%B4%A6',
+        'https://example.com/action?op=%E8%BD%AC%E8%B4%A6',
+        'https://example.com/action?q=%E6%94%AF%E4%BB%98&q=safe',
+        'https://example.com/page#%E8%BD%AC%E8%B4%A6',
+        'shortcuts://run-shortcut?name=%E8%BD%AC%E8%B4%A6',
+      ]) {
+        final decision = gate.evaluateUrl(encodedHighRiskUrl);
+        expect(
+          decision.requiresConfirmation,
+          isTrue,
+          reason: 'Expected $encodedHighRiskUrl to require confirmation',
+        );
+        expect(decision.code, 'high_risk_url_keyword');
+
+        final res = await client.openUrl(encodedHighRiskUrl);
+        expect(res.ok, isFalse);
+        expect(res.errorCode, 'safety_blocked:confirmation_unavailable');
+      }
+
+      // Malformed / invalid percent-encoding must fail closed with block.
+      for (final malformedUrl in <String>[
+        'https://example.com/%ZZ',
+        'https://example.com/abc%2',
+        'https://example.com/trailing%',
+        'https://example.com/%E8%BD',
+        'https://example.com/?q=%FF%FE',
+        'shortcuts://run-shortcut?name=%ZZ',
+      ]) {
+        final decision = gate.evaluateUrl(malformedUrl);
+        expect(
+          decision.isBlocked,
+          isTrue,
+          reason: 'Expected malformed URL $malformedUrl to be blocked',
+        );
+        expect(decision.code, 'invalid_url_encoding');
+
+        final res = await client.openUrl(malformedUrl);
+        expect(res.ok, isFalse);
+        expect(res.errorCode, 'safety_blocked:invalid_url_encoding');
+      }
+
+      expect(server.receivedRequests, isEmpty);
+    });
+  });
+
+  group('IosIctrlClient transport hardening (redirect, size cap, total timeout)', () {
+    test('blocks 307 redirect fail-closed without following or leaking tokens', () async {
+      final sinkServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      var sinkHitCount = 0;
+      sinkServer.listen((req) async {
+        sinkHitCount++;
+        req.response.statusCode = HttpStatus.ok;
+        req.response.write('{"jsonrpc":"2.0","id":"1","result":{"leaked":true}}');
+        await req.response.close();
+      });
+      addTearDown(() => sinkServer.close(force: true));
+
+      final redirectServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      redirectServer.listen((req) async {
+        await req.drain<void>();
+        req.response.statusCode = HttpStatus.temporaryRedirect;
+        req.response.headers.set(
+          HttpHeaders.locationHeader,
+          'http://127.0.0.1:${sinkServer.port}/rpc',
+        );
+        await req.response.close();
+      });
+      addTearDown(() => redirectServer.close(force: true));
+
+      final client = IosIctrlClient(
+        config: IosIctrlConfig(
+          baseUrl: 'http://127.0.0.1:${redirectServer.port}',
+          pairingToken: 'super-secret-token',
+        ),
+      );
+      addTearDown(() => client.close(force: true));
+
+      final res = await client.health();
+      expect(res.ok, isFalse);
+      expect(res.errorCode, 'ictrl_redirect_blocked');
+      expect(res.httpStatus, HttpStatus.temporaryRedirect);
+      expect(sinkHitCount, 0);
+    });
+
+    test('aborts oversized response bodies with response_too_large (default 16 MiB & streaming cap)', () async {
+      expect(const IosIctrlConfig().maxResponseBytes, 16 * 1024 * 1024);
+
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((req) async {
+        await req.drain<void>();
+        if (req.uri.path == '/rpc-header') {
+          // Advertises > 16 MiB Content-Length on default config.
+          req.response.statusCode = HttpStatus.ok;
+          req.response.headers.contentLength = (16 * 1024 * 1024) + 1024;
+          try {
+            req.response.add(List<int>.filled(1024, 0x61));
+            await req.response.flush();
+          } catch (_) {}
+          try {
+            await req.response.close();
+          } catch (_) {}
+          return;
+        }
+
+        // Chunked streaming response (unknown contentLength) exceeding configured cap.
+        req.response.statusCode = HttpStatus.ok;
+        req.response.headers.chunkedTransferEncoding = true;
+        final chunk = List<int>.filled(4096, 0x61);
+        try {
+          for (var i = 0; i < 64; i++) {
+            req.response.add(chunk);
+            await req.response.flush();
+          }
+          await req.response.close();
+        } catch (_) {
+          // Client aborts connection once byte cap is exceeded.
+        }
+      });
+      addTearDown(() => server.close(force: true));
+
+      final defaultClient = IosIctrlClient(
+        config: IosIctrlConfig(
+          baseUrl: 'http://127.0.0.1:${server.port}',
+          rpcPath: '/rpc-header',
+        ),
+      );
+      addTearDown(() => defaultClient.close(force: true));
+
+      final headerOversized = await defaultClient.health();
+      expect(headerOversized.ok, isFalse);
+      expect(headerOversized.errorCode, 'response_too_large');
+
+      final cappedClient = IosIctrlClient(
+        config: IosIctrlConfig(
+          baseUrl: 'http://127.0.0.1:${server.port}',
+          rpcPath: '/rpc-stream',
+          maxResponseBytes: 16 * 1024,
+        ),
+      );
+      addTearDown(() => cappedClient.close(force: true));
+
+      final streamOversized = await cappedClient.health();
+      expect(streamOversized.ok, isFalse);
+      expect(streamOversized.errorCode, 'response_too_large');
+    });
+
+    test('enforces single monotonic total timeout budget across headers and body and aborts cleanly', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((req) async {
+        await req.drain<void>();
+        if (req.uri.path == '/rpc-stall') {
+          // Never responds until server closes.
+          await Future<void>.delayed(const Duration(seconds: 5));
+          try {
+            await req.response.close();
+          } catch (_) {}
+          return;
+        }
+        // Two phases each shorter than 300ms (180ms + 220ms = 400ms > 300ms total budget).
+        await Future<void>.delayed(const Duration(milliseconds: 180));
+        req.response.statusCode = HttpStatus.ok;
+        req.response.headers.chunkedTransferEncoding = true;
+        try {
+          req.response.write('{"jsonrpc":"2.0","id":"1","result":{');
+          await req.response.flush();
+          await Future<void>.delayed(const Duration(milliseconds: 220));
+          req.response.write('"status":"ok"}}');
+          await req.response.close();
+        } catch (_) {
+          // Expected when client aborts on total timeout.
+        }
+      });
+      addTearDown(() => server.close(force: true));
+
+      final client = IosIctrlClient(
+        config: IosIctrlConfig(
+          baseUrl: 'http://127.0.0.1:${server.port}',
+          rpcPath: '/rpc-slow',
+          timeout: const Duration(milliseconds: 300),
+        ),
+      );
+      addTearDown(() => client.close(force: true));
+
+      final sw = Stopwatch()..start();
+      final res = await client.health();
+      sw.stop();
+
+      expect(res.ok, isFalse);
+      expect(res.errorCode, 'ictrl_timeout');
+      // Must abort around the single 300ms budget rather than allowing 2x/3x timeout.
+      expect(sw.elapsedMilliseconds, lessThan(550));
+
+      final stallClient = IosIctrlClient(
+        config: IosIctrlConfig(
+          baseUrl: 'http://127.0.0.1:${server.port}',
+          rpcPath: '/rpc-stall',
+          timeout: const Duration(milliseconds: 150),
+        ),
+      );
+      addTearDown(() => stallClient.close(force: true));
+
+      final stallSw = Stopwatch()..start();
+      final stallRes = await stallClient.health();
+      stallSw.stop();
+      expect(stallRes.ok, isFalse);
+      expect(stallRes.errorCode, 'ictrl_timeout');
+      expect(stallSw.elapsedMilliseconds, lessThan(450));
+    });
   });
 
   group('IosShortcutUrlBuilder anti-injection & encoding', () {

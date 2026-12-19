@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 /// Orientation reported by iOS native `deviceInfo()` for coordinate mapping.
 enum IosScreenOrientation {
@@ -447,6 +448,17 @@ class IosPhoneSafetyGate {
         timestamp: DateTime.now().toUtc(),
       ));
     }
+    if (RegExp(r'%(?![0-9a-fA-F]{2})').hasMatch(trimmed)) {
+      return _record(IosSafetyDecision(
+        action: IosSafetyAction.block,
+        code: 'invalid_url_encoding',
+        reason: 'URL 包含畸形或非法的百分号编码，已按 fail-closed 原则拦截',
+        actionType: actionType,
+        target: trimmed,
+        matchedRule: 'url.percent_encoding',
+        timestamp: DateTime.now().toUtc(),
+      ));
+    }
 
     final uri = Uri.tryParse(trimmed);
     if (uri == null || !uri.hasScheme || !_schemeRegex.hasMatch(uri.scheme)) {
@@ -512,9 +524,41 @@ class IosPhoneSafetyGate {
       }
     }
 
+    final String decodedPath;
+    final Map<String, List<String>> decodedQueryParams;
+    final String decodedFragment;
+    try {
+      decodedPath = Uri.decodeComponent(uri.path);
+      decodedQueryParams = uri.queryParametersAll;
+      decodedFragment = uri.hasFragment ? Uri.decodeComponent(uri.fragment) : '';
+    } on ArgumentError {
+      return _record(IosSafetyDecision(
+        action: IosSafetyAction.block,
+        code: 'invalid_url_encoding',
+        reason: 'URL 包含非法的百分号编码，已按 fail-closed 原则拦截',
+        actionType: actionType,
+        target: trimmed,
+        matchedRule: 'url.percent_encoding',
+        timestamp: DateTime.now().toUtc(),
+      ));
+    } on FormatException {
+      return _record(IosSafetyDecision(
+        action: IosSafetyAction.block,
+        code: 'invalid_url_encoding',
+        reason: 'URL 包含非法的 UTF-8 百分号编码序列，已按 fail-closed 原则拦截',
+        actionType: actionType,
+        target: trimmed,
+        matchedRule: 'url.percent_encoding',
+        timestamp: DateTime.now().toUtc(),
+      ));
+    }
+
     if (scheme == 'shortcuts') {
+      final shortcutNames = decodedQueryParams['name'];
+      final shortcutName =
+          (shortcutNames != null && shortcutNames.isNotEmpty) ? shortcutNames.last : null;
       if (uri.host.toLowerCase() != 'run-shortcut' ||
-          (uri.queryParameters['name']?.trim().isEmpty ?? true)) {
+          (shortcutName?.trim().isEmpty ?? true)) {
         return _record(IosSafetyDecision(
           action: IosSafetyAction.block,
           code: 'invalid_shortcut_url',
@@ -527,7 +571,22 @@ class IosPhoneSafetyGate {
       }
     }
 
-    final matchedKeyword = _matchHighRiskKeyword(trimmed);
+    String? matchedKeyword = _matchHighRiskKeyword(trimmed);
+    matchedKeyword ??= _matchHighRiskKeyword(decodedPath);
+    if (matchedKeyword == null) {
+      for (final entry in decodedQueryParams.entries) {
+        matchedKeyword = _matchHighRiskKeyword(entry.key);
+        if (matchedKeyword != null) break;
+        for (final value in entry.value) {
+          matchedKeyword = _matchHighRiskKeyword(value);
+          if (matchedKeyword != null) break;
+        }
+        if (matchedKeyword != null) break;
+      }
+    }
+    if (matchedKeyword == null && decodedFragment.isNotEmpty) {
+      matchedKeyword = _matchHighRiskKeyword(decodedFragment);
+    }
     if (matchedKeyword != null) {
       return _record(IosSafetyDecision(
         action: IosSafetyAction.requireConfirm,
@@ -747,13 +806,18 @@ class IosIctrlConfig {
     this.pairingToken = '',
     this.timeout = const Duration(seconds: 15),
     this.allowNonLoopback = false,
+    this.maxResponseBytes = defaultMaxResponseBytes,
   });
+
+  /// Default strict upper bound (16 MiB) for a single JSON-RPC HTTP response body.
+  static const int defaultMaxResponseBytes = 16 * 1024 * 1024;
 
   final String baseUrl;
   final String rpcPath;
   final String pairingToken;
   final Duration timeout;
   final bool allowNonLoopback;
+  final int maxResponseBytes;
 
   IosIctrlConfig copyWith({
     String? baseUrl,
@@ -761,6 +825,7 @@ class IosIctrlConfig {
     String? pairingToken,
     Duration? timeout,
     bool? allowNonLoopback,
+    int? maxResponseBytes,
   }) {
     return IosIctrlConfig(
       baseUrl: baseUrl ?? this.baseUrl,
@@ -768,6 +833,7 @@ class IosIctrlConfig {
       pairingToken: pairingToken ?? this.pairingToken,
       timeout: timeout ?? this.timeout,
       allowNonLoopback: allowNonLoopback ?? this.allowNonLoopback,
+      maxResponseBytes: maxResponseBytes ?? this.maxResponseBytes,
     );
   }
 }
@@ -936,6 +1002,72 @@ class IosIctrlClient {
     return base.replace(path: normalizedPath, query: null, fragment: null);
   }
 
+  Future<String> _readResponseBodyWithLimit(
+    HttpClientResponse response, {
+    required int maxBytes,
+    required Duration Function() remainingTimeout,
+  }) async {
+    if (response.contentLength > maxBytes) {
+      await response.listen((_) {}).cancel();
+      throw _ResponseTooLargeException(
+        limitBytes: maxBytes,
+        observedBytes: response.contentLength,
+        httpStatus: response.statusCode,
+      );
+    }
+
+    final remaining = remainingTimeout();
+    final completer = Completer<String>();
+    final builder = BytesBuilder(copy: false);
+    var totalBytes = 0;
+    late final StreamSubscription<List<int>> sub;
+    Timer? timer;
+
+    void fail(Object error, [StackTrace? stackTrace]) {
+      if (completer.isCompleted) return;
+      timer?.cancel();
+      unawaited(sub.cancel().catchError((_) {}));
+      completer.completeError(error, stackTrace ?? StackTrace.current);
+    }
+
+    timer = Timer(remaining, () {
+      fail(TimeoutException('iCTRL response body timeout', _config.timeout));
+    });
+
+    sub = response.listen(
+      (chunk) {
+        if (completer.isCompleted) return;
+        totalBytes += chunk.length;
+        if (totalBytes > maxBytes) {
+          fail(
+            _ResponseTooLargeException(
+              limitBytes: maxBytes,
+              observedBytes: totalBytes,
+              httpStatus: response.statusCode,
+            ),
+          );
+          return;
+        }
+        builder.add(chunk);
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        fail(error, stackTrace);
+      },
+      onDone: () {
+        if (completer.isCompleted) return;
+        timer?.cancel();
+        try {
+          completer.complete(utf8.decode(builder.takeBytes()));
+        } catch (e, st) {
+          completer.completeError(e, st);
+        }
+      },
+      cancelOnError: true,
+    );
+
+    return completer.future;
+  }
+
   Future<IosIctrlResponse<Map<String, dynamic>>> callRpc(
     String method, [
     Map<String, dynamic> params = const <String, dynamic>{},
@@ -957,8 +1089,49 @@ class IosIctrlClient {
       'params': params,
     });
 
+    final totalTimeout = _config.timeout;
+    final effectiveMaxBytes = _config.maxResponseBytes > 0
+        ? _config.maxResponseBytes
+        : IosIctrlConfig.defaultMaxResponseBytes;
+    final stopwatch = Stopwatch()..start();
+
+    Duration remainingTimeout() {
+      final remaining = totalTimeout - stopwatch.elapsed;
+      if (remaining <= Duration.zero) {
+        throw TimeoutException('iCTRL total timeout exceeded', totalTimeout);
+      }
+      return remaining;
+    }
+
+    HttpClientRequest? request;
+    void abortRequest() {
+      try {
+        request?.abort();
+      } catch (_) {
+        // Best-effort abort to release underlying socket immediately.
+      }
+    }
+
     try {
-      final request = await _httpClient.postUrl(uri).timeout(_config.timeout);
+      final openFuture = _httpClient.postUrl(uri);
+      try {
+        request = await openFuture.timeout(remainingTimeout());
+      } catch (_) {
+        unawaited(
+          openFuture.then<void>(
+            (pendingReq) {
+              try {
+                pendingReq.abort();
+              } catch (_) {}
+            },
+            onError: (_) {},
+          ),
+        );
+        rethrow;
+      }
+
+      // Never auto-follow redirects: prevents loopback bypass and token leakage.
+      request.followRedirects = false;
       request.headers.set(HttpHeaders.contentTypeHeader, 'application/json; charset=utf-8');
       request.headers.set(HttpHeaders.acceptHeader, 'application/json');
       final token = _config.pairingToken.trim();
@@ -968,8 +1141,39 @@ class IosIctrlClient {
       }
       request.write(payload);
 
-      final response = await request.close().timeout(_config.timeout);
-      final bodyText = await utf8.decoder.bind(response).join().timeout(_config.timeout);
+      final closeFuture = request.close();
+      final HttpClientResponse response;
+      try {
+        response = await closeFuture.timeout(remainingTimeout());
+      } catch (_) {
+        unawaited(
+          closeFuture.then<void>(
+            (lateResponse) => lateResponse.listen((_) {}).cancel().catchError((_) {}),
+            onError: (_) {},
+          ),
+        );
+        rethrow;
+      }
+
+      if (response.statusCode >= 300 && response.statusCode < 400) {
+        final location = response.headers.value(HttpHeaders.locationHeader) ?? '';
+        await response.listen((_) {}).cancel().catchError((_) {});
+        return IosIctrlResponse<Map<String, dynamic>>.failure(
+          errorCode: 'ictrl_redirect_blocked',
+          errorMessage: location.isNotEmpty
+              ? 'iCTRL 返回了重定向响应（HTTP ${response.statusCode} -> $location），已按 fail-closed 原则拦截'
+              : 'iCTRL 返回了重定向响应（HTTP ${response.statusCode}），已按 fail-closed 原则拦截',
+          guidance: '为防止绕过回环隔离或泄漏配对令牌，客户端禁止自动跟随 HTTP 重定向，请核查 iCTRL 服务地址。',
+          httpStatus: response.statusCode,
+          rpcId: rpcId,
+        );
+      }
+
+      final bodyText = await _readResponseBodyWithLimit(
+        response,
+        maxBytes: effectiveMaxBytes,
+        remainingTimeout: remainingTimeout,
+      );
 
       if (response.statusCode == HttpStatus.unauthorized ||
           response.statusCode == HttpStatus.forbidden) {
@@ -1030,7 +1234,17 @@ class IosIctrlClient {
         httpStatus: response.statusCode,
         rpcId: rpcId,
       );
+    } on _ResponseTooLargeException catch (e) {
+      abortRequest();
+      return IosIctrlResponse<Map<String, dynamic>>.failure(
+        errorCode: 'response_too_large',
+        errorMessage: 'iCTRL 响应体超过安全上限（${e.limitBytes} 字节），已中止读取',
+        guidance: '请检查 iCTRL 返回数据是否异常过大（如未压缩截图或异常响应流）。',
+        httpStatus: e.httpStatus,
+        rpcId: rpcId,
+      );
     } on SocketException catch (e) {
+      abortRequest();
       return IosIctrlResponse<Map<String, dynamic>>.failure(
         errorCode: 'ictrl_not_running',
         errorMessage: '无法连接 iCTRL 服务：${e.message}',
@@ -1038,6 +1252,7 @@ class IosIctrlClient {
         rpcId: rpcId,
       );
     } on TimeoutException {
+      abortRequest();
       return IosIctrlResponse<Map<String, dynamic>>.failure(
         errorCode: 'ictrl_timeout',
         errorMessage: '连接 iCTRL 服务超时（${_config.timeout.inMilliseconds}ms）',
@@ -1045,6 +1260,7 @@ class IosIctrlClient {
         rpcId: rpcId,
       );
     } on HttpException catch (e) {
+      abortRequest();
       return IosIctrlResponse<Map<String, dynamic>>.failure(
         errorCode: 'ictrl_http_exception',
         errorMessage: 'iCTRL HTTP 通信异常：${e.message}',
@@ -1052,11 +1268,17 @@ class IosIctrlClient {
         rpcId: rpcId,
       );
     } on FormatException catch (e) {
+      abortRequest();
       return IosIctrlResponse<Map<String, dynamic>>.failure(
         errorCode: 'invalid_json',
         errorMessage: '解析 iCTRL JSON 响应失败：${e.message}',
         rpcId: rpcId,
       );
+    } catch (_) {
+      abortRequest();
+      rethrow;
+    } finally {
+      stopwatch.stop();
     }
   }
 
@@ -1364,4 +1586,16 @@ class IosIctrlClient {
     if (blocked != null) return blocked;
     return openUrl(uri.toString());
   }
+}
+
+class _ResponseTooLargeException implements Exception {
+  const _ResponseTooLargeException({
+    required this.limitBytes,
+    required this.observedBytes,
+    required this.httpStatus,
+  });
+
+  final int limitBytes;
+  final int observedBytes;
+  final int httpStatus;
 }

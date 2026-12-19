@@ -2,11 +2,107 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gbridge_client/gbridge_client.dart';
+import 'package:grassbag/data/grassbag_storage.dart';
+import 'package:grassbag/theme/grassbag_glass.dart';
+import 'package:grassbag/theme/grassbag_ios27_primitives.dart';
+import 'package:grassbag/theme/grassbag_theme.dart';
 import 'package:grassbag/ui/common/archive_zlib_io.dart';
 import 'package:grassbag/ui/common/live_port_preview_sheet.dart';
 import 'package:grassbag/ui/common/live_port_proxy_io.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:webview_flutter/webview_flutter.dart';
+
+class _FakeLivePortWebViewController implements WebViewController {
+  _FakeLivePortWebViewController({
+    this.throwSyncOnRemove = false,
+    this.throwAsyncOnRemove = false,
+    this.throwSyncOnLoad = false,
+    this.throwAsyncOnLoad = false,
+  });
+
+  final bool throwSyncOnRemove;
+  final bool throwAsyncOnRemove;
+  final bool throwSyncOnLoad;
+  final bool throwAsyncOnLoad;
+  final List<String> removedChannels = <String>[];
+  final List<Uri> loadedUris = <Uri>[];
+
+  @override
+  Future<void> removeJavaScriptChannel(String javaScriptChannelName) {
+    removedChannels.add(javaScriptChannelName);
+    if (throwSyncOnRemove) {
+      throw StateError('sync remove error');
+    }
+    if (throwAsyncOnRemove) {
+      return Future<void>.error(StateError('async remove error'));
+    }
+    return Future<void>.value();
+  }
+
+  @override
+  Future<void> loadRequest(
+    Uri uri, {
+    LoadRequestMethod method = LoadRequestMethod.get,
+    Map<String, String> headers = const <String, String>{},
+    Uint8List? body,
+  }) {
+    loadedUris.add(uri);
+    if (throwSyncOnLoad) {
+      throw StateError('sync load error');
+    }
+    if (throwAsyncOnLoad) {
+      return Future<void>.error(StateError('async load error'));
+    }
+    return Future<void>.value();
+  }
+
+  @override
+  Future<void> reload() => Future<void>.value();
+
+  @override
+  Future<void> runJavaScript(String javaScript) => Future<void>.value();
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+Widget _wrapLivePortBody({
+  required bool isDark,
+  required double width,
+  required double height,
+  required Widget child,
+}) {
+  final tokens = GrassBagTokens.resolve(
+    GrassBagAccent.teal,
+    isDark ? Brightness.dark : Brightness.light,
+  );
+  return ProviderScope(
+    child: MaterialApp(
+      debugShowCheckedModeBanner: false,
+      theme: tokens.toMaterialTheme(),
+      builder: (context, inner) => GrassBagGlassTierScope(
+        tier: GrassBagGlassTier.liquid,
+        child: inner ?? const SizedBox.shrink(),
+      ),
+      home: Scaffold(
+        body: Center(
+          child: SizedBox(
+            width: width,
+            height: height,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              child: child,
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+}
 
 void main() {
   group('sanitizeLivePortProxyLocation', () {
@@ -344,6 +440,168 @@ void main() {
         'http://127.0.0.1:$proxyPort/settings',
       );
       await localhostRes.drain<void>();
+    });
+  });
+
+  group('LivePortPreviewBody glass UI, responsive toolbar & dispose cleanup', () {
+    setUp(() {
+      SharedPreferences.setMockInitialValues(const {});
+      GrassBagStorage.instance.resetCacheForTest();
+    });
+
+    test('releaseLivePortWebViewSafely removes channel, stops WebView, and swallows errors', () async {
+      final okCtrl = _FakeLivePortWebViewController();
+      releaseLivePortWebViewSafely(okCtrl);
+      await Future<void>.delayed(Duration.zero);
+      expect(okCtrl.removedChannels, <String>[livePortInspectorChannelName]);
+      expect(okCtrl.loadedUris, <Uri>[Uri.parse('about:blank')]);
+
+      final syncErrCtrl = _FakeLivePortWebViewController(
+        throwSyncOnRemove: true,
+        throwSyncOnLoad: true,
+      );
+      expect(() => releaseLivePortWebViewSafely(syncErrCtrl), returnsNormally);
+      expect(syncErrCtrl.removedChannels, <String>[livePortInspectorChannelName]);
+      expect(syncErrCtrl.loadedUris, <Uri>[Uri.parse('about:blank')]);
+
+      final asyncErrCtrl = _FakeLivePortWebViewController(
+        throwAsyncOnRemove: true,
+        throwAsyncOnLoad: true,
+      );
+      expect(() => releaseLivePortWebViewSafely(asyncErrCtrl), returnsNormally);
+      await Future<void>.delayed(Duration.zero);
+      expect(asyncErrCtrl.removedChannels, <String>[livePortInspectorChannelName]);
+      expect(asyncErrCtrl.loadedUris, <Uri>[Uri.parse('about:blank')]);
+
+      expect(() => releaseLivePortWebViewSafely(null), returnsNormally);
+    });
+
+    testWidgets('dispose unregisters GrassBagInspector channel and stops background WebView', (tester) async {
+      final fakeCtrl = _FakeLivePortWebViewController();
+      await tester.pumpWidget(
+        _wrapLivePortBody(
+          isDark: true,
+          width: 375,
+          height: 680,
+          child: LivePortPreviewBody(
+            debugSkipInitialScan: true,
+            debugInitialScanning: false,
+            debugInitialActivePort: 5173,
+            debugWebViewController: fakeCtrl,
+            debugShowWebViewPlaceholder: true,
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      expect(fakeCtrl.removedChannels, <String>[livePortInspectorChannelName]);
+      expect(fakeCtrl.loadedUris, <Uri>[Uri.parse('about:blank')]);
+    });
+
+    testWidgets('375pt narrow screen with refresh button has zero overflow in light and dark mode', (tester) async {
+      for (final isDark in [false, true]) {
+        final fakeCtrl = _FakeLivePortWebViewController();
+        tester.view.physicalSize = const Size(375 * 2, 760 * 2);
+        tester.view.devicePixelRatio = 2.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        await tester.pumpWidget(
+          _wrapLivePortBody(
+            isDark: isDark,
+            width: 375,
+            height: 680,
+            child: LivePortPreviewBody(
+              debugSkipInitialScan: true,
+              debugInitialScanning: false,
+              debugInitialActivePort: 5173,
+              debugInitialPorts: const [
+                {'port': 5173, 'frameworkHint': 'Vite'},
+                {'port': 3000, 'frameworkHint': 'Next.js'},
+              ],
+              debugInitialInspectMode: true,
+              debugInitialCapturedErrors: const ['TypeError: cannot read properties of undefined'],
+              debugWebViewController: fakeCtrl,
+              debugShowWebViewPlaceholder: true,
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        expect(find.text('连接'), findsOneWidget);
+        expect(find.bySemanticsLabel('刷新预览'), findsOneWidget);
+        expect(find.bySemanticsLabel('嗅探活跃端口'), findsOneWidget);
+        expect(find.text('点选模式已开启 · 点击元素排查'), findsOneWidget);
+      }
+    });
+
+    testWidgets('wide screen renders full toolbar labels with zero overflow', (tester) async {
+      final fakeCtrl = _FakeLivePortWebViewController();
+      tester.view.physicalSize = const Size(720 * 2, 760 * 2);
+      tester.view.devicePixelRatio = 2.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        _wrapLivePortBody(
+          isDark: false,
+          width: 720,
+          height: 640,
+          child: LivePortPreviewBody(
+            debugSkipInitialScan: true,
+            debugInitialScanning: false,
+            debugInitialActivePort: 5173,
+            debugWebViewController: fakeCtrl,
+            debugShowWebViewPlaceholder: true,
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(find.text('连接'), findsOneWidget);
+      expect(find.text('嗅探'), findsOneWidget);
+      expect(find.text('刷新'), findsOneWidget);
+    });
+
+    testWidgets('empty and scanning states use Fresnel glass, frosted icon badge, and activity indicator', (tester) async {
+      await tester.pumpWidget(
+        _wrapLivePortBody(
+          isDark: false,
+          width: 375,
+          height: 640,
+          child: const LivePortPreviewBody(
+            debugSkipInitialScan: true,
+            debugInitialScanning: false,
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(find.text('暂未检测到运行中的 Web 服务'), findsOneWidget);
+      expect(find.byType(GrassBagFresnelGlassSurface), findsWidgets);
+      expect(find.byType(GrassBagFrostedIconBadge), findsOneWidget);
+
+      await tester.pumpWidget(
+        _wrapLivePortBody(
+          isDark: true,
+          width: 375,
+          height: 640,
+          child: const LivePortPreviewBody(
+            key: ValueKey<String>('scanning'),
+            debugSkipInitialScan: true,
+            debugInitialScanning: true,
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(find.text('正在嗅探活跃开发端口…'), findsOneWidget);
+      expect(find.byType(GrassBagFresnelGlassSurface), findsWidgets);
+      expect(find.byType(GrassBagFrostedIconBadge), findsOneWidget);
+      expect(find.byType(GrassBagActivityIndicator), findsOneWidget);
     });
   });
 }

@@ -2,15 +2,41 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/material.dart' show Colors;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
+import '../../theme/grassbag_ios27_primitives.dart';
 import '../../theme/grassbag_theme.dart';
 import 'grassbag_sheets.dart';
 import 'live_port_proxy_stub.dart' if (dart.library.io) 'live_port_proxy_io.dart';
+import 'preview_webview_pane.dart' show stopWebViewSafely;
+
+/// JS channel name used by the Live Port Preview inspector bridge.
+const String livePortInspectorChannelName = 'GrassBagInspector';
+
+/// Safely unregisters the inspector JS channel and stops the background WebView.
+///
+/// Swallows synchronous and asynchronous platform disposal errors so closing
+/// the preview sheet or switching hosts never leaks channels or throws.
+@visibleForTesting
+void releaseLivePortWebViewSafely(WebViewController? ctrl) {
+  if (ctrl == null) return;
+  try {
+    unawaited(
+      ctrl
+          .removeJavaScriptChannel(livePortInspectorChannelName)
+          .catchError((Object _) {}),
+    );
+  } catch (_) {}
+  stopWebViewSafely(ctrl);
+}
+
+Color _livePortPreviewCanvasColor(bool isDark) =>
+    isDark ? const Color(0xFF121215) : const Color(0xFFF6F7F9);
 
 final RegExp _livePortNavControlChars = RegExp(r'[\x00-\x1F\x7F]');
 
@@ -165,26 +191,49 @@ void showLivePortPreviewSheet(
   showGrassBagSheet<void>(
     context,
     title: 'Web 端口预览',
-    subtitle: '自动发现开发端口 · 支持点选元素排查',
+    subtitle: '自动发现端口 · 点选元素排查',
     icon: CupertinoIcons.globe,
     expandable: true,
     initialExpanded: true,
     wideLayout: true,
     scrollableBody: false,
-    bodyBuilder: (_) => _LivePortPreviewBody(initialPort: initialPort),
+    bodyBuilder: (_) => LivePortPreviewBody(initialPort: initialPort),
   );
 }
 
-class _LivePortPreviewBody extends ConsumerStatefulWidget {
-  const _LivePortPreviewBody({this.initialPort});
+/// Body widget of [showLivePortPreviewSheet], exposed for widget tests.
+@visibleForTesting
+class LivePortPreviewBody extends ConsumerStatefulWidget {
+  const LivePortPreviewBody({
+    super.key,
+    this.initialPort,
+    this.debugSkipInitialScan = false,
+    this.debugInitialScanning,
+    this.debugInitialActivePort,
+    this.debugInitialPorts,
+    this.debugInitialInspectMode = false,
+    this.debugInitialCapturedErrors,
+    this.debugInitialProxyError,
+    this.debugWebViewController,
+    this.debugShowWebViewPlaceholder = false,
+  });
 
   final int? initialPort;
+  final bool debugSkipInitialScan;
+  final bool? debugInitialScanning;
+  final int? debugInitialActivePort;
+  final List<Map<String, dynamic>>? debugInitialPorts;
+  final bool debugInitialInspectMode;
+  final List<String>? debugInitialCapturedErrors;
+  final String? debugInitialProxyError;
+  final WebViewController? debugWebViewController;
+  final bool debugShowWebViewPlaceholder;
 
   @override
-  ConsumerState<_LivePortPreviewBody> createState() => _LivePortPreviewBodyState();
+  ConsumerState<LivePortPreviewBody> createState() => _LivePortPreviewBodyState();
 }
 
-class _LivePortPreviewBodyState extends ConsumerState<_LivePortPreviewBody> {
+class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
   final TextEditingController _portCtrl = TextEditingController();
   List<Map<String, dynamic>> _discoveredPorts = const [];
   LivePortLoopbackProxy? _proxy;
@@ -203,10 +252,27 @@ class _LivePortPreviewBodyState extends ConsumerState<_LivePortPreviewBody> {
   @override
   void initState() {
     super.initState();
-    if (widget.initialPort != null) {
+    if (widget.debugInitialPorts != null) {
+      _discoveredPorts = widget.debugInitialPorts!;
+    }
+    if (widget.debugInitialScanning != null) {
+      _scanningPorts = widget.debugInitialScanning!;
+    }
+    if (widget.debugInitialActivePort != null) {
+      _activePort = widget.debugInitialActivePort;
+      _portCtrl.text = '${widget.debugInitialActivePort}';
+    } else if (widget.initialPort != null) {
       _portCtrl.text = '${widget.initialPort}';
     }
-    unawaited(_scanAndConnect(preferredPort: widget.initialPort));
+    _inspectMode = widget.debugInitialInspectMode;
+    if (widget.debugInitialCapturedErrors != null) {
+      _capturedErrors.addAll(widget.debugInitialCapturedErrors!);
+    }
+    _proxyError = widget.debugInitialProxyError;
+    _webCtrl = widget.debugWebViewController;
+    if (!widget.debugSkipInitialScan) {
+      unawaited(_scanAndConnect(preferredPort: widget.initialPort));
+    }
   }
 
   void _disposeProxy() {
@@ -224,9 +290,7 @@ class _LivePortPreviewBodyState extends ConsumerState<_LivePortPreviewBody> {
     _disposeProxy();
     final oldWebCtrl = _webCtrl;
     _webCtrl = null;
-    if (oldWebCtrl != null) {
-      unawaited(oldWebCtrl.loadRequest(Uri.parse('about:blank')).catchError((Object _) {}));
-    }
+    releaseLivePortWebViewSafely(oldWebCtrl);
     if (!mounted || _disposed) return;
     setState(() {
       _discoveredPorts = const [];
@@ -267,6 +331,9 @@ class _LivePortPreviewBodyState extends ConsumerState<_LivePortPreviewBody> {
     _scanSeq++;
     _portCtrl.dispose();
     _disposeProxy();
+    final webCtrl = _webCtrl;
+    _webCtrl = null;
+    releaseLivePortWebViewSafely(webCtrl);
     super.dispose();
   }
 
@@ -357,10 +424,10 @@ class _LivePortPreviewBodyState extends ConsumerState<_LivePortPreviewBody> {
     final isDark = ref.read(appProvider).isDark;
     final wCtrl = _webCtrl ??
         (WebViewController()
-          ..setBackgroundColor(isDark ? const Color(0xFF141B26) : const Color(0xFFF6F9FC))
+          ..setBackgroundColor(_livePortPreviewCanvasColor(isDark))
           ..setJavaScriptMode(JavaScriptMode.unrestricted)
           ..addJavaScriptChannel(
-            'GrassBagInspector',
+            livePortInspectorChannelName,
             onMessageReceived: (JavaScriptMessage msg) => _handleInspectorMessage(msg.message),
           )
           ..setNavigationDelegate(
@@ -446,6 +513,399 @@ class _LivePortPreviewBodyState extends ConsumerState<_LivePortPreviewBody> {
     }
   }
 
+  Widget _buildToolbar(
+    BuildContext context, {
+    required GrassBagTokens t,
+    required GrassBagGlassTier tier,
+  }) {
+    final showRefresh = _webCtrl != null && _activePort != null;
+    final toolbarTint = t.isDark
+        ? Colors.white.withValues(alpha: 0.055)
+        : const Color(0x0B122436);
+
+    return LayoutBuilder(
+      builder: (ctx, constraints) {
+        final compact = constraints.maxWidth < 380;
+        final controlHeight = compact ? 32.0 : 34.0;
+        final gap = compact ? 5.0 : 6.0;
+        final useCompactScanIcon = compact && showRefresh;
+
+        final portField = GrassBagTextField(
+          controller: _portCtrl,
+          placeholder: compact ? '端口 5173' : '输入端口如 5173',
+          insideGlass: true,
+          borderRadius: 999,
+          fontSize: compact ? 12.2 : 12.5,
+          keyboardType: TextInputType.number,
+          padding: EdgeInsets.fromLTRB(
+            0,
+            compact ? 6.5 : 7.5,
+            10,
+            compact ? 6.5 : 7.5,
+          ),
+          prefix: Padding(
+            padding: const EdgeInsets.only(left: 11, right: 3),
+            child: Text(
+              ':',
+              style: TextStyle(
+                fontFamily: 'monospace',
+                fontSize: compact ? 12.5 : 13,
+                fontWeight: FontWeight.w700,
+                color: t.isDark ? t.primaryHi : t.primary,
+              ),
+            ),
+          ),
+          onSubmitted: (v) {
+            final p = int.tryParse(v.trim());
+            if (p != null) unawaited(_openPort(p));
+          },
+        );
+
+        final connectBtn = GrassBagSecondaryGlassButton(
+          label: '连接',
+          icon: CupertinoIcons.arrow_right_circle,
+          height: controlHeight,
+          padding: EdgeInsets.symmetric(horizontal: compact ? 9 : 12),
+          tier: tier,
+          insideGlass: true,
+          accentForeground: true,
+          onTap: () {
+            final p = int.tryParse(_portCtrl.text.trim());
+            if (p != null) unawaited(_openPort(p));
+          },
+        );
+
+        final scanBtn = useCompactScanIcon
+            ? _ToolbarGlassIconButton(
+                tooltip: _scanningPorts ? '正在扫描活跃端口' : '嗅探活跃端口',
+                size: controlHeight,
+                onTap: _scanningPorts ? null : () => unawaited(_scanAndConnect()),
+                child: _scanningPorts
+                    ? GrassBagActivityIndicator(
+                        radius: 6.5,
+                        color: t.isDark ? t.primaryHi : t.primary,
+                      )
+                    : Icon(
+                        CupertinoIcons.antenna_radiowaves_left_right,
+                        size: 15,
+                        color: t.text,
+                      ),
+              )
+            : GrassBagSecondaryGlassButton(
+                label: _scanningPorts ? '扫描…' : '嗅探',
+                icon: CupertinoIcons.antenna_radiowaves_left_right,
+                height: controlHeight,
+                padding: EdgeInsets.symmetric(horizontal: compact ? 9 : 12),
+                tier: tier,
+                insideGlass: true,
+                onTap: _scanningPorts ? null : () => unawaited(_scanAndConnect()),
+              );
+
+        final refreshBtn = showRefresh
+            ? (compact
+                ? _ToolbarGlassIconButton(
+                    tooltip: '刷新预览',
+                    size: controlHeight,
+                    onTap: () {
+                      setState(() => _loadingPage = true);
+                      _webCtrl?.reload();
+                    },
+                    child: Icon(
+                      CupertinoIcons.refresh,
+                      size: 15,
+                      color: t.text,
+                    ),
+                  )
+                : GrassBagSecondaryGlassButton(
+                    label: '刷新',
+                    icon: CupertinoIcons.refresh,
+                    height: controlHeight,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    tier: tier,
+                    insideGlass: true,
+                    onTap: () {
+                      setState(() => _loadingPage = true);
+                      _webCtrl?.reload();
+                    },
+                  ))
+            : null;
+
+        return GrassBagFresnelGlassSurface(
+          isPill: true,
+          innerWell: true,
+          paintTopSheen: false,
+          tintColor: toolbarTint,
+          padding: EdgeInsets.symmetric(
+            horizontal: compact ? 5 : 6,
+            vertical: compact ? 4 : 5,
+          ),
+          child: Row(
+            children: [
+              if (compact)
+                Expanded(child: portField)
+              else
+                Flexible(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 184),
+                    child: portField,
+                  ),
+                ),
+              SizedBox(width: gap),
+              connectBtn,
+              SizedBox(width: gap),
+              scanBtn,
+              if (refreshBtn != null) ...[
+                if (!compact) const Spacer() else SizedBox(width: gap),
+                refreshBtn,
+              ],
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildStatusCard(
+    BuildContext context, {
+    required GrassBagTokens t,
+    required Widget badge,
+    required String title,
+    String? subtitle,
+    Color? titleColor,
+  }) {
+    final isSolid = resolveAmbientGlassTier(context) == GrassBagGlassTier.solid;
+    final cardTint = t.isDark
+        ? Colors.white.withValues(alpha: isSolid ? 0.08 : 0.055)
+        : Colors.white.withValues(alpha: isSolid ? 0.96 : 0.78);
+
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(20),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 276),
+          child: GrassBagFresnelGlassSurface(
+            borderRadius: 20,
+            innerWell: true,
+            paintTopSheen: false,
+            tintColor: cardTint,
+            padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 22),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                badge,
+                const SizedBox(height: 14),
+                Text(
+                  title,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 14.2,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: -0.2,
+                    color: titleColor ?? t.text,
+                  ),
+                ),
+                if (subtitle != null && subtitle.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    subtitle,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 12,
+                      height: 1.42,
+                      color: t.text3,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPreviewContainer(
+    BuildContext context, {
+    required GrassBagTokens t,
+  }) {
+    final isSolid = resolveAmbientGlassTier(context) == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
+    final accent = t.isDark ? t.primaryHi : t.primary;
+    final neutralSurfaceTint = t.isDark
+        ? const Color(0xFF141518).withValues(alpha: isSolid ? 1.0 : 0.70)
+        : Colors.white.withValues(alpha: isSolid ? 1.0 : 0.54);
+    final inspectActive = _inspectMode && _activePort != null;
+    final borderShape = RoundedSuperellipseBorder(
+      borderRadius: BorderRadius.circular(18),
+      side: inspectActive
+          ? BorderSide(
+              color: t.ok.withValues(alpha: t.isDark ? 0.86 : 0.76),
+              width: 1.4,
+            )
+          : (highContrast
+              ? BorderSide(color: t.sepStrong, width: 1.1)
+              : BorderSide.none),
+    );
+
+    final Widget content;
+    if (_proxyError != null) {
+      content = _buildStatusCard(
+        context,
+        t: t,
+        badge: GrassBagFrostedIconBadge(
+          icon: CupertinoIcons.exclamationmark_triangle,
+          accent: t.warn,
+          size: 50,
+          borderRadius: 15,
+          iconSize: 22,
+        ),
+        title: _proxyError!,
+        titleColor: t.warn,
+      );
+    } else if (_activePort == null) {
+      content = _scanningPorts
+          ? _buildStatusCard(
+              context,
+              t: t,
+              badge: GrassBagFrostedIconBadge(
+                accent: accent,
+                size: 52,
+                borderRadius: 16,
+                child: GrassBagActivityIndicator(radius: 10, color: accent),
+              ),
+              title: '正在嗅探活跃开发端口…',
+              subtitle: '正在自动扫描 localhost 服务\n发现可用端口后将即刻连接',
+            )
+          : _buildStatusCard(
+              context,
+              t: t,
+              badge: GrassBagFrostedIconBadge(
+                icon: CupertinoIcons.globe,
+                accent: accent,
+                size: 52,
+                borderRadius: 16,
+                iconSize: 24,
+              ),
+              title: '暂未检测到运行中的 Web 服务',
+              subtitle: '启动服务后点击「嗅探」\n或在上方输入端口号连接',
+            );
+    } else {
+      content = Stack(
+        fit: StackFit.expand,
+        children: [
+          if (_webCtrl != null && !widget.debugShowWebViewPlaceholder)
+            WebViewWidget(controller: _webCtrl!)
+          else if (_webCtrl != null && widget.debugShowWebViewPlaceholder)
+            ColoredBox(
+              color: _livePortPreviewCanvasColor(t.isDark),
+              child: _buildStatusCard(
+                context,
+                t: t,
+                badge: GrassBagFrostedIconBadge(
+                  icon: CupertinoIcons.globe,
+                  accent: inspectActive ? t.ok : accent,
+                  size: 48,
+                  borderRadius: 15,
+                  iconSize: 22,
+                ),
+                title: '已连接预览 :$_activePort',
+                subtitle: 'http://127.0.0.1:$_activePort',
+              ),
+            ),
+          if (_loadingPage)
+            Center(
+              child: GrassBagFresnelGlassSurface(
+                borderRadius: 16,
+                innerWell: true,
+                paintTopSheen: false,
+                tintColor: t.isDark
+                    ? const Color(0xCC131417)
+                    : Colors.white.withValues(alpha: 0.86),
+                padding: const EdgeInsets.all(14),
+                child: GrassBagActivityIndicator(radius: 10, color: accent),
+              ),
+            ),
+          if (inspectActive)
+            Positioned(
+              top: 10,
+              left: 12,
+              right: 12,
+              child: Center(
+                child: GrassBagFresnelGlassSurface(
+                  isPill: true,
+                  innerWell: true,
+                  paintTopSheen: false,
+                  tintColor: t.isDark
+                      ? const Color(0xD8131417)
+                      : Colors.white.withValues(alpha: 0.90),
+                  padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 6.5,
+                        height: 6.5,
+                        decoration: BoxDecoration(
+                          color: t.ok,
+                          shape: BoxShape.circle,
+                          boxShadow: [
+                            BoxShadow(
+                              color: t.ok.withValues(alpha: 0.52),
+                              blurRadius: 6,
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(
+                          '点选模式已开启 · 点击元素排查',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11.2,
+                            fontWeight: FontWeight.w600,
+                            color: t.text,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+        ],
+      );
+    }
+
+    return AnimatedContainer(
+      duration: GrassBagMotion.duration(context, const Duration(milliseconds: 180)),
+      curve: Curves.easeOutCubic,
+      decoration: ShapeDecoration(
+        shape: RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(18)),
+        shadows: [
+          BoxShadow(
+            color: t.ok.withValues(
+              alpha: inspectActive ? (t.isDark ? 0.24 : 0.16) : 0.0,
+            ),
+            blurRadius: 12,
+            spreadRadius: 0.4,
+            blurStyle: BlurStyle.outer,
+          ),
+        ],
+      ),
+      foregroundDecoration: ShapeDecoration(shape: borderShape),
+      child: GrassBagFresnelGlassSurface(
+        borderRadius: 18,
+        innerWell: true,
+        paintTopSheen: false,
+        tintColor: neutralSurfaceTint,
+        clipBehavior: Clip.antiAlias,
+        child: content,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     ref.listen<String>(appProvider.select((s) => s.activeHostId), (prev, next) {
@@ -458,65 +918,7 @@ class _LivePortPreviewBodyState extends ConsumerState<_LivePortPreviewBody> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // Port selector & manual port input bar
-        Row(
-          children: [
-            SizedBox(
-              width: 112,
-              child: GrassBagTextField(
-                controller: _portCtrl,
-                placeholder: '端口如 5173',
-                insideGlass: true,
-                fontSize: 12.5,
-                keyboardType: TextInputType.number,
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7.5),
-                prefix: Text(':', style: TextStyle(fontFamily: 'monospace', fontWeight: FontWeight.w700, color: t.primary)),
-                onSubmitted: (v) {
-                  final p = int.tryParse(v.trim());
-                  if (p != null) unawaited(_openPort(p));
-                },
-              ),
-            ),
-            const SizedBox(width: 6),
-            GrassBagSecondaryGlassButton(
-              label: '连接',
-              icon: CupertinoIcons.arrow_right_circle,
-              height: 35,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              tier: tier,
-              insideGlass: true,
-              accentForeground: true,
-              onTap: () {
-                final p = int.tryParse(_portCtrl.text.trim());
-                if (p != null) unawaited(_openPort(p));
-              },
-            ),
-            const SizedBox(width: 6),
-            GrassBagSecondaryGlassButton(
-              label: _scanningPorts ? '扫描…' : '嗅探',
-              icon: CupertinoIcons.antenna_radiowaves_left_right,
-              height: 35,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              tier: tier,
-              insideGlass: true,
-              onTap: _scanningPorts ? null : () => unawaited(_scanAndConnect()),
-            ),
-            const Spacer(),
-            if (_webCtrl != null && _activePort != null)
-              GrassBagSecondaryGlassButton(
-                label: '刷新',
-                icon: CupertinoIcons.refresh,
-                height: 35,
-                padding: const EdgeInsets.symmetric(horizontal: 10),
-                tier: tier,
-                insideGlass: true,
-                onTap: () {
-                  setState(() => _loadingPage = true);
-                  _webCtrl?.reload();
-                },
-              ),
-          ],
-        ),
+        _buildToolbar(context, t: t, tier: tier),
         GrassBagSmoothDisclosure(
           expanded: _discoveredPorts.isNotEmpty,
           fade: false,
@@ -548,62 +950,9 @@ class _LivePortPreviewBodyState extends ConsumerState<_LivePortPreviewBody> {
             ),
           ),
         ),
-        const SizedBox(height: 8),
+        const SizedBox(height: 10),
         Expanded(
-          child: ClipRSuperellipse(
-            borderRadius: BorderRadius.circular(16),
-            child: Container(
-              decoration: BoxDecoration(
-                color: t.fill1,
-                border: Border.all(
-                  color: _inspectMode ? t.ok : t.sep,
-                  width: _inspectMode ? 1.5 : 0.7,
-                ),
-              ),
-              child: _proxyError != null
-                  ? Center(
-                      child: Padding(
-                        padding: const EdgeInsets.all(20),
-                        child: Text(
-                          _proxyError!,
-                          textAlign: TextAlign.center,
-                          style: TextStyle(fontSize: 13, color: t.warn),
-                        ),
-                      ),
-                    )
-                  : (_activePort == null
-                      ? Center(
-                          child: Padding(
-                            padding: const EdgeInsets.all(24),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(CupertinoIcons.globe, size: 32, color: t.text3),
-                                const SizedBox(height: 10),
-                                Text(
-                                  _scanningPorts ? '正在嗅探活跃开发端口…' : '暂未检测到运行中的 Web 服务端口',
-                                  style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: t.text2),
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  '启动本地 Web 服务后点击「嗅探」，或手动输入端口号。',
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(fontSize: 12, color: t.text3),
-                                ),
-                              ],
-                            ),
-                          ),
-                        )
-                      : Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            if (_webCtrl != null) WebViewWidget(controller: _webCtrl!),
-                            if (_loadingPage)
-                              Center(child: GrassBagActivityIndicator(radius: 10, color: t.primary)),
-                          ],
-                        )),
-            ),
-          ),
+          child: _buildPreviewContainer(context, t: t),
         ),
         if (_activePort != null && _webCtrl != null) ...[
           const SizedBox(height: 10),
@@ -637,6 +986,57 @@ class _LivePortPreviewBodyState extends ConsumerState<_LivePortPreviewBody> {
           ),
         ],
       ],
+    );
+  }
+}
+
+class _ToolbarGlassIconButton extends StatelessWidget {
+  const _ToolbarGlassIconButton({
+    required this.tooltip,
+    required this.size,
+    required this.onTap,
+    required this.child,
+  });
+
+  final String tooltip;
+  final double size;
+  final VoidCallback? onTap;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final active = onTap != null;
+    final tint = t.isDark
+        ? Colors.white.withValues(alpha: active ? 0.11 : 0.055)
+        : Colors.black.withValues(alpha: active ? 0.065 : 0.032);
+    final badge = GrassBagFresnelGlassSurface(
+      isCircle: true,
+      innerWell: true,
+      interactive: active,
+      paintTopSheen: false,
+      width: size,
+      height: size,
+      alignment: Alignment.center,
+      tintColor: tint,
+      child: child,
+    );
+    return Semantics(
+      button: true,
+      enabled: active,
+      label: tooltip,
+      child: active
+          ? GrassBagSpringTap(
+              onTap: onTap!,
+              pressedScale: 0.90,
+              isCircle: true,
+              enablePointerGlow: false,
+              haptic: true,
+              minHitWidth: size,
+              minHitHeight: size,
+              child: badge,
+            )
+          : badge,
     );
   }
 }

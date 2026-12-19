@@ -41,6 +41,22 @@ class DeepSeekPollGate {
   }
 }
 
+/// Pure navigation guard for embedded authentication and WebUI WebViews.
+///
+/// Permits only `http://` / `https://` URLs with a non-empty host and exact
+/// `about:blank` navigations; blocks dangerous protocols such as `file://`,
+/// `content://`, `javascript:`, `data:`, `intent://`, `tel:`, `mailto:`, etc.
+bool isAllowedAuthWebViewUrl(String rawUrl) {
+  final trimmed = rawUrl.trim();
+  if (trimmed.isEmpty) return false;
+  if (trimmed.toLowerCase() == 'about:blank') return true;
+  final uri = Uri.tryParse(trimmed);
+  if (uri == null) return false;
+  final scheme = uri.scheme.toLowerCase();
+  if (scheme != 'http' && scheme != 'https') return false;
+  return uri.host.isNotEmpty;
+}
+
 /// Pure predicate deciding whether `DeepSeekSignInPage.dispose` should cancel
 /// an in-progress OAuth attempt (e.g. when the route is popped programmatically).
 @visibleForTesting
@@ -175,8 +191,11 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
         NavigationDelegate(
           onNavigationRequest: (req) {
             if (!mounted || _popped) return NavigationDecision.prevent;
+            if (!isAllowedAuthWebViewUrl(req.url)) {
+              return NavigationDecision.prevent;
+            }
             if (!req.isMainFrame) return NavigationDecision.navigate;
-            final uri = Uri.tryParse(req.url);
+            final uri = Uri.tryParse(req.url.trim());
             if (uri != null && _isLoopbackHost(uri.host)) {
               final appState = ref.read(appProvider);
               if (!appState.activeHost.isLocal) {

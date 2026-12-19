@@ -66,6 +66,30 @@ abstract interface class SchemaNormalizerPort {
   num? parseFiniteNumber(String raw, {required bool isInteger});
 }
 
+/// Generic schema normalization & mutation helpers exposed uniformly through
+/// [SchemaNormalizerPort] so UI/SDUI layers never import concrete kernel adapters.
+extension SchemaNormalizerPortHelpers on SchemaNormalizerPort {
+  /// Generates sensible schema-compliant defaults for newly added object/dict/array items.
+  dynamic buildDefaultValueForSchema(Map<String, dynamic> schema) =>
+      normalizeToFieldSpec(schema).buildDefaultValue();
+
+  /// Computes minimal `set`/`unset` wire mutation maps between [before] and [after]
+  /// while preserving untouched redacted [secretPaths].
+  List<Map<String, dynamic>> computeWireMutationOps(
+    Map<String, dynamic> before,
+    Map<String, dynamic> after, {
+    Set<String> secretPaths = const {},
+  }) =>
+      [
+        for (final op in computeMutationOps(
+          before,
+          after,
+          secretPaths: secretPaths,
+        ))
+          op.toWireMap(),
+      ];
+}
+
 /// Kernel-agnostic semantic settings namespace routing & classification contract.
 abstract interface class KernelSettingsPort {
   /// Resolves the concrete kernel namespace identifier for a semantic [domain].
@@ -107,6 +131,16 @@ abstract interface class KernelBundlePolicy {
 
   /// Returns true when [bundleId] is an internal host-infrastructure bundle.
   bool isHiddenCoreBundle(String bundleId);
+
+  /// Returns true when [bundleId] belongs to this kernel's official first-party scope.
+  bool isOfficialBundle(String bundleId);
+
+  /// Formats a user-facing fallback display name for [bundleId] (e.g. stripping
+  /// the kernel's official package scope prefix when present).
+  String formatBundleDisplayName(String bundleId);
+
+  /// Returns true when [pluginId] identifies this kernel's companion bridge plugin.
+  bool isBridgePlugin(String pluginId);
 
   /// Returns true when a built-in chat preset is known to lack Mini-App tools
   /// on the given kernel runtime version.
@@ -497,6 +531,9 @@ abstract interface class AgentKernelPort {
 /// Exposed as an extension so existing custom [AgentKernelPort] implementations
 /// and test doubles remain source-compatible without boilerplate overrides.
 extension AgentKernelPortHelpers on AgentKernelPort {
+  /// Convenience alias for [bundlePolicy].
+  KernelBundlePolicy get bundles => bundlePolicy;
+
   /// Returns true when [pluginId] identifies this kernel's companion bridge plugin.
   bool isBridgePlugin(String pluginId) => descriptor.isBridgePlugin(pluginId);
 

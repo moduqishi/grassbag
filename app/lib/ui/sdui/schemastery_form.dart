@@ -6,10 +6,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../kernel/agent_kernel_port.dart';
-// Phase 1 default kernel adapter & compatibility symbols for `part 'schema_surface.dart'`.
-// Phase 2 (R3-A2) will inject `AgentKernelPort` from Riverpod/DI and retire these direct imports.
-import '../../kernel/dsh/dsh_kernel_adapter.dart';
 import '../../kernel/kernel_models.dart';
+import '../../state/app_state.dart' show kDefaultAgentKernel;
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../../ui_adapter/surface_host.dart';
@@ -17,16 +15,8 @@ import '../../ui_adapter/surface_tree.dart';
 import '../common/grassbag_sheets.dart';
 import 'sdui_security.dart';
 
-export '../../kernel/dsh/dsh_schema_normalizer.dart'
-    show
-        buildDefaultValueForSchema,
-        computeSchemasteryMutationOps,
-        kDshFieldCatalog,
-        kDshOptionLabels,
-        matchesSchemasterySecretPath,
-        normalizeSchemasteryToJsonSchema,
-        parseFiniteSchemaNumber,
-        validateSchemasteryDictKey;
+export '../../kernel/agent_kernel_port.dart'
+    show AgentKernelPort, SchemaNormalizerPort, SchemaNormalizerPortHelpers;
 export '../../kernel/kernel_models.dart'
     show
         FormFieldKind,
@@ -36,6 +26,64 @@ export '../../kernel/kernel_models.dart'
         SchemaDynamicOption;
 
 part 'schema_surface.dart';
+
+/// Normalizes a raw schema payload into a recursive JSON-Schema-like tree via
+/// the active [AgentKernelPort]'s [SchemaNormalizerPort].
+Map<String, dynamic> normalizeSchemasteryToJsonSchema(
+  Map<String, dynamic> raw, {
+  AgentKernelPort? kernel,
+}) =>
+    (kernel ?? kDefaultAgentKernel).schemaNormalizer.normalizeToJsonSchema(raw);
+
+/// Generates sensible schema-compliant defaults for newly added object/dict/array items.
+dynamic buildDefaultValueForSchema(
+  Map<String, dynamic> schema, {
+  AgentKernelPort? kernel,
+}) =>
+    (kernel ?? kDefaultAgentKernel)
+        .schemaNormalizer
+        .buildDefaultValueForSchema(schema);
+
+/// Validates a dictionary entry key before inserting into a settings map.
+String? validateSchemasteryDictKey(
+  String rawKey, {
+  AgentKernelPort? kernel,
+}) =>
+    (kernel ?? kDefaultAgentKernel).schemaNormalizer.validateDictKey(rawKey);
+
+/// Parses an integer or finite floating-point number (rejecting NaN/Infinity).
+num? parseFiniteSchemaNumber(
+  String raw, {
+  required bool isInteger,
+  AgentKernelPort? kernel,
+}) =>
+    (kernel ?? kDefaultAgentKernel)
+        .schemaNormalizer
+        .parseFiniteNumber(raw, isInteger: isInteger);
+
+/// Matches a concrete field [path] against kernel secret path patterns (including `*`).
+bool matchesSchemasterySecretPath(
+  List<String> path,
+  Iterable<String> secretPaths, {
+  AgentKernelPort? kernel,
+}) =>
+    (kernel ?? kDefaultAgentKernel)
+        .schemaNormalizer
+        .matchesSecretPath(path, secretPaths);
+
+/// Computes minimal `set`/`unset` wire patch ops between [before] and [after]
+/// while preserving untouched redacted [secretPaths].
+List<Map<String, dynamic>> computeSchemasteryMutationOps(
+  Map<String, dynamic> before,
+  Map<String, dynamic> after, {
+  Set<String> secretPaths = const {},
+  AgentKernelPort? kernel,
+}) =>
+    (kernel ?? kDefaultAgentKernel).schemaNormalizer.computeWireMutationOps(
+          before,
+          after,
+          secretPaths: secretPaths,
+        );
 
 dynamic _deepCopyDynamic(dynamic src) =>
     sduiSafeDeepCopy(src, maxDepth: kSduiMaxDepth, maxNodes: 2000);
@@ -142,7 +190,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
   final TextEditingController _jsonCtrl = TextEditingController();
   final FocusNode _jsonFocusNode = FocusNode();
 
-  AgentKernelPort get _kernel => widget.kernel ?? DshKernelAdapter.instance;
+  AgentKernelPort get _kernel => widget.kernel ?? kDefaultAgentKernel;
   SchemaNormalizerPort get _normalizer =>
       widget.schemaNormalizer ?? _kernel.schemaNormalizer;
 

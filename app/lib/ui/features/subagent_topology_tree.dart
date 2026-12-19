@@ -591,15 +591,28 @@ class _CompactViewModeToggle extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isFrosted = ambientTier == GrassBagGlassTier.frosted;
+    final highContrast = MediaQuery.highContrastOf(context);
+
     final trackColor = t.isDark
-        ? Colors.white.withValues(alpha: 0.08)
-        : const Color(0x0E122436);
+        ? Colors.white.withValues(alpha: isSolid ? 0.10 : (isFrosted ? 0.085 : 0.075))
+        : (isSolid ? const Color(0x14122436) : (isFrosted ? const Color(0x10122436) : const Color(0x0E122436)));
     final activeColor = t.isDark
-        ? Colors.white.withValues(alpha: 0.16)
-        : Colors.white.withValues(alpha: 0.92);
-    final activeBorder = t.isDark
-        ? Colors.white.withValues(alpha: 0.14)
-        : const Color(0x140E1E32);
+        ? (isSolid
+            ? Color.lerp(t.cardSolid, Colors.white, 0.14)!
+            : Colors.white.withValues(alpha: isFrosted ? 0.16 : 0.175))
+        : (isSolid ? Colors.white : Colors.white.withValues(alpha: 0.96));
+    final activeShadows = (!isSolid && !highContrast && !t.isDark)
+        ? const [
+            BoxShadow(
+              color: Color(0x120E1E32),
+              blurRadius: 4,
+              offset: Offset(0, 1),
+            ),
+          ]
+        : null;
 
     Widget buildOption({
       required Key key,
@@ -623,10 +636,14 @@ class _CompactViewModeToggle extends StatelessWidget {
             duration: const Duration(milliseconds: 180),
             curve: Curves.easeOutCubic,
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
-            decoration: BoxDecoration(
+            decoration: ShapeDecoration(
               color: selected ? activeColor : Colors.transparent,
-              borderRadius: BorderRadius.circular(999),
-              border: selected ? Border.all(color: activeBorder, width: 0.5) : null,
+              shape: StadiumBorder(
+                side: (selected && highContrast)
+                    ? BorderSide(color: t.sepStrong, width: 0.8)
+                    : BorderSide.none,
+              ),
+              shadows: selected ? activeShadows : null,
             ),
             child: Text(
               label,
@@ -642,26 +659,30 @@ class _CompactViewModeToggle extends StatelessWidget {
       );
     }
 
-    return Container(
-      padding: const EdgeInsets.all(2.5),
-      decoration: BoxDecoration(
+    return DecoratedBox(
+      decoration: ShapeDecoration(
         color: trackColor,
-        borderRadius: BorderRadius.circular(999),
+        shape: StadiumBorder(
+          side: highContrast ? BorderSide(color: t.sep, width: 0.6) : BorderSide.none,
+        ),
       ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          buildOption(
-            key: const ValueKey('subagents-view-mode-topology'),
-            value: SubagentViewMode.topology,
-            label: '拓扑',
-          ),
-          buildOption(
-            key: const ValueKey('subagents-view-mode-list'),
-            value: SubagentViewMode.list,
-            label: '列表',
-          ),
-        ],
+      child: Padding(
+        padding: const EdgeInsets.all(2.5),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            buildOption(
+              key: const ValueKey('subagents-view-mode-topology'),
+              value: SubagentViewMode.topology,
+              label: '拓扑',
+            ),
+            buildOption(
+              key: const ValueKey('subagents-view-mode-list'),
+              value: SubagentViewMode.list,
+              label: '列表',
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -678,41 +699,57 @@ class _DegradedCapabilityNotice extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
     final cleanName = kernelDisplayName.trim().isNotEmpty ? kernelDisplayName.trim() : '当前';
-    final bg = t.isDark
-        ? Colors.white.withValues(alpha: 0.05)
-        : const Color(0x08122436);
-    final border = t.isDark
-        ? Colors.white.withValues(alpha: 0.09)
-        : const Color(0x120E1E32);
 
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7.5),
-      decoration: BoxDecoration(
-        color: bg,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: border, width: 0.5),
-      ),
-      child: Row(
-        children: [
-          Icon(
-            CupertinoIcons.info_circle,
-            size: 13.5,
-            color: t.text3,
-          ),
-          const SizedBox(width: 7),
-          Expanded(
-            child: Text(
-              '$cleanName 内核未启用子代理实时流能力，当前以静态只读层级展示。',
-              style: TextStyle(
-                fontSize: 11.5,
-                height: 1.35,
-                color: t.text2,
-              ),
+    final content = Row(
+      children: [
+        Icon(
+          CupertinoIcons.info_circle,
+          size: 13.5,
+          color: t.text3,
+        ),
+        const SizedBox(width: 7),
+        Expanded(
+          child: Text(
+            '$cleanName 内核未启用子代理实时流能力，当前以静态只读层级展示。',
+            style: TextStyle(
+              fontSize: 11.5,
+              height: 1.35,
+              color: t.text2,
             ),
           ),
-        ],
-      ),
+        ),
+      ],
+    );
+
+    if (isSolid && !highContrast) {
+      final solidBg = t.isDark
+          ? Colors.white.withValues(alpha: 0.085)
+          : const Color(0x0E122436);
+      return DecoratedBox(
+        decoration: ShapeDecoration(
+          color: solidBg,
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(14),
+          ),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          child: content,
+        ),
+      );
+    }
+
+    return GrassBagFresnelGlassSurface(
+      borderRadius: 14,
+      innerWell: true,
+      elevated: false,
+      paintTopSheen: false,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      child: content,
     );
   }
 }
@@ -934,6 +971,7 @@ class _SubagentTopologyTreeState extends State<SubagentTopologyTree> {
                 child: CustomPaint(
                   painter: _TopologyBranchPainter(
                     tokens: GrassBagTokens.of(context),
+                    glassTier: resolveAmbientGlassTier(context),
                     depth: effectiveDepth,
                     indentStep: indentStep,
                     topGap: topGap,
@@ -986,12 +1024,18 @@ class _MainAgentRootAnchor extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isFrosted = ambientTier == GrassBagGlassTier.frosted;
     final reduceMotion = GrassBagMotion.reduceMotion(context);
     final effectiveTitle =
         (title != null && title!.trim().isNotEmpty) ? title!.trim() : '主代理会话';
     final effectiveModel = (model != null && model!.trim().isNotEmpty) ? model!.trim() : null;
-    final badgeBg = t.primary.withValues(alpha: t.isDark ? 0.16 : 0.10);
-    final badgeBorder = t.primary.withValues(alpha: t.isDark ? 0.28 : 0.18);
+    final badgeBg = t.primary.withValues(
+      alpha: t.isDark
+          ? (isSolid ? 0.20 : (isFrosted ? 0.17 : 0.16))
+          : (isSolid ? 0.13 : (isFrosted ? 0.11 : 0.10)),
+    );
 
     return GrassBagFresnelGlassSurface(
       key: const ValueKey('subagent-root-anchor'),
@@ -1001,19 +1045,23 @@ class _MainAgentRootAnchor extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
       child: Row(
         children: [
-          Container(
-            width: 30,
-            height: 30,
-            decoration: BoxDecoration(
+          DecoratedBox(
+            decoration: ShapeDecoration(
               color: badgeBg,
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: badgeBorder, width: 0.5),
+              shape: RoundedSuperellipseBorder(
+                borderRadius: BorderRadius.circular(10),
+              ),
             ),
-            alignment: Alignment.center,
-            child: Icon(
-              CupertinoIcons.sparkles,
-              size: 14.5,
-              color: t.isDark ? t.primaryHi : t.primary,
+            child: SizedBox(
+              width: 30,
+              height: 30,
+              child: Center(
+                child: Icon(
+                  CupertinoIcons.sparkles,
+                  size: 14.5,
+                  color: t.isDark ? t.primaryHi : t.primary,
+                ),
+              ),
             ),
           ),
           const SizedBox(width: 10),
@@ -1096,6 +1144,7 @@ class _MainAgentRootAnchor extends StatelessWidget {
 class _TopologyBranchPainter extends CustomPainter {
   const _TopologyBranchPainter({
     required this.tokens,
+    required this.glassTier,
     required this.depth,
     required this.indentStep,
     required this.topGap,
@@ -1106,6 +1155,7 @@ class _TopologyBranchPainter extends CustomPainter {
   });
 
   final GrassBagTokens tokens;
+  final GrassBagGlassTier glassTier;
   final int depth;
   final double indentStep;
   final double topGap;
@@ -1118,12 +1168,13 @@ class _TopologyBranchPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     if (size.width <= 0 || size.height <= 0 || depth <= 0) return;
 
+    final isSolid = glassTier == GrassBagGlassTier.solid;
     final baseStrokeColor = tokens.isDark
-        ? Colors.white.withValues(alpha: 0.16)
-        : const Color(0x28122436);
+        ? Colors.white.withValues(alpha: isSolid ? 0.20 : 0.16)
+        : (isSolid ? const Color(0x30122436) : const Color(0x28122436));
     final activeStrokeColor = tokens.isDark
-        ? tokens.primaryHi.withValues(alpha: 0.42)
-        : tokens.primary.withValues(alpha: 0.36);
+        ? tokens.primaryHi.withValues(alpha: isSolid ? 0.48 : 0.42)
+        : tokens.primary.withValues(alpha: isSolid ? 0.42 : 0.36);
 
     final guidePaint = Paint()
       ..color = baseStrokeColor
@@ -1199,6 +1250,7 @@ class _TopologyBranchPainter extends CustomPainter {
   bool shouldRepaint(covariant _TopologyBranchPainter oldDelegate) {
     return oldDelegate.tokens.isDark != tokens.isDark ||
         oldDelegate.tokens.primary != tokens.primary ||
+        oldDelegate.glassTier != glassTier ||
         oldDelegate.depth != depth ||
         oldDelegate.indentStep != indentStep ||
         oldDelegate.topGap != topGap ||
@@ -1454,25 +1506,33 @@ class _QuietStatusTag extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
     final bg = muted
-        ? (t.isDark ? Colors.white.withValues(alpha: 0.06) : const Color(0x0A122436))
-        : color.withValues(alpha: t.isDark ? 0.16 : 0.10);
+        ? (t.isDark
+            ? Colors.white.withValues(alpha: isSolid ? 0.09 : 0.065)
+            : (isSolid ? const Color(0x0E122436) : const Color(0x0A122436)))
+        : color.withValues(
+            alpha: t.isDark ? (isSolid ? 0.20 : 0.16) : (isSolid ? 0.13 : 0.10),
+          );
     final fg = muted ? t.text2 : color;
 
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 2.5),
-      decoration: BoxDecoration(
+    return DecoratedBox(
+      decoration: ShapeDecoration(
         color: bg,
-        borderRadius: BorderRadius.circular(999),
+        shape: const StadiumBorder(),
       ),
-      child: Text(
-        label,
-        maxLines: 1,
-        style: TextStyle(
-          fontSize: 10.5,
-          fontWeight: FontWeight.w600,
-          letterSpacing: -0.05,
-          color: fg,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 2.5),
+        child: Text(
+          label,
+          maxLines: 1,
+          style: TextStyle(
+            fontSize: 10.5,
+            fontWeight: FontWeight.w600,
+            letterSpacing: -0.05,
+            color: fg,
+          ),
         ),
       ),
     );
@@ -1612,23 +1672,26 @@ class _SubagentLiveTailWellState extends State<SubagentLiveTailWell> {
   Widget build(BuildContext context) {
     if (_visibleLines.isEmpty) return const SizedBox.shrink();
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isFrosted = ambientTier == GrassBagGlassTier.frosted;
     final wellBg = t.isDark
-        ? Colors.black.withValues(alpha: 0.24)
-        : const Color(0x08122436);
-    final wellBorder = t.isDark
-        ? Colors.white.withValues(alpha: 0.08)
-        : const Color(0x100E1E32);
+        ? Colors.black.withValues(alpha: isSolid ? 0.28 : (isFrosted ? 0.24 : 0.26))
+        : (isSolid ? const Color(0x10122436) : (isFrosted ? const Color(0x0C122436) : const Color(0x0A122436)));
     final activeAccent = t.isDark ? t.primaryHi : t.primary;
 
-    return Container(
+    return SizedBox(
       width: double.infinity,
-      padding: const EdgeInsets.fromLTRB(10, 7, 10, 8),
-      decoration: BoxDecoration(
-        color: wellBg,
-        borderRadius: BorderRadius.circular(11),
-        border: Border.all(color: wellBorder, width: 0.5),
-      ),
-      child: Column(
+      child: DecoratedBox(
+        decoration: ShapeDecoration(
+          color: wellBg,
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(11),
+          ),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(10, 7, 10, 8),
+          child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -1674,13 +1737,12 @@ class _SubagentLiveTailWellState extends State<SubagentLiveTailWell> {
                           ),
                         )
                       : Center(
-                          child: Container(
-                            width: 3.0,
-                            height: 3.0,
-                            decoration: BoxDecoration(
+                          child: DecoratedBox(
+                            decoration: ShapeDecoration(
                               color: t.text3.withValues(alpha: 0.58),
-                              shape: BoxShape.circle,
+                              shape: const CircleBorder(),
                             ),
+                            child: const SizedBox(width: 3.0, height: 3.0),
                           ),
                         ),
                 ),
@@ -1702,8 +1764,10 @@ class _SubagentLiveTailWellState extends State<SubagentLiveTailWell> {
               ],
             ),
           ],
-        ],
+          ],
+        ),
       ),
+    ),
     );
   }
 }

@@ -170,7 +170,7 @@ private func gbSanitizeShareFilename(_ rawName: String?) -> String {
   return safe
 }
 
-private func gbIsPathStrictlyInsideDirectory(candidateURL: URL, rootDirectoryURL: URL) -> Bool {
+func gbIsPathStrictlyInsideDirectory(candidateURL: URL, rootDirectoryURL: URL) -> Bool {
   let rootPath = rootDirectoryURL.standardizedFileURL.resolvingSymlinksInPath().path
   let candPath = candidateURL.standardizedFileURL.resolvingSymlinksInPath().path
   guard !rootPath.isEmpty, !candPath.isEmpty, candPath != rootPath else { return false }
@@ -178,12 +178,12 @@ private func gbIsPathStrictlyInsideDirectory(candidateURL: URL, rootDirectoryURL
   return candPath.hasPrefix(rootPrefix)
 }
 
-private enum GbOpenUrlValidationResult: Equatable {
+enum GbOpenUrlValidationResult: Equatable {
   case allowed(URL)
   case rejected(reason: String)
 }
 
-private func gbValidateExternalOpenUrl(_ raw: String?) -> GbOpenUrlValidationResult {
+func gbValidateExternalOpenUrl(_ raw: String?) -> GbOpenUrlValidationResult {
   guard let raw = raw else {
     return .rejected(reason: "Blocked empty URL")
   }
@@ -217,6 +217,94 @@ private func gbValidateExternalOpenUrl(_ raw: String?) -> GbOpenUrlValidationRes
     }
   }
   return .allowed(url)
+}
+
+enum GbAudioSourceValidationResult: Equatable {
+  case allowed(URL)
+  case rejected(reason: String)
+}
+
+func gbDefaultPlayAudioAllowedLocalRoots() -> [URL] {
+  let tempDir = FileManager.default.temporaryDirectory
+  let miniAppSandboxDir = tempDir.appendingPathComponent("grassbag_miniapps", isDirectory: true)
+  return [tempDir, miniAppSandboxDir]
+}
+
+private func gbExtractLeadingUrlScheme(_ value: String) -> String? {
+  guard let colonIdx = value.firstIndex(of: ":") else { return nil }
+  let prefix = value[..<colonIdx]
+  guard let first = prefix.unicodeScalars.first,
+        (first.value >= 0x41 && first.value <= 0x5A) || (first.value >= 0x61 && first.value <= 0x7A) else {
+    return nil
+  }
+  for scalar in prefix.unicodeScalars.dropFirst() {
+    let v = scalar.value
+    let isAlphaNum = (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) || (v >= 0x30 && v <= 0x39)
+    if !isAlphaNum && scalar != "+" && scalar != "-" && scalar != "." {
+      return nil
+    }
+  }
+  return String(prefix).lowercased()
+}
+
+func gbValidatePlayAudioSource(
+  _ rawInput: String?,
+  allowedLocalRoots: [URL] = gbDefaultPlayAudioAllowedLocalRoots()
+) -> GbAudioSourceValidationResult {
+  guard let raw = rawInput else {
+    return .rejected(reason: "音频路径或 URL 为空")
+  }
+  for scalar in raw.unicodeScalars {
+    if scalar.value < 0x20 || scalar.value == 0x7F || CharacterSet.controlCharacters.contains(scalar) {
+      return .rejected(reason: "音频路径或 URL 包含非法控制字符")
+    }
+  }
+  let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+  guard !trimmed.isEmpty else {
+    return .rejected(reason: "音频路径或 URL 为空")
+  }
+
+  if let scheme = gbExtractLeadingUrlScheme(trimmed) {
+    if scheme == "http" || scheme == "https" {
+      switch gbValidateExternalOpenUrl(trimmed) {
+      case .allowed(let url):
+        guard let validatedScheme = url.scheme?.lowercased(),
+              validatedScheme == "http" || validatedScheme == "https" else {
+          return .rejected(reason: "不支持的音频协议: \(scheme)")
+        }
+        return .allowed(url)
+      case .rejected(let reason):
+        return .rejected(reason: reason)
+      }
+    }
+    if scheme == "file" {
+      guard let fileUrl = URL(string: trimmed), fileUrl.isFileURL else {
+        return .rejected(reason: "无效的本地音频 URL")
+      }
+      if let host = fileUrl.host, !host.isEmpty, host.lowercased() != "localhost" {
+        return .rejected(reason: "不支持包含远程主机的 file URL")
+      }
+      let standardized = fileUrl.standardizedFileURL
+      guard allowedLocalRoots.contains(where: {
+        gbIsPathStrictlyInsideDirectory(candidateURL: standardized, rootDirectoryURL: $0)
+      }) else {
+        return .rejected(reason: "本地音频路径超出允许的沙盒目录")
+      }
+      return .allowed(standardized)
+    }
+    return .rejected(reason: "不支持的音频协议: \(scheme)")
+  }
+
+  guard trimmed.hasPrefix("/") else {
+    return .rejected(reason: "本地音频路径必须为绝对路径")
+  }
+  let candidate = URL(fileURLWithPath: trimmed).standardizedFileURL
+  guard allowedLocalRoots.contains(where: {
+    gbIsPathStrictlyInsideDirectory(candidateURL: candidate, rootDirectoryURL: $0)
+  }) else {
+    return .rejected(reason: "本地音频路径超出允许的沙盒目录")
+  }
+  return .allowed(candidate)
 }
 
 private func gbSanitizeStoreKey(_ raw: String) -> String {
@@ -770,8 +858,9 @@ final class GrassBagIosBridge: NSObject,
   private var activeLanScanToken: LanScanCancelToken?
 
   // Speech, WAV recording & TTS
-  private var audioRecorder: AVAudioRecorder?
-  private var wavRecordURL: URL?
+  internal var audioRecorder: AVAudioRecorder?
+  internal var wavRecordURL: URL?
+  internal var wavGeneration: UInt64 = 0
   private var audioEngine: AVAudioEngine?
   private var speechRequest: SFSpeechAudioBufferRecognitionRequest?
   private var speechTask: SFSpeechRecognitionTask?
@@ -1131,8 +1220,7 @@ final class GrassBagIosBridge: NSObject,
       mediaPlayer?.play()
       result(mediaPlayer != nil)
     case "audio.stop":
-      mediaPlayer?.pause()
-      mediaPlayer = nil
+      stopAudioPlayerIos()
       result(true)
     case "audio.setVolume":
       let vol = Float((args["volume"] as? NSNumber)?.doubleValue ?? 1.0)
@@ -2780,23 +2868,46 @@ final class GrassBagIosBridge: NSObject,
     try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
   }
 
-  private func startWavRecording(result: @escaping FlutterResult) {
+  internal func startWavRecording(
+    result: @escaping FlutterResult,
+    requestPermission: (@escaping (Bool) -> Void) -> Void = { completion in
+      AVAudioSession.sharedInstance().requestRecordPermission(completion)
+    }
+  ) {
     if audioRecorder?.isRecording == true {
       result(["ok": true, "alreadyRecording": true])
       return
     }
-    AVAudioSession.sharedInstance().requestRecordPermission { granted in
+    wavGeneration &+= 1
+    let requestGen = wavGeneration
+    requestPermission { [weak self] granted in
       DispatchQueue.main.async {
+        guard let self = self, self.wavGeneration == requestGen else {
+          result(["ok": false, "error": "录音请求已取消"])
+          return
+        }
         guard granted else {
           result(["ok": false, "error": "未授予麦克风权限"])
           return
+        }
+        if let existingRecorder = self.audioRecorder {
+          existingRecorder.stop()
+          self.audioRecorder = nil
+        }
+        if let existingURL = self.wavRecordURL {
+          self.wavRecordURL = nil
+          try? FileManager.default.removeItem(at: existingURL)
+        }
+        let tmpURL = FileManager.default.temporaryDirectory
+          .appendingPathComponent("grassbag_voice_\(UUID().uuidString).wav")
+        func cleanupFailedStart() {
+          try? FileManager.default.removeItem(at: tmpURL)
+          try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
         do {
           let sess = AVAudioSession.sharedInstance()
           try sess.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
           try sess.setActive(true)
-          let tmpURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("grassbag_voice_\(UUID().uuidString).wav")
           let settings: [String: Any] = [
             AVFormatIDKey: Int(kAudioFormatLinearPCM),
             AVSampleRateKey: 16000.0,
@@ -2808,6 +2919,8 @@ final class GrassBagIosBridge: NSObject,
           let rec = try AVAudioRecorder(url: tmpURL, settings: settings)
           rec.isMeteringEnabled = true
           guard rec.record() else {
+            rec.stop()
+            cleanupFailedStart()
             result(["ok": false, "error": "无法启动麦克风录音"])
             return
           }
@@ -2816,14 +2929,25 @@ final class GrassBagIosBridge: NSObject,
           self.emitEvent("speech.state", data: ["state": "listening"])
           result(["ok": true])
         } catch {
+          cleanupFailedStart()
           result(["ok": false, "error": error.localizedDescription])
         }
       }
     }
   }
 
-  private func stopWavRecording(result: @escaping FlutterResult) {
+  internal func stopWavRecording(result: @escaping FlutterResult) {
+    wavGeneration &+= 1
     guard let rec = audioRecorder, let url = wavRecordURL else {
+      if let staleRec = audioRecorder {
+        staleRec.stop()
+        audioRecorder = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+      }
+      if let staleURL = wavRecordURL {
+        wavRecordURL = nil
+        try? FileManager.default.removeItem(at: staleURL)
+      }
       result(nil)
       return
     }
@@ -3078,20 +3202,20 @@ final class GrassBagIosBridge: NSObject,
 
   // MARK: - Native Audio Player & CoreLocation (iOS / iPadOS)
 
+  internal func stopAudioPlayerIos() {
+    mediaPlayer?.pause()
+    mediaPlayer = nil
+    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+  }
+
   private func playAudioIos(args: [String: Any], result: @escaping FlutterResult) {
-    let raw = ((args["source"] as? String) ?? (args["url"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !raw.isEmpty else {
-      result(["ok": false, "error": "音频路径或 URL 为空"])
-      return
-    }
-    let resolvedUrl: URL?
-    if raw.hasPrefix("http://") || raw.hasPrefix("https://") || raw.hasPrefix("file://") {
-      resolvedUrl = URL(string: raw)
-    } else {
-      resolvedUrl = URL(fileURLWithPath: raw)
-    }
-    guard let url = resolvedUrl else {
-      result(["ok": false, "error": "无效的音频地址"])
+    let raw = (args["source"] as? String) ?? (args["url"] as? String)
+    let url: URL
+    switch gbValidatePlayAudioSource(raw) {
+    case .allowed(let validUrl):
+      url = validUrl
+    case .rejected(let reason):
+      result(["ok": false, "error": reason])
       return
     }
     try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
@@ -3243,7 +3367,9 @@ extension GrassBagIosBridge: IosNativeOffloadDelegate {
   }
 
   func offloadOpenUrl(_ urlString: String) -> Bool {
-    guard let url = URL(string: urlString) else { return false }
+    guard case .allowed(let url) = gbValidateExternalOpenUrl(urlString) else {
+      return false
+    }
     DispatchQueue.main.async {
       UIApplication.shared.open(url, options: [:], completionHandler: nil)
     }

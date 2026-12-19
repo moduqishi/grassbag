@@ -2436,23 +2436,63 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                         children: [
                           const SizedBox(height: 9),
                           if (diff.binary || diff.unifiedDiff.trim().isEmpty)
-                            Container(
-                              width: double.infinity,
-                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
-                              decoration: BoxDecoration(
-                                color: t.fill1,
-                                borderRadius: BorderRadius.circular(12),
-                                border: Border.all(color: t.sep, width: 0.5),
-                              ),
-                              child: Text(
-                                diff.binary
-                                    ? '二进制文件变更，不支持行级 Diff 预览'
-                                    : (diff.oversized
-                                        ? '补丁体积过大，点击下方全屏或打开完整文件查看'
-                                        : '暂无详细文本补丁'),
-                                style: TextStyle(fontSize: 11.8, color: t.text3),
-                              ),
-                            )
+                            () {
+                              final noticeTier = resolveAmbientGlassTier(context);
+                              final noticeSolid = noticeTier == GrassBagGlassTier.solid;
+                              final noticeHighContrast =
+                                  MediaQuery.maybeHighContrastOf(context) ?? false;
+                              final useNoticeRim = !noticeSolid && !noticeHighContrast;
+                              final noticeFill = t.isDark
+                                  ? Colors.white.withValues(
+                                      alpha: noticeSolid
+                                          ? 0.09
+                                          : (noticeTier == GrassBagGlassTier.frosted
+                                              ? 0.072
+                                              : 0.056),
+                                    )
+                                  : Colors.black.withValues(
+                                      alpha: noticeSolid
+                                          ? 0.055
+                                          : (noticeTier == GrassBagGlassTier.frosted
+                                              ? 0.042
+                                              : 0.032),
+                                    );
+                              return CustomPaint(
+                                foregroundPainter: useNoticeRim
+                                    ? GrassBagFresnelRimPainter(
+                                        isDark: t.isDark,
+                                        borderRadius: 12,
+                                        innerWell: true,
+                                        frosted: noticeTier == GrassBagGlassTier.frosted,
+                                        paintTopSheen: false,
+                                        strokeWidth: 0.5,
+                                      )
+                                    : null,
+                                child: Container(
+                                  width: double.infinity,
+                                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+                                  decoration: ShapeDecoration(
+                                    color: noticeFill,
+                                    shape: RoundedSuperellipseBorder(
+                                      borderRadius: BorderRadius.circular(12),
+                                      side: noticeHighContrast
+                                          ? BorderSide(color: t.sepStrong, width: 1.0)
+                                          : (noticeSolid
+                                              ? BorderSide(color: t.sep, width: 0.5)
+                                              : BorderSide.none),
+                                    ),
+                                  ),
+                                  child: Text(
+                                    diff.binary
+                                        ? '二进制文件变更，不支持行级 Diff 预览'
+                                        : (diff.oversized
+                                            ? '补丁体积过大，点击下方全屏或打开完整文件查看'
+                                            : '暂无详细文本补丁'),
+                                    style: TextStyle(fontSize: 11.8, color: t.text3),
+                                  ),
+                                ),
+                              );
+                            }()
                           else
                             _UnifiedDiffCodeBox(diffText: diff.unifiedDiff, maxPreviewLines: 12),
                           const SizedBox(height: 8),
@@ -2674,18 +2714,44 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
           const SizedBox(height: 12),
         ],
         if (widget.isTabletPane) ...[
-          SizedBox(
-            height: 410,
-            child: ClipRSuperellipse(
-              borderRadius: BorderRadius.circular(18),
+          () {
+            final termTier = resolveAmbientGlassTier(context);
+            final termSolid = termTier == GrassBagGlassTier.solid;
+            final termHighContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+            final useTermRim = !termSolid && !termHighContrast;
+            return SizedBox(
+              height: 410,
               child: DecoratedBox(
-                decoration: BoxDecoration(
-                  border: Border.all(color: t.sep, width: 0.5),
+                key: const ValueKey('tablet-embedded-terminal-frame'),
+                position: DecorationPosition.foreground,
+                decoration: ShapeDecoration(
+                  shape: RoundedSuperellipseBorder(
+                    borderRadius: BorderRadius.circular(18),
+                    side: termHighContrast
+                        ? BorderSide(color: t.sepStrong, width: 1.0)
+                        : (termSolid
+                            ? BorderSide(color: t.sep, width: 0.5)
+                            : BorderSide.none),
+                  ),
                 ),
-                child: const TerminalPage(embedded: true),
+                child: CustomPaint(
+                  foregroundPainter: useTermRim
+                      ? GrassBagFresnelRimPainter(
+                          isDark: t.isDark,
+                          borderRadius: 18,
+                          frosted: termTier == GrassBagGlassTier.frosted,
+                          paintTopSheen: false,
+                          strokeWidth: 0.5,
+                        )
+                      : null,
+                  child: ClipRSuperellipse(
+                    borderRadius: BorderRadius.circular(18),
+                    child: const TerminalPage(embedded: true),
+                  ),
+                ),
               ),
-            ),
-          ),
+            );
+          }(),
           const SizedBox(height: 12),
         ],
         GrassBagCard(
@@ -5981,59 +6047,89 @@ class _MetricTile extends StatelessWidget {
     final t = GrassBagTokens.of(context);
     final ambientTier = resolveAmbientGlassTier(context);
     final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isFrosted = ambientTier == GrassBagGlassTier.frosted;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+    final useAccentFresnel = !isSolid && !highContrast && accentColor != null;
     // Calm Apple WWDC25 Layer-1 concentric tonal well (`24pt` outer card - `12..14px` inset = `12pt`
     // continuous superellipse) without 5 nested wireframe Fresnel rings inside one telemetry card!
+    // Accent tiles distinguish all three glass tiers and swap hard BorderSide for a directional
+    // Fresnel rim in liquid/frosted tiers.
     final fillColor = accentColor != null
-        ? accentColor!.withValues(alpha: t.isDark ? 0.13 : 0.085)
+        ? accentColor!.withValues(
+            alpha: t.isDark
+                ? (isSolid ? 0.16 : (isFrosted ? 0.145 : 0.12))
+                : (isSolid ? 0.11 : (isFrosted ? 0.095 : 0.075)),
+          )
         : (t.isDark
             ? Colors.white.withValues(alpha: 0.055)
             : Colors.black.withValues(alpha: 0.032));
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
-      decoration: ShapeDecoration(
-        color: fillColor,
-        shape: RoundedSuperellipseBorder(
-          borderRadius: BorderRadius.circular(12),
-          side: isSolid
-              ? BorderSide(color: t.sep, width: 0.5)
-              : (accentColor != null
-                  ? BorderSide(
-                      color: accentColor!.withValues(alpha: t.isDark ? 0.24 : 0.16),
-                      width: 0.5,
-                    )
-                  : BorderSide.none),
+    return CustomPaint(
+      foregroundPainter: useAccentFresnel
+          ? GrassBagFresnelRimPainter(
+              isDark: t.isDark,
+              borderRadius: 12,
+              accent: accentColor,
+              tinted: true,
+              innerWell: true,
+              frosted: isFrosted,
+              paintTopSheen: false,
+              strokeWidth: 0.5,
+            )
+          : null,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+        decoration: ShapeDecoration(
+          color: fillColor,
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: highContrast
+                ? BorderSide(
+                    color: accentColor != null
+                        ? accentColor!.withValues(alpha: t.isDark ? 0.72 : 0.62)
+                        : t.sepStrong,
+                    width: 1.0,
+                  )
+                : (isSolid
+                    ? BorderSide(
+                        color: accentColor != null
+                            ? accentColor!.withValues(alpha: t.isDark ? 0.34 : 0.26)
+                            : t.sep,
+                        width: 0.5,
+                      )
+                    : BorderSide.none),
+          ),
         ),
-      ),
-      child: Column(
-        children: [
-          if (title != null) ...[
+        child: Column(
+          children: [
+            if (title != null) ...[
+              Text(
+                title!,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w500, color: t.text3),
+              ),
+              const SizedBox(height: 2),
+            ],
             Text(
-              title!,
+              value,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w500, color: t.text3),
+              style: TextStyle(
+                fontSize: 15.5,
+                fontWeight: FontWeight.w700,
+                fontFeatures: const [FontFeature.tabularFigures()],
+                color: accentColor ?? t.text,
+              ),
             ),
             const SizedBox(height: 2),
-          ],
-          Text(
-            value,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 15.5,
-              fontWeight: FontWeight.w700,
-              fontFeatures: const [FontFeature.tabularFigures()],
-              color: accentColor ?? t.text,
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 10.5, color: t.text3),
             ),
-          ),
-          const SizedBox(height: 2),
-          Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 10.5, color: t.text3),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

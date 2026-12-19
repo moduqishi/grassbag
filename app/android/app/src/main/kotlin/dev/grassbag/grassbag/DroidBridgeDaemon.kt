@@ -248,33 +248,32 @@ class DroidBridgeDaemon(
                 JSONObject().put("ok", true).put("output", "notified")
             }
             "share" -> {
-                val fileFlagIdx = args.indexOfFirst { it == "--file" || it == "-f" }
-                val candidateFilePath = when {
-                    fileFlagIdx >= 0 && fileFlagIdx + 1 < args.size -> args[fileFlagIdx + 1]
-                    args.size == 1 && (args[0].startsWith("/root/") || args[0].startsWith("~/")) -> args[0]
-                    else -> null
-                }
-                val fileObj = candidateFilePath?.let { resolveContainerHomeFile(it) }
+                val shareTarget = resolveShareTarget(File(context.filesDir, "volumes/home"), args)
                 val launchCtx: Context = GrassBagAccessibilityService.current() ?: context
-                if (fileObj != null) {
-                    val res = runCatching {
-                        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", fileObj)
-                        val mime = guessMimeType(fileObj)
-                        val intent = Intent(Intent.ACTION_SEND).apply {
-                            type = mime
-                            putExtra(Intent.EXTRA_STREAM, uri)
-                            clipData = ClipData.newRawUri(fileObj.name, uri)
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        }
-                        val chooser = Intent.createChooser(intent, "分享文件").apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        }
-                        launchCtx.startActivity(chooser)
-                    }
-                    if (res.isSuccess) {
-                        JSONObject().put("ok", true).put("output", "shared file ${fileObj.name}")
+                if (shareTarget.isFileMode) {
+                    val fileObj = shareTarget.file
+                    if (fileObj == null) {
+                        JSONObject().put("ok", false).put("error", shareTarget.error ?: "file_not_found_or_blocked")
                     } else {
-                        JSONObject().put("ok", false).put("error", res.exceptionOrNull()?.message ?: "share_file_failed")
+                        val res = runCatching {
+                            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", fileObj)
+                            val mime = guessMimeType(fileObj)
+                            val intent = Intent(Intent.ACTION_SEND).apply {
+                                type = mime
+                                putExtra(Intent.EXTRA_STREAM, uri)
+                                clipData = ClipData.newRawUri(fileObj.name, uri)
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            val chooser = Intent.createChooser(intent, "分享文件").apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            launchCtx.startActivity(chooser)
+                        }
+                        if (res.isSuccess) {
+                            JSONObject().put("ok", true).put("output", "shared file ${fileObj.name}")
+                        } else {
+                            JSONObject().put("ok", false).put("error", res.exceptionOrNull()?.message ?: "share_file_failed")
+                        }
                     }
                 } else {
                     val text = args.joinToString(" ").ifEmpty { stdin }
@@ -317,17 +316,23 @@ class DroidBridgeDaemon(
                             if (res.isSuccess) JSONObject().put("ok", true).put("output", "opened ${fileObj.name}")
                             else JSONObject().put("ok", false).put("error", res.exceptionOrNull()?.message ?: "open_file_failed")
                         }
-                    } else if (target.startsWith("http://") || target.startsWith("https://")) {
-                        val uri = target.toUri()
-                        val resolvedPkg = context.packageManager.resolveActivity(Intent(Intent.ACTION_VIEW, uri), 0)?.activityInfo?.packageName
-                        if (SafetyGate.isPackageBlocked(resolvedPkg)) {
-                            JSONObject().put("ok", false).put("error", "blocked_sensitive_package")
+                    } else if (isHttpLikeTarget(target)) {
+                        val safeUrl = validateDroidOpenHttpUrl(target)
+                        if (safeUrl == null) {
+                            SafetyGate.recordAudit("droid_open", target.take(160), false, "invalid_url")
+                            JSONObject().put("ok", false).put("error", "invalid_url")
                         } else {
-                            val res = runCatching {
-                                launchCtx.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                            val uri = safeUrl.toUri()
+                            val resolvedPkg = context.packageManager.resolveActivity(Intent(Intent.ACTION_VIEW, uri), 0)?.activityInfo?.packageName
+                            if (SafetyGate.isPackageBlocked(resolvedPkg)) {
+                                JSONObject().put("ok", false).put("error", "blocked_sensitive_package")
+                            } else {
+                                val res = runCatching {
+                                    launchCtx.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                }
+                                if (res.isSuccess) JSONObject().put("ok", true).put("output", "opened $safeUrl")
+                                else JSONObject().put("ok", false).put("error", res.exceptionOrNull()?.message ?: "open_url_failed")
                             }
-                            if (res.isSuccess) JSONObject().put("ok", true).put("output", "opened $target")
-                            else JSONObject().put("ok", false).put("error", res.exceptionOrNull()?.message ?: "open_url_failed")
                         }
                     } else if (SafetyGate.isPackageBlocked(target)) {
                         JSONObject().put("ok", false).put("error", "blocked_sensitive_package")
@@ -646,14 +651,53 @@ class DroidBridgeDaemon(
     internal data class PmInstallGateResult(val allowed: Boolean, val reason: String)
     internal data class OpenFileGateResult(val allowed: Boolean, val reason: String)
     internal data class AdbExecGateResult(val allowed: Boolean, val exitCode: Int, val reason: String)
+    internal data class ShareTargetResolution(val isFileMode: Boolean, val file: File?, val error: String?)
 
     companion object {
         private val BLOCKED_HOME_SECRET_DIRS = setOf(".dsh", ".android", ".ssh", ".gnupg")
         private val BLOCKED_OPEN_ARCHIVE_EXTENSIONS = setOf("apk", "apks", "xapk")
         private const val ANDROID_PACKAGE_ARCHIVE_MIME = "application/vnd.android.package-archive"
         private val HIGH_RISK_ADB_EXEC_REGEX = Regex(
-            """\b(input|screencap|screenrecord|uiautomator|am\s+start(?:-activity)?|pm\s+install|cmd\s+package\s+install|cmd\s+activity\s+start)\b"""
+            """\b(?:input|screencap|screenrecord|uiautomator|monkey|wm|am\s+(?:start(?:-activity|-service|-foreground-service)?|startservice|broadcast|force-stop|kill|instrument)|pm\s+(?:install|uninstall|clear|disable(?:-user)?|grant|revoke)|cmd\s+package\s+(?:install|uninstall|clear|disable(?:-user)?)|cmd\s+(?:activity|input|statusbar|window)|settings\s+(?:put|delete)|appops\s+set|service\s+call)\b"""
         )
+        private val SHELL_INDIRECT_ADB_EXEC_REGEX = Regex(
+            """(?:^|[;&|(\s])(?:/\S*/)?(?:ba|a|da|z|k|mk)?sh\s+(?:-[a-zA-Z]+\s+)*-[a-zA-Z]*c\b|\b(?:eval|exec)\b|\|\s*(?:env\s+)?(?:/\S*/)?(?:ba|a|da|z|k|mk)?sh\b|\$'|\$\(|`"""
+        )
+        private val SHELL_TOKEN_SPLIT_OBFUSCATION_REGEX = Regex(
+            """[A-Za-z0-9_](?:\\|''|""|['"][A-Za-z0-9_])"""
+        )
+
+        internal fun isHttpLikeTarget(target: String): Boolean =
+            target.startsWith("http://", ignoreCase = true) ||
+                target.startsWith("https://", ignoreCase = true)
+
+        internal fun validateDroidOpenHttpUrl(target: String): String? {
+            if (!isHttpLikeTarget(target)) return null
+            return GrassBagBridgePlugin.validateExternalOpenUrl(target)
+        }
+
+        internal fun resolveShareTarget(homeDirRaw: File, args: List<String>): ShareTargetResolution {
+            val fileFlagIdx = args.indexOfFirst { it == "--file" || it == "-f" }
+            val explicitFileFlag = fileFlagIdx >= 0
+            val singleRootPathArg = args.size == 1 && args[0].trim().let {
+                it.startsWith("/root/") || it.startsWith("~/")
+            }
+            if (!explicitFileFlag && !singleRootPathArg) {
+                return ShareTargetResolution(isFileMode = false, file = null, error = null)
+            }
+            val candidateFilePath = when {
+                explicitFileFlag && fileFlagIdx + 1 < args.size -> args[fileFlagIdx + 1]
+                singleRootPathArg -> args[0]
+                else -> null
+            }
+            val fileObj = candidateFilePath?.let { resolveContainerHomeFile(homeDirRaw, it) }
+            if (fileObj == null) {
+                val auditTarget = (candidateFilePath ?: args.joinToString(" ")).take(160)
+                SafetyGate.recordAudit("droid_share", auditTarget, false, "file_not_found_or_blocked")
+                return ShareTargetResolution(isFileMode = true, file = null, error = "file_not_found_or_blocked")
+            }
+            return ShareTargetResolution(isFileMode = true, file = fileObj, error = null)
+        }
 
         internal fun evaluateOpenFileGate(file: File, mime: String): OpenFileGateResult {
             val ext = file.extension.lowercase(Locale.ROOT)
@@ -670,8 +714,19 @@ class DroidBridgeDaemon(
             return OpenFileGateResult(allowed = true, reason = "allowed")
         }
 
-        internal fun isHighRiskAdbExecCommand(cmd: String): Boolean =
-            HIGH_RISK_ADB_EXEC_REGEX.containsMatchIn(cmd)
+        internal fun isHighRiskAdbExecCommand(cmd: String): Boolean {
+            if (HIGH_RISK_ADB_EXEC_REGEX.containsMatchIn(cmd) ||
+                SHELL_INDIRECT_ADB_EXEC_REGEX.containsMatchIn(cmd) ||
+                SHELL_TOKEN_SPLIT_OBFUSCATION_REGEX.containsMatchIn(cmd)
+            ) {
+                return true
+            }
+            val deobfuscated = cmd.replace("\\", "").replace("'", "").replace("\"", "")
+            return deobfuscated != cmd && (
+                HIGH_RISK_ADB_EXEC_REGEX.containsMatchIn(deobfuscated) ||
+                    SHELL_INDIRECT_ADB_EXEC_REGEX.containsMatchIn(deobfuscated)
+                )
+        }
 
         internal fun evaluateAdbExecGate(
             cmd: String,

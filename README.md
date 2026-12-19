@@ -7,7 +7,7 @@
   <a href="https://github.com/moduqishi/grassbag/releases/latest"><strong>下载 App</strong></a> · <a href="docs/pair-desktop.md">连接电脑</a> · <a href="#试试专注周报">小程序</a> · <a href="docs/development.md">开发</a>
 </p>
 
-**GrassBag 是 DeepSeek Harness（DSH）的多端应用，支持在 Android、iPhone 和 iPad 上直接运行本机 DSH 容器。** 不开电脑、不用越狱或 Root，就能在移动设备上改文件、跑命令、查看代码差异；Android 版还能按需授权 AI 操控手机屏幕。
+**GrassBag 是 DeepSeek Harness（DSH）的多端应用，支持在 Android、iPhone 和 iPad 上运行本机 DSH 引擎。** 不开电脑、不用越狱或 Root，也能在移动设备上处理项目。在 Android 上，还可以使用本机容器跑命令，并按需授权 AI 操控手机屏幕。
 
 已有电脑上的项目？用手机扫码连接电脑 DSH，继续原来的对话。你也可以在 iPad 或 Mac 上并排查看会话和工作区，或自行部署 Web 端。
 
@@ -21,22 +21,22 @@
 
 ## 下载安装
 
-从 [GitHub Releases](https://github.com/moduqishi/grassbag/releases/latest) 下载对应安装包。**Android 与 iOS / iPadOS 版均内置本机容器功能**，也可直接连接已有的电脑 DSH 服务。
+从 [GitHub Releases](https://github.com/moduqishi/grassbag/releases/latest) 下载对应安装包。**Android 与 iOS / iPadOS 版都支持本机运行 DSH**，也可直接连接已有的电脑 DSH 服务。
 
 | 设备 | 运行位置 | 安装方式 |
 | :-- | :-- | :-- |
 | **Android** | **容器**或电脑 | ARM64 APK |
-| **iPhone / iPad** | **容器**或电脑 | IPA 需自签 |
+| **iPhone / iPad** | **本机引擎**或电脑 | IPA 需自签 |
 | Mac | 本机或远程 | Apple 芯片 ZIP |
 | 浏览器 | 已有服务 | [自行部署 Web](docs/development.md#web) |
 
-APK 最低安装版本为 Android 8.0。iPhone 和 iPad 共用未签名的 IPA（远程连接支持 iOS / iPadOS 15+；本机 DSH 容器双层引擎需要 iOS / iPadOS 17+，包含 GPL-3.0 `iSH-ARM64` 组件，详见 [第三方许可说明](runtime/THIRD_PARTY_ISH_NOTICE.md)）。Mac 版要求 macOS 12 及以上。发布页还提供电脑端插件 `dsh-gbridge.tgz` 和校验文件 `SHA256SUMS.txt`。
+APK 最低安装版本为 Android 8.0。iPhone 和 iPad 共用未签名的 IPA，需自行签名后安装。远程连接支持 iOS / iPadOS 15+，本机 DSH 引擎需要 iOS / iPadOS 17+。官方 IPA 默认使用轻量 NodeMobile 模式，不内置 iSH / Alpine；自行构建时可选择加入 iSH，详见 [第三方许可说明](runtime/THIRD_PARTY_ISH_NOTICE.md)。Mac 版要求 macOS 12 及以上。发布页还提供电脑端插件 `dsh-gbridge.tgz` 和校验文件 `SHA256SUMS.txt`。
 
 ## 第一次连接
 
 **只带了手机或平板（Android / iPhone / iPad）**
 
-选择「本机独立运行」，按提示下载并部署 Linux 容器（Android 为 Ubuntu，iOS 为 Alpine + NodeMobile）与 DSH，启动本机引擎，再配置模型。只连接电脑时无需这一步。**本机运行的是工具和工作区**，使用云端模型仍需联网，费用和数据处理规则由模型服务商决定。
+选择「本机独立运行」后，Android 会按提示部署 Ubuntu 容器与 DSH；iPhone 和 iPad 首次启用本机模式时，按需从 [公开 iOS r2 运行时](https://github.com/moduqishi/grassbag/releases/tag/ios-runtime-arm64-r2) 下载 DSH 引擎包，不下载 Alpine。引擎启动后再配置模型。需要完整终端可连接远程主机；只连接电脑时无需下载本机运行时。**本机运行的是工具和工作区**，使用云端模型仍需联网，费用和数据处理规则由模型服务商决定。
 
 **电脑上已有项目**
 

@@ -1,7 +1,10 @@
 import 'dart:async';
+import 'dart:collection';
+import 'dart:ui' as ui;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 
 import '../services/native_bridge.dart';
 import '../ui_adapter/flutter_impeller_backend.dart';
@@ -400,5 +403,372 @@ class GrassBagAppleNativeGlassBackdrop extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return padding != null ? Padding(padding: padding!, child: child) : child;
+  }
+}
+
+/// Apple SF Symbol optical scale matching SwiftUI `Image.Scale` / UIKit `UIImage.SymbolScale`.
+enum SfSymbolScale {
+  small,
+  medium,
+  large;
+
+  static SfSymbolScale parse(String? raw) {
+    switch ((raw ?? '').trim().toLowerCase()) {
+      case 'small':
+        return SfSymbolScale.small;
+      case 'large':
+        return SfSymbolScale.large;
+      default:
+        return SfSymbolScale.medium;
+    }
+  }
+
+  /// Visual size multiplier applied to fallback vector glyphs on Android / Web.
+  double get sizeMultiplier => switch (this) {
+        SfSymbolScale.small => 0.78,
+        SfSymbolScale.medium => 1.0,
+        SfSymbolScale.large => 1.26,
+      };
+}
+
+/// Apple SF Symbol rendering mode matching SwiftUI `SymbolRenderingMode`.
+enum SfSymbolRenderingMode {
+  monochrome,
+  hierarchical,
+  palette,
+  multicolor;
+
+  static SfSymbolRenderingMode parse(String? raw) {
+    switch ((raw ?? '').trim().toLowerCase()) {
+      case 'hierarchical':
+        return SfSymbolRenderingMode.hierarchical;
+      case 'palette':
+        return SfSymbolRenderingMode.palette;
+      case 'multicolor':
+        return SfSymbolRenderingMode.multicolor;
+      default:
+        return SfSymbolRenderingMode.monochrome;
+    }
+  }
+}
+
+/// Bounded LRU memory-cached [ImageProvider] that renders authentic Apple SF Symbols
+/// (6,000+ glyphs) via the `dev.grassbag/native` `sfSymbol.render` platform channel on
+/// iOS, iPadOS, and macOS, with automatic request deduplication and negative caching.
+class NativeSfSymbolImageProvider
+    extends ImageProvider<NativeSfSymbolImageProvider> {
+  NativeSfSymbolImageProvider({
+    required this.name,
+    this.pointSize = 20.0,
+    this.weight = FontWeight.w400,
+    this.scale = SfSymbolScale.medium,
+    this.renderingMode = SfSymbolRenderingMode.monochrome,
+    List<Color> colors = const <Color>[],
+    this.variableValue,
+    this.devicePixelRatio = 2.0,
+  }) : colors = List<Color>.unmodifiable(colors);
+
+  static const MethodChannel _channel = MethodChannel('dev.grassbag/native');
+
+  /// Maximum cached entries (including negative misses) in the process-wide LRU cache.
+  static int maxCacheEntries = 384;
+
+  /// Maximum total PNG bytes retained in the process-wide LRU cache (12 MiB).
+  static int maxCacheBytes = 12 * 1024 * 1024;
+
+  static final LinkedHashMap<String, Uint8List?> _lruCache =
+      LinkedHashMap<String, Uint8List?>();
+  static int _cachedBytes = 0;
+  static final Map<String, Future<Uint8List?>> _inFlight =
+      <String, Future<Uint8List?>>{};
+
+  /// Test hook to stub native `sfSymbol.render` without a live iOS/macOS runner.
+  @visibleForTesting
+  static Future<Uint8List?> Function(Map<String, Object?> args)?
+      debugNativeRendererOverride;
+
+  /// Test hook to force Apple native SF Symbol rendering on or off in unit tests.
+  @visibleForTesting
+  static bool? debugForceNativeSupported;
+
+  static bool get isNativeSupported {
+    final forced = debugForceNativeSupported;
+    if (forced != null) return forced;
+    return GrassBagAppleNativeUi.isApplePlatform &&
+        !GrassBagAppleNativeUi.isTestBinding;
+  }
+
+  static int get cacheLength => _lruCache.length;
+  static int get cachedByteSize => _cachedBytes;
+
+  static bool isCached(String key) => _lruCache.containsKey(key);
+
+  static void clearCache() {
+    _lruCache.clear();
+    _cachedBytes = 0;
+    _inFlight.clear();
+  }
+
+  final String name;
+  final double pointSize;
+  final FontWeight weight;
+  final SfSymbolScale scale;
+  final SfSymbolRenderingMode renderingMode;
+  final List<Color> colors;
+  final double? variableValue;
+  final double devicePixelRatio;
+
+  static String weightName(FontWeight weight) {
+    if (weight.value <= FontWeight.w100.value) return 'ultraLight';
+    if (weight.value <= FontWeight.w200.value) return 'thin';
+    if (weight.value <= FontWeight.w300.value) return 'light';
+    if (weight.value <= FontWeight.w400.value) return 'regular';
+    if (weight.value <= FontWeight.w500.value) return 'medium';
+    if (weight.value <= FontWeight.w600.value) return 'semibold';
+    if (weight.value <= FontWeight.w700.value) return 'bold';
+    if (weight.value <= FontWeight.w800.value) return 'heavy';
+    return 'black';
+  }
+
+  static String colorToArgbHex(Color color) {
+    final argb = color.toARGB32();
+    return '#${argb.toRadixString(16).padLeft(8, '0').toUpperCase()}';
+  }
+
+  String get cacheKey {
+    final safeName = name.trim();
+    final safePt = pointSize.clamp(6.0, 256.0).toStringAsFixed(1);
+    final safeDpr = devicePixelRatio.clamp(1.0, 4.0).toStringAsFixed(2);
+    final varStr = variableValue == null
+        ? ''
+        : variableValue!.clamp(0.0, 1.0).toStringAsFixed(3);
+    final colorKey = colors.map(colorToArgbHex).join(',');
+    return '$safeName|$safePt|${weightName(weight)}|${scale.name}|${renderingMode.name}|$colorKey|$varStr|$safeDpr';
+  }
+
+  Map<String, Object?> toChannelArgs() {
+    return <String, Object?>{
+      'name': name.trim(),
+      'pointSize': pointSize.clamp(6.0, 256.0),
+      'weight': weightName(weight),
+      'scale': scale.name,
+      'renderingMode': renderingMode.name,
+      if (colors.isNotEmpty)
+        'colors': colors.map(colorToArgbHex).toList(growable: false),
+      if (variableValue != null)
+        'variableValue': variableValue!.clamp(0.0, 1.0),
+      'devicePixelRatio': devicePixelRatio.clamp(1.0, 4.0),
+    };
+  }
+
+  static void _putCache(String key, Uint8List? bytes) {
+    final existing = _lruCache.remove(key);
+    if (existing != null) {
+      _cachedBytes -= existing.length;
+    }
+    _lruCache[key] = bytes;
+    if (bytes != null) {
+      _cachedBytes += bytes.length;
+    }
+    while (_lruCache.length > maxCacheEntries || _cachedBytes > maxCacheBytes) {
+      if (_lruCache.isEmpty) break;
+      final oldestKey = _lruCache.keys.first;
+      final removed = _lruCache.remove(oldestKey);
+      if (removed != null) {
+        _cachedBytes -= removed.length;
+      }
+      if (_cachedBytes < 0) _cachedBytes = 0;
+    }
+  }
+
+  /// Fetches (or returns cached) high-DPI PNG bytes for this SF Symbol.
+  /// Returns `null` if the platform does not support native SF Symbols or the
+  /// symbol name does not exist on the OS.
+  Future<Uint8List?> fetchPngBytes() async {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty || !isNativeSupported) return null;
+    final key = cacheKey;
+    if (_lruCache.containsKey(key)) {
+      final hit = _lruCache.remove(key);
+      _lruCache[key] = hit;
+      return hit;
+    }
+    final pending = _inFlight[key];
+    if (pending != null) return pending;
+
+    final args = toChannelArgs();
+    final future = () async {
+      try {
+        final override = debugNativeRendererOverride;
+        final Uint8List? bytes;
+        if (override != null) {
+          bytes = await override(args);
+        } else {
+          bytes = await _channel.invokeMethod<Uint8List>(
+            'sfSymbol.render',
+            args,
+          );
+        }
+        final normalized = (bytes != null && bytes.isNotEmpty) ? bytes : null;
+        _putCache(key, normalized);
+        return normalized;
+      } catch (_) {
+        // Transient channel failure: do not permanently poison negative cache.
+        return null;
+      } finally {
+        _inFlight.remove(key);
+      }
+    }();
+    _inFlight[key] = future;
+    return future;
+  }
+
+  @override
+  Future<NativeSfSymbolImageProvider> obtainKey(
+    ImageConfiguration configuration,
+  ) {
+    return SynchronousFuture<NativeSfSymbolImageProvider>(this);
+  }
+
+  @override
+  ImageStreamCompleter loadImage(
+    NativeSfSymbolImageProvider key,
+    ImageDecoderCallback decode,
+  ) {
+    return MultiFrameImageStreamCompleter(
+      codec: _loadAsync(key, decode),
+      scale: key.devicePixelRatio.clamp(1.0, 4.0),
+      debugLabel: 'NativeSfSymbol(${key.name})',
+      informationCollector: () => <DiagnosticsNode>[
+        DiagnosticsProperty<String>('symbol', key.name),
+        DiagnosticsProperty<double>('pointSize', key.pointSize),
+        DiagnosticsProperty<SfSymbolRenderingMode>(
+          'renderingMode',
+          key.renderingMode,
+        ),
+      ],
+    );
+  }
+
+  Future<ui.Codec> _loadAsync(
+    NativeSfSymbolImageProvider key,
+    ImageDecoderCallback decode,
+  ) async {
+    final bytes = await key.fetchPngBytes();
+    if (bytes == null || bytes.isEmpty) {
+      throw StateError('SF Symbol "${key.name}" is unavailable on this platform');
+    }
+    final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+    return decode(buffer);
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is NativeSfSymbolImageProvider && other.cacheKey == cacheKey;
+  }
+
+  @override
+  int get hashCode => cacheKey.hashCode;
+}
+
+/// Renders an Apple SF Symbol at 1:1 fidelity:
+/// - On iOS, iPadOS, and macOS: renders the authentic OS SF Symbol (6,000+ glyphs)
+///   via [NativeSfSymbolImageProvider] with LRU caching, seamlessly displaying the
+///   mapped vector icon while loading or if the symbol is absent on older OS builds.
+/// - On Android and Web: renders the expanded high-precision SF Symbol fallback
+///   mapping with `imageScale` sizing and `symbolRenderingMode` color strategy.
+class SfSymbolWidget extends StatelessWidget {
+  const SfSymbolWidget(
+    this.name, {
+    super.key,
+    this.size = 20.0,
+    this.color,
+    this.paletteColors,
+    this.weight = FontWeight.w400,
+    this.scale = SfSymbolScale.medium,
+    this.renderingMode = SfSymbolRenderingMode.monochrome,
+    this.variableValue,
+    this.fallback = CupertinoIcons.sparkles,
+    this.semanticLabel,
+  });
+
+  final String name;
+  final double size;
+  final Color? color;
+  final List<Color>? paletteColors;
+  final FontWeight weight;
+  final SfSymbolScale scale;
+  final SfSymbolRenderingMode renderingMode;
+  final double? variableValue;
+  final IconData fallback;
+  final String? semanticLabel;
+
+  Widget _buildFallbackIcon(BuildContext context, List<Color> resolvedColors) {
+    final effectiveSize = size * scale.sizeMultiplier;
+    final resolvedColor = GrassBagUiAdapter.resolveSymbolFallbackColor(
+      name: name,
+      renderingMode: renderingMode.name,
+      primaryColor: resolvedColors.isNotEmpty ? resolvedColors.first : color,
+      paletteColors: resolvedColors,
+      isDark: CupertinoTheme.brightnessOf(context) == Brightness.dark,
+    );
+    return Icon(
+      GrassBagUiAdapter.resolveIcon(name, fallback: fallback),
+      size: effectiveSize,
+      color: resolvedColor,
+      semanticLabel: semanticLabel,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final defaultColor = color ??
+        IconTheme.of(context).color ??
+        ScriptingHigPalette.label(
+          isDark: CupertinoTheme.brightnessOf(context) == Brightness.dark,
+        );
+    final resolvedColors = (paletteColors != null && paletteColors!.isNotEmpty)
+        ? paletteColors!
+        : <Color>[defaultColor];
+
+    if (!NativeSfSymbolImageProvider.isNativeSupported || name.trim().isEmpty) {
+      return _buildFallbackIcon(context, resolvedColors);
+    }
+
+    final dpr = MediaQuery.maybeDevicePixelRatioOf(context) ?? 2.0;
+    final provider = NativeSfSymbolImageProvider(
+      name: name,
+      pointSize: size,
+      weight: weight,
+      scale: scale,
+      renderingMode: renderingMode,
+      colors: resolvedColors,
+      variableValue: variableValue,
+      devicePixelRatio: dpr,
+    );
+    final boxExtent = size * scale.sizeMultiplier;
+
+    return SizedBox(
+      width: boxExtent,
+      height: boxExtent,
+      child: Center(
+        child: Image(
+          image: provider,
+          fit: BoxFit.contain,
+          gaplessPlayback: true,
+          filterQuality: FilterQuality.high,
+          semanticLabel: semanticLabel,
+          frameBuilder: (ctx, child, frame, wasSynchronouslyLoaded) {
+            if (wasSynchronouslyLoaded || frame != null) {
+              return child;
+            }
+            return _buildFallbackIcon(ctx, resolvedColors);
+          },
+          errorBuilder: (ctx, _, __) =>
+              _buildFallbackIcon(ctx, resolvedColors),
+        ),
+      ),
+    );
   }
 }

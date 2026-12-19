@@ -1030,11 +1030,13 @@ final class GrassBagIosBridge: NSObject,
     let args = (call.arguments as? [String: Any]) ?? [:]
 
     switch call.method {
-    // 1. Native UIKit UIMenu & UIAlertController
+    // 1. Native UIKit UIMenu, UIAlertController & SF Symbols
     case "ui.showContextMenu":
       showNativeContextMenu(args: args, result: result)
     case "ui.showConfirmDialog":
       showNativeConfirmDialog(args: args, result: result)
+    case "sfSymbol.render":
+      renderSfSymbol(args: args, result: result)
 
     // 2. App Metadata & Theme Sync
     case "app.getVersion":
@@ -3430,5 +3432,178 @@ extension GrassBagIosBridge: IosNativeOffloadDelegate {
     let snapshot = payload
     lock.unlock()
     return snapshot
+  }
+
+  // MARK: - Native SF Symbols Renderer (iOS / iPadOS 6,000+ Full Coverage)
+
+  private static func parseSfSymbolColor(_ raw: Any) -> UIColor? {
+    if let num = raw as? NSNumber {
+      return gbUiColorFromArgb(num.intValue)
+    }
+    guard var hex = (raw as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !hex.isEmpty else {
+      return nil
+    }
+    if hex.hasPrefix("#") {
+      hex.removeFirst()
+    } else if hex.lowercased().hasPrefix("0x") {
+      hex.removeFirst(2)
+    }
+    if hex.count == 3 {
+      let chars = Array(hex)
+      hex = "FF\(chars[0])\(chars[0])\(chars[1])\(chars[1])\(chars[2])\(chars[2])"
+    } else if hex.count == 4 {
+      let chars = Array(hex)
+      hex = "\(chars[0])\(chars[0])\(chars[1])\(chars[1])\(chars[2])\(chars[2])\(chars[3])\(chars[3])"
+    } else if hex.count == 6 {
+      hex = "FF\(hex)"
+    } else if hex.count != 8 {
+      return nil
+    }
+    guard let value = UInt64(hex, radix: 16) else { return nil }
+    let a = CGFloat((value >> 24) & 0xFF) / 255.0
+    let r = CGFloat((value >> 16) & 0xFF) / 255.0
+    let g = CGFloat((value >> 8) & 0xFF) / 255.0
+    let b = CGFloat(value & 0xFF) / 255.0
+    return UIColor(red: r, green: g, blue: b, alpha: a)
+  }
+
+  private static func parseSfSymbolWeight(_ raw: String?) -> UIImage.SymbolWeight {
+    switch (raw ?? "regular").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "ultralight", "ultra_light", "w100":
+      return .ultraLight
+    case "thin", "w200":
+      return .thin
+    case "light", "w300":
+      return .light
+    case "medium", "w500":
+      return .medium
+    case "semibold", "semi_bold", "w600":
+      return .semibold
+    case "bold", "w700":
+      return .bold
+    case "heavy", "w800":
+      return .heavy
+    case "black", "w900":
+      return .black
+    default:
+      return .regular
+    }
+  }
+
+  private static func parseSfSymbolScale(_ raw: String?) -> UIImage.SymbolScale {
+    switch (raw ?? "medium").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "small":
+      return .small
+    case "large":
+      return .large
+    default:
+      return .medium
+    }
+  }
+
+  private func renderSfSymbol(args: [String: Any], result: @escaping FlutterResult) {
+    guard let rawName = args["name"] as? String else {
+      result(nil)
+      return
+    }
+    let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !name.isEmpty, name.count <= 160 else {
+      result(nil)
+      return
+    }
+    for scalar in name.unicodeScalars where scalar.value < 0x20 || scalar.value == 0x7F {
+      result(nil)
+      return
+    }
+
+    let rawPointSize = (args["pointSize"] as? NSNumber)?.doubleValue ?? 20.0
+    let pointSize = CGFloat(max(6.0, min(256.0, rawPointSize.isFinite ? rawPointSize : 20.0)))
+    let weight = Self.parseSfSymbolWeight(args["weight"] as? String)
+    let scale = Self.parseSfSymbolScale(args["scale"] as? String)
+    let renderingMode = ((args["renderingMode"] as? String) ?? "monochrome")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .lowercased()
+    let rawDpr = (args["devicePixelRatio"] as? NSNumber)?.doubleValue ?? Double(UIScreen.main.scale)
+    let dpr = CGFloat(max(1.0, min(4.0, rawDpr.isFinite ? rawDpr : Double(UIScreen.main.scale))))
+    let variableValue: Double? = {
+      guard let n = args["variableValue"] as? NSNumber else { return nil }
+      let v = n.doubleValue
+      return v.isFinite ? max(0.0, min(1.0, v)) : nil
+    }()
+    let parsedColors: [UIColor] = {
+      guard let rawColors = args["colors"] as? [Any] else { return [] }
+      return rawColors.compactMap { Self.parseSfSymbolColor($0) }
+    }()
+
+    var config = UIImage.SymbolConfiguration(pointSize: pointSize, weight: weight, scale: scale)
+    switch renderingMode {
+    case "hierarchical":
+      if let primary = parsedColors.first {
+        config = config.applying(UIImage.SymbolConfiguration(hierarchicalColor: primary))
+      }
+    case "palette":
+      if !parsedColors.isEmpty {
+        config = config.applying(UIImage.SymbolConfiguration(paletteColors: parsedColors))
+      }
+    case "multicolor":
+      config = config.applying(UIImage.SymbolConfiguration.preferringMulticolor())
+    default:
+      if #available(iOS 16.0, *) {
+        config = config.applying(UIImage.SymbolConfiguration.preferringMonochrome())
+      }
+    }
+
+    let baseImage: UIImage?
+    if #available(iOS 16.0, *), let varVal = variableValue {
+      baseImage = UIImage(systemName: name, variableValue: varVal, configuration: config)
+    } else {
+      baseImage = UIImage(systemName: name, withConfiguration: config)
+    }
+
+    guard let symbolImage = baseImage else {
+      result(nil)
+      return
+    }
+
+    var finalImage = symbolImage
+    if renderingMode == "monochrome" || (renderingMode == "multicolor" && !parsedColors.isEmpty) {
+      if let primary = parsedColors.first {
+        finalImage = symbolImage.withTintColor(primary, renderingMode: .alwaysOriginal)
+      }
+    }
+
+    let rawSize = finalImage.size
+    guard rawSize.width > 0, rawSize.height > 0, rawSize.width.isFinite, rawSize.height.isFinite else {
+      result(nil)
+      return
+    }
+
+    let maxPt = 1024.0 / dpr
+    let clampRatio = min(1.0, maxPt / max(rawSize.width, rawSize.height))
+    let canvasSize = CGSize(
+      width: max(1.0, (rawSize.width * clampRatio).rounded(.up)),
+      height: max(1.0, (rawSize.height * clampRatio).rounded(.up))
+    )
+
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = dpr
+    format.opaque = false
+    let renderer = UIGraphicsImageRenderer(size: canvasSize, format: format)
+    let pngData = renderer.pngData { _ in
+      let drawRect = CGRect(
+        x: (canvasSize.width - rawSize.width * clampRatio) * 0.5,
+        y: (canvasSize.height - rawSize.height * clampRatio) * 0.5,
+        width: rawSize.width * clampRatio,
+        height: rawSize.height * clampRatio
+      )
+      finalImage.draw(in: drawRect)
+    }
+
+    guard !pngData.isEmpty else {
+      result(nil)
+      return
+    }
+    result(FlutterStandardTypedData(bytes: pngData))
   }
 }

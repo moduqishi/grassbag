@@ -3147,9 +3147,27 @@ class MiniAppHostBridge {
       }),
       'presentURL': ScriptingHostFunction.async((args) async {
         await _requirePermission(GbMiniAppPermission.share, reason: '分享链接');
-        final url = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
-        if (url.isEmpty) return false;
-        await GrassBagNativeBridge.instance.shareText(url);
+        final rawUrl = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+        if (hasMiniAppUnsafeUrlCharacters(rawUrl)) {
+          throw ArgumentError('链接包含非法控制字符或反斜杠');
+        }
+        if (rawUrl.trim().isEmpty) return false;
+        final safeUri = _validateMiniAppExternalHttpUrl(
+          rawUrl,
+          blockRestrictedHosts: true,
+        );
+        final normalizedUrl = safeUri.toString();
+        if (GrassBagNativeBridge.instance.hasNativeChannel) {
+          await GrassBagNativeBridge.instance.shareText(normalizedUrl);
+        } else {
+          try {
+            await Clipboard.setData(ClipboardData(text: normalizedUrl));
+            _emitToast('已复制链接到剪贴板以便分享', ToastTone.ok);
+          } catch (_) {
+            _emitToast('剪贴板写入受限，请手动复制分享', ToastTone.warn);
+            return false;
+          }
+        }
         return true;
       }),
       'presentFile': ScriptingHostFunction.async((args) async {
@@ -5012,12 +5030,20 @@ class MiniAppHostBridge {
         return _makeUiImageObject(bytes: bytes);
       }),
       'fromURL': ScriptingHostFunction.async((args) async {
-        final url = args.isNotEmpty ? args[0]?.toString().trim() ?? '' : '';
-        if (url.isEmpty) return null;
+        final rawUrl = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+        if (hasMiniAppUnsafeUrlCharacters(rawUrl)) {
+          throw ArgumentError('链接包含非法控制字符或反斜杠');
+        }
+        if (rawUrl.trim().isEmpty) return null;
+        final safeUri = _validateMiniAppExternalHttpUrl(
+          rawUrl,
+          blockRestrictedHosts: true,
+        );
+        final normalized = safeUri.toString();
         return <String, Object?>{
           '__gb_uiimage__': true,
-          'url': url,
-          'imageUrl': url,
+          'url': normalized,
+          'imageUrl': normalized,
           'size': const <String, Object?>{'width': 256, 'height': 256},
         };
       }),
@@ -5842,11 +5868,17 @@ class MiniAppHostBridge {
         'getCapabilities': ScriptingHostFunction.sync((_) => capabilitiesPayload()),
         'open': ScriptingHostFunction.async((args) async {
           final src = args.isNotEmpty ? args[0] : null;
+          String? rawUrl;
           if (src is String) {
-            currentUrl = src;
+            rawUrl = src;
           } else if (src is Map) {
-            currentUrl = (src['url'] ?? src['uri'] ?? src['filePath'])?.toString();
+            rawUrl = (src['url'] ?? src['uri'] ?? src['filePath'])?.toString();
           }
+          final safeUri = _validateMiniAppExternalHttpUrl(
+            rawUrl ?? '',
+            blockRestrictedHosts: true,
+          );
+          currentUrl = safeUri.toString();
           ctrl['url'] = currentUrl;
           ctrl['state'] = 'ready';
           engine.triggerRerender();
@@ -5867,24 +5899,33 @@ class MiniAppHostBridge {
         }),
         'seek': ScriptingHostFunction.async((args) async {
           if (args.isNotEmpty && args[0] is num) {
-            currentTime = (args[0] as num).toDouble().clamp(0, double.infinity);
+            final target = (args[0] as num).toDouble();
+            if (!target.isFinite) return false;
+            currentTime = target < 0.0 ? 0.0 : target;
             ctrl['currentTime'] = currentTime;
+            return true;
           }
-          return true;
+          return false;
         }),
         'setRate': ScriptingHostFunction.async((args) async {
           if (args.isNotEmpty && args[0] is num) {
-            rate = (args[0] as num).toDouble().clamp(0.25, 4.0);
+            final nextRate = (args[0] as num).toDouble();
+            if (!nextRate.isFinite) return false;
+            rate = nextRate.clamp(0.25, 4.0);
             ctrl['rate'] = rate;
+            return true;
           }
-          return true;
+          return false;
         }),
         'setVolume': ScriptingHostFunction.async((args) async {
           if (args.isNotEmpty && args[0] is num) {
-            volume = (args[0] as num).toDouble().clamp(0.0, 1.0);
+            final nextVolume = (args[0] as num).toDouble();
+            if (!nextVolume.isFinite) return false;
+            volume = nextVolume.clamp(0.0, 1.0);
             ctrl['volume'] = volume;
+            return true;
           }
-          return true;
+          return false;
         }),
         'stop': ScriptingHostFunction.async((_) async {
           playing = false;
@@ -12542,8 +12583,7 @@ class _MiniAppSqlEngine {
       final lhs = _resolveOperand(likeMatch.group(1)!, row, cursor)?.toString() ?? '';
       final negated = likeMatch.group(2) != null;
       final pattern = _resolveOperand(likeMatch.group(3)!, row, cursor)?.toString() ?? '';
-      final escaped = RegExp.escape(pattern).replaceAll('%', '.*').replaceAll('_', '.');
-      final matched = RegExp('^$escaped\$', caseSensitive: false, dotAll: true).hasMatch(lhs);
+      final matched = _sqlLikeMatch(lhs, pattern);
       return negated ? !matched : matched;
     }
     // Binary comparison operators
@@ -12568,6 +12608,39 @@ class _MiniAppSqlEngine {
     }
     final val = _resolveOperand(pred, row, cursor);
     return val == true || (val is num && val != 0);
+  }
+
+  static bool _sqlLikeMatch(String text, String pattern) {
+    final t = text.toLowerCase().runes.toList(growable: false);
+    final p = pattern.toLowerCase().runes.toList(growable: false);
+    const percent = 0x25; // '%'
+    const underscore = 0x5F; // '_'
+    var ti = 0;
+    var pi = 0;
+    var starPi = -1;
+    var starTi = 0;
+
+    while (ti < t.length) {
+      if (pi < p.length && (p[pi] == underscore || p[pi] == t[ti])) {
+        ti++;
+        pi++;
+      } else if (pi < p.length && p[pi] == percent) {
+        starPi = pi;
+        starTi = ti;
+        pi++;
+      } else if (starPi != -1) {
+        pi = starPi + 1;
+        starTi++;
+        ti = starTi;
+      } else {
+        return false;
+      }
+    }
+
+    while (pi < p.length && p[pi] == percent) {
+      pi++;
+    }
+    return pi == p.length;
   }
 
   static bool _sqlEquals(Object? a, Object? b) {
@@ -12623,24 +12696,42 @@ class _MiniAppDomNode {
   String get textContent {
     if (nodeType == 3) return text;
     final sb = StringBuffer();
-    for (final c in childNodes) {
-      sb.write(c.textContent);
+    final stack = <_MiniAppDomNode>[...childNodes.reversed];
+    while (stack.isNotEmpty) {
+      final curr = stack.removeLast();
+      if (curr.nodeType == 3) {
+        sb.write(curr.text);
+      } else {
+        for (var i = curr.childNodes.length - 1; i >= 0; i--) {
+          stack.add(curr.childNodes[i]);
+        }
+      }
     }
     return sb.toString();
   }
 
   String get innerHTML {
+    return _innerHtmlWithDepth(0, _MiniAppXmlDomParser.maxDepth);
+  }
+
+  String _innerHtmlWithDepth(int depth, int maxDepth) {
     if (nodeType == 3) return text;
+    if (depth > maxDepth) return '';
     final sb = StringBuffer();
     for (final c in childNodes) {
-      sb.write(c.outerHTML);
+      sb.write(c._outerHtmlWithDepth(depth + 1, maxDepth));
     }
     return sb.toString();
   }
 
   String get outerHTML {
+    return _outerHtmlWithDepth(0, _MiniAppXmlDomParser.maxDepth);
+  }
+
+  String _outerHtmlWithDepth(int depth, int maxDepth) {
     if (nodeType == 3) return text;
-    if (nodeType == 9) return innerHTML;
+    if (nodeType == 9) return _innerHtmlWithDepth(depth, maxDepth);
+    if (depth > maxDepth) return '';
     final sb = StringBuffer('<$tagName');
     attributes.forEach((k, v) {
       sb.write(' $k="${v.replaceAll('"', '&quot;')}"');
@@ -12650,7 +12741,7 @@ class _MiniAppDomNode {
       return sb.toString();
     }
     sb.write('>');
-    sb.write(innerHTML);
+    sb.write(_innerHtmlWithDepth(depth, maxDepth));
     sb.write('</$tagName>');
     return sb.toString();
   }
@@ -12662,16 +12753,16 @@ class _MiniAppDomNode {
 
   List<_MiniAppDomNode> descendants() {
     final out = <_MiniAppDomNode>[];
-    void walk(_MiniAppDomNode node) {
-      for (final c in node.childNodes) {
-        if (c.nodeType == 1) {
-          out.add(c);
-          walk(c);
+    final stack = <_MiniAppDomNode>[...childNodes.reversed];
+    while (stack.isNotEmpty) {
+      final curr = stack.removeLast();
+      if (curr.nodeType == 1) {
+        out.add(curr);
+        for (var i = curr.childNodes.length - 1; i >= 0; i--) {
+          stack.add(curr.childNodes[i]);
         }
       }
     }
-
-    walk(this);
     return out;
   }
 
@@ -12893,7 +12984,10 @@ class _MiniAppDomNode {
     return true;
   }
 
-  Map<String, Object?> toJsObject() {
+  Map<String, Object?> toJsObject({
+    int depth = 0,
+    int maxDepth = _MiniAppXmlDomParser.maxDepth,
+  }) {
     if (nodeType == 3) {
       return <String, Object?>{
         'nodeType': 3,
@@ -12902,7 +12996,19 @@ class _MiniAppDomNode {
         'text': text,
       };
     }
-    final childElems = children;
+    final childNodeObjs = <Object?>[];
+    final childElemObjs = <Map<String, Object?>>[];
+    if (depth < maxDepth) {
+      for (final c in childNodes) {
+        final obj = c.toJsObject(depth: depth + 1, maxDepth: maxDepth);
+        childNodeObjs.add(obj);
+        if (c.nodeType == 1) {
+          childElemObjs.add(obj);
+        }
+      }
+    }
+    final txt = textContent;
+    final remainingDepth = maxDepth - depth;
     return <String, Object?>{
       'nodeType': nodeType,
       'nodeName': tagName,
@@ -12912,15 +13018,15 @@ class _MiniAppDomNode {
       'className': className,
       'classList': classList,
       'attributes': Map<String, Object?>.from(attributes),
-      'children': <Object?>[for (final c in childElems) c.toJsObject()],
-      'childNodes': <Object?>[for (final c in childNodes) c.toJsObject()],
-      'firstElementChild': childElems.isNotEmpty ? childElems.first.toJsObject() : null,
-      'lastElementChild': childElems.isNotEmpty ? childElems.last.toJsObject() : null,
-      'textContent': textContent,
-      'innerText': textContent,
-      'text': textContent,
-      'innerHTML': innerHTML,
-      'outerHTML': outerHTML,
+      'children': childElemObjs,
+      'childNodes': childNodeObjs,
+      'firstElementChild': childElemObjs.isNotEmpty ? childElemObjs.first : null,
+      'lastElementChild': childElemObjs.isNotEmpty ? childElemObjs.last : null,
+      'textContent': txt,
+      'innerText': txt,
+      'text': txt,
+      'innerHTML': _innerHtmlWithDepth(0, remainingDepth < 0 ? 0 : remainingDepth),
+      'outerHTML': _outerHtmlWithDepth(0, remainingDepth < 0 ? 0 : remainingDepth),
       'getAttribute': ScriptingHostFunction.sync((args) {
         final k = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
         return attributes[k];
@@ -12931,46 +13037,62 @@ class _MiniAppDomNode {
       }),
       'getElementById': ScriptingHostFunction.sync((args) {
         final target = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
-        return getElementById(target)?.toJsObject();
+        return getElementById(target)?.toJsObject(maxDepth: maxDepth);
       }),
       'getElementsByTagName': ScriptingHostFunction.sync((args) {
         final tag = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
-        return <Object?>[for (final el in getElementsByTagName(tag)) el.toJsObject()];
+        return <Object?>[
+          for (final el in getElementsByTagName(tag)) el.toJsObject(maxDepth: maxDepth),
+        ];
       }),
       'getElementsByClassName': ScriptingHostFunction.sync((args) {
         final cls = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
-        return <Object?>[for (final el in getElementsByClassName(cls)) el.toJsObject()];
+        return <Object?>[
+          for (final el in getElementsByClassName(cls)) el.toJsObject(maxDepth: maxDepth),
+        ];
       }),
       'querySelector': ScriptingHostFunction.sync((args) {
         final sel = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
-        return querySelector(sel)?.toJsObject();
+        return querySelector(sel)?.toJsObject(maxDepth: maxDepth);
       }),
       'querySelectorAll': ScriptingHostFunction.sync((args) {
         final sel = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
-        return <Object?>[for (final el in querySelectorAll(sel)) el.toJsObject()];
+        return <Object?>[
+          for (final el in querySelectorAll(sel)) el.toJsObject(maxDepth: maxDepth),
+        ];
       }),
     };
   }
 
-  Map<String, Object?> toDocumentJsObject() {
-    final docEl = children.isNotEmpty ? children.first : null;
+  Map<String, Object?> toDocumentJsObject({
+    int maxDepth = _MiniAppXmlDomParser.maxDepth,
+  }) {
+    final base = toJsObject(depth: 0, maxDepth: maxDepth);
     final bodyEl = getElementsByTagName('body').firstOrNull;
     final headEl = getElementsByTagName('head').firstOrNull;
     return <String, Object?>{
-      ...toJsObject(),
-      'documentElement': docEl?.toJsObject(),
-      'body': bodyEl?.toJsObject(),
-      'head': headEl?.toJsObject(),
+      ...base,
+      'documentElement': base['firstElementChild'],
+      'body': bodyEl?.toJsObject(depth: 1, maxDepth: maxDepth),
+      'head': headEl?.toJsObject(depth: 1, maxDepth: maxDepth),
       'title': getElementsByTagName('title').firstOrNull?.textContent ?? '',
-      'toJSON': ScriptingHostFunction.sync((_) => toPlainJson()),
+      'toJSON': ScriptingHostFunction.sync((_) => toPlainJson(maxDepth: maxDepth)),
     };
   }
 
-  Object? toPlainJson() {
+  Object? toPlainJson({
+    int depth = 0,
+    int maxDepth = _MiniAppXmlDomParser.maxDepth,
+  }) {
+    if (depth > maxDepth) {
+      return null;
+    }
     if (nodeType == 9) {
       final root = children.isNotEmpty ? children.first : null;
       if (root == null) return <String, Object?>{};
-      return <String, Object?>{root.tagName: root.toPlainJson()};
+      return <String, Object?>{
+        root.tagName: root.toPlainJson(depth: depth + 1, maxDepth: maxDepth),
+      };
     }
     if (nodeType == 3) return text;
     final childElems = children;
@@ -12987,7 +13109,7 @@ class _MiniAppDomNode {
       return out;
     }
     for (final c in childElems) {
-      final val = c.toPlainJson();
+      final val = c.toPlainJson(depth: depth + 1, maxDepth: maxDepth);
       final existing = out[c.tagName];
       if (existing == null) {
         out[c.tagName] = val;
@@ -13002,30 +13124,52 @@ class _MiniAppDomNode {
 }
 
 abstract final class _MiniAppXmlDomParser {
+  static const int maxInputBytes = 2 * 1024 * 1024;
+  static const int maxNodes = 50000;
+  static const int maxDepth = 128;
+
   static const Set<String> _htmlVoidTags = <String>{
     'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
     'link', 'meta', 'param', 'source', 'track', 'wbr',
   };
 
   static _MiniAppDomNode parse(String input, {required bool isXml}) {
+    if (input.length > maxInputBytes) {
+      throw FormatException('XML/HTML 输入体积超过安全上限 ($maxInputBytes 字节)');
+    }
     final doc = _MiniAppDomNode(nodeType: 9, tagName: '#document', isXml: isXml);
     final stack = <_MiniAppDomNode>[doc];
+    var nodeCount = 0;
     var i = 0;
     final len = input.length;
+
+    void appendWithLimit(_MiniAppDomNode parent, _MiniAppDomNode child) {
+      nodeCount++;
+      if (nodeCount > maxNodes) {
+        throw FormatException('XML/HTML 节点数量超过安全上限 ($maxNodes)');
+      }
+      parent.appendChild(child);
+    }
 
     while (i < len) {
       final lt = input.indexOf('<', i);
       if (lt < 0) {
         final rem = _decodeEntities(input.substring(i));
         if (rem.isNotEmpty) {
-          stack.last.appendChild(_MiniAppDomNode(nodeType: 3, tagName: '#text', text: rem, isXml: isXml));
+          appendWithLimit(
+            stack.last,
+            _MiniAppDomNode(nodeType: 3, tagName: '#text', text: rem, isXml: isXml),
+          );
         }
         break;
       }
       if (lt > i) {
         final txt = _decodeEntities(input.substring(i, lt));
         if (txt.isNotEmpty) {
-          stack.last.appendChild(_MiniAppDomNode(nodeType: 3, tagName: '#text', text: txt, isXml: isXml));
+          appendWithLimit(
+            stack.last,
+            _MiniAppDomNode(nodeType: 3, tagName: '#text', text: txt, isXml: isXml),
+          );
         }
       }
 
@@ -13033,7 +13177,10 @@ abstract final class _MiniAppXmlDomParser {
       if (input.startsWith('<![CDATA[', lt)) {
         final end = input.indexOf(']]>', lt + 9);
         final content = end >= 0 ? input.substring(lt + 9, end) : input.substring(lt + 9);
-        stack.last.appendChild(_MiniAppDomNode(nodeType: 3, tagName: '#text', text: content, isXml: isXml));
+        appendWithLimit(
+          stack.last,
+          _MiniAppDomNode(nodeType: 3, tagName: '#text', text: content, isXml: isXml),
+        );
         i = end >= 0 ? end + 3 : len;
         continue;
       }
@@ -13083,13 +13230,17 @@ abstract final class _MiniAppXmlDomParser {
       final parsedTag = _parseTagAndAttrs(cleanInner);
       if (parsedTag.name.isEmpty) continue;
 
+      if (stack.length > maxDepth) {
+        throw FormatException('XML/HTML 嵌套深度超过安全上限 ($maxDepth)');
+      }
+
       final el = _MiniAppDomNode(
         nodeType: 1,
         tagName: parsedTag.name,
         attributes: parsedTag.attrs,
         isXml: isXml,
       );
-      stack.last.appendChild(el);
+      appendWithLimit(stack.last, el);
 
       final lowerName = parsedTag.name.toLowerCase();
       final isVoid = !isXml && _htmlVoidTags.contains(lowerName);
@@ -13100,7 +13251,10 @@ abstract final class _MiniAppXmlDomParser {
           if (closeMatch != null) {
             final rawText = input.substring(i, i + closeMatch.start);
             if (rawText.isNotEmpty) {
-              el.appendChild(_MiniAppDomNode(nodeType: 3, tagName: '#text', text: rawText, isXml: isXml));
+              appendWithLimit(
+                el,
+                _MiniAppDomNode(nodeType: 3, tagName: '#text', text: rawText, isXml: isXml),
+              );
             }
             i += closeMatch.end;
             continue;

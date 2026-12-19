@@ -12,6 +12,7 @@ import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.Paths
 import java.security.MessageDigest
 import java.util.zip.GZIPInputStream
 
@@ -88,8 +89,94 @@ object TarGzExtractor {
         val createdDirs = HashSet<String>(512)
         createdDirs.add(canonicalRoot.path)
         val createdSymlinks = HashSet<String>(64)
+        val createdHardlinks = HashSet<String>(64)
         val header = ByteArray(512)
         val ioBuf = ByteArray(131072)
+
+        fun isWithinRoot(canon: File): Boolean =
+            canon.path == canonicalRoot.path || canon.path.startsWith(rootPrefix)
+
+        fun resolveCanonicalPath(path: Path, depth: Int = 0): File {
+            if (depth > 40) {
+                throw IOException("Too many symbolic links while resolving tar entry: $path")
+            }
+            if (Files.isSymbolicLink(path)) {
+                val linkTarget = Files.readSymbolicLink(path)
+                val resolved = if (linkTarget.isAbsolute) {
+                    linkTarget.normalize()
+                } else {
+                    (path.parent ?: path).resolve(linkTarget).normalize()
+                }
+                return resolveCanonicalPath(resolved, depth + 1)
+            }
+            if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+                return path.toFile().canonicalFile
+            }
+            val parent = path.parent ?: return path.toFile().canonicalFile
+            val resolvedParent = resolveCanonicalPath(parent, depth)
+            val fileName = path.fileName?.toString() ?: return resolvedParent
+            return File(resolvedParent, fileName)
+        }
+
+        fun ensureContainedDirectory(
+            dir: File,
+            createIfMissing: Boolean,
+            escapeMessage: String
+        ) {
+            val dirRawPath = dir.path
+            if (verifiedParents.contains(dirRawPath) &&
+                (!createIfMissing || (freshDir && createdSymlinks.isEmpty()) || dir.isDirectory)
+            ) {
+                return
+            }
+            if (dirRawPath != canonicalRoot.path && !dirRawPath.startsWith(rootPrefix)) {
+                if (!isWithinRoot(resolveCanonicalPath(dir.toPath()))) {
+                    throw IOException(escapeMessage)
+                }
+                return
+            }
+            val relPath = if (dirRawPath == canonicalRoot.path) "" else dirRawPath.removePrefix(rootPrefix)
+            if (relPath.isEmpty()) {
+                return
+            }
+            var current = canonicalRoot
+            for (segment in relPath.split(File.separatorChar)) {
+                if (segment.isEmpty()) continue
+                current = File(current, segment)
+                val currentRawPath = current.path
+                if (verifiedParents.contains(currentRawPath) &&
+                    ((freshDir && createdSymlinks.isEmpty()) || current.isDirectory)
+                ) {
+                    continue
+                }
+                val beforeCanon = resolveCanonicalPath(current.toPath())
+                if (!isWithinRoot(beforeCanon)) {
+                    throw IOException(escapeMessage)
+                }
+                if (createIfMissing && !current.isDirectory) {
+                    current.mkdir()
+                    val afterCanon = resolveCanonicalPath(current.toPath())
+                    if (!isWithinRoot(afterCanon)) {
+                        throw IOException(escapeMessage)
+                    }
+                    if (current.isDirectory && afterCanon.path == currentRawPath) {
+                        verifiedParents.add(currentRawPath)
+                        createdDirs.add(currentRawPath)
+                    }
+                } else if (current.isDirectory && beforeCanon.path == currentRawPath) {
+                    verifiedParents.add(currentRawPath)
+                    createdDirs.add(currentRawPath)
+                }
+            }
+        }
+
+        fun recordHardlink(file: File) {
+            createdHardlinks.add(file.path)
+            val parentCanon = file.parentFile?.canonicalFile
+            if (parentCanon != null) {
+                createdHardlinks.add(File(parentCanon, file.name).path)
+            }
+        }
 
         var pendingLongName: String? = null
         var pendingLongLink: String? = null
@@ -101,7 +188,10 @@ object TarGzExtractor {
             GZIPInputStream(counting, 131072).use { tar ->
                 while (true) {
                     val readHeader = readFully(tar, header, 0, 512)
-                    if (readHeader < 512) break
+                    if (readHeader == 0) break
+                    if (readHeader < 512) {
+                        throw IOException("Truncated tar header")
+                    }
                     if (isAllZero(header)) break
 
                     val typeFlag = header[156].toInt().toChar()
@@ -163,83 +253,6 @@ object TarGzExtractor {
                     }
 
                     val targetFile = File(canonicalRoot, effectiveName)
-                    fun isWithinRoot(canon: File): Boolean =
-                        canon.path == canonicalRoot.path || canon.path.startsWith(rootPrefix)
-
-                    fun resolveCanonicalPath(path: Path, depth: Int = 0): File {
-                        if (depth > 40) {
-                            throw IOException("Too many symbolic links while resolving tar entry: $effectiveName")
-                        }
-                        if (Files.isSymbolicLink(path)) {
-                            val linkTarget = Files.readSymbolicLink(path)
-                            val resolved = if (linkTarget.isAbsolute) {
-                                linkTarget.normalize()
-                            } else {
-                                (path.parent ?: path).resolve(linkTarget).normalize()
-                            }
-                            return resolveCanonicalPath(resolved, depth + 1)
-                        }
-                        if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
-                            return path.toFile().canonicalFile
-                        }
-                        val parent = path.parent ?: return path.toFile().canonicalFile
-                        val resolvedParent = resolveCanonicalPath(parent, depth)
-                        val fileName = path.fileName?.toString() ?: return resolvedParent
-                        return File(resolvedParent, fileName)
-                    }
-
-                    fun ensureContainedDirectory(
-                        dir: File,
-                        createIfMissing: Boolean,
-                        escapeMessage: String
-                    ) {
-                        val dirRawPath = dir.path
-                        if (verifiedParents.contains(dirRawPath) &&
-                            (!createIfMissing || (freshDir && createdSymlinks.isEmpty()) || dir.isDirectory)
-                        ) {
-                            return
-                        }
-                        if (dirRawPath != canonicalRoot.path && !dirRawPath.startsWith(rootPrefix)) {
-                            if (!isWithinRoot(resolveCanonicalPath(dir.toPath()))) {
-                                throw IOException(escapeMessage)
-                            }
-                            return
-                        }
-                        val relPath = if (dirRawPath == canonicalRoot.path) "" else dirRawPath.removePrefix(rootPrefix)
-                        if (relPath.isEmpty()) {
-                            return
-                        }
-                        var current = canonicalRoot
-                        for (segment in relPath.split(File.separatorChar)) {
-                            if (segment.isEmpty()) continue
-                            current = File(current, segment)
-                            val currentRawPath = current.path
-                            if (verifiedParents.contains(currentRawPath) &&
-                                ((freshDir && createdSymlinks.isEmpty()) || current.isDirectory)
-                            ) {
-                                continue
-                            }
-                            val beforeCanon = resolveCanonicalPath(current.toPath())
-                            if (!isWithinRoot(beforeCanon)) {
-                                throw IOException(escapeMessage)
-                            }
-                            if (createIfMissing && !current.isDirectory) {
-                                current.mkdir()
-                                val afterCanon = resolveCanonicalPath(current.toPath())
-                                if (!isWithinRoot(afterCanon)) {
-                                    throw IOException(escapeMessage)
-                                }
-                                if (current.isDirectory && afterCanon.path == currentRawPath) {
-                                    verifiedParents.add(currentRawPath)
-                                    createdDirs.add(currentRawPath)
-                                }
-                            } else if (current.isDirectory && beforeCanon.path == currentRawPath) {
-                                verifiedParents.add(currentRawPath)
-                                createdDirs.add(currentRawPath)
-                            }
-                        }
-                    }
-
                     fun verifyParentContained(file: File, requireDirExists: Boolean = false) {
                         val parent = file.parentFile ?: return
                         ensureContainedDirectory(
@@ -265,7 +278,11 @@ object TarGzExtractor {
                         '2' -> {
                             verifyParentContained(targetFile, requireDirExists = true)
                             removeEntry(targetFile)
-                            Os.symlink(effectiveLink, targetFile.absolutePath)
+                            runCatching {
+                                Os.symlink(effectiveLink, targetFile.absolutePath)
+                            }.getOrElse {
+                                Files.createSymbolicLink(targetFile.toPath(), Paths.get(effectiveLink))
+                            }
                             val symPath = targetFile.path
                             createdSymlinks.add(symPath)
                             val symParentCanon = targetFile.parentFile?.canonicalFile
@@ -292,14 +309,20 @@ object TarGzExtractor {
                                 val linkTarget = File(canonicalRoot, linkRel)
                                 verifyParentContained(targetFile, requireDirExists = true)
                                 removeEntry(targetFile)
-                                if (linkTarget.exists()) {
-                                    val srcLstat = runCatching { Os.lstat(linkTarget.absolutePath) }.getOrNull()
-                                    val srcIsSymlink = srcLstat != null && android.system.OsConstants.S_ISLNK(srcLstat.st_mode)
+                                if (Files.exists(linkTarget.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                                    val srcIsRegular = isRegularFileNoFollow(linkTarget)
                                     val srcCanon = linkTarget.canonicalFile
-                                    if (!srcIsSymlink && (srcCanon.path == canonicalRoot.path || srcCanon.path.startsWith(rootPrefix))) {
+                                    if (srcIsRegular && isWithinRoot(srcCanon)) {
                                         linkOrCopy(linkTarget, targetFile)
+                                        recordHardlink(linkTarget)
+                                        recordHardlink(targetFile)
                                     }
                                 } else {
+                                    if (deferredHardlinks.size >= MAX_DEFERRED_HARDLINKS) {
+                                        throw IOException(
+                                            "Too many deferred hardlinks in tar archive (limit: $MAX_DEFERRED_HARDLINKS)"
+                                        )
+                                    }
                                     deferredHardlinks.add(linkTarget to targetFile)
                                 }
                             }
@@ -309,14 +332,22 @@ object TarGzExtractor {
                             verifyParentContained(targetFile, requireDirExists = true)
                             // On fresh empty target dirs, skip ~60k Os.lstat ENOENT throws ONLY when
                             // the parent is a verified real (non-symlink-aliased) directory AND no
-                            // symlink or directory was previously created at this path in the archive.
+                            // symlink, hardlink, or directory was previously created at this path.
                             val parentHasSymlinkAlias = targetFile.parentFile?.let { !verifiedParents.contains(it.path) } ?: false
                             val mayCollideWithSymlink = createdSymlinks.isNotEmpty() &&
                                 (parentHasSymlinkAlias || createdSymlinks.contains(targetFile.path))
+                            val mayCollideWithHardlink = createdHardlinks.contains(targetFile.path) ||
+                                (parentHasSymlinkAlias && createdHardlinks.isNotEmpty())
                             val mayCollideWithDir = !freshDir || createdDirs.contains(targetFile.path)
-                            if (!freshDir || mayCollideWithSymlink || (mayCollideWithDir && targetFile.isDirectory)) {
+                            if (mayCollideWithHardlink) {
+                                removeEntry(targetFile)
+                                createdHardlinks.remove(targetFile.path)
+                                targetFile.parentFile?.canonicalFile?.let {
+                                    createdHardlinks.remove(File(it, targetFile.name).path)
+                                }
+                            } else if (!freshDir || mayCollideWithSymlink || (mayCollideWithDir && targetFile.isDirectory)) {
                                 val existingStat = runCatching { Os.lstat(targetFile.absolutePath) }.getOrNull()
-                                if (existingStat != null) {
+                                if (existingStat != null || Files.exists(targetFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
                                     removeEntry(targetFile)
                                 }
                             }
@@ -353,20 +384,27 @@ object TarGzExtractor {
             }
 
             for ((src, dst) in deferredHardlinks) {
-                if (src.exists()) {
-                    val srcLstat = runCatching { Os.lstat(src.absolutePath) }.getOrNull()
-                    val srcIsSymlink = srcLstat != null && android.system.OsConstants.S_ISLNK(srcLstat.st_mode)
-                    val srcCanon = src.canonicalFile
-                    val dstParentCanon = dst.parentFile?.canonicalFile
-                    if (!srcIsSymlink &&
-                        (srcCanon.path == canonicalRoot.path || srcCanon.path.startsWith(rootPrefix)) &&
-                        (dstParentCanon == null || dstParentCanon.path == canonicalRoot.path || dstParentCanon.path.startsWith(rootPrefix))
-                    ) {
-                        dst.parentFile?.mkdirs()
-                        removeEntry(dst)
-                        linkOrCopy(src, dst)
-                    }
+                if (!Files.exists(src.toPath(), LinkOption.NOFOLLOW_LINKS)) continue
+                if (!isRegularFileNoFollow(src)) continue
+                val srcCanon = src.canonicalFile
+                if (!isWithinRoot(srcCanon)) continue
+
+                val dstParent = dst.parentFile
+                if (dstParent != null) {
+                    ensureContainedDirectory(
+                        dir = dstParent,
+                        createIfMissing = true,
+                        escapeMessage = "Deferred tar hardlink parent escapes destination: ${dst.path}"
+                    )
                 }
+                val dstParentCanon = dstParent?.canonicalFile
+                if (dstParentCanon != null && !isWithinRoot(dstParentCanon)) {
+                    throw IOException("Deferred tar hardlink parent escapes destination: ${dst.path}")
+                }
+                removeEntry(dst)
+                linkOrCopy(src, dst)
+                recordHardlink(src)
+                recordHardlink(dst)
             }
 
             onProgress?.invoke(counting.bytesRead, totalCompressedBytes)
@@ -391,7 +429,18 @@ object TarGzExtractor {
      * Linux rootfs trees never follows symlinks outside the container directory.
      */
     fun deleteTreeNoFollow(target: File) {
-        val st = runCatching { Os.lstat(target.absolutePath) }.getOrNull() ?: return
+        val st = runCatching { Os.lstat(target.absolutePath) }.getOrNull()
+        if (st == null) {
+            val path = target.toPath()
+            if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return
+            if (!Files.isSymbolicLink(path) && Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+                target.listFiles()?.forEach { deleteTreeNoFollow(it) }
+            }
+            runCatching { Files.deleteIfExists(path) }.onFailure {
+                runCatching { target.delete() }
+            }
+            return
+        }
         val isDir = OsConstants.S_ISDIR(st.st_mode)
         if (isDir) {
             if ((st.st_mode and 0x1C0) != 0x1C0) {
@@ -409,9 +458,22 @@ object TarGzExtractor {
         }
     }
 
+    private fun isRegularFileNoFollow(file: File): Boolean {
+        val srcLstat = runCatching { Os.lstat(file.absolutePath) }.getOrNull()
+        if (srcLstat != null) {
+            return OsConstants.S_ISREG(srcLstat.st_mode)
+        }
+        return runCatching {
+            Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)
+        }.getOrDefault(false)
+    }
+
     private fun linkOrCopy(src: File, dst: File) {
         val linked = runCatching {
             Os.link(src.absolutePath, dst.absolutePath)
+            true
+        }.recoverCatching {
+            Files.createLink(dst.toPath(), src.toPath())
             true
         }.getOrDefault(false)
         if (!linked) {
@@ -428,6 +490,7 @@ object TarGzExtractor {
 
     internal fun sanitizeRelativePath(raw: String): String? {
         if (raw.indexOf('\u0000') >= 0) return null
+        if (raw.indexOf('\\') >= 0) return null
         var s = raw
         while (s.startsWith("./")) s = s.substring(2)
         while (s.startsWith("/")) s = s.substring(1)
@@ -458,6 +521,7 @@ object TarGzExtractor {
     }
 
     private const val MAX_METADATA_PAYLOAD_BYTES = 1024L * 1024L // 1 MiB safety cap for PAX/GNU headers
+    internal const val MAX_DEFERRED_HARDLINKS = 4096
 
     internal fun readPayloadBytes(ins: InputStream, size: Long): ByteArray {
         if (size < 0 || size > MAX_METADATA_PAYLOAD_BYTES) {

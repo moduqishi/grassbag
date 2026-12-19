@@ -1823,19 +1823,59 @@ class _PairingProgressCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
     const steps = ['正在连接', '正在授权', '正在打开会话'];
     final activeIdx = _activeIdx;
+
+    // Flat-translucent inset well inside outer GrassBagCard: borderless in
+    // liquid/frosted to avoid nested double strokes; crisp semantic boundary
+    // in solid and high-contrast modes.
+    final cardFill = t.isDark
+        ? Colors.white.withValues(
+            alpha: isSolid ? 0.088 : (isLiquid ? 0.042 : 0.064),
+          )
+        : const Color(0xFF122436).withValues(
+            alpha: isSolid ? 0.062 : (isLiquid ? 0.032 : 0.046),
+          );
+    final cardSide = highContrast
+        ? BorderSide(color: t.sepStrong, width: 1.0)
+        : (isSolid
+            ? BorderSide(color: t.sep, width: 0.65)
+            : BorderSide.none);
+
+    final pillFill = t.primary.withValues(
+      alpha: t.isDark
+          ? (isSolid ? 0.24 : (isLiquid ? 0.14 : 0.19))
+          : (isSolid ? 0.15 : (isLiquid ? 0.09 : 0.12)),
+    );
+    final pillSide = highContrast
+        ? BorderSide(
+            color: t.primary.withValues(alpha: t.isDark ? 0.78 : 0.68),
+            width: 1.0,
+          )
+        : (isSolid
+            ? BorderSide(
+                color: t.primary.withValues(alpha: t.isDark ? 0.36 : 0.26),
+                width: 0.65,
+              )
+            : BorderSide.none);
+    final pillTextColor = t.isDark
+        ? (highContrast
+            ? Colors.white
+            : Color.lerp(t.primary, Colors.white, 0.20)!)
+        : t.primary;
 
     return Container(
       key: const ValueKey('pair-progress-card'),
       padding: const EdgeInsets.all(14),
       decoration: ShapeDecoration(
-        color: t.isDark
-            ? Colors.white.withValues(alpha: 0.045)
-            : const Color(0x0A122436),
+        color: cardFill,
         shape: RoundedSuperellipseBorder(
           borderRadius: BorderRadius.circular(16),
-          side: BorderSide(color: t.sep, width: 0.5),
+          side: cardSide,
         ),
       ),
       child: Column(
@@ -1881,15 +1921,11 @@ class _PairingProgressCard extends StatelessWidget {
               ),
               const SizedBox(width: 8),
               Container(
+                key: const ValueKey('pair-progress-step-pill'),
                 padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
                 decoration: ShapeDecoration(
-                  color: t.primary.withValues(alpha: t.isDark ? 0.16 : 0.10),
-                  shape: StadiumBorder(
-                    side: BorderSide(
-                      color: t.primary.withValues(alpha: t.isDark ? 0.28 : 0.18),
-                      width: 0.5,
-                    ),
-                  ),
+                  color: pillFill,
+                  shape: StadiumBorder(side: pillSide),
                 ),
                 child: Text(
                   '${activeIdx + 1} / ${steps.length}',
@@ -1897,7 +1933,7 @@ class _PairingProgressCard extends StatelessWidget {
                     fontSize: 11.5,
                     fontWeight: FontWeight.w600,
                     fontFeatures: const [FontFeature.tabularFigures()],
-                    color: t.primary,
+                    color: pillTextColor,
                   ),
                 ),
               ),
@@ -1915,7 +1951,7 @@ class _PairingProgressCard extends StatelessWidget {
             label: '取消',
             icon: CupertinoIcons.xmark,
             height: 38,
-            tier: tier,
+            tier: ambientTier,
             insideGlass: true,
             onTap: onCancel,
           ),
@@ -1945,17 +1981,36 @@ class _PairingReadyCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+
+    final cardFill = t.ok.withValues(
+      alpha: t.isDark
+          ? (isSolid ? 0.13 : (isLiquid ? 0.072 : 0.098))
+          : (isSolid ? 0.088 : (isLiquid ? 0.042 : 0.062)),
+    );
+    final cardSide = highContrast
+        ? BorderSide(
+            color: t.ok.withValues(alpha: t.isDark ? 0.78 : 0.68),
+            width: 1.0,
+          )
+        : (isSolid
+            ? BorderSide(
+                color: t.ok.withValues(alpha: t.isDark ? 0.36 : 0.26),
+                width: 0.65,
+              )
+            : BorderSide.none);
+
     return Container(
       key: const ValueKey('pair-ready-card'),
       padding: const EdgeInsets.all(14),
       decoration: ShapeDecoration(
-        color: t.ok.withValues(alpha: t.isDark ? 0.08 : 0.045),
+        color: cardFill,
         shape: RoundedSuperellipseBorder(
           borderRadius: BorderRadius.circular(16),
-          side: BorderSide(
-            color: t.ok.withValues(alpha: t.isDark ? 0.22 : 0.14),
-            width: 0.5,
-          ),
+          side: cardSide,
         ),
       ),
       child: Column(
@@ -1997,6 +2052,7 @@ class _PairingReadyCard extends StatelessWidget {
           ),
           const SizedBox(height: 12),
           const GrassBagThreeStageStepper(
+            key: ValueKey('pair-ready-stepper-track'),
             steps: ['正在连接', '正在授权', '正在打开会话'],
             activeIndex: 2,
             completedAll: true,
@@ -2008,7 +2064,7 @@ class _PairingReadyCard extends StatelessWidget {
             label: actionLabel,
             icon: CupertinoIcons.chat_bubble_2_fill,
             height: 44,
-            tier: tier,
+            tier: ambientTier,
             insideGlass: true,
             onTap: onOpenSession,
           ),

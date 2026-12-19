@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import '../theme/grassbag_glass.dart';
 import '../theme/grassbag_ios27_primitives.dart';
 import '../theme/grassbag_theme.dart';
+import 'gb_rich_components.dart';
 import 'mini_app_theme.dart';
 import 'scripting_navigation_shell.dart';
 
@@ -1054,8 +1055,10 @@ class ScriptingMediaCard extends StatelessWidget {
         ? Color.lerp(accent, Colors.white, 0.25)!.withValues(alpha: 0.26)
         : accent.withValues(alpha: 0.18);
 
-    final hasImage = imageUrl != null &&
-        (imageUrl!.startsWith('http://') || imageUrl!.startsWith('https://'));
+    final safeImageUrl =
+        imageUrl != null && isSafeScriptingNetworkUrl(imageUrl)
+            ? imageUrl!.trim()
+            : null;
 
     final gradientBg = DecoratedBox(
       decoration: BoxDecoration(
@@ -1078,9 +1081,9 @@ class ScriptingMediaCard extends StatelessWidget {
               ),
             ),
           ),
-          if (hasImage)
+          if (safeImageUrl != null)
             Image.network(
-              imageUrl!,
+              safeImageUrl,
               fit: BoxFit.cover,
               errorBuilder: (_, __, ___) => const SizedBox.shrink(),
             ),
@@ -3280,7 +3283,11 @@ class _ScriptingMapTileBackdrop extends StatelessWidget {
     final url = template
         .replaceAll('{z}', '$zoom')
         .replaceAll('{x}', '$tileX')
-        .replaceAll('{y}', '$tileY');
+        .replaceAll('{y}', '$tileY')
+        .trim();
+    if (!isSafeScriptingNetworkUrl(url)) {
+      return const SizedBox.shrink();
+    }
     return Image.network(
       url,
       fit: BoxFit.cover,
@@ -3715,13 +3722,11 @@ class ScriptingVideoPlayerView extends StatefulWidget {
 
   static const List<double> supportedRates = <double>[0.5, 1.0, 1.5, 2.0];
 
-  /// Validates that non-empty video URLs use `http` or `https`.
+  /// Validates that non-empty video URLs use `http` or `https` and target a
+  /// public host (blocking loopback, RFC1918 private, and link-local hosts).
   static bool isValidVideoUrl(String? rawUrl) {
     if (rawUrl == null || rawUrl.trim().isEmpty) return true;
-    final uri = Uri.tryParse(rawUrl.trim());
-    return uri != null &&
-        (uri.scheme == 'http' || uri.scheme == 'https') &&
-        uri.host.isNotEmpty;
+    return isSafeScriptingNetworkUrl(rawUrl);
   }
 
   /// Formats a duration as `MM:SS` or `HH:MM:SS`.
@@ -3962,7 +3967,7 @@ class _ScriptingVideoPlayerViewState extends State<ScriptingVideoPlayerView> {
                 if (widget.posterBuilder != null)
                   widget.posterBuilder!(context)
                 else if (widget.posterUrl != null &&
-                    widget.posterUrl!.trim().isNotEmpty)
+                    isSafeScriptingNetworkUrl(widget.posterUrl))
                   Image.network(
                     widget.posterUrl!.trim(),
                     fit: BoxFit.cover,

@@ -210,6 +210,7 @@ class MiniAppHostBridge {
   final List<GbScriptingWebViewSession> _webViewSessions = <GbScriptingWebViewSession>[];
   final Map<String, Timer> _scheduledNotifications = <String, Timer>{};
   final Set<String> _dispatchedNotificationIds = <String>{};
+  final Set<VoidCallback> _activeEphemeralAiCancels = <VoidCallback>{};
   int _notificationSeq = 0;
 
   @visibleForTesting
@@ -219,7 +220,16 @@ class MiniAppHostBridge {
   int get scheduledNotificationCount => _scheduledNotifications.length;
 
   @visibleForTesting
+  int get activeEphemeralAiQueryCount => _activeEphemeralAiCancels.length;
+
+  @visibleForTesting
   Duration keychainHydrateTimeout = defaultKeychainHydrateTimeout;
+
+  @visibleForTesting
+  Duration ephemeralAiPollInterval = const Duration(seconds: 2);
+
+  @visibleForTesting
+  Duration ephemeralAiTimeout = const Duration(seconds: 90);
 
   @visibleForTesting
   Future<String?> Function(String key)? keychainGetOverrideForTest;
@@ -417,6 +427,12 @@ class MiniAppHostBridge {
     }
     _disposed = true;
     _kvSaveTimer?.cancel();
+    for (final cancelAi in List<VoidCallback>.of(_activeEphemeralAiCancels)) {
+      try {
+        cancelAi();
+      } catch (_) {}
+    }
+    _activeEphemeralAiCancels.clear();
     for (final timer in _scheduledNotifications.values) {
       timer.cancel();
     }
@@ -4253,7 +4269,7 @@ class MiniAppHostBridge {
     };
   }
 
-  /// Executes an isolated ephemeral DSH completion for embedded Mini-App AI calls
+  /// Executes an isolated ephemeral AI completion for embedded Mini-App AI calls
   /// (`GrassBag.ai.ask` / `askJson` / `stream` / `Assistant.requestStructuredData`) without
   /// polluting the user's main GrassBag chat history.
   Future<String> _runEphemeralAiQuery(
@@ -4275,6 +4291,9 @@ class MiniAppHostBridge {
         modelId: modelId,
         onChunk: onChunk,
       );
+    }
+    if (_disposed) {
+      throw StateError('小程序已关闭，AI 请求已取消');
     }
     final appCtrl = readAppController?.call();
     final appState = readAppState?.call();
@@ -4299,15 +4318,27 @@ class MiniAppHostBridge {
       ephemeral: true,
     );
     final sid = summary.id;
+    if (_disposed) {
+      unawaited(
+        client.deleteSession(sid, ephemeral: true).catchError((_) => <String, dynamic>{}),
+      );
+      throw StateError('小程序已关闭，AI 请求已取消');
+    }
+
     final channel = 'session:$sid';
     final reducer = TurnStreamReducer();
     final completer = Completer<String>();
+    completer.future.ignore();
     var lastText = '';
     StreamSubscription<StreamFrame>? sub;
     Timer? pollTimer;
     Timer? timeoutTimer;
+    var subscribed = false;
+    var cleanedUp = false;
+    Future<void>? subCancelFuture;
 
     void emitProgress(String nextText) {
+      if (_disposed || completer.isCompleted) return;
       if (nextText.length > lastText.length && nextText.startsWith(lastText)) {
         final delta = nextText.substring(lastText.length);
         lastText = nextText;
@@ -4318,17 +4349,79 @@ class MiniAppHostBridge {
       }
     }
 
-    void completeWith(String text, [Object? error]) {
+    void cleanupResources() {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      pollTimer?.cancel();
+      pollTimer = null;
+      timeoutTimer?.cancel();
+      timeoutTimer = null;
+      final activeSub = sub;
+      sub = null;
+      if (activeSub != null) {
+        subCancelFuture = activeSub.cancel();
+        unawaited(subCancelFuture);
+      }
+      if (subscribed) {
+        subscribed = false;
+        try {
+          client.stream.unsubscribe(channel);
+        } catch (_) {}
+      }
+      unawaited(
+        client.deleteSession(sid, ephemeral: true).catchError((_) => <String, dynamic>{}),
+      );
+    }
+
+    void completeWith(String text, [Object? error, StackTrace? stackTrace]) {
       if (completer.isCompleted) return;
+      pollTimer?.cancel();
+      pollTimer = null;
+      timeoutTimer?.cancel();
+      timeoutTimer = null;
       if (error != null) {
-        completer.completeError(error);
+        completer.completeError(error, stackTrace);
       } else {
         completer.complete(text);
       }
     }
 
+    String extractFrameMessage(Map<String, dynamic>? data, String fallback) {
+      if (data != null) {
+        final direct = data['errorMessage'] ?? data['message'];
+        if (direct != null && direct.toString().trim().isNotEmpty) {
+          return direct.toString().trim();
+        }
+        final err = data['error'];
+        if (err is Map) {
+          final nested = err['message'] ?? err['detail'] ?? err['error'];
+          if (nested != null && nested.toString().trim().isNotEmpty) {
+            return nested.toString().trim();
+          }
+        } else if (err != null && err != false && err.toString().trim().isNotEmpty) {
+          return err.toString().trim();
+        }
+      }
+      if (reducer.turns.isNotEmpty) {
+        final turnErr = reducer.turns.last.errorMessage ?? reducer.turns.last.errorCode;
+        if (turnErr != null && turnErr.trim().isNotEmpty) {
+          return turnErr.trim();
+        }
+      }
+      return fallback;
+    }
+
+    late final VoidCallback cancelQuery;
+    cancelQuery = () {
+      _activeEphemeralAiCancels.remove(cancelQuery);
+      cleanupResources();
+      completeWith('', StateError('小程序已关闭，AI 请求已取消'));
+    };
+    _activeEphemeralAiCancels.add(cancelQuery);
+
     try {
       client.stream.subscribe(channel, force: true);
+      subscribed = true;
       sub = client.stream.frames.listen((frame) {
         if (completer.isCompleted || frame.channel != channel) return;
         if (reducer.apply(frame) && reducer.turns.isNotEmpty) {
@@ -4339,53 +4432,83 @@ class MiniAppHostBridge {
             completeWith(turn.assistantText);
           } else if (st == 'error' || st == 'failed') {
             completeWith('', StateError(turn.errorMessage ?? turn.errorCode ?? 'AI 执行失败'));
+          } else if (st == 'cancelled' || st == 'aborted') {
+            completeWith('', StateError(turn.errorMessage ?? 'AI 请求已取消'));
           }
         }
-        final ft = frame.type ?? '';
-        if (ft == 'turn_end' || ft == 'session_idle' || ft == 'turn_done') {
-          final text = reducer.turns.isNotEmpty ? reducer.turns.last.assistantText : lastText;
-          emitProgress(text);
-          completeWith(text);
-        } else if (ft == 'turn_error' || ft == 'error') {
-          completeWith(
-            '',
-            StateError(frame.dataMap?['message']?.toString() ?? 'AI 生成出错'),
-          );
+        if (completer.isCompleted) return;
+        final ft = (frame.type ?? '').toLowerCase();
+        if (ft == 'turn.end' ||
+            ft == 'turn.completed' ||
+            ft == 'turn_end' ||
+            ft == 'session_idle' ||
+            ft == 'turn_done') {
+          final data = frame.dataMap;
+          final rawReason = data?['reason'] ?? data?['status'];
+          final reason = (rawReason is Map
+                  ? (rawReason['kind'] ?? rawReason['status'] ?? '')
+                  : (rawReason ?? ''))
+              .toString()
+              .toLowerCase();
+          if (reason == 'cancelled' || reason == 'aborted') {
+            completeWith('', StateError(extractFrameMessage(data, 'AI 请求已取消')));
+          } else if (reason == 'error' || reason == 'failed' || data?['error'] != null) {
+            completeWith('', StateError(extractFrameMessage(data, 'AI 生成出错')));
+          } else {
+            final text = reducer.turns.isNotEmpty ? reducer.turns.last.assistantText : lastText;
+            emitProgress(text);
+            completeWith(text);
+          }
+        } else if (ft == 'turn.error' || ft == 'turn_error' || ft == 'error') {
+          completeWith('', StateError(extractFrameMessage(frame.dataMap, 'AI 生成出错')));
+        } else if (ft == 'turn.cancelled' ||
+            ft == 'turn_cancelled' ||
+            ft == 'cancelled' ||
+            ft == 'aborted') {
+          completeWith('', StateError(extractFrameMessage(frame.dataMap, 'AI 请求已取消')));
         }
       });
 
-      pollTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
-        if (completer.isCompleted) return;
+      pollTimer = Timer.periodic(ephemeralAiPollInterval, (_) async {
+        if (_disposed || completer.isCompleted) return;
         try {
           final resp = await client.getSessionTurns(sid);
-          if (completer.isCompleted || resp.turns.isEmpty) return;
+          if (_disposed || completer.isCompleted || resp.turns.isEmpty) return;
           final turn = resp.turns.last;
           emitProgress(turn.assistantText);
           final st = turn.status.toLowerCase();
           if (st == 'completed' || st == 'done' || st == 'idle') {
             completeWith(turn.assistantText);
           } else if (st == 'error' || st == 'failed') {
-            completeWith('', StateError(turn.errorMessage ?? 'AI 执行失败'));
+            completeWith('', StateError(turn.errorMessage ?? turn.errorCode ?? 'AI 执行失败'));
+          } else if (st == 'cancelled' || st == 'aborted') {
+            completeWith('', StateError(turn.errorMessage ?? 'AI 请求已取消'));
           }
         } catch (_) {}
       });
 
-      timeoutTimer = Timer(const Duration(seconds: 90), () {
-        completeWith(lastText.isNotEmpty ? lastText : '', lastText.isNotEmpty ? null : TimeoutException('AI 请求超时'));
+      timeoutTimer = Timer(ephemeralAiTimeout, () {
+        completeWith(
+          lastText.isNotEmpty ? lastText : '',
+          lastText.isNotEmpty ? null : TimeoutException('AI 请求超时'),
+        );
       });
 
-      await client.sendMessage(sid, text: fullPrompt);
+      unawaited(
+        client.sendMessage(sid, text: fullPrompt).catchError((Object e, StackTrace st) {
+          completeWith('', e, st);
+          return <String, dynamic>{};
+        }),
+      );
       return await completer.future;
     } finally {
-      pollTimer?.cancel();
-      timeoutTimer?.cancel();
-      await sub?.cancel();
-      try {
-        client.stream.unsubscribe(channel);
-      } catch (_) {}
-      unawaited(
-        client.deleteSession(sid, ephemeral: true).catchError((_) => <String, dynamic>{}),
-      );
+      _activeEphemeralAiCancels.remove(cancelQuery);
+      cleanupResources();
+      if (subCancelFuture != null) {
+        try {
+          await subCancelFuture;
+        } catch (_) {}
+      }
     }
   }
 

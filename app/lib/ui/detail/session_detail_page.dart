@@ -202,7 +202,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                   GrassBagFresnelGlassSurface(
                     borderRadius: 14,
                     elevated: false,
-                    paintTopSheen: true,
+                    paintTopSheen: false,
                     tintColor: t.isDark
                         ? t.primary.withValues(alpha: 0.14)
                         : Color.lerp(Colors.white, t.primary, 0.08)!.withValues(alpha: 0.72),
@@ -1014,14 +1014,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
       return Container(
         width: widget.paneWidth,
         decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: [
-              Color.lerp(t.sidebarDocked, Colors.white, t.isDark ? 0.028 : 0.34)!,
-              t.sidebarDocked,
-            ],
-          ),
+          color: t.sidebarDocked,
           border: Border(left: BorderSide(color: t.sep, width: 0.5)),
         ),
         child: GrassBagScrollProgressHost(
@@ -1442,7 +1435,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
           isPill: true,
           elevated: false,
           interactive: enabled,
-          paintTopSheen: true,
+          paintTopSheen: false,
           tintColor: pillTint,
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5.5),
           child: Row(
@@ -1489,7 +1482,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                       isCircle: true,
                       elevated: false,
                       interactive: true,
-                      paintTopSheen: true,
+                      paintTopSheen: false,
                       tintColor: t.isDark
                           ? Colors.white.withValues(alpha: 0.09)
                           : Colors.white.withValues(alpha: 0.72),
@@ -2056,7 +2049,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
               isPill: true,
               elevated: false,
               interactive: !_loadingDiffs,
-              paintTopSheen: true,
+              paintTopSheen: false,
               tintColor: t.isDark
                   ? Color.lerp(Colors.white, t.primary, 0.34)!.withValues(alpha: 0.17)
                   : Color.lerp(Colors.white, t.primary, 0.11)!.withValues(alpha: 0.78),
@@ -2272,7 +2265,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
               child: GrassBagFresnelGlassSurface(
                 borderRadius: 20,
                 elevated: false,
-                paintTopSheen: true,
+                paintTopSheen: false,
                 tintColor: t.isDark
                     ? Colors.white.withValues(alpha: 0.068)
                     : Colors.white.withValues(alpha: 0.80),
@@ -2449,7 +2442,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                               decoration: BoxDecoration(
                                 color: t.fill1,
                                 borderRadius: BorderRadius.circular(12),
-                                border: Border.all(color: t.sep, width: 0.6),
+                                border: Border.all(color: t.sep, width: 0.5),
                               ),
                               child: Text(
                                 diff.binary
@@ -2687,7 +2680,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
               borderRadius: BorderRadius.circular(18),
               child: DecoratedBox(
                 decoration: BoxDecoration(
-                  border: Border.all(color: t.sep, width: 0.7),
+                  border: Border.all(color: t.sep, width: 0.5),
                 ),
                 child: const TerminalPage(embedded: true),
               ),
@@ -5634,7 +5627,7 @@ class _LiquidGlassActionPill extends StatelessWidget {
             isPill: true,
             elevated: false,
             interactive: active,
-            paintTopSheen: true,
+            paintTopSheen: false,
             height: height,
             alignment: Alignment.center,
             padding: EdgeInsets.symmetric(horizontal: compact ? 10 : 12),
@@ -5730,7 +5723,7 @@ class _WorkbenchTelemetryCard extends ConsumerWidget {
 
     if (!isTimelineTab) {
       // Compact 1-line Apple Liquid Glass header platter: high-translucency glass + 0.5px
-      // 135° Fresnel specular highlight rim + top sheen, zero heavy/muddy drop shadow.
+      // 135° Fresnel specular highlight rim, zero top sheen line or muddy drop shadow.
       return GrassBagSpringTap(
         enablePointerGlow: false,
         haptic: true,
@@ -5740,7 +5733,7 @@ class _WorkbenchTelemetryCard extends ConsumerWidget {
           borderRadius: 19,
           elevated: false,
           interactive: true,
-          paintTopSheen: true,
+          paintTopSheen: false,
           tintColor: glassSurfaceTint,
           padding: const EdgeInsets.fromLTRB(13, 10, 12, 10),
           child: Column(
@@ -5760,19 +5753,23 @@ class _WorkbenchTelemetryCard extends ConsumerWidget {
                   const SizedBox(width: 8),
                   ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 118),
-                    child: GrassBagFresnelGlassSurface(
-                      isPill: true,
-                      innerWell: true,
-                      tintColor: t.primarySoft,
-                      padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 2),
-                      child: Text(
-                        tel.lastModel.isNotEmpty ? tel.lastModel : slice.modelShort,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 10.2,
-                          fontWeight: FontWeight.w600,
-                          color: t.primary,
+                    child: DecoratedBox(
+                      key: const ValueKey('telemetry-model-badge-compact'),
+                      decoration: ShapeDecoration(
+                        color: t.primarySoft,
+                        shape: const StadiumBorder(),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 2),
+                        child: Text(
+                          tel.lastModel.isNotEmpty ? tel.lastModel : slice.modelShort,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 10.2,
+                            fontWeight: FontWeight.w600,
+                            color: t.primary,
+                          ),
                         ),
                       ),
                     ),
@@ -5813,7 +5810,7 @@ class _WorkbenchTelemetryCard extends ConsumerWidget {
         borderRadius: 24,
         elevated: false,
         interactive: !isTimelineTab,
-        paintTopSheen: true,
+        paintTopSheen: false,
         tintColor: glassSurfaceTint,
         padding: const EdgeInsets.all(14),
         child: Column(
@@ -5832,19 +5829,23 @@ class _WorkbenchTelemetryCard extends ConsumerWidget {
                 const SizedBox(width: 8),
                 ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 132),
-                  child: GrassBagFresnelGlassSurface(
-                    isPill: true,
-                    innerWell: true,
-                    tintColor: t.primarySoft,
-                    padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 2.5),
-                    child: Text(
-                      tel.lastModel.isNotEmpty ? tel.lastModel : slice.modelShort,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 10.5,
-                        fontWeight: FontWeight.w600,
-                        color: t.primary,
+                  child: DecoratedBox(
+                    key: const ValueKey('telemetry-model-badge-expanded'),
+                    decoration: ShapeDecoration(
+                      color: t.primarySoft,
+                      shape: const StadiumBorder(),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 2.5),
+                      child: Text(
+                        tel.lastModel.isNotEmpty ? tel.lastModel : slice.modelShort,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
+                          color: t.primary,
+                        ),
                       ),
                     ),
                   ),
@@ -5994,7 +5995,7 @@ class _MetricTile extends StatelessWidget {
         shape: RoundedSuperellipseBorder(
           borderRadius: BorderRadius.circular(12),
           side: isSolid
-              ? BorderSide(color: t.sep, width: 0.6)
+              ? BorderSide(color: t.sep, width: 0.5)
               : (accentColor != null
                   ? BorderSide(
                       color: accentColor!.withValues(alpha: t.isDark ? 0.24 : 0.16),
@@ -6593,7 +6594,7 @@ class _UnifiedDiffCodeBoxState extends State<_UnifiedDiffCodeBox> {
                 key: ValueKey('diff-hunk-capsule-${hunk.hunkIndex}'),
                 isPill: true,
                 elevated: false,
-                paintTopSheen: true,
+                paintTopSheen: false,
                 tintColor: hunkCapsuleTint,
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
                 child: Text(
@@ -6858,7 +6859,7 @@ class _UnifiedDiffCodeBoxState extends State<_UnifiedDiffCodeBox> {
             side: diffSolid
                 ? BorderSide(
                     color: t.isDark ? Colors.white.withValues(alpha: 0.09) : t.sep,
-                    width: 0.6,
+                    width: 0.5,
                   )
                 : BorderSide.none,
           ),

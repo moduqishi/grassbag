@@ -1302,12 +1302,11 @@ class _SearchFileGroupCard extends StatelessWidget {
       key: ValueKey('workspace-search-group-${group.path}'),
       borderRadius: 18,
       elevated: false,
-      paintTopSheen: true,
+      paintTopSheen: false,
+      clipBehavior: Clip.antiAlias,
       tintColor: cardTint,
       padding: EdgeInsets.zero,
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(18),
-        child: Column(
+      child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -1412,7 +1411,6 @@ class _SearchFileGroupCard extends StatelessWidget {
                 ),
               ],
           ],
-        ),
       ),
     );
   }

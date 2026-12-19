@@ -9,11 +9,14 @@ import vm from 'node:vm';
 
 import {
   MODELS_DEV_CACHE_FILENAME,
+  MODELS_DEV_MAX_RESPONSE_BYTES,
+  MODELS_DEV_MEMORY_TTL_MS,
   buildIndexedCatalog,
   enrichModelEntryWithCatalog,
   ensureModelsDevCatalog,
   lookupModelSpecFromCatalog,
   parseModelsDevCatalog,
+  readBoundedJsonResponse,
   resetModelsDevCatalogForTest,
   searchModelSuggestionsFromCatalog,
   seedModelsDevCatalogForTest,
@@ -611,4 +614,296 @@ test('lib/client.js registers settings.models.provider-card and settings.models.
   const html = renderPairingDashboardHtml({ hostName: 'Mac', endpoints: [] });
   assert.ok(html.includes('autocomplete-models-btn'));
   assert.ok(html.includes('models.dev'));
+});
+
+test('forceRefresh aborts stale request without polluting lastFailureAt or overwriting newer catalog', async () => {
+  resetModelsDevCatalogForTest();
+  const tempHome = mkdtempSync(join(tmpdir(), 'gbridge-models-race-'));
+  const realDateNow = Date.now;
+  let fakeNow = realDateNow();
+  Date.now = () => fakeNow;
+
+  try {
+    let callIndex = 0;
+    let firstSignal = null;
+    let rejectFirstLate = null;
+
+    const payloadV2 = {
+      customvendor: {
+        id: 'customvendor',
+        name: 'Custom Vendor',
+        models: {
+          'fresh-v2-model': {
+            id: 'fresh-v2-model',
+            name: 'Fresh V2 Model',
+            modalities: { input: ['text'], output: ['text'] },
+            limit: { context: 256000, output: 32768 },
+          },
+        },
+      },
+    };
+    const payloadV3 = {
+      customvendor: {
+        id: 'customvendor',
+        name: 'Custom Vendor',
+        models: {
+          'fresh-v3-model': {
+            id: 'fresh-v3-model',
+            name: 'Fresh V3 Model',
+            modalities: { input: ['text'], output: ['text'] },
+            limit: { context: 512000, output: 65536 },
+          },
+        },
+      },
+    };
+
+    seedModelsDevCatalogForTest(null, {
+      fetcher: (_url, opts) => {
+        callIndex += 1;
+        if (callIndex === 1) {
+          firstSignal = opts?.signal;
+          // Hold request 1 open so we can deliver its AbortError AFTER request 2 succeeds
+          return new Promise((_resolve, reject) => {
+            rejectFirstLate = reject;
+          });
+        }
+        if (callIndex === 2) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            headers: new Headers({ 'content-type': 'application/json; charset=utf-8' }),
+            json: async () => payloadV2,
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => payloadV3,
+        });
+      },
+    });
+
+    // 1. Start initial request (hangs until rejected later)
+    const p1 = ensureModelsDevCatalog({ dshHome: tempHome, maxWaitMs: 3000 });
+    assert.equal(callIndex, 1);
+    assert.ok(firstSignal);
+    assert.equal(firstSignal.aborted, false);
+
+    // 2. Concurrent forceRefresh aborts request 1 and succeeds with payloadV2
+    const cat2 = await ensureModelsDevCatalog({ forceRefresh: true, dshHome: tempHome, maxWaitMs: 3000 });
+    assert.equal(firstSignal.aborted, true, 'forceRefresh must abort previous inflight request');
+    assert.equal(cat2.source, 'models.dev');
+    assert.ok(lookupModelSpecFromCatalog(cat2, 'fresh-v2-model'));
+
+    // 3. Advance clock past memory TTL, then deliver late AbortError from request 1.
+    //    If request 1 erroneously wrote lastFailureAt = fakeNow, call 3 would hit the 2-min failure backoff!
+    fakeNow += MODELS_DEV_MEMORY_TTL_MS + 1000;
+    const abortErr = new Error('The operation was aborted');
+    abortErr.name = 'AbortError';
+    rejectFirstLate(abortErr);
+    await p1;
+
+    // 4. Subsequent non-forced call must NOT be blocked by failure backoff and must kick off background fetch for payloadV3
+    fakeNow += 100;
+    await ensureModelsDevCatalog({ dshHome: tempHome, maxWaitMs: 3000 });
+    assert.equal(callIndex, 3, 'late AbortError from stale request must not pollute lastFailureAt backoff');
+    // Allow the background refresh promise to settle, then verify fresh-v3-model is now cached in memory
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const cat3 = await ensureModelsDevCatalog({ dshHome: tempHome, maxWaitMs: 3000 });
+    assert.equal(callIndex, 3);
+    assert.equal(cat3.source, 'models.dev');
+    assert.ok(lookupModelSpecFromCatalog(cat3, 'fresh-v3-model'));
+
+    // 5. Verify a stale request that ignores AbortSignal and resolves late cannot overwrite a newer catalog
+    resetModelsDevCatalogForTest();
+    const tempHome2 = mkdtempSync(join(tmpdir(), 'gbridge-models-race2-'));
+    try {
+      let resolveStaleLate = null;
+      let staleCallCount = 0;
+      const stalePayload = {
+        customvendor: {
+          id: 'customvendor',
+          name: 'Custom Vendor',
+          models: {
+            'stale-v1-model': {
+              id: 'stale-v1-model',
+              name: 'Stale V1 Model',
+              modalities: { input: ['text'], output: ['text'] },
+              limit: { context: 64000, output: 4096 },
+            },
+          },
+        },
+      };
+      const newerPayload = {
+        customvendor: {
+          id: 'customvendor',
+          name: 'Custom Vendor',
+          models: {
+            'newer-v2-model': {
+              id: 'newer-v2-model',
+              name: 'Newer V2 Model',
+              modalities: { input: ['text'], output: ['text'] },
+              limit: { context: 300000, output: 32000 },
+            },
+          },
+        },
+      };
+
+      const fetcherLateSuccess = () => {
+        staleCallCount += 1;
+        if (staleCallCount === 1) {
+          return new Promise((resolve) => {
+            resolveStaleLate = resolve;
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => newerPayload,
+        });
+      };
+
+      const pStale = ensureModelsDevCatalog({ dshHome: tempHome2, fetcher: fetcherLateSuccess, maxWaitMs: 3000 });
+      assert.equal(staleCallCount, 1);
+      const catNewer = await ensureModelsDevCatalog({
+        forceRefresh: true,
+        dshHome: tempHome2,
+        fetcher: fetcherLateSuccess,
+        maxWaitMs: 3000,
+      });
+      assert.equal(staleCallCount, 2);
+      assert.ok(lookupModelSpecFromCatalog(catNewer, 'newer-v2-model'));
+
+      resolveStaleLate({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: async () => stalePayload,
+      });
+      await pStale;
+
+      const currentCat = await ensureModelsDevCatalog({ dshHome: tempHome2, fetcher: fetcherLateSuccess });
+      assert.ok(lookupModelSpecFromCatalog(currentCat, 'newer-v2-model'), 'newer catalog must remain intact');
+      assert.equal(lookupModelSpecFromCatalog(currentCat, 'stale-v1-model'), null, 'stale response must not overwrite newer catalog');
+    } finally {
+      rmSync(tempHome2, { recursive: true, force: true });
+    }
+  } finally {
+    Date.now = realDateNow;
+    resetModelsDevCatalogForTest();
+    rmSync(tempHome, { recursive: true, force: true });
+  }
+});
+
+test('models-dev remote fetch rejects non-JSON Content-Type and oversized streaming responses', async () => {
+  resetModelsDevCatalogForTest();
+  const tempHome = mkdtempSync(join(tmpdir(), 'gbridge-models-bounds-'));
+
+  try {
+    // 1. Non-JSON Content-Type (e.g. text/html) is rejected and cancels body stream
+    let htmlBodyCancelled = false;
+    const htmlStream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('<html><body>captive portal</body></html>'));
+      },
+      cancel() {
+        htmlBodyCancelled = true;
+      },
+    });
+    await assert.rejects(
+      () =>
+        readBoundedJsonResponse({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'text/html; charset=utf-8' }),
+          body: htmlStream,
+        }),
+      /unexpected Content-Type/i,
+    );
+    assert.equal(htmlBodyCancelled, true);
+
+    const catHtml = await ensureModelsDevCatalog({
+      forceRefresh: true,
+      dshHome: tempHome,
+      fetcher: async () => ({
+        ok: true,
+        status: 200,
+        headers: { 'Content-Type': 'text/plain' },
+        json: async () => SAMPLE_MODELS_DEV_JSON,
+      }),
+    });
+    assert.equal(catHtml.source, 'builtin-fallback');
+    assert.equal(lookupModelSpecFromCatalog(catHtml, 'super-coder-x1'), null);
+
+    // 2. +json media types (e.g. application/vnd.models+json) are accepted via streaming reader
+    const plusJsonBytes = new TextEncoder().encode(JSON.stringify(SAMPLE_MODELS_DEV_JSON));
+    const plusJsonStream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(plusJsonBytes.subarray(0, 64));
+        controller.enqueue(plusJsonBytes.subarray(64));
+        controller.close();
+      },
+    });
+    const decodedPlusJson = await readBoundedJsonResponse({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/vnd.models+json; charset=utf-8' }),
+      body: plusJsonStream,
+    });
+    assert.ok(decodedPlusJson.customvendor?.models?.['super-coder-x1']);
+
+    // 3. Oversized streaming response (> MODELS_DEV_MAX_RESPONSE_BYTES) cancels reader and throws
+    let oversizedCancelled = false;
+    const oneMiB = new Uint8Array(1024 * 1024);
+    let chunksSent = 0;
+    const oversizedStream = new ReadableStream({
+      pull(controller) {
+        chunksSent += 1;
+        controller.enqueue(oneMiB);
+        if (chunksSent > 20) controller.close();
+      },
+      cancel() {
+        oversizedCancelled = true;
+      },
+    });
+    await assert.rejects(
+      () =>
+        readBoundedJsonResponse({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          body: oversizedStream,
+        }),
+      new RegExp(`exceeds maximum size of ${MODELS_DEV_MAX_RESPONSE_BYTES} bytes`),
+    );
+    assert.equal(oversizedCancelled, true, 'oversized stream reader must be cancelled to release connection');
+    assert.ok(chunksSent <= 17, `expected early streaming abort around 17 MiB, got ${chunksSent} chunks`);
+
+    // 4. ensureModelsDevCatalog falls back cleanly when remote stream exceeds size limit
+    let fetchOversizedCancelled = false;
+    const catOversized = await ensureModelsDevCatalog({
+      forceRefresh: true,
+      dshHome: tempHome,
+      fetcher: async () => ({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        body: new ReadableStream({
+          pull(controller) {
+            controller.enqueue(oneMiB);
+          },
+          cancel() {
+            fetchOversizedCancelled = true;
+          },
+        }),
+      }),
+    });
+    assert.equal(fetchOversizedCancelled, true);
+    assert.equal(catOversized.source, 'builtin-fallback');
+  } finally {
+    resetModelsDevCatalogForTest();
+    rmSync(tempHome, { recursive: true, force: true });
+  }
 });

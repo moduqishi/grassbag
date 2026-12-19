@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
@@ -2316,6 +2317,2053 @@ class _FloatingGlassSecondaryPill extends StatelessWidget {
             onTap!();
           },
           child: content,
+        ),
+      ),
+    );
+  }
+}
+
+// =============================================================================
+// 9. <Map> — Interactive Web Mercator Pan/Zoom Map with Overlays
+// =============================================================================
+
+/// Geographic coordinate (WGS-84) with Web Mercator projection helpers.
+@immutable
+class ScriptingMapCoordinate {
+  const ScriptingMapCoordinate({
+    required this.latitude,
+    required this.longitude,
+  });
+
+  final double latitude;
+  final double longitude;
+
+  static const double _maxLat = 85.05112878;
+  static const double _earthRadiusMeters = 6378137.0;
+
+  /// Projects WGS-84 `(latitude, longitude)` to normalized Web Mercator `[0, 1] x [0, 1]`.
+  static Offset latLonToNormalized(double latitude, double longitude) {
+    final lat = latitude.clamp(-_maxLat, _maxLat);
+    final lon = ((longitude + 180.0) % 360.0 + 360.0) % 360.0 - 180.0;
+    final x = (lon + 180.0) / 360.0;
+    final latRad = lat * math.pi / 180.0;
+    final y = (1.0 -
+            math.log(math.tan(latRad) + 1.0 / math.cos(latRad)) / math.pi) /
+        2.0;
+    return Offset(x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
+  }
+
+  /// Inverse Web Mercator projection from normalized `[0, 1] x [0, 1]` to WGS-84.
+  static ScriptingMapCoordinate normalizedToLatLon(double nx, double ny) {
+    final lon = nx.clamp(0.0, 1.0) * 360.0 - 180.0;
+    final n = math.pi - 2.0 * math.pi * ny.clamp(0.0, 1.0);
+    final latRad = math.atan(0.5 * (math.exp(n) - math.exp(-n)));
+    final lat = (latRad * 180.0 / math.pi).clamp(-_maxLat, _maxLat);
+    return ScriptingMapCoordinate(latitude: lat, longitude: lon);
+  }
+
+  /// Projects [coordinate] onto a local viewport of [size] centered at [center]
+  /// with Web Mercator zoom level [zoom] (`256 * 2^zoom` world pixels).
+  static Offset projectToCanvas(
+    ScriptingMapCoordinate coordinate, {
+    required ScriptingMapCoordinate center,
+    required double zoom,
+    required Size size,
+  }) {
+    final worldSize = 256.0 * math.pow(2.0, zoom.clamp(1.0, 20.0));
+    final cNorm = latLonToNormalized(center.latitude, center.longitude);
+    final pNorm = latLonToNormalized(coordinate.latitude, coordinate.longitude);
+    var dx = (pNorm.dx - cNorm.dx) * worldSize;
+    if (dx > worldSize / 2) dx -= worldSize;
+    if (dx < -worldSize / 2) dx += worldSize;
+    final dy = (pNorm.dy - cNorm.dy) * worldSize;
+    return Offset(size.width / 2 + dx, size.height / 2 + dy);
+  }
+
+  /// Converts a ground radius in meters at [latitude] and [zoom] to logical pixels.
+  static double metersToPixels(double meters, double latitude, double zoom) {
+    final latRad = latitude.clamp(-_maxLat, _maxLat) * math.pi / 180.0;
+    final worldPixels = 256.0 * math.pow(2.0, zoom.clamp(1.0, 20.0));
+    final metersPerPixel =
+        (2.0 * math.pi * _earthRadiusMeters * math.cos(latRad)) / worldPixels;
+    if (metersPerPixel <= 1e-6) return 0.0;
+    return (meters / metersPerPixel).clamp(1.0, 10000.0);
+  }
+
+  /// Estimates a Web Mercator zoom level from a coordinate region's deltas.
+  static double zoomFromRegion(
+    ScriptingMapRegion region,
+    Size viewportSize,
+  ) {
+    final lonDelta = region.longitudeDelta.abs().clamp(0.0002, 360.0);
+    final latDelta = region.latitudeDelta.abs().clamp(0.0002, 170.0);
+    final w = math.max(120.0, viewportSize.width);
+    final h = math.max(120.0, viewportSize.height);
+    final zLon = math.log((w / 256.0) * (360.0 / lonDelta)) / math.ln2;
+    final zLat = math.log((h / 256.0) * (170.0 / latDelta)) / math.ln2;
+    return math.min(zLon, zLat).clamp(2.0, 18.0);
+  }
+}
+
+/// MapKit-style region (`center`, `latitudeDelta`, `longitudeDelta`).
+@immutable
+class ScriptingMapRegion {
+  const ScriptingMapRegion({
+    required this.center,
+    this.latitudeDelta = 0.04,
+    this.longitudeDelta = 0.04,
+  });
+
+  final ScriptingMapCoordinate center;
+  final double latitudeDelta;
+  final double longitudeDelta;
+}
+
+/// MapKit-style camera position (`center`, `zoom`).
+@immutable
+class ScriptingMapCameraPosition {
+  const ScriptingMapCameraPosition({
+    required this.center,
+    this.zoom = 13.0,
+  });
+
+  final ScriptingMapCoordinate center;
+  final double zoom;
+}
+
+/// Interactive map marker (`<Marker>`).
+@immutable
+class ScriptingMapMarker {
+  const ScriptingMapMarker({
+    required this.id,
+    required this.coordinate,
+    required this.title,
+    this.subtitle,
+    this.icon = CupertinoIcons.location_solid,
+    this.color,
+    this.badge,
+  });
+
+  final String id;
+  final ScriptingMapCoordinate coordinate;
+  final String title;
+  final String? subtitle;
+  final IconData icon;
+  final Color? color;
+  final String? badge;
+}
+
+/// Custom child widget anchored at a geographic coordinate (`<Annotation>`).
+@immutable
+class ScriptingMapAnnotation {
+  const ScriptingMapAnnotation({
+    required this.id,
+    required this.coordinate,
+    required this.child,
+    this.title,
+  });
+
+  final String id;
+  final ScriptingMapCoordinate coordinate;
+  final Widget child;
+  final String? title;
+}
+
+/// Geographic polyline trajectory (`<MapPolyline>`).
+@immutable
+class ScriptingMapPolyline {
+  const ScriptingMapPolyline({
+    required this.points,
+    this.color,
+    this.strokeWidth = 3.2,
+    this.dashed = false,
+    this.label,
+  });
+
+  final List<ScriptingMapCoordinate> points;
+  final Color? color;
+  final double strokeWidth;
+  final bool dashed;
+  final String? label;
+}
+
+/// Geographic geofence circle (`<MapCircle>`).
+@immutable
+class ScriptingMapCircle {
+  const ScriptingMapCircle({
+    required this.center,
+    required this.radiusMeters,
+    this.fillColor,
+    this.strokeColor,
+    this.strokeWidth = 1.6,
+    this.label,
+  });
+
+  final ScriptingMapCoordinate center;
+  final double radiusMeters;
+  final Color? fillColor;
+  final Color? strokeColor;
+  final double strokeWidth;
+  final String? label;
+}
+
+/// Interactive pan/zoom MapKit-parity map (`<Map>`) with Web Mercator
+/// projection, vector grid fallback, optional HTTPS tile overlay, markers,
+/// custom annotations, polylines, geofence circles, and Liquid Glass HUD.
+class ScriptingMapView extends StatefulWidget {
+  const ScriptingMapView({
+    super.key,
+    this.region,
+    this.cameraPosition,
+    this.markers = const <ScriptingMapMarker>[],
+    this.annotations = const <ScriptingMapAnnotation>[],
+    this.polylines = const <ScriptingMapPolyline>[],
+    this.circles = const <ScriptingMapCircle>[],
+    this.height = 240.0,
+    this.cornerRadius = 18.0,
+    this.tileUrlTemplate,
+    this.showControls = true,
+    this.showCoordinatesBadge = true,
+    this.selectedMarkerId,
+    this.onSelectMarker,
+    this.onSelectAnnotation,
+    this.tier = GrassBagGlassTier.liquid,
+  });
+
+  final ScriptingMapRegion? region;
+  final ScriptingMapCameraPosition? cameraPosition;
+  final List<ScriptingMapMarker> markers;
+  final List<ScriptingMapAnnotation> annotations;
+  final List<ScriptingMapPolyline> polylines;
+  final List<ScriptingMapCircle> circles;
+  final double height;
+  final double cornerRadius;
+  final String? tileUrlTemplate;
+  final bool showControls;
+  final bool showCoordinatesBadge;
+  final String? selectedMarkerId;
+  final ValueChanged<ScriptingMapMarker?>? onSelectMarker;
+  final ValueChanged<ScriptingMapAnnotation?>? onSelectAnnotation;
+  final GrassBagGlassTier tier;
+
+  /// Validates an optional HTTPS tile URL template (`{z}`, `{x}`, `{y}`).
+  static bool isAllowedTileTemplate(String? template) {
+    if (template == null) return false;
+    final trimmed = template.trim();
+    if (trimmed.isEmpty) return false;
+    final uri = Uri.tryParse(
+      trimmed.replaceAll('{z}', '1').replaceAll('{x}', '1').replaceAll('{y}', '1'),
+    );
+    return uri != null && uri.scheme == 'https' && uri.host.isNotEmpty;
+  }
+
+  @override
+  State<ScriptingMapView> createState() => _ScriptingMapViewState();
+}
+
+class _ScriptingMapViewState extends State<ScriptingMapView> {
+  late final TransformationController _transformController;
+  late double _zoom;
+  late ScriptingMapCoordinate _center;
+  String? _selectedMarkerId;
+
+  @override
+  void initState() {
+    super.initState();
+    _transformController = TransformationController();
+    _selectedMarkerId = widget.selectedMarkerId;
+    _initCamera();
+  }
+
+  void _initCamera() {
+    if (widget.cameraPosition != null) {
+      _center = widget.cameraPosition!.center;
+      _zoom = widget.cameraPosition!.zoom.clamp(2.0, 18.0);
+    } else if (widget.region != null) {
+      _center = widget.region!.center;
+      _zoom = ScriptingMapCoordinate.zoomFromRegion(
+        widget.region!,
+        Size(360.0, widget.height),
+      );
+    } else if (widget.markers.isNotEmpty) {
+      var latSum = 0.0;
+      var lonSum = 0.0;
+      for (final m in widget.markers) {
+        latSum += m.coordinate.latitude;
+        lonSum += m.coordinate.longitude;
+      }
+      _center = ScriptingMapCoordinate(
+        latitude: latSum / widget.markers.length,
+        longitude: lonSum / widget.markers.length,
+      );
+      _zoom = 13.0;
+    } else {
+      _center = const ScriptingMapCoordinate(latitude: 37.3346, longitude: -122.0090);
+      _zoom = 13.0;
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant ScriptingMapView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.selectedMarkerId != oldWidget.selectedMarkerId) {
+      _selectedMarkerId = widget.selectedMarkerId;
+    }
+    if (widget.cameraPosition != oldWidget.cameraPosition ||
+        widget.region != oldWidget.region) {
+      _initCamera();
+    }
+  }
+
+  @override
+  void dispose() {
+    _transformController.dispose();
+    super.dispose();
+  }
+
+  void _adjustZoom(double delta) {
+    GrassBagHaptics.selection();
+    setState(() {
+      _zoom = (_zoom + delta).clamp(2.0, 18.0);
+      _transformController.value = Matrix4.identity();
+    });
+  }
+
+  void _resetCamera() {
+    GrassBagHaptics.selection();
+    setState(() {
+      _initCamera();
+      _transformController.value = Matrix4.identity();
+    });
+  }
+
+  void _selectMarker(ScriptingMapMarker marker) {
+    GrassBagHaptics.selection();
+    final next = _selectedMarkerId == marker.id ? null : marker.id;
+    setState(() => _selectedMarkerId = next);
+    widget.onSelectMarker?.call(next != null ? marker : null);
+  }
+
+  Widget _buildMapCapsuleButton({
+    required Key key,
+    required bool isDark,
+    required IconData icon,
+    required double iconSize,
+    required String semanticLabel,
+    required VoidCallback onTap,
+  }) {
+    final fg = isDark ? Colors.white.withValues(alpha: 0.92) : const Color(0xFF1C1C1E);
+    return Semantics(
+      button: true,
+      label: semanticLabel,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          key: key,
+          behavior: HitTestBehavior.opaque,
+          onTap: onTap,
+          child: SizedBox(
+            width: 38,
+            height: 36,
+            child: Center(
+              child: Icon(icon, size: iconSize, color: fg),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final style = GrassBagIos27Style.of(context);
+    final isDark = style.isDark;
+    final resolvedRadius = style.scaleRadius(widget.cornerRadius);
+    final selectedMarker = widget.markers
+        .where((m) => m.id == _selectedMarkerId)
+        .firstOrNull;
+    final useTileUrl = ScriptingMapView.isAllowedTileTemplate(widget.tileUrlTemplate);
+
+    final controlDividerColor = isDark
+        ? Colors.white.withValues(alpha: 0.14)
+        : Colors.black.withValues(alpha: 0.10);
+
+    return ClipRSuperellipse(
+      borderRadius: BorderRadius.circular(resolvedRadius),
+      child: Container(
+        key: const ValueKey('scripting-map-view'),
+        height: widget.height,
+        decoration: ShapeDecoration(
+          color: isDark ? const Color(0xFF1C1F26) : const Color(0xFFF4F3EE),
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(resolvedRadius),
+            side: BorderSide(
+              color: isDark
+                  ? Colors.white.withValues(alpha: 0.10)
+                  : Colors.black.withValues(alpha: 0.08),
+              width: 0.5,
+            ),
+          ),
+        ),
+        child: LayoutBuilder(
+          builder: (_, box) {
+            final viewport = Size(
+              box.maxWidth.isFinite && box.maxWidth > 0 ? box.maxWidth : 360.0,
+              box.maxHeight.isFinite && box.maxHeight > 0 ? box.maxHeight : widget.height,
+            );
+
+            return Stack(
+              children: [
+                Positioned.fill(
+                  child: InteractiveViewer(
+                    key: const ValueKey('scripting-map-interactive-viewer'),
+                    transformationController: _transformController,
+                    minScale: 0.65,
+                    maxScale: 4.0,
+                    boundaryMargin: const EdgeInsets.all(80),
+                    child: SizedBox(
+                      width: viewport.width,
+                      height: viewport.height,
+                      child: Stack(
+                        clipBehavior: Clip.none,
+                        children: [
+                          if (useTileUrl)
+                            Positioned.fill(
+                              child: _ScriptingMapTileBackdrop(
+                                template: widget.tileUrlTemplate!,
+                                center: _center,
+                                zoom: _zoom.round().clamp(2, 18),
+                              ),
+                            ),
+                          Positioned.fill(
+                            child: CustomPaint(
+                              painter: _ScriptingVectorMapPainter(
+                                center: _center,
+                                zoom: _zoom,
+                                isDark: isDark,
+                                accent: const Color(0xFF007AFF),
+                                polylines: widget.polylines,
+                                circles: widget.circles,
+                                mutedBackground: useTileUrl,
+                              ),
+                            ),
+                          ),
+                          for (final ann in widget.annotations)
+                            _buildPositionedAnnotation(ann, viewport),
+                          for (final marker in widget.markers)
+                            _buildPositionedMarker(
+                              marker,
+                              viewport,
+                              style,
+                              isDark: isDark,
+                              selected: marker.id == _selectedMarkerId,
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                // Top-left Apple Maps frosted coordinate capsule
+                if (widget.showCoordinatesBadge)
+                  Positioned(
+                    top: 10,
+                    left: 10,
+                    child: IgnorePointer(
+                      child: _AppleMapFrostedGlass(
+                        key: const ValueKey('scripting-map-hud-badge'),
+                        isDark: isDark,
+                        borderRadius: 999,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 5,
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              CupertinoIcons.location_fill,
+                              size: 11.5,
+                              color: Color(0xFF007AFF),
+                            ),
+                            const SizedBox(width: 5),
+                            Text(
+                              '${_center.latitude.toStringAsFixed(3)}, ${_center.longitude.toStringAsFixed(3)} · Z${_zoom.toStringAsFixed(1)}',
+                              style: style.textStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w600,
+                                letterSpacing: -0.1,
+                                fontFeatures: const [FontFeature.tabularFigures()],
+                                color: isDark
+                                    ? Colors.white.withValues(alpha: 0.92)
+                                    : const Color(0xFF1C1C1E),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                // Top-right Apple Maps classic unified frosted vertical control pill
+                if (widget.showControls)
+                  Positioned(
+                    top: 10,
+                    right: 10,
+                    child: _AppleMapFrostedGlass(
+                      isDark: isDark,
+                      borderRadius: 12,
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          _buildMapCapsuleButton(
+                            key: const ValueKey('scripting-map-zoom-in'),
+                            isDark: isDark,
+                            icon: CupertinoIcons.plus,
+                            iconSize: 15,
+                            semanticLabel: '放大地图',
+                            onTap: () => _adjustZoom(1.0),
+                          ),
+                          Container(
+                            width: 24,
+                            height: 0.5,
+                            color: controlDividerColor,
+                          ),
+                          _buildMapCapsuleButton(
+                            key: const ValueKey('scripting-map-zoom-out'),
+                            isDark: isDark,
+                            icon: CupertinoIcons.minus,
+                            iconSize: 15,
+                            semanticLabel: '缩小地图',
+                            onTap: () => _adjustZoom(-1.0),
+                          ),
+                          Container(
+                            width: 24,
+                            height: 0.5,
+                            color: controlDividerColor,
+                          ),
+                          _buildMapCapsuleButton(
+                            key: const ValueKey('scripting-map-reset'),
+                            isDark: isDark,
+                            icon: CupertinoIcons.location_north_fill,
+                            iconSize: 13.5,
+                            semanticLabel: '重置视角',
+                            onTap: _resetCamera,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                // Bottom floating Apple Maps frosted place card
+                if (selectedMarker != null)
+                  Positioned(
+                    left: 10,
+                    right: 10,
+                    bottom: 10,
+                    child: _AppleMapFrostedGlass(
+                      key: const ValueKey('scripting-map-callout'),
+                      isDark: isDark,
+                      borderRadius: 16,
+                      padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+                      child: Row(
+                        children: [
+                          Container(
+                            width: 32,
+                            height: 32,
+                            decoration: BoxDecoration(
+                              color: (selectedMarker.color ?? const Color(0xFF007AFF))
+                                  .withValues(alpha: isDark ? 0.24 : 0.14),
+                              shape: BoxShape.circle,
+                            ),
+                            child: Icon(
+                              selectedMarker.icon,
+                              size: 16,
+                              color: selectedMarker.color ?? const Color(0xFF007AFF),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  selectedMarker.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: style.textStyle(
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w600,
+                                    letterSpacing: -0.2,
+                                    color: isDark
+                                        ? Colors.white
+                                        : const Color(0xFF1C1C1E),
+                                  ),
+                                ),
+                                const SizedBox(height: 1),
+                                if (selectedMarker.subtitle != null &&
+                                    selectedMarker.subtitle!.isNotEmpty)
+                                  Text(
+                                    selectedMarker.subtitle!,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: style.textStyle(
+                                      fontSize: 11.5,
+                                      letterSpacing: -0.1,
+                                      color: isDark
+                                          ? const Color(0xFFAEAEB2)
+                                          : const Color(0xFF6E6E73),
+                                    ),
+                                  )
+                                else
+                                  Text(
+                                    '${selectedMarker.coordinate.latitude.toStringAsFixed(4)}, ${selectedMarker.coordinate.longitude.toStringAsFixed(4)}',
+                                    style: style.textStyle(
+                                      fontSize: 11,
+                                      fontFeatures: const [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                      color: isDark
+                                          ? const Color(0xFF98989D)
+                                          : const Color(0xFF6E6E73),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          MouseRegion(
+                            cursor: SystemMouseCursors.click,
+                            child: GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: () {
+                                setState(() => _selectedMarkerId = null);
+                                widget.onSelectMarker?.call(null);
+                              },
+                              child: Container(
+                                width: 24,
+                                height: 24,
+                                decoration: BoxDecoration(
+                                  color: isDark
+                                      ? Colors.white.withValues(alpha: 0.14)
+                                      : Colors.black.withValues(alpha: 0.07),
+                                  shape: BoxShape.circle,
+                                ),
+                                child: Icon(
+                                  CupertinoIcons.xmark,
+                                  size: 12,
+                                  color: isDark
+                                      ? Colors.white.withValues(alpha: 0.78)
+                                      : const Color(0xFF6E6E73),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPositionedAnnotation(ScriptingMapAnnotation ann, Size viewport) {
+    final pos = ScriptingMapCoordinate.projectToCanvas(
+      ann.coordinate,
+      center: _center,
+      zoom: _zoom,
+      size: viewport,
+    );
+    return Positioned(
+      left: pos.dx - 16,
+      top: pos.dy - 14,
+      child: GestureDetector(
+        key: ValueKey('scripting-map-annotation-${ann.id}'),
+        onTap: () {
+          GrassBagHaptics.selection();
+          widget.onSelectAnnotation?.call(ann);
+        },
+        child: ann.child,
+      ),
+    );
+  }
+
+  Widget _buildPositionedMarker(
+    ScriptingMapMarker marker,
+    Size viewport,
+    GrassBagIos27Style style, {
+    required bool isDark,
+    required bool selected,
+  }) {
+    final pos = ScriptingMapCoordinate.projectToCanvas(
+      marker.coordinate,
+      center: _center,
+      zoom: _zoom,
+      size: viewport,
+    );
+    final tint = marker.color ?? const Color(0xFF007AFF);
+    final pinW = selected ? 34.0 : 28.0;
+    final pinH = selected ? 42.0 : 35.0;
+    return Positioned(
+      left: pos.dx - 54,
+      top: pos.dy - pinH,
+      width: 108,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          key: ValueKey('scripting-map-marker-${marker.id}'),
+          behavior: HitTestBehavior.opaque,
+          onTap: () => _selectMarker(marker),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              AnimatedScale(
+                scale: selected ? 1.06 : 1.0,
+                duration: const Duration(milliseconds: 160),
+                curve: Curves.easeOutBack,
+                child: SizedBox(
+                  width: pinW,
+                  height: pinH,
+                  child: Stack(
+                    alignment: Alignment.topCenter,
+                    children: [
+                      CustomPaint(
+                        size: Size(pinW, pinH),
+                        painter: _AppleMapsPinPainter(color: tint),
+                      ),
+                      Padding(
+                        padding: EdgeInsets.only(top: pinW * 0.21),
+                        child: Icon(
+                          marker.icon,
+                          size: pinW * 0.45,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 1),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                decoration: BoxDecoration(
+                  color: isDark
+                      ? const Color(0xD61C1C1E)
+                      : const Color(0xE8FFFFFF),
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(
+                    color: isDark
+                        ? Colors.white.withValues(alpha: 0.14)
+                        : Colors.black.withValues(alpha: 0.06),
+                    width: 0.5,
+                  ),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: isDark ? 0.35 : 0.10),
+                      blurRadius: 6,
+                      offset: const Offset(0, 1.5),
+                    ),
+                  ],
+                ),
+                child: Text(
+                  marker.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: style.textStyle(
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: -0.1,
+                    color: isDark ? Colors.white : const Color(0xFF1C1C1E),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Authentic Apple Maps frosted glass chrome for floating map controls & cards.
+class _AppleMapFrostedGlass extends StatelessWidget {
+  const _AppleMapFrostedGlass({
+    super.key,
+    required this.isDark,
+    required this.borderRadius,
+    required this.child,
+    this.padding,
+  });
+
+  final bool isDark;
+  final double borderRadius;
+  final Widget child;
+  final EdgeInsetsGeometry? padding;
+
+  @override
+  Widget build(BuildContext context) {
+    final shape = borderRadius >= 900
+        ? StadiumBorder(
+            side: BorderSide(
+              color: isDark
+                  ? Colors.white.withValues(alpha: 0.16)
+                  : Colors.white.withValues(alpha: 0.72),
+              width: 0.5,
+            ),
+          )
+        : RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(borderRadius),
+            side: BorderSide(
+              color: isDark
+                  ? Colors.white.withValues(alpha: 0.16)
+                  : Colors.black.withValues(alpha: 0.07),
+              width: 0.5,
+            ),
+          );
+
+    final inner = Container(
+      padding: padding,
+      decoration: ShapeDecoration(
+        color: isDark
+            ? const Color(0xC22C2C2E)
+            : const Color(0xD8FFFFFF),
+        shape: shape,
+      ),
+      child: child,
+    );
+
+    final clipped = borderRadius >= 900
+        ? ClipRRect(
+            borderRadius: BorderRadius.circular(999),
+            child: BackdropFilter(
+              filter: ui.ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+              child: inner,
+            ),
+          )
+        : ClipRSuperellipse(
+            borderRadius: BorderRadius.circular(borderRadius),
+            child: BackdropFilter(
+              filter: ui.ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+              child: inner,
+            ),
+          );
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(borderRadius >= 900 ? 999 : borderRadius),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: isDark ? 0.36 : 0.10),
+            blurRadius: 14,
+            offset: const Offset(0, 4),
+          ),
+          BoxShadow(
+            color: Colors.black.withValues(alpha: isDark ? 0.18 : 0.04),
+            blurRadius: 3,
+            offset: const Offset(0, 1),
+          ),
+        ],
+      ),
+      child: clipped,
+    );
+  }
+}
+
+/// Classic Apple Maps teardrop balloon pin painter with white border & drop shadow.
+class _AppleMapsPinPainter extends CustomPainter {
+  const _AppleMapsPinPainter({required this.color});
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final h = size.height;
+    final r = w * 0.44;
+    final cx = w / 2;
+    final cy = r + 1.0;
+
+    // Subtle ground contact shadow
+    canvas.drawOval(
+      Rect.fromCenter(center: Offset(cx, h - 1.5), width: w * 0.36, height: 4.5),
+      Paint()
+        ..color = Colors.black.withValues(alpha: 0.24)
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 2.5),
+    );
+
+    final path = Path()
+      ..moveTo(cx, h - 2.0)
+      ..cubicTo(
+        cx - w * 0.18,
+        cy + r * 1.15,
+        cx - r,
+        cy + r * 0.62,
+        cx - r,
+        cy,
+      )
+      ..arcToPoint(
+        Offset(cx + r, cy),
+        radius: Radius.circular(r),
+        clockwise: true,
+      )
+      ..cubicTo(
+        cx + r,
+        cy + r * 0.62,
+        cx + w * 0.18,
+        cy + r * 1.15,
+        cx,
+        h - 2.0,
+      )
+      ..close();
+
+    // Soft cast shadow behind pin
+    canvas.drawPath(
+      path.shift(const Offset(0, 1.5)),
+      Paint()
+        ..color = Colors.black.withValues(alpha: 0.20)
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 3.0),
+    );
+
+    // Gradient body
+    canvas.drawPath(
+      path,
+      Paint()
+        ..isAntiAlias = true
+        ..shader = LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [
+            Color.lerp(color, Colors.white, 0.18)!,
+            color,
+          ],
+        ).createShader(Rect.fromLTWH(0, 0, w, h)),
+    );
+
+    // Crisp white outer rim
+    canvas.drawPath(
+      path,
+      Paint()
+        ..isAntiAlias = true
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.0
+        ..color = Colors.white,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _AppleMapsPinPainter old) => old.color != color;
+}
+
+class _ScriptingMapTileBackdrop extends StatelessWidget {
+  const _ScriptingMapTileBackdrop({
+    required this.template,
+    required this.center,
+    required this.zoom,
+  });
+
+  final String template;
+  final ScriptingMapCoordinate center;
+  final int zoom;
+
+  @override
+  Widget build(BuildContext context) {
+    final norm = ScriptingMapCoordinate.latLonToNormalized(
+      center.latitude,
+      center.longitude,
+    );
+    final n = 1 << zoom;
+    final tileX = (norm.dx * n).floor().clamp(0, n - 1);
+    final tileY = (norm.dy * n).floor().clamp(0, n - 1);
+    final url = template
+        .replaceAll('{z}', '$zoom')
+        .replaceAll('{x}', '$tileX')
+        .replaceAll('{y}', '$tileY');
+    return Image.network(
+      url,
+      fit: BoxFit.cover,
+      errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+    );
+  }
+}
+
+class _ScriptingVectorMapPainter extends CustomPainter {
+  const _ScriptingVectorMapPainter({
+    required this.center,
+    required this.zoom,
+    required this.isDark,
+    required this.accent,
+    required this.polylines,
+    required this.circles,
+    required this.mutedBackground,
+  });
+
+  final ScriptingMapCoordinate center;
+  final double zoom;
+  final bool isDark;
+  final Color accent;
+  final List<ScriptingMapPolyline> polylines;
+  final List<ScriptingMapCircle> circles;
+  final bool mutedBackground;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final h = size.height;
+
+    if (!mutedBackground) {
+      // 1. Authentic Apple Maps base landmass palette
+      final landColor =
+          isDark ? const Color(0xFF1C1F26) : const Color(0xFFF4F3EE);
+      canvas.drawRect(Offset.zero & size, Paint()..color = landColor);
+
+      // 2. Parks & green spaces (Apple Maps soft botanical greens)
+      final parkPaint = Paint()
+        ..isAntiAlias = true
+        ..color = isDark ? const Color(0xFF1C2E24) : const Color(0xFFD8EED5);
+      final parkDeepPaint = Paint()
+        ..isAntiAlias = true
+        ..color = isDark ? const Color(0xFF21382B) : const Color(0xFFC8E6C4);
+
+      // Left-bottom campus botanical park
+      final parkA = Path()
+        ..moveTo(w * -0.02, h * 0.56)
+        ..quadraticBezierTo(w * 0.14, h * 0.49, w * 0.25, h * 0.58)
+        ..quadraticBezierTo(w * 0.34, h * 0.66, w * 0.31, h * 0.88)
+        ..lineTo(w * 0.32, h * 1.04)
+        ..lineTo(w * -0.02, h * 1.04)
+        ..close();
+      canvas.drawPath(parkA, parkPaint);
+
+      // Subtle central campus meadow circle (Apple Park inspired)
+      canvas.drawCircle(
+        Offset(w * 0.50, h * 0.50),
+        math.min(w, h) * 0.34,
+        parkPaint,
+      );
+      canvas.drawCircle(
+        Offset(w * 0.50, h * 0.50),
+        math.min(w, h) * 0.22,
+        parkDeepPaint,
+      );
+
+      // Subtle top-left neighborhood green strip
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH(w * 0.12, h * 0.06, w * 0.18, h * 0.19),
+          const Radius.circular(14),
+        ),
+        parkPaint,
+      );
+
+      // 3. Soft organic water body (lake/creek in upper-right quadrant)
+      final waterPath = Path()
+        ..moveTo(w * 0.72, h * -0.04)
+        ..cubicTo(w * 0.66, h * 0.14, w * 0.74, h * 0.28, w * 0.84, h * 0.34)
+        ..cubicTo(w * 0.92, h * 0.39, w * 0.98, h * 0.38, w * 1.04, h * 0.42)
+        ..lineTo(w * 1.04, h * -0.04)
+        ..close();
+      canvas.drawPath(
+        waterPath,
+        Paint()
+          ..isAntiAlias = true
+          ..color = isDark ? const Color(0xFF152538) : const Color(0xFFB6DCF7),
+      );
+      canvas.drawPath(
+        waterPath,
+        Paint()
+          ..isAntiAlias = true
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.0
+          ..color = isDark ? const Color(0xFF1E344D) : const Color(0xFF9AC9EB),
+      );
+
+      // 4. Subtle Apple Maps 2D building footprints
+      final bldgFill = Paint()
+        ..isAntiAlias = true
+        ..color = isDark ? const Color(0xFF242934) : const Color(0xFFEAE8E0);
+      final bldgStroke = Paint()
+        ..isAntiAlias = true
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 0.6
+        ..color = isDark ? const Color(0xFF2E3442) : const Color(0xFFDFDCD2);
+
+      final footprints = <Rect>[
+        Rect.fromLTWH(w * 0.05, h * 0.28, w * 0.09, h * 0.10),
+        Rect.fromLTWH(w * 0.17, h * 0.30, w * 0.07, h * 0.08),
+        Rect.fromLTWH(w * 0.06, h * 0.42, w * 0.06, h * 0.06),
+        Rect.fromLTWH(w * 0.34, h * 0.08, w * 0.08, h * 0.09),
+        Rect.fromLTWH(w * 0.45, h * 0.06, w * 0.10, h * 0.08),
+        Rect.fromLTWH(w * 0.60, h * 0.14, w * 0.06, h * 0.11),
+        Rect.fromLTWH(w * 0.74, h * 0.48, w * 0.09, h * 0.11),
+        Rect.fromLTWH(w * 0.86, h * 0.50, w * 0.08, h * 0.10),
+        Rect.fromLTWH(w * 0.76, h * 0.64, w * 0.07, h * 0.09),
+        Rect.fromLTWH(w * 0.86, h * 0.66, w * 0.10, h * 0.08),
+        Rect.fromLTWH(w * 0.37, h * 0.74, w * 0.09, h * 0.09),
+        Rect.fromLTWH(w * 0.58, h * 0.72, w * 0.08, h * 0.11),
+        Rect.fromLTWH(w * 0.69, h * 0.78, w * 0.06, h * 0.09),
+      ];
+      for (final r in footprints) {
+        final rr = RRect.fromRectAndRadius(r, const Radius.circular(2.5));
+        canvas.drawRRect(rr, bldgFill);
+        canvas.drawRRect(rr, bldgStroke);
+      }
+
+      // Faint iconic ring structure footprint in campus center
+      final ringCenter = Offset(w * 0.50, h * 0.50);
+      final ringR = math.min(w, h) * 0.255;
+      canvas.drawCircle(
+        ringCenter,
+        ringR,
+        Paint()
+          ..isAntiAlias = true
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 7.0
+          ..color = isDark
+              ? const Color(0xFF2B3440).withValues(alpha: 0.78)
+              : Colors.white.withValues(alpha: 0.72),
+      );
+      canvas.drawCircle(
+        ringCenter,
+        ringR,
+        Paint()
+          ..isAntiAlias = true
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 0.8
+          ..color = isDark ? const Color(0xFF3A4454) : const Color(0xFFDAD7CC),
+      );
+
+      // 5. Layered street network (casing + fill)
+      final minorRoadColor =
+          isDark ? const Color(0xFF2B303B) : const Color(0xFFFFFFFF);
+      final minorCasingColor =
+          isDark ? const Color(0xFF222630) : const Color(0xFFE4E1D7);
+      final arterialColor =
+          isDark ? const Color(0xFF363D4B) : const Color(0xFFFFFFFF);
+      final arterialCasingColor =
+          isDark ? const Color(0xFF252A34) : const Color(0xFFD8D4C9);
+      final highwayColor =
+          isDark ? const Color(0xFF4F4329) : const Color(0xFFFBE3A3);
+      final highwayCasingColor =
+          isDark ? const Color(0xFF38301E) : const Color(0xFFE6C574);
+
+      void drawRoad(Path p, double width, Color fill, Color casing) {
+        canvas.drawPath(
+          p,
+          Paint()
+            ..isAntiAlias = true
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = width + 1.8
+            ..strokeCap = StrokeCap.round
+            ..strokeJoin = StrokeJoin.round
+            ..color = casing,
+        );
+        canvas.drawPath(
+          p,
+          Paint()
+            ..isAntiAlias = true
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = width
+            ..strokeCap = StrokeCap.round
+            ..strokeJoin = StrokeJoin.round
+            ..color = fill,
+        );
+      }
+
+      // Minor neighborhood streets
+      final minor1 = Path()
+        ..moveTo(0, h * 0.24)
+        ..lineTo(w * 0.72, h * 0.24);
+      final minor2 = Path()
+        ..moveTo(w * 0.14, 0)
+        ..lineTo(w * 0.16, h * 0.56);
+      final minor3 = Path()
+        ..moveTo(w * 0.84, h * 0.36)
+        ..lineTo(w * 0.82, h);
+      final minor4 = Path()
+        ..moveTo(w * 0.68, h * 0.62)
+        ..lineTo(w, h * 0.64);
+      final minor5 = Path()
+        ..moveTo(w * 0.30, 0)
+        ..lineTo(w * 0.31, h * 0.25);
+      final minor6 = Path()
+        ..moveTo(w * 0.56, 0)
+        ..lineTo(w * 0.58, h * 0.24);
+
+      for (final m in [minor1, minor2, minor3, minor4, minor5, minor6]) {
+        drawRoad(m, 2.6, minorRoadColor, minorCasingColor);
+      }
+
+      // Arterial roads
+      final artH = Path()
+        ..moveTo(0, h * 0.42)
+        ..quadraticBezierTo(w * 0.22, h * 0.40, w * 0.46, h * 0.38)
+        ..quadraticBezierTo(w * 0.72, h * 0.36, w, h * 0.44);
+      final artV = Path()
+        ..moveTo(w * 0.64, 0)
+        ..quadraticBezierTo(w * 0.66, h * 0.44, w * 0.72, h);
+      drawRoad(artH, 4.8, arterialColor, arterialCasingColor);
+      drawRoad(artV, 4.6, arterialColor, arterialCasingColor);
+
+      // Major boulevard / highway (Apple Maps warm amber)
+      final hwy = Path()
+        ..moveTo(0, h * 0.70)
+        ..cubicTo(w * 0.26, h * 0.68, w * 0.48, h * 0.74, w * 0.74, h * 0.60)
+        ..quadraticBezierTo(w * 0.88, h * 0.52, w, h * 0.48);
+      drawRoad(hwy, 5.8, highwayColor, highwayCasingColor);
+
+      // Secondary diagonal road
+      final artD = Path()
+        ..moveTo(w * 0.34, 0)
+        ..quadraticBezierTo(w * 0.38, h * 0.45, w * 0.34, h);
+      drawRoad(artD, 4.0, arterialColor, arterialCasingColor);
+    }
+
+    // 6. Render MapCircles (soft translucent geofence)
+    for (final circle in circles) {
+      final centerPt = ScriptingMapCoordinate.projectToCanvas(
+        circle.center,
+        center: center,
+        zoom: zoom,
+        size: size,
+      );
+      final radiusPx = ScriptingMapCoordinate.metersToPixels(
+        circle.radiusMeters,
+        circle.center.latitude,
+        zoom,
+      );
+      final base = circle.strokeColor ?? accent;
+      canvas.drawCircle(
+        centerPt,
+        radiusPx,
+        Paint()
+          ..isAntiAlias = true
+          ..color = circle.fillColor ?? base.withValues(alpha: isDark ? 0.14 : 0.10)
+          ..style = PaintingStyle.fill,
+      );
+      canvas.drawCircle(
+        centerPt,
+        radiusPx,
+        Paint()
+          ..isAntiAlias = true
+          ..color = base.withValues(alpha: isDark ? 0.58 : 0.52)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = math.min(1.4, circle.strokeWidth),
+      );
+    }
+
+    // 7. Render MapPolylines (anti-aliased route with crisp contrasting casing)
+    for (final line in polylines) {
+      if (line.points.length < 2) continue;
+      final pts = [
+        for (final p in line.points)
+          ScriptingMapCoordinate.projectToCanvas(
+            p,
+            center: center,
+            zoom: zoom,
+            size: size,
+          ),
+      ];
+      final path = Path()..moveTo(pts.first.dx, pts.first.dy);
+      for (var i = 1; i < pts.length; i++) {
+        path.lineTo(pts[i].dx, pts[i].dy);
+      }
+      final lineColor = line.color ?? accent;
+      final casingColor = isDark
+          ? const Color(0xC00B0E14)
+          : const Color(0xEBFFFFFF);
+
+      // Clean outer route casing so path never looks pasted raw over roads
+      canvas.drawPath(
+        path,
+        Paint()
+          ..isAntiAlias = true
+          ..color = casingColor
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = line.strokeWidth + 3.2
+          ..strokeCap = StrokeCap.round
+          ..strokeJoin = StrokeJoin.round,
+      );
+      if (line.dashed) {
+        final dashed = Path();
+        for (final metric in path.computeMetrics()) {
+          for (double d = 0; d < metric.length; d += 11) {
+            dashed.addPath(
+              metric.extractPath(d, math.min(metric.length, d + 6.5)),
+              Offset.zero,
+            );
+          }
+        }
+        canvas.drawPath(
+          dashed,
+          Paint()
+            ..isAntiAlias = true
+            ..color = lineColor
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = line.strokeWidth
+            ..strokeCap = StrokeCap.round,
+        );
+      } else {
+        canvas.drawPath(
+          path,
+          Paint()
+            ..isAntiAlias = true
+            ..color = lineColor
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = line.strokeWidth
+            ..strokeCap = StrokeCap.round
+            ..strokeJoin = StrokeJoin.round,
+        );
+      }
+      // Subtle crisp endpoint nodes
+      for (final endPt in [pts.first, pts.last]) {
+        canvas.drawCircle(
+          endPt,
+          5.0,
+          Paint()
+            ..isAntiAlias = true
+            ..color = isDark ? const Color(0xFF1C1F26) : Colors.white,
+        );
+        canvas.drawCircle(
+          endPt,
+          3.2,
+          Paint()
+            ..isAntiAlias = true
+            ..color = lineColor,
+        );
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _ScriptingVectorMapPainter old) =>
+      old.center != center ||
+      old.zoom != zoom ||
+      old.isDark != isDark ||
+      old.polylines != polylines ||
+      old.circles != circles ||
+      old.mutedBackground != mutedBackground;
+}
+
+// =============================================================================
+// 10. <VideoPlayer> / <AVPlayerView> — Interactive Playback Controller Shell
+// =============================================================================
+
+/// Playback lifecycle state for [ScriptingVideoPlayerView].
+enum ScriptingVideoPlayerState { idle, loading, playing, paused, ended, error }
+
+/// Interactive Apple AVPlayerView-parity video player controller shell
+/// (`<VideoPlayer>` / `<AVPlayerView>`).
+///
+/// Features 16:9 or custom aspect ratio canvas, poster cover image, play/pause,
+/// interactive `Slider` scrubber with tabular timecodes, mute/volume toggle,
+/// playback rate cycling (`0.5x` / `1x` / `1.5x` / `2x`), loop toggle,
+/// fullscreen toggle, URL scheme guard, and full event callbacks.
+class ScriptingVideoPlayerView extends StatefulWidget {
+  const ScriptingVideoPlayerView({
+    super.key,
+    this.url,
+    this.title,
+    this.subtitle,
+    this.posterUrl,
+    this.posterBuilder,
+    this.aspectRatio = 16 / 9,
+    this.duration = const Duration(seconds: 120),
+    this.initialPosition = Duration.zero,
+    this.autoPlay = false,
+    this.loop = false,
+    this.initialMuted = false,
+    this.initialVolume = 1.0,
+    this.initialPlaybackRate = 1.0,
+    this.showControls = true,
+    this.cornerRadius = 18.0,
+    this.onPlay,
+    this.onPause,
+    this.onEnded,
+    this.onTimeUpdate,
+    this.onError,
+    this.onFullscreenToggle,
+    this.onOpenExternal,
+    this.tier = GrassBagGlassTier.liquid,
+  });
+
+  final String? url;
+  final String? title;
+  final String? subtitle;
+  final String? posterUrl;
+  final WidgetBuilder? posterBuilder;
+  final double aspectRatio;
+  final Duration duration;
+  final Duration initialPosition;
+  final bool autoPlay;
+  final bool loop;
+  final bool initialMuted;
+  final double initialVolume;
+  final double initialPlaybackRate;
+  final bool showControls;
+  final double cornerRadius;
+  final VoidCallback? onPlay;
+  final VoidCallback? onPause;
+  final VoidCallback? onEnded;
+  final void Function(Duration position, Duration duration)? onTimeUpdate;
+  final ValueChanged<String>? onError;
+  final ValueChanged<bool>? onFullscreenToggle;
+  final ValueChanged<String>? onOpenExternal;
+  final GrassBagGlassTier tier;
+
+  static const List<double> supportedRates = <double>[0.5, 1.0, 1.5, 2.0];
+
+  /// Validates that non-empty video URLs use `http` or `https`.
+  static bool isValidVideoUrl(String? rawUrl) {
+    if (rawUrl == null || rawUrl.trim().isEmpty) return true;
+    final uri = Uri.tryParse(rawUrl.trim());
+    return uri != null &&
+        (uri.scheme == 'http' || uri.scheme == 'https') &&
+        uri.host.isNotEmpty;
+  }
+
+  /// Formats a duration as `MM:SS` or `HH:MM:SS`.
+  static String formatDuration(Duration d) {
+    final totalSecs = d.inSeconds.clamp(0, 359999);
+    final hrs = totalSecs ~/ 3600;
+    final mins = (totalSecs % 3600) ~/ 60;
+    final secs = totalSecs % 60;
+    final mm = mins.toString().padLeft(2, '0');
+    final ss = secs.toString().padLeft(2, '0');
+    return hrs > 0 ? '$hrs:$mm:$ss' : '$mm:$ss';
+  }
+
+  @override
+  State<ScriptingVideoPlayerView> createState() =>
+      _ScriptingVideoPlayerViewState();
+}
+
+class _ScriptingVideoPlayerViewState extends State<ScriptingVideoPlayerView> {
+  static const Duration _tickInterval = Duration(milliseconds: 250);
+
+  late ScriptingVideoPlayerState _state;
+  late Duration _position;
+  late bool _muted;
+  late double _volume;
+  late double _playbackRate;
+  late bool _loop;
+  bool _isFullscreen = false;
+  String? _errorMessage;
+  Timer? _timer;
+
+  Duration get _safeDuration =>
+      widget.duration > Duration.zero ? widget.duration : const Duration(seconds: 1);
+
+  @override
+  void initState() {
+    super.initState();
+    _muted = widget.initialMuted;
+    _volume = widget.initialVolume.clamp(0.0, 1.0);
+    _playbackRate = _nearestSupportedRate(widget.initialPlaybackRate);
+    _loop = widget.loop;
+    _position = _clampPosition(widget.initialPosition);
+
+    if (!ScriptingVideoPlayerView.isValidVideoUrl(widget.url)) {
+      _state = ScriptingVideoPlayerState.error;
+      _errorMessage = '不支持的视频协议（仅允许 http/https）';
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) widget.onError?.call(_errorMessage!);
+      });
+    } else if (widget.autoPlay) {
+      _state = ScriptingVideoPlayerState.playing;
+      _startTimer();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) widget.onPlay?.call();
+      });
+    } else {
+      _state = ScriptingVideoPlayerState.idle;
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant ScriptingVideoPlayerView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.loop != oldWidget.loop) {
+      _loop = widget.loop;
+    }
+    if (widget.url != oldWidget.url) {
+      if (!ScriptingVideoPlayerView.isValidVideoUrl(widget.url)) {
+        _stopTimer();
+        _state = ScriptingVideoPlayerState.error;
+        _errorMessage = '不支持的视频协议（仅允许 http/https）';
+        widget.onError?.call(_errorMessage!);
+      } else if (_state == ScriptingVideoPlayerState.error) {
+        _errorMessage = null;
+        _state = ScriptingVideoPlayerState.idle;
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _stopTimer();
+    super.dispose();
+  }
+
+  double _nearestSupportedRate(double r) {
+    var best = 1.0;
+    var bestDiff = double.infinity;
+    for (final candidate in ScriptingVideoPlayerView.supportedRates) {
+      final diff = (candidate - r).abs();
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        best = candidate;
+      }
+    }
+    return best;
+  }
+
+  Duration _clampPosition(Duration pos) {
+    if (pos < Duration.zero) return Duration.zero;
+    if (pos > _safeDuration) return _safeDuration;
+    return pos;
+  }
+
+  void _startTimer() {
+    _stopTimer();
+    _timer = Timer.periodic(_tickInterval, (_) {
+      if (!mounted || _state != ScriptingVideoPlayerState.playing) return;
+      final stepMs = (_tickInterval.inMilliseconds * _playbackRate).round();
+      final next = _position + Duration(milliseconds: stepMs);
+      if (next >= _safeDuration) {
+        if (_loop) {
+          setState(() => _position = Duration.zero);
+          widget.onTimeUpdate?.call(_position, _safeDuration);
+        } else {
+          _stopTimer();
+          setState(() {
+            _position = _safeDuration;
+            _state = ScriptingVideoPlayerState.ended;
+          });
+          widget.onTimeUpdate?.call(_position, _safeDuration);
+          widget.onEnded?.call();
+        }
+      } else {
+        setState(() => _position = next);
+        widget.onTimeUpdate?.call(_position, _safeDuration);
+      }
+    });
+  }
+
+  void _stopTimer() {
+    _timer?.cancel();
+    _timer = null;
+  }
+
+  void _togglePlayPause() {
+    if (_state == ScriptingVideoPlayerState.error) return;
+    GrassBagHaptics.selection();
+    if (_state == ScriptingVideoPlayerState.playing) {
+      _stopTimer();
+      setState(() => _state = ScriptingVideoPlayerState.paused);
+      widget.onPause?.call();
+    } else {
+      if (_state == ScriptingVideoPlayerState.ended ||
+          _position >= _safeDuration) {
+        _position = Duration.zero;
+      }
+      setState(() => _state = ScriptingVideoPlayerState.playing);
+      _startTimer();
+      widget.onPlay?.call();
+    }
+  }
+
+  void _seekTo(double ratio) {
+    final targetMs = (_safeDuration.inMilliseconds * ratio.clamp(0.0, 1.0)).round();
+    final nextPos = Duration(milliseconds: targetMs);
+    setState(() {
+      _position = nextPos;
+      if (_state == ScriptingVideoPlayerState.ended && nextPos < _safeDuration) {
+        _state = ScriptingVideoPlayerState.paused;
+      }
+    });
+    widget.onTimeUpdate?.call(_position, _safeDuration);
+  }
+
+  void _toggleMute() {
+    GrassBagHaptics.selection();
+    setState(() {
+      _muted = !_muted;
+      if (!_muted && _volume <= 0.01) _volume = 0.8;
+    });
+  }
+
+  void _cycleRate() {
+    GrassBagHaptics.selection();
+    final rates = ScriptingVideoPlayerView.supportedRates;
+    final idx = rates.indexOf(_playbackRate);
+    final next = rates[(idx + 1) % rates.length];
+    setState(() => _playbackRate = next);
+  }
+
+  void _toggleLoop() {
+    GrassBagHaptics.selection();
+    setState(() => _loop = !_loop);
+  }
+
+  void _toggleFullscreen() {
+    GrassBagHaptics.selection();
+    setState(() => _isFullscreen = !_isFullscreen);
+    widget.onFullscreenToggle?.call(_isFullscreen);
+  }
+
+  String _rateLabel(double rate) =>
+      rate == rate.roundToDouble() ? '${rate.round()}x' : '${rate.toStringAsFixed(1)}x';
+
+  @override
+  Widget build(BuildContext context) {
+    final style = GrassBagIos27Style.of(context);
+    final resolvedRadius = style.scaleRadius(widget.cornerRadius);
+    final isPlaying = _state == ScriptingVideoPlayerState.playing;
+    final isError = _state == ScriptingVideoPlayerState.error;
+    final progress = (_position.inMilliseconds / _safeDuration.inMilliseconds)
+        .clamp(0.0, 1.0);
+    final displayTitle = (widget.title != null && widget.title!.trim().isNotEmpty)
+        ? widget.title!.trim()
+        : ((widget.url != null && widget.url!.trim().isNotEmpty)
+            ? widget.url!.trim().split('/').last
+            : '视频播放器');
+
+    // Authentic Apple AVKit: ALL in-video overlays remain dark frosted glass
+    // in BOTH light and dark app appearance modes.
+    return Semantics(
+      container: true,
+      explicitChildNodes: true,
+      label: displayTitle,
+      value: _state.name.toUpperCase(),
+      child: ClipRSuperellipse(
+        borderRadius: BorderRadius.circular(resolvedRadius),
+        child: AspectRatio(
+          aspectRatio: widget.aspectRatio.clamp(0.5, 3.0),
+          child: Container(
+            key: const ValueKey('scripting-video-player'),
+            decoration: const BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [
+                  Color(0xFF0A0C10),
+                  Color(0xFF141821),
+                  Color(0xFF0D1017),
+                ],
+              ),
+            ),
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                // Poster cover or ambient cinema backdrop
+                if (widget.posterBuilder != null)
+                  widget.posterBuilder!(context)
+                else if (widget.posterUrl != null &&
+                    widget.posterUrl!.trim().isNotEmpty)
+                  Image.network(
+                    widget.posterUrl!.trim(),
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                  ),
+                // Refined top & bottom AVKit vignette gradients
+                DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [
+                        Colors.black.withValues(alpha: 0.56),
+                        Colors.transparent,
+                        Colors.transparent,
+                        Colors.black.withValues(alpha: 0.62),
+                      ],
+                      stops: const [0.0, 0.36, 0.58, 1.0],
+                    ),
+                  ),
+                ),
+                // Subtle top title header directly over top vignette (no boxy IDLE badge)
+                Positioned(
+                  top: 12,
+                  left: 16,
+                  right: 16,
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              displayTitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: style.textStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                                letterSpacing: -0.2,
+                                color: Colors.white,
+                              ),
+                            ),
+                            if (widget.subtitle != null &&
+                                widget.subtitle!.trim().isNotEmpty) ...[
+                              const SizedBox(height: 1.5),
+                              Text(
+                                widget.subtitle!.trim(),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: style.textStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w400,
+                                  color: Colors.white.withValues(alpha: 0.68),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                      if (isError) ...[
+                        const SizedBox(width: 8),
+                        Container(
+                          key: const ValueKey('scripting-video-state-badge'),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: const Color(0xCCFF453A),
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text(
+                            'ERROR',
+                            style: style.textStyle(
+                              fontSize: 9.5,
+                              fontWeight: FontWeight.w700,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                // Center 60pt frosted glass AVKit Play/Pause button
+                Center(
+                  child: isError
+                      ? Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 24),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(
+                                CupertinoIcons.exclamationmark_triangle_fill,
+                                size: 28,
+                                color: Color(0xFFFF453A),
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                _errorMessage ?? '播放错误',
+                                textAlign: TextAlign.center,
+                                style: style.textStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ],
+                          ),
+                        )
+                      : MouseRegion(
+                          cursor: SystemMouseCursors.click,
+                          child: GestureDetector(
+                            key: const ValueKey('scripting-video-center-play'),
+                            onTap: _togglePlayPause,
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: Colors.black.withValues(alpha: 0.34),
+                                    blurRadius: 18,
+                                    offset: const Offset(0, 6),
+                                  ),
+                                ],
+                              ),
+                              child: ClipOval(
+                                child: BackdropFilter(
+                                  filter: ui.ImageFilter.blur(
+                                    sigmaX: 20,
+                                    sigmaY: 20,
+                                  ),
+                                  child: Container(
+                                    width: 60,
+                                    height: 60,
+                                    decoration: BoxDecoration(
+                                      color: const Color(0x661C1C1E),
+                                      shape: BoxShape.circle,
+                                      border: Border.all(
+                                        color: Colors.white.withValues(alpha: 0.24),
+                                        width: 0.7,
+                                      ),
+                                    ),
+                                    child: Center(
+                                      child: Transform.translate(
+                                        offset: isPlaying
+                                            ? Offset.zero
+                                            : const Offset(2.0, 0),
+                                        child: Icon(
+                                          isPlaying
+                                              ? CupertinoIcons.pause_fill
+                                              : CupertinoIcons.play_fill,
+                                          size: 24,
+                                          color: Colors.white,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                ),
+                // Bottom floating dark frosted AVKit control capsule (12pt inset margin)
+                if (widget.showControls)
+                  Positioned(
+                    left: 12,
+                    right: 12,
+                    bottom: 12,
+                    child: DecoratedBox(
+                      key: const ValueKey('scripting-video-controls'),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(18),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withValues(alpha: 0.38),
+                            blurRadius: 20,
+                            offset: const Offset(0, 6),
+                          ),
+                        ],
+                      ),
+                      child: ClipRSuperellipse(
+                        borderRadius: BorderRadius.circular(18),
+                        child: BackdropFilter(
+                          filter: ui.ImageFilter.blur(sigmaX: 22, sigmaY: 22),
+                          child: Container(
+                            padding: const EdgeInsets.fromLTRB(12, 6, 12, 6),
+                            decoration: ShapeDecoration(
+                              color: const Color(0xB018181B),
+                              shape: RoundedSuperellipseBorder(
+                                borderRadius: BorderRadius.circular(18),
+                                side: BorderSide(
+                                  color: Colors.white.withValues(alpha: 0.16),
+                                  width: 0.5,
+                                ),
+                              ),
+                            ),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                // Slim AVKit progress scrubber row
+                                Row(
+                                  children: [
+                                    Text(
+                                      ScriptingVideoPlayerView.formatDuration(
+                                        _position,
+                                      ),
+                                      key: const ValueKey(
+                                        'scripting-video-current-time',
+                                      ),
+                                      style: style.textStyle(
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.w500,
+                                        fontFeatures: const [
+                                          FontFeature.tabularFigures(),
+                                        ],
+                                        color: Colors.white.withValues(alpha: 0.88),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Expanded(
+                                      child: SizedBox(
+                                        height: 22,
+                                        child: SliderTheme(
+                                          data: SliderTheme.of(context).copyWith(
+                                            trackHeight: 2.5,
+                                            thumbShape:
+                                                const RoundSliderThumbShape(
+                                              enabledThumbRadius: 4.8,
+                                            ),
+                                            overlayShape:
+                                                const RoundSliderOverlayShape(
+                                              overlayRadius: 10.0,
+                                            ),
+                                            activeTrackColor: Colors.white,
+                                            inactiveTrackColor: Colors.white
+                                                .withValues(alpha: 0.24),
+                                            thumbColor: Colors.white,
+                                            disabledActiveTrackColor:
+                                                Colors.white.withValues(alpha: 0.4),
+                                            disabledInactiveTrackColor:
+                                                Colors.white.withValues(alpha: 0.16),
+                                          ),
+                                          child: Slider(
+                                            key: const ValueKey(
+                                              'scripting-video-slider',
+                                            ),
+                                            value: progress,
+                                            onChanged: isError ? null : _seekTo,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      ScriptingVideoPlayerView.formatDuration(
+                                        _safeDuration,
+                                      ),
+                                      key: const ValueKey(
+                                        'scripting-video-total-time',
+                                      ),
+                                      style: style.textStyle(
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.w500,
+                                        fontFeatures: const [
+                                          FontFeature.tabularFigures(),
+                                        ],
+                                        color: Colors.white.withValues(alpha: 0.60),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 1),
+                                // Crisp pure-white transport & utility icons
+                                Row(
+                                  children: [
+                                    _VideoControlIconButton(
+                                      key: const ValueKey(
+                                        'scripting-video-play-btn',
+                                      ),
+                                      icon: isPlaying
+                                          ? CupertinoIcons.pause_fill
+                                          : CupertinoIcons.play_fill,
+                                      color: Colors.white,
+                                      onTap: isError ? null : _togglePlayPause,
+                                    ),
+                                    const SizedBox(width: 6),
+                                    _VideoControlIconButton(
+                                      key: const ValueKey(
+                                        'scripting-video-mute-btn',
+                                      ),
+                                      icon: _muted || _volume <= 0.01
+                                          ? CupertinoIcons.volume_off
+                                          : CupertinoIcons.volume_up,
+                                      color: _muted
+                                          ? Colors.white.withValues(alpha: 0.48)
+                                          : Colors.white.withValues(alpha: 0.92),
+                                      onTap: _toggleMute,
+                                    ),
+                                    const Spacer(),
+                                    MouseRegion(
+                                      cursor: SystemMouseCursors.click,
+                                      child: GestureDetector(
+                                        key: const ValueKey(
+                                          'scripting-video-rate-btn',
+                                        ),
+                                        onTap: _cycleRate,
+                                        child: Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 8,
+                                            vertical: 3,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: Colors.white
+                                                .withValues(alpha: 0.14),
+                                            borderRadius:
+                                                BorderRadius.circular(999),
+                                          ),
+                                          child: Text(
+                                            _rateLabel(_playbackRate),
+                                            style: style.textStyle(
+                                              fontSize: 10.5,
+                                              fontWeight: FontWeight.w600,
+                                              fontFeatures: const [
+                                                FontFeature.tabularFigures(),
+                                              ],
+                                              color: Colors.white,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 6),
+                                    _VideoControlIconButton(
+                                      key: const ValueKey(
+                                        'scripting-video-loop-btn',
+                                      ),
+                                      icon: CupertinoIcons.repeat,
+                                      color: _loop
+                                          ? Colors.white
+                                          : Colors.white.withValues(alpha: 0.42),
+                                      onTap: _toggleLoop,
+                                    ),
+                                    const SizedBox(width: 4),
+                                    _VideoControlIconButton(
+                                      key: const ValueKey(
+                                        'scripting-video-fullscreen-btn',
+                                      ),
+                                      icon: _isFullscreen
+                                          ? CupertinoIcons.fullscreen_exit
+                                          : CupertinoIcons.fullscreen,
+                                      color: Colors.white.withValues(alpha: 0.92),
+                                      onTap: _toggleFullscreen,
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _VideoControlIconButton extends StatelessWidget {
+  const _VideoControlIconButton({
+    super.key,
+    required this.icon,
+    required this.color,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final Color color;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return MouseRegion(
+      cursor: onTap != null ? SystemMouseCursors.click : SystemMouseCursors.basic,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: SizedBox(
+          width: 28,
+          height: 28,
+          child: Center(
+            child: Icon(icon, size: 16, color: color),
+          ),
         ),
       ),
     );

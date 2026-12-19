@@ -441,4 +441,177 @@ class DroidBridgeAndShizukuHardeningTest {
         guard.closeAfterUse()
         assertEquals(3, closeCount.get())
     }
+
+    @Test
+    fun `evaluateAdbExecGate blocks expanded high-risk commands and shell indirect or obfuscated bypasses`() {
+        val bypassCommands = listOf(
+            // Expanded pm / cmd package high-risk operations
+            "pm uninstall com.example.app",
+            "pm clear com.example.app",
+            "pm disable com.example.app",
+            "pm disable-user --user 0 com.example.app",
+            "pm grant com.example.app android.permission.CAMERA",
+            "pm revoke com.example.app android.permission.CAMERA",
+            "cmd package uninstall com.example.app",
+            "cmd package clear com.example.app",
+            "cmd package disable com.example.app",
+            "cmd package disable-user --user 0 com.example.app",
+            // Expanded am / cmd / system control commands
+            "am startservice -n com.example/.BgService",
+            "am broadcast -a com.example.ACTION",
+            "am force-stop com.example.app",
+            "am kill com.example.app",
+            "am instrument -w com.example/.TestRunner",
+            "cmd activity force-stop com.example.app",
+            "cmd input text hello",
+            "cmd statusbar expand-notifications",
+            "cmd window dismiss-keyguard",
+            "monkey -p com.example.app 1",
+            "settings put global adb_enabled 1",
+            "settings delete secure mock_location",
+            "appops set com.example.app SYSTEM_ALERT_WINDOW allow",
+            "service call activity 1",
+            "wm size 1080x1920",
+            "wm dismiss-keyguard",
+            // Shell indirect execution & obfuscation bypasses
+            "sh -c 'input tap 100 200'",
+            "/system/bin/sh -c 'pm uninstall com.example'",
+            "bash -c \"am force-stop com.example\"",
+            "bash -lc 'wm dismiss-keyguard'",
+            "eval \"pm clear com.example\"",
+            "exec am start -n com.example/.MainActivity",
+            "echo 'input tap 1 2' | sh",
+            "printf 'pm install /tmp/a.apk\\n' | /system/bin/bash",
+            "i'n'put tap 100 200",
+            "p\"m\" i'n'stall /data/local/tmp/evil.apk",
+            "in\\put tap 100 200",
+            "in\"\"put tap 100 200",
+            "\\pm uninstall com.example",
+            "\$(echo input) tap 100 200",
+            "`echo pm` install /tmp/a.apk",
+            "\$'input' tap 100 200"
+        )
+        val benignReadOnlyCommands = listOf(
+            "pm list packages",
+            "cmd package list packages",
+            "dumpsys window",
+            "getprop ro.build.version.release",
+            "getprop \"ro.build.version.release\"",
+            "settings get global adb_enabled"
+        )
+
+        SafetyGate.triggerEmergencyStop()
+        for (cmd in bypassCommands) {
+            assertTrue("Expected high-risk detection for: $cmd", DroidBridgeDaemon.isHighRiskAdbExecCommand(cmd))
+            val res = DroidBridgeDaemon.evaluateAdbExecGate(cmd, "com.example.safe", null)
+            assertFalse("Expected emergency stop to block: $cmd", res.allowed)
+            assertEquals(126, res.exitCode)
+        }
+        for (cmd in benignReadOnlyCommands) {
+            assertFalse("Expected benign command not to be flagged: $cmd", DroidBridgeDaemon.isHighRiskAdbExecCommand(cmd))
+            val res = DroidBridgeDaemon.evaluateAdbExecGate(cmd, "com.example.safe", null)
+            assertTrue("Expected benign command to stay allowed during emergency stop: $cmd", res.allowed)
+        }
+    }
+
+    @Test
+    fun `resolveShareTarget never downgrades blocked or missing file requests to plain text and records audit`() {
+        val home = tempFolder.newFolder("share_home")
+        val workspace = File(home, "workspace").apply { mkdirs() }
+        val safeFile = File(workspace, "report.txt").apply { writeText("safe") }
+        File(home, ".ssh/id_rsa").apply {
+            parentFile?.mkdirs()
+            writeText("PRIVATE KEY")
+        }
+        File(home, ".android/adbkey").apply {
+            parentFile?.mkdirs()
+            writeText("ADB KEY")
+        }
+
+        val blockedCases = listOf(
+            listOf("--file", "/root/.ssh/id_rsa"),
+            listOf("-f", "~/.android/adbkey"),
+            listOf("--file", "/root/workspace/missing.txt"),
+            listOf("--file"),
+            listOf("/root/.ssh/id_rsa"),
+            listOf("~/.android/adbkey"),
+            listOf("/root/workspace/does-not-exist.txt")
+        )
+        for (args in blockedCases) {
+            val res = DroidBridgeDaemon.resolveShareTarget(home, args)
+            assertTrue("Expected file mode for $args", res.isFileMode)
+            assertNull("Expected null file for blocked/missing $args", res.file)
+            assertEquals("file_not_found_or_blocked", res.error)
+        }
+        assertTrue(
+            SafetyGate.recentAudit(30).any {
+                it["tool"] == "droid_share" &&
+                    it["allowed"] == false &&
+                    it["reason"] == "file_not_found_or_blocked"
+            }
+        )
+
+        // Valid files resolve in file mode.
+        val validFlag = DroidBridgeDaemon.resolveShareTarget(home, listOf("--file", "/root/workspace/report.txt"))
+        assertTrue(validFlag.isFileMode)
+        assertEquals(safeFile.canonicalFile, validFlag.file)
+        assertNull(validFlag.error)
+
+        val validShortFlag = DroidBridgeDaemon.resolveShareTarget(home, listOf("-f", "~/workspace/report.txt"))
+        assertTrue(validShortFlag.isFileMode)
+        assertEquals(safeFile.canonicalFile, validShortFlag.file)
+        assertNull(validShortFlag.error)
+
+        val validSingleArg = DroidBridgeDaemon.resolveShareTarget(home, listOf("/root/workspace/report.txt"))
+        assertTrue(validSingleArg.isFileMode)
+        assertEquals(safeFile.canonicalFile, validSingleArg.file)
+        assertNull(validSingleArg.error)
+
+        // Plain text share does not enter file mode.
+        val plainText = DroidBridgeDaemon.resolveShareTarget(home, listOf("hello", "world"))
+        assertFalse(plainText.isFileMode)
+        assertNull(plainText.file)
+        assertNull(plainText.error)
+    }
+
+    @Test
+    fun `validateDroidOpenHttpUrl enforces case-insensitive http detection and strict URL validation`() {
+        val validUrls = listOf(
+            "https://example.com",
+            "http://example.com/path?x=1",
+            "HTTPS://EXAMPLE.COM/CasePath",
+            "HTTP://127.0.0.1:8080/health",
+            "HtTpS://example.org/a/b"
+        )
+        for (url in validUrls) {
+            assertTrue("Expected http-like target for $url", DroidBridgeDaemon.isHttpLikeTarget(url))
+            assertEquals(url, DroidBridgeDaemon.validateDroidOpenHttpUrl(url))
+        }
+
+        val invalidHttpUrls = listOf(
+            "https://",
+            "HTTP://",
+            "https:///only-path",
+            "http://:8080/no-host",
+            "HTTPS://evil.com\\@example.com",
+            "http://example.com/a\r\nb",
+            "HtTpS://example.com/has space",
+            "https://example.com/\u0000nul"
+        )
+        for (url in invalidHttpUrls) {
+            assertTrue("Expected http-like target for $url", DroidBridgeDaemon.isHttpLikeTarget(url))
+            assertNull("Expected invalid URL to be rejected: $url", DroidBridgeDaemon.validateDroidOpenHttpUrl(url))
+        }
+
+        val nonHttpTargets = listOf(
+            "com.example.app",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "intent://scan/#Intent;scheme=zxing;end"
+        )
+        for (target in nonHttpTargets) {
+            assertFalse("Expected non-http target for $target", DroidBridgeDaemon.isHttpLikeTarget(target))
+            assertNull(DroidBridgeDaemon.validateDroidOpenHttpUrl(target))
+        }
+    }
 }

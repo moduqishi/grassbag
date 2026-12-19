@@ -3376,7 +3376,7 @@ public final class IosRuntimeController {
     }
   }
 
-  private func handlePhoneControlRpc(_ req: IosHttpRequest) -> IosHttpResponse {
+  private func handlePhoneControlRpc(_ req: IosLocalHttpRequest) -> IosLocalHttpResponse {
     guard let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any],
           let action = obj["action"] as? String, !action.isEmpty else {
       return .json(400, ["ok": false, "errorCode": "invalid_request", "error": "missing action"])

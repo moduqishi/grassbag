@@ -67,6 +67,10 @@ class GrassBagThreeStageStepper extends StatelessWidget {
   Widget build(BuildContext context) {
     assert(steps.length == 3, 'GrassBagThreeStageStepper requires 3 steps.');
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
     final reduceMotion = GrassBagMotion.reduceMotion(context);
     final animDuration = GrassBagMotion.duration(
       context,
@@ -75,24 +79,82 @@ class GrassBagThreeStageStepper extends StatelessWidget {
     final clampedActive = activeIndex.clamp(0, steps.length - 1);
     final nodeSize = compact ? 22.0 : 26.0;
 
+    final trackHeight = highContrast ? 3.2 : (isSolid ? 2.5 : 2.0);
+    final trackColor = highContrast
+        ? t.sepStrong
+        : (isSolid
+            ? (t.isDark
+                ? Colors.white.withValues(alpha: 0.20)
+                : const Color(0xFF142638).withValues(alpha: 0.18))
+            : (t.isDark
+                ? Colors.white.withValues(alpha: isLiquid ? 0.08 : 0.115)
+                : const Color(0xFF142638)
+                    .withValues(alpha: isLiquid ? 0.075 : 0.105)));
+
     Widget buildNode(int idx) {
       final isDone = completedAll || idx < clampedActive;
       final isActive = !completedAll && idx == clampedActive;
 
       final Color bg;
       final Color borderColor;
+      final double borderWidth;
 
       if (isDone) {
-        bg = t.ok;
-        borderColor = t.ok;
+        bg = (highContrast || isSolid)
+            ? t.ok
+            : t.ok.withValues(alpha: isLiquid ? 0.88 : 0.94);
+        borderColor = highContrast
+            ? (t.isDark
+                ? Colors.white.withValues(alpha: 0.78)
+                : Color.lerp(t.ok, Colors.black, 0.30)!)
+            : (isSolid
+                ? t.ok
+                : (t.isDark
+                    ? Colors.white.withValues(alpha: isLiquid ? 0.16 : 0.12)
+                    : t.ok.withValues(alpha: isLiquid ? 0.18 : 0.24)));
+        borderWidth = highContrast ? 1.15 : (isSolid ? 0.85 : 0.5);
       } else if (isActive) {
-        bg = t.primary.withValues(alpha: t.isDark ? 0.18 : 0.11);
-        borderColor = t.primary.withValues(alpha: t.isDark ? 0.55 : 0.40);
+        bg = highContrast
+            ? t.primary.withValues(alpha: t.isDark ? 0.28 : 0.18)
+            : (isSolid
+                ? t.primary.withValues(alpha: t.isDark ? 0.22 : 0.14)
+                : t.primary.withValues(
+                    alpha: t.isDark
+                        ? (isLiquid ? 0.14 : 0.19)
+                        : (isLiquid ? 0.09 : 0.125),
+                  ));
+        borderColor = highContrast
+            ? t.primary
+            : (isSolid
+                ? t.primary.withValues(alpha: t.isDark ? 0.74 : 0.60)
+                : t.primary.withValues(
+                    alpha: t.isDark
+                        ? (isLiquid ? 0.30 : 0.40)
+                        : (isLiquid ? 0.22 : 0.30),
+                  ));
+        borderWidth = highContrast ? 1.35 : (isSolid ? 1.0 : 0.5);
       } else {
-        bg = t.isDark
-            ? Colors.white.withValues(alpha: 0.05)
-            : const Color(0x0B142638);
-        borderColor = t.sep;
+        bg = highContrast
+            ? (t.isDark
+                ? Colors.white.withValues(alpha: 0.13)
+                : const Color(0xFF142638).withValues(alpha: 0.095))
+            : (isSolid
+                ? (t.isDark
+                    ? Colors.white.withValues(alpha: 0.095)
+                    : const Color(0xFF142638).withValues(alpha: 0.075))
+                : (t.isDark
+                    ? Colors.white.withValues(alpha: isLiquid ? 0.05 : 0.072)
+                    : const Color(0xFF142638)
+                        .withValues(alpha: isLiquid ? 0.038 : 0.054)));
+        borderColor = highContrast
+            ? t.sepStrong
+            : (isSolid
+                ? t.sep
+                : (t.isDark
+                    ? Colors.white.withValues(alpha: isLiquid ? 0.08 : 0.12)
+                    : const Color(0xFF142638)
+                        .withValues(alpha: isLiquid ? 0.075 : 0.105)));
+        borderWidth = highContrast ? 1.0 : (isSolid ? 0.75 : 0.5);
       }
 
       Widget inner;
@@ -121,9 +183,9 @@ class GrassBagThreeStageStepper extends StatelessWidget {
           '${idx + 1}',
           style: TextStyle(
             fontSize: compact ? 10.5 : 11,
-            fontWeight: FontWeight.w600,
+            fontWeight: highContrast ? FontWeight.w700 : FontWeight.w600,
             fontFeatures: const [FontFeature.tabularFigures()],
-            color: t.text3,
+            color: highContrast ? t.text2 : t.text3,
             height: 1.0,
           ),
         );
@@ -138,7 +200,7 @@ class GrassBagThreeStageStepper extends StatelessWidget {
         decoration: BoxDecoration(
           color: bg,
           shape: BoxShape.circle,
-          border: Border.all(color: borderColor, width: isActive ? 0.9 : 0.5),
+          border: Border.all(color: borderColor, width: borderWidth),
         ),
         alignment: Alignment.center,
         child: inner,
@@ -153,10 +215,9 @@ class GrassBagThreeStageStepper extends StatelessWidget {
           child: ClipRRect(
             borderRadius: BorderRadius.circular(999),
             child: Container(
-              height: 2,
-              color: t.isDark
-                  ? Colors.white.withValues(alpha: 0.09)
-                  : const Color(0x16142638),
+              key: ValueKey('stepper-connector-$leftIdx'),
+              height: trackHeight,
+              color: trackColor,
               child: Align(
                 alignment: Alignment.centerLeft,
                 child: AnimatedFractionallySizedBox(
@@ -216,11 +277,13 @@ class GrassBagThreeStageStepper extends StatelessWidget {
                     fontSize: compact ? 11 : 12,
                     fontWeight: (completedAll || i <= clampedActive)
                         ? FontWeight.w600
-                        : FontWeight.w400,
+                        : (highContrast ? FontWeight.w500 : FontWeight.w400),
                     letterSpacing: -0.1,
                     color: (completedAll || i < clampedActive)
                         ? t.ok
-                        : (i == clampedActive ? t.text : t.text3),
+                        : (i == clampedActive
+                            ? t.text
+                            : (highContrast ? t.text2 : t.text3)),
                   ),
                 ),
               ),

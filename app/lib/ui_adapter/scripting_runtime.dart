@@ -353,6 +353,9 @@ class _ScProxy {
 /// Sentinel for WeakMap null values so `.has(k)` distinguishes stored `null` from missing keys.
 final Object _weakMapNullSentinel = Object();
 
+/// Sentinel for JS Map NaN keys so SameValueZero matches `NaN` with `NaN`.
+final Object _mapNaNSentinel = Object();
+
 /// Reactive hook state backing `useAgentResponse()`.
 class _AgentResponseState {
   String status = 'idle';
@@ -5721,7 +5724,7 @@ class ScriptingEngine extends ChangeNotifier {
     if (raw is Map) {
       if (raw['__gb_map__'] is Map<Object?, Object?>) {
         final m = raw['__gb_map__'] as Map<Object?, Object?>;
-        return [for (final e in m.entries) <Object?>[e.key, e.value]];
+        return [for (final e in m.entries) <Object?>[_denormalizeMapKey(e.key), e.value]];
       }
       if (raw['__gb_set__'] is List<Object?>) {
         return List<Object?>.from(raw['__gb_set__'] as List<Object?>);
@@ -6220,35 +6223,46 @@ class ScriptingEngine extends ChangeNotifier {
     final items = _extractIterable(init);
     if (items != null) {
       for (final pair in items) {
-        if (pair is List && pair.length >= 2) {
-          store[pair[0]] = pair[1];
+        if (pair is List && pair.isNotEmpty) {
+          store[_normalizeMapKey(pair[0])] = pair.length > 1 ? pair[1] : null;
         }
       }
     }
     late final Map<String, Object?> obj;
     obj = <String, Object?>{
       '__gb_map__': store,
-      'get': ScriptingHostFunction.sync((a) => store[a.firstOrNull]),
+      'get': ScriptingHostFunction.sync((a) => store[_normalizeMapKey(a.firstOrNull)]),
       'set': ScriptingHostFunction.sync((a) {
-        if (a.isNotEmpty) store[a[0]] = a.length > 1 ? a[1] : null;
+        store[_normalizeMapKey(a.firstOrNull)] = a.length > 1 ? a[1] : null;
         return obj;
       }),
-      'has': ScriptingHostFunction.sync((a) => a.isNotEmpty && store.containsKey(a[0])),
-      'delete': ScriptingHostFunction.sync((a) => a.isNotEmpty && store.remove(a[0]) != null),
+      'has': ScriptingHostFunction.sync(
+        (a) => store.containsKey(_normalizeMapKey(a.firstOrNull)),
+      ),
+      'delete': ScriptingHostFunction.sync((a) {
+        final key = _normalizeMapKey(a.firstOrNull);
+        if (!store.containsKey(key)) return false;
+        store.remove(key);
+        return true;
+      }),
       'clear': ScriptingHostFunction.sync((_) {
         store.clear();
         return null;
       }),
-      'keys': ScriptingHostFunction.sync((_) => store.keys.toList()),
+      'keys': ScriptingHostFunction.sync(
+        (_) => [for (final k in store.keys) _denormalizeMapKey(k)],
+      ),
       'values': ScriptingHostFunction.sync((_) => store.values.toList()),
       'entries': ScriptingHostFunction.sync(
-        (_) => [for (final e in store.entries) <Object?>[e.key, e.value]],
+        (_) => [
+          for (final e in store.entries) <Object?>[_denormalizeMapKey(e.key), e.value],
+        ],
       ),
       'forEach': ScriptingHostFunction.sync((a) {
         final fn = _asCallable(a.firstOrNull);
         if (fn != null) {
           for (final e in List<MapEntry<Object?, Object?>>.of(store.entries)) {
-            fn.callSync([e.value, e.key, obj]);
+            fn.callSync([e.value, _denormalizeMapKey(e.key), obj]);
           }
         }
         return null;
@@ -6260,7 +6274,8 @@ class ScriptingEngine extends ChangeNotifier {
   Map<String, Object?> _createJsSet(Object? init) {
     final items = <Object?>[];
     void addItem(Object? val) {
-      if (!items.any((e) => _strictEq(e, val))) items.add(val);
+      final normalized = _normalizeSameValueZeroValue(val);
+      if (!items.any((e) => _sameValueZero(e, normalized))) items.add(normalized);
     }
 
     final initial = _extractIterable(init);
@@ -6280,9 +6295,11 @@ class ScriptingEngine extends ChangeNotifier {
         addItem(a.firstOrNull);
         return obj;
       }),
-      'has': ScriptingHostFunction.sync((a) => items.any((e) => _strictEq(e, a.firstOrNull))),
+      'has': ScriptingHostFunction.sync(
+        (a) => items.any((e) => _sameValueZero(e, a.firstOrNull)),
+      ),
       'delete': ScriptingHostFunction.sync((a) {
-        final idx = items.indexWhere((e) => _strictEq(e, a.firstOrNull));
+        final idx = items.indexWhere((e) => _sameValueZero(e, a.firstOrNull));
         if (idx < 0) return false;
         items.removeAt(idx);
         return true;
@@ -10730,14 +10747,25 @@ class ScriptingEngine extends ChangeNotifier {
         return ScriptingHostFunction.sync((a) {
           final cmp = _asCallable(a.firstOrNull);
           list.sort((x, y) {
-            if (cmp != null) return _toNum(cmp.callSync([x, y])).round();
+            if (cmp != null) return _compareResultToSign(_toNum(cmp.callSync([x, y])));
             return _toJsString(x).compareTo(_toJsString(y));
           });
           return list;
         });
       case 'flat':
         return ScriptingHostFunction.sync((a) {
-          final depth = a.isNotEmpty ? _toNum(a[0]).toInt().clamp(0, 10) : 1;
+          const maxFlatDepth = 1024;
+          var depth = 1;
+          if (a.isNotEmpty && a[0] != null) {
+            final raw = _toNum(a[0]);
+            if (raw.isNaN || raw <= 0) {
+              depth = 0;
+            } else if (raw.isInfinite || raw >= maxFlatDepth) {
+              depth = maxFlatDepth;
+            } else {
+              depth = raw.truncate();
+            }
+          }
           List<Object?> flatten(List<Object?> src, int d) {
             final out = <Object?>[];
             for (final e in src) {
@@ -10809,7 +10837,7 @@ class ScriptingEngine extends ChangeNotifier {
           final copy = List<Object?>.from(list);
           final cmp = _asCallable(a.firstOrNull);
           copy.sort((x, y) {
-            if (cmp != null) return _toNum(cmp.callSync([x, y])).round();
+            if (cmp != null) return _compareResultToSign(_toNum(cmp.callSync([x, y])));
             return _toJsString(x).compareTo(_toJsString(y));
           });
           return copy;
@@ -10883,20 +10911,91 @@ class ScriptingEngine extends ChangeNotifier {
       case 'includes':
         return ScriptingHostFunction.sync((a) => s.contains(a.firstOrNull?.toString() ?? ''));
       case 'startsWith':
-        return ScriptingHostFunction.sync((a) => s.startsWith(a.firstOrNull?.toString() ?? ''));
+        return ScriptingHostFunction.sync((a) {
+          final search = a.firstOrNull?.toString() ?? '';
+          final pos = a.length > 1 && a[1] != null
+              ? _clampJsStringIndex(_toNum(a[1]), s.length)
+              : 0;
+          if (pos + search.length > s.length) return false;
+          return s.startsWith(search, pos);
+        });
       case 'endsWith':
-        return ScriptingHostFunction.sync((a) => s.endsWith(a.firstOrNull?.toString() ?? ''));
+        return ScriptingHostFunction.sync((a) {
+          final search = a.firstOrNull?.toString() ?? '';
+          final endPos = a.length > 1 && a[1] != null
+              ? _clampJsStringIndex(_toNum(a[1]), s.length)
+              : s.length;
+          final start = endPos - search.length;
+          if (start < 0) return false;
+          return s.startsWith(search, start);
+        });
       case 'indexOf':
-        return ScriptingHostFunction.sync((a) => s.indexOf(a.firstOrNull?.toString() ?? ''));
+        return ScriptingHostFunction.sync((a) {
+          final search = a.firstOrNull?.toString() ?? '';
+          final pos = a.length > 1 && a[1] != null
+              ? _clampJsStringIndex(_toNum(a[1]), s.length)
+              : 0;
+          return s.indexOf(search, pos);
+        });
       case 'lastIndexOf':
-        return ScriptingHostFunction.sync((a) => s.lastIndexOf(a.firstOrNull?.toString() ?? ''));
+        return ScriptingHostFunction.sync((a) {
+          final search = a.firstOrNull?.toString() ?? '';
+          var pos = s.length;
+          if (a.length > 1 && a[1] != null) {
+            final raw = _toNum(a[1]);
+            pos = raw.isNaN ? s.length : _clampJsStringIndex(raw, s.length);
+          }
+          return s.lastIndexOf(search, pos);
+        });
       case 'split':
         return ScriptingHostFunction.sync((a) {
-          if (a.isEmpty) return <Object?>[s];
+          int? limit;
+          if (a.length > 1 && a[1] != null) {
+            final n = _toNum(a[1]);
+            if (n.isNaN || n.isInfinite || n == 0) {
+              limit = 0;
+            } else {
+              limit = _toInt32(n) & 0xFFFFFFFF;
+            }
+          }
+          if (limit == 0) return <Object?>[];
+          if (a.isEmpty || a[0] == null) return <Object?>[s];
           final sep = a.first;
-          if (sep is _ScRegExp) return s.split(sep.regex).cast<Object?>().toList();
-          if (sep is RegExp) return s.split(sep).cast<Object?>().toList();
-          return s.split(sep.toString()).cast<Object?>().toList();
+          if (sep is _ScRegExp || sep is RegExp) {
+            final re = sep is _ScRegExp ? sep.regex : sep as RegExp;
+            final out = <Object?>[];
+            if (s.isEmpty) {
+              if (re.firstMatch(s) != null) return out;
+              out.add('');
+              return out;
+            }
+            var p = 0;
+            var q = 0;
+            while (q < s.length) {
+              final m = re.allMatches(s, q).firstOrNull;
+              if (m == null) break;
+              final matchStart = m.start;
+              final matchEnd = m.end;
+              if (matchEnd == p) {
+                q = matchEnd + 1;
+                continue;
+              }
+              out.add(s.substring(p, matchStart));
+              if (limit != null && out.length >= limit) return out;
+              for (var i = 1; i <= m.groupCount; i++) {
+                out.add(m.group(i));
+                if (limit != null && out.length >= limit) return out;
+              }
+              p = matchEnd;
+              q = p;
+            }
+            out.add(s.substring(p));
+            if (limit != null && out.length > limit) return out.sublist(0, limit);
+            return out;
+          }
+          final parts = s.split(_toJsString(sep)).cast<Object?>().toList();
+          if (limit != null && parts.length > limit) return parts.sublist(0, limit);
+          return parts;
         });
       case 'substr':
         return ScriptingHostFunction.sync((a) {
@@ -10910,17 +11009,37 @@ class ScriptingEngine extends ChangeNotifier {
           return s.substring(start, end);
         });
       case 'slice':
+        return ScriptingHostFunction.sync((a) {
+          final len = s.length;
+          int resolveSliceIdx(Object? arg, int defaultVal) {
+            if (arg == null) return defaultVal;
+            final n = _toNum(arg);
+            if (n.isNaN) return 0;
+            if (n.isInfinite) return n.isNegative ? 0 : len;
+            final truncated = n.truncate();
+            if (truncated < 0) return (len + truncated).clamp(0, len);
+            return truncated.clamp(0, len);
+          }
+
+          final start = a.isNotEmpty ? resolveSliceIdx(a[0], 0) : 0;
+          final end = a.length > 1 ? resolveSliceIdx(a[1], len) : len;
+          if (start >= end) return '';
+          return s.substring(start, end);
+        });
       case 'substring':
         return ScriptingHostFunction.sync((a) {
           final len = s.length;
-          var start = a.isNotEmpty ? _toNum(a[0]).toInt() : 0;
-          var end = a.length > 1 && a[1] != null ? _toNum(a[1]).toInt() : len;
-          if (name == 'slice') {
-            if (start < 0) start = (len + start).clamp(0, len);
-            if (end < 0) end = (len + end).clamp(0, len);
+          var start = a.isNotEmpty && a[0] != null
+              ? _clampJsStringIndex(_toNum(a[0]), len)
+              : 0;
+          var end = a.length > 1 && a[1] != null
+              ? _clampJsStringIndex(_toNum(a[1]), len)
+              : len;
+          if (start > end) {
+            final tmp = start;
+            start = end;
+            end = tmp;
           }
-          start = start.clamp(0, len);
-          end = end.clamp(start, len);
           return s.substring(start, end);
         });
       case 'replace':
@@ -10957,6 +11076,13 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'replaceAll':
         return ScriptingHostFunction.sync((a) {
+          if (a.isNotEmpty && a[0] is _ScRegExp && !(a[0] as _ScRegExp).global) {
+            throw _JsThrown(const <String, Object?>{
+              '__gb_error__': true,
+              'name': 'TypeError',
+              'message': 'String.prototype.replaceAll called with a non-global RegExp argument',
+            });
+          }
           if (a.length < 2) return s;
           final target = a[0];
           final repArg = a[1];
@@ -10982,17 +11108,9 @@ class ScriptingEngine extends ChangeNotifier {
           return s.replaceAllMapped(target.toString(), evalRep);
         });
       case 'padStart':
-        return ScriptingHostFunction.sync((a) {
-          final len = _toNum(a.firstOrNull).toInt();
-          final pad = a.length > 1 ? a[1].toString() : ' ';
-          return s.padLeft(len, pad);
-        });
+        return ScriptingHostFunction.sync((a) => _jsPadString(s, a, start: true));
       case 'padEnd':
-        return ScriptingHostFunction.sync((a) {
-          final len = _toNum(a.firstOrNull).toInt();
-          final pad = a.length > 1 ? a[1].toString() : ' ';
-          return s.padRight(len, pad);
-        });
+        return ScriptingHostFunction.sync((a) => _jsPadString(s, a, start: false));
       case 'repeat':
         return ScriptingHostFunction.sync((a) => s * _toNum(a.firstOrNull).toInt().clamp(0, 1000));
       case 'charAt':
@@ -11001,10 +11119,26 @@ class ScriptingEngine extends ChangeNotifier {
           return (idx >= 0 && idx < s.length) ? s[idx] : '';
         });
       case 'charCodeAt':
+        return ScriptingHostFunction.sync((a) {
+          final raw = a.isEmpty || a[0] == null ? 0 : _toNum(a[0]);
+          if (raw.isInfinite) return double.nan;
+          final idx = raw.isNaN ? 0 : raw.truncate();
+          return (idx >= 0 && idx < s.length) ? s.codeUnitAt(idx) : double.nan;
+        });
       case 'codePointAt':
         return ScriptingHostFunction.sync((a) {
-          final idx = _toNum(a.firstOrNull).toInt();
-          return (idx >= 0 && idx < s.length) ? s.codeUnitAt(idx) : double.nan;
+          final raw = a.isEmpty || a[0] == null ? 0 : _toNum(a[0]);
+          if (raw.isInfinite) return null;
+          final idx = raw.isNaN ? 0 : raw.truncate();
+          if (idx < 0 || idx >= s.length) return null;
+          final first = s.codeUnitAt(idx);
+          if (first >= 0xD800 && first <= 0xDBFF && idx + 1 < s.length) {
+            final second = s.codeUnitAt(idx + 1);
+            if (second >= 0xDC00 && second <= 0xDFFF) {
+              return 0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00);
+            }
+          }
+          return first;
         });
       case 'at':
         return ScriptingHostFunction.sync((a) {
@@ -11038,6 +11172,13 @@ class ScriptingEngine extends ChangeNotifier {
       case 'matchAll':
         return ScriptingHostFunction.sync((a) {
           final arg = a.firstOrNull;
+          if (arg is _ScRegExp && !arg.global) {
+            throw _JsThrown(const <String, Object?>{
+              '__gb_error__': true,
+              'name': 'TypeError',
+              'message': 'String.prototype.matchAll called with a non-global RegExp argument',
+            });
+          }
           final re = arg is _ScRegExp
               ? arg.regex
               : (arg is RegExp ? arg : RegExp(arg?.toString() ?? ''));
@@ -11388,6 +11529,59 @@ class ScriptingEngine extends ChangeNotifier {
     if (identical(a, b)) return true;
     if (a is num && b is num) return a == b;
     return a == b;
+  }
+
+  static bool _sameValueZero(Object? a, Object? b) {
+    if (a is num && b is num) {
+      if (a.isNaN && b.isNaN) return true;
+      return a == b;
+    }
+    return _strictEq(a, b);
+  }
+
+  static Object? _normalizeMapKey(Object? key) {
+    if (key is double) {
+      if (key.isNaN) return _mapNaNSentinel;
+      if (key == 0) return 0;
+    }
+    return key;
+  }
+
+  static Object? _denormalizeMapKey(Object? key) {
+    return identical(key, _mapNaNSentinel) ? double.nan : key;
+  }
+
+  static Object? _normalizeSameValueZeroValue(Object? value) {
+    if (value is double && value == 0) return 0;
+    return value;
+  }
+
+  static int _compareResultToSign(num v) {
+    if (v.isNaN || v == 0) return 0;
+    return v < 0 ? -1 : 1;
+  }
+
+  static int _clampJsStringIndex(num raw, int len) {
+    if (raw.isNaN || raw <= 0) return 0;
+    if (raw.isInfinite || raw >= len) return len;
+    return raw.truncate();
+  }
+
+  static String _jsPadString(String s, List<Object?> a, {required bool start}) {
+    if (a.isEmpty || a[0] == null) return s;
+    final rawLen = _toNum(a[0]);
+    if (rawLen.isNaN || rawLen <= s.length) return s;
+    const maxTargetLen = 1 << 20;
+    final targetLen = (rawLen.isInfinite || rawLen >= maxTargetLen)
+        ? maxTargetLen
+        : rawLen.truncate();
+    if (targetLen <= s.length) return s;
+    final pad = (a.length > 1 && a[1] != null) ? _toJsString(a[1]) : ' ';
+    if (pad.isEmpty) return s;
+    final fillLen = targetLen - s.length;
+    final repeats = (fillLen + pad.length - 1) ~/ pad.length;
+    final filler = (pad * repeats).substring(0, fillLen);
+    return start ? '$filler$s' : '$s$filler';
   }
 
   static bool _looseEq(Object? a, Object? b) {

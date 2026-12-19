@@ -27,8 +27,14 @@ const int _kMiniAppHttpMaxRedirectsHardCap = 8;
 
 String _normalizeSlashes(String p) => p.replaceAll('\\', '/');
 
-String _stripTrailingSlash(String p) =>
-    p.length > 1 && p.endsWith('/') ? p.substring(0, p.length - 1) : p;
+String _stripTrailingSlash(String p) {
+  var result = p;
+  while (result.length > 1 && result.endsWith('/')) {
+    if (result.length == 3 && result[1] == ':') break;
+    result = result.substring(0, result.length - 1);
+  }
+  return result;
+}
 
 bool _isAbsoluteFsPath(String p) {
   if (p.startsWith('/') || p.startsWith(r'\\')) return true;
@@ -686,9 +692,91 @@ class MiniAppFileSandbox {
     return names;
   }
 
+  String _canonicalizeSandboxPathSync(String resolvedPath) {
+    final normalized = _stripTrailingSlash(_normalizeSlashes(resolvedPath));
+    try {
+      final type = FileSystemEntity.typeSync(normalized, followLinks: true);
+      if (type != FileSystemEntityType.notFound) {
+        return _stripTrailingSlash(
+          _normalizeSlashes(File(normalized).resolveSymbolicLinksSync()),
+        );
+      }
+      final parts = normalized.split('/');
+      final tail = <String>[];
+      while (parts.length > 1) {
+        tail.insert(0, parts.removeLast());
+        var prefix = parts.join('/');
+        if (prefix.isEmpty) prefix = '/';
+        if (FileSystemEntity.typeSync(prefix, followLinks: true) !=
+            FileSystemEntityType.notFound) {
+          final realPrefix = _stripTrailingSlash(
+            _normalizeSlashes(Directory(prefix).resolveSymbolicLinksSync()),
+          );
+          return '$realPrefix/${tail.join('/')}';
+        }
+      }
+    } catch (_) {}
+    return normalized;
+  }
+
+  bool _isSameFilePathSync(String resolvedA, String resolvedB) {
+    final canonA = _canonicalizeSandboxPathSync(resolvedA);
+    final canonB = _canonicalizeSandboxPathSync(resolvedB);
+    if (canonA == canonB) return true;
+    if (canonA.toLowerCase() == canonB.toLowerCase()) {
+      if (Platform.isWindows) return true;
+      if (FileSystemEntity.typeSync(canonA, followLinks: true) !=
+              FileSystemEntityType.notFound &&
+          FileSystemEntity.typeSync(canonB, followLinks: true) !=
+              FileSystemEntityType.notFound) {
+        final parentA = File(canonA).parent;
+        final parentB = File(canonB).parent;
+        final normParentA = _stripTrailingSlash(_normalizeSlashes(parentA.path));
+        final normParentB = _stripTrailingSlash(_normalizeSlashes(parentB.path));
+        if (normParentA.toLowerCase() == normParentB.toLowerCase()) {
+          final baseLower = canonA.split('/').last.toLowerCase();
+          try {
+            final matches = parentA
+                .listSync(followLinks: false)
+                .where(
+                  (e) =>
+                      _normalizeSlashes(e.path).split('/').last.toLowerCase() ==
+                      baseLower,
+                )
+                .length;
+            if (matches == 1) return true;
+          } catch (_) {
+            if (Platform.isMacOS) return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  bool _isProtectedSandboxRootSync(String resolved) {
+    final normResolved = _stripTrailingSlash(_normalizeSlashes(resolved));
+    final protectedPaths = <String>[
+      _stripTrailingSlash(_normalizeSlashes(_rootDir.path)),
+      _stripTrailingSlash(_normalizeSlashes(documentsPath)),
+      _stripTrailingSlash(_normalizeSlashes(tempPath)),
+    ];
+    for (final protectedPath in protectedPaths) {
+      if (normResolved == protectedPath) return true;
+      if (Platform.isWindows &&
+          normResolved.toLowerCase() == protectedPath.toLowerCase()) {
+        return true;
+      }
+      if (_isSameFilePathSync(normResolved, protectedPath)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   Future<void> remove(String path) async {
     final resolved = _resolveInsideSandbox(path);
-    if (resolved == _stripTrailingSlash(_normalizeSlashes(_rootDir.path))) return;
+    if (_isProtectedSandboxRootSync(resolved)) return;
     final f = File(resolved);
     if (await f.exists()) {
       await f.delete();
@@ -769,6 +857,14 @@ class MiniAppFileSandbox {
   }
 
   Future<void> moveFile(String src, String dst) async {
+    final resolvedSrc = _resolveInsideSandbox(src);
+    final resolvedDst = _resolveInsideSandbox(dst);
+    if (_isSameFilePathSync(resolvedSrc, resolvedDst)) {
+      if (!await File(resolvedSrc).exists()) {
+        throw FileSystemException('文件不存在', src);
+      }
+      return;
+    }
     await copyFile(src, dst);
     await remove(src);
   }
@@ -842,7 +938,7 @@ class MiniAppFileSandbox {
 
   void removeSync(String path) {
     final resolved = _resolveInsideSandbox(path);
-    if (resolved == _rootDir.path.replaceAll('\\', '/')) return;
+    if (_isProtectedSandboxRootSync(resolved)) return;
     final f = File(resolved);
     if (f.existsSync()) {
       f.deleteSync();
@@ -859,6 +955,14 @@ class MiniAppFileSandbox {
   }
 
   void moveFileSync(String src, String dst) {
+    final resolvedSrc = _resolveInsideSandbox(src);
+    final resolvedDst = _resolveInsideSandbox(dst);
+    if (_isSameFilePathSync(resolvedSrc, resolvedDst)) {
+      if (!File(resolvedSrc).existsSync()) {
+        throw FileSystemException('文件不存在', src);
+      }
+      return;
+    }
     copyFileSync(src, dst);
     removeSync(src);
   }
@@ -947,6 +1051,14 @@ Uint8List? miniAppReadLocalFileBytesSync(
   }
 }
 
+/// Asynchronous WebSocket connector signature (defaults to [WebSocket.connect],
+/// injectable in tests for deterministic slow-handshake / late-completion testing).
+typedef MiniAppWebSocketConnector = Future<WebSocket> Function(
+  String url, {
+  Iterable<String>? protocols,
+  HttpClient? customClient,
+});
+
 /// Real cross-platform `dart:io` WebSocket handle for Android, iOS, macOS, Windows, and Linux.
 class MiniAppWebSocketHandle {
   MiniAppWebSocketHandle.connect(
@@ -957,8 +1069,20 @@ class MiniAppWebSocketHandle {
     this.onError,
     this.onClose,
     MiniAppHostResolver? hostResolver,
+    Duration connectTimeout = const Duration(seconds: 15),
+    HttpClient Function()? httpClientFactory,
+    MiniAppWebSocketConnector? webSocketConnector,
   }) {
-    unawaited(_open(url, protocols, hostResolver: hostResolver));
+    unawaited(
+      _open(
+        url,
+        protocols,
+        hostResolver: hostResolver,
+        connectTimeout: connectTimeout,
+        httpClientFactory: httpClientFactory,
+        webSocketConnector: webSocketConnector,
+      ),
+    );
   }
 
   final void Function()? onOpen;
@@ -966,6 +1090,7 @@ class MiniAppWebSocketHandle {
   final void Function(String error)? onError;
   final void Function(int code, String reason)? onClose;
 
+  HttpClient? _connectingClient;
   WebSocket? _socket;
   StreamSubscription<dynamic>? _sub;
   final List<Object> _pendingSends = <Object>[];
@@ -976,6 +1101,16 @@ class MiniAppWebSocketHandle {
   String _pendingCloseReason = '';
 
   int get readyState => _readyState;
+
+  void _abortConnectingClient() {
+    final client = _connectingClient;
+    _connectingClient = null;
+    if (client != null) {
+      try {
+        client.close(force: true);
+      } catch (_) {}
+    }
+  }
 
   void _notifyClosed(int code, String reason) {
     if (_closeNotified) return;
@@ -988,6 +1123,9 @@ class MiniAppWebSocketHandle {
     String url,
     List<String>? protocols, {
     MiniAppHostResolver? hostResolver,
+    required Duration connectTimeout,
+    HttpClient Function()? httpClientFactory,
+    MiniAppWebSocketConnector? webSocketConnector,
   }) async {
     final uri = Uri.tryParse(url.trim());
     if (uri == null ||
@@ -997,14 +1135,15 @@ class MiniAppWebSocketHandle {
       _notifyClosed(1006, 'invalid_url');
       return;
     }
-    const connectTimeout = Duration(seconds: 15);
+    final effectiveTimeout =
+        connectTimeout.isNegative ? Duration.zero : connectTimeout;
     final stopwatch = Stopwatch()..start();
     Duration remainingBudget() {
-      final left = connectTimeout - stopwatch.elapsed;
+      final left = effectiveTimeout - stopwatch.elapsed;
       if (left <= Duration.zero) {
         throw TimeoutException(
-          'WebSocket 连接超时 (${connectTimeout.inMilliseconds}ms)',
-          connectTimeout,
+          'WebSocket 连接超时 (${effectiveTimeout.inMilliseconds}ms)',
+          effectiveTimeout,
         );
       }
       return left;
@@ -1036,13 +1175,75 @@ class MiniAppWebSocketHandle {
         _notifyClosed(_pendingCloseCode, _pendingCloseReason);
         return;
       }
-      final ws = await WebSocket.connect(uri.toString(), protocols: protocols)
-          .timeout(remainingBudget());
+
+      final budget = remainingBudget();
+      final client = (httpClientFactory?.call() ?? HttpClient())
+        ..connectionTimeout = budget;
+      _connectingClient = client;
+
+      var handshakeAbandoned = false;
+      var closedEarlyWs = false;
+      void closeEarlyWsSafely(WebSocket socket) {
+        if (closedEarlyWs) return;
+        closedEarlyWs = true;
+        unawaited(
+          socket
+              .close(_pendingCloseCode, _pendingCloseReason)
+              .timeout(const Duration(seconds: 2))
+              .catchError((_) {}),
+        );
+      }
+
+      final connector = webSocketConnector ?? WebSocket.connect;
+      final connectFuture = connector(
+        uri.toString(),
+        protocols: protocols,
+        customClient: client,
+      );
+
+      // Late-completion guard: if connectFuture completes after a timeout or
+      // early close(), immediately close the returned WebSocket and release
+      // the HttpClient so sockets and memory never leak.
+      unawaited(
+        connectFuture.then<void>(
+          (WebSocket lateWs) {
+            if (handshakeAbandoned || _closeRequested) {
+              _abortConnectingClient();
+              try {
+                client.close(force: true);
+              } catch (_) {}
+              closeEarlyWsSafely(lateWs);
+            }
+          },
+          onError: (Object _, StackTrace __) {
+            // Active errors are handled by the awaiting try/catch below;
+            // late errors after timeout/close() are intentionally absorbed.
+          },
+        ),
+      );
+
+      final WebSocket ws;
+      try {
+        ws = await connectFuture.timeout(budget);
+      } catch (_) {
+        handshakeAbandoned = true;
+        _abortConnectingClient();
+        rethrow;
+      }
+
       if (_closeRequested) {
-        await ws.close(_pendingCloseCode, _pendingCloseReason).catchError((_) {});
+        handshakeAbandoned = true;
+        _abortConnectingClient();
+        closeEarlyWsSafely(ws);
         _notifyClosed(_pendingCloseCode, _pendingCloseReason);
         return;
       }
+
+      _connectingClient = null;
+      try {
+        client.close();
+      } catch (_) {}
+
       _socket = ws;
       _readyState = 1;
       onOpen?.call();
@@ -1068,8 +1269,13 @@ class MiniAppWebSocketHandle {
         },
       );
     } catch (e) {
-      onError?.call(e.toString());
-      _notifyClosed(1006, e.toString());
+      _abortConnectingClient();
+      if (!_closeRequested) {
+        onError?.call(e.toString());
+        _notifyClosed(1006, e.toString());
+      } else {
+        _notifyClosed(_pendingCloseCode, _pendingCloseReason);
+      }
     }
   }
 
@@ -1101,6 +1307,7 @@ class MiniAppWebSocketHandle {
     _pendingCloseCode = code;
     _pendingCloseReason = reason;
     _readyState = 2;
+    _abortConnectingClient();
     final ws = _socket;
     if (ws != null) {
       unawaited(

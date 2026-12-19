@@ -225,8 +225,137 @@ function collectNodeModulesRoots(ctx) {
   return out;
 }
 
-function resolveBundleDirectory(bundleName, roots) {
-  if (!bundleName || typeof bundleName !== 'string' || bundleName.includes('..') || bundleName.includes('\\')) {
+const ASCII_CONTROL_OR_NUL_RE = /[\x00-\x1f\x7f]/;
+const MAX_NPM_SEARCH_BYTES = 1024 * 1024; // 1 MiB
+
+function hasControlChars(value) {
+  return typeof value === 'string' && ASCII_CONTROL_OR_NUL_RE.test(value);
+}
+
+function expandIpv6Groups(rawIp) {
+  let ip = String(rawIp || '').toLowerCase();
+  const zoneIdx = ip.indexOf('%');
+  if (zoneIdx !== -1) ip = ip.slice(0, zoneIdx);
+  const lastColon = ip.lastIndexOf(':');
+  if (lastColon !== -1 && ip.slice(lastColon + 1).includes('.')) {
+    const v4Parts = ip.slice(lastColon + 1).split('.').map((p) => Number(p));
+    if (v4Parts.length !== 4 || v4Parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return null;
+    }
+    const hi = ((v4Parts[0] << 8) | v4Parts[1]).toString(16);
+    const lo = ((v4Parts[2] << 8) | v4Parts[3]).toString(16);
+    ip = `${ip.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = ip.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  let parts;
+  if (halves.length === 2) {
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    parts = [...left, ...Array(missing).fill('0'), ...right];
+  } else {
+    if (left.length !== 8) return null;
+    parts = left;
+  }
+  const groups = parts.map((p) => (/^[0-9a-f]{1,4}$/.test(p) ? parseInt(p, 16) : NaN));
+  if (groups.some((n) => !Number.isInteger(n))) return null;
+  return groups;
+}
+
+function isLinkLocalOrMetadataHost(hostname) {
+  let host = String(hostname || '').trim().toLowerCase().replace(/\.+$/, '');
+  if (!host) return true;
+  if (host === 'metadata.google.internal' || host === 'metadata.goog') return true;
+  if (host.startsWith('[') && host.endsWith(']')) {
+    host = host.slice(1, -1);
+  }
+  if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(host)) {
+    return true;
+  }
+  if (host.includes(':')) {
+    const groups = expandIpv6Groups(host);
+    if (!groups) return true;
+    if ((groups[0] & 0xffc0) === 0xfe80) return true;
+    const isZeroPrefix4 = groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0;
+    if (isZeroPrefix4 && groups[4] === 0 && groups[5] === 0xffff && groups[6] === 0xa9fe) return true;
+    if (isZeroPrefix4 && groups[4] === 0xffff && groups[5] === 0 && groups[6] === 0xa9fe) return true;
+    if (isZeroPrefix4 && groups[4] === 0 && groups[5] === 0 && groups[6] === 0xa9fe) return true;
+  }
+  return false;
+}
+
+export function normalizeDiscoverUrl(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    if (u.username || u.password) return null;
+    if (isLinkLocalOrMetadataHost(u.hostname)) return null;
+    return `${u.origin}${u.pathname.replace(/\/+$/, '')}`;
+  } catch {
+    return null;
+  }
+}
+
+export function validateHttpMarketUrl(raw) {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed) {
+    throw new GbridgeError(400, 'gbridge/validation_error', '无效的插件市场索引 URL');
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new GbridgeError(400, 'gbridge/validation_error', `无效的插件市场索引 URL: ${trimmed}`);
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new GbridgeError(400, 'gbridge/validation_error', `插件市场索引必须使用 http 或 https: ${trimmed}`);
+  }
+  return trimmed;
+}
+
+async function readJsonResponseWithLimit(resp, maxBytes) {
+  if (resp.body && typeof resp.body.getReader === 'function') {
+    const reader = resp.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        const buf = Buffer.isBuffer(value)
+          ? value
+          : Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+        total += buf.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`插件市场响应体超过 ${maxBytes} 字节上限`);
+        }
+        chunks.push(buf);
+      }
+    } finally {
+      reader.releaseLock?.();
+    }
+    return JSON.parse(Buffer.concat(chunks, total).toString('utf8'));
+  }
+  const text = await resp.text();
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+    throw new Error(`插件市场响应体超过 ${maxBytes} 字节上限`);
+  }
+  return JSON.parse(text);
+}
+
+export function resolveBundleDirectory(bundleName, roots) {
+  if (
+    !bundleName ||
+    typeof bundleName !== 'string' ||
+    hasControlChars(bundleName) ||
+    bundleName.includes('..') ||
+    bundleName.includes('\\')
+  ) {
     return null;
   }
   if (bundleName === 'dsh-gbridge') {
@@ -240,8 +369,14 @@ function resolveBundleDirectory(bundleName, roots) {
   return null;
 }
 
-async function resolveBundlePackageAsync(bundleName, roots) {
-  if (!bundleName || typeof bundleName !== 'string' || bundleName.includes('..') || bundleName.includes('\\')) {
+export async function resolveBundlePackageAsync(bundleName, roots) {
+  if (
+    !bundleName ||
+    typeof bundleName !== 'string' ||
+    hasControlChars(bundleName) ||
+    bundleName.includes('..') ||
+    bundleName.includes('\\')
+  ) {
     return null;
   }
   const candidates = [];
@@ -651,29 +786,18 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
 
   router.post('/providers/discover', async (req, res, { peer }) => {
     const body = await readJsonBody(req);
-    const settingsNs = body.settingsNs ?? body.ns ?? 'llm-pi-ai';
-    let requestObj = body.request;
-    if (!requestObj || typeof requestObj !== 'object') {
-      requestObj = {};
-      for (const k of ['provider', 'baseURL', 'baseUrl', 'apiBase', 'api', 'apiKey']) {
-        if (body[k] !== undefined && body[k] !== '') requestObj[k] = body[k];
+    const settingsNs = typeof (body.settingsNs ?? body.ns) === 'string' && String(body.settingsNs ?? body.ns).trim()
+      ? String(body.settingsNs ?? body.ns).trim()
+      : 'llm-pi-ai';
+    const rawSource = isPlainObject(body.request) ? body.request : body;
+    // Strict whitelist pruning: retain only provider, baseURL, api, apiKey (drop url/endpoint/headers etc.)
+    let requestObj = {};
+    for (const k of ['provider', 'api', 'apiKey']) {
+      if (typeof rawSource[k] === 'string' && rawSource[k] !== '') {
+        requestObj[k] = rawSource[k];
       }
-    } else {
-      requestObj = { ...requestObj };
     }
-    const normalizeDiscoverUrl = (raw) => {
-      if (typeof raw !== 'string' || !raw.trim()) return null;
-      try {
-        const u = new URL(raw.trim());
-        if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-        return `${u.origin}${u.pathname.replace(/\/+$/, '')}`;
-      } catch {
-        return null;
-      }
-    };
-    const rawTargetUrl = requestObj.baseURL ?? requestObj.baseUrl ?? requestObj.apiBase;
-    delete requestObj.baseUrl;
-    delete requestObj.apiBase;
+    const rawTargetUrl = rawSource.baseURL ?? rawSource.baseUrl ?? rawSource.apiBase;
     const hasTargetUrl = rawTargetUrl !== undefined && rawTargetUrl !== null && String(rawTargetUrl).trim() !== '';
     const requestedNormUrl = hasTargetUrl ? normalizeDiscoverUrl(String(rawTargetUrl)) : null;
     if (hasTargetUrl && !requestedNormUrl) {
@@ -682,8 +806,8 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
     if (requestedNormUrl) {
       requestObj.baseURL = requestedNormUrl;
     }
-    // Resolve stored DSH credential ref server-side ONLY when the target baseURL strictly matches
-    // an already-configured provider using that exact apiKeyEnv (prevents secret exfiltration to arbitrary URLs).
+    // Resolve stored DSH credential ref server-side ONLY when the target baseURL (or provider when baseURL is omitted)
+    // strictly matches a whitelisted built-in provider or an already-configured provider using that exact apiKeyEnv.
     const BUILTIN_CRED_DEFAULT_URLS = {
       DEEPSEEK_API_KEY: ['https://api.deepseek.com', 'https://api.deepseek.com/v1'],
       OPENAI_API_KEY: ['https://api.openai.com', 'https://api.openai.com/v1'],
@@ -695,45 +819,89 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
       ],
       OPENROUTER_API_KEY: ['https://openrouter.ai/api/v1'],
     };
+    const BUILTIN_CRED_PROVIDERS = {
+      DEEPSEEK_API_KEY: ['deepseek', 'deepseek-official'],
+      OPENAI_API_KEY: ['openai'],
+      ANTHROPIC_API_KEY: ['anthropic'],
+      GEMINI_API_KEY: ['gemini', 'google'],
+      OPENROUTER_API_KEY: ['openrouter'],
+    };
     const envRef = typeof body.apiKeyEnv === 'string' ? body.apiKeyEnv.trim() : '';
+    const requestedProvider = typeof requestObj.provider === 'string' ? requestObj.provider.trim().toLowerCase() : '';
     if (!requestObj.apiKey && envRef && VALID_CRED_REF_RE.test(envRef)) {
       let authorized = false;
       const defaultAllowed = (BUILTIN_CRED_DEFAULT_URLS[envRef] ?? [])
         .map((u) => normalizeDiscoverUrl(u))
         .filter(Boolean);
-      if (!requestedNormUrl || defaultAllowed.includes(requestedNormUrl)) {
+      const builtinProviders = BUILTIN_CRED_PROVIDERS[envRef] ?? [];
+      if (requestedNormUrl) {
+        if (defaultAllowed.includes(requestedNormUrl)) {
+          authorized = true;
+        }
+      } else if (requestedProvider && builtinProviders.includes(requestedProvider)) {
         authorized = true;
       }
+
+      const matchesSavedProvider = (entry, entryKey) => {
+        if (!requestedProvider) return false;
+        const candidates = [entryKey, entry?.id, entry?.provider, entry?.name]
+          .filter((v) => typeof v === 'string' && v.trim())
+          .map((v) => v.trim().toLowerCase());
+        return candidates.includes(requestedProvider);
+      };
+
+      const matchesNamespaceConfig = (nsName, val) => {
+        if (!val || typeof val !== 'object') return false;
+        const rootEnv = typeof val.apiKeyEnv === 'string' ? val.apiKeyEnv.trim() : '';
+        if (rootEnv && rootEnv === envRef) {
+          if (requestedNormUrl) {
+            const rootSavedNorm = normalizeDiscoverUrl(val.baseURL ?? val.apiBase);
+            if (rootSavedNorm && rootSavedNorm === requestedNormUrl) return true;
+          } else {
+            const nsLower = typeof nsName === 'string' ? nsName.trim().toLowerCase() : '';
+            const valProvider = typeof val.provider === 'string' ? val.provider.trim().toLowerCase() : '';
+            if (
+              nsName === settingsNs &&
+              (!requestedProvider ||
+                requestedProvider === nsLower ||
+                nsLower === `llm-${requestedProvider}` ||
+                (valProvider && valProvider === requestedProvider))
+            ) {
+              return true;
+            }
+          }
+        }
+        const customEntries = Array.isArray(val.customProviders)
+          ? val.customProviders.map((entry) => [null, entry])
+          : (val.customProviders && typeof val.customProviders === 'object'
+            ? Object.entries(val.customProviders)
+            : []);
+        const providerEntries = val.providers && typeof val.providers === 'object'
+          ? Object.entries(val.providers)
+          : [];
+        for (const [entryKey, entry] of [...customEntries, ...providerEntries]) {
+          if (!entry || typeof entry !== 'object') continue;
+          const entryEnv = typeof entry.apiKeyEnv === 'string' ? entry.apiKeyEnv.trim() : '';
+          if (entryEnv !== envRef) continue;
+          if (requestedNormUrl) {
+            const savedNorm = normalizeDiscoverUrl(entry.baseURL ?? entry.baseUrl ?? entry.apiBase);
+            if (savedNorm && savedNorm === requestedNormUrl) return true;
+          } else if (matchesSavedProvider(entry, entryKey)) {
+            return true;
+          }
+        }
+        return false;
+      };
+
       if (!authorized && gateway.has('settings/describe')) {
         try {
           const desc = await gateway.call('settings/describe', {}, { peer });
           for (const ns of desc?.namespaces ?? []) {
-            const val = ns?.value;
-            if (!val || typeof val !== 'object') continue;
-            // Support root-level apiKeyEnv namespaces (`llm-deepseek`, `llm-commandcode`)
-            const rootEnv = typeof val.apiKeyEnv === 'string' ? val.apiKeyEnv.trim() : '';
-            if (rootEnv && rootEnv === envRef) {
-              const rootSavedNorm = normalizeDiscoverUrl(val.baseURL ?? val.apiBase);
-              if (!requestedNormUrl || (rootSavedNorm && rootSavedNorm === requestedNormUrl)) {
-                authorized = true;
-                break;
-              }
+            const nsName = ns?.ns ?? ns?.name ?? ns?.id ?? '';
+            if (matchesNamespaceConfig(nsName, ns?.value)) {
+              authorized = true;
+              break;
             }
-            const customProviders = Array.isArray(val.customProviders)
-              ? val.customProviders
-              : (val.customProviders && typeof val.customProviders === 'object' ? Object.values(val.customProviders) : []);
-            const providersMap = val.providers && typeof val.providers === 'object' ? Object.values(val.providers) : [];
-            for (const entry of [...customProviders, ...providersMap]) {
-              if (!entry || typeof entry !== 'object') continue;
-              const entryEnv = typeof entry.apiKeyEnv === 'string' ? entry.apiKeyEnv.trim() : '';
-              if (entryEnv !== envRef) continue;
-              const savedNorm = normalizeDiscoverUrl(entry.baseURL ?? entry.baseUrl);
-              if (!requestedNormUrl || (savedNorm && savedNorm === requestedNormUrl)) {
-                authorized = true;
-                break;
-              }
-            }
-            if (authorized) break;
           }
         } catch (err) {
           logSuppressed(ctx?.logger, 'system', err, { detail: `settings/describe failed while verifying apiKeyEnv=${envRef}` });
@@ -744,40 +912,22 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
           try {
             const readRes = await gateway.call('settings/read', { ns: nsName }, { peer });
             const val = readRes?.value ?? readRes;
-            if (!val || typeof val !== 'object') continue;
-            const rootEnv = typeof val.apiKeyEnv === 'string' ? val.apiKeyEnv.trim() : '';
-            if (rootEnv && rootEnv === envRef) {
-              const rootSavedNorm = normalizeDiscoverUrl(val.baseURL ?? val.apiBase);
-              if (!requestedNormUrl || (rootSavedNorm && rootSavedNorm === requestedNormUrl)) {
-                authorized = true;
-                break;
-              }
+            if (matchesNamespaceConfig(nsName, val)) {
+              authorized = true;
+              break;
             }
-            const customProviders = Array.isArray(val.customProviders)
-              ? val.customProviders
-              : (val.customProviders && typeof val.customProviders === 'object' ? Object.values(val.customProviders) : []);
-            const providersMap = val.providers && typeof val.providers === 'object' ? Object.values(val.providers) : [];
-            for (const entry of [...customProviders, ...providersMap]) {
-              if (!entry || typeof entry !== 'object') continue;
-              const entryEnv = typeof entry.apiKeyEnv === 'string' ? entry.apiKeyEnv.trim() : '';
-              if (entryEnv !== envRef) continue;
-              const savedNorm = normalizeDiscoverUrl(entry.baseURL ?? entry.baseUrl);
-              if (!requestedNormUrl || (savedNorm && savedNorm === requestedNormUrl)) {
-                authorized = true;
-                break;
-              }
-            }
-            if (authorized) break;
           } catch (err) {
             logSuppressed(ctx?.logger, 'system', err, { detail: `settings/read(${nsName}) failed while verifying apiKeyEnv=${envRef}` });
           }
         }
       }
-      if (!authorized && requestedNormUrl) {
+      if (!authorized) {
         throw new GbridgeError(
           403,
           'gbridge/credential_base_url_mismatch',
-          'stored apiKeyEnv may only be resolved against its saved provider baseURL',
+          requestedNormUrl
+            ? 'stored apiKeyEnv may only be resolved against its saved provider baseURL'
+            : 'stored apiKeyEnv requires a matching builtin provider or saved provider configuration',
         );
       }
       if (authorized) {
@@ -1150,8 +1300,11 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
   }, { domain: 'plugins' });
 
   const handleReadBundleDetail = async (name, searchParams, res, peer) => {
-    const pkgName = String(name || '').trim();
-    if (!pkgName) throw new GbridgeError(400, 'gbridge/validation_error', 'bundle name is required');
+    const rawName = String(name || '');
+    const pkgName = rawName.trim();
+    if (!pkgName || hasControlChars(rawName)) {
+      throw new GbridgeError(400, 'gbridge/validation_error', 'bundle name is required');
+    }
     const language = searchParams.get('lang') || searchParams.get('language') || 'zh-CN';
     const refresh = searchParams.get('refresh') === '1' || searchParams.get('refresh') === 'true';
     if (gateway.has('pluginManager/readBundleDetail')) {
@@ -1188,12 +1341,23 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
   }, { domain: 'plugins' });
 
   router.get('/plugins/detail-file', async (_req, res, { searchParams }) => {
-    const bundleName = String(searchParams.get('bundle') || '').trim();
-    const docPath = String(searchParams.get('document') || 'README.md').trim();
-    const relPath = String(searchParams.get('path') || '').trim();
+    const rawBundle = searchParams.get('bundle') ?? '';
+    const rawDoc = searchParams.get('document');
+    const rawRel = searchParams.get('path') ?? '';
+    const bundleName = String(rawBundle).trim();
+    const docPath = String(rawDoc === null ? 'README.md' : rawDoc).trim();
+    const relPath = String(rawRel).trim();
     if (
       !bundleName ||
       !relPath ||
+      hasControlChars(rawBundle) ||
+      (rawDoc !== null && hasControlChars(rawDoc)) ||
+      hasControlChars(rawRel) ||
+      hasControlChars(bundleName) ||
+      hasControlChars(docPath) ||
+      hasControlChars(relPath) ||
+      bundleName.includes('..') ||
+      bundleName.includes('\\') ||
       relPath.includes('..') ||
       relPath.includes('\\') ||
       relPath.startsWith('/') ||
@@ -1325,19 +1489,8 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
   router.put('/plugins/market/indexes', async (req, res, { peer }) => {
     const body = await readJsonBody(req);
     const urls = Array.isArray(body.urls)
-      ? body.urls.map((u) => String(u || '').trim()).filter(Boolean)
+      ? body.urls.map((u) => String(u || '').trim()).filter(Boolean).map((u) => validateHttpMarketUrl(u))
       : [];
-    for (const u of urls) {
-      let parsed;
-      try {
-        parsed = new URL(u);
-      } catch {
-        throw new GbridgeError(400, 'gbridge/validation_error', `无效的插件市场索引 URL: ${u}`);
-      }
-      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-        throw new GbridgeError(400, 'gbridge/validation_error', `插件市场索引必须使用 http 或 https: ${u}`);
-      }
-    }
     if (!gateway.has('pluginMarket/setIndexes')) {
       throw new GbridgeError(501, 'gbridge/unsupported', '当前 DSH 版本不支持自定义插件市场索引');
     }
@@ -1349,15 +1502,16 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
     const body = await readJsonBody(req);
     const name = String(body.name || '').trim();
     if (!name) throw new GbridgeError(400, 'gbridge/validation_error', 'plugin name is required');
-    let url = typeof body.url === 'string' && body.url.trim() ? body.url.trim() : null;
+    const hasBodyUrl = body.url !== undefined && body.url !== null && String(body.url).trim() !== '';
+    let url = hasBodyUrl ? validateHttpMarketUrl(typeof body.url === 'string' ? body.url : '') : null;
     const version = typeof body.version === 'string' && body.version.trim() ? body.version.trim() : undefined;
     const language = typeof body.language === 'string' && body.language.trim() ? body.language.trim() : 'zh-CN';
     const refresh = Boolean(body.refresh);
 
     if (!url && gateway.has('pluginMarket/listIndexes')) {
       const indexes = await gateway.call('pluginMarket/listIndexes', {}, { peer }).catch(() => []);
-      if (Array.isArray(indexes) && indexes.length > 0) {
-        url = indexes[0]?.url ?? null;
+      if (Array.isArray(indexes) && indexes.length > 0 && indexes[0]?.url) {
+        url = validateHttpMarketUrl(String(indexes[0].url));
       }
     }
 
@@ -1410,23 +1564,15 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
     const rawLimit = Number(body.limit ?? body.query?.limit ?? 20);
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(50, Math.round(rawLimit))) : 20;
 
+    const hasBodyUrl = body.url !== undefined && body.url !== null && String(body.url).trim() !== '';
+    let validatedBodyUrl = hasBodyUrl ? validateHttpMarketUrl(typeof body.url === 'string' ? body.url : '') : null;
+
     if (gateway.has('pluginMarket/search')) {
-      let url = typeof body.url === 'string' && body.url.trim() ? body.url.trim() : null;
-      if (url) {
-        try {
-          const parsedUrl = new URL(url);
-          if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
-            throw new GbridgeError(400, 'gbridge/validation_error', 'market index URL must use http or https');
-          }
-        } catch (err) {
-          if (err instanceof GbridgeError) throw err;
-          throw new GbridgeError(400, 'gbridge/validation_error', 'invalid market index URL');
-        }
-      }
+      let url = validatedBodyUrl;
       if (!url && gateway.has('pluginMarket/listIndexes')) {
         const indexes = await gateway.call('pluginMarket/listIndexes', {}, { peer }).catch(() => []);
-        if (Array.isArray(indexes) && indexes.length > 0) {
-          url = indexes[0]?.url ?? null;
+        if (Array.isArray(indexes) && indexes.length > 0 && indexes[0]?.url) {
+          url = validateHttpMarketUrl(String(indexes[0].url));
         }
       }
       if (url) {
@@ -1477,13 +1623,28 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
           const npmUrl = `${regBase}/-/v1/search?text=${encodeURIComponent(searchTerm)}&size=${limit}`;
           const resp = await fetch(npmUrl, {
             headers: { accept: 'application/json' },
+            redirect: 'error',
             signal: controller.signal,
           });
-          if (resp.ok) {
-            data = await resp.json();
-            break;
+          if (!resp.ok) {
+            await resp.body?.cancel?.().catch(() => {});
+            lastSearchError = `HTTP ${resp.status}`;
+            continue;
           }
-          lastSearchError = `HTTP ${resp.status}`;
+          const contentType = String(resp.headers?.get?.('content-type') || '').toLowerCase();
+          if (!contentType.includes('application/json') && !/\bapplication\/[a-z0-9.+-]+\+json\b/.test(contentType)) {
+            await resp.body?.cancel?.().catch(() => {});
+            lastSearchError = `非预期的响应类型: ${contentType || 'unknown'}`;
+            continue;
+          }
+          const contentLength = Number(resp.headers?.get?.('content-length'));
+          if (Number.isFinite(contentLength) && contentLength > MAX_NPM_SEARCH_BYTES) {
+            await resp.body?.cancel?.().catch(() => {});
+            lastSearchError = `插件市场响应体超过 ${MAX_NPM_SEARCH_BYTES} 字节上限`;
+            continue;
+          }
+          data = await readJsonResponseWithLimit(resp, MAX_NPM_SEARCH_BYTES);
+          break;
         } catch (err) {
           lastSearchError = err?.name === 'AbortError' ? '搜索插件市场超时' : String(err?.message || err);
         } finally {

@@ -4761,13 +4761,16 @@ class _ModelFlatPlatter extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final isSolid = resolveAmbientGlassTier(context) == GrassBagGlassTier.solid;
-    final highContrast = MediaQuery.highContrastOf(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
     final fill = isSolid
         ? t.cardSolid
         : (t.isDark
-            ? Color.lerp(t.cardSolid, Colors.white, 0.04)!.withValues(alpha: 0.70)
-            : Colors.white.withValues(alpha: 0.78));
+            ? Color.lerp(t.cardSolid, Colors.white, isLiquid ? 0.035 : 0.055)!
+                .withValues(alpha: isLiquid ? 0.62 : 0.76)
+            : Colors.white.withValues(alpha: isLiquid ? 0.72 : 0.84));
 
     if (highContrast) {
       return DecoratedBox(
@@ -4858,7 +4861,8 @@ class _ModelGroupedPlatter extends StatelessWidget {
 }
 
 /// Low-contrast flat-translucent inset well nested inside platters or sheets
-/// (zero nested glass, zero Fresnel rim, zero shadow).
+/// (zero nested glass, zero Fresnel rim, zero shadow, borderless outside High
+/// Contrast mode; adapts translucency across `liquid` / `frosted` / `solid`).
 class _ModelInsetWell extends StatelessWidget {
   const _ModelInsetWell({
     required this.child,
@@ -4875,20 +4879,29 @@ class _ModelInsetWell extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final highContrast = MediaQuery.highContrastOf(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
     final Color fill;
-    final Color borderColor;
     if (accent != null) {
-      fill = accent!.withValues(alpha: t.isDark ? 0.13 : 0.085);
-      borderColor = accent!.withValues(alpha: t.isDark ? 0.22 : 0.16);
+      fill = accent!.withValues(
+        alpha: t.isDark
+            ? (isSolid ? 0.19 : (isLiquid ? 0.12 : 0.155))
+            : (isSolid ? 0.13 : (isLiquid ? 0.08 : 0.105)),
+      );
     } else {
       fill = t.isDark
-          ? Colors.white.withValues(alpha: 0.052)
-          : const Color(0xFF0F2236).withValues(alpha: 0.038);
-      borderColor = t.isDark
-          ? Colors.white.withValues(alpha: 0.075)
-          : const Color(0xFF0F2236).withValues(alpha: 0.06);
+          ? Colors.white.withValues(
+              alpha: isSolid ? 0.095 : (isLiquid ? 0.05 : 0.072),
+            )
+          : const Color(0xFF0F2236).withValues(
+              alpha: isSolid ? 0.072 : (isLiquid ? 0.036 : 0.052),
+            );
     }
+    final side = highContrast
+        ? BorderSide(color: t.sepStrong, width: 1.0)
+        : BorderSide.none;
 
     return Container(
       padding: padding,
@@ -4896,10 +4909,7 @@ class _ModelInsetWell extends StatelessWidget {
         color: fill,
         shape: RoundedSuperellipseBorder(
           borderRadius: BorderRadius.circular(borderRadius),
-          side: BorderSide(
-            color: highContrast ? t.sepStrong : borderColor,
-            width: highContrast ? 1.0 : 0.5,
-          ),
+          side: side,
         ),
       ),
       child: child,
@@ -4908,7 +4918,8 @@ class _ModelInsetWell extends StatelessWidget {
 }
 
 /// Calm low-contrast flat-translucent pill/tag for inside cards and rows
-/// (zero nested glass or specular Fresnel rims).
+/// (zero nested glass, zero specular Fresnel rims, borderless outside High
+/// Contrast mode; adapts translucency across `liquid` / `frosted` / `solid`).
 class _ModelNeutralPill extends StatelessWidget {
   const _ModelNeutralPill({
     required this.child,
@@ -4925,24 +4936,29 @@ class _ModelNeutralPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final highContrast = MediaQuery.highContrastOf(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
     final Color fill;
-    final Color borderColor;
     if (accent != null) {
-      fill = accent!.withValues(alpha: t.isDark ? 0.15 : 0.095);
-      borderColor = accent!.withValues(alpha: t.isDark ? 0.24 : 0.15);
+      fill = accent!.withValues(
+        alpha: t.isDark
+            ? (isSolid ? 0.21 : (isLiquid ? 0.145 : 0.175))
+            : (isSolid ? 0.145 : (isLiquid ? 0.09 : 0.118)),
+      );
     } else {
       fill = t.isDark
-          ? Colors.white.withValues(alpha: 0.072)
-          : const Color(0xFF0F2236).withValues(alpha: 0.05);
-      borderColor = t.isDark
-          ? Colors.white.withValues(alpha: 0.085)
-          : const Color(0xFF0F2236).withValues(alpha: 0.065);
+          ? Colors.white.withValues(
+              alpha: isSolid ? 0.115 : (isLiquid ? 0.068 : 0.09),
+            )
+          : const Color(0xFF0F2236).withValues(
+              alpha: isSolid ? 0.085 : (isLiquid ? 0.048 : 0.066),
+            );
     }
-    final side = BorderSide(
-      color: highContrast ? t.sepStrong : borderColor,
-      width: highContrast ? 0.9 : 0.5,
-    );
+    final side = highContrast
+        ? BorderSide(color: t.sepStrong, width: 1.0)
+        : BorderSide.none;
     final ShapeBorder shape = borderRadius != null
         ? RoundedSuperellipseBorder(
             borderRadius: BorderRadius.circular(borderRadius!),
@@ -4958,7 +4974,8 @@ class _ModelNeutralPill extends StatelessWidget {
   }
 }
 
-/// Restrained circular neutral icon button (flat translucent + 0.5px hairline)
+/// Restrained circular neutral icon button (flat translucent, borderless outside
+/// High Contrast mode, adapting translucency across `liquid` / `frosted` / `solid`)
 /// using native `CupertinoActivityIndicator` when loading.
 class _ModelIconCircleButton extends StatelessWidget {
   const _ModelIconCircleButton({
@@ -4974,15 +4991,20 @@ class _ModelIconCircleButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final highContrast = MediaQuery.highContrastOf(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
     final fill = t.isDark
-        ? Colors.white.withValues(alpha: 0.075)
-        : const Color(0xFF0F2236).withValues(alpha: 0.048);
-    final borderColor = highContrast
-        ? t.sepStrong
-        : (t.isDark
-            ? Colors.white.withValues(alpha: 0.095)
-            : const Color(0xFF0F2236).withValues(alpha: 0.07));
+        ? Colors.white.withValues(
+            alpha: isSolid ? 0.12 : (isLiquid ? 0.072 : 0.095),
+          )
+        : const Color(0xFF0F2236).withValues(
+            alpha: isSolid ? 0.085 : (isLiquid ? 0.046 : 0.065),
+          );
+    final side = highContrast
+        ? BorderSide(color: t.sepStrong, width: 1.0)
+        : BorderSide.none;
 
     return GrassBagSpringTap(
       onTap: onTap,
@@ -4995,12 +5017,7 @@ class _ModelIconCircleButton extends StatelessWidget {
         alignment: Alignment.center,
         decoration: ShapeDecoration(
           color: fill,
-          shape: CircleBorder(
-            side: BorderSide(
-              color: borderColor,
-              width: highContrast ? 1.0 : 0.5,
-            ),
-          ),
+          shape: CircleBorder(side: side),
         ),
         child: loading
             ? GrassBagActivityIndicator(radius: 7, color: t.primary)
@@ -5011,7 +5028,8 @@ class _ModelIconCircleButton extends StatelessWidget {
 }
 
 /// Crisp flat-translucent superellipse icon badge aligned with modern iOS 27
-/// restrained styling (subtle tinted translucency + uniform 0.5px hairline).
+/// restrained styling (borderless outside High Contrast mode; adapts tinted
+/// translucency across `liquid` / `frosted` / `solid`).
 class _ModelFrostedIconBadge extends StatelessWidget {
   const _ModelFrostedIconBadge({
     required this.icon,
@@ -5030,9 +5048,19 @@ class _ModelFrostedIconBadge extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
     final fg = t.isDark ? Color.lerp(accent, Colors.white, 0.24)! : accent;
-    final bg = accent.withValues(alpha: t.isDark ? 0.16 : 0.10);
-    final rim = accent.withValues(alpha: t.isDark ? 0.24 : 0.16);
+    final bg = accent.withValues(
+      alpha: t.isDark
+          ? (isSolid ? 0.23 : (isLiquid ? 0.155 : 0.19))
+          : (isSolid ? 0.155 : (isLiquid ? 0.095 : 0.125)),
+    );
+    final side = highContrast
+        ? BorderSide(color: t.sepStrong, width: 1.0)
+        : BorderSide.none;
     return Container(
       width: size,
       height: size,
@@ -5041,7 +5069,7 @@ class _ModelFrostedIconBadge extends StatelessWidget {
         color: bg,
         shape: RoundedSuperellipseBorder(
           borderRadius: BorderRadius.circular(radius),
-          side: BorderSide(color: rim, width: 0.5),
+          side: side,
         ),
       ),
       child: Icon(icon, size: iconSize, color: fg),
@@ -5080,21 +5108,18 @@ class _ModelFramelessEmptyHero extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final isSolid = resolveAmbientGlassTier(context) == GrassBagGlassTier.solid;
-    final highContrast = MediaQuery.highContrastOf(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
     final badgeFill = isSolid
         ? t.cardSolid
         : (t.isDark
-            ? Colors.white.withValues(alpha: 0.075)
-            : Colors.white.withValues(alpha: 0.82));
+            ? Colors.white.withValues(alpha: isLiquid ? 0.075 : 0.105)
+            : Colors.white.withValues(alpha: isLiquid ? 0.78 : 0.88));
     final badgeBorder = highContrast
         ? BorderSide(color: t.sepStrong, width: 1.0)
-        : BorderSide(
-            color: t.isDark
-                ? Colors.white.withValues(alpha: 0.11)
-                : const Color(0x180E1E32),
-            width: 0.5,
-          );
+        : BorderSide.none;
     final iconColor =
         t.isDark ? Color.lerp(accent, Colors.white, 0.22)! : accent;
 

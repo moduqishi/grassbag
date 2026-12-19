@@ -410,9 +410,18 @@ class AppAboutAndUpdateView extends ConsumerWidget {
                 : (GrassBagAppleNativeUi.isIpad(context)
                     ? 'GrassBag iPadOS 客户端'
                     : 'GrassBag iOS 客户端')));
-    final dividerColor = t.isDark
-        ? Colors.white.withValues(alpha: 0.08)
-        : const Color(0x140E1E32);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+    final dividerThickness = highContrast ? 1.0 : 0.5;
+    final dividerColor = highContrast
+        ? t.sepStrong
+        : isSolid
+            ? t.sep
+            : (t.isDark
+                ? Colors.white.withValues(alpha: isLiquid ? 0.065 : 0.085)
+                : Color(isLiquid ? 0x100E1E32 : 0x150E1E32));
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -599,8 +608,8 @@ class AppAboutAndUpdateView extends ConsumerWidget {
                 ),
                 if (s.appUpdateDownloading) ...[
                   Divider(
-                    height: 0.5,
-                    thickness: 0.5,
+                    height: dividerThickness,
+                    thickness: dividerThickness,
                     indent: 14,
                     endIndent: 14,
                     color: dividerColor,
@@ -680,7 +689,13 @@ class AppAboutAndUpdateView extends ConsumerWidget {
                   );
                 },
               ),
-              Divider(height: 0.5, thickness: 0.5, indent: 60, endIndent: 14, color: dividerColor),
+              Divider(
+                height: dividerThickness,
+                thickness: dividerThickness,
+                indent: 60,
+                endIndent: 14,
+                color: dividerColor,
+              ),
               GrassBagListTile(
                 leading: GrassBagFrostedIconBadge(
                   icon: CupertinoIcons.chevron_left_slash_chevron_right,
@@ -695,7 +710,13 @@ class AppAboutAndUpdateView extends ConsumerWidget {
                 onTap: () => unawaited(ctrl.openGitHubRepoPage()),
               ),
               if (!GrassBagAppleNativeUi.isIosOrIpad) ...[
-                Divider(height: 0.5, thickness: 0.5, indent: 60, endIndent: 14, color: dividerColor),
+                Divider(
+                  height: dividerThickness,
+                  thickness: dividerThickness,
+                  indent: 60,
+                  endIndent: 14,
+                  color: dividerColor,
+                ),
                 GrassBagListTile(
                   leading: GrassBagFrostedIconBadge(
                     icon: CupertinoIcons.cube_box_fill,
@@ -883,27 +904,33 @@ class _MirrorRouteChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
     final metricText = result.ok
         ? '${result.formattedSpeed}${result.latencyMs > 0 ? ' · ${result.latencyMs}ms' : ''}'
         : (result.error?.isNotEmpty == true ? result.error! : '不可用');
     final fillColor = isSelected
-        ? t.primary.withValues(alpha: t.isDark ? 0.16 : 0.10)
+        ? t.primary.withValues(
+            alpha: t.isDark
+                ? (isSolid ? 0.24 : (isLiquid ? 0.16 : 0.195))
+                : (isSolid ? 0.16 : (isLiquid ? 0.10 : 0.128)),
+          )
         : (result.ok
             ? (t.isDark
-                ? Colors.white.withValues(alpha: 0.055)
-                : const Color(0x0A0E1E32))
+                ? Colors.white.withValues(
+                    alpha: isSolid ? 0.105 : (isLiquid ? 0.055 : 0.078),
+                  )
+                : Color(isSolid ? 0x150E1E32 : (isLiquid ? 0x0A0E1E32 : 0x0F0E1E32)))
             : (t.isDark
-                ? Colors.white.withValues(alpha: 0.025)
-                : const Color(0x050E1E32)));
-    final borderColor = isSelected
-        ? t.primary.withValues(alpha: t.isDark ? 0.34 : 0.24)
-        : (result.ok
-            ? (t.isDark
-                ? Colors.white.withValues(alpha: 0.10)
-                : const Color(0x140E1E32))
-            : (t.isDark
-                ? Colors.white.withValues(alpha: 0.06)
-                : const Color(0x0E0E1E32)));
+                ? Colors.white.withValues(
+                    alpha: isSolid ? 0.065 : (isLiquid ? 0.028 : 0.044),
+                  )
+                : Color(isSolid ? 0x0C0E1E32 : (isLiquid ? 0x050E1E32 : 0x080E1E32))));
+    final borderSide = highContrast
+        ? BorderSide(color: t.sepStrong, width: 1.0)
+        : BorderSide.none;
     final activeFg = t.isDark ? Color.lerp(t.primary, Colors.white, 0.24)! : t.primary;
     return GrassBagSpringTap(
       enablePointerGlow: false,
@@ -915,7 +942,7 @@ class _MirrorRouteChip extends StatelessWidget {
           color: fillColor,
           shape: RoundedSuperellipseBorder(
             borderRadius: BorderRadius.circular(12),
-            side: BorderSide(color: borderColor, width: 0.5),
+            side: borderSide,
           ),
         ),
         child: Padding(
@@ -1283,13 +1310,16 @@ class _UpdateNeutralGlassCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final isSolid = resolveAmbientGlassTier(context) == GrassBagGlassTier.solid;
-    final highContrast = MediaQuery.highContrastOf(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
     final fill = isSolid
         ? t.cardSolid
         : (t.isDark
-            ? Color.lerp(t.cardSolid, Colors.white, 0.06)!.withValues(alpha: 0.54)
-            : Colors.white.withValues(alpha: 0.76));
+            ? Color.lerp(t.cardSolid, Colors.white, isLiquid ? 0.05 : 0.07)!
+                .withValues(alpha: isLiquid ? 0.52 : 0.68)
+            : Colors.white.withValues(alpha: isLiquid ? 0.72 : 0.84));
 
     if (highContrast) {
       return DecoratedBox(
@@ -1347,8 +1377,10 @@ class _UpdateBrandEmblem extends StatelessWidget {
   }
 }
 
-/// Flat-translucent semantic status pill with uniform `0.5px` micro-border and
-/// zero nested glass refraction.
+/// Flat-translucent semantic status pill without nested glass refraction.
+/// Removes the unconditional `0.5px` micro-border outside High Contrast mode,
+/// keeping a `1.0px` [GrassBagTokens.sepStrong] hairline only when High Contrast
+/// is enabled, and adapts fill translucency across `liquid` / `frosted` / `solid`.
 class _UpdateStatusPill extends StatelessWidget {
   const _UpdateStatusPill({
     required this.label,
@@ -1367,15 +1399,27 @@ class _UpdateStatusPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
     final fg = neutral
         ? t.text3
         : (t.isDark ? Color.lerp(accent, Colors.white, 0.22)! : accent);
     final bg = neutral
-        ? (t.isDark ? Colors.white.withValues(alpha: 0.065) : const Color(0x0D0E1E32))
-        : accent.withValues(alpha: t.isDark ? 0.16 : 0.10);
-    final rim = neutral
-        ? (t.isDark ? Colors.white.withValues(alpha: 0.10) : const Color(0x140E1E32))
-        : accent.withValues(alpha: t.isDark ? 0.28 : 0.18);
+        ? (t.isDark
+            ? Colors.white.withValues(
+                alpha: isSolid ? 0.115 : (isLiquid ? 0.065 : 0.088),
+              )
+            : Color(isSolid ? 0x160E1E32 : (isLiquid ? 0x0C0E1E32 : 0x100E1E32)))
+        : accent.withValues(
+            alpha: t.isDark
+                ? (isSolid ? 0.23 : (isLiquid ? 0.16 : 0.195))
+                : (isSolid ? 0.155 : (isLiquid ? 0.10 : 0.128)),
+          );
+    final side = highContrast
+        ? BorderSide(color: t.sepStrong, width: 1.0)
+        : BorderSide.none;
 
     return Container(
       padding: EdgeInsets.symmetric(
@@ -1384,9 +1428,7 @@ class _UpdateStatusPill extends StatelessWidget {
       ),
       decoration: ShapeDecoration(
         color: bg,
-        shape: StadiumBorder(
-          side: BorderSide(color: rim, width: 0.5),
-        ),
+        shape: StadiumBorder(side: side),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -1415,7 +1457,8 @@ class _UpdateStatusPill extends StatelessWidget {
 }
 
 /// Minimal flat-translucent version transition capsule (`vOld → vNew`) using
-/// tabular numerals and a uniform `0.5px` micro-border.
+/// tabular numerals, borderless outside High Contrast mode, and adapting fill
+/// translucency across `liquid` / `frosted` / `solid`.
 class _VersionTransitionPill extends StatelessWidget {
   const _VersionTransitionPill({
     super.key,
@@ -1433,13 +1476,19 @@ class _VersionTransitionPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
     final activeFg = t.isDark ? Color.lerp(t.primary, Colors.white, 0.24)! : t.primary;
-    final bg = t.isDark
-        ? t.primary.withValues(alpha: 0.13)
-        : t.primary.withValues(alpha: 0.08);
-    final rim = t.isDark
-        ? t.primary.withValues(alpha: 0.26)
-        : t.primary.withValues(alpha: 0.18);
+    final bg = t.primary.withValues(
+      alpha: t.isDark
+          ? (isSolid ? 0.21 : (isLiquid ? 0.13 : 0.168))
+          : (isSolid ? 0.14 : (isLiquid ? 0.08 : 0.11)),
+    );
+    final side = highContrast
+        ? BorderSide(color: t.sepStrong, width: 1.0)
+        : BorderSide.none;
 
     return Align(
       alignment: centered ? Alignment.center : Alignment.centerLeft,
@@ -1450,9 +1499,7 @@ class _VersionTransitionPill extends StatelessWidget {
         ),
         decoration: ShapeDecoration(
           color: bg,
-          shape: StadiumBorder(
-            side: BorderSide(color: rim, width: 0.5),
-          ),
+          shape: StadiumBorder(side: side),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
@@ -1498,8 +1545,9 @@ class _VersionTransitionPill extends StatelessWidget {
   }
 }
 
-/// Flat-translucent capsule progress bar with uniform `0.5px` track micro-border
-/// and clean semantic fill (falls back to [GrassBagProgressBar] when indeterminate).
+/// Flat-translucent capsule progress bar, borderless outside High Contrast mode,
+/// adapting track contrast across `liquid` / `frosted` / `solid` (falls back to
+/// [GrassBagProgressBar] when indeterminate).
 class _UpdateFlatProgressBar extends StatelessWidget {
   const _UpdateFlatProgressBar({
     required this.value,
@@ -1512,9 +1560,15 @@ class _UpdateFlatProgressBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
     final trackColor = t.isDark
-        ? Colors.white.withValues(alpha: 0.08)
-        : const Color(0x120E1E32);
+        ? Colors.white.withValues(
+            alpha: isSolid ? 0.14 : (isLiquid ? 0.085 : 0.112),
+          )
+        : Color(isSolid ? 0x1C0E1E32 : (isLiquid ? 0x110E1E32 : 0x160E1E32));
     if (value == null) {
       return GrassBagProgressBar(
         value: null,
@@ -1525,12 +1579,9 @@ class _UpdateFlatProgressBar extends StatelessWidget {
     }
     final clamped = value!.clamp(0.0, 1.0);
     final fillFg = t.isDark ? Color.lerp(color, Colors.white, 0.14)! : color;
-    final trackSide = BorderSide(
-      color: t.isDark
-          ? Colors.white.withValues(alpha: 0.10)
-          : const Color(0x140E1E32),
-      width: 0.5,
-    );
+    final trackSide = highContrast
+        ? BorderSide(color: t.sepStrong, width: 1.0)
+        : BorderSide.none;
     return Container(
       height: 6.5,
       decoration: ShapeDecoration(

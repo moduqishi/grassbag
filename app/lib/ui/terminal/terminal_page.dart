@@ -2782,36 +2782,29 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                       final darkTerm = GrassBagTokens.resolve(t.accent, Brightness.dark);
                       final consoleTier = resolveAmbientGlassTier(context);
                       final consoleSolid = consoleTier == GrassBagGlassTier.solid;
+                      final consoleFrosted = consoleTier == GrassBagGlassTier.frosted;
+                      final consoleHighContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
                       final consoleCard = DecoratedBox(
                         decoration: ShapeDecoration(
                           color: darkTerm.codeBg,
                           shape: RoundedSuperellipseBorder(
                             borderRadius: BorderRadius.circular(24),
-                            side: consoleSolid
+                            side: consoleHighContrast
                                 ? BorderSide(
                                     color: t.isDark
-                                        ? Colors.white.withValues(alpha: 0.10)
-                                        : Colors.black.withValues(alpha: 0.10),
-                                    width: 0.55,
+                                        ? Colors.white.withValues(alpha: 0.28)
+                                        : Colors.black.withValues(alpha: 0.28),
+                                    width: 1.0,
                                   )
-                                : (!t.isDark
+                                : (consoleSolid
                                     ? BorderSide(
-                                        color: Colors.black.withValues(alpha: 0.06),
-                                        width: 0.5,
+                                        color: t.isDark
+                                            ? Colors.white.withValues(alpha: 0.10)
+                                            : Colors.black.withValues(alpha: 0.10),
+                                        width: 0.55,
                                       )
                                     : BorderSide.none),
                           ),
-                          shadows: [
-                            BoxShadow(
-                              color: Colors.black.withValues(
-                                alpha: consoleSolid
-                                    ? (t.isDark ? 0.06 : 0.045)
-                                    : (t.isDark ? 0.08 : 0.055),
-                              ),
-                              blurRadius: consoleSolid ? 8 : 10,
-                              offset: Offset(0, consoleSolid ? 2 : 2.5),
-                            ),
-                          ],
                         ),
                         child: ClipRSuperellipse(
                           borderRadius: BorderRadius.circular(24),
@@ -2941,16 +2934,6 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                                               )
                                                             : BorderSide.none,
                                                       ),
-                                                      shadows: consoleSolid
-                                                          ? null
-                                                          : [
-                                                              BoxShadow(
-                                                                color: Colors.black
-                                                                    .withValues(alpha: 0.06),
-                                                                blurRadius: 6,
-                                                                offset: const Offset(0, 1.5),
-                                                              ),
-                                                            ],
                                                     ),
                                                     child: Row(
                                                       mainAxisSize: MainAxisSize.min,
@@ -2996,37 +2979,48 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                                   haptic: true,
                                                   onTap: _restartActiveTab,
                                                   child: CustomPaint(
-                                                    foregroundPainter: consoleSolid
-                                                        ? null
-                                                        : GrassBagFresnelRimPainter(
-                                                            isDark: true,
-                                                            isPill: true,
-                                                            accent: darkTerm.primaryHi,
-                                                            frosted: consoleTier ==
-                                                                GrassBagGlassTier.frosted,
-                                                            paintTopSheen: true,
-                                                            strokeWidth: 0.6,
-                                                          ),
+                                                    foregroundPainter:
+                                                        (consoleSolid || consoleHighContrast)
+                                                            ? null
+                                                            : GrassBagFresnelRimPainter(
+                                                                isDark: true,
+                                                                isPill: true,
+                                                                accent: darkTerm.primaryHi,
+                                                                frosted: consoleFrosted,
+                                                                paintTopSheen: false,
+                                                                strokeWidth: 0.55,
+                                                              ),
                                                     child: Container(
                                                       height: 34,
                                                       padding: const EdgeInsets.symmetric(horizontal: 12),
                                                       decoration: ShapeDecoration(
-                                                        gradient: LinearGradient(
-                                                          begin: Alignment.topCenter,
-                                                          end: Alignment.bottomCenter,
-                                                          colors: [
-                                                            Colors.white.withValues(alpha: 0.13),
-                                                            Colors.white.withValues(alpha: 0.06),
-                                                          ],
-                                                        ),
+                                                        color: consoleSolid
+                                                            ? Color.lerp(
+                                                                darkTerm.codeBar,
+                                                                Colors.white,
+                                                                0.10,
+                                                              )!
+                                                            : Color.lerp(
+                                                                darkTerm.codeBar,
+                                                                Colors.white,
+                                                                0.10,
+                                                              )!.withValues(
+                                                                alpha: consoleFrosted ? 0.86 : 0.74,
+                                                              ),
                                                         shape: StadiumBorder(
-                                                          side: consoleSolid
+                                                          side: consoleHighContrast
                                                               ? BorderSide(
                                                                   color: darkTerm.primaryHi
-                                                                      .withValues(alpha: 0.42),
-                                                                  width: 0.6,
+                                                                      .withValues(alpha: 0.78),
+                                                                  width: 1.0,
                                                                 )
-                                                              : BorderSide.none,
+                                                              : (consoleSolid
+                                                                  ? BorderSide(
+                                                                      color: darkTerm.primaryHi
+                                                                          .withValues(alpha: 0.42),
+                                                                      width: 0.55,
+                                                                    )
+                                                                  : BorderSide.none),
                                                         ),
                                                       ),
                                                       child: Row(
@@ -3059,38 +3053,49 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                                   haptic: true,
                                                   onTap: _quoteTerminalToChat,
                                                   child: CustomPaint(
-                                                    foregroundPainter: consoleSolid
-                                                        ? null
-                                                        : GrassBagFresnelRimPainter(
-                                                            isDark: true,
-                                                            isPill: true,
-                                                            accent: darkTerm.primaryHi,
-                                                            tinted: true,
-                                                            frosted: consoleTier ==
-                                                                GrassBagGlassTier.frosted,
-                                                            paintTopSheen: true,
-                                                            strokeWidth: 0.6,
-                                                          ),
+                                                    foregroundPainter:
+                                                        (consoleSolid || consoleHighContrast)
+                                                            ? null
+                                                            : GrassBagFresnelRimPainter(
+                                                                isDark: true,
+                                                                isPill: true,
+                                                                accent: darkTerm.primaryHi,
+                                                                tinted: true,
+                                                                frosted: consoleFrosted,
+                                                                paintTopSheen: false,
+                                                                strokeWidth: 0.55,
+                                                              ),
                                                     child: Container(
                                                       height: 34,
                                                       padding: const EdgeInsets.symmetric(horizontal: 12),
                                                       decoration: ShapeDecoration(
-                                                        gradient: LinearGradient(
-                                                          begin: Alignment.topCenter,
-                                                          end: Alignment.bottomCenter,
-                                                          colors: [
-                                                            darkTerm.primaryHi.withValues(alpha: 0.28),
-                                                            darkTerm.primary.withValues(alpha: 0.20),
-                                                          ],
-                                                        ),
+                                                        color: consoleSolid
+                                                            ? Color.lerp(
+                                                                darkTerm.codeBar,
+                                                                darkTerm.primary,
+                                                                0.42,
+                                                              )!
+                                                            : Color.lerp(
+                                                                darkTerm.codeBar,
+                                                                darkTerm.primaryHi,
+                                                                consoleFrosted ? 0.28 : 0.24,
+                                                              )!.withValues(
+                                                                alpha: consoleFrosted ? 0.88 : 0.76,
+                                                              ),
                                                         shape: StadiumBorder(
-                                                          side: consoleSolid
+                                                          side: consoleHighContrast
                                                               ? BorderSide(
                                                                   color: darkTerm.primaryHi
-                                                                      .withValues(alpha: 0.50),
-                                                                  width: 0.6,
+                                                                      .withValues(alpha: 0.86),
+                                                                  width: 1.0,
                                                                 )
-                                                              : BorderSide.none,
+                                                              : (consoleSolid
+                                                                  ? BorderSide(
+                                                                      color: darkTerm.primaryHi
+                                                                          .withValues(alpha: 0.50),
+                                                                      width: 0.55,
+                                                                    )
+                                                                  : BorderSide.none),
                                                         ),
                                                       ),
                                                       child: Row(
@@ -3211,19 +3216,6 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                                                       )
                                                                     : BorderSide.none,
                                                               ),
-                                                              shadows: glassTier ==
-                                                                      GrassBagGlassTier.solid
-                                                                  ? null
-                                                                  : [
-                                                                      BoxShadow(
-                                                                        color: Colors.black
-                                                                            .withValues(
-                                                                                alpha: 0.06),
-                                                                        blurRadius: 6,
-                                                                        offset:
-                                                                            const Offset(0, 1.5),
-                                                                      ),
-                                                                    ],
                                                             ),
                                                             child: Row(
                                                               mainAxisSize: MainAxisSize.min,
@@ -3686,12 +3678,12 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                         ),
                       ),
                     );
-                      if (consoleSolid) return consoleCard;
+                      if (consoleSolid || consoleHighContrast) return consoleCard;
                       return CustomPaint(
                         foregroundPainter: GrassBagFresnelRimPainter(
                           isDark: true,
                           borderRadius: 24,
-                          frosted: consoleTier == GrassBagGlassTier.frosted,
+                          frosted: consoleFrosted,
                           paintTopSheen: false,
                           strokeWidth: 0.55,
                         ),
@@ -4029,15 +4021,6 @@ class _TerminalGlassKeycap extends StatelessWidget {
                 )
               : BorderSide.none,
         ),
-        shadows: isSolid
-            ? null
-            : [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: 0.06),
-                  blurRadius: 2.0,
-                  offset: const Offset(0, 0.5),
-                ),
-              ],
       ),
       child: child,
     );

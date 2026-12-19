@@ -3542,15 +3542,6 @@ class ScriptingEngine extends ChangeNotifier {
       (a) => utf8.decode(base64Decode(a.firstOrNull?.toString().trim() ?? ''), allowMalformed: true),
     ));
     env.define('structuredClone', ScriptingHostFunction.sync((a) => _deepCloneValue(a.firstOrNull)));
-    env.define('queueMicrotask', ScriptingHostFunction.sync((a) {
-      if (a.isNotEmpty && a.first is ScriptingCallable && !_disposed) {
-        final cb = a.first as ScriptingCallable;
-        scheduleMicrotask(() {
-          if (!_disposed) unawaited(invokeCallback(cb));
-        });
-      }
-      return null;
-    }));
 
     // Standard JS Built-in Constructors: RegExp, Map, Set, URL, URLSearchParams, Uint8Array,
     // TextEncoder, TextDecoder, AbortController, Intl
@@ -3953,6 +3944,11 @@ class ScriptingEngine extends ChangeNotifier {
     });
 
     // Standard Web & Scripting Fetch/Network classes: Headers, FormData, Blob, Request, Response, WebSocket
+    env.define('Headers', <String, Object?>{
+      '__gb_builtin_type__': 'Headers',
+      '__ctor__': ScriptingHostFunction.sync((a) => createJsHeaders(a.firstOrNull)),
+    });
+
     env.define('FormData', <String, Object?>{
       '__gb_builtin_type__': 'FormData',
       '__ctor__': ScriptingHostFunction.sync((_) => createJsFormData()),
@@ -3979,6 +3975,56 @@ class ScriptingEngine extends ChangeNotifier {
         (headers['set'] as ScriptingCallable).callSync(['content-type', 'application/json; charset=utf-8']);
         init['headers'] = headers;
         return _createJsResponse([payload, init]);
+      }),
+      'error': ScriptingHostFunction.sync((_) => _createJsResponse([
+            null,
+            const <String, Object?>{
+              'status': 0,
+              'statusText': '',
+              'type': 'error',
+            },
+          ])),
+      'redirect': ScriptingHostFunction.sync((a) {
+        final rawUrl = a.isNotEmpty ? a[0] : null;
+        final url = rawUrl is Map && rawUrl['__gb_url__'] == true
+            ? (rawUrl['href']?.toString() ?? '')
+            : (rawUrl?.toString() ?? '');
+        if (url.isEmpty || Uri.tryParse(url) == null) {
+          throw _JsThrown(const <String, Object?>{
+            '__gb_error__': true,
+            'name': 'TypeError',
+            'message': 'Invalid URL for Response.redirect',
+          });
+        }
+        final int status;
+        if (a.length > 1 && a[1] != null) {
+          final n = _toNum(a[1]);
+          if (n.isNaN || n.isInfinite) {
+            throw _JsThrown(const <String, Object?>{
+              '__gb_error__': true,
+              'name': 'RangeError',
+              'message': 'Invalid redirect status code',
+            });
+          }
+          status = n.toInt();
+        } else {
+          status = 302;
+        }
+        const allowedRedirectStatuses = <int>{301, 302, 303, 307, 308};
+        if (!allowedRedirectStatuses.contains(status)) {
+          throw _JsThrown(<String, Object?>{
+            '__gb_error__': true,
+            'name': 'RangeError',
+            'message': 'Invalid redirect status code: $status',
+          });
+        }
+        return _createJsResponse([
+          null,
+          <String, Object?>{
+            'status': status,
+            'headers': <String, Object?>{'location': url},
+          },
+        ]);
       }),
       '__ctor__': ScriptingHostFunction.sync((a) => _createJsResponse(a)),
     });
@@ -5380,21 +5426,44 @@ class ScriptingEngine extends ChangeNotifier {
   /// Creates a case-insensitive Web/Scripting-standard `Headers` JS object.
   static Map<String, Object?> createJsHeaders([Object? init]) {
     final store = <String, String>{};
+    final setCookies = <String>[];
+
+    void appendEntry(String rawKey, Object? rawVal) {
+      final k = rawKey.toLowerCase();
+      final v = _toJsString(rawVal);
+      if (k == 'set-cookie') {
+        setCookies.add(v);
+      }
+      store[k] = store.containsKey(k) ? '${store[k]}, $v' : v;
+    }
+
     if (init is Map) {
       if (init['__gb_headers__'] is Map<String, String>) {
         store.addAll(init['__gb_headers__'] as Map<String, String>);
+        if (init['__gb_set_cookies__'] is List<String>) {
+          setCookies.addAll(init['__gb_set_cookies__'] as List<String>);
+        } else if (store.containsKey('set-cookie')) {
+          setCookies.add(store['set-cookie']!);
+        }
       } else {
         init.forEach((k, v) {
           final ks = k.toString();
           if (!ks.startsWith('__gb_') && v is! ScriptingCallable) {
-            store[ks.toLowerCase()] = _toJsString(v);
+            final kl = ks.toLowerCase();
+            final vs = _toJsString(v);
+            store[kl] = vs;
+            if (kl == 'set-cookie') {
+              setCookies
+                ..clear()
+                ..add(vs);
+            }
           }
         });
       }
     } else if (init is List) {
       for (final row in init) {
         if (row is List && row.length >= 2) {
-          store[row[0].toString().toLowerCase()] = _toJsString(row[1]);
+          appendEntry(row[0].toString(), row[1]);
         }
       }
     }
@@ -5402,10 +5471,12 @@ class ScriptingEngine extends ChangeNotifier {
     late final Map<String, Object?> obj;
     obj = <String, Object?>{
       '__gb_headers__': store,
+      '__gb_set_cookies__': setCookies,
       'get': ScriptingHostFunction.sync((a) {
         final k = a.firstOrNull?.toString().toLowerCase() ?? '';
         return store[k];
       }),
+      'getSetCookie': ScriptingHostFunction.sync((_) => List<Object?>.from(setCookies)),
       'has': ScriptingHostFunction.sync((a) {
         final k = a.firstOrNull?.toString().toLowerCase() ?? '';
         return store.containsKey(k);
@@ -5415,6 +5486,11 @@ class ScriptingEngine extends ChangeNotifier {
           final k = a[0].toString().toLowerCase();
           final v = a.length > 1 ? _toJsString(a[1]) : '';
           store[k] = v;
+          if (k == 'set-cookie') {
+            setCookies
+              ..clear()
+              ..add(v);
+          }
         }
         return null;
       }),
@@ -5422,12 +5498,18 @@ class ScriptingEngine extends ChangeNotifier {
         if (a.isNotEmpty) {
           final k = a[0].toString().toLowerCase();
           final v = a.length > 1 ? _toJsString(a[1]) : '';
-          store[k] = store.containsKey(k) ? '${store[k]}, $v' : v;
+          appendEntry(k, v);
         }
         return null;
       }),
       'delete': ScriptingHostFunction.sync((a) {
-        if (a.isNotEmpty) store.remove(a[0].toString().toLowerCase());
+        if (a.isNotEmpty) {
+          final k = a[0].toString().toLowerCase();
+          store.remove(k);
+          if (k == 'set-cookie') {
+            setCookies.clear();
+          }
+        }
         return null;
       }),
       'keys': ScriptingHostFunction.sync((_) => store.keys.toList()),
@@ -5510,6 +5592,38 @@ class ScriptingEngine extends ChangeNotifier {
     return obj;
   }
 
+  static List<int>? _tryExtractByteList(Object? raw) {
+    if (raw is List<int>) return raw;
+    if (raw is List) {
+      return <int>[for (final v in raw) _toNum(v).toInt() & 0xFF];
+    }
+    return null;
+  }
+
+  static List<int> _extractBodyBytes(Object? rawBody) {
+    if (rawBody == null) return const <int>[];
+    if (rawBody is Map && rawBody['__gb_uint8__'] is List<int>) {
+      return List<int>.from(rawBody['__gb_uint8__'] as List<int>);
+    }
+    if (rawBody is Map && rawBody.containsKey('__gb_arraybuffer__')) {
+      final ab = _tryExtractByteList(rawBody['__gb_arraybuffer__']);
+      if (ab != null) return List<int>.from(ab);
+    }
+    if (rawBody is Map && rawBody['__gb_blob__'] is List<int>) {
+      return List<int>.from(rawBody['__gb_blob__'] as List<int>);
+    }
+    if (rawBody is Map &&
+        rawBody.containsKey('__gb_usp__') &&
+        rawBody['toString'] is ScriptingCallable) {
+      final s = (rawBody['toString'] as ScriptingCallable).callSync(const <Object?>[])?.toString() ?? '';
+      return utf8.encode(s);
+    }
+    if (rawBody is List<int>) {
+      return List<int>.from(rawBody);
+    }
+    return utf8.encode(_toJsString(rawBody));
+  }
+
   Map<String, Object?> _createJsBlob(List<Object?> args) {
     final parts = args.isNotEmpty && args[0] is List ? args[0] as List : const <Object?>[];
     final opts = args.length > 1 && args[1] is Map ? args[1] as Map : const <String, Object?>{};
@@ -5519,13 +5633,18 @@ class ScriptingEngine extends ChangeNotifier {
         bytes.addAll(utf8.encode(p));
       } else if (p is Map && p['__gb_uint8__'] is List<int>) {
         bytes.addAll(p['__gb_uint8__'] as List<int>);
+      } else if (p is Map && p.containsKey('__gb_arraybuffer__')) {
+        final ab = _tryExtractByteList(p['__gb_arraybuffer__']);
+        if (ab != null) bytes.addAll(ab);
       } else if (p is Map && p['__gb_blob__'] is List<int>) {
         bytes.addAll(p['__gb_blob__'] as List<int>);
+      } else if (p is List<int>) {
+        bytes.addAll(p);
       } else if (p != null) {
         bytes.addAll(utf8.encode(_toJsString(p)));
       }
     }
-    final mime = opts['type']?.toString() ?? '';
+    final mime = (opts['type']?.toString() ?? '').toLowerCase();
     return <String, Object?>{
       '__gb_blob__': bytes,
       'size': bytes.length,
@@ -5533,6 +5652,27 @@ class ScriptingEngine extends ChangeNotifier {
       'text': ScriptingHostFunction.async((_) async => utf8.decode(bytes, allowMalformed: true)),
       'bytes': ScriptingHostFunction.async((_) async => _createUint8Array(bytes)),
       'arrayBuffer': ScriptingHostFunction.async((_) async => _createUint8Array(bytes)),
+      'slice': ScriptingHostFunction.sync((a) {
+        final len = bytes.length;
+        int clampOffset(Object? raw, int fallback) {
+          if (raw == null) return fallback;
+          final n = _toNum(raw);
+          if (n.isNaN) return 0;
+          if (n == double.infinity) return len;
+          if (n == double.negativeInfinity) return 0;
+          final i = n.truncate();
+          return i < 0 ? (len + i).clamp(0, len) : i.clamp(0, len);
+        }
+
+        final s = clampOffset(a.isNotEmpty ? a[0] : null, 0);
+        var e = clampOffset(a.length > 1 ? a[1] : null, len);
+        if (e < s) e = s;
+        final sliceType = a.length > 2 && a[2] != null ? a[2].toString().toLowerCase() : '';
+        return _createJsBlob([
+          <Object?>[_createUint8Array(bytes.sublist(s, e))],
+          <String, Object?>{'type': sliceType},
+        ]);
+      }),
     };
   }
 
@@ -5565,6 +5705,8 @@ class ScriptingEngine extends ChangeNotifier {
     if (init.containsKey('signal')) signal = init['signal'];
 
     final headers = createJsHeaders(headersInit);
+    final bytes = _extractBodyBytes(body);
+    final textBody = utf8.decode(bytes, allowMalformed: true);
     late final Map<String, Object?> req;
     req = <String, Object?>{
       '__gb_request__': true,
@@ -5573,6 +5715,19 @@ class ScriptingEngine extends ChangeNotifier {
       'headers': headers,
       'body': body,
       'signal': signal,
+      'text': ScriptingHostFunction.async((_) async => textBody),
+      'json': ScriptingHostFunction.async((_) async => jsonDecode(textBody)),
+      'bytes': ScriptingHostFunction.async((_) async => _createUint8Array(bytes)),
+      'arrayBuffer': ScriptingHostFunction.async((_) async => _createUint8Array(bytes)),
+      'blob': ScriptingHostFunction.async((_) async {
+        final headerType = (headers['get'] as ScriptingCallable).callSync(['content-type'])?.toString();
+        final blobType = headerType ??
+            (body is Map && body.containsKey('__gb_blob__') ? (body['type']?.toString() ?? '') : '');
+        return _createJsBlob([
+          <Object?>[_createUint8Array(bytes)],
+          <String, Object?>{'type': blobType},
+        ]);
+      }),
       'clone': ScriptingHostFunction.sync((_) => _createJsRequest([req])),
     };
     return req;
@@ -5585,23 +5740,14 @@ class ScriptingEngine extends ChangeNotifier {
         : const <String, Object?>{};
     final status = (init['status'] as num?)?.toInt() ?? 200;
     final statusText = init['statusText']?.toString() ?? (status >= 200 && status < 300 ? 'OK' : '');
+    final type = init['type']?.toString() ?? 'default';
     final headers = createJsHeaders(init['headers']);
-    final List<int> bytes;
-    if (rawBody is Map && rawBody['__gb_uint8__'] is List<int>) {
-      bytes = List<int>.from(rawBody['__gb_uint8__'] as List<int>);
-    } else if (rawBody is Map && rawBody['__gb_blob__'] is List<int>) {
-      bytes = List<int>.from(rawBody['__gb_blob__'] as List<int>);
-    } else if (rawBody is List<int>) {
-      bytes = List<int>.from(rawBody);
-    } else if (rawBody == null) {
-      bytes = const <int>[];
-    } else {
-      bytes = utf8.encode(_toJsString(rawBody));
-    }
+    final bytes = _extractBodyBytes(rawBody);
     final textBody = utf8.decode(bytes, allowMalformed: true);
     late final Map<String, Object?> resp;
     resp = <String, Object?>{
       '__gb_response__': true,
+      'type': type,
       'ok': status >= 200 && status < 300,
       'status': status,
       'statusText': statusText,
@@ -5612,7 +5758,7 @@ class ScriptingEngine extends ChangeNotifier {
       'bytes': ScriptingHostFunction.async((_) async => _createUint8Array(bytes)),
       'arrayBuffer': ScriptingHostFunction.async((_) async => _createUint8Array(bytes)),
       'blob': ScriptingHostFunction.async((_) async => _createJsBlob([
-            _createUint8Array(bytes),
+            <Object?>[_createUint8Array(bytes)],
             <String, Object?>{
               'type': (headers['get'] as ScriptingCallable).callSync(['content-type']) ?? '',
             },
@@ -5622,6 +5768,7 @@ class ScriptingEngine extends ChangeNotifier {
             <String, Object?>{
               'status': status,
               'statusText': statusText,
+              'type': type,
               'headers': headers,
               'url': resp['url'],
             },

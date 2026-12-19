@@ -1177,6 +1177,17 @@ bool get defaultEnterToSendForPlatform =>
     defaultTargetPlatform == TargetPlatform.linux;
 
 typedef ChatSessionScope = ({String host, String? session, bool temporary, int generation});
+
+final class _TurnSpeechAttempt {
+  _TurnSpeechAttempt(this.scope, this.turnId, this.utteranceId, {required this.temporary});
+
+  final ChatSessionScope scope;
+  final String turnId;
+  final String utteranceId;
+  final bool temporary;
+  bool dispatched = false;
+}
+
 typedef ChatPermissionRequest = ({ChatSessionScope scope, String preset, bool draft});
 typedef ChatPlanRequest = ({ChatSessionScope scope, bool enabled});
 typedef DeferredChatModel = ({
@@ -4720,10 +4731,30 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return s.trim();
   }
 
-  /// Toggles native Android Text-To-Speech read-aloud for an assistant turn.
-  Future<void> toggleSpeakTurn(String turnId, String rawMarkdown) async {
+  static int _nextTurnSpeechId = 0;
+  _TurnSpeechAttempt? _turnSpeech;
+
+  bool ownsSpeakingTurn(String turnId, ChatSessionScope scope) {
+    final attempt = _turnSpeech;
+    if (attempt == null || attempt.turnId != turnId) return false;
+    if (attempt.temporary) return attempt.scope == scope;
+    // Returning to an ordinary conversation can rebuild its view without
+    // changing the turn that is still playing.
+    return !scope.temporary &&
+        attempt.scope.host == scope.host &&
+        attempt.scope.session == scope.session;
+  }
+
+  /// Toggles native Text-To-Speech read-aloud for an assistant turn.
+  Future<void> toggleSpeakTurn(
+    String turnId,
+    String rawMarkdown, {
+    ChatSessionScope? temporaryView,
+  }) async {
+    final scope = state.chatScope;
+    if (temporaryView != null && temporaryView != scope) return;
     final native = GrassBagNativeBridge.instance;
-    if (state.isTtsSpeaking && state.activeTtsTurnId == turnId) {
+    if (state.isTtsSpeaking && ownsSpeakingTurn(turnId, scope)) {
       await stopSpeakingTurn();
       return;
     }
@@ -4736,19 +4767,30 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       showToast('当前环境暂不支持原生系统语音朗读', tone: ToastTone.info);
       return;
     }
+    final attempt = _TurnSpeechAttempt(
+      scope,
+      turnId,
+      'gb-turn-tts-${++_nextTurnSpeechId}',
+      temporary: scope.temporary || isEphemeralSessionId(scope.session),
+    );
+    _turnSpeech = attempt;
     state = state.copyWith(activeTtsTurnId: turnId, isTtsSpeaking: true);
-    final ok = await native.speakTts(spoken, utteranceId: 'turn:$turnId');
-    if (!ok && mounted) {
+    if (!mounted || !identical(_turnSpeech, attempt)) return;
+    attempt.dispatched = true;
+    final ok = await native.speakTts(spoken, utteranceId: attempt.utteranceId);
+    if (!ok && mounted && identical(_turnSpeech, attempt)) {
+      _turnSpeech = null;
       state = state.copyWith(clearActiveTtsTurnId: true, isTtsSpeaking: false);
       showToast('系统语音朗读不可用', tone: ToastTone.warn);
     }
   }
 
   Future<void> stopSpeakingTurn() async {
+    _turnSpeech = null;
+    final native = GrassBagNativeBridge.instance;
+    final stopped = native.hasNativeChannel ? native.stopTts() : null;
     state = state.copyWith(clearActiveTtsTurnId: true, isTtsSpeaking: false);
-    if (GrassBagNativeBridge.instance.hasNativeChannel) {
-      await GrassBagNativeBridge.instance.stopTts();
-    }
+    await stopped;
   }
   DateTime? _lastWarnToastAt;
   String? _lastToastText;
@@ -5018,6 +5060,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final prev = super.state;
     if (_temporaryCapture != null && prev.chatScope != value.chatScope) {
       _cancelTemporaryCapture();
+    }
+    final speech = _turnSpeech;
+    if (speech != null && speech.temporary && speech.scope != value.chatScope) {
+      _turnSpeech = null;
+      value = value.copyWith(clearActiveTtsTurnId: true, isTtsSpeaking: false);
+      // Enqueue on the same channel before publishing the next view. Do not
+      // retry after a new ordinary request may have taken over the device.
+      if (speech.dispatched) unawaited(GrassBagNativeBridge.instance.stopTts());
     }
     super.state = value;
     if (!identical(prev.sessions, value.sessions)) {
@@ -7001,14 +7051,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         } else if (evt.type == 'tts.state') {
           final st = evt.data['state']?.toString() ?? '';
           final uttId = evt.data['utteranceId']?.toString().trim() ?? '';
-          final expectedUttId = state.activeTtsTurnId != null ? 'turn:${state.activeTtsTurnId}' : '';
-          final matchesActive =
-              uttId.isEmpty || expectedUttId.isEmpty || uttId == expectedUttId || uttId.startsWith('$expectedUttId#');
+          final attempt = _turnSpeech;
+          if (attempt == null ||
+              (uttId != attempt.utteranceId && !uttId.startsWith('${attempt.utteranceId}#'))) {
+            return;
+          }
           if (st == 'done' || st == 'stopped' || st == 'error') {
-            if (matchesActive && (state.isTtsSpeaking || state.activeTtsTurnId != null)) {
-              state = state.copyWith(clearActiveTtsTurnId: true, isTtsSpeaking: false);
-            }
-          } else if (st == 'speaking' && matchesActive && !state.isTtsSpeaking) {
+            _turnSpeech = null;
+            state = state.copyWith(clearActiveTtsTurnId: true, isTtsSpeaking: false);
+          } else if (st == 'speaking' && !state.isTtsSpeaking) {
             state = state.copyWith(isTtsSpeaking: true);
           }
         } else if (evt.type == 'drag.state') {
@@ -32617,6 +32668,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   @override
   void dispose() {
+    final speech = _turnSpeech;
+    _turnSpeech = null;
+    if (speech != null && speech.temporary && speech.dispatched) {
+      unawaited(GrassBagNativeBridge.instance.stopTts());
+    }
     _cancelTemporaryCapture();
     _pendingMiniAppChatLaunch?.finish(MiniAppLaunchDecision.unavailable);
     _pendingMiniAppChatLaunch = null;

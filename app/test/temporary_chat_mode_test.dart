@@ -7700,4 +7700,278 @@ export default function App() {
       }
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));
   }
+
+  for (final scenario in [
+    'warm-explicit-exit',
+    'cold-accepted-before-exit',
+    'warm-window-detach',
+    'replacement-private-generation',
+    'ordinary-owner-preserved',
+    'late-failed-receipt-after-ordinary-start',
+    'same-turn-id-across-scopes',
+    'same-turn-restart',
+    'native-stop-failure',
+    'stale-temporary-view',
+  ]) {
+    testWidgets('D03 synthetic TTS ownership: $scenario', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(412, 915);
+      addTearDown(tester.view.reset);
+      final native = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      const channel = MethodChannel('dev.grassbag/native');
+      final calls = <String>[];
+      final temporaryAttempts = <String>[];
+      final ordinaryAttempts = <String>[];
+      String? pending;
+      String? playing;
+      var stops = 0;
+      final cold = scenario == 'cold-accepted-before-exit';
+      final ordinaryOwner = scenario == 'ordinary-owner-preserved';
+      final lateFailure = scenario == 'late-failed-receipt-after-ordinary-start';
+      final repeatAcrossScopes = scenario == 'same-turn-id-across-scopes';
+      final stopFails = scenario == 'native-stop-failure';
+      final delayedAck = Completer<bool>();
+      const temporaryText = 'Synthetic private TTS fixture.';
+      const ordinaryText = 'Synthetic ordinary TTS fixture.';
+      const temporaryTurn = 'tts-fixture-temporary-turn';
+      final ordinaryTurn = repeatAcrossScopes ? temporaryTurn : 'tts-fixture-ordinary-turn';
+      native.setMockMethodCallHandler(channel, (call) async {
+        switch (call.method) {
+          case 'tts.speak':
+            final arguments = Map<String, dynamic>.from(call.arguments as Map);
+            final id = arguments['utteranceId'] as String;
+            final spoken = arguments['text'];
+            expect([temporaryText, ordinaryText], contains(spoken));
+            final temp = spoken == temporaryText;
+            (temp ? temporaryAttempts : ordinaryAttempts).add(id);
+            calls.add(temp ? 'speak:temporary' : 'speak:ordinary');
+            if (temp && lateFailure) return delayedAck.future;
+            if (temp && cold) {
+              // Android can acknowledge before TextToSpeech initialization.
+              // The stop method clears this pending request before it starts.
+              pending = id;
+            } else {
+              playing = id;
+            }
+            return true;
+          case 'tts.stop':
+            stops++;
+            calls.add('stop');
+            if (stopFails) throw PlatformException(code: 'synthetic_stop_failed');
+            pending = null;
+            playing = null;
+            return true;
+          case 'ephemeral.clearTempFiles':
+            return true; // No device, paths, files or cleanup.
+          default:
+            return null;
+        }
+      });
+      addTearDown(() {
+        if (!delayedAck.isCompleted) delayedAck.complete(false);
+        native.setMockMethodCallHandler(channel, null);
+      });
+      Future<void> event(String state, String utteranceId) async {
+        await native.handlePlatformMessage(
+          'dev.grassbag/native_events',
+          const StandardMethodCodec().encodeSuccessEnvelope({
+            'type': 'tts.state',
+            'data': {'state': state, 'utteranceId': utteranceId},
+          }),
+          null,
+        );
+        await pumpAsyncFrames(tester, count: 4);
+      }
+
+      final host = _MockEphemeralHost()
+        ..retainOnReload = true
+        ..ordinaryHistory = 'Synthetic ordinary history.';
+      final container = ProviderContainer();
+      final ctrl = (await tester.runAsync(() async {
+        final c = ordinaryOwner
+            ? await connectOrdinary(host, provided: container)
+            : await connectTemporary(host, provided: container);
+        if (!ordinaryOwner) {
+          expect(await c.sendPrompt('Synthetic local host fixture.'), isTrue);
+          c.state = c.state.copyWith(isStreaming: false, sendStage: SendStage.idle);
+        }
+        return c;
+      }))!;
+      try {
+        if (ordinaryOwner) {
+          await tester.runAsync(() async {
+            await ctrl.toggleSpeakTurn(ordinaryTurn, ordinaryText);
+            expect(playing, ordinaryAttempts.single);
+            ctrl.startTemporaryChat(announce: false);
+            expect(await ctrl.sendPrompt('Synthetic chat without TTS.'), isTrue);
+            ctrl.exitTemporaryChat(silent: true);
+            await drainEventLoop(turns: 8);
+          });
+          expect(stops, 0);
+          expect(playing, ordinaryAttempts.single);
+          expect(ctrl.state.activeTtsTurnId, ordinaryTurn);
+          await tester.runAsync(() async {
+            ctrl.selectSession(host.ordinarySessionId);
+            await waitUntil(() => !ctrl.state.loadingSession && ctrl.state.turns.isNotEmpty);
+          });
+          final ordinaryReply = NormalizedTurn(
+            turnId: ordinaryTurn,
+            status: 'completed',
+            userMessage: const NormalizedUserMessage(id: 'tts-ordinary-user', text: 'Synthetic prompt.'),
+            assistantText: ordinaryText,
+          );
+          await tester.pumpWidget(UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: GrassBagTokens.resolve(GrassBagAccent.teal, Brightness.light)
+                  .toMaterialTheme(),
+              home: Scaffold(body: SingleChildScrollView(
+                child: TurnView(turn: ordinaryReply, isLastTurn: true, onOpenTerminal: _ttsFixtureNoop),
+              )),
+            ),
+          ));
+          final stop = find.byTooltip('停止朗读').hitTestable();
+          await pumpUntilCondition(tester, () => stop.evaluate().isNotEmpty,
+              reason: 'return to the original ordinary reply and keep its stop control');
+          await tester.tap(stop);
+          await pumpUntilCondition(tester, () => stops == 1);
+          expect(calls, ['speak:ordinary', 'stop']);
+          expect(playing, isNull);
+        } else {
+          const turn = NormalizedTurn(
+            turnId: temporaryTurn,
+            status: 'completed',
+            userMessage: NormalizedUserMessage(id: 'tts-fixture-prompt', text: 'Synthetic prompt.'),
+            assistantText: temporaryText,
+          );
+          await tester.pumpWidget(UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: GrassBagTokens.resolve(GrassBagAccent.teal, Brightness.light)
+                  .toMaterialTheme(),
+              home: Scaffold(body: Consumer(builder: (_, ref, __) {
+                if (!ref.watch(appProvider.select((s) => s.isTemporaryChat))) {
+                  return const Text('Synthetic ordinary stage');
+                }
+                return const SingleChildScrollView(
+                  child: TurnView(turn: turn, isLastTurn: true, onOpenTerminal: _ttsFixtureNoop),
+                );
+              })),
+            ),
+          ));
+          await finishStage2HydrationIfConnected(tester, ctrl);
+          final read = find.byTooltip('朗读回复').hitTestable();
+          await pumpUntilCondition(tester, () => read.evaluate().isNotEmpty,
+              reason: 'render real completed-reply read control');
+          if (scenario == 'stale-temporary-view') {
+            ctrl.exitTemporaryChat(silent: true);
+            // The retired widget can still receive a tap before the next frame.
+            expect(read, findsOneWidget);
+            await tester.tap(read);
+            await pumpAsyncFrames(tester);
+            expect(calls, isEmpty);
+            expect(ctrl.state.activeTtsTurnId, isNull);
+            return;
+          }
+          await tester.tap(read);
+          await pumpUntilCondition(tester, () => calls.isNotEmpty);
+          expect(calls, ['speak:temporary']);
+          final oldId = temporaryAttempts.single;
+          if (cold) {
+            expect(pending, oldId);
+            expect(playing, isNull);
+          } else if (!lateFailure) {
+            expect(playing, oldId);
+          }
+          expect(ctrl.state.activeTtsTurnId, temporaryTurn);
+          if (scenario == 'same-turn-restart') {
+            final stop = find.byTooltip('停止朗读').hitTestable();
+            await pumpUntilCondition(tester, () => stop.evaluate().isNotEmpty);
+            await tester.tap(stop);
+            await pumpUntilCondition(tester, () => stops == 1 && read.evaluate().isNotEmpty);
+            await tester.tap(read);
+            await pumpUntilCondition(tester, () => temporaryAttempts.length == 2);
+            final newId = temporaryAttempts.last;
+            await event('done', oldId);
+            expect(ctrl.state.activeTtsTurnId, temporaryTurn);
+            expect(playing, newId);
+            expect(newId, isNot(oldId));
+            await event('done', newId);
+            expect(ctrl.state.activeTtsTurnId, isNull);
+            expect(ctrl.state.isTtsSpeaking, isFalse);
+            expect(stops, 1);
+            return;
+          }
+          if (scenario == 'warm-window-detach') {
+            ctrl.handleAppDetached();
+          } else if (scenario == 'replacement-private-generation') {
+            final original = ctrl.state.chatScope;
+            ctrl.startTemporaryChat(announce: false);
+            expect(ctrl.state.chatScope, isNot(original));
+          } else {
+            ctrl.exitTemporaryChat(silent: true);
+          }
+          await pumpAsyncFrames(tester, count: 10);
+          final changingGeneration = scenario == 'replacement-private-generation';
+          expect(ctrl.state.isTemporaryChat, changingGeneration);
+          if (!changingGeneration) expect(find.byTooltip('朗读回复'), findsNothing);
+          if (lateFailure || repeatAcrossScopes || stopFails) {
+            if (stopFails) {
+              // A rejected native stop cannot certify physical silence. It
+              // must still retire App state and must not schedule a retry.
+              expect(stops, 1);
+              expect(playing, oldId);
+              expect(ctrl.state.activeTtsTurnId, isNull);
+              await event('speaking', oldId);
+              expect(ctrl.state.isTtsSpeaking, isFalse);
+            }
+            await tester.runAsync(() async {
+              ctrl.selectSession(host.ordinarySessionId);
+              await waitUntil(() => !ctrl.state.loadingSession && ctrl.state.turns.isNotEmpty);
+              await ctrl.toggleSpeakTurn(ordinaryTurn, ordinaryText);
+            });
+            final newId = ordinaryAttempts.single;
+            expect(playing, newId);
+            expect(ctrl.state.activeTtsTurnId, ordinaryTurn);
+            if (lateFailure) {
+              delayedAck.complete(false);
+              await pumpAsyncFrames(tester, count: 9);
+            } else {
+              await event('stopped', oldId);
+              await event('done', '');
+            }
+            debugPrint('D03 TTS: $scenario ordinaryActive=${ctrl.state.activeTtsTurnId == ordinaryTurn}; orderedStop=$stops.');
+            expect(ctrl.state.activeTtsTurnId, ordinaryTurn);
+            expect(ctrl.state.isTtsSpeaking, isTrue);
+            expect(playing, newId);
+            expect(newId, isNot(oldId));
+            expect(calls, ['speak:temporary', 'stop', 'speak:ordinary']);
+            await event('done', '$newId#1/2');
+            expect(ctrl.state.isTtsSpeaking, isFalse);
+            expect(ctrl.state.activeTtsTurnId, isNull);
+          } else {
+            if (cold && pending != null) {
+              playing = pending; // Initialization finishes after Flutter left.
+              pending = null;
+            }
+            debugPrint('D03 TTS: $scenario stopCount=$stops; ownershipCleared=${ctrl.state.activeTtsTurnId == null}; fakeStartedOrStillPlaying=${playing != null}.');
+            expect(stops, 1, reason: 'retired temporary owner must stop the native request');
+            expect(playing, isNull);
+            expect(ctrl.state.activeTtsTurnId, isNull);
+            expect(ctrl.state.isTtsSpeaking, isFalse);
+            await event('speaking', oldId);
+            expect(ctrl.state.isTtsSpeaking, isFalse);
+          }
+        }
+        expect(host.deletedNormalIds, isEmpty);
+      } finally {
+        if (!delayedAck.isCompleted) delayedAck.complete(false);
+        ctrl.startNewChat();
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 16));
+      }
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
 }
+
+void _ttsFixtureNoop() {}

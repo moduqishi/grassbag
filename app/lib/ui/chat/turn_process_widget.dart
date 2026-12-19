@@ -983,6 +983,7 @@ class TurnView extends ConsumerWidget {
     final lastProcessSegment = processSegments.isNotEmpty ? processSegments.last : null;
     final trailingIsProcess = segments.isNotEmpty && segments.last is _TurnProcessSegment;
 
+    final ctrl = ref.read(appProvider.notifier);
     final slice = ref.watch(
       appProvider.select(
         (s) => (
@@ -1049,11 +1050,12 @@ class TurnView extends ConsumerWidget {
                 s.turns.indexWhere((candidate) => candidate.turnId == turn.turnId);
             return idx >= 0 ? s.branchSiblingsForTurn(idx) : null;
           }(),
-          isSpeakingThisTurn: s.isTtsSpeaking && s.activeTtsTurnId == turn.turnId,
+          temporarySpeechScope: s.isTemporaryChat ? s.chatScope : null,
+          isSpeakingThisTurn:
+              s.isTtsSpeaking && ctrl.ownsSpeakingTurn(turn.turnId, s.chatScope),
         ),
       ),
     );
-    final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
     final isCancelledTurn = turn.status == 'cancelled' || turn.status == 'interrupted';
     final effectiveRegenerate = onRegenerate ??
@@ -1558,7 +1560,11 @@ class TurnView extends ConsumerWidget {
                     : null,
                 isTtsSpeaking: slice.isSpeakingThisTurn,
                 onToggleSpeak: combinedProseForActions.trim().isNotEmpty
-                    ? () => unawaited(ctrl.toggleSpeakTurn(turn.turnId, combinedProseForActions))
+                    ? () => unawaited(ctrl.toggleSpeakTurn(
+                          turn.turnId,
+                          combinedProseForActions,
+                          temporaryView: slice.temporarySpeechScope,
+                        ))
                     : null,
                 onCopy: () {
                   Clipboard.setData(ClipboardData(text: combinedProseForActions));

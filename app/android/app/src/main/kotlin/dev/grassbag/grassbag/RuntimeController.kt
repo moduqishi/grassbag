@@ -5940,6 +5940,40 @@ class RuntimeController private constructor(
         return dir
     }
 
+    private fun backupImportCacheDir(): File {
+        return File(ctx.cacheDir, "backup_import")
+    }
+
+    internal fun resolveSafeBackupFile(rawPath: String, allowImportCache: Boolean = false): File? {
+        val trimmed = rawPath.trim()
+        if (trimmed.isEmpty() || trimmed.indexOf('\u0000') >= 0) return null
+        val candidate = File(trimmed)
+        if (!candidate.name.endsWith(".gbag.enc")) return null
+        val rawStat = runCatching { Os.lstat(candidate.absolutePath) }.getOrNull() ?: return null
+        if (OsConstants.S_ISLNK(rawStat.st_mode) || !OsConstants.S_ISREG(rawStat.st_mode)) {
+            return null
+        }
+        val canonical = runCatching { candidate.canonicalFile }.getOrNull() ?: return null
+        if (!canonical.name.endsWith(".gbag.enc")) return null
+        val canonicalStat = runCatching { Os.lstat(canonical.absolutePath) }.getOrNull() ?: return null
+        if (OsConstants.S_ISLNK(canonicalStat.st_mode) || !OsConstants.S_ISREG(canonicalStat.st_mode)) {
+            return null
+        }
+        val allowedRoots = mutableListOf<File>()
+        runCatching { backupStorageDir().canonicalFile }.getOrNull()?.let { allowedRoots.add(it) }
+        if (allowImportCache) {
+            runCatching { backupImportCacheDir().canonicalFile }.getOrNull()?.let { allowedRoots.add(it) }
+        }
+        val canonicalPath = canonical.path
+        val insideAllowed = allowedRoots.any { root ->
+            val rootPath = root.path.trimEnd(File.separatorChar)
+            canonicalPath.startsWith(rootPath + File.separator)
+        }
+        if (!insideAllowed) return null
+        if (!canonical.exists() || !canonical.isFile) return null
+        return canonical
+    }
+
     private fun sha256Hex(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
@@ -6082,18 +6116,24 @@ class RuntimeController private constructor(
     private fun readAndVerifyBackupArchive(filePath: String, passphrase: String): Pair<JSONObject?, Map<String, ByteArray>> {
         val cleanPass = passphrase.trim()
         require(cleanPass.length >= 6) { "解密口令至少需要 6 位字符" }
-        val file = File(filePath)
-        require(file.exists() && file.isFile) { "未找到指定备份文件：$filePath" }
-        val maxEncryptedBackupBytes = 96L * 1024L * 1024L
+        val file = resolveSafeBackupFile(filePath, allowImportCache = true)
+            ?: throw SecurityException("备份文件路径不在允许的安全目录内或格式无效")
+        val maxEncryptedBackupBytes = MAX_BACKUP_TOTAL_BYTES
         require(file.length() in 1L..maxEncryptedBackupBytes) { "备份文件体积异常或超过 96 MB 安全上限" }
         val plainZip = vault.decryptWithPassphrase(file.readBytes(), cleanPass)
         val entries = LinkedHashMap<String, ByteArray>()
         var manifest: JSONObject? = null
         var totalDecoded = 0L
-        val maxRestoreBytes = 96L * 1024L * 1024L
+        var entryCount = 0
+        val maxRestoreBytes = MAX_BACKUP_TOTAL_BYTES
+        val maxEntryBytes = MAX_BACKUP_SINGLE_ENTRY_BYTES
         ZipInputStream(ByteArrayInputStream(plainZip)).use { zis ->
             while (true) {
                 val entry = zis.nextEntry ?: break
+                entryCount++
+                if (entryCount > MAX_BACKUP_ENTRIES) {
+                    throw IllegalStateException("备份归档条目数超过安全上限（$MAX_BACKUP_ENTRIES）")
+                }
                 val name = entry.name.replace('\\', '/')
                 if (name.isEmpty() ||
                     name.indexOf('\u0000') >= 0 ||
@@ -6105,9 +6145,14 @@ class RuntimeController private constructor(
                 if (!entry.isDirectory) {
                     val out = ByteArrayOutputStream()
                     val buf = ByteArray(8192)
+                    var entryDecoded = 0L
                     while (true) {
                         val n = zis.read(buf)
                         if (n <= 0) break
+                        entryDecoded += n.toLong()
+                        if (entryDecoded > maxEntryBytes) {
+                            throw IllegalStateException("备份单条目体积超过安全上限（16 MB）：$name")
+                        }
                         totalDecoded += n.toLong()
                         if (totalDecoded > maxRestoreBytes) {
                             throw IllegalStateException("备份解压体积超过安全上限（96 MB）")
@@ -6157,11 +6202,12 @@ class RuntimeController private constructor(
             }
         }
         val totalBytes = entries.values.sumOf { it.size.toLong() }
+        val fallbackLastModified = resolveSafeBackupFile(filePath, allowImportCache = true)?.lastModified() ?: 0L
         mapOf(
             "ok" to true,
             "schema" to (manifest?.optString("schema", "grassbag-backup-v1") ?: "grassbag-backup-v1"),
             "scope" to (manifest?.optString("scope", "runtime-meta + /root/.dsh") ?: "runtime-meta + /root/.dsh"),
-            "createdAtMs" to (manifest?.optLong("createdAtMs", File(filePath).lastModified()) ?: File(filePath).lastModified()),
+            "createdAtMs" to (manifest?.optLong("createdAtMs", fallbackLastModified) ?: fallbackLastModified),
             "includedCount" to entries.size,
             "skippedCount" to (manifestSkipped?.length() ?: 0),
             "skippedFiles" to skippedPreview,
@@ -6225,7 +6271,14 @@ class RuntimeController private constructor(
                                     if (backedUpMeta.has("sdcardMounted")) cur.put("sdcardMounted", backedUpMeta.optBoolean("sdcardMounted"))
                                     if (backedUpMeta.has("useSystemProxy")) cur.put("useSystemProxy", backedUpMeta.optBoolean("useSystemProxy"))
                                     val mirror = backedUpMeta.optString("customRuntimeMirrorUrl", "")
-                                    if (mirror.isNotEmpty()) cur.put("customRuntimeMirrorUrl", mirror)
+                                    if (mirror.isNotEmpty()) {
+                                        val safeMirror = validateRestoredRuntimeMirrorUrl(mirror)
+                                        if (safeMirror != null) {
+                                            cur.put("customRuntimeMirrorUrl", safeMirror)
+                                        } else {
+                                            Log.w(TAG, "restoreEncryptedBackup: ignored unsafe customRuntimeMirrorUrl from backup")
+                                        }
+                                    }
                                     val execMode = backedUpMeta.optString("executorMode", "")
                                     if (execMode == "tawcroot" || execMode == "proot") {
                                         cur.put("executorMode", execMode)
@@ -6525,6 +6578,9 @@ class RuntimeController private constructor(
         private const val TAG = "GrassBagRuntime"
         const val LOCAL_DSH_PORT = 13080
         private const val PACKED_LOCAL_TOKENS_KEY = "local_runtime_tokens_v1"
+        internal const val MAX_BACKUP_ENTRIES = 4096
+        internal const val MAX_BACKUP_SINGLE_ENTRY_BYTES = 16L * 1024L * 1024L
+        internal const val MAX_BACKUP_TOTAL_BYTES = 96L * 1024L * 1024L
 
         private val ALWAYS_DISABLED_ANDROID_PLUGINS = listOf(
             "otel",
@@ -6954,6 +7010,23 @@ class RuntimeController private constructor(
                 HostClassification.PUBLIC_OR_OTHER -> Unit
             }
             return hostClass
+        }
+
+        internal fun validateRestoredRuntimeMirrorUrl(rawUrl: String): String? {
+            if (rawUrl.isEmpty() || containsControlChar(rawUrl)) return null
+            val clean = rawUrl.trim().trimEnd('/')
+            if (clean.isEmpty()) return null
+            val preQuery = clean.substringBefore('?').substringBefore('#')
+            if (preQuery.contains('\\')) return null
+            val parsed = runCatching { URL(clean) }.getOrNull() ?: return null
+            if (!parsed.protocol.equals("https", ignoreCase = true)) return null
+            val uri = runCatching { URI(clean) }.getOrNull() ?: return null
+            if (uri.host.isNullOrBlank()) return null
+            val hostClass = runCatching {
+                validateHttpDownloadTarget(parsed, allowLoopback = false)
+            }.getOrNull() ?: return null
+            if (hostClass != HostClassification.PUBLIC_OR_OTHER) return null
+            return clean
         }
 
         internal fun validateInitialHttpDownloadUrl(rawUrl: String): Pair<URL, Boolean> {

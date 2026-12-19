@@ -912,12 +912,18 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 val rawName = call.argument<String>("filename")?.trim() ?: "GrassBag-Backup.gbag.enc"
                 runBg(result) {
                     runCatching {
-                        val src = File(path)
-                        if (!src.exists() || !src.isFile) {
+                        runCatching { runtimeReadyLatch.await() }
+                        val src = runtime?.resolveSafeBackupFile(path, allowImportCache = false)
+                        if (src == null) {
                             replySafe(result) { it.success(false) }
                             return@runBg
                         }
-                        val safeName = sanitizeSafeFileName(rawName, "GrassBag-Backup.gbag.enc")
+                        val sanitizedName = sanitizeSafeFileName(rawName, "GrassBag-Backup.gbag.enc")
+                        val safeName = if (sanitizedName.endsWith(".gbag.enc")) {
+                            sanitizedName
+                        } else {
+                            "$sanitizedName.gbag.enc"
+                        }
                         val shareDir = File(activity.cacheDir, "share").apply { mkdirs() }
                         val dest = File(shareDir, safeName)
                         if (dest.canonicalFile.parentFile != shareDir.canonicalFile) {

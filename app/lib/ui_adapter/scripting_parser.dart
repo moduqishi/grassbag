@@ -160,11 +160,22 @@ class ScFuncDecl extends ScStmt {
     required this.params,
     required this.body,
     this.isAsync = false,
+    this.isGenerator = false,
   });
   final String name;
   final List<ScFuncParam> params;
   final ScBlockStmt body;
   final bool isAsync;
+  final bool isGenerator;
+}
+
+class ScNamespaceDecl extends ScStmt {
+  const ScNamespaceDecl({
+    required this.path,
+    required this.body,
+  });
+  final List<String> path;
+  final List<ScStmt> body;
 }
 
 class ScEnumMember {
@@ -184,10 +195,12 @@ class ScClassField {
     required this.name,
     this.init,
     this.isStatic = false,
+    this.decorators = const [],
   });
   final String name;
   final ScExpr? init;
   final bool isStatic;
+  final List<ScExpr> decorators;
 }
 
 class ScClassMethod {
@@ -197,14 +210,25 @@ class ScClassMethod {
     required this.body,
     this.isStatic = false,
     this.isAsync = false,
+    this.isGenerator = false,
     this.kind = 'method', // constructor | method | get | set
+    this.decorators = const [],
   });
   final String name;
   final List<ScFuncParam> params;
   final ScBlockStmt body;
   final bool isStatic;
   final bool isAsync;
+  final bool isGenerator;
   final String kind;
+  final List<ScExpr> decorators;
+}
+
+class ScClassStaticItem {
+  const ScClassStaticItem.field(this.field) : block = null;
+  const ScClassStaticItem.block(this.block) : field = null;
+  final ScClassField? field;
+  final ScBlockStmt? block;
 }
 
 class ScClassDecl extends ScStmt {
@@ -213,11 +237,15 @@ class ScClassDecl extends ScStmt {
     this.superClass,
     this.fields = const [],
     this.methods = const [],
+    this.staticItems = const [],
+    this.decorators = const [],
   });
   final String name;
   final ScExpr? superClass;
   final List<ScClassField> fields;
   final List<ScClassMethod> methods;
+  final List<ScClassStaticItem> staticItems;
+  final List<ScExpr> decorators;
 }
 
 class ScReturnStmt extends ScStmt {
@@ -259,12 +287,14 @@ class ScForOfInStmt extends ScStmt {
     required this.left,
     required this.right,
     required this.body,
+    this.isAwait = false,
   });
   final bool isIn; // true = for..in, false = for..of
   final String? declKind;
   final ScPattern left;
   final ScExpr right;
   final ScStmt body;
+  final bool isAwait;
 }
 
 class ScSwitchCase {
@@ -381,11 +411,19 @@ class ScFuncExpr extends ScExpr {
     required this.params,
     required this.body,
     this.isAsync = false,
+    this.isGenerator = false,
   });
   final String? name;
   final List<ScFuncParam> params;
   final ScNode body; // ScBlockStmt or ScExpr
   final bool isAsync;
+  final bool isGenerator;
+}
+
+class ScYieldExpr extends ScExpr {
+  const ScYieldExpr({this.argument, this.delegate = false});
+  final ScExpr? argument;
+  final bool delegate;
 }
 
 class ScUnaryExpr extends ScExpr {
@@ -1174,19 +1212,24 @@ class ScriptingParser {
     }
   }
 
-  void _skipDecorators() {
+  List<ScExpr> _parseDecorators() {
+    final decorators = <ScExpr>[];
     _skipWs();
     while (_peek() == 0x40 /* @ */) {
       _pos++;
-      _parseIdent();
+      _skipWs();
+      ScExpr expr = ScIdentExpr(_parseIdent());
       while (_matchSym('.')) {
-        _parseIdent();
-      }
-      if (_peek() == 0x28) {
-        _parseCallArgs();
+        expr = ScMemberExpr(object: expr, property: ScLiteralExpr(_parseIdent()));
       }
       _skipWs();
+      if (_peek() == 0x28 /* ( */) {
+        expr = ScCallExpr(callee: expr, args: _parseCallArgs());
+      }
+      decorators.add(expr);
+      _skipWs();
     }
+    return decorators;
   }
 
   // -------------------------------------------------------------------------
@@ -1221,7 +1264,21 @@ class ScriptingParser {
     }
     if (_peek() == 0x7B) return _parseBlockStmt();
     if (_peek() == 0x40 /* TS decorator @foo or @foo(...) */) {
-      _skipDecorators();
+      final decorators = _parseDecorators();
+      if (_peekKeyword('export')) {
+        return _parseExportDecl(leadingDecorators: decorators);
+      }
+      if (_peekKeyword('abstract')) {
+        final saved = _pos;
+        _matchKeyword('abstract');
+        if (!_hasLineBreakBeforeNextToken() && _peekKeyword('class')) {
+          return _parseClassDecl(decorators: decorators);
+        }
+        _pos = saved;
+      }
+      if (_peekKeyword('class')) {
+        return _parseClassDecl(decorators: decorators);
+      }
       return _parseStmt();
     }
     if (_peekKeyword('declare')) {
@@ -1243,15 +1300,15 @@ class ScriptingParser {
       if (!_hasLineBreakBeforeNextToken()) {
         _skipWs();
         if (!_eof && _isIdentStart(_peek())) {
-          _parseIdent();
+          final nsPath = <String>[_parseIdent()];
           while (_matchSym('.')) {
-            _parseIdent();
+            nsPath.add(_parseIdent());
           }
           _skipWs();
           if (_peek() == 0x7B) {
-            _skipBalancedBraces();
+            final block = _parseBlockStmt();
             _consumeOptionalSemicolon();
-            return const ScEmptyStmt();
+            return ScNamespaceDecl(path: nsPath, body: block.body);
           }
         }
       }
@@ -1337,22 +1394,6 @@ class ScriptingParser {
       _pos = saved;
     }
     if (_peekKeyword('enum')) return _parseEnumDecl();
-    // Skip TypeScript / ES decorators (`@decorator` / `@decorator(...)`)
-    while (_peek() == 0x40 /* @ */) {
-      _pos++;
-      _skipWs();
-      if (!_eof && _isIdentStart(_peek())) {
-        _parseIdent();
-        while (_matchSym('.')) {
-          if (!_eof && _isIdentStart(_peek())) _parseIdent();
-        }
-        _skipWs();
-        if (_peek() == 0x28 /* ( */) {
-          _skipBalanced('(', ')');
-        }
-      }
-      _skipWs();
-    }
     if (_peekKeyword('abstract')) {
       final saved = _pos;
       _matchKeyword('abstract');
@@ -1554,7 +1595,7 @@ class ScriptingParser {
     return out;
   }
 
-  ScStmt _parseExportDecl() {
+  ScStmt _parseExportDecl({List<ScExpr> leadingDecorators = const []}) {
     final offset = _pos;
     _matchKeyword('export');
     if (_matchKeyword('type')) {
@@ -1579,7 +1620,7 @@ class ScriptingParser {
       return const ScEmptyStmt();
     }
     if (_matchKeyword('default')) {
-      _skipDecorators();
+      final defaultDecorators = <ScExpr>[...leadingDecorators, ..._parseDecorators()];
       if (_peekKeyword('async')) {
         final saved = _pos;
         _matchKeyword('async');
@@ -1620,32 +1661,20 @@ class ScriptingParser {
         if (_peek() == 0x7B) _skipBalancedBraces();
         return const ScEmptyStmt();
       }
-      // Skip TypeScript / ES decorators (`@decorator` / `@decorator(...)`)
-    while (_peek() == 0x40 /* @ */) {
-      _pos++;
-      _skipWs();
-      if (!_eof && _isIdentStart(_peek())) {
-        _parseIdent();
-        while (_matchSym('.')) {
-          if (!_eof && _isIdentStart(_peek())) _parseIdent();
-        }
-        _skipWs();
-        if (_peek() == 0x28 /* ( */) {
-          _skipBalanced('(', ')');
-        }
-      }
-      _skipWs();
-    }
-    if (_peekKeyword('abstract')) {
+      if (_peekKeyword('abstract')) {
         final saved = _pos;
         _matchKeyword('abstract');
         if (_peekKeyword('class')) {
-          return ScExportDefaultDecl(_parseClassDecl(allowAnonymous: true));
+          return ScExportDefaultDecl(
+            _parseClassDecl(allowAnonymous: true, decorators: defaultDecorators),
+          );
         }
         _pos = saved;
       }
       if (_peekKeyword('class')) {
-        return ScExportDefaultDecl(_parseClassDecl(allowAnonymous: true));
+        return ScExportDefaultDecl(
+          _parseClassDecl(allowAnonymous: true, decorators: defaultDecorators),
+        );
       }
       final expr = _parseExpr();
       _consumeOptionalSemicolon();
@@ -1667,6 +1696,28 @@ class ScriptingParser {
       if (_matchKeyword('from')) source = _parseStringLiteral();
       _consumeOptionalSemicolon();
       return ScExportNamedDecl(specifiers: specs, source: source, offset: offset);
+    }
+    final trailingDecorators = leadingDecorators.isEmpty
+        ? _parseDecorators()
+        : <ScExpr>[...leadingDecorators, ..._parseDecorators()];
+    if (trailingDecorators.isNotEmpty) {
+      if (_peekKeyword('abstract')) {
+        final saved = _pos;
+        _matchKeyword('abstract');
+        if (!_hasLineBreakBeforeNextToken() && _peekKeyword('class')) {
+          return ScExportNamedDecl(
+            declaration: _parseClassDecl(decorators: trailingDecorators),
+            offset: offset,
+          );
+        }
+        _pos = saved;
+      }
+      if (_peekKeyword('class')) {
+        return ScExportNamedDecl(
+          declaration: _parseClassDecl(decorators: trailingDecorators),
+          offset: offset,
+        );
+      }
     }
     final inner = _parseStmt();
     if (inner is ScEmptyStmt) return const ScEmptyStmt();
@@ -1769,7 +1820,10 @@ class ScriptingParser {
     return ScEnumDecl(name: name, members: members);
   }
 
-  ScClassDecl _parseClassDecl({bool allowAnonymous = false}) {
+  ScClassDecl _parseClassDecl({
+    bool allowAnonymous = false,
+    List<ScExpr> decorators = const [],
+  }) {
     _matchKeyword('class');
     _skipWs();
     final name = (!_eof &&
@@ -1820,6 +1874,7 @@ class ScriptingParser {
     _expectSym('{');
     final fields = <ScClassField>[];
     final methods = <ScClassMethod>[];
+    final staticItems = <ScClassStaticItem>[];
     while (true) {
       _skipWs();
       if (_eof || _peek() == 0x7D) {
@@ -1830,7 +1885,7 @@ class ScriptingParser {
         _pos++;
         continue;
       }
-      _skipDecorators();
+      final memberDecorators = _parseDecorators();
       if (_peek() == 0x7D) {
         _expectSym('}');
         break;
@@ -1838,6 +1893,8 @@ class ScriptingParser {
 
       var isStatic = false;
       var isAsync = false;
+      var isGenerator = false;
+      var isPrivate = false;
       var kind = 'method';
 
       // Skip TS visibility & modifier keywords (only when followed by a member name/token)
@@ -1894,14 +1951,17 @@ class ScriptingParser {
       _skipWs();
       // ES2022 `static { ... }` block
       if (isStatic && _peek() == 0x7B) {
-        _skipBalancedBraces();
+        final staticBlock = _parseBlockStmt();
+        staticItems.add(ScClassStaticItem.block(staticBlock));
         continue;
       }
       if (_peek() == 0x2A /* generator method `*foo()` */) {
+        isGenerator = true;
         _pos++;
         _skipWs();
       }
       if (_peek() == 0x23 /* private `#field` */) {
+        isPrivate = true;
         _pos++;
       }
       String memberName;
@@ -1932,6 +1992,7 @@ class ScriptingParser {
         memberName = '__computed__';
       } else {
         memberName = _parsePropertyName();
+        if (isPrivate) memberName = '#$memberName';
       }
       _skipWs();
       if (_peek() == 0x3F || _peek() == 0x21 /* TS optional `?` or definite `!` */) {
@@ -1953,7 +2014,9 @@ class ScriptingParser {
               body: body,
               isStatic: isStatic,
               isAsync: isAsync,
+              isGenerator: isGenerator,
               kind: resolvedKind,
+              decorators: memberDecorators,
             ),
           );
         } else {
@@ -1967,7 +2030,16 @@ class ScriptingParser {
           init = _parseAssignment();
         }
         _consumeOptionalSemicolon();
-        fields.add(ScClassField(name: memberName, init: init, isStatic: isStatic));
+        final field = ScClassField(
+          name: memberName,
+          init: init,
+          isStatic: isStatic,
+          decorators: memberDecorators,
+        );
+        fields.add(field);
+        if (isStatic) {
+          staticItems.add(ScClassStaticItem.field(field));
+        }
       }
     }
 
@@ -1976,6 +2048,8 @@ class ScriptingParser {
       superClass: superClass,
       fields: fields,
       methods: methods,
+      staticItems: staticItems,
+      decorators: decorators,
     );
   }
 
@@ -1989,7 +2063,7 @@ class ScriptingParser {
         _expectSym(')');
         break;
       }
-      _skipDecorators();
+      _parseDecorators();
       var isParamProp = false;
       while (_matchKeyword('public') ||
           _matchKeyword('private') ||
@@ -2138,7 +2212,7 @@ class ScriptingParser {
         _expectSym(')');
         break;
       }
-      _skipDecorators();
+      _parseDecorators();
       final isRest = _matchSym('...');
       final pat = _parsePattern(allowDefault: !isRest);
       _skipTypeAnnotation();
@@ -2157,7 +2231,9 @@ class ScriptingParser {
   ScStmt _parseFuncDecl({required bool isAsync, bool allowAnonymous = false}) {
     _matchKeyword('function');
     _skipWs();
+    var isGenerator = false;
     if (_peek() == 0x2A /* generator `function*` */) {
+      isGenerator = true;
       _pos++;
       _skipWs();
     }
@@ -2174,7 +2250,13 @@ class ScriptingParser {
       return const ScEmptyStmt();
     }
     final body = _parseBlockStmt();
-    return ScFuncDecl(name: name, params: params, body: body, isAsync: isAsync);
+    return ScFuncDecl(
+      name: name,
+      params: params,
+      body: body,
+      isAsync: isAsync,
+      isGenerator: isGenerator,
+    );
   }
 
   ScIfStmt _parseIfStmt() {
@@ -2212,7 +2294,7 @@ class ScriptingParser {
 
   ScStmt _parseForStmt() {
     _matchKeyword('for');
-    _matchKeyword('await'); // ES2018 `for await (const x of ...)`
+    final isAwait = _matchKeyword('await'); // ES2018 `for await (const x of ...)`
     _expectSym('(');
     _skipWs();
     if (_peekKeyword('const') || _peekKeyword('let') || _peekKeyword('var')) {
@@ -2235,6 +2317,7 @@ class ScriptingParser {
           left: pat,
           right: right,
           body: body,
+          isAwait: isAwait,
         );
       }
       _pos = saved;
@@ -2254,6 +2337,7 @@ class ScriptingParser {
             left: pat,
             right: right,
             body: body,
+            isAwait: isAwait,
           );
         }
       } on _ScriptingRecursionLimitError {
@@ -2698,11 +2782,17 @@ class ScriptingParser {
       return ScAwaitExpr(_enterDepth(_parseUnary));
     }
     if (_matchKeyword('yield')) {
-      _matchSym('*');
-      if (_hasLineBreakBeforeNextToken() || _peek() == 0x3B || _peek() == 0x7D || _peek() == 0x29) {
-        return const ScLiteralExpr(null);
+      final delegate = !_hasLineBreakBeforeNextToken() && _matchSym('*');
+      if (!delegate &&
+          (_hasLineBreakBeforeNextToken() ||
+              _peek() == 0x3B ||
+              _peek() == 0x7D ||
+              _peek() == 0x29 ||
+              _peek() == 0x5D ||
+              _peek() == 0x2C)) {
+        return const ScYieldExpr();
       }
-      return _parseAssignment();
+      return ScYieldExpr(argument: _parseAssignment(), delegate: delegate);
     }
     if (_matchKeyword('typeof')) {
       return ScUnaryExpr('typeof', _enterDepth(_parseUnary));
@@ -2815,16 +2905,25 @@ class ScriptingParser {
           _expectSym(']');
           expr = ScMemberExpr(object: expr, property: prop, computed: true, optional: true);
         } else {
-          if (_peek() == 0x23 /* private `#field` */) _pos++;
+          final isPriv = _peek() == 0x23 /* private `#field` */;
+          if (isPriv) _pos++;
           final prop = _parseIdent();
-          expr = ScMemberExpr(object: expr, property: ScLiteralExpr(prop), optional: true);
+          expr = ScMemberExpr(
+            object: expr,
+            property: ScLiteralExpr(isPriv ? '#$prop' : prop),
+            optional: true,
+          );
         }
       } else if (_peek() == 0x2E /* . */ && !_startsWith('...')) {
         _pos++;
         _skipWs();
-        if (_peek() == 0x23 /* private `#field` */) _pos++;
+        final isPriv = _peek() == 0x23 /* private `#field` */;
+        if (isPriv) _pos++;
         final prop = _parseIdent();
-        expr = ScMemberExpr(object: expr, property: ScLiteralExpr(prop));
+        expr = ScMemberExpr(
+          object: expr,
+          property: ScLiteralExpr(isPriv ? '#$prop' : prop),
+        );
       } else if (_peek() == 0x5B /* [ */) {
         _pos++;
         final prop = _parseSequenceExpr();
@@ -2952,6 +3051,12 @@ class ScriptingParser {
     if (_matchKeyword('null')) return const ScLiteralExpr(null);
     if (_matchKeyword('undefined')) return const ScLiteralExpr(null);
 
+    // Private field brand check (`#field in obj`)
+    if (c == 0x23 /* # */ && _pos + 1 < _len && _isIdentStart(_peek(1))) {
+      _pos++;
+      return ScLiteralExpr('#${_parseIdent()}');
+    }
+
     if (_isIdentStart(c)) {
       return ScIdentExpr(_parseIdent());
     }
@@ -2962,7 +3067,9 @@ class ScriptingParser {
   ScFuncExpr _parseFuncExpr({required bool isAsync}) {
     _matchKeyword('function');
     _skipWs();
+    var isGenerator = false;
     if (_peek() == 0x2A /* generator `function*` */) {
+      isGenerator = true;
       _pos++;
       _skipWs();
     }
@@ -2974,7 +3081,13 @@ class ScriptingParser {
     final params = _parseFuncParams();
     _skipTypeAnnotation();
     final body = _parseBlockStmt();
-    return ScFuncExpr(name: name, params: params, body: body, isAsync: isAsync);
+    return ScFuncExpr(
+      name: name,
+      params: params,
+      body: body,
+      isAsync: isAsync,
+      isGenerator: isGenerator,
+    );
   }
 
   ScArrayExpr _parseArrayLiteral() {
@@ -3073,7 +3186,8 @@ class ScriptingParser {
                 value: ScFuncExpr(
                   params: params,
                   body: body,
-                  isAsync: isAsyncMethod && entryKind == 'value' && !isGenerator,
+                  isAsync: isAsyncMethod && entryKind == 'value',
+                  isGenerator: isGenerator && entryKind == 'value',
                 ),
               ),
             );
@@ -3098,7 +3212,8 @@ class ScriptingParser {
                   name: key,
                   params: params,
                   body: body,
-                  isAsync: isAsyncMethod && entryKind == 'value' && !isGenerator,
+                  isAsync: isAsyncMethod && entryKind == 'value',
+                  isGenerator: isGenerator && entryKind == 'value',
                 ),
               ),
             );

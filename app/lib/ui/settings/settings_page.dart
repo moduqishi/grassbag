@@ -1230,8 +1230,8 @@ class _SettingsNavList extends ConsumerWidget {
                         decoration: ShapeDecoration(
                           gradient: accountSelected
                               ? LinearGradient(
-                                  begin: Alignment.topLeft,
-                                  end: Alignment.bottomRight,
+                                  begin: Alignment.topCenter,
+                                  end: Alignment.bottomCenter,
                                   colors: [selStart, selEnd],
                                 )
                               : null,
@@ -1242,14 +1242,7 @@ class _SettingsNavList extends ConsumerWidget {
                                   : Colors.white.withValues(alpha: 0.68)),
                           shape: RoundedSuperellipseBorder(
                             borderRadius: BorderRadius.circular(innerR),
-                            side: accountSelected
-                                ? BorderSide.none
-                                : BorderSide(
-                                    color: t.isDark
-                                        ? Colors.white.withValues(alpha: 0.08)
-                                        : const Color(0x120E1E32),
-                                    width: 0.5,
-                                  ),
+                            side: BorderSide.none,
                           ),
                         ),
                         child: Row(
@@ -1268,8 +1261,8 @@ class _SettingsNavList extends ConsumerWidget {
                                       gradient: accountSelected
                                           ? null
                                           : LinearGradient(
-                                              begin: Alignment.topLeft,
-                                              end: Alignment.bottomRight,
+                                              begin: Alignment.topCenter,
+                                              end: Alignment.bottomCenter,
                                               colors: [selStart, selEnd],
                                             ),
                                       color: accountSelected
@@ -2090,18 +2083,19 @@ class _SettingsDetailBody extends ConsumerWidget {
                           height: 52,
                           decoration: BoxDecoration(
                             gradient: LinearGradient(
-                              begin: Alignment.topLeft,
-                              end: Alignment.bottomRight,
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
                               colors: [t.primaryHi, t.primary],
                             ),
                             shape: BoxShape.circle,
-                            boxShadow: [
-                              BoxShadow(
-                                color: t.primary.withValues(alpha: 0.30),
-                                blurRadius: 12,
-                                offset: const Offset(0, 4),
-                              ),
-                            ],
+                            border: state.glassTier == GrassBagGlassTier.solid
+                                ? Border.all(
+                                    color: t.isDark
+                                        ? Colors.white.withValues(alpha: 0.16)
+                                        : Colors.black.withValues(alpha: 0.08),
+                                    width: 0.85,
+                                  )
+                                : null,
                           ),
                           alignment: Alignment.center,
                           child: Text(
@@ -2653,20 +2647,15 @@ class _SettingsDetailBody extends ConsumerWidget {
                                             color: swatch,
                                             shape: BoxShape.circle,
                                             border: Border.all(
-                                              color: t.isDark
-                                                  ? Colors.white.withValues(alpha: 0.18)
-                                                  : Colors.black.withValues(alpha: 0.10),
-                                              width: 0.65,
+                                              color: selected
+                                                  ? (t.isDark
+                                                      ? Colors.white.withValues(alpha: 0.80)
+                                                      : Colors.black.withValues(alpha: 0.28))
+                                                  : (t.isDark
+                                                      ? Colors.white.withValues(alpha: 0.18)
+                                                      : Colors.black.withValues(alpha: 0.10)),
+                                              width: selected ? 1.6 : 0.65,
                                             ),
-                                            boxShadow: selected
-                                                ? [
-                                                    BoxShadow(
-                                                      color: swatch.withValues(alpha: 0.38),
-                                                      blurRadius: 8,
-                                                      offset: const Offset(0, 2),
-                                                    ),
-                                                  ]
-                                                : null,
                                           ),
                                           child: AnimatedSwitcher(
                                             duration: GrassBagMotion.duration(
@@ -3743,8 +3732,8 @@ class _SettingsSplitNavRowState extends State<_SettingsSplitNavRow> {
             decoration: ShapeDecoration(
               gradient: selected
                   ? LinearGradient(
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
                       colors: [selStart, selEnd],
                     )
                   : null,
@@ -3764,8 +3753,8 @@ class _SettingsSplitNavRowState extends State<_SettingsSplitNavRow> {
                     gradient: selected
                         ? null
                         : LinearGradient(
-                            begin: Alignment.topLeft,
-                            end: Alignment.bottomRight,
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
                             colors: [
                               Color.lerp(badgeColor, Colors.white, 0.16)!,
                               badgeColor,
@@ -4647,8 +4636,8 @@ class _DioramaOpticsBackdropPainter extends CustomPainter {
       rect,
       Paint()
         ..shader = LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
           colors: [
             Color.lerp(lightC0, darkC0, d)!,
             Color.lerp(lightC1, darkC1, d)!,
@@ -4704,8 +4693,8 @@ class _DioramaOpticsBackdropPainter extends CustomPainter {
         ).createShader(rect),
     );
 
-    // 4. Crisp Kyant-style optical refraction grid + concentric caustic rings + chromatic diagonal
-    // bars so curved 32pt glass bevels visibly bend lines and split RGB spectrum fringes!
+    // 4. Crisp Kyant-style optical refraction grid + concentric caustic rings
+    // so curved 32pt glass bevels visibly bend lines without harsh diagonal bars.
     final gridPaint = Paint()
       ..style = PaintingStyle.stroke
       ..strokeWidth = 0.85
@@ -4734,23 +4723,6 @@ class _DioramaOpticsBackdropPainter extends CustomPainter {
       46,
       arcPaint..color = primaryHi.withValues(alpha: 0.44 + (0.32 - 0.44) * d),
     );
-    final prismHair = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 2.0
-      ..shader = LinearGradient(
-        begin: Alignment.topLeft,
-        end: Alignment.bottomRight,
-        colors: [
-          Colors.transparent,
-          primaryHi.withValues(alpha: 0.62 + (0.48 - 0.62) * d),
-          Colors.white.withValues(alpha: 0.72 + (0.38 - 0.72) * d),
-          ok.withValues(alpha: 0.52 + (0.40 - 0.52) * d),
-          Colors.transparent,
-        ],
-        stops: const [0.0, 0.26, 0.52, 0.78, 1.0],
-      ).createShader(rect);
-    canvas.drawLine(Offset(w * 0.08, h * 0.14), Offset(w * 0.48, h * 0.96), prismHair);
-    canvas.drawLine(Offset(w * 0.52, h * 0.04), Offset(w * 0.92, h * 0.88), prismHair);
   }
 
   @override

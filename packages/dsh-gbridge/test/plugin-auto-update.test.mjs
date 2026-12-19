@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, wr
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { createPluginAutoUpdater } from '../lib/plugin-auto-update.js';
+import { createPluginAutoUpdater, validateReleaseAssetUrl } from '../lib/plugin-auto-update.js';
 
 function createDesktopFixtures({ prevTgzPath = '' } = {}) {
   const pmOps = [];
@@ -407,6 +407,278 @@ test('plugin-auto-update: cache pruning strictly evicts oldest tarballs by mtime
       assert.equal(existsSync(newestPriorPath), true, 'newest prior tarball (lexicographically first) must be kept');
       assert.equal(existsSync(oldestPath), false, 'oldest tarball (lexicographically last) must be evicted');
       assert.equal(existsSync(middlePath), false, 'middle-aged tarball must be evicted');
+    } finally {
+      updater.dispose();
+    }
+  } finally {
+    rmSync(dshHome, { recursive: true, force: true });
+  }
+});
+
+test('plugin-auto-update: rejects untrusted/SSRF asset URLs from mirrors while allowing official GitHub HTTPS release hosts', async () => {
+  // Direct unit checks on validateReleaseAssetUrl
+  assert.equal(
+    validateReleaseAssetUrl('https://github.com/moduqishi/grassbag/releases/download/v1.9.1/dsh-gbridge.tgz').ok,
+    true,
+  );
+  assert.equal(
+    validateReleaseAssetUrl('https://objects.githubusercontent.com/github-production-release-asset-2e65be/1234/asset?sig=abc').ok,
+    true,
+  );
+  assert.equal(
+    validateReleaseAssetUrl('https://release-assets.githubusercontent.com/github-production-release-asset/1234/asset').ok,
+    true,
+  );
+
+  const rejectedUrls = [
+    '',
+    'not-a-url',
+    'http://github.com/moduqishi/grassbag/releases/download/v1.9.1/dsh-gbridge.tgz',
+    'http://127.0.0.1:8080/SHA256SUMS.txt',
+    'http://169.254.169.254/latest/meta-data/',
+    'https://evil.example/dsh-gbridge.tgz',
+    'https://github.com.evil.com/moduqishi/grassbag/releases/download/v1.9.1/dsh-gbridge.tgz',
+    'https://raw.githubusercontent.com/attacker/evil/main/dsh-gbridge.tgz',
+    'https://github.com/attacker/evil/releases/download/v1.0.0/dsh-gbridge.tgz',
+    'https://github.com/moduqishi/grassbag/releases/download/v1/../../../../attacker/evil/releases/download/v1/dsh-gbridge.tgz',
+    'https://github.com@evil.example/moduqishi/grassbag/releases/download/v1.9.1/dsh-gbridge.tgz',
+    'https://github.com:8443/moduqishi/grassbag/releases/download/v1.9.1/dsh-gbridge.tgz',
+    'https://github.com/moduqishi/grassbag/releases/download/',
+    'https://objects.githubusercontent.com/',
+  ];
+  for (const bad of rejectedUrls) {
+    assert.equal(
+      validateReleaseAssetUrl(bad, 'moduqishi/grassbag').ok,
+      false,
+      `expected URL to be rejected: ${bad}`,
+    );
+  }
+
+  const dshHome = mkdtempSync(join(tmpdir(), 'gb-autoupdate-url-guard-'));
+  try {
+    const validTgz = gzipSync(Buffer.from('gbridge-0.2.12-official-cdn', 'utf8'));
+    const validSha = createHash('sha256').update(validTgz).digest('hex');
+
+    let payload = null;
+    const fetchedUrls = [];
+    const mockFetch = async (url) => {
+      const u = String(url);
+      fetchedUrls.push(u);
+      if (u.endsWith('/releases/latest')) {
+        return new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (u.includes('SHA256SUMS')) {
+        return new Response(`${validSha}  dsh-gbridge.tgz\n`, { status: 200 });
+      }
+      if (u.includes('dsh-gbridge.tgz') || u.includes('github-production-release-asset')) {
+        return new Response(validTgz, { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const { ctx, hub } = createDesktopFixtures();
+    const updater = createPluginAutoUpdater({
+      ctx,
+      hub,
+      bridgeVersion: '0.2.11',
+      dshHome,
+      releaseApiUrls: ['https://example.invalid/releases/latest'],
+      fetchImpl: mockFetch,
+      enableTimers: false,
+    });
+
+    try {
+      // 1. Poisoned SHA256SUMS.txt URL pointing to third-party domain must be rejected without fetching it
+      payload = {
+        tag_name: 'v1.9.2',
+        body: `<!-- grassbag-pc-gbridge-v1 version=0.2.12 sha256=${validSha} -->`,
+        assets: [
+          {
+            name: 'dsh-gbridge.tgz',
+            browser_download_url: 'https://github.com/moduqishi/grassbag/releases/download/v1.9.2/dsh-gbridge.tgz',
+          },
+          {
+            name: 'SHA256SUMS.txt',
+            browser_download_url: 'https://evil.example/SHA256SUMS.txt',
+          },
+        ],
+      };
+      fetchedUrls.length = 0;
+      const badSumsStatus = await updater.checkForUpdates();
+      assert.equal(badSumsStatus.phase, 'error');
+      assert.match(String(badSumsStatus.lastError || ''), /untrusted.*download url/i);
+      assert.equal(
+        fetchedUrls.some((u) => u.includes('evil.example')),
+        false,
+        'must never fetch untrusted SHA256SUMS.txt host',
+      );
+
+      // 2. Poisoned .tgz URL (SSRF loopback) must be rejected before fetching SHA256SUMS.txt or .tgz
+      payload = {
+        tag_name: 'v1.9.2',
+        body: `<!-- grassbag-pc-gbridge-v1 version=0.2.12 sha256=${validSha} -->`,
+        assets: [
+          {
+            name: 'dsh-gbridge.tgz',
+            browser_download_url: 'http://127.0.0.1:9999/dsh-gbridge.tgz',
+          },
+          {
+            name: 'SHA256SUMS.txt',
+            browser_download_url: 'https://github.com/moduqishi/grassbag/releases/download/v1.9.2/SHA256SUMS.txt',
+          },
+        ],
+      };
+      fetchedUrls.length = 0;
+      const badTgzStatus = await updater.checkForUpdates();
+      assert.equal(badTgzStatus.phase, 'error');
+      assert.match(String(badTgzStatus.lastError || ''), /untrusted.*download url/i);
+      assert.deepEqual(
+        fetchedUrls,
+        ['https://example.invalid/releases/latest'],
+        'must reject untrusted tgz URL before fetching SHA256SUMS.txt or loopback target',
+      );
+
+      // 3. Official GitHub release asset CDN hosts succeed end-to-end
+      payload = {
+        tag_name: 'v1.9.2',
+        body: `<!-- grassbag-pc-gbridge-v1 version=0.2.12 sha256=${validSha} -->`,
+        assets: [
+          {
+            name: 'dsh-gbridge.tgz',
+            browser_download_url: 'https://objects.githubusercontent.com/github-production-release-asset-2e65be/999/dsh-gbridge.tgz',
+          },
+          {
+            name: 'SHA256SUMS.txt',
+            browser_download_url: 'https://release-assets.githubusercontent.com/github-production-release-asset/999/SHA256SUMS.txt',
+          },
+        ],
+      };
+      const okStatus = await updater.checkForUpdates();
+      assert.equal(okStatus.phase, 'idle');
+      assert.equal(okStatus.bridgeUpdate.updateAvailable, true);
+      const applyRes = await updater.applyUpdates({ target: 'bridge' });
+      assert.equal(applyRes.ok, true);
+      assert.equal(applyRes.bridge.ok, true);
+    } finally {
+      updater.dispose();
+    }
+  } finally {
+    rmSync(dshHome, { recursive: true, force: true });
+  }
+});
+
+test('plugin-auto-update: dispose() cancels pending detached HMR swap timer and prevents post-dispose hot-swap', async () => {
+  const dshHome = mkdtempSync(join(tmpdir(), 'gb-autoupdate-hmr-dispose-'));
+  try {
+    const validTgz = gzipSync(Buffer.from('gbridge-0.2.12-hmr-dispose', 'utf8'));
+    const validSha = createHash('sha256').update(validTgz).digest('hex');
+    const releasePayload = makeReleasePayload({ version: '0.2.12', sha256: validSha });
+
+    const mockFetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith('/releases/latest')) {
+        return new Response(JSON.stringify(releasePayload), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (u.endsWith('/SHA256SUMS.txt')) {
+        return new Response(`${validSha}  dsh-gbridge.tgz\n`, { status: 200 });
+      }
+      if (u.endsWith('/dsh-gbridge.tgz')) {
+        return new Response(validTgz, { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const { ctx, hub, pmOps } = createDesktopFixtures();
+    const updater = createPluginAutoUpdater({
+      ctx,
+      hub,
+      bridgeVersion: '0.2.11',
+      dshHome,
+      releaseApiUrls: ['https://example.invalid/releases/latest'],
+      fetchImpl: mockFetch,
+      enableTimers: false,
+    });
+
+    try {
+      const checkRes = await updater.checkForUpdates();
+      assert.equal(checkRes.bridgeUpdate.updateAvailable, true);
+
+      // Schedule detached HMR swap (detachDelayMs = 60ms) and immediately dispose before it fires
+      const applyRes = await updater.applyUpdates({ target: 'bridge', detachBridgeSwap: true });
+      assert.equal(applyRes.ok, true);
+      assert.equal(applyRes.bridge.scheduled, true);
+      assert.equal(applyRes.bridge.application, 'reloading');
+
+      updater.dispose();
+
+      // Wait past detachDelayMs (60ms) to confirm the timer was cleared and executeSwap never ran
+      await new Promise((r) => setTimeout(r, 150));
+      assert.deepEqual(pmOps, [], 'removeBundle/installBundle must not run after dispose()');
+    } finally {
+      updater.dispose();
+    }
+  } finally {
+    rmSync(dshHome, { recursive: true, force: true });
+  }
+});
+
+test('plugin-auto-update: downloadAndVerifyBridgeTarball cleans up .tmp.* file when renameSync fails', async () => {
+  const dshHome = mkdtempSync(join(tmpdir(), 'gb-autoupdate-tmp-cleanup-'));
+  try {
+    const validTgz = gzipSync(Buffer.from('gbridge-0.2.12-tmp-cleanup', 'utf8'));
+    const validSha = createHash('sha256').update(validTgz).digest('hex');
+    const releasePayload = makeReleasePayload({ version: '0.2.12', sha256: validSha });
+
+    // Pre-create finalPath as a directory so writeFileSync(tmpPath) succeeds and renameSync(tmpPath, finalPath) throws EISDIR
+    const cacheDir = join(dshHome, 'cache', 'gbridge-updates');
+    const blockingDirPath = join(cacheDir, `dsh-gbridge-${validSha.slice(0, 12)}.tgz`);
+    mkdirSync(blockingDirPath, { recursive: true });
+
+    const mockFetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith('/releases/latest')) {
+        return new Response(JSON.stringify(releasePayload), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (u.endsWith('/SHA256SUMS.txt')) {
+        return new Response(`${validSha}  dsh-gbridge.tgz\n`, { status: 200 });
+      }
+      if (u.endsWith('/dsh-gbridge.tgz')) {
+        return new Response(validTgz, { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const { ctx, hub } = createDesktopFixtures();
+    const updater = createPluginAutoUpdater({
+      ctx,
+      hub,
+      bridgeVersion: '0.2.11',
+      dshHome,
+      releaseApiUrls: ['https://example.invalid/releases/latest'],
+      fetchImpl: mockFetch,
+      enableTimers: false,
+    });
+
+    try {
+      const checkRes = await updater.checkForUpdates();
+      assert.equal(checkRes.bridgeUpdate.updateAvailable, true);
+
+      await assert.rejects(
+        () => updater.applyUpdates({ target: 'bridge' }),
+        (err) => Boolean(err && typeof err.code === 'string'),
+      );
+
+      const leftoverTmpFiles = readdirSync(cacheDir).filter((f) => f.includes('.tmp.'));
+      assert.deepEqual(leftoverTmpFiles, [], 'must clean up .tmp.* file when renameSync fails');
     } finally {
       updater.dispose();
     }

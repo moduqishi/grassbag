@@ -22,6 +22,51 @@ const MAX_TEXT_BYTES = 2 * 1024 * 1024;
 const MAX_TARBALL_BYTES = 32 * 1024 * 1024;
 const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
 const HEX64_RE = /^[a-f0-9]{64}$/i;
+const ALLOWED_GITHUB_ASSET_HOSTS = new Set([
+  'github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+]);
+
+export function validateReleaseAssetUrl(rawUrl, expectedRepo = DEFAULT_GITHUB_REPO) {
+  const raw = String(rawUrl || '').trim();
+  if (!raw) {
+    return { ok: false, reason: 'empty download URL' };
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return { ok: false, reason: 'malformed download URL' };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, reason: `non-HTTPS download URL protocol (${parsed.protocol})` };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, reason: 'download URL must not contain credentials' };
+  }
+  if (parsed.port) {
+    return { ok: false, reason: `unexpected port in download URL (${parsed.port})` };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!ALLOWED_GITHUB_ASSET_HOSTS.has(host)) {
+    return { ok: false, reason: `untrusted download host (${host})` };
+  }
+  if (host === 'github.com') {
+    const normalizedRepo = String(expectedRepo || DEFAULT_GITHUB_REPO)
+      .trim()
+      .replace(/^\/+|\/+$/g, '')
+      .toLowerCase();
+    const expectedPrefix = `/${normalizedRepo}/releases/download/`;
+    const normalizedPath = parsed.pathname.toLowerCase();
+    if (!normalizedPath.startsWith(expectedPrefix) || parsed.pathname.length <= expectedPrefix.length) {
+      return { ok: false, reason: `GitHub download path outside expected repository (${expectedRepo})` };
+    }
+  } else if (!parsed.pathname || parsed.pathname === '/') {
+    return { ok: false, reason: `missing asset path for host (${host})` };
+  }
+  return { ok: true, url: parsed.href };
+}
 
 export function parseSemver(raw) {
   const s = String(raw || '').trim();
@@ -218,6 +263,7 @@ export function createPluginAutoUpdater({
   let startupTimer = null;
   let periodicTimer = null;
   let idleRetryTimer = null;
+  let detachSwapTimer = null;
   let inFlightCheck = null;
   let inFlightApply = null;
 
@@ -422,6 +468,18 @@ export function createPluginAutoUpdater({
     .map((full) => { let m = 0; try { m = statSync(full).mtimeMs; } catch (e) { ignoreCleanupError(e); } return { full, m }; })
     .sort((a, b) => (b.m - a.m) || b.full.localeCompare(a.full));
 
+  const assertTrustedReleaseAssetUrl = (rawUrl, assetName) => {
+    const check = validateReleaseAssetUrl(rawUrl, repo);
+    if (!check.ok) {
+      throw new GbridgeError(
+        502,
+        'gbridge/untrusted_download_url',
+        `Rejected untrusted ${assetName} download URL: ${check.reason}`,
+      );
+    }
+    return check.url;
+  };
+
   const checkBridgeRelease = async () => {
     const apiUrls = Array.isArray(releaseApiUrls) && releaseApiUrls.length > 0
       ? releaseApiUrls
@@ -441,6 +499,7 @@ export function createPluginAutoUpdater({
         updateAvailable: false,
       };
     }
+    const tgzDownloadUrl = assertTrustedReleaseAssetUrl(tgzAsset.browser_download_url, 'dsh-gbridge.tgz');
     if (!sumsAsset?.browser_download_url) {
       throw new GbridgeError(
         502,
@@ -448,9 +507,10 @@ export function createPluginAutoUpdater({
         `GitHub Release ${releaseTag || 'latest'} missing mandatory SHA256SUMS.txt`,
       );
     }
+    const sumsDownloadUrl = assertTrustedReleaseAssetUrl(sumsAsset.browser_download_url, 'SHA256SUMS.txt');
     // Always query direct GitHub FIRST for SHA256SUMS.txt so mirrors cannot spoof expected digests.
     const sumsText = await fetchFirstOkText(
-      buildMirrorCandidates(sumsAsset.browser_download_url, { directFirst: true }),
+      buildMirrorCandidates(sumsDownloadUrl, { directFirst: true }),
       { timeoutMs: jsonTimeoutMs },
     );
     const expectedSha256 = parseSha256SumsForAsset(sumsText, 'dsh-gbridge.tgz');
@@ -488,7 +548,7 @@ export function createPluginAutoUpdater({
       latestVersion: remoteVersion || bridgeVersion,
       releaseTag: releaseTag || null,
       sha256: expectedSha256,
-      downloadUrl: String(tgzAsset.browser_download_url),
+      downloadUrl: tgzDownloadUrl,
       updateAvailable,
     };
   };
@@ -497,6 +557,7 @@ export function createPluginAutoUpdater({
     if (!bridgeUpdate?.downloadUrl || !bridgeUpdate?.sha256 || !HEX64_RE.test(bridgeUpdate.sha256)) {
       throw new GbridgeError(400, 'gbridge/invalid_update_target', 'missing verified tarball URL or SHA-256 digest');
     }
+    const trustedDownloadUrl = assertTrustedReleaseAssetUrl(bridgeUpdate.downloadUrl, 'dsh-gbridge.tgz');
     const expectedSha = bridgeUpdate.sha256.toLowerCase();
     mkdirSync(cacheDirPath, { recursive: true, mode: 0o700 });
     const finalPath = join(cacheDirPath, `dsh-gbridge-${expectedSha.slice(0, 12)}.tgz`);
@@ -513,7 +574,7 @@ export function createPluginAutoUpdater({
     }
 
     const buf = await fetchFirstOkBytes(
-      buildMirrorCandidates(bridgeUpdate.downloadUrl, { directFirst: false }),
+      buildMirrorCandidates(trustedDownloadUrl, { directFirst: false }),
     );
     if (buf.length < 3 || buf[0] !== 0x1f || buf[1] !== 0x8b) {
       throw new GbridgeError(502, 'gbridge/invalid_tarball', 'downloaded dsh-gbridge.tgz is not a valid gzip archive');
@@ -528,8 +589,13 @@ export function createPluginAutoUpdater({
     }
 
     const tmpPath = `${finalPath}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`;
-    writeFileSync(tmpPath, buf, { mode: 0o600 });
-    renameSync(tmpPath, finalPath);
+    try {
+      writeFileSync(tmpPath, buf, { mode: 0o600 });
+      renameSync(tmpPath, finalPath);
+    } catch (err) {
+      try { unlinkSync(tmpPath); } catch (cleanupErr) { ignoreCleanupError(cleanupErr); }
+      throw err;
+    }
 
     // Prune older staged tarballs by mtimeMs descending (keep finalPath + newest prior file).
     try {
@@ -714,6 +780,13 @@ export function createPluginAutoUpdater({
     }
   };
 
+  const clearDetachSwapTimer = () => {
+    if (detachSwapTimer) {
+      clearTimeout(detachSwapTimer);
+      detachSwapTimer = null;
+    }
+  };
+
   const scheduleIdleRetry = () => {
     if (disposed || idleRetryTimer) return;
     idleRetryTimer = setTimeout(() => {
@@ -826,13 +899,23 @@ export function createPluginAutoUpdater({
     });
 
     if (hasHmr && detachDelayMs > 0) {
+      if (disposed) {
+        return {
+          ok: false,
+          cancelled: true,
+          reason: 'disposed',
+        };
+      }
       runtimeStatus.phase = 'reloading';
-      const t = setTimeout(() => {
+      clearDetachSwapTimer();
+      detachSwapTimer = setTimeout(() => {
+        if (disposed) return;
+        detachSwapTimer = null;
         void executeSwap().catch((err) => {
           logger?.warn?.('[gbridge] detached HMR self-update failed:', err?.message || err);
         });
       }, detachDelayMs);
-      t.unref?.();
+      detachSwapTimer.unref?.();
       return {
         ok: true,
         scheduled: true,
@@ -1044,6 +1127,7 @@ export function createPluginAutoUpdater({
       periodicTimer = null;
     }
     clearIdleRetryTimer();
+    clearDetachSwapTimer();
   };
 
   return {

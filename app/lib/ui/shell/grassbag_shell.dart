@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:ui' as ui show ImageFilter;
+import 'dart:ui' as ui show ImageFilter, TileMode;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart'
@@ -8493,7 +8493,11 @@ class _TopFloatingGlassLens extends StatelessWidget {
     }
     final isDark = GrassBagTokens.of(context).isDark;
     final Widget blurred = BackdropFilter(
-      filter: ui.ImageFilter.blur(sigmaX: 14.0, sigmaY: 14.0),
+      filter: ui.ImageFilter.blur(
+        sigmaX: 14.0,
+        sigmaY: 14.0,
+        tileMode: ui.TileMode.clamp,
+      ),
       child: CustomPaint(
         foregroundPainter: GrassBagFresnelRimPainter(
           isDark: isDark,

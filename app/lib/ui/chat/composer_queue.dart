@@ -2060,14 +2060,22 @@ class _FloatingLiquidGlassFrame extends StatelessWidget {
           ? ClipRRect(
               borderRadius: BorderRadius.circular(radius),
               child: BackdropFilter(
-                filter: ui.ImageFilter.blur(sigmaX: 20, sigmaY: 20),
+                filter: ui.ImageFilter.blur(
+                  sigmaX: 20,
+                  sigmaY: 20,
+                  tileMode: ui.TileMode.clamp,
+                ),
                 child: surface,
               ),
             )
           : ClipRSuperellipse(
               borderRadius: BorderRadius.circular(radius),
               child: BackdropFilter(
-                filter: ui.ImageFilter.blur(sigmaX: 20, sigmaY: 20),
+                filter: ui.ImageFilter.blur(
+                  sigmaX: 20,
+                  sigmaY: 20,
+                  tileMode: ui.TileMode.clamp,
+                ),
                 child: surface,
               ),
             );

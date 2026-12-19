@@ -50,6 +50,124 @@ internal enum GbOpenUrlValidationResult: Equatable {
   case rejected(reason: String)
 }
 
+internal enum GbMacAudioSourceValidationResult: Equatable {
+  case allowed(URL)
+  case rejected(reason: String)
+}
+
+internal func gbDefaultMacAudioAllowedLocalRoots() -> [URL] {
+  var roots: [URL] = [FileManager.default.temporaryDirectory]
+  if let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
+    let bundleId = Bundle.main.bundleIdentifier ?? "dev.grassbag.grassbag"
+    roots.append(cachesDir.appendingPathComponent(bundleId, isDirectory: true))
+  }
+  return roots
+}
+
+private func gbExtractLeadingUrlScheme(_ value: String) -> String? {
+  guard let colonIdx = value.firstIndex(of: ":") else { return nil }
+  let prefix = value[..<colonIdx]
+  guard let first = prefix.unicodeScalars.first,
+        (first.value >= 0x41 && first.value <= 0x5A) || (first.value >= 0x61 && first.value <= 0x7A) else {
+    return nil
+  }
+  for scalar in prefix.unicodeScalars.dropFirst() {
+    let v = scalar.value
+    let isAlphaNum = (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) || (v >= 0x30 && v <= 0x39)
+    if !isAlphaNum && scalar != "+" && scalar != "-" && scalar != "." {
+      return nil
+    }
+  }
+  return String(prefix).lowercased()
+}
+
+private func gbIsPathStrictlyInsideDirectory(candidateURL: URL, rootDirectoryURL: URL) -> Bool {
+  let rootPath = rootDirectoryURL.standardizedFileURL.resolvingSymlinksInPath().path
+  let candPath = candidateURL.standardizedFileURL.resolvingSymlinksInPath().path
+  guard !rootPath.isEmpty, !candPath.isEmpty, candPath != rootPath else { return false }
+  let rootPrefix = rootPath.hasSuffix("/") ? rootPath : (rootPath + "/")
+  return candPath.hasPrefix(rootPrefix)
+}
+
+internal func gbValidateMacAudioSource(
+  _ rawInput: String?,
+  allowedLocalRoots: [URL] = gbDefaultMacAudioAllowedLocalRoots()
+) -> GbMacAudioSourceValidationResult {
+  guard let raw = rawInput else {
+    return .rejected(reason: "音频路径或 URL 为空")
+  }
+  for scalar in raw.unicodeScalars {
+    if scalar.value == 0 || scalar.value < 0x20 || scalar.value == 0x7F || CharacterSet.controlCharacters.contains(scalar) {
+      return .rejected(reason: "音频路径或 URL 包含非法控制字符或空字节")
+    }
+  }
+  let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+  guard !trimmed.isEmpty else {
+    return .rejected(reason: "音频路径或 URL 为空")
+  }
+
+  let validateLocalFile: (URL) -> GbMacAudioSourceValidationResult = { candidate in
+    let resolved = candidate.standardizedFileURL.resolvingSymlinksInPath()
+    guard allowedLocalRoots.contains(where: {
+      gbIsPathStrictlyInsideDirectory(candidateURL: resolved, rootDirectoryURL: $0)
+    }) else {
+      return .rejected(reason: "本地音频路径超出允许的应用缓存或临时目录")
+    }
+    guard let values = try? resolved.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey]),
+          values.isRegularFile == true,
+          values.isDirectory != true else {
+      return .rejected(reason: "本地音频路径不是有效的常规文件")
+    }
+    return .allowed(resolved)
+  }
+
+  if let scheme = gbExtractLeadingUrlScheme(trimmed) {
+    if scheme == "http" || scheme == "https" {
+      switch gbValidateExternalOpenUrl(trimmed) {
+      case .allowed(let url):
+        guard let validatedScheme = url.scheme?.lowercased(),
+              validatedScheme == "http" || validatedScheme == "https" else {
+          return .rejected(reason: "不支持的音频协议: \(scheme)")
+        }
+        return .allowed(url)
+      case .rejected(let reason):
+        return .rejected(reason: reason)
+      }
+    }
+    if scheme == "file" {
+      guard let fileUrl = URL(string: trimmed), fileUrl.isFileURL else {
+        return .rejected(reason: "无效的本地音频 URL")
+      }
+      if let host = fileUrl.host, !host.isEmpty, host.lowercased() != "localhost" {
+        return .rejected(reason: "不支持包含远程主机的 file URL")
+      }
+      return validateLocalFile(fileUrl)
+    }
+    return .rejected(reason: "不支持的音频协议: \(scheme)")
+  }
+
+  guard trimmed.hasPrefix("/") else {
+    return .rejected(reason: "本地音频路径必须为受控目录内的绝对路径")
+  }
+  return validateLocalFile(URL(fileURLWithPath: trimmed))
+}
+
+internal func gbRunAudioEngineStartWithTapCleanup(
+  installTap: () -> Void,
+  startEngine: () throws -> Void,
+  removeTap: () -> Void,
+  cleanup: () -> Void
+) throws {
+  installTap()
+  do {
+    try startEngine()
+  } catch {
+    removeTap()
+    cleanup()
+    throw error
+  }
+}
+
 internal func gbValidateExternalOpenUrl(_ raw: String?) -> GbOpenUrlValidationResult {
   guard let raw = raw else {
     return .rejected(reason: "Blocked empty URL")
@@ -1321,11 +1439,14 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
   // Speech & WAV recording & TTS
   private var audioRecorder: AVAudioRecorder?
   private var wavRecordURL: URL?
+  internal private(set) var wavRecordingGen: UInt64 = 0
   private var audioEngine: AVAudioEngine?
   private var speechRequest: SFSpeechAudioBufferRecognitionRequest?
   private var speechTask: SFSpeechRecognitionTask?
+  internal private(set) var speechSessionGen: UInt64 = 0
   private let ttsSynth = AVSpeechSynthesizer()
-  private var activeUtteranceId: String?
+  private let utteranceIdsLock = NSLock()
+  private var activeUtteranceIds: [ObjectIdentifier: String] = [:]
 
   // Local PTY sessions
   private var ptySessions: [String: MacLocalPtySession] = [:]
@@ -1359,7 +1480,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
   private var installingCliCore: Bool = false
   private static let kMacDshEngineModeKey = "gb_mac_dsh_engine_mode"
 
-  private override init() {
+  internal override init() {
     super.init()
     ttsSynth.delegate = self
   }
@@ -4821,30 +4942,56 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
 
   // MARK: - Speech, WAV Recording & TTS
 
-  private func startSpeechListening(localeId: String?, result: @escaping FlutterResult) {
+  internal func startSpeechListening(
+    localeId: String?,
+    requestSpeechAuth: @escaping (@escaping (SFSpeechRecognizerAuthorizationStatus) -> Void) -> Void = { completion in
+      SFSpeechRecognizer.requestAuthorization(completion)
+    },
+    requestMicAccess: @escaping (@escaping (Bool) -> Void) -> Void = { completion in
+      AVCaptureDevice.requestAccess(for: .audio, completionHandler: completion)
+    },
+    beginEngine: ((String?, UInt64, @escaping FlutterResult) -> Void)? = nil,
+    result: @escaping FlutterResult
+  ) {
     stopSpeechListening(cancel: true)
-    SFSpeechRecognizer.requestAuthorization { auth in
-      guard auth == .authorized else {
-        DispatchQueue.main.async {
-          result(["ok": false, "error": "未授予系统语音识别权限"])
-        }
-        return
-      }
-      AVCaptureDevice.requestAccess(for: .audio) { micGranted in
-        guard micGranted else {
-          DispatchQueue.main.async {
-            result(["ok": false, "error": "未授予麦克风权限"])
-          }
+    speechSessionGen &+= 1
+    let expectedGen = speechSessionGen
+    requestSpeechAuth { [weak self] auth in
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self, self.speechSessionGen == expectedGen else {
+          result(["ok": false, "error": "语音识别请求已取消"])
           return
         }
-        DispatchQueue.main.async {
-          self.beginSpeechEngine(localeId: localeId, result: result)
+        guard auth == .authorized else {
+          result(["ok": false, "error": "未授予系统语音识别权限"])
+          return
+        }
+        requestMicAccess { [weak self] micGranted in
+          DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.speechSessionGen == expectedGen else {
+              result(["ok": false, "error": "语音识别请求已取消"])
+              return
+            }
+            guard micGranted else {
+              result(["ok": false, "error": "未授予麦克风权限"])
+              return
+            }
+            if let beginEngine = beginEngine {
+              beginEngine(localeId, expectedGen, result)
+            } else {
+              self.beginSpeechEngine(localeId: localeId, expectedGen: expectedGen, result: result)
+            }
+          }
         }
       }
     }
   }
 
-  private func beginSpeechEngine(localeId: String?, result: @escaping FlutterResult) {
+  private func beginSpeechEngine(localeId: String?, expectedGen: UInt64, result: @escaping FlutterResult) {
+    guard speechSessionGen == expectedGen else {
+      result(["ok": false, "error": "语音识别请求已取消"])
+      return
+    }
     let locale = (localeId != nil && !localeId!.isEmpty) ? Locale(identifier: localeId!) : Locale.current
     guard let recognizer = SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer(),
           recognizer.isAvailable else {
@@ -4859,41 +5006,60 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     let format = inputNode.outputFormat(forBus: 0)
     inputNode.removeTap(onBus: 0)
     var lastRmsEmitNs: UInt64 = 0
-    inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-      req.append(buffer)
-      let nowNs = DispatchTime.now().uptimeNanoseconds
-      guard lastRmsEmitNs == 0 || nowNs &- lastRmsEmitNs >= gbSpeechRmsMinIntervalNs else { return }
-      if let ch = buffer.floatChannelData?[0] {
-        let len = Int(buffer.frameLength)
-        if len > 0 {
-          lastRmsEmitNs = nowNs
-          var sum: Float = 0
-          for i in 0..<len { sum += ch[i] * ch[i] }
-          let rms = sqrt(sum / Float(len))
-          let db = 20.0 * log10(max(rms, 0.00001))
-          self?.emitEvent("speech.rms", data: ["rms": Double(rms), "rmsDb": Double(db)])
-        }
-      }
-    }
 
     do {
-      engine.prepare()
-      try engine.start()
+      try gbRunAudioEngineStartWithTapCleanup(
+        installTap: {
+          inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+            req.append(buffer)
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            guard lastRmsEmitNs == 0 || nowNs &- lastRmsEmitNs >= gbSpeechRmsMinIntervalNs else { return }
+            if let ch = buffer.floatChannelData?[0] {
+              let len = Int(buffer.frameLength)
+              if len > 0 {
+                lastRmsEmitNs = nowNs
+                var sum: Float = 0
+                for i in 0..<len { sum += ch[i] * ch[i] }
+                let rms = sqrt(sum / Float(len))
+                let db = 20.0 * log10(max(rms, 0.00001))
+                self?.emitEvent("speech.rms", data: ["rms": Double(rms), "rmsDb": Double(db)])
+              }
+            }
+          }
+        },
+        startEngine: {
+          engine.prepare()
+          try engine.start()
+        },
+        removeTap: {
+          inputNode.removeTap(onBus: 0)
+        },
+        cleanup: {
+          engine.stop()
+          engine.reset()
+          req.endAudio()
+        }
+      )
       self.audioEngine = engine
       self.speechRequest = req
       emitEvent("speech.state", data: ["state": "listening"])
       self.speechTask = recognizer.recognitionTask(with: req) { [weak self] res, err in
-        if let res = res {
-          let text = res.bestTranscription.formattedString
-          if res.isFinal {
-            self?.emitEvent("speech.final", data: ["text": text])
-          } else {
-            self?.emitEvent("speech.partial", data: ["text": text])
+        let text = res?.bestTranscription.formattedString
+        let isFinal = res?.isFinal ?? false
+        let errMessage = err?.localizedDescription
+        DispatchQueue.main.async { [weak self] in
+          guard let self = self, self.speechSessionGen == expectedGen else { return }
+          if let text = text {
+            if isFinal {
+              self.emitEvent("speech.final", data: ["text": text])
+            } else {
+              self.emitEvent("speech.partial", data: ["text": text])
+            }
           }
-        }
-        if let err = err {
-          self?.emitEvent("speech.error", data: ["code": "speech_error", "message": err.localizedDescription])
-          self?.stopSpeechListening(cancel: false)
+          if let errMessage = errMessage {
+            self.emitEvent("speech.error", data: ["code": "speech_error", "message": errMessage])
+            self.stopSpeechListening(cancel: false)
+          }
         }
       }
       result(["ok": true, "started": true])
@@ -4902,32 +5068,64 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     }
   }
 
-  private func stopSpeechListening(cancel: Bool) {
-    if let engine = audioEngine {
-      engine.stop()
-      engine.inputNode.removeTap(onBus: 0)
+  internal func stopSpeechListening(cancel: Bool) {
+    let stopWork = {
+      self.speechSessionGen &+= 1
+      if let engine = self.audioEngine {
+        engine.stop()
+        engine.inputNode.removeTap(onBus: 0)
+      }
+      self.speechRequest?.endAudio()
+      if cancel {
+        self.speechTask?.cancel()
+      } else {
+        self.speechTask?.finish()
+      }
+      self.audioEngine = nil
+      self.speechRequest = nil
+      self.speechTask = nil
     }
-    speechRequest?.endAudio()
-    if cancel {
-      speechTask?.cancel()
+    if Thread.isMainThread {
+      stopWork()
     } else {
-      speechTask?.finish()
+      DispatchQueue.main.async(execute: stopWork)
     }
-    audioEngine = nil
-    speechRequest = nil
-    speechTask = nil
   }
 
-  private func startWavRecording(result: @escaping FlutterResult) {
+  internal func startWavRecording(
+    requestAccess: @escaping (@escaping (Bool) -> Void) -> Void = { completion in
+      AVCaptureDevice.requestAccess(for: .audio, completionHandler: completion)
+    },
+    recorderFactory: ((URL, [String: Any]) throws -> (AVAudioRecorder?, Bool))? = nil,
+    result: @escaping FlutterResult
+  ) {
     if audioRecorder?.isRecording == true {
       result(["ok": true, "alreadyRecording": true])
       return
     }
-    AVCaptureDevice.requestAccess(for: .audio) { granted in
-      DispatchQueue.main.async {
+    wavRecordingGen &+= 1
+    let expectedGen = wavRecordingGen
+    requestAccess { [weak self] granted in
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self, self.wavRecordingGen == expectedGen else {
+          result(["ok": false, "error": "录音请求已取消"])
+          return
+        }
+        if self.audioRecorder?.isRecording == true {
+          result(["ok": true, "alreadyRecording": true])
+          return
+        }
         guard granted else {
           result(["ok": false, "error": "未授予麦克风权限"])
           return
+        }
+        if let staleRec = self.audioRecorder {
+          staleRec.stop()
+          self.audioRecorder = nil
+        }
+        if let staleURL = self.wavRecordURL {
+          self.wavRecordURL = nil
+          try? FileManager.default.removeItem(at: staleURL)
         }
         let tmpURL = FileManager.default.temporaryDirectory
           .appendingPathComponent("grassbag_voice_\(UUID().uuidString).wav")
@@ -4940,9 +5138,19 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
           AVLinearPCMIsFloatKey: false,
         ]
         do {
-          let rec = try AVAudioRecorder(url: tmpURL, settings: settings)
-          rec.isMeteringEnabled = true
-          guard rec.record() else {
+          let rec: AVAudioRecorder?
+          let started: Bool
+          if let factory = recorderFactory {
+            (rec, started) = try factory(tmpURL, settings)
+          } else {
+            let created = try AVAudioRecorder(url: tmpURL, settings: settings)
+            created.isMeteringEnabled = true
+            rec = created
+            started = created.record()
+          }
+          guard started else {
+            rec?.stop()
+            try? FileManager.default.removeItem(at: tmpURL)
             result(["ok": false, "error": "无法启动麦克风录音"])
             return
           }
@@ -4951,14 +5159,24 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
           self.emitEvent("speech.state", data: ["state": "listening"])
           result(["ok": true])
         } catch {
+          try? FileManager.default.removeItem(at: tmpURL)
           result(["ok": false, "error": error.localizedDescription])
         }
       }
     }
   }
 
-  private func stopWavRecording(result: @escaping FlutterResult) {
+  internal func stopWavRecording(result: @escaping FlutterResult) {
+    wavRecordingGen &+= 1
     guard let rec = audioRecorder, let url = wavRecordURL else {
+      if let staleRec = audioRecorder {
+        staleRec.stop()
+        audioRecorder = nil
+      }
+      if let staleURL = wavRecordURL {
+        wavRecordURL = nil
+        try? FileManager.default.removeItem(at: staleURL)
+      }
       result(nil)
       return
     }
@@ -4973,25 +5191,45 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     }
   }
 
+  internal func registerTtsUtterance(_ utterance: AVSpeechUtterance, utteranceId: String) {
+    utteranceIdsLock.lock()
+    activeUtteranceIds[ObjectIdentifier(utterance)] = utteranceId
+    utteranceIdsLock.unlock()
+  }
+
+  private func lookupTtsUtteranceId(_ utterance: AVSpeechUtterance) -> String {
+    utteranceIdsLock.lock()
+    let id = activeUtteranceIds[ObjectIdentifier(utterance)] ?? ""
+    utteranceIdsLock.unlock()
+    return id
+  }
+
+  private func takeTtsUtteranceId(_ utterance: AVSpeechUtterance) -> String {
+    utteranceIdsLock.lock()
+    let id = activeUtteranceIds.removeValue(forKey: ObjectIdentifier(utterance)) ?? ""
+    utteranceIdsLock.unlock()
+    return id
+  }
+
   private func speakTts(text: String, utteranceId: String) {
     guard !text.isEmpty else { return }
     ttsSynth.stopSpeaking(at: .immediate)
-    activeUtteranceId = utteranceId
     let utt = AVSpeechUtterance(string: text)
     utt.rate = AVSpeechUtteranceDefaultSpeechRate
+    registerTtsUtterance(utt, utteranceId: utteranceId)
     ttsSynth.speak(utt)
   }
 
   func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
-    emitEvent("tts.state", data: ["state": "speaking", "utteranceId": activeUtteranceId ?? ""])
+    emitEvent("tts.state", data: ["state": "speaking", "utteranceId": lookupTtsUtteranceId(utterance)])
   }
 
   func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-    emitEvent("tts.state", data: ["state": "done", "utteranceId": activeUtteranceId ?? ""])
+    emitEvent("tts.state", data: ["state": "done", "utteranceId": takeTtsUtteranceId(utterance)])
   }
 
   func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-    emitEvent("tts.state", data: ["state": "stopped", "utteranceId": activeUtteranceId ?? ""])
+    emitEvent("tts.state", data: ["state": "stopped", "utteranceId": takeTtsUtteranceId(utterance)])
   }
 
   // MARK: - Notifications, Power/Thermal & Permissions
@@ -5137,19 +5375,13 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
   // MARK: - Native Audio Player & CoreLocation (macOS)
 
   private func playAudioMac(args: [String: Any], result: @escaping FlutterResult) {
-    let raw = ((args["source"] as? String) ?? (args["url"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !raw.isEmpty else {
-      result(["ok": false, "error": "音频路径或 URL 为空"])
-      return
-    }
-    let resolvedUrl: URL?
-    if raw.hasPrefix("http://") || raw.hasPrefix("https://") || raw.hasPrefix("file://") {
-      resolvedUrl = URL(string: raw)
-    } else {
-      resolvedUrl = URL(fileURLWithPath: raw)
-    }
-    guard let url = resolvedUrl else {
-      result(["ok": false, "error": "无效的音频地址"])
+    let raw = (args["source"] as? String) ?? (args["url"] as? String)
+    let url: URL
+    switch gbValidateMacAudioSource(raw) {
+    case .allowed(let validUrl):
+      url = validUrl
+    case .rejected(let reason):
+      result(["ok": false, "error": reason])
       return
     }
     mediaPlayer?.pause()

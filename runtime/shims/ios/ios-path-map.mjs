@@ -45,6 +45,29 @@ function buildMountPairs() {
   return pairs;
 }
 
+function isWithinPosixRoot(normalizedPath, root) {
+  return normalizedPath === root || normalizedPath.startsWith(`${root}/`);
+}
+
+function mapGuestToHostRoot(normalizedGuest, guestRoot, hostRoot) {
+  if (!hostRoot || !isWithinPosixRoot(normalizedGuest, guestRoot)) {
+    return null;
+  }
+  const resolvedHostRoot = path.resolve(hostRoot);
+  const mapped = path.resolve(`${resolvedHostRoot}${normalizedGuest.slice(guestRoot.length)}`);
+  const hostPrefix = resolvedHostRoot.endsWith(path.sep)
+    ? resolvedHostRoot
+    : `${resolvedHostRoot}${path.sep}`;
+  if (mapped === resolvedHostRoot || mapped.startsWith(hostPrefix)) {
+    return mapped;
+  }
+  return null;
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 export function hostPathToGuest(inputPath) {
   if (!inputPath || typeof inputPath !== 'string') return '/root/workspace';
   const normalized = path.resolve(inputPath);
@@ -54,8 +77,13 @@ export function hostPathToGuest(inputPath) {
       return `${guest}${normalized.slice(host.length)}`;
     }
   }
-  if (inputPath.startsWith('/root') || inputPath.startsWith('/tmp') || inputPath.startsWith('/var/grassbag')) {
-    return inputPath;
+  const normalizedGuest = path.posix.normalize(inputPath);
+  if (
+    isWithinPosixRoot(normalizedGuest, '/root') ||
+    isWithinPosixRoot(normalizedGuest, '/tmp') ||
+    isWithinPosixRoot(normalizedGuest, '/var/grassbag')
+  ) {
+    return normalizedGuest;
   }
   return '/root/workspace';
 }
@@ -64,31 +92,39 @@ export function guestPathToHost(guestPath) {
   if (!guestPath || typeof guestPath !== 'string') {
     return process.env.GRASSBAG_IOS_HOST_HOME || process.env.HOME || '/';
   }
+  const normalizedGuest = path.posix.normalize(guestPath);
   const home = process.env.GRASSBAG_IOS_HOST_HOME || process.env.HOME || '';
   const docs = process.env.DSH_IOS_DOCUMENTS || '';
   const sharedTmp = process.env.GRASSBAG_IOS_SHARED_TMP || process.env.TMPDIR || '';
 
-  if (home && (guestPath === '/root' || guestPath.startsWith('/root/'))) {
-    return `${home}${guestPath.slice('/root'.length)}`;
-  }
-  if (docs && (guestPath === '/var/grassbag/documents' || guestPath.startsWith('/var/grassbag/documents/'))) {
-    return `${docs}${guestPath.slice('/var/grassbag/documents'.length)}`;
-  }
-  if (sharedTmp && (guestPath === '/tmp/grassbag-shared' || guestPath.startsWith('/tmp/grassbag-shared/'))) {
-    return `${sharedTmp}${guestPath.slice('/tmp/grassbag-shared'.length)}`;
-  }
-  return guestPath;
+  const mappedHome = mapGuestToHostRoot(normalizedGuest, '/root', home);
+  if (mappedHome !== null) return mappedHome;
+
+  const mappedDocs = mapGuestToHostRoot(normalizedGuest, '/var/grassbag/documents', docs);
+  if (mappedDocs !== null) return mappedDocs;
+
+  const mappedSharedTmp = mapGuestToHostRoot(normalizedGuest, '/tmp/grassbag-shared', sharedTmp);
+  if (mappedSharedTmp !== null) return mappedSharedTmp;
+
+  return normalizedGuest;
 }
 
 export function translateArgForGuest(arg) {
   if (typeof arg !== 'string' || arg.length === 0) return arg;
+  const hostToGuest = new Map();
+  const hosts = [];
   for (const { host, guest } of buildMountPairs()) {
-    if (arg === host) return guest;
-    if (arg.includes(host)) {
-      return arg.split(host).join(guest);
-    }
+    if (!host || host === '/' || hostToGuest.has(host)) continue;
+    hostToGuest.set(host, guest);
+    hosts.push(escapeRegExp(host));
   }
-  return arg;
+  if (hosts.length === 0) return arg;
+
+  const pattern = new RegExp(
+    `(^|[\\s=:,;"'\`(\\[{<>|&])(${hosts.join('|')})(?=$|[/\\s:,;"'\`)\\]}<>|&])`,
+    'g',
+  );
+  return arg.replace(pattern, (_, prefix, matchedHost) => `${prefix}${hostToGuest.get(matchedHost)}`);
 }
 
 export const STRIPPED_GUEST_ENV_KEYS = new Set([

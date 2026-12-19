@@ -1,5 +1,5 @@
 import 'dart:math' as math;
-import 'dart:ui' as ui show ImageFilter, lerpDouble;
+import 'dart:ui' as ui show ImageFilter, TileMode, lerpDouble;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform;
@@ -835,7 +835,11 @@ class GrassBagPadSheetRoute<T> extends PopupRoute<T> {
         );
         if (blurSigma > 0.2) {
           backdrop = BackdropFilter(
-            filter: ui.ImageFilter.blur(sigmaX: blurSigma, sigmaY: blurSigma),
+            filter: ui.ImageFilter.blur(
+              sigmaX: blurSigma,
+              sigmaY: blurSigma,
+              tileMode: ui.TileMode.clamp,
+            ),
             child: backdrop,
           );
         }
@@ -845,20 +849,6 @@ class GrassBagPadSheetRoute<T> extends PopupRoute<T> {
             : (t.isDark
                 ? Colors.white.withValues(alpha: 0.12)
                 : Colors.white.withValues(alpha: 0.72));
-
-        // Clean Apple iPadOS sheet depth:
-        // - Dark mode: 0 drop shadow (pure 0.5px optical rim + clean airy barrier).
-        // - Light mode: single whisper-light ambient halo (`black @ 0.065`), zero heavy grey stack!
-        final List<BoxShadow>? sheetShadows = t.isDark
-            ? null
-            : [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: 0.065),
-                  blurRadius: 28,
-                  spreadRadius: -4,
-                  offset: const Offset(0, 10),
-                ),
-              ];
 
         if (isPad) {
           final sheetScale = reduceMotion
@@ -870,6 +860,21 @@ class GrassBagPadSheetRoute<T> extends PopupRoute<T> {
                 )!;
           final liftY = reduceMotion ? 0.0 : 18.0 * (1.0 - curved);
           final sheetOpacity = (curved / 0.52).clamp(0.0, 1.0);
+          // Clean Apple iPadOS sheet depth:
+          // - Dark mode: 0 drop shadow (pure 0.5px optical rim + clean airy barrier).
+          // - Light mode: single whisper-light ambient halo (`black @ 0.065`), zero heavy grey stack!
+          final List<BoxShadow>? padSheetShadows = t.isDark
+              ? null
+              : [
+                  BoxShadow(
+                    color: Colors.black.withValues(
+                      alpha: 0.065 * (reduceTransparency ? 1.0 : sheetOpacity),
+                    ),
+                    blurRadius: 28,
+                    spreadRadius: -4,
+                    offset: const Offset(0, 10),
+                  ),
+                ];
 
           final Widget glassSurface;
           if (reduceTransparency) {
@@ -881,7 +886,7 @@ class GrassBagPadSheetRoute<T> extends PopupRoute<T> {
                   borderRadius: BorderRadius.circular(borderRadius),
                   side: BorderSide(color: surfaceRim, width: highContrast ? 1.0 : 0.5),
                 ),
-                shadows: sheetShadows,
+                shadows: padSheetShadows,
               ),
               child: ClipRSuperellipse(
                 borderRadius: BorderRadius.circular(borderRadius),
@@ -892,38 +897,49 @@ class GrassBagPadSheetRoute<T> extends PopupRoute<T> {
               ),
             );
           } else {
-            // Crisp translucent optical glass sheet with real BackdropFilter blur + 0.5px rim:
-            // ZERO heavy/stacked dark-mode shadows, whisper-light ambient halo in Light Mode!
-            final sheetBlur = tier == GrassBagGlassTier.liquid ? 30.0 : 24.0;
-            final sheetTint = t.isDark
+            // Crisp translucent optical glass sheet with real BackdropFilter blur + single
+            // 135° 0.5px Fresnel rim painted by GrassBagFresnelGlassSurface (zero double border,
+            // zero outer OpacityLayer over BackdropFilter so Impeller stays razor-sharp mid-flight).
+            final baseSheetBlur = tier == GrassBagGlassTier.liquid ? 30.0 : 24.0;
+            final sheetBlur = reduceMotion ? baseSheetBlur : baseSheetBlur * curved;
+            final baseSheetTint = t.isDark
                 ? const Color(0xFF141E30).withValues(
                     alpha: tier == GrassBagGlassTier.liquid ? 0.80 : 0.78,
                   )
                 : Colors.white.withValues(
                     alpha: tier == GrassBagGlassTier.liquid ? 0.86 : 0.84,
                   );
+            final sheetTint = baseSheetTint.withValues(
+              alpha: baseSheetTint.a * sheetOpacity,
+            );
             glassSurface = DecoratedBox(
               key: const ValueKey('grassbag-pad-sheet-outer-deco'),
               decoration: ShapeDecoration(
                 shape: RoundedSuperellipseBorder(
                   borderRadius: BorderRadius.circular(borderRadius),
-                  side: BorderSide(color: surfaceRim, width: 0.5),
                 ),
-                shadows: sheetShadows,
+                shadows: padSheetShadows,
               ),
               child: ClipRSuperellipse(
                 borderRadius: BorderRadius.circular(borderRadius),
                 child: BackdropFilter(
-                  filter: ui.ImageFilter.blur(sigmaX: sheetBlur, sigmaY: sheetBlur),
+                  filter: ui.ImageFilter.blur(
+                    sigmaX: sheetBlur,
+                    sigmaY: sheetBlur,
+                    tileMode: ui.TileMode.clamp,
+                  ),
                   child: GrassBagFresnelGlassSurface(
                     borderRadius: borderRadius,
                     elevated: false,
                     paintTopSheen: false,
                     tintColor: sheetTint,
                     clipBehavior: Clip.antiAlias,
-                    child: Material(
-                      type: MaterialType.transparency,
-                      child: cachedBody!,
+                    child: Opacity(
+                      opacity: sheetOpacity,
+                      child: Material(
+                        type: MaterialType.transparency,
+                        child: cachedBody!,
+                      ),
                     ),
                   ),
                 ),
@@ -945,17 +961,17 @@ class GrassBagPadSheetRoute<T> extends PopupRoute<T> {
                 : glassSurface,
           );
 
-          card = Opacity(
-            opacity: sheetOpacity,
-            child: Transform.translate(
-              offset: Offset(0, liftY),
-              child: Transform.scale(
-                scale: sheetScale,
-                alignment: Alignment.center,
-                child: card,
-              ),
+          card = Transform.translate(
+            offset: Offset(0, liftY),
+            child: Transform.scale(
+              scale: sheetScale,
+              alignment: Alignment.center,
+              child: card,
             ),
           );
+          if (reduceTransparency && sheetOpacity < 0.999) {
+            card = Opacity(opacity: sheetOpacity, child: card);
+          }
 
           return Stack(
             fit: StackFit.expand,
@@ -973,13 +989,83 @@ class GrassBagPadSheetRoute<T> extends PopupRoute<T> {
           );
         }
 
-        // Phone fallback: smooth bottom-anchored rounded sheet
-        final phoneSurfaceFill = reduceTransparency
-            ? t.cardSolid
-            : (t.isDark
-                ? const Color(0xFF141D2D).withValues(alpha: 0.84)
-                : Colors.white.withValues(alpha: 0.86));
+        // Phone fallback: smooth bottom-anchored Apple iOS 27 Liquid Glass sheet
+        final phoneRadius = math.min(borderRadius, 26.0);
+        final phoneTopRadius = BorderRadius.vertical(
+          top: Radius.circular(phoneRadius),
+        );
         final slideY = reduceMotion ? 0.0 : (1.0 - curved);
+        final phoneOpacity = reduceMotion ? curved : 1.0;
+
+        final Widget phoneSurface;
+        if (reduceTransparency) {
+          phoneSurface = DecoratedBox(
+            key: const ValueKey('grassbag-pad-sheet-surface'),
+            decoration: ShapeDecoration(
+              color: t.cardSolid,
+              shape: RoundedSuperellipseBorder(
+                borderRadius: phoneTopRadius,
+                side: BorderSide(
+                  color: surfaceRim,
+                  width: highContrast ? 1.0 : 0.5,
+                ),
+              ),
+            ),
+            child: ClipRSuperellipse(
+              borderRadius: phoneTopRadius,
+              child: Material(
+                type: MaterialType.transparency,
+                child: cachedBody!,
+              ),
+            ),
+          );
+        } else {
+          final basePhoneTint = t.isDark
+              ? const Color(0xFF141D2D).withValues(alpha: 0.78)
+              : Colors.white.withValues(alpha: 0.84);
+          final phoneTint =
+              basePhoneTint.withValues(alpha: basePhoneTint.a * phoneOpacity);
+          final phoneBlur = reduceMotion ? 24.0 * curved : 24.0;
+          phoneSurface = ClipRSuperellipse(
+            key: const ValueKey('grassbag-pad-sheet-surface'),
+            borderRadius: phoneTopRadius,
+            child: BackdropFilter(
+              filter: ui.ImageFilter.blur(
+                sigmaX: phoneBlur,
+                sigmaY: phoneBlur,
+                tileMode: ui.TileMode.clamp,
+              ),
+              child: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    top: 0,
+                    bottom: -phoneRadius,
+                    child: IgnorePointer(
+                      child: GrassBagFresnelGlassSurface(
+                        borderRadius: phoneRadius,
+                        elevated: false,
+                        paintTopSheen: false,
+                        tintColor: phoneTint,
+                        child: const SizedBox.expand(),
+                      ),
+                    ),
+                  ),
+                  Opacity(
+                    opacity: phoneOpacity,
+                    child: Material(
+                      type: MaterialType.transparency,
+                      child: cachedBody!,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        }
+
         Widget phoneSheet = Align(
           alignment: Alignment.bottomCenter,
           child: ConstrainedBox(
@@ -987,27 +1073,7 @@ class GrassBagPadSheetRoute<T> extends PopupRoute<T> {
               maxWidth: size.width,
               maxHeight: size.height * 0.92,
             ),
-            child: DecoratedBox(
-              key: const ValueKey('grassbag-pad-sheet-surface'),
-              decoration: ShapeDecoration(
-                color: phoneSurfaceFill,
-                shape: RoundedSuperellipseBorder(
-                  borderRadius: BorderRadius.vertical(
-                    top: Radius.circular(math.min(borderRadius, 26.0)),
-                  ),
-                  side: BorderSide(color: surfaceRim, width: 0.5),
-                ),
-              ),
-              child: ClipRSuperellipse(
-                borderRadius: BorderRadius.vertical(
-                  top: Radius.circular(math.min(borderRadius, 26.0)),
-                ),
-                child: Material(
-                  type: MaterialType.transparency,
-                  child: cachedBody!,
-                ),
-              ),
-            ),
+            child: phoneSurface,
           ),
         );
         if (!reduceMotion && slideY > 0.0005) {
@@ -1015,7 +1081,7 @@ class GrassBagPadSheetRoute<T> extends PopupRoute<T> {
             translation: Offset(0.0, slideY),
             child: phoneSheet,
           );
-        } else if (reduceMotion && curved < 0.999) {
+        } else if (reduceTransparency && reduceMotion && curved < 0.999) {
           phoneSheet = Opacity(opacity: curved, child: phoneSheet);
         }
         return Stack(

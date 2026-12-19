@@ -179,6 +179,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     private val pendingSharedPayloads = ArrayList<Map<String, Any?>>()
     private val pendingScriptingImports = ArrayList<Map<String, Any?>>()
     private var mediaPlayer: MediaPlayer? = null
+    private var audioPlayerGen: Long = 0L
     private val audioLock = Any()
     @Volatile
     private var cachedVersionInfo: Map<String, Any>? = null
@@ -3325,146 +3326,8 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         )
     }
 
-    private data class LanDshProbeMeta(
-        val isDsh: Boolean,
-        val dshVersion: String?,
-        val hasGbridge: Boolean,
-        val requiresAuth: Boolean,
-        val surface: String?,
-    )
-
-    private fun readBoundedText(stream: InputStream?, maxBytes: Int = 65536): String {
-        if (stream == null) return ""
-        return runCatching {
-            stream.use { ins ->
-                val out = ByteArrayOutputStream()
-                val buf = ByteArray(4096)
-                var total = 0
-                while (total < maxBytes) {
-                    val want = minOf(buf.size, maxBytes - total)
-                    val n = ins.read(buf, 0, want)
-                    if (n <= 0) break
-                    out.write(buf, 0, n)
-                    total += n
-                }
-                out.toString(Charsets.UTF_8.name())
-            }
-        }.getOrDefault("")
-    }
-
-    private fun probeLanDshHost(baseUrl: String): LanDshProbeMeta {
-        var isDsh = false
-        var dshVersion: String? = null
-        var hasGbridge = false
-        var requiresAuth = false
-        var surface: String? = null
-
-        // 1) Public unauthenticated stock DSH & Desktop LAN Bridge SSE endpoint `/plugins/events`
-        runCatching {
-            val conn = (URL("$baseUrl/plugins/events").openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 350
-                readTimeout = 450
-                setRequestProperty("Accept", "text/event-stream")
-            }
-            try {
-                val code = conn.responseCode
-                val ct = conn.contentType?.lowercase() ?: ""
-                if (code == 200 && ct.contains("event-stream")) {
-                    isDsh = true
-                    val buf = ByteArray(4096)
-                    val sb = StringBuilder()
-                    var totalRead = 0
-                    conn.inputStream.use { ins ->
-                        while (totalRead < 24576) {
-                            val n = runCatching { ins.read(buf) }.getOrDefault(-1)
-                            if (n <= 0) break
-                            totalRead += n
-                            sb.append(String(buf, 0, n, Charsets.UTF_8))
-                            if (sb.contains("\n\n")) break
-                        }
-                    }
-                    val text = sb.toString()
-                    if (text.isNotEmpty()) {
-                        val relMatch = Regex("\"release\"\\s*:\\s*\\{[^}]*\"version\"\\s*:\\s*\"([^\"]+)\"").find(text)
-                            ?: Regex("\"dshVersion\"\\s*:\\s*\"([^\"]+)\"").find(text)
-                            ?: Regex("\"version\"\\s*:\\s*\"([^\"]+)\"").find(text)
-                        if (relMatch != null) dshVersion = relMatch.groupValues[1]
-                        val surfMatch = Regex("\"surface\"\\s*:\\s*\"([^\"]+)\"").find(text)
-                        if (surfMatch != null) surface = surfMatch.groupValues[1]
-                        if (text.contains("\"hasGbridge\":true")) hasGbridge = true
-                    }
-                }
-            } finally {
-                conn.disconnect()
-            }
-        }
-
-        // 2) Check `/gbridge/v1/capabilities` status
-        runCatching {
-            val conn = (URL("$baseUrl/gbridge/v1/capabilities").openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 300
-                readTimeout = 350
-                setRequestProperty("Accept", "application/json")
-            }
-            try {
-                val code = conn.responseCode
-                val ct = conn.contentType?.lowercase() ?: ""
-                if (code == 200 && ct.contains("application/json")) {
-                    isDsh = true
-                    hasGbridge = true
-                    val body = readBoundedText(conn.inputStream, 65536)
-                    if (dshVersion == null) {
-                        val m = Regex("\"dshVersion\"\\s*:\\s*\"([^\"]+)\"").find(body)
-                        if (m != null) dshVersion = m.groupValues[1]
-                    }
-                } else if (code == 401 || code == 403) {
-                    requiresAuth = true
-                    val body = readBoundedText(conn.errorStream, 65536)
-                    if (body.contains("gbridge/")) {
-                        isDsh = true
-                        hasGbridge = true
-                    }
-                }
-            } finally {
-                conn.disconnect()
-            }
-        }
-
-        if (isDsh && !hasGbridge && !requiresAuth) {
-            // Probe stock DSH `/api/session/list` (not `HEAD /` which returns 200 SPA shell!)
-            // so `requiresAuth` accurately tells the UI whether a one-time token/cookie is needed.
-            runCatching {
-                val conn = (URL("$baseUrl/api/session/list").openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    doOutput = true
-                    connectTimeout = 300
-                    readTimeout = 350
-                    setRequestProperty("Content-Type", "application/json")
-                    setRequestProperty("Accept", "application/json")
-                }
-                try {
-                    conn.outputStream.use { os ->
-                        os.write("{\"type\":\"client-request\",\"rpcId\":\"scan\",\"method\":\"session/list\",\"payload\":{\"args\":{}}}".toByteArray(Charsets.UTF_8))
-                    }
-                    if (conn.responseCode == 401) {
-                        requiresAuth = true
-                    }
-                } finally {
-                    conn.disconnect()
-                }
-            }
-        }
-
-        return LanDshProbeMeta(
-            isDsh = isDsh,
-            dshVersion = dshVersion,
-            hasGbridge = hasGbridge,
-            requiresAuth = requiresAuth,
-            surface = surface,
-        )
-    }
+    private fun probeLanDshHost(baseUrl: String): LanDshProbeMeta =
+        Companion.probeLanDshHost(baseUrl)
 
     fun notifyMemoryPressure(level: Int, severe: Boolean) {
         if (detached || eventSink == null) return
@@ -3622,18 +3485,29 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         runCatching { mp.release() }
     }
 
-    private fun stopAudioPlayer(expected: MediaPlayer? = null) {
+    private fun stopAudioPlayer(expected: MediaPlayer? = null): Boolean {
         val toRelease = synchronized(audioLock) {
             val cur = mediaPlayer
-            if (expected != null && cur !== expected) return
+            if (expected != null && cur !== expected) return false
+            if (expected == null) {
+                audioPlayerGen++
+            }
             mediaPlayer = null
             cur
         }
         releaseMediaPlayerQuietly(toRelease)
+        return toRelease != null
+    }
+
+    private fun allowedAudioLocalRoots(): List<File> = buildList {
+        add(activity.cacheDir)
+        activity.externalCacheDir?.let { add(it) }
+        add(File(activity.filesDir, "audio"))
+        activity.getExternalFilesDir(Environment.DIRECTORY_MUSIC)?.let { add(it) }
     }
 
     private fun playAudioAndroid(source: String, volume: Float, result: MethodChannel.Result) {
-        if (source.isEmpty()) {
+        if (source.isBlank()) {
             replySafe(result) { it.success(mapOf("ok" to false, "error" to "音频路径或 URL 为空")) }
             return
         }
@@ -3644,7 +3518,28 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     replySafe(result) { it.success(mapOf("ok" to false, "error" to "detached")) }
                     return@runBg
                 }
-                stopAudioPlayer()
+                val validated = validateAndroidAudioSource(source, allowedAudioLocalRoots())
+                if (validated == null) {
+                    replySafe(result) { it.success(mapOf("ok" to false, "error" to "不允许的音频源")) }
+                    return@runBg
+                }
+                val myGen: Long
+                val prevPlayer = synchronized(audioLock) {
+                    if (detached) {
+                        myGen = -1L
+                        null
+                    } else {
+                        myGen = ++audioPlayerGen
+                        val prev = mediaPlayer
+                        mediaPlayer = null
+                        prev
+                    }
+                }
+                releaseMediaPlayerQuietly(prevPlayer)
+                if (myGen < 0L) {
+                    replySafe(result) { it.success(mapOf("ok" to false, "error" to "detached")) }
+                    return@runBg
+                }
                 val mp = MediaPlayer()
                 localMp = mp
                 mp.setAudioAttributes(
@@ -3653,15 +3548,11 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                         .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                         .build()
                 )
-                if (source.startsWith("file://")) {
-                    mp.setDataSource(source.toUri().path ?: source)
-                } else {
-                    mp.setDataSource(source)
-                }
+                mp.setDataSource(validated.dataSource)
                 mp.setVolume(volume, volume)
                 mp.setOnPreparedListener { player ->
                     val shouldStart = synchronized(audioLock) {
-                        !detached && mediaPlayer === player
+                        !detached && audioPlayerGen == myGen && mediaPlayer === player
                     }
                     if (shouldStart) {
                         runCatching { player.start() }.onFailure { stopAudioPlayer(player) }
@@ -3676,34 +3567,28 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     stopAudioPlayer(player)
                     true
                 }
-                val replaced: MediaPlayer?
                 val accepted = synchronized(audioLock) {
-                    if (detached) {
-                        replaced = null
+                    if (detached || audioPlayerGen != myGen) {
                         false
                     } else {
-                        replaced = mediaPlayer
                         mediaPlayer = mp
+                        mp.prepareAsync()
                         true
                     }
                 }
-                releaseMediaPlayerQuietly(replaced)
                 if (!accepted) {
                     releaseMediaPlayerQuietly(mp)
                     localMp = null
-                    replySafe(result) { it.success(mapOf("ok" to false, "error" to "detached")) }
+                    val reason = if (detached) "detached" else "superseded"
+                    replySafe(result) { it.success(mapOf("ok" to false, "error" to reason)) }
                     return@runBg
                 }
-                mp.prepareAsync()
                 localMp = null
-                replySafe(result) { it.success(mapOf("ok" to true, "source" to source)) }
+                replySafe(result) { it.success(mapOf("ok" to true, "source" to validated.dataSource)) }
             } catch (e: Throwable) {
-                val leaked = localMp
-                if (leaked != null) {
-                    stopAudioPlayer(leaked)
-                    releaseMediaPlayerQuietly(leaked)
-                } else {
-                    stopAudioPlayer()
+                val failed = localMp
+                if (failed != null && !stopAudioPlayer(failed)) {
+                    releaseMediaPlayerQuietly(failed)
                 }
                 replySafe(result) {
                     it.success(mapOf("ok" to false, "error" to (e.message ?: "音频播放失败")))
@@ -4550,6 +4435,444 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         const val EVENT_CHANNEL = "dev.grassbag/native_events"
         private val SAFE_CACHE_NAME_REGEX = Regex("""^[A-Za-z0-9._-]+\.json$""")
         private val UNSAFE_FILE_CHARS_REGEX = Regex("""[/\\:*?"<>|\r\n]+""")
+
+        internal data class ValidatedAudioSource(
+            val dataSource: String,
+            val isRemote: Boolean,
+        )
+
+        internal data class LanDshProbeMeta(
+            val isDsh: Boolean,
+            val dshVersion: String?,
+            val hasGbridge: Boolean,
+            val requiresAuth: Boolean,
+            val surface: String?,
+        )
+
+        private fun containsControlChar(s: String): Boolean {
+            var i = 0
+            while (i < s.length) {
+                val cp = s.codePointAt(i)
+                if (cp < 0x20 || cp == 0x7F || Character.getType(cp) == Character.CONTROL.toInt()) {
+                    return true
+                }
+                i += Character.charCount(cp)
+            }
+            return false
+        }
+
+        private fun parseIpv4Part(part: String): Long? {
+            if (part.isEmpty()) return null
+            return when {
+                part.startsWith("0x", ignoreCase = true) -> {
+                    val hex = part.substring(2)
+                    if (hex.isEmpty() || hex.length > 8 || !hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+                        null
+                    } else {
+                        hex.toLongOrNull(16)
+                    }
+                }
+                part.length > 1 && part[0] == '0' -> {
+                    if (!part.all { it in '0'..'7' }) null else part.toLongOrNull(8)
+                }
+                else -> {
+                    if (!part.all { it in '0'..'9' }) null else part.toLongOrNull(10)
+                }
+            }
+        }
+
+        private fun parseIpv4Literal(host: String): ByteArray? {
+            if (host.isEmpty() || host.startsWith('.') || host.endsWith('.')) return null
+            val parts = host.split('.')
+            if (parts.isEmpty() || parts.size > 4) return null
+            val values = LongArray(parts.size)
+            for (i in parts.indices) {
+                val v = parseIpv4Part(parts[i]) ?: return null
+                if (v < 0L) return null
+                values[i] = v
+            }
+            val addr32: Long = when (values.size) {
+                1 -> {
+                    if (values[0] > 0xFFFFFFFFL) return null
+                    values[0]
+                }
+                2 -> {
+                    if (values[0] > 0xFFL || values[1] > 0xFFFFFFL) return null
+                    (values[0] shl 24) or values[1]
+                }
+                3 -> {
+                    if (values[0] > 0xFFL || values[1] > 0xFFL || values[2] > 0xFFFFL) return null
+                    (values[0] shl 24) or (values[1] shl 16) or values[2]
+                }
+                4 -> {
+                    if (values.any { it > 0xFFL }) return null
+                    (values[0] shl 24) or (values[1] shl 16) or (values[2] shl 8) or values[3]
+                }
+                else -> return null
+            }
+            return byteArrayOf(
+                ((addr32 ushr 24) and 0xFFL).toByte(),
+                ((addr32 ushr 16) and 0xFFL).toByte(),
+                ((addr32 ushr 8) and 0xFFL).toByte(),
+                (addr32 and 0xFFL).toByte(),
+            )
+        }
+
+        private fun parseStrictDottedIpv4(host: String): ByteArray? {
+            val parts = host.split('.')
+            if (parts.size != 4) return null
+            val out = ByteArray(4)
+            for (i in 0 until 4) {
+                val p = parts[i]
+                if (p.isEmpty() || p.length > 3 || !p.all { it in '0'..'9' }) return null
+                val v = p.toIntOrNull() ?: return null
+                if (v !in 0..255) return null
+                out[i] = v.toByte()
+            }
+            return out
+        }
+
+        private fun parseIpv6Literal(raw: String): ByteArray? {
+            val addr = raw.substringBefore('%')
+            if (addr.isEmpty()) return null
+            val doubleColonIdx = addr.indexOf("::")
+            if (doubleColonIdx >= 0 && addr.indexOf("::", doubleColonIdx + 2) >= 0) return null
+
+            val leftTokens: List<String>
+            val rightTokens: List<String>
+            if (doubleColonIdx >= 0) {
+                val leftStr = addr.substring(0, doubleColonIdx)
+                val rightStr = addr.substring(doubleColonIdx + 2)
+                leftTokens = if (leftStr.isEmpty()) emptyList() else leftStr.split(':')
+                rightTokens = if (rightStr.isEmpty()) emptyList() else rightStr.split(':')
+            } else {
+                leftTokens = addr.split(':')
+                rightTokens = emptyList()
+            }
+
+            fun parseGroupTokens(tokens: List<String>, allowEmbeddedIpv4: Boolean): List<Int>? {
+                val groups = ArrayList<Int>(tokens.size + 1)
+                for (i in tokens.indices) {
+                    val tok = tokens[i]
+                    if (tok.isEmpty()) return null
+                    if (tok.contains('.')) {
+                        if (!allowEmbeddedIpv4 || i != tokens.lastIndex) return null
+                        val v4 = parseStrictDottedIpv4(tok) ?: return null
+                        groups.add(((v4[0].toInt() and 0xFF) shl 8) or (v4[1].toInt() and 0xFF))
+                        groups.add(((v4[2].toInt() and 0xFF) shl 8) or (v4[3].toInt() and 0xFF))
+                    } else {
+                        if (tok.length > 4 || !tok.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+                            return null
+                        }
+                        groups.add(tok.toInt(16))
+                    }
+                }
+                return groups
+            }
+
+            val leftGroups = parseGroupTokens(leftTokens, allowEmbeddedIpv4 = doubleColonIdx < 0) ?: return null
+            val rightGroups = parseGroupTokens(rightTokens, allowEmbeddedIpv4 = true) ?: return null
+
+            val fullGroups = IntArray(8)
+            if (doubleColonIdx >= 0) {
+                val totalPresent = leftGroups.size + rightGroups.size
+                if (totalPresent >= 8) return null
+                for (i in leftGroups.indices) fullGroups[i] = leftGroups[i]
+                val rightStart = 8 - rightGroups.size
+                for (i in rightGroups.indices) fullGroups[rightStart + i] = rightGroups[i]
+            } else {
+                if (leftGroups.size != 8) return null
+                for (i in 0 until 8) fullGroups[i] = leftGroups[i]
+            }
+
+            val out = ByteArray(16)
+            for (i in 0 until 8) {
+                out[i * 2] = ((fullGroups[i] ushr 8) and 0xFF).toByte()
+                out[i * 2 + 1] = (fullGroups[i] and 0xFF).toByte()
+            }
+            return out
+        }
+
+        private fun isBlockedIpv4Bytes(v4: ByteArray): Boolean {
+            val b0 = v4[0].toInt() and 0xFF
+            val b1 = v4[1].toInt() and 0xFF
+            return b0 == 127 || b0 == 0 || (b0 == 169 && b1 == 254)
+        }
+
+        private fun isBlockedIpv6Bytes(v6: ByteArray): Boolean {
+            // Unspecified ::
+            if (v6.all { it == 0.toByte() }) return true
+            // Loopback ::1
+            if ((0 until 15).all { v6[it] == 0.toByte() } && v6[15] == 1.toByte()) return true
+            // Link-local fe80::/10
+            val b0 = v6[0].toInt() and 0xFF
+            val b1 = v6[1].toInt() and 0xFF
+            if (b0 == 0xFE && (b1 and 0xC0) == 0x80) return true
+            // IPv4-mapped IPv6 ::ffff:0:0/96
+            if ((0 until 10).all { v6[it] == 0.toByte() } && v6[10] == 0xFF.toByte() && v6[11] == 0xFF.toByte()) {
+                return isBlockedIpv4Bytes(v6.copyOfRange(12, 16))
+            }
+            // IPv4-translated IPv6 ::ffff:0:0:0/96
+            if ((0 until 8).all { v6[it] == 0.toByte() } &&
+                v6[8] == 0xFF.toByte() && v6[9] == 0xFF.toByte() &&
+                v6[10] == 0.toByte() && v6[11] == 0.toByte()
+            ) {
+                return isBlockedIpv4Bytes(v6.copyOfRange(12, 16))
+            }
+            // IPv4-compatible IPv6 ::/96
+            if ((0 until 12).all { v6[it] == 0.toByte() }) {
+                return isBlockedIpv4Bytes(v6.copyOfRange(12, 16))
+            }
+            return false
+        }
+
+        internal fun validateAndroidAudioSource(
+            rawSource: String?,
+            allowedLocalRoots: List<File>,
+        ): ValidatedAudioSource? {
+            if (rawSource == null || containsControlChar(rawSource)) return null
+            val trimmed = rawSource.trim()
+            if (trimmed.isEmpty()) return null
+
+            val lower = trimmed.lowercase(Locale.ROOT)
+            if (lower.startsWith("http://") || lower.startsWith("https://")) {
+                if (trimmed.any { it.isWhitespace() || it == '\\' }) return null
+                val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+                val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
+                if (scheme != "http" && scheme != "https") return null
+                val rawAuthority = uri.rawAuthority?.trim() ?: return null
+                if (rawAuthority.isEmpty() || rawAuthority.contains('/') || rawAuthority.contains('\\')) return null
+                val rawHost = uri.host?.trim()
+                if (rawHost.isNullOrEmpty() || rawHost.contains('/') || rawHost.contains('\\')) return null
+                if (rawHost.any { it.isWhitespace() } || containsControlChar(rawHost)) return null
+
+                val isBracketed = rawHost.startsWith('[') && rawHost.endsWith(']')
+                val unbracketed = if (isBracketed) rawHost.substring(1, rawHost.length - 1) else rawHost
+                val normalizedHost = unbracketed.trimEnd('.').lowercase(Locale.ROOT)
+                if (normalizedHost.isEmpty()) return null
+
+                if (normalizedHost == "localhost" || normalizedHost.endsWith(".localhost")) {
+                    return null
+                }
+
+                if (isBracketed || normalizedHost.contains(':')) {
+                    val v6 = parseIpv6Literal(normalizedHost) ?: return null
+                    if (isBlockedIpv6Bytes(v6)) return null
+                } else {
+                    val v4 = parseIpv4Literal(normalizedHost)
+                    if (v4 != null) {
+                        if (isBlockedIpv4Bytes(v4)) return null
+                    } else if (normalizedHost.split('.').all { it.isNotEmpty() && it.all { c -> c in '0'..'9' } }) {
+                        // Malformed all-numeric host literal
+                        return null
+                    }
+                }
+                return ValidatedAudioSource(dataSource = trimmed, isRemote = true)
+            }
+
+            val localPath: String = when {
+                trimmed.startsWith("/") -> trimmed
+                lower.startsWith("file:") -> {
+                    val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+                    if (uri.scheme?.lowercase(Locale.ROOT) != "file") return null
+                    if (!uri.rawAuthority.isNullOrEmpty()) return null
+                    if (uri.rawQuery != null || uri.rawFragment != null) return null
+                    val decodedPath = uri.path ?: return null
+                    if (decodedPath.isEmpty() || !decodedPath.startsWith("/")) return null
+                    if (containsControlChar(decodedPath)) return null
+                    decodedPath
+                }
+                else -> return null
+            }
+
+            if (allowedLocalRoots.isEmpty()) return null
+            if (localPath.split('/', '\\').any { it == ".." }) return null
+
+            val canonicalTarget = runCatching { File(localPath).canonicalFile }.getOrNull() ?: return null
+            if (canonicalTarget.isDirectory) return null
+
+            for (root in allowedLocalRoots) {
+                val canonicalRoot = runCatching { root.canonicalFile }.getOrNull() ?: continue
+                val rootPath = canonicalRoot.path
+                val prefix = if (rootPath.endsWith(File.separator)) rootPath else rootPath + File.separator
+                if (canonicalTarget.path.startsWith(prefix)) {
+                    return ValidatedAudioSource(dataSource = canonicalTarget.path, isRemote = false)
+                }
+            }
+            return null
+        }
+
+        internal fun readBoundedText(stream: InputStream?, maxBytes: Int = 65536): String {
+            if (stream == null || maxBytes <= 0) return ""
+            return runCatching {
+                stream.use { ins ->
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(4096)
+                    var total = 0
+                    while (total < maxBytes) {
+                        val want = minOf(buf.size, maxBytes - total)
+                        val n = ins.read(buf, 0, want)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        total += n
+                    }
+                    out.toString(Charsets.UTF_8.name())
+                }
+            }.getOrDefault("")
+        }
+
+        internal fun readBoundedSseEventText(
+            input: InputStream,
+            maxBytes: Int = 24 * 1024,
+            chunkSize: Int = 4096,
+        ): String {
+            if (maxBytes <= 0) return ""
+            val safeChunk = chunkSize.coerceIn(1, maxBytes)
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(safeChunk)
+            var totalRead = 0
+            var b0: Byte = 0
+            var b1: Byte = 0
+            var b2: Byte = 0
+            var count = 0
+            var sawEventBoundary = false
+            while (totalRead < maxBytes && !sawEventBoundary) {
+                val want = minOf(buf.size, maxBytes - totalRead)
+                val n = runCatching { input.read(buf, 0, want) }.getOrDefault(-1)
+                if (n <= 0) break
+                var writeLen = n
+                for (i in 0 until n) {
+                    val cur = buf[i]
+                    if (count >= 1 && b2 == '\n'.code.toByte() && cur == '\n'.code.toByte()) {
+                        sawEventBoundary = true
+                        writeLen = i + 1
+                        break
+                    }
+                    if (count >= 3 &&
+                        b0 == '\r'.code.toByte() &&
+                        b1 == '\n'.code.toByte() &&
+                        b2 == '\r'.code.toByte() &&
+                        cur == '\n'.code.toByte()
+                    ) {
+                        sawEventBoundary = true
+                        writeLen = i + 1
+                        break
+                    }
+                    b0 = b1
+                    b1 = b2
+                    b2 = cur
+                    if (count < 3) count++
+                }
+                out.write(buf, 0, writeLen)
+                totalRead += writeLen
+            }
+            return out.toString(Charsets.UTF_8.name())
+        }
+
+        internal fun probeLanDshHost(baseUrl: String): LanDshProbeMeta {
+            var isDsh = false
+            var dshVersion: String? = null
+            var hasGbridge = false
+            var requiresAuth = false
+            var surface: String? = null
+
+            // 1) Public unauthenticated stock DSH & Desktop LAN Bridge SSE endpoint `/plugins/events`
+            runCatching {
+                val conn = (URL("$baseUrl/plugins/events").openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    requestMethod = "GET"
+                    connectTimeout = 350
+                    readTimeout = 450
+                    setRequestProperty("Accept", "text/event-stream")
+                }
+                try {
+                    val code = conn.responseCode
+                    val ct = conn.contentType?.lowercase() ?: ""
+                    if (code == 200 && ct.contains("event-stream")) {
+                        isDsh = true
+                        val text = conn.inputStream.use { ins -> readBoundedSseEventText(ins, 24 * 1024) }
+                        if (text.isNotEmpty()) {
+                            val relMatch = Regex("\"release\"\\s*:\\s*\\{[^}]*\"version\"\\s*:\\s*\"([^\"]+)\"").find(text)
+                                ?: Regex("\"dshVersion\"\\s*:\\s*\"([^\"]+)\"").find(text)
+                                ?: Regex("\"version\"\\s*:\\s*\"([^\"]+)\"").find(text)
+                            if (relMatch != null) dshVersion = relMatch.groupValues[1]
+                            val surfMatch = Regex("\"surface\"\\s*:\\s*\"([^\"]+)\"").find(text)
+                            if (surfMatch != null) surface = surfMatch.groupValues[1]
+                            if (text.contains("\"hasGbridge\":true")) hasGbridge = true
+                        }
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            }
+
+            // 2) Check `/gbridge/v1/capabilities` status
+            runCatching {
+                val conn = (URL("$baseUrl/gbridge/v1/capabilities").openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    requestMethod = "GET"
+                    connectTimeout = 300
+                    readTimeout = 350
+                    setRequestProperty("Accept", "application/json")
+                }
+                try {
+                    val code = conn.responseCode
+                    val ct = conn.contentType?.lowercase() ?: ""
+                    if (code == 200 && ct.contains("application/json")) {
+                        isDsh = true
+                        hasGbridge = true
+                        val body = readBoundedText(conn.inputStream, 65536)
+                        if (dshVersion == null) {
+                            val m = Regex("\"dshVersion\"\\s*:\\s*\"([^\"]+)\"").find(body)
+                            if (m != null) dshVersion = m.groupValues[1]
+                        }
+                    } else if (code == 401 || code == 403) {
+                        requiresAuth = true
+                        val body = readBoundedText(conn.errorStream, 65536)
+                        if (body.contains("gbridge/")) {
+                            isDsh = true
+                            hasGbridge = true
+                        }
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            }
+
+            if (isDsh && !hasGbridge && !requiresAuth) {
+                // Probe stock DSH `/api/session/list` (not `HEAD /` which returns 200 SPA shell!)
+                // so `requiresAuth` accurately tells the UI whether a one-time token/cookie is needed.
+                runCatching {
+                    val conn = (URL("$baseUrl/api/session/list").openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
+                        instanceFollowRedirects = false
+                        requestMethod = "POST"
+                        doOutput = true
+                        connectTimeout = 300
+                        readTimeout = 350
+                        setRequestProperty("Content-Type", "application/json")
+                        setRequestProperty("Accept", "application/json")
+                    }
+                    try {
+                        conn.outputStream.use { os ->
+                            os.write("{\"type\":\"client-request\",\"rpcId\":\"scan\",\"method\":\"session/list\",\"payload\":{\"args\":{}}}".toByteArray(Charsets.UTF_8))
+                        }
+                        if (conn.responseCode == 401) {
+                            requiresAuth = true
+                        }
+                    } finally {
+                        conn.disconnect()
+                    }
+                }
+            }
+
+            return LanDshProbeMeta(
+                isDsh = isDsh,
+                dshVersion = dshVersion,
+                hasGbridge = hasGbridge,
+                requiresAuth = requiresAuth,
+                surface = surface,
+            )
+        }
 
         internal fun normalizeUpgradeAbVersion(raw: String?): String? =
             raw?.trim()?.takeIf { it.isNotEmpty() }

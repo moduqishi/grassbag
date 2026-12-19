@@ -515,9 +515,28 @@ class _ContinueSignal {
   final String? label;
 }
 
-class _JsThrown {
-  const _JsThrown(this.value);
+/// Exception thrown by host functions to throw/reject with a JS value directly
+/// (preserving custom Error / AbortError / reason values in JS `try/catch`).
+class ScriptingJsException implements Exception {
+  const ScriptingJsException(this.value);
   final Object? value;
+
+  @override
+  String toString() {
+    final v = value;
+    if (v is Map) {
+      final name = v['name']?.toString();
+      final msg = v['message']?.toString();
+      if (name != null && name.isNotEmpty) {
+        return (msg != null && msg.isNotEmpty) ? '$name: $msg' : name;
+      }
+    }
+    return v?.toString() ?? 'ScriptingJsException';
+  }
+}
+
+class _JsThrown extends ScriptingJsException {
+  const _JsThrown(super.value);
 }
 
 class _JsEnv {
@@ -1169,7 +1188,7 @@ class ScriptingEngine extends ChangeNotifier {
       }
       if (!_disposed) notifyListeners();
     } catch (e) {
-      _lastError = e is _JsThrown ? _formatJsValue(e.value) : e.toString();
+      _lastError = e is ScriptingJsException ? _formatJsValue(e.value) : e.toString();
       logConsole('error', [_lastError]);
       if (!_disposed) notifyListeners();
     }
@@ -1247,7 +1266,7 @@ class ScriptingEngine extends ChangeNotifier {
           void reportError(Object error) {
             if (_disposed) return;
             final message =
-                error is _JsThrown ? _formatJsValue(error.value) : error.toString();
+                error is ScriptingJsException ? _formatJsValue(error.value) : error.toString();
             logConsole('error', ['useEffect error:', message]);
           }
 
@@ -1291,7 +1310,7 @@ class ScriptingEngine extends ChangeNotifier {
       return expanded;
     } catch (e) {
       _lastRenderSteps = _steps;
-      _lastError = e is _JsThrown ? _formatJsValue(e.value) : e.toString();
+      _lastError = e is ScriptingJsException ? _formatJsValue(e.value) : e.toString();
       logConsole('error', ['渲染错误:', _lastError]);
       return null;
     } finally {
@@ -1310,7 +1329,7 @@ class ScriptingEngine extends ChangeNotifier {
       final res = await fn.callAsync(args);
       return res is ScriptingPromise ? await res.future : res;
     } catch (e) {
-      final msg = e is _JsThrown ? _formatJsValue(e.value) : e.toString();
+      final msg = e is ScriptingJsException ? _formatJsValue(e.value) : e.toString();
       _lastError = msg;
       logConsole('error', ['回调执行错误:', msg]);
       _scheduleNotify();
@@ -2086,7 +2105,7 @@ class ScriptingEngine extends ChangeNotifier {
   }
 
   static Map<String, Object?> _normalizeBoundaryError(Object err) {
-    if (err is _JsThrown) {
+    if (err is ScriptingJsException) {
       final raw = err.value;
       if (raw is Map) {
         final copy = <String, Object?>{};
@@ -2170,7 +2189,7 @@ class ScriptingEngine extends ChangeNotifier {
           onError.callSync(<Object?>[errorObj, infoObj]);
         } catch (cbErr) {
           if (cbErr is _ScriptingResourceLimitError) rethrow;
-          final cbMsg = cbErr is _JsThrown ? _formatJsValue(cbErr.value) : cbErr.toString();
+          final cbMsg = cbErr is ScriptingJsException ? _formatJsValue(cbErr.value) : cbErr.toString();
           logConsole('warn', ['ErrorBoundary onError 回调异常:', cbMsg]);
         }
       }
@@ -2218,7 +2237,7 @@ class ScriptingEngine extends ChangeNotifier {
       return ScriptingVNode(tag: 'Text', children: <Object?>[_toJsString(rawFallback)]);
     } catch (fbErr) {
       if (fbErr is _ScriptingResourceLimitError) rethrow;
-      final fbMsg = fbErr is _JsThrown ? _formatJsValue(fbErr.value) : fbErr.toString();
+      final fbMsg = fbErr is ScriptingJsException ? _formatJsValue(fbErr.value) : fbErr.toString();
       logConsole('warn', ['ErrorBoundary fallback 渲染异常:', fbMsg]);
       return _defaultErrorBoundaryFallback(errorMessage);
     }
@@ -2570,7 +2589,7 @@ class ScriptingEngine extends ChangeNotifier {
                 return '';
               }
               state.status = 'error';
-              state.error = e is _JsThrown ? _formatJsValue(e.value) : e.toString();
+              state.error = e is ScriptingJsException ? _formatJsValue(e.value) : e.toString();
               notifyStateChange();
               return '';
             }
@@ -3235,38 +3254,109 @@ class ScriptingEngine extends ChangeNotifier {
     env.define('Date', <String, Object?>{
       '__gb_builtin_type__': 'Date',
       'now': ScriptingHostFunction.sync((_) => DateTime.now().millisecondsSinceEpoch),
-      'parse': ScriptingHostFunction.sync(
-        (a) => DateTime.tryParse(a.firstOrNull?.toString() ?? '')?.millisecondsSinceEpoch ?? 0,
-      ),
+      'parse': ScriptingHostFunction.sync((a) {
+        if (a.isEmpty) return double.nan;
+        final dt = _parseJsDateString(a.first?.toString() ?? '');
+        return dt == null ? double.nan : dt.millisecondsSinceEpoch;
+      }),
       'UTC': ScriptingHostFunction.sync((args) {
         if (args.isEmpty) return double.nan;
-        final y = _toNum(args[0]).toInt();
+        final yRaw = _toNum(args[0]);
+        if (yRaw.isNaN || yRaw.isInfinite) return double.nan;
+        final y = yRaw.truncate();
         final fullYear = (y >= 0 && y <= 99) ? 1900 + y : y;
-        final month = args.length > 1 ? _toNum(args[1]).toInt() + 1 : 1;
-        final day = args.length > 2 ? _toNum(args[2]).toInt() : 1;
-        final hour = args.length > 3 ? _toNum(args[3]).toInt() : 0;
-        final min = args.length > 4 ? _toNum(args[4]).toInt() : 0;
-        final sec = args.length > 5 ? _toNum(args[5]).toInt() : 0;
-        final ms = args.length > 6 ? _toNum(args[6]).toInt() : 0;
-        return DateTime.utc(fullYear, month, day, hour, min, sec, ms).millisecondsSinceEpoch;
+        final mRaw = args.length > 1 ? _toNum(args[1]) : 0;
+        final dRaw = args.length > 2 ? _toNum(args[2]) : 1;
+        final hRaw = args.length > 3 ? _toNum(args[3]) : 0;
+        final minRaw = args.length > 4 ? _toNum(args[4]) : 0;
+        final sRaw = args.length > 5 ? _toNum(args[5]) : 0;
+        final msRaw = args.length > 6 ? _toNum(args[6]) : 0;
+        if (mRaw.isNaN || mRaw.isInfinite ||
+            dRaw.isNaN || dRaw.isInfinite ||
+            hRaw.isNaN || hRaw.isInfinite ||
+            minRaw.isNaN || minRaw.isInfinite ||
+            sRaw.isNaN || sRaw.isInfinite ||
+            msRaw.isNaN || msRaw.isInfinite) {
+          return double.nan;
+        }
+        final dt = DateTime.utc(
+          fullYear,
+          mRaw.truncate() + 1,
+          dRaw.truncate(),
+          hRaw.truncate(),
+          minRaw.truncate(),
+          sRaw.truncate(),
+          msRaw.truncate(),
+        );
+        final ms = dt.millisecondsSinceEpoch;
+        if (ms < _kJsDateMinMs || ms > _kJsDateMaxMs) return double.nan;
+        return ms;
       }),
+      '__call__': ScriptingHostFunction.sync((_) => _formatDateToString(DateTime.now())),
       '__ctor__': ScriptingHostFunction.sync((args) {
-        DateTime dt;
+        DateTime? dt;
         if (args.isEmpty) {
           dt = DateTime.now();
-        } else if (args.length >= 2 && args[0] is num && args[1] is num) {
-          dt = DateTime(
-            _toNum(args[0]).toInt(),
-            _toNum(args[1]).toInt() + 1,
-            args.length > 2 ? _toNum(args[2]).toInt() : 1,
-            args.length > 3 ? _toNum(args[3]).toInt() : 0,
-            args.length > 4 ? _toNum(args[4]).toInt() : 0,
-            args.length > 5 ? _toNum(args[5]).toInt() : 0,
-          );
-        } else if (args.first is num) {
-          dt = DateTime.fromMillisecondsSinceEpoch((args.first as num).toInt());
+        } else if (args.length >= 2) {
+          final yRaw = _toNum(args[0]);
+          final mRaw = _toNum(args[1]);
+          final dRaw = args.length > 2 ? _toNum(args[2]) : 1;
+          final hRaw = args.length > 3 ? _toNum(args[3]) : 0;
+          final minRaw = args.length > 4 ? _toNum(args[4]) : 0;
+          final sRaw = args.length > 5 ? _toNum(args[5]) : 0;
+          final msRaw = args.length > 6 ? _toNum(args[6]) : 0;
+          if (yRaw.isNaN || yRaw.isInfinite ||
+              mRaw.isNaN || mRaw.isInfinite ||
+              dRaw.isNaN || dRaw.isInfinite ||
+              hRaw.isNaN || hRaw.isInfinite ||
+              minRaw.isNaN || minRaw.isInfinite ||
+              sRaw.isNaN || sRaw.isInfinite ||
+              msRaw.isNaN || msRaw.isInfinite) {
+            dt = null;
+          } else {
+            final y = yRaw.truncate();
+            final fullYear = (y >= 0 && y <= 99) ? 1900 + y : y;
+            final candidate = DateTime(
+              fullYear,
+              mRaw.truncate() + 1,
+              dRaw.truncate(),
+              hRaw.truncate(),
+              minRaw.truncate(),
+              sRaw.truncate(),
+              msRaw.truncate(),
+            );
+            final ms = candidate.millisecondsSinceEpoch;
+            dt = (ms >= _kJsDateMinMs && ms <= _kJsDateMaxMs) ? candidate : null;
+          }
         } else {
-          dt = DateTime.tryParse(args.first.toString()) ?? DateTime.now();
+          final first = args.first;
+          if (first is Map && first.containsKey('__gb_date__')) {
+            final rawDt = first['__gb_date__'];
+            dt = rawDt is DateTime
+                ? DateTime.fromMillisecondsSinceEpoch(rawDt.millisecondsSinceEpoch)
+                : null;
+          } else if (first is num) {
+            if (first.isNaN || first.isInfinite) {
+              dt = null;
+            } else {
+              final ms = first.truncate();
+              dt = (ms >= _kJsDateMinMs && ms <= _kJsDateMaxMs)
+                  ? DateTime.fromMillisecondsSinceEpoch(ms)
+                  : null;
+            }
+          } else if (first is String) {
+            dt = _parseJsDateString(first);
+          } else {
+            final n = _toNum(first);
+            if (n.isNaN || n.isInfinite) {
+              dt = null;
+            } else {
+              final ms = n.truncate();
+              dt = (ms >= _kJsDateMinMs && ms <= _kJsDateMaxMs)
+                  ? DateTime.fromMillisecondsSinceEpoch(ms)
+                  : null;
+            }
+          }
         }
         return _wrapDate(dt);
       }),
@@ -3330,7 +3420,7 @@ class ScriptingEngine extends ChangeNotifier {
                 : (item is Future ? await item : item);
             out.add(<String, Object?>{'status': 'fulfilled', 'value': v});
           } catch (err) {
-            final reason = err is _JsThrown ? err.value : err.toString();
+            final reason = err is ScriptingJsException ? err.value : err.toString();
             out.add(<String, Object?>{'status': 'rejected', 'reason': reason});
           }
         }
@@ -4158,41 +4248,206 @@ class ScriptingEngine extends ChangeNotifier {
         'combine': ScriptingHostFunction.sync((a) => <String, Object?>{'kind': 'combine'}),
       };
 
+  static Object _makeAbortReason(
+    Object? rawReason, {
+    String defaultName = 'AbortError',
+    String defaultMessage = 'The operation was aborted.',
+  }) {
+    if (rawReason != null) return rawReason;
+    return <String, Object?>{
+      '__gb_error__': true,
+      'name': defaultName,
+      'message': defaultMessage,
+      'toString': ScriptingHostFunction.sync((_) => '$defaultName: $defaultMessage'),
+    };
+  }
+
+  ({
+    Map<String, Object?> signal,
+    void Function([Object? reason]) triggerAbort,
+  }) _createAbortSignalObject({
+    bool initialAborted = false,
+    Object? initialReason,
+  }) {
+    final jsListeners = <ScriptingCallable>[];
+    final dartListeners = <void Function(Object? reason)>[];
+    late final Map<String, Object?> signal;
+
+    void triggerAbort([Object? rawReason]) {
+      if (signal['aborted'] == true) return;
+      final resolvedReason = _makeAbortReason(rawReason);
+      signal['aborted'] = true;
+      signal['reason'] = resolvedReason;
+
+      final event = <String, Object?>{
+        'type': 'abort',
+        'target': signal,
+        'currentTarget': signal,
+        'reason': resolvedReason,
+      };
+
+      final onabort = signal['onabort'];
+      if (onabort is ScriptingCallable && !_disposed) {
+        try {
+          onabort.callSync(<Object?>[event], thisObj: signal);
+        } catch (_) {}
+      }
+
+      final jsCopy = List<ScriptingCallable>.of(jsListeners);
+      jsListeners.clear();
+      for (final fn in jsCopy) {
+        if (_disposed) break;
+        try {
+          fn.callSync(<Object?>[event], thisObj: signal);
+        } catch (_) {}
+      }
+
+      final dartCopy = List<void Function(Object? reason)>.of(dartListeners);
+      dartListeners.clear();
+      for (final fn in dartCopy) {
+        try {
+          fn(resolvedReason);
+        } catch (_) {}
+      }
+    }
+
+    signal = <String, Object?>{
+      '__gb_abort_signal__': true,
+      'aborted': initialAborted,
+      'reason': initialAborted ? _makeAbortReason(initialReason) : null,
+      'onabort': null,
+      'throwIfAborted': ScriptingHostFunction.sync((_) {
+        if (signal['aborted'] == true) {
+          throw _JsThrown(signal['reason'] ?? _makeAbortReason(null));
+        }
+        return null;
+      }),
+      'addEventListener': ScriptingHostFunction.sync((a) {
+        if (a.length < 2) return null;
+        final type = a[0]?.toString();
+        final fn = a[1];
+        if (type != 'abort' || fn is! ScriptingCallable) return null;
+        if (signal['aborted'] == true) return null;
+        if (!jsListeners.contains(fn)) {
+          jsListeners.add(fn);
+        }
+        return null;
+      }),
+      'removeEventListener': ScriptingHostFunction.sync((a) {
+        if (a.length < 2) return null;
+        if (a[0]?.toString() == 'abort') {
+          jsListeners.remove(a[1]);
+        }
+        return null;
+      }),
+      '__gb_add_abort_listener__': (void Function(Object? reason) listener) {
+        if (signal['aborted'] == true) {
+          try {
+            listener(signal['reason']);
+          } catch (_) {}
+          return;
+        }
+        if (!dartListeners.contains(listener)) {
+          dartListeners.add(listener);
+        }
+      },
+      '__gb_remove_abort_listener__': (void Function(Object? reason) listener) {
+        dartListeners.remove(listener);
+      },
+    };
+
+    return (signal: signal, triggerAbort: triggerAbort);
+  }
+
   Map<String, Object?> _buildAbortSignalNamespace() => <String, Object?>{
-        'abort': ScriptingHostFunction.sync((a) => <String, Object?>{
-              'aborted': true,
-              'reason': a.firstOrNull ?? 'AbortError',
-              'addEventListener': ScriptingHostFunction.sync((_) => null),
-              'removeEventListener': ScriptingHostFunction.sync((_) => null),
-            }),
+        'abort': ScriptingHostFunction.sync((a) {
+          return _createAbortSignalObject(
+            initialAborted: true,
+            initialReason: a.firstOrNull,
+          ).signal;
+        }),
         'timeout': ScriptingHostFunction.sync((a) {
           final ms = a.isNotEmpty ? _toNum(a.first).toInt().clamp(0, 3600000) : 0;
-          final listeners = <ScriptingCallable>[];
-          final signal = <String, Object?>{
-            'aborted': false,
-            'reason': null,
-            'addEventListener': ScriptingHostFunction.sync((l) {
-              if (l.length > 1 && l[1] is ScriptingCallable) {
-                listeners.add(l[1] as ScriptingCallable);
-              }
-              return null;
-            }),
-            'removeEventListener': ScriptingHostFunction.sync((l) {
-              if (l.length > 1) listeners.remove(l[1]);
-              return null;
-            }),
-          };
+          final created = _createAbortSignalObject();
           _ensureTimerCapacity();
           final id = _nextTimerId++;
           _timers[id] = Timer(Duration(milliseconds: ms), () {
             _timers.remove(id);
-            signal['aborted'] = true;
-            signal['reason'] = 'TimeoutError';
-            for (final fn in List<ScriptingCallable>.of(listeners)) {
-              if (!_disposed) fn.callSync(const []);
-            }
+            if (_disposed) return;
+            created.triggerAbort(
+              _makeAbortReason(
+                null,
+                defaultName: 'TimeoutError',
+                defaultMessage: 'The operation was aborted due to timeout.',
+              ),
+            );
           });
-          return signal;
+          return created.signal;
+        }),
+        'any': ScriptingHostFunction.sync((a) {
+          final rawSignals = a.isNotEmpty ? _extractIterable(a.first) : null;
+          final sourceSignals = <Map<String, Object?>>[];
+          if (rawSignals != null) {
+            for (final item in rawSignals) {
+              if (item is Map) {
+                final sig = item.cast<String, Object?>();
+                if (sig['aborted'] == true) {
+                  return _createAbortSignalObject(
+                    initialAborted: true,
+                    initialReason: sig['reason'],
+                  ).signal;
+                }
+                sourceSignals.add(sig);
+              }
+            }
+          }
+          final created = _createAbortSignalObject();
+          final unsubscribers = <void Function()>[];
+          var settled = false;
+
+          void cleanupSources() {
+            final copy = List<void Function()>.of(unsubscribers);
+            unsubscribers.clear();
+            for (final unsub in copy) {
+              try {
+                unsub();
+              } catch (_) {}
+            }
+          }
+
+          void onSourceAbort(Object? reason) {
+            if (settled) return;
+            settled = true;
+            cleanupSources();
+            created.triggerAbort(reason);
+          }
+
+          for (final src in sourceSignals) {
+            final addDart = src['__gb_add_abort_listener__'];
+            final removeDart = src['__gb_remove_abort_listener__'];
+            if (addDart is void Function(void Function(Object?))) {
+              addDart(onSourceAbort);
+              if (removeDart is void Function(void Function(Object?))) {
+                unsubscribers.add(() => removeDart(onSourceAbort));
+              }
+            } else {
+              final addJs = src['addEventListener'];
+              final removeJs = src['removeEventListener'];
+              if (addJs is ScriptingCallable) {
+                final cb = ScriptingHostFunction.sync((_) {
+                  onSourceAbort(src['reason']);
+                  return null;
+                });
+                addJs.callSync(<Object?>['abort', cb], thisObj: src);
+                if (removeJs is ScriptingCallable) {
+                  unsubscribers.add(() {
+                    removeJs.callSync(<Object?>['abort', cb], thisObj: src);
+                  });
+                }
+              }
+            }
+          }
+          return created.signal;
         }),
       };
 
@@ -4573,61 +4828,510 @@ class ScriptingEngine extends ChangeNotifier {
 
   Map<String, Object?> _buildAbortControllerCtor() => <String, Object?>{
         '__ctor__': ScriptingHostFunction.sync((_) {
-          final listeners = <ScriptingCallable>[];
-          final signal = <String, Object?>{
-            'aborted': false,
-            'reason': null,
-            'addEventListener': ScriptingHostFunction.sync((a) {
-              if (a.length > 1 && a[1] is ScriptingCallable) {
-                listeners.add(a[1] as ScriptingCallable);
-              }
-              return null;
-            }),
-            'removeEventListener': ScriptingHostFunction.sync((a) {
-              if (a.length > 1) listeners.remove(a[1]);
-              return null;
-            }),
-          };
+          final created = _createAbortSignalObject();
           return <String, Object?>{
-            'signal': signal,
+            'signal': created.signal,
             'abort': ScriptingHostFunction.sync((a) {
-              if (signal['aborted'] == true) return null;
-              signal['aborted'] = true;
-              signal['reason'] = a.firstOrNull ?? 'AbortError';
-              for (final fn in List<ScriptingCallable>.of(listeners)) {
-                fn.callSync(const []);
-              }
+              created.triggerAbort(a.firstOrNull);
               return null;
             }),
           };
         }),
       };
 
-  Map<String, Object?> _wrapDate(DateTime dt) => <String, Object?>{
-        '__gb_date__': dt,
-        'getTime': ScriptingHostFunction.sync((_) => dt.millisecondsSinceEpoch),
-        'valueOf': ScriptingHostFunction.sync((_) => dt.millisecondsSinceEpoch),
-        'getFullYear': ScriptingHostFunction.sync((_) => dt.year),
-        'getMonth': ScriptingHostFunction.sync((_) => dt.month - 1),
-        'getDate': ScriptingHostFunction.sync((_) => dt.day),
-        'getDay': ScriptingHostFunction.sync((_) => dt.weekday % 7),
-        'getHours': ScriptingHostFunction.sync((_) => dt.hour),
-        'getMinutes': ScriptingHostFunction.sync((_) => dt.minute),
-        'getSeconds': ScriptingHostFunction.sync((_) => dt.second),
-        'getMilliseconds': ScriptingHostFunction.sync((_) => dt.millisecond),
-        'toISOString': ScriptingHostFunction.sync((_) => dt.toUtc().toIso8601String()),
-        'toString': ScriptingHostFunction.sync((_) => dt.toIso8601String()),
-        'toLocaleTimeString': ScriptingHostFunction.sync(
-          (_) => '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}:${dt.second.toString().padLeft(2, '0')}',
+  static const int _kJsDateMinMs = -8640000000000000;
+  static const int _kJsDateMaxMs = 8640000000000000;
+  static const List<String> _kJsWeekdays = <String>[
+    'Sun',
+    'Mon',
+    'Tue',
+    'Wed',
+    'Thu',
+    'Fri',
+    'Sat',
+  ];
+  static const List<String> _kJsMonths = <String>[
+    'Jan',
+    'Feb',
+    'Mar',
+    'Apr',
+    'May',
+    'Jun',
+    'Jul',
+    'Aug',
+    'Sep',
+    'Oct',
+    'Nov',
+    'Dec',
+  ];
+  static const Map<String, int> _kJsMonthLookup = <String, int>{
+    'jan': 1,
+    'feb': 2,
+    'mar': 3,
+    'apr': 4,
+    'may': 5,
+    'jun': 6,
+    'jul': 7,
+    'aug': 8,
+    'sep': 9,
+    'oct': 10,
+    'nov': 11,
+    'dec': 12,
+  };
+  static final RegExp _kIsoDateOnlyRe = RegExp(r'^\d{4}-\d{2}-\d{2}$');
+  static final RegExp _kHttpDateRe = RegExp(
+    r'^(?:[A-Za-z]{3},\s*)?(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})\s+(\d{2}):(\d{2}):(\d{2})\s+(GMT|UTC)$',
+  );
+
+  static DateTime? _parseJsDateString(String raw) {
+    final s = raw.trim();
+    if (s.isEmpty) return null;
+    if (_kIsoDateOnlyRe.hasMatch(s)) {
+      return DateTime.tryParse('${s}T00:00:00.000Z');
+    }
+    final iso = DateTime.tryParse(s);
+    if (iso != null) return iso;
+    final httpMatch = _kHttpDateRe.firstMatch(s);
+    if (httpMatch != null) {
+      final day = int.tryParse(httpMatch.group(1)!);
+      final mon = _kJsMonthLookup[httpMatch.group(2)!.toLowerCase()];
+      final year = int.tryParse(httpMatch.group(3)!);
+      final hour = int.tryParse(httpMatch.group(4)!);
+      final min = int.tryParse(httpMatch.group(5)!);
+      final sec = int.tryParse(httpMatch.group(6)!);
+      if (day != null &&
+          mon != null &&
+          year != null &&
+          hour != null &&
+          min != null &&
+          sec != null) {
+        return DateTime.utc(year, mon, day, hour, min, sec);
+      }
+    }
+    return null;
+  }
+
+  static String _formatJsYear(int year) {
+    if (year < 0) return '-${(-year).toString().padLeft(4, '0')}';
+    return year.toString().padLeft(4, '0');
+  }
+
+  static String _formatDateToDateString(DateTime dt) {
+    final local = dt.toLocal();
+    final wday = _kJsWeekdays[local.weekday % 7];
+    final mon = _kJsMonths[local.month - 1];
+    final day = local.day.toString().padLeft(2, '0');
+    final year = _formatJsYear(local.year);
+    return '$wday $mon $day $year';
+  }
+
+  static String _formatDateToTimeString(DateTime dt) {
+    final local = dt.toLocal();
+    final hh = local.hour.toString().padLeft(2, '0');
+    final mm = local.minute.toString().padLeft(2, '0');
+    final ss = local.second.toString().padLeft(2, '0');
+    final offsetMin = local.timeZoneOffset.inMinutes;
+    final sign = offsetMin >= 0 ? '+' : '-';
+    final absMin = offsetMin.abs();
+    final oh = (absMin ~/ 60).toString().padLeft(2, '0');
+    final om = (absMin % 60).toString().padLeft(2, '0');
+    final tz = local.timeZoneName;
+    final suffix = tz.isNotEmpty ? ' ($tz)' : '';
+    return '$hh:$mm:$ss GMT$sign$oh$om$suffix';
+  }
+
+  static String _formatDateToString(DateTime dt) =>
+      '${_formatDateToDateString(dt)} ${_formatDateToTimeString(dt)}';
+
+  static String _formatDateToUtcString(DateTime dt) {
+    final u = dt.toUtc();
+    final wday = _kJsWeekdays[u.weekday % 7];
+    final day = u.day.toString().padLeft(2, '0');
+    final mon = _kJsMonths[u.month - 1];
+    final year = _formatJsYear(u.year);
+    final hh = u.hour.toString().padLeft(2, '0');
+    final mm = u.minute.toString().padLeft(2, '0');
+    final ss = u.second.toString().padLeft(2, '0');
+    return '$wday, $day $mon $year $hh:$mm:$ss GMT';
+  }
+
+  Map<String, Object?> _wrapDate(DateTime? dt) {
+    DateTime? current = dt?.toLocal();
+    if (current != null) {
+      final ms = current.millisecondsSinceEpoch;
+      if (ms < _kJsDateMinMs || ms > _kJsDateMaxMs) {
+        current = null;
+      }
+    }
+
+    late final Map<String, Object?> obj;
+
+    int? finiteInt(Object? raw) {
+      final n = _toNum(raw);
+      if (n.isNaN || n.isInfinite) return null;
+      return n.truncate();
+    }
+
+    Object setCurrent(DateTime? next) {
+      if (next == null) {
+        current = null;
+        obj['__gb_date__'] = null;
+        return double.nan;
+      }
+      final ms = next.millisecondsSinceEpoch;
+      if (ms < _kJsDateMinMs || ms > _kJsDateMaxMs) {
+        current = null;
+        obj['__gb_date__'] = null;
+        return double.nan;
+      }
+      current = next.toLocal();
+      obj['__gb_date__'] = current;
+      return current!.millisecondsSinceEpoch;
+    }
+
+    Object setLocalComponents({
+      required List<Object?> args,
+      required bool allowFromInvalid,
+      required DateTime Function(DateTime base, List<int> vals) builder,
+      required int maxArgs,
+    }) {
+      if (args.isEmpty) return setCurrent(null);
+      final base = current ?? (allowFromInvalid ? DateTime(1970, 1, 1) : null);
+      if (base == null) return setCurrent(null);
+      final count = args.length < maxArgs ? args.length : maxArgs;
+      final vals = <int>[];
+      for (var i = 0; i < count; i++) {
+        final v = finiteInt(args[i]);
+        if (v == null) return setCurrent(null);
+        vals.add(v);
+      }
+      return setCurrent(builder(base, vals));
+    }
+
+    Object setUtcComponents({
+      required List<Object?> args,
+      required bool allowFromInvalid,
+      required DateTime Function(DateTime baseUtc, List<int> vals) builder,
+      required int maxArgs,
+    }) {
+      if (args.isEmpty) return setCurrent(null);
+      final base = current?.toUtc() ?? (allowFromInvalid ? DateTime.utc(1970, 1, 1) : null);
+      if (base == null) return setCurrent(null);
+      final count = args.length < maxArgs ? args.length : maxArgs;
+      final vals = <int>[];
+      for (var i = 0; i < count; i++) {
+        final v = finiteInt(args[i]);
+        if (v == null) return setCurrent(null);
+        vals.add(v);
+      }
+      return setCurrent(builder(base, vals));
+    }
+
+    obj = <String, Object?>{
+      '__gb_date__': current,
+      // Timestamp / primitive
+      'getTime': ScriptingHostFunction.sync((_) => current?.millisecondsSinceEpoch ?? double.nan),
+      'valueOf': ScriptingHostFunction.sync((_) => current?.millisecondsSinceEpoch ?? double.nan),
+      'getTimezoneOffset': ScriptingHostFunction.sync(
+        (_) => current == null ? double.nan : -current!.timeZoneOffset.inMinutes,
+      ),
+      // Local getters
+      'getFullYear': ScriptingHostFunction.sync((_) => current?.year ?? double.nan),
+      'getMonth': ScriptingHostFunction.sync((_) => current == null ? double.nan : current!.month - 1),
+      'getDate': ScriptingHostFunction.sync((_) => current?.day ?? double.nan),
+      'getDay': ScriptingHostFunction.sync((_) => current == null ? double.nan : current!.weekday % 7),
+      'getHours': ScriptingHostFunction.sync((_) => current?.hour ?? double.nan),
+      'getMinutes': ScriptingHostFunction.sync((_) => current?.minute ?? double.nan),
+      'getSeconds': ScriptingHostFunction.sync((_) => current?.second ?? double.nan),
+      'getMilliseconds': ScriptingHostFunction.sync((_) => current?.millisecond ?? double.nan),
+      // UTC getters
+      'getUTCFullYear': ScriptingHostFunction.sync((_) => current?.toUtc().year ?? double.nan),
+      'getUTCMonth': ScriptingHostFunction.sync((_) => current == null ? double.nan : current!.toUtc().month - 1),
+      'getUTCDate': ScriptingHostFunction.sync((_) => current?.toUtc().day ?? double.nan),
+      'getUTCDay': ScriptingHostFunction.sync((_) => current == null ? double.nan : current!.toUtc().weekday % 7),
+      'getUTCHours': ScriptingHostFunction.sync((_) => current?.toUtc().hour ?? double.nan),
+      'getUTCMinutes': ScriptingHostFunction.sync((_) => current?.toUtc().minute ?? double.nan),
+      'getUTCSeconds': ScriptingHostFunction.sync((_) => current?.toUtc().second ?? double.nan),
+      'getUTCMilliseconds': ScriptingHostFunction.sync((_) => current?.toUtc().millisecond ?? double.nan),
+      // Mutable setters (timestamp & local)
+      'setTime': ScriptingHostFunction.sync((args) {
+        if (args.isEmpty) return setCurrent(null);
+        final ms = finiteInt(args[0]);
+        if (ms == null || ms < _kJsDateMinMs || ms > _kJsDateMaxMs) {
+          return setCurrent(null);
+        }
+        return setCurrent(DateTime.fromMillisecondsSinceEpoch(ms));
+      }),
+      'setFullYear': ScriptingHostFunction.sync(
+        (args) => setLocalComponents(
+          args: args,
+          allowFromInvalid: true,
+          maxArgs: 3,
+          builder: (b, v) => DateTime(
+            v[0],
+            v.length > 1 ? v[1] + 1 : b.month,
+            v.length > 2 ? v[2] : b.day,
+            b.hour,
+            b.minute,
+            b.second,
+            b.millisecond,
+          ),
         ),
-        'toLocaleDateString': ScriptingHostFunction.sync(
-          (_) => '${dt.year}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')}',
+      ),
+      'setMonth': ScriptingHostFunction.sync(
+        (args) => setLocalComponents(
+          args: args,
+          allowFromInvalid: false,
+          maxArgs: 2,
+          builder: (b, v) => DateTime(
+            b.year,
+            v[0] + 1,
+            v.length > 1 ? v[1] : b.day,
+            b.hour,
+            b.minute,
+            b.second,
+            b.millisecond,
+          ),
         ),
-        'toLocaleString': ScriptingHostFunction.sync(
-          (_) => '${dt.year}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')} '
-              '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}:${dt.second.toString().padLeft(2, '0')}',
+      ),
+      'setDate': ScriptingHostFunction.sync(
+        (args) => setLocalComponents(
+          args: args,
+          allowFromInvalid: false,
+          maxArgs: 1,
+          builder: (b, v) => DateTime(
+            b.year,
+            b.month,
+            v[0],
+            b.hour,
+            b.minute,
+            b.second,
+            b.millisecond,
+          ),
         ),
-      };
+      ),
+      'setHours': ScriptingHostFunction.sync(
+        (args) => setLocalComponents(
+          args: args,
+          allowFromInvalid: false,
+          maxArgs: 4,
+          builder: (b, v) => DateTime(
+            b.year,
+            b.month,
+            b.day,
+            v[0],
+            v.length > 1 ? v[1] : b.minute,
+            v.length > 2 ? v[2] : b.second,
+            v.length > 3 ? v[3] : b.millisecond,
+          ),
+        ),
+      ),
+      'setMinutes': ScriptingHostFunction.sync(
+        (args) => setLocalComponents(
+          args: args,
+          allowFromInvalid: false,
+          maxArgs: 3,
+          builder: (b, v) => DateTime(
+            b.year,
+            b.month,
+            b.day,
+            b.hour,
+            v[0],
+            v.length > 1 ? v[1] : b.second,
+            v.length > 2 ? v[2] : b.millisecond,
+          ),
+        ),
+      ),
+      'setSeconds': ScriptingHostFunction.sync(
+        (args) => setLocalComponents(
+          args: args,
+          allowFromInvalid: false,
+          maxArgs: 2,
+          builder: (b, v) => DateTime(
+            b.year,
+            b.month,
+            b.day,
+            b.hour,
+            b.minute,
+            v[0],
+            v.length > 1 ? v[1] : b.millisecond,
+          ),
+        ),
+      ),
+      'setMilliseconds': ScriptingHostFunction.sync(
+        (args) => setLocalComponents(
+          args: args,
+          allowFromInvalid: false,
+          maxArgs: 1,
+          builder: (b, v) => DateTime(
+            b.year,
+            b.month,
+            b.day,
+            b.hour,
+            b.minute,
+            b.second,
+            v[0],
+          ),
+        ),
+      ),
+      // Mutable UTC setters
+      'setUTCFullYear': ScriptingHostFunction.sync(
+        (args) => setUtcComponents(
+          args: args,
+          allowFromInvalid: true,
+          maxArgs: 3,
+          builder: (b, v) => DateTime.utc(
+            v[0],
+            v.length > 1 ? v[1] + 1 : b.month,
+            v.length > 2 ? v[2] : b.day,
+            b.hour,
+            b.minute,
+            b.second,
+            b.millisecond,
+          ),
+        ),
+      ),
+      'setUTCMonth': ScriptingHostFunction.sync(
+        (args) => setUtcComponents(
+          args: args,
+          allowFromInvalid: false,
+          maxArgs: 2,
+          builder: (b, v) => DateTime.utc(
+            b.year,
+            v[0] + 1,
+            v.length > 1 ? v[1] : b.day,
+            b.hour,
+            b.minute,
+            b.second,
+            b.millisecond,
+          ),
+        ),
+      ),
+      'setUTCDate': ScriptingHostFunction.sync(
+        (args) => setUtcComponents(
+          args: args,
+          allowFromInvalid: false,
+          maxArgs: 1,
+          builder: (b, v) => DateTime.utc(
+            b.year,
+            b.month,
+            v[0],
+            b.hour,
+            b.minute,
+            b.second,
+            b.millisecond,
+          ),
+        ),
+      ),
+      'setUTCHours': ScriptingHostFunction.sync(
+        (args) => setUtcComponents(
+          args: args,
+          allowFromInvalid: false,
+          maxArgs: 4,
+          builder: (b, v) => DateTime.utc(
+            b.year,
+            b.month,
+            b.day,
+            v[0],
+            v.length > 1 ? v[1] : b.minute,
+            v.length > 2 ? v[2] : b.second,
+            v.length > 3 ? v[3] : b.millisecond,
+          ),
+        ),
+      ),
+      'setUTCMinutes': ScriptingHostFunction.sync(
+        (args) => setUtcComponents(
+          args: args,
+          allowFromInvalid: false,
+          maxArgs: 3,
+          builder: (b, v) => DateTime.utc(
+            b.year,
+            b.month,
+            b.day,
+            b.hour,
+            v[0],
+            v.length > 1 ? v[1] : b.second,
+            v.length > 2 ? v[2] : b.millisecond,
+          ),
+        ),
+      ),
+      'setUTCSeconds': ScriptingHostFunction.sync(
+        (args) => setUtcComponents(
+          args: args,
+          allowFromInvalid: false,
+          maxArgs: 2,
+          builder: (b, v) => DateTime.utc(
+            b.year,
+            b.month,
+            b.day,
+            b.hour,
+            b.minute,
+            v[0],
+            v.length > 1 ? v[1] : b.millisecond,
+          ),
+        ),
+      ),
+      'setUTCMilliseconds': ScriptingHostFunction.sync(
+        (args) => setUtcComponents(
+          args: args,
+          allowFromInvalid: false,
+          maxArgs: 1,
+          builder: (b, v) => DateTime.utc(
+            b.year,
+            b.month,
+            b.day,
+            b.hour,
+            b.minute,
+            b.second,
+            v[0],
+          ),
+        ),
+      ),
+      // Formatting & serialization
+      'toISOString': ScriptingHostFunction.sync((_) {
+        if (current == null) {
+          throw _JsThrown(const <String, Object?>{
+            '__gb_error__': true,
+            'name': 'RangeError',
+            'message': 'Invalid time value',
+          });
+        }
+        return current!.toUtc().toIso8601String();
+      }),
+      'toJSON': ScriptingHostFunction.sync(
+        (_) => current?.toUtc().toIso8601String(),
+      ),
+      'toUTCString': ScriptingHostFunction.sync(
+        (_) => current == null ? 'Invalid Date' : _formatDateToUtcString(current!),
+      ),
+      'toGMTString': ScriptingHostFunction.sync(
+        (_) => current == null ? 'Invalid Date' : _formatDateToUtcString(current!),
+      ),
+      'toDateString': ScriptingHostFunction.sync(
+        (_) => current == null ? 'Invalid Date' : _formatDateToDateString(current!),
+      ),
+      'toTimeString': ScriptingHostFunction.sync(
+        (_) => current == null ? 'Invalid Date' : _formatDateToTimeString(current!),
+      ),
+      'toString': ScriptingHostFunction.sync(
+        (_) => current == null ? 'Invalid Date' : _formatDateToString(current!),
+      ),
+      'toLocaleTimeString': ScriptingHostFunction.sync((_) {
+        if (current == null) return 'Invalid Date';
+        return '${current!.hour.toString().padLeft(2, '0')}:${current!.minute.toString().padLeft(2, '0')}:${current!.second.toString().padLeft(2, '0')}';
+      }),
+      'toLocaleDateString': ScriptingHostFunction.sync((_) {
+        if (current == null) return 'Invalid Date';
+        return '${current!.year}-${current!.month.toString().padLeft(2, '0')}-${current!.day.toString().padLeft(2, '0')}';
+      }),
+      'toLocaleString': ScriptingHostFunction.sync((_) {
+        if (current == null) return 'Invalid Date';
+        return '${current!.year}-${current!.month.toString().padLeft(2, '0')}-${current!.day.toString().padLeft(2, '0')} '
+            '${current!.hour.toString().padLeft(2, '0')}:${current!.minute.toString().padLeft(2, '0')}:${current!.second.toString().padLeft(2, '0')}';
+      }),
+    };
+    return obj;
+  }
 
   static List<Object?>? _extractIterable(Object? raw) {
     if (raw == null) return null;
@@ -6677,7 +7381,7 @@ class ScriptingEngine extends ChangeNotifier {
               }
               continue;
             }
-            if (pendingAbrupt is _JsThrown && top.throwFn != null) {
+            if (pendingAbrupt is ScriptingJsException && top.throwFn != null) {
               final errVal = pendingAbrupt.value;
               pendingAbrupt = null;
               try {
@@ -6700,7 +7404,7 @@ class ScriptingEngine extends ChangeNotifier {
             continue;
           }
           if (top is _SyncTryFrame) {
-            if (top.phase == 0 && pendingAbrupt is _JsThrown && top.stmt.catchBlock != null) {
+            if (top.phase == 0 && pendingAbrupt is ScriptingJsException && top.stmt.catchBlock != null) {
               top.phase = 1;
               final cEnv = _JsEnv(top.env);
               if (top.stmt.catchPattern != null) {
@@ -7012,7 +7716,7 @@ class ScriptingEngine extends ChangeNotifier {
           pendingAbrupt = b;
         } on _ContinueSignal catch (c) {
           pendingAbrupt = c;
-        } on _JsThrown catch (err) {
+        } on ScriptingJsException catch (err) {
           pendingAbrupt = err;
         }
       }
@@ -7021,7 +7725,7 @@ class ScriptingEngine extends ChangeNotifier {
       if (pendingAbrupt is _ReturnSignal) {
         return <String, Object?>{'value': pendingAbrupt.value, 'done': true};
       }
-      if (pendingAbrupt is _JsThrown) {
+      if (pendingAbrupt is ScriptingJsException) {
         throw pendingAbrupt;
       }
       return const <String, Object?>{'value': null, 'done': true};
@@ -7686,7 +8390,7 @@ class ScriptingEngine extends ChangeNotifier {
     if (stmt is ScTryStmt) {
       try {
         _execBlockSync(stmt.block, _JsEnv(env));
-      } on _JsThrown catch (err) {
+      } on ScriptingJsException catch (err) {
         if (stmt.catchBlock != null) {
           final cEnv = _JsEnv(env);
           if (stmt.catchPattern != null) {
@@ -8402,7 +9106,7 @@ class ScriptingEngine extends ChangeNotifier {
     if (stmt is ScTryStmt) {
       try {
         await _execBlockAsync(stmt.block, _JsEnv(env));
-      } on _JsThrown catch (err) {
+      } on ScriptingJsException catch (err) {
         if (stmt.catchBlock != null) {
           final cEnv = _JsEnv(env);
           if (stmt.catchPattern != null) {
@@ -9130,7 +9834,7 @@ class ScriptingEngine extends ChangeNotifier {
     }
     if (obj is ScriptingPromise) {
       Object? unwrapRejectedError(Object err) {
-        if (err is _JsThrown) return err.value;
+        if (err is ScriptingJsException) return err.value;
         return <String, Object?>{
           '__gb_error__': true,
           'name': 'Error',
@@ -10106,14 +10810,26 @@ class ScriptingEngine extends ChangeNotifier {
     return a == b;
   }
 
-  static Object? _toJsonSafe(Object? v) {
-    if (v == null || v is bool || v is num || v is String) return v;
-    if (v is List) return [for (final e in v) _toJsonSafe(e)];
+  static Object? _toJsonSafe(Object? v, {int depth = 0}) {
+    if (depth > 64) return null;
+    if (v == null || v is bool || v is String) return v;
+    if (v is num) {
+      if (v is double && (v.isNaN || v.isInfinite)) return null;
+      return v;
+    }
+    if (v is List) return [for (final e in v) _toJsonSafe(e, depth: depth + 1)];
     if (v is Map) {
+      final toJsonFn = v['toJSON'];
+      if (toJsonFn is ScriptingCallable) {
+        final converted = toJsonFn.callSync(const [], thisObj: v);
+        if (!identical(converted, v)) {
+          return _toJsonSafe(converted, depth: depth + 1);
+        }
+      }
       return <String, Object?>{
         for (final e in v.entries)
           if (!e.key.toString().startsWith('__gb_') && e.value is! ScriptingCallable)
-            e.key.toString(): _toJsonSafe(e.value),
+            e.key.toString(): _toJsonSafe(e.value, depth: depth + 1),
       };
     }
     return v.toString();

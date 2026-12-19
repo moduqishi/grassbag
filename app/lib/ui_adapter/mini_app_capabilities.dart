@@ -132,6 +132,7 @@ class MiniAppHostBridge {
     this.stillInstalled,
     this.progressPublisher,
     this.trialParameters = const {},
+    this.permissionOverrideForTest,
   }) : _persistKv = persistKv, sandbox = MiniAppFileSandbox(package.id);
 
   /// Optional global hooks wired by `GbMiniAppSkillRegistry` (avoids circular imports).
@@ -176,6 +177,9 @@ class MiniAppHostBridge {
   /// Preview only. A launch URL cannot impersonate another script or turn
   /// the isolated bridge into the installed app's persistent host.
   final Map<String, String> trialParameters;
+  @visibleForTesting
+  final Future<bool> Function(GbMiniAppPermission perm, String? reason)?
+      permissionOverrideForTest;
   final MiniAppFileSandbox sandbox;
 
   final Map<String, dynamic> _kvCache = <String, dynamic>{};
@@ -568,13 +572,16 @@ class MiniAppHostBridge {
     GbMiniAppPermission perm, {
     String? reason,
   }) async {
-    final ok = await GbMiniAppPermissionManager.instance.ensurePermission(
-      package.id,
-      package.name,
-      perm,
-      context: _ctx,
-      reason: reason,
-    );
+    final override = permissionOverrideForTest;
+    final ok = override != null
+        ? await override(perm, reason)
+        : await GbMiniAppPermissionManager.instance.ensurePermission(
+            package.id,
+            package.name,
+            perm,
+            context: _ctx,
+            reason: reason,
+          );
     if (!ok) {
       throw StateError('权限被拒绝：${perm.label} (${perm.id})');
     }
@@ -1510,56 +1517,163 @@ class MiniAppHostBridge {
         signal = init['signal'];
       }
 
+      Object normalizeAbortReason(Object? rawReason) {
+        if (rawReason == null) {
+          return <String, Object?>{
+            '__gb_error__': true,
+            'name': 'AbortError',
+            'message': 'The operation was aborted.',
+            'toString': ScriptingHostFunction.sync((_) => 'AbortError: The operation was aborted.'),
+          };
+        }
+        if (rawReason is StateError) {
+          final msg = rawReason.message;
+          if (msg.startsWith('AbortError')) {
+            return <String, Object?>{
+              '__gb_error__': true,
+              'name': 'AbortError',
+              'message': msg,
+              'toString': ScriptingHostFunction.sync((_) => msg),
+            };
+          }
+        }
+        return rawReason;
+      }
+
       if (url.isEmpty) {
         throw ArgumentError('fetch 需要提供有效的 URL');
       }
       if (signal is Map && signal['aborted'] == true) {
-        throw StateError('AbortError: 请求已取消');
+        throw ScriptingJsException(normalizeAbortReason(signal['reason']));
       }
-      await _requirePermission(
-        GbMiniAppPermission.network,
-        reason: '访问网络地址 $url',
-      );
-      Uint8List? bodyBytes;
-      if (rawBody != null) {
-        if (rawBody is String) {
-          bodyBytes = Uint8List.fromList(utf8.encode(rawBody));
-        } else if (rawBody is Uint8List) {
-          bodyBytes = rawBody;
-        } else if (rawBody is Map && rawBody['__gb_formdata__'] is List<List<Object?>>) {
-          final entries = rawBody['__gb_formdata__'] as List<List<Object?>>;
-          final encoded = entries
-              .map((e) => '${Uri.encodeQueryComponent(e[0].toString())}=${Uri.encodeQueryComponent(e[1]?.toString() ?? '')}')
-              .join('&');
-          bodyBytes = Uint8List.fromList(utf8.encode(encoded));
-          headers.putIfAbsent('content-type', () => 'application/x-www-form-urlencoded; charset=utf-8');
-        } else if (rawBody is Map && rawBody['__gb_usp__'] is List<List<String>>) {
-          final fn = rawBody['toString'];
-          final str = fn is ScriptingCallable ? (fn.callSync(const [])?.toString() ?? '') : '';
-          bodyBytes = Uint8List.fromList(utf8.encode(str));
-          headers.putIfAbsent('content-type', () => 'application/x-www-form-urlencoded; charset=utf-8');
-        } else if (rawBody is Map &&
-            (rawBody['__gb_uint8__'] is List<int> ||
-                rawBody['__gb_blob__'] is List<int> ||
-                rawBody['__gb_data__'] is Uint8List ||
-                rawBody['toBytes'] is ScriptingCallable)) {
-          bodyBytes = _coerceBytes(rawBody);
-        } else if (rawBody is List) {
-          bodyBytes = _coerceBytes(rawBody);
+
+      MiniAppAbortSignal? nativeSignal;
+      void Function()? unsubscribeJsSignal;
+      if (signal is Map) {
+        final signalMap = signal;
+        final sig = MiniAppAbortSignal();
+        nativeSignal = sig;
+        final addDart = signalMap['__gb_add_abort_listener__'];
+        final removeDart = signalMap['__gb_remove_abort_listener__'];
+        if (addDart is void Function(void Function(Object?))) {
+          void onJsAbort(Object? reason) {
+            sig.abort(normalizeAbortReason(reason ?? signalMap['reason']));
+          }
+
+          addDart(onJsAbort);
+          if (removeDart is void Function(void Function(Object?))) {
+            unsubscribeJsSignal = () => removeDart(onJsAbort);
+          }
         } else {
-          bodyBytes = Uint8List.fromList(utf8.encode(jsonEncode(_cloneJsonSafe(rawBody))));
-          headers.putIfAbsent('content-type', () => 'application/json');
+          final addJs = signalMap['addEventListener'];
+          final removeJs = signalMap['removeEventListener'];
+          if (addJs is ScriptingCallable) {
+            final cb = ScriptingHostFunction.sync((_) {
+              sig.abort(normalizeAbortReason(signalMap['reason']));
+              return null;
+            });
+            addJs.callSync(<Object?>['abort', cb], thisObj: signalMap);
+            if (removeJs is ScriptingCallable) {
+              unsubscribeJsSignal = () {
+                removeJs.callSync(<Object?>['abort', cb], thisObj: signalMap);
+              };
+            }
+          }
+        }
+        if (signalMap['aborted'] == true) {
+          sig.abort(normalizeAbortReason(signalMap['reason']));
         }
       }
-      final timeoutMs = (init['timeout'] as num?)?.toInt() ?? 20000;
-      final resp = await miniAppHttpFetch(
-        url,
-        method: method,
-        headers: headers,
-        bodyBytes: bodyBytes,
-        timeout: Duration(milliseconds: timeoutMs.clamp(1000, 60000)),
-      );
-      return buildResponseObj(resp);
+
+      Future<T> raceWithAbort<T>(Future<T> future) {
+        final sig = nativeSignal;
+        if (sig == null) return future;
+        if (sig.aborted) {
+          future.ignore();
+          return Future<T>.error(ScriptingJsException(normalizeAbortReason(sig.reason)));
+        }
+        final completer = Completer<T>();
+        void onAbort(Object? reason) {
+          if (!completer.isCompleted) {
+            completer.completeError(ScriptingJsException(normalizeAbortReason(reason)));
+          }
+        }
+
+        sig.addListener(onAbort);
+        future.then(
+          (value) {
+            sig.removeListener(onAbort);
+            if (!completer.isCompleted) completer.complete(value);
+          },
+          onError: (Object err, StackTrace st) {
+            sig.removeListener(onAbort);
+            if (!completer.isCompleted) completer.completeError(err, st);
+          },
+        );
+        return completer.future;
+      }
+
+      try {
+        await raceWithAbort(
+          _requirePermission(
+            GbMiniAppPermission.network,
+            reason: '访问网络地址 $url',
+          ),
+        );
+        if (nativeSignal != null && nativeSignal.aborted) {
+          throw ScriptingJsException(normalizeAbortReason(nativeSignal.reason));
+        }
+
+        Uint8List? bodyBytes;
+        if (rawBody != null) {
+          if (rawBody is String) {
+            bodyBytes = Uint8List.fromList(utf8.encode(rawBody));
+          } else if (rawBody is Uint8List) {
+            bodyBytes = rawBody;
+          } else if (rawBody is Map && rawBody['__gb_formdata__'] is List<List<Object?>>) {
+            final entries = rawBody['__gb_formdata__'] as List<List<Object?>>;
+            final encoded = entries
+                .map((e) => '${Uri.encodeQueryComponent(e[0].toString())}=${Uri.encodeQueryComponent(e[1]?.toString() ?? '')}')
+                .join('&');
+            bodyBytes = Uint8List.fromList(utf8.encode(encoded));
+            headers.putIfAbsent('content-type', () => 'application/x-www-form-urlencoded; charset=utf-8');
+          } else if (rawBody is Map && rawBody['__gb_usp__'] is List<List<String>>) {
+            final fn = rawBody['toString'];
+            final str = fn is ScriptingCallable ? (fn.callSync(const [])?.toString() ?? '') : '';
+            bodyBytes = Uint8List.fromList(utf8.encode(str));
+            headers.putIfAbsent('content-type', () => 'application/x-www-form-urlencoded; charset=utf-8');
+          } else if (rawBody is Map &&
+              (rawBody['__gb_uint8__'] is List<int> ||
+                  rawBody['__gb_blob__'] is List<int> ||
+                  rawBody['__gb_data__'] is Uint8List ||
+                  rawBody['toBytes'] is ScriptingCallable)) {
+            bodyBytes = _coerceBytes(rawBody);
+          } else if (rawBody is List) {
+            bodyBytes = _coerceBytes(rawBody);
+          } else {
+            bodyBytes = Uint8List.fromList(utf8.encode(jsonEncode(_cloneJsonSafe(rawBody))));
+            headers.putIfAbsent('content-type', () => 'application/json');
+          }
+        }
+        final timeoutMs = (init['timeout'] as num?)?.toInt() ?? 20000;
+        final resp = await miniAppHttpFetch(
+          url,
+          method: method,
+          headers: headers,
+          bodyBytes: bodyBytes,
+          timeout: Duration(milliseconds: timeoutMs.clamp(1000, 60000)),
+          signal: nativeSignal,
+        );
+        return buildResponseObj(resp);
+      } catch (e) {
+        if (e is ScriptingJsException) rethrow;
+        if (nativeSignal != null && nativeSignal.aborted) {
+          throw ScriptingJsException(normalizeAbortReason(nativeSignal.reason));
+        }
+        rethrow;
+      } finally {
+        unsubscribeJsSignal?.call();
+      }
     });
   }
 

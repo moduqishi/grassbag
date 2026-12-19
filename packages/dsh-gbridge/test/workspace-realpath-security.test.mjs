@@ -13,6 +13,7 @@ function makeMockRes() {
     statusCode: 200,
     headers: {},
     bodyText: '',
+    bodyChunks: [],
     writableEnded: false,
     destroyed: false,
     setHeader(k, v) {
@@ -25,8 +26,13 @@ function makeMockRes() {
       }
     },
     end(chunk = '') {
-      this.bodyText += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk);
+      this.bodyChunks.push(buf);
+      this.bodyText += buf.toString('utf8');
       this.writableEnded = true;
+    },
+    buffer() {
+      return Buffer.concat(this.bodyChunks);
     },
     json() {
       return JSON.parse(this.bodyText || '{}');
@@ -279,5 +285,147 @@ test('miniapp-tools passes resolved execCtx.session (without execCtx.agent.sessi
     }
   } finally {
     rmSync(tempHome, { recursive: true, force: true });
+  }
+});
+
+test('assertContainedWorkspacePath allows symlink-aliased workspace roots (e.g. /tmp <-> /private/tmp) while blocking escapes', () => {
+  const root = mkdtempSync(join(tmpdir(), 'gb-ws-alias-root-'));
+  try {
+    const realParent = join(root, 'private-tmp', 'grassbag-ephemeral');
+    const aliasParent = join(root, 'tmp-alias', 'grassbag-ephemeral');
+    const wsDir = join(realParent, 'ephem-50182c10-a5f3-4a4a-b0d3-ed9b9efce550');
+    const otherWsDir = join(realParent, 'ephem-other-session');
+    const outsideDir = join(root, 'outside-secret');
+
+    mkdirSync(join(wsDir, 'my folder'), { recursive: true });
+    mkdirSync(otherWsDir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    mkdirSync(join(root, 'tmp-alias'), { recursive: true });
+    symlinkSync(realParent, aliasParent, 'dir');
+
+    const imgFile = join(wsDir, '01-editorial.png');
+    const spacedFile = join(wsDir, 'my folder', 'a.png');
+    const otherFile = join(otherWsDir, 'secret.png');
+    const outsideFile = join(outsideDir, 'secret.txt');
+    writeFileSync(imgFile, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    writeFileSync(spacedFile, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    writeFileSync(otherFile, 'OTHER_EPHEM_SECRET', 'utf8');
+    writeFileSync(outsideFile, 'OUTSIDE_SECRET', 'utf8');
+    symlinkSync(outsideDir, join(wsDir, 'escape-link'), 'dir');
+
+    const aliasedWsDir = join(aliasParent, 'ephem-50182c10-a5f3-4a4a-b0d3-ed9b9efce550');
+    const aliasedImg = join(aliasedWsDir, '01-editorial.png');
+    const aliasedSpaced = join(aliasedWsDir, 'my folder', 'a.png');
+
+    // 1. Real base + symlinked-parent absolute path inside workspace -> allowed
+    const res1 = assertContainedWorkspacePath(realpathSync(wsDir), aliasedImg);
+    assert.equal(res1.realBase, realpathSync(wsDir));
+    assert.equal(res1.fullPath, realpathSync(imgFile));
+
+    // 2. Symlinked base + canonical absolute path inside workspace -> allowed
+    const res2 = assertContainedWorkspacePath(aliasedWsDir, realpathSync(imgFile));
+    assert.equal(res2.fullPath, realpathSync(imgFile));
+
+    // 3. Symlinked-parent absolute path with spaces -> allowed
+    const res3 = assertContainedWorkspacePath(realpathSync(wsDir), aliasedSpaced);
+    assert.equal(res3.fullPath, realpathSync(spacedFile));
+
+    // 4. Negative security checks: sibling ephemeral dir, .. traversal, internal escape symlink, /etc/passwd -> ALL 403
+    assert.throws(
+      () => assertContainedWorkspacePath(realpathSync(wsDir), join(aliasParent, 'ephem-other-session', 'secret.png')),
+      (err) => err?.status === 403 && err?.code === 'gbridge/path_outside_workspace',
+    );
+    assert.throws(
+      () => assertContainedWorkspacePath(realpathSync(wsDir), join(aliasedWsDir, '..', 'ephem-other-session', 'secret.png')),
+      (err) => err?.status === 403 && err?.code === 'gbridge/path_outside_workspace',
+    );
+    assert.throws(
+      () => assertContainedWorkspacePath(realpathSync(wsDir), join(aliasedWsDir, 'escape-link', 'secret.txt')),
+      (err) => err?.status === 403 && err?.code === 'gbridge/path_outside_workspace',
+    );
+    assert.throws(
+      () => assertContainedWorkspacePath(realpathSync(wsDir), outsideFile),
+      (err) => err?.status === 403 && err?.code === 'gbridge/path_outside_workspace',
+    );
+
+    // 5. On macOS where /tmp -> /private/tmp, also verify real /tmp <-> /private/tmp equivalence
+    if (process.platform === 'darwin' && realpathSync('/tmp') === '/private/tmp') {
+      const macDir = mkdtempSync('/tmp/gb-mac-alias-');
+      try {
+        const macImg = join(macDir, '01-editorial.png');
+        writeFileSync(macImg, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+        const realMacDir = realpathSync(macDir);
+        const macRes = assertContainedWorkspacePath(realMacDir, macImg);
+        assert.equal(macRes.fullPath, realpathSync(macImg));
+      } finally {
+        rmSync(macDir, { recursive: true, force: true });
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('workspace HTTP /files/read serves binary image for symlink-aliased absolute path and rejects out-of-workspace path with 403', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gb-ws-alias-http-'));
+  const dshHome = mkdtempSync(join(tmpdir(), 'gb-ws-alias-home-'));
+  try {
+    const realParent = join(root, 'private-tmp');
+    const aliasParent = join(root, 'tmp-alias');
+    const wsDir = join(realParent, 'ephem-123');
+    const outsideDir = join(realParent, 'outside');
+    mkdirSync(wsDir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    symlinkSync(realParent, aliasParent, 'dir');
+
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    writeFileSync(join(wsDir, '01-editorial.png'), pngBytes);
+    writeFileSync(join(outsideDir, 'leak.png'), Buffer.from('NOPE', 'utf8'));
+    symlinkSync(outsideDir, join(wsDir, 'bad-link'), 'dir');
+
+    const wsId = 'ws-alias-http-1';
+    const ctx = {
+      get(key) {
+        if (key === 'workspaceRegistry') {
+          return {
+            list: () => [{ id: wsId, path: realpathSync(wsDir), title: 'AliasTest', sessionIds: [] }],
+          };
+        }
+        return null;
+      },
+      dshHome,
+    };
+    const core = createGbridgeCore(ctx, { bootId: 'boot-alias-http', dshHome });
+    try {
+      const aliasedImgPath = join(aliasParent, 'ephem-123', '01-editorial.png');
+      const okRes = await invokeCoreHttp(
+        core,
+        'GET',
+        `/workspaces/${wsId}/files/read?path=${encodeURIComponent(aliasedImgPath)}&binary=true`,
+      );
+      assert.equal(okRes.statusCode, 200);
+      assert.deepEqual(okRes.buffer(), pngBytes);
+
+      const escapedRes = await invokeCoreHttp(
+        core,
+        'GET',
+        `/workspaces/${wsId}/files/read?path=${encodeURIComponent(join(aliasParent, 'outside', 'leak.png'))}&binary=true`,
+      );
+      assert.equal(escapedRes.statusCode, 403);
+      assert.equal(escapedRes.json()?.error?.code, 'gbridge/path_outside_workspace');
+
+      const symlinkEscapeRes = await invokeCoreHttp(
+        core,
+        'GET',
+        `/workspaces/${wsId}/files/read?path=${encodeURIComponent(join(aliasParent, 'ephem-123', 'bad-link', 'leak.png'))}&binary=true`,
+      );
+      assert.equal(symlinkEscapeRes.statusCode, 403);
+      assert.equal(symlinkEscapeRes.json()?.error?.code, 'gbridge/path_outside_workspace');
+    } finally {
+      core.dispose();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(dshHome, { recursive: true, force: true });
   }
 });

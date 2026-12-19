@@ -409,14 +409,7 @@ class _GrassBagToastOverlayState extends ConsumerState<GrassBagToastOverlay> {
                             width: 22,
                             height: 22,
                             decoration: BoxDecoration(
-                              gradient: LinearGradient(
-                                begin: Alignment.topLeft,
-                                end: Alignment.bottomRight,
-                                colors: [
-                                  toneColor.withValues(alpha: t.isDark ? 0.34 : 0.22),
-                                  toneColor.withValues(alpha: t.isDark ? 0.16 : 0.10),
-                                ],
-                              ),
+                              color: toneColor.withValues(alpha: t.isDark ? 0.18 : 0.12),
                               shape: BoxShape.circle,
                             ),
                             child: Icon(
@@ -4089,19 +4082,9 @@ class _AndroidPermissionTierRow extends StatelessWidget {
             duration: GrassBagMotion.duration(context, const Duration(milliseconds: 200)),
             curve: Curves.easeOutCubic,
             decoration: ShapeDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: selected
-                    ? [
-                        accent.withValues(alpha: t.isDark ? 0.22 : 0.12),
-                        accent.withValues(alpha: t.isDark ? 0.11 : 0.055),
-                      ]
-                    : [
-                        accent.withValues(alpha: 0.0),
-                        accent.withValues(alpha: 0.0),
-                      ],
-              ),
+              color: selected
+                  ? accent.withValues(alpha: t.isDark ? 0.15 : 0.09)
+                  : accent.withValues(alpha: 0.0),
               shape: RoundedSuperellipseBorder(
                 borderRadius: BorderRadius.circular(12),
               ),
@@ -5143,10 +5126,6 @@ void showContextSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? mo
                               decoration: BoxDecoration(
                                 color: t.fill2,
                                 borderRadius: BorderRadius.circular(999),
-                                border: Border.all(
-                                  color: Colors.white.withValues(alpha: t.isDark ? 0.12 : 0.76),
-                                  width: 0.5,
-                                ),
                               ),
                               clipBehavior: Clip.antiAlias,
                               child: Stack(
@@ -7938,23 +7917,12 @@ class _SheetOptionRow extends StatelessWidget {
           duration: GrassBagMotion.duration(context, const Duration(milliseconds: 200)),
           curve: Curves.easeOutCubic,
           decoration: ShapeDecoration(
-          // Always supply a 2-stop gradient (never toggle color <-> gradient) so
-          // `ShapeDecoration.lerp` never violates `!(color != null && gradient != null)`!
-          // Borderless Apple tonal highlight avoids harsh box-inside-box double borders
-          // inside the concentric `GrassBagSheetSection` well.
-          gradient: LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: selected
-                ? [
-                    accent.withValues(alpha: t.isDark ? 0.22 : 0.12),
-                    accent.withValues(alpha: t.isDark ? 0.11 : 0.055),
-                  ]
-                : [
-                    accent.withValues(alpha: 0.0),
-                    accent.withValues(alpha: 0.0),
-                  ],
-          ),
+          // Always supply a pure `color` (never toggle color <-> gradient) so
+          // `ShapeDecoration.lerp` transitions smoothly without diagonal sheen
+          // or muddy dark tint inside the concentric `GrassBagSheetSection` well.
+          color: selected
+              ? accent.withValues(alpha: t.isDark ? 0.15 : 0.09)
+              : accent.withValues(alpha: 0.0),
           shape: RoundedSuperellipseBorder(
             borderRadius: BorderRadius.circular(12),
           ),
@@ -10276,8 +10244,8 @@ class _SurfaceMiniSwatch extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final borderColor = surface.isLight
-        ? Colors.black.withValues(alpha: isSelected ? 0.30 : 0.18)
-        : Colors.white.withValues(alpha: isSelected ? 0.44 : 0.26);
+        ? Colors.black.withValues(alpha: isSelected ? 0.18 : 0.11)
+        : Colors.white.withValues(alpha: isSelected ? 0.28 : 0.16);
     return Container(
       width: 12,
       height: 12,
@@ -10289,7 +10257,7 @@ class _SurfaceMiniSwatch extends StatelessWidget {
           GrassBagImagePreviewSurface.darkGrid => const Color(0xFF1A202C),
           GrassBagImagePreviewSurface.lightGrid => const Color(0xFFE7ECF4),
         },
-        border: Border.all(color: borderColor, width: 1.0),
+        border: Border.all(color: borderColor, width: 0.5),
       ),
       child: (surface == GrassBagImagePreviewSurface.darkGrid ||
               surface == GrassBagImagePreviewSurface.lightGrid)
@@ -10618,12 +10586,17 @@ class _LightboxPhotoPageState extends State<_LightboxPhotoPage>
     return Container(
       margin: const EdgeInsets.all(24),
       padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 18),
-      decoration: BoxDecoration(
+      decoration: ShapeDecoration(
         color: widget.isLightSurface
-            ? Colors.black.withValues(alpha: 0.05)
-            : Colors.white.withValues(alpha: 0.08),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: fg.withValues(alpha: 0.12), width: 0.7),
+            ? Colors.black.withValues(alpha: 0.045)
+            : Colors.white.withValues(alpha: 0.075),
+        shape: RoundedSuperellipseBorder(
+          borderRadius: BorderRadius.circular(18),
+          side: BorderSide(
+            color: fg.withValues(alpha: widget.isLightSurface ? 0.07 : 0.10),
+            width: 0.5,
+          ),
+        ),
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,

@@ -192,6 +192,115 @@ function resolveSafePath(rawPath, state, { allowDevNull = false } = {}) {
   return canonical;
 }
 
+const MAX_SYMLINK_DEPTH = 40;
+
+/**
+ * Resolve a path without dereferencing its final segment: only the parent directory
+ * is canonicalized via realpathSync and verified against `state.allowedRoots`.
+ * Allows safely operating on symlinks themselves without following them outside the sandbox.
+ */
+function resolveSafeLinkPath(rawPath, state) {
+  const input = String(rawPath ?? '');
+  let expanded = input;
+  if (expanded === '~' || expanded.startsWith('~/')) {
+    const home = state.allowedRoots[0] || state.cwd;
+    expanded = expanded === '~' ? home : path.join(home, expanded.slice(2));
+  }
+  const mapped = mapGuestIfConfigured(expanded, state.env);
+  const candidate = path.isAbsolute(mapped) ? path.resolve(mapped) : path.resolve(state.cwd, mapped);
+  const parent = path.dirname(candidate);
+  const base = path.basename(candidate);
+  let parentCanonical;
+  try {
+    parentCanonical = fs.realpathSync(parent);
+  } catch {
+    parentCanonical = canonicalizePath(parent);
+  }
+  const resolved = base ? path.join(parentCanonical, base) : parentCanonical;
+  const parentAllowed = isWithinAllowedRoots(parentCanonical, state.allowedRoots);
+  const isExactAllowedRoot = state.allowedRoots.includes(resolved);
+  if ((!parentAllowed && !isExactAllowedRoot) || !isWithinAllowedRoots(resolved, state.allowedRoots)) {
+    throw new SandboxPathError(`EACCES: permission denied (outside sandbox root): ${rawPath}`);
+  }
+  return resolved;
+}
+
+/**
+ * Follow a symlink chain (including dangling or relative symlinks) and verify
+ * every hop stays inside `state.allowedRoots`.
+ */
+function assertSymlinkChainWithinSandbox(linkPath, state, rawLabel) {
+  let current = linkPath;
+  for (let depth = 0; depth < MAX_SYMLINK_DEPTH; depth += 1) {
+    let st;
+    try {
+      st = fs.lstatSync(current);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        const canonical = canonicalizePath(current);
+        if (!isWithinAllowedRoots(canonical, state.allowedRoots)) {
+          throw new SandboxPathError(`EACCES: permission denied (symlink target outside sandbox root): ${rawLabel}`);
+        }
+        return canonical;
+      }
+      throw err;
+    }
+    if (!st.isSymbolicLink()) {
+      const canonical = canonicalizePath(current);
+      if (!isWithinAllowedRoots(canonical, state.allowedRoots)) {
+        throw new SandboxPathError(`EACCES: permission denied (symlink target outside sandbox root): ${rawLabel}`);
+      }
+      return canonical;
+    }
+    const rawTarget = fs.readlinkSync(current);
+    const nextCandidate = path.isAbsolute(rawTarget)
+      ? path.resolve(rawTarget)
+      : path.resolve(path.dirname(current), rawTarget);
+    const nextParentCanonical = canonicalizePath(path.dirname(nextCandidate));
+    const nextBase = path.basename(nextCandidate);
+    const nextResolved = nextBase ? path.join(nextParentCanonical, nextBase) : nextParentCanonical;
+    const nextCanonical = canonicalizePath(nextCandidate);
+    if (
+      !isWithinAllowedRoots(nextCanonical, state.allowedRoots) ||
+      (!isWithinAllowedRoots(nextParentCanonical, state.allowedRoots) && !state.allowedRoots.includes(nextResolved))
+    ) {
+      throw new SandboxPathError(`EACCES: permission denied (symlink target outside sandbox root): ${rawLabel}`);
+    }
+    current = nextResolved;
+  }
+  throw new SandboxPathError(`EACCES: permission denied (too many symbolic link levels): ${rawLabel}`);
+}
+
+/**
+ * Validate a write/overwrite destination path:
+ * 1. Parent directory realpath must be within `state.allowedRoots`.
+ * 2. Target must not be a protected root.
+ * 3. If target already exists as a symlink, reject if `rejectAnySymlink` is set
+ *    or if the symlink target (including dangling links) escapes the sandbox or hits a protected root.
+ */
+function validateSafeWriteTarget(targetPath, state, rawLabel, { rejectAnySymlink = false } = {}) {
+  const safeTarget = resolveSafeLinkPath(targetPath, state);
+  if (isProtectedRoot(safeTarget, state.allowedRoots)) {
+    throw new SandboxPathError(`EACCES: refusing to overwrite protected root: ${rawLabel}`);
+  }
+  let st = null;
+  try {
+    st = fs.lstatSync(safeTarget);
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
+  }
+  if (st && st.isSymbolicLink()) {
+    if (rejectAnySymlink) {
+      throw new SandboxPathError(`EACCES: refusing to overwrite symbolic link: ${rawLabel}`);
+    }
+    const finalTarget = assertSymlinkChainWithinSandbox(safeTarget, state, rawLabel);
+    if (isProtectedRoot(finalTarget, state.allowedRoots)) {
+      throw new SandboxPathError(`EACCES: refusing to overwrite protected root: ${rawLabel}`);
+    }
+  }
+  return safeTarget;
+}
+
 function formatHumanSize(bytes) {
   if (bytes < 1024) return `${bytes}B`;
   const units = ['K', 'M', 'G', 'T'];
@@ -1111,13 +1220,32 @@ function cmdCp(args, state) {
     const srcAbs = resolveSafePath(srcRaw, state);
     const st = fs.statSync(srcAbs);
     const target = destIsDir ? path.join(destAbs, path.basename(srcAbs)) : destAbs;
+    const safeTarget = validateSafeWriteTarget(target, state, destIsDir ? target : destRaw);
     if (st.isDirectory()) {
       if (!recursive) {
         return makeResult(1, '', `cp: -r not specified; omitting directory '${srcRaw}'\n`);
       }
-      fs.cpSync(srcAbs, target, { recursive: true, force });
+      fs.cpSync(srcAbs, safeTarget, {
+        recursive: true,
+        force,
+        filter: (srcEntry, destEntry) => {
+          const entrySt = fs.lstatSync(srcEntry);
+          if (entrySt.isSymbolicLink()) {
+            assertSymlinkChainWithinSandbox(srcEntry, state, srcEntry);
+          } else {
+            const canonicalSrc = canonicalizePath(srcEntry);
+            if (!isWithinAllowedRoots(canonicalSrc, state.allowedRoots)) {
+              throw new SandboxPathError(`EACCES: permission denied (outside sandbox root): ${srcEntry}`);
+            }
+          }
+          if (destEntry) {
+            validateSafeWriteTarget(destEntry, state, destEntry);
+          }
+          return true;
+        },
+      });
     } else {
-      fs.copyFileSync(srcAbs, target);
+      fs.copyFileSync(srcAbs, safeTarget);
     }
   }
   return makeResult(0);
@@ -1133,12 +1261,13 @@ function cmdMv(args, state) {
     return makeResult(1, '', `mv: target '${destRaw}' is not a directory\n`);
   }
   for (const srcRaw of paths) {
-    const srcAbs = resolveSafePath(srcRaw, state);
+    const srcAbs = resolveSafeLinkPath(srcRaw, state);
     if (isProtectedRoot(srcAbs, state.allowedRoots)) {
       return makeResult(1, '', `mv: refusing to move protected root: ${srcRaw}\n`);
     }
     const target = destIsDir ? path.join(destAbs, path.basename(srcAbs)) : destAbs;
-    fs.renameSync(srcAbs, target);
+    const safeTarget = validateSafeWriteTarget(target, state, destIsDir ? target : destRaw);
+    fs.renameSync(srcAbs, safeTarget);
   }
   return makeResult(0);
 }
@@ -1171,16 +1300,23 @@ function cmdRm(args, state) {
     if (t === '/' || t === '.' || t === '..') {
       return makeResult(1, '', `rm: refusing to remove '${t}'\n`);
     }
-    const abs = resolveSafePath(t, state);
+    const abs = resolveSafeLinkPath(t, state);
     if (isProtectedRoot(abs, state.allowedRoots)) {
       return makeResult(1, '', `rm: refusing to remove protected root directory: ${t}\n`);
     }
-    if (!fs.existsSync(abs)) {
-      if (force) continue;
-      return makeResult(1, '', `rm: cannot remove '${t}': No such file or directory\n`);
+    let st;
+    try {
+      st = fs.lstatSync(abs);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        if (force) continue;
+        return makeResult(1, '', `rm: cannot remove '${t}': No such file or directory\n`);
+      }
+      throw err;
     }
-    const st = fs.lstatSync(abs);
-    if (st.isDirectory()) {
+    if (st.isSymbolicLink()) {
+      fs.unlinkSync(abs);
+    } else if (st.isDirectory()) {
       if (recursive) {
         fs.rmSync(abs, { recursive: true, force });
       } else if (removeEmptyDir) {
@@ -3082,10 +3218,13 @@ function cmdGzip(cmdName, args, state, stdinBuf) {
       outChunks.push(res);
     } else if (decompress) {
       const outPath = abs.endsWith('.gz') ? abs.slice(0, -3) : `${abs}.out`;
-      fs.writeFileSync(outPath, res);
+      const safeOutPath = validateSafeWriteTarget(outPath, state, outPath, { rejectAnySymlink: true });
+      fs.writeFileSync(safeOutPath, res);
       if (!keep) fs.unlinkSync(abs);
     } else {
-      fs.writeFileSync(`${abs}.gz`, res);
+      const outPath = `${abs}.gz`;
+      const safeOutPath = validateSafeWriteTarget(outPath, state, outPath, { rejectAnySymlink: true });
+      fs.writeFileSync(safeOutPath, res);
       if (!keep) fs.unlinkSync(abs);
     }
   }

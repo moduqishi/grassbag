@@ -7025,6 +7025,7 @@ class ScriptingEngine extends ChangeNotifier {
       return false;
     }
     if (target is List) {
+      if (key == 'length') return true;
       final idx = _toIndexOrNull(prop);
       return idx != null && idx >= 0 && idx < target.length;
     }
@@ -10916,9 +10917,25 @@ class ScriptingEngine extends ChangeNotifier {
           return true;
         });
       case 'includes':
-        return ScriptingHostFunction.sync((a) => list.any((e) => _strictEq(e, a.firstOrNull)));
+        return ScriptingHostFunction.sync((a) {
+          final start = _resolveArrayFromIndex(a, list.length);
+          if (start == null) return false;
+          final target = a.firstOrNull;
+          for (var i = start; i < list.length; i++) {
+            if (_sameValueZero(list[i], target)) return true;
+          }
+          return false;
+        });
       case 'indexOf':
-        return ScriptingHostFunction.sync((a) => list.indexWhere((e) => _strictEq(e, a.firstOrNull)));
+        return ScriptingHostFunction.sync((a) {
+          final start = _resolveArrayFromIndex(a, list.length);
+          if (start == null) return -1;
+          final target = a.firstOrNull;
+          for (var i = start; i < list.length; i++) {
+            if (_strictEq(list[i], target)) return i;
+          }
+          return -1;
+        });
       case 'join':
         return ScriptingHostFunction.sync((a) {
           final sep = a.isNotEmpty && a.first != null ? a.first.toString() : ',';
@@ -11070,8 +11087,11 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'lastIndexOf':
         return ScriptingHostFunction.sync((a) {
-          for (var i = list.length - 1; i >= 0; i--) {
-            if (_strictEq(list[i], a.firstOrNull)) return i;
+          final start = _resolveArrayLastFromIndex(a, list.length);
+          if (start == null) return -1;
+          final target = a.firstOrNull;
+          for (var i = start; i >= 0; i--) {
+            if (_strictEq(list[i], target)) return i;
           }
           return -1;
         });
@@ -11168,10 +11188,24 @@ class ScriptingEngine extends ChangeNotifier {
       case 'isWellFormed':
         return ScriptingHostFunction.sync((_) => true);
       case 'includes':
-        return ScriptingHostFunction.sync((a) => s.contains(a.firstOrNull?.toString() ?? ''));
+        return ScriptingHostFunction.sync((a) {
+          final first = a.firstOrNull;
+          if (first is _ScRegExp || first is RegExp) {
+            _throwJsTypeError('First argument to String.prototype.includes must not be a regular expression');
+          }
+          final search = first?.toString() ?? '';
+          final pos = a.length > 1 && a[1] != null
+              ? _clampJsStringIndex(_jsToNumber(a[1]), s.length)
+              : 0;
+          return s.contains(search, pos);
+        });
       case 'startsWith':
         return ScriptingHostFunction.sync((a) {
-          final search = a.firstOrNull?.toString() ?? '';
+          final first = a.firstOrNull;
+          if (first is _ScRegExp || first is RegExp) {
+            _throwJsTypeError('First argument to String.prototype.startsWith must not be a regular expression');
+          }
+          final search = first?.toString() ?? '';
           final pos = a.length > 1 && a[1] != null
               ? _clampJsStringIndex(_toNum(a[1]), s.length)
               : 0;
@@ -11180,7 +11214,11 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'endsWith':
         return ScriptingHostFunction.sync((a) {
-          final search = a.firstOrNull?.toString() ?? '';
+          final first = a.firstOrNull;
+          if (first is _ScRegExp || first is RegExp) {
+            _throwJsTypeError('First argument to String.prototype.endsWith must not be a regular expression');
+          }
+          final search = first?.toString() ?? '';
           final endPos = a.length > 1 && a[1] != null
               ? _clampJsStringIndex(_toNum(a[1]), s.length)
               : s.length;
@@ -11737,8 +11775,11 @@ class ScriptingEngine extends ChangeNotifier {
       case '/':
         return _toNum(l) / _toNum(r);
       case '%':
+        final lv = _toNum(l);
         final rv = _toNum(r);
-        return rv == 0 ? double.nan : _toNum(l) % rv;
+        if (lv.isNaN || rv.isNaN || lv.isInfinite || rv == 0) return double.nan;
+        if (rv.isInfinite) return lv;
+        return lv.remainder(rv);
       case '**':
         return math.pow(_toNum(l), _toNum(r));
       case '===':
@@ -11774,12 +11815,62 @@ class ScriptingEngine extends ChangeNotifier {
       case '>>>':
         return _toUint32(_toNum(l)) >>> (_toUint32(_toNum(r)) & 0x1F);
       case 'in':
-        return r is Map && r.containsKey(l?.toString());
+        return _evalInOperator(l, r);
       case 'instanceof':
         return _checkInstanceOf(l, r);
       default:
         return null;
     }
+  }
+
+  static bool _evalInOperator(Object? l, Object? r) {
+    if (r is _ScProxy) {
+      if (r.revoked) {
+        _throwJsTypeError("Cannot perform 'has' on a proxy that has been revoked");
+      }
+      final trap = r.handler['has'];
+      if (trap is ScriptingCallable) {
+        final key = l?.toString() ?? '';
+        return _isTruthy(trap.callSync(<Object?>[r.target, key], thisObj: r.handler));
+      }
+      return _evalInOperator(l, r.target);
+    }
+    if (r is Map) {
+      return r.containsKey(l?.toString());
+    }
+    if (r is List) {
+      final key = l?.toString() ?? '';
+      if (key == 'length') return true;
+      final idx = _toIndexOrNull(l);
+      return idx != null && idx >= 0 && idx < r.length;
+    }
+    return false;
+  }
+
+  static int? _resolveArrayFromIndex(List<Object?> args, int len) {
+    if (len == 0) return null;
+    if (args.length <= 1 || args[1] == null) return 0;
+    final raw = _jsToNumber(args[1]);
+    if (raw.isNaN) return 0;
+    if (raw >= len) return null;
+    if (raw <= -len) return 0;
+    final n = raw.truncate();
+    if (n >= 0) return n;
+    final k = len + n;
+    return k < 0 ? 0 : k;
+  }
+
+  static int? _resolveArrayLastFromIndex(List<Object?> args, int len) {
+    if (len == 0) return null;
+    if (args.length <= 1) return len - 1;
+    final raw = _jsToNumber(args[1]);
+    if (raw.isNaN) return 0;
+    if (raw >= len - 1) return len - 1;
+    if (raw <= -(len + 1)) return null;
+    final n = raw.truncate();
+    if (n >= 0) return n < len ? n : len - 1;
+    final k = len + n;
+    return k < 0 ? null : k;
   }
 
   static bool _checkInstanceOf(Object? instance, Object? ctor) {

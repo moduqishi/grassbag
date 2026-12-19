@@ -198,6 +198,7 @@ abstract final class ScriptingStyleModifier {
     Object? rawStyle, {
     required GrassBagIos27Style iosStyle,
     required GrassBagTokens tokens,
+    GrassBagGlassTier? tier,
   }) {
     if (rawStyle is! Map) return null;
     if (rawStyle.isEmpty) return null;
@@ -262,6 +263,7 @@ abstract final class ScriptingStyleModifier {
       elevation: elevation,
       iosStyle: iosStyle,
       tokens: tokens,
+      tier: tier,
     );
     final alignment = _parseAlignment(rawStyle['alignment']);
     final alignSelf = _parseAlignSelf(rawStyle['alignSelf']);
@@ -364,7 +366,7 @@ abstract final class ScriptingStyleModifier {
     if (rawStyle is! Map || rawStyle.isEmpty) return child;
     final tokens = GrassBagTokens.of(context);
     final iosStyle = GrassBagIos27Style.of(context);
-    final spec = parse(rawStyle, iosStyle: iosStyle, tokens: tokens);
+    final spec = parse(rawStyle, iosStyle: iosStyle, tokens: tokens, tier: tier);
     if (spec == null) return child;
 
     var w = child;
@@ -480,9 +482,19 @@ abstract final class ScriptingStyleModifier {
         !iosStyle.reduceTransparency &&
         tier != GrassBagGlassTier.solid;
 
+    final bool suppressShadows = iosStyle.isDark ||
+        iosStyle.highContrast ||
+        iosStyle.reduceTransparency ||
+        tier == GrassBagGlassTier.solid ||
+        iosStyle.glassTier == GrassBagGlassTier.solid;
+    final List<BoxShadow>? effectiveShadows =
+        suppressShadows || spec.shadows == null || spec.shadows!.isEmpty
+            ? null
+            : spec.shadows;
+
     final resolvedBorderWidth = spec.borderWidth ??
         (spec.borderColor != null
-            ? math.max(0.5, iosStyle.borderWidth)
+            ? math.max(iosStyle.highContrast ? 1.0 : 0.5, iosStyle.borderWidth)
             : (mode == ScriptingStyleSurfaceMode.outlined ||
                     mode == ScriptingStyleSurfaceMode.solid ||
                     requestsGlass
@@ -502,13 +514,15 @@ abstract final class ScriptingStyleModifier {
 
     if (allowGlass) {
       final shellTheme = resolveMiniAppShellTheme(context, tier: tier);
+      final bool isFrosted = mode == ScriptingStyleSurfaceMode.frosted ||
+          tier == GrassBagGlassTier.frosted;
       final sigma = spec.glassBlur ??
-          (mode == ScriptingStyleSurfaceMode.frosted
-              ? 18.0
+          (isFrosted
+              ? (iosStyle.isDark ? 20.0 : 18.0)
               : shellTheme.surface.glassBlur.clamp(12.0, 26.0));
-      final defaultAlpha = mode == ScriptingStyleSurfaceMode.frosted
-          ? (iosStyle.isDark ? 0.66 : 0.78)
-          : (iosStyle.isDark ? 0.54 : 0.68);
+      final defaultAlpha = isFrosted
+          ? (iosStyle.isDark ? 0.68 : 0.78)
+          : (iosStyle.isDark ? 0.38 : 0.48);
       final effectiveAlpha =
           (spec.glassOpacity ?? defaultAlpha).clamp(0.0, 1.0);
 
@@ -517,13 +531,14 @@ abstract final class ScriptingStyleModifier {
               effectiveBorderRadius.topLeft == effectiveBorderRadius.bottomLeft &&
               effectiveBorderRadius.topLeft == effectiveBorderRadius.bottomRight;
 
-      // Route standard `surfaceStyle: 'glass'` through GrassBag's authentic
-      // hardware Liquid Glass engine (Android Impeller Kyant0 / Web PR #167 /
-      // iOS paraxial) with zero harsh dark wireframe borders.
+      // Route standard Liquid `surfaceStyle: 'glass'` through GrassBag's
+      // authentic hardware Liquid Glass engine (Android Impeller Kyant0 /
+      // Web PR #167 / iOS paraxial) with `clearGlass: true`, zero dark
+      // outer shadows, and zero harsh wireframe borders.
       if (isUniformRadius &&
           spec.borderColor == null &&
           spec.borderWidth == null &&
-          mode != ScriptingStyleSurfaceMode.frosted) {
+          !isFrosted) {
         final uniformRadius = effectiveBorderRadius.topLeft.x;
         final glassTint = spec.backgroundColor != null
             ? (spec.glassOpacity != null
@@ -531,33 +546,48 @@ abstract final class ScriptingStyleModifier {
                 : spec.backgroundColor!)
             : null;
         return GrassBagGlass(
-          tier: tier,
+          tier: GrassBagGlassTier.liquid,
           borderRadius: uniformRadius,
           elevated: false,
-          clearGlass: effectiveAlpha <= 0.68,
+          clearGlass: true,
           tintColor: glassTint,
           clipBehavior: Clip.antiAlias,
           child: child,
         );
       }
 
+      // Optical inner lining tint for Frosted and non-uniform-radius Liquid paths.
       final Color baseTint = spec.backgroundColor != null
           ? (spec.glassOpacity != null
               ? spec.backgroundColor!.withValues(alpha: effectiveAlpha)
               : spec.backgroundColor!)
           : (iosStyle.isDark
-              ? Color.lerp(iosStyle.surfaceSolid, Colors.white, 0.09)!
+              ? Color.lerp(
+                  iosStyle.surfaceSolid,
+                  Colors.white,
+                  isFrosted ? 0.08 : 0.10,
+                )!
                   .withValues(alpha: effectiveAlpha)
-              : Colors.white.withValues(alpha: effectiveAlpha));
+              : (isFrosted ? const Color(0xFFFBFBFF) : Colors.white)
+                  .withValues(alpha: effectiveAlpha));
 
-      final opticalBorder = spec.borderColor != null || spec.borderWidth != null
-          ? borderSide
-          : BorderSide(
-              color: iosStyle.isDark
-                  ? Colors.white.withValues(alpha: 0.16)
-                  : Colors.white.withValues(alpha: 0.74),
-              width: 0.55,
-            );
+      // Three-tier hairline optical border (explicit user borders take precedence).
+      final BorderSide opticalBorder =
+          spec.borderColor != null || spec.borderWidth != null
+              ? borderSide
+              : (isFrosted
+                  ? BorderSide(
+                      color: iosStyle.isDark
+                          ? Colors.white.withValues(alpha: 0.12)
+                          : Colors.black.withValues(alpha: 0.07),
+                      width: 0.5,
+                    )
+                  : BorderSide(
+                      color: iosStyle.isDark
+                          ? Colors.white.withValues(alpha: 0.16)
+                          : Colors.white.withValues(alpha: 0.72),
+                      width: 0.5,
+                    ));
 
       Widget glassInner = DecoratedBox(
         decoration: ShapeDecoration(
@@ -572,7 +602,11 @@ abstract final class ScriptingStyleModifier {
 
       if (sigma > 0.1) {
         glassInner = BackdropFilter(
-          filter: ui.ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
+          filter: ui.ImageFilter.blur(
+            sigmaX: sigma,
+            sigmaY: sigma,
+            tileMode: ui.TileMode.clamp,
+          ),
           child: glassInner,
         );
       }
@@ -584,15 +618,31 @@ abstract final class ScriptingStyleModifier {
             )
           : ClipRect(child: glassInner);
 
-      if (spec.shadows != null && spec.shadows!.isNotEmpty) {
-        clipped = DecoratedBox(
-          decoration: ShapeDecoration(
-            shape: RoundedSuperellipseBorder(
-              borderRadius: effectiveBorderRadius,
+      // Light-mode only ultra-soft outer contact shadow punched out strictly
+      // outside the glass contour so translucent interiors never look muddy.
+      if (effectiveShadows != null) {
+        final shadowShape = RoundedSuperellipseBorder(
+          borderRadius: effectiveBorderRadius,
+        );
+        clipped = Stack(
+          fit: StackFit.passthrough,
+          clipBehavior: Clip.none,
+          children: [
+            Positioned.fill(
+              child: IgnorePointer(
+                child: ClipPath(
+                  clipper: _OutsideShapeShadowClipper(shape: shadowShape),
+                  child: DecoratedBox(
+                    decoration: ShapeDecoration(
+                      shape: shadowShape,
+                      shadows: effectiveShadows,
+                    ),
+                  ),
+                ),
+              ),
             ),
-            shadows: spec.shadows,
-          ),
-          child: clipped,
+            clipped,
+          ],
         );
       }
       return clipped;
@@ -628,7 +678,7 @@ abstract final class ScriptingStyleModifier {
           borderRadius: effectiveBorderRadius,
           side: borderSide,
         ),
-        shadows: iosStyle.highContrast ? null : spec.shadows,
+        shadows: effectiveShadows,
       ),
       child: content,
     );
@@ -897,7 +947,17 @@ abstract final class ScriptingStyleModifier {
     required double? elevation,
     required GrassBagIos27Style iosStyle,
     required GrassBagTokens tokens,
+    GrassBagGlassTier? tier,
   }) {
+    final effectiveTier = tier ?? iosStyle.glassTier;
+    // Suppress outer shadows completely in dark mode, high contrast,
+    // reduce transparency, and solid tier to keep surfaces crisp and clean.
+    if (iosStyle.isDark ||
+        iosStyle.highContrast ||
+        iosStyle.reduceTransparency ||
+        effectiveTier == GrassBagGlassTier.solid) {
+      return null;
+    }
     if (rawShadow == false) return null;
     if (rawShadow is String) {
       final key = rawShadow.trim().toLowerCase();
@@ -941,9 +1001,9 @@ abstract final class ScriptingStyleModifier {
             iosStyle: iosStyle,
             tokens: tokens,
           ) ??
-          Colors.black.withValues(alpha: iosStyle.isDark ? 0.28 : 0.10);
-      // Clamp shadow alpha to keep shadows airy and never muddy.
-      final safeCol = col.withValues(alpha: math.min(col.a, 0.36));
+          Colors.black.withValues(alpha: 0.08);
+      // Clamp light-mode shadow alpha <= 0.12 so shadows stay airy and never muddy.
+      final safeCol = col.withValues(alpha: math.min(col.a, 0.12));
       return [
         BoxShadow(
           color: safeCol,
@@ -960,23 +1020,21 @@ abstract final class ScriptingStyleModifier {
     return null;
   }
 
-  static List<BoxShadow> _neutralElevationShadow(double level, bool isDark) {
+  static List<BoxShadow>? _neutralElevationShadow(double level, bool isDark) {
+    if (isDark) return null;
     final clamped = level.clamp(0.5, kMaxElevation).toDouble();
-    final primaryAlpha = isDark
-        ? (0.14 + clamped * 0.008).clamp(0.14, 0.32)
-        : (0.04 + clamped * 0.0045).clamp(0.04, 0.13);
+    final primaryAlpha = (0.04 + clamped * 0.0033).clamp(0.04, 0.12).toDouble();
     return [
       BoxShadow(
         color: Colors.black.withValues(alpha: primaryAlpha),
-        blurRadius: clamped * 2.2,
-        offset: Offset(0, math.min(clamped * 0.55, 12.0)),
+        blurRadius: clamped * 2.0,
+        offset: Offset(0, math.min(clamped * 0.5, 10.0)),
       ),
-      if (!isDark)
-        BoxShadow(
-          color: Colors.black.withValues(alpha: 0.025),
-          blurRadius: 3.0,
-          offset: const Offset(0, 1),
-        ),
+      BoxShadow(
+        color: Colors.black.withValues(alpha: 0.025),
+        blurRadius: 3.0,
+        offset: const Offset(0, 1),
+      ),
     ];
   }
 
@@ -1063,4 +1121,26 @@ abstract final class ScriptingStyleModifier {
     if (parsed != null) return parsed.platformFontFamily;
     return trimmed;
   }
+}
+
+/// Clips a light-mode elevation shadow layer strictly outside [shape] so soft
+/// contact shadows never bleed through translucent glass interiors.
+class _OutsideShapeShadowClipper extends CustomClipper<Path> {
+  const _OutsideShapeShadowClipper({required this.shape});
+
+  final ShapeBorder shape;
+
+  @override
+  Path getClip(Size size) {
+    final rect = Offset.zero & size;
+    final outer = rect.inflate(64.0);
+    return Path()
+      ..fillType = PathFillType.evenOdd
+      ..addRect(outer)
+      ..addPath(shape.getOuterPath(rect), Offset.zero);
+  }
+
+  @override
+  bool shouldReclip(covariant _OutsideShapeShadowClipper oldClipper) =>
+      oldClipper.shape != shape;
 }

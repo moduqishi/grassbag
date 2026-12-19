@@ -1714,8 +1714,15 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
     final t = GrassBagTokens.of(context);
     final appState = ref.watch(appProvider);
     final isWide = MediaQuery.sizeOf(context).width >= 960;
+    final ambientTier = resolveAmbientGlassTier(context);
+    final stateTier = resolveEffectiveGlassTier(context, appState.glassTier);
+    final effectiveTier = stateTier.index > ambientTier.index
+        ? stateTier
+        : ambientTier;
 
-    return PopScope(
+    return GrassBagGlassTierScope(
+      tier: effectiveTier,
+      child: PopScope(
       canPop: !_project.hasUnsavedChanges,
       onPopInvokedWithResult: (didPop, _) async {
         if (didPop) return;
@@ -1778,6 +1785,7 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
           ),
         ),
       ),
+    ),
     );
   }
 
@@ -2265,9 +2273,15 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
     double? width,
     double? height,
   }) {
-    final fill = t.isDark
-        ? Color.lerp(t.cardSolid, Colors.white, 0.035)!.withValues(alpha: 0.72)
-        : Colors.white.withValues(alpha: 0.80);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final fill = isSolid
+        ? t.cardSolid
+        : (t.isDark
+            ? Color.lerp(t.cardSolid, Colors.white, 0.035)!
+                .withValues(alpha: isLiquid ? 0.68 : 0.78)
+            : Colors.white.withValues(alpha: isLiquid ? 0.76 : 0.85));
     return GrassBagFresnelGlassSurface(
       width: width,
       height: height,
@@ -2645,26 +2659,30 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
                       final dirty = _project.isFileDirty(path);
                       final hasErr = _project.diagnosticsForFile(path).isNotEmpty;
                       final label = path.split('/').last;
+                      final tabTier = resolveAmbientGlassTier(ctx);
+                      final tabSolid = tabTier == GrassBagGlassTier.solid;
+                      final tabLiquid = tabTier == GrassBagGlassTier.liquid;
+                      final tabHighContrast = MediaQuery.highContrastOf(ctx);
                       return GrassBagSpringTap(
                         borderRadius: 10,
                         onTap: () => _project.selectFile(path),
                         child: Container(
+                          key: isActive ? const ValueKey('studio-ide-active-tab') : null,
                           padding: const EdgeInsets.symmetric(horizontal: 10),
                           decoration: ShapeDecoration(
                             color: isActive
                                 ? (t.isDark
-                                    ? Colors.white.withValues(alpha: 0.085)
-                                    : const Color(0x0E0E1E32))
+                                    ? Colors.white.withValues(
+                                        alpha: tabSolid ? 0.14 : (tabLiquid ? 0.085 : 0.11),
+                                      )
+                                    : const Color(0xFF0E1E32).withValues(
+                                        alpha: tabSolid ? 0.10 : (tabLiquid ? 0.055 : 0.075),
+                                      ))
                                 : Colors.transparent,
                             shape: RoundedSuperellipseBorder(
                               borderRadius: BorderRadius.circular(10),
-                              side: isActive
-                                  ? BorderSide(
-                                      color: t.isDark
-                                          ? Colors.white.withValues(alpha: 0.10)
-                                          : const Color(0x160E1E32),
-                                      width: 0.5,
-                                    )
+                              side: isActive && tabHighContrast
+                                  ? BorderSide(color: t.sepStrong, width: 1.0)
                                   : BorderSide.none,
                             ),
                           ),
@@ -2979,28 +2997,34 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
                 padding: const EdgeInsets.fromLTRB(8, 5, 18, 5),
                 itemCount: _quickSymbols.length,
                 separatorBuilder: (_, __) => const SizedBox(width: 5),
-                itemBuilder: (_, i) {
+                itemBuilder: (symCtx, i) {
                   final sym = _quickSymbols[i];
+                  final symTier = resolveAmbientGlassTier(symCtx);
+                  final symSolid = symTier == GrassBagGlassTier.solid;
+                  final symLiquid = symTier == GrassBagGlassTier.liquid;
+                  final symHighContrast = MediaQuery.highContrastOf(symCtx);
                   return GrassBagSpringTap(
                     borderRadius: 8.5,
                     onTap: () => _applyEditorTransform(
                       (cur) => MiniAppIdeProjectController.insertSymbolPair(cur, sym.open, sym.close),
                     ),
                     child: Container(
+                      key: i == 0 ? const ValueKey('studio-ide-quick-symbol-chip-0') : null,
                       padding: const EdgeInsets.symmetric(horizontal: 10),
                       alignment: Alignment.center,
                       decoration: ShapeDecoration(
                         color: t.isDark
-                            ? Colors.white.withValues(alpha: 0.055)
-                            : const Color(0x0B0E1E32),
+                            ? Colors.white.withValues(
+                                alpha: symSolid ? 0.11 : (symLiquid ? 0.06 : 0.082),
+                              )
+                            : const Color(0xFF0E1E32).withValues(
+                                alpha: symSolid ? 0.095 : (symLiquid ? 0.048 : 0.068),
+                              ),
                         shape: RoundedSuperellipseBorder(
                           borderRadius: BorderRadius.circular(8.5),
-                          side: BorderSide(
-                            color: t.isDark
-                                ? Colors.white.withValues(alpha: 0.085)
-                                : const Color(0x140E1E32),
-                            width: 0.5,
-                          ),
+                          side: symHighContrast
+                              ? BorderSide(color: t.sepStrong, width: 1.0)
+                              : BorderSide.none,
                         ),
                       ),
                       child: Text(
@@ -3466,26 +3490,51 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
           child: LayoutBuilder(
             builder: (ctx, box) {
               if (_previewMobileFrame && box.maxWidth > 430) {
-                return Center(
-                  child: Container(
-                    width: 390,
-                    margin: const EdgeInsets.all(14),
+                final ambientTier = resolveAmbientGlassTier(ctx);
+                final isSolid = ambientTier == GrassBagGlassTier.solid;
+                final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+                final highContrast = MediaQuery.highContrastOf(ctx);
+                final Widget frameSurface;
+                if (isSolid || highContrast) {
+                  frameSurface = Container(
                     decoration: ShapeDecoration(
-                      color: t.card,
+                      color: t.cardSolid,
                       shape: RoundedSuperellipseBorder(
                         borderRadius: BorderRadius.circular(30),
-                        side: BorderSide(color: t.sep, width: 1.1),
                       ),
-                      shadows: [
-                        BoxShadow(
-                          color: Colors.black.withValues(alpha: t.isDark ? 0.35 : 0.1),
-                          blurRadius: 24,
-                          offset: const Offset(0, 10),
-                        ),
-                      ],
                     ),
+                    foregroundDecoration: highContrast
+                        ? ShapeDecoration(
+                            shape: RoundedSuperellipseBorder(
+                              borderRadius: BorderRadius.circular(30),
+                              side: BorderSide(color: t.sepStrong, width: 1.0),
+                            ),
+                          )
+                        : null,
+                    child: ClipRSuperellipse(
+                      borderRadius: BorderRadius.circular(30),
+                      child: runner,
+                    ),
+                  );
+                } else {
+                  frameSurface = GrassBagFresnelGlassSurface(
+                    borderRadius: 30,
+                    elevated: false,
+                    paintTopSheen: false,
+                    tintColor: t.isDark
+                        ? Color.lerp(t.cardSolid, Colors.white, 0.035)!
+                            .withValues(alpha: isLiquid ? 0.62 : 0.78)
+                        : Colors.white.withValues(alpha: isLiquid ? 0.72 : 0.86),
                     clipBehavior: Clip.antiAlias,
                     child: runner,
+                  );
+                }
+                return Center(
+                  child: Container(
+                    key: const ValueKey('studio-ide-mobile-preview-frame'),
+                    width: 390,
+                    margin: const EdgeInsets.all(14),
+                    child: frameSurface,
                   ),
                 );
               }
@@ -3655,26 +3704,36 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
             ),
             const SizedBox(width: 12),
           ],
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-            decoration: ShapeDecoration(
-              color: t.isDark
-                  ? Colors.white.withValues(alpha: 0.055)
-                  : const Color(0x0A0E1E32),
-              shape: StadiumBorder(
-                side: BorderSide(
+          Builder(
+            builder: (badgeCtx) {
+              final badgeTier = resolveAmbientGlassTier(badgeCtx);
+              final badgeSolid = badgeTier == GrassBagGlassTier.solid;
+              final badgeLiquid = badgeTier == GrassBagGlassTier.liquid;
+              final badgeHighContrast = MediaQuery.highContrastOf(badgeCtx);
+              return Container(
+                key: const ValueKey('studio-ide-language-badge'),
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: ShapeDecoration(
                   color: t.isDark
-                      ? Colors.white.withValues(alpha: 0.085)
-                      : const Color(0x140E1E32),
-                  width: 0.5,
+                      ? Colors.white.withValues(
+                          alpha: badgeSolid ? 0.11 : (badgeLiquid ? 0.06 : 0.082),
+                        )
+                      : const Color(0xFF0E1E32).withValues(
+                          alpha: badgeSolid ? 0.095 : (badgeLiquid ? 0.048 : 0.068),
+                        ),
+                  shape: StadiumBorder(
+                    side: badgeHighContrast
+                        ? BorderSide(color: t.sepStrong, width: 1.0)
+                        : BorderSide.none,
+                  ),
                 ),
-              ),
-            ),
-            child: Text(
-              label,
-              semanticsLabel: lang,
-              style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: t.text2),
-            ),
+                child: Text(
+                  label,
+                  semanticsLabel: lang,
+                  style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: t.text2),
+                ),
+              );
+            },
           ),
         ],
       ),
@@ -3844,13 +3903,16 @@ class _IdeFrostedBadge extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.highContrastOf(context);
     final fg = t.isDark ? Color.lerp(accent, Colors.white, 0.24)! : accent;
-    final bg = t.isDark
-        ? accent.withValues(alpha: 0.16)
-        : accent.withValues(alpha: 0.10);
-    final rim = t.isDark
-        ? accent.withValues(alpha: 0.24)
-        : accent.withValues(alpha: 0.16);
+    final bg = accent.withValues(
+      alpha: t.isDark
+          ? (isSolid ? 0.24 : (isLiquid ? 0.16 : 0.20))
+          : (isSolid ? 0.16 : (isLiquid ? 0.105 : 0.13)),
+    );
     return Container(
       width: size,
       height: size,
@@ -3859,7 +3921,9 @@ class _IdeFrostedBadge extends StatelessWidget {
         color: bg,
         shape: RoundedSuperellipseBorder(
           borderRadius: BorderRadius.circular(radius),
-          side: BorderSide(color: rim, width: 0.5),
+          side: highContrast
+              ? BorderSide(color: t.sepStrong, width: 1.0)
+              : BorderSide.none,
         ),
       ),
       child: Icon(icon, size: iconSize, color: fg),

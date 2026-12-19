@@ -146,8 +146,15 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
     void openImport() => showImportPresetSheet(context, ref);
     void openCreate() => showEditLocalPresetSheet(context, ref);
 
-    return GrassBagGlassPage(
-      child: Scaffold(
+    final ambientTier = resolveAmbientGlassTier(context);
+    final effectiveTier = resolveEffectiveGlassTier(context, slice.glassTier);
+    final resolvedGlassTier = effectiveTier.index > ambientTier.index
+        ? effectiveTier
+        : ambientTier;
+    return GrassBagGlassTierScope(
+      tier: resolvedGlassTier,
+      child: GrassBagGlassPage(
+        child: Scaffold(
         backgroundColor: Colors.transparent,
         body: GrassBagScrollProgressHost(
           builder: (context, scrollProgress) => Stack(
@@ -335,6 +342,7 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
           ],
         ),
         ),
+        ),
       ),
     );
   }
@@ -424,6 +432,10 @@ class _PresetCompactToolbar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.highContrastOf(context);
     final compact = MediaQuery.sizeOf(context).width <
         12 * MediaQuery.textScalerOf(context).scale(15) + 156;
     return Column(
@@ -463,18 +475,20 @@ class _PresetCompactToolbar extends StatelessWidget {
                     enabled: !exportingAll,
                     onTap: () => onExportAll?.call(),
                     child: Container(
+                      key: const ValueKey('presets-batch-export-pill'),
                       padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
                       decoration: ShapeDecoration(
                         color: t.isDark
-                            ? Colors.white.withValues(alpha: 0.065)
-                            : Colors.white.withValues(alpha: 0.65),
+                            ? Colors.white.withValues(
+                                alpha: isSolid ? 0.12 : (isLiquid ? 0.08 : 0.10),
+                              )
+                            : Colors.white.withValues(
+                                alpha: isSolid ? 0.96 : (isLiquid ? 0.72 : 0.82),
+                              ),
                         shape: StadiumBorder(
-                          side: BorderSide(
-                            color: t.isDark
-                                ? Colors.white.withValues(alpha: 0.11)
-                                : const Color(0x160E1E32),
-                            width: 0.5,
-                          ),
+                          side: highContrast
+                              ? BorderSide(color: t.sepStrong, width: 1.0)
+                              : BorderSide.none,
                         ),
                       ),
                       child: Row(
@@ -554,9 +568,19 @@ class _PresetCompactNoticeStrip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.highContrastOf(context);
     final fg = t.isDark ? Color.lerp(accent, Colors.white, 0.24)! : accent;
-    final fill = accent.withValues(alpha: t.isDark ? 0.13 : 0.085);
-    final border = accent.withValues(alpha: t.isDark ? 0.26 : 0.18);
+    final fill = accent.withValues(
+      alpha: t.isDark
+          ? (isSolid ? 0.20 : (isLiquid ? 0.14 : 0.17))
+          : (isSolid ? 0.14 : (isLiquid ? 0.095 : 0.115)),
+    );
+    final side = highContrast
+        ? BorderSide(color: t.sepStrong, width: 1.0)
+        : BorderSide.none;
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8.5),
@@ -564,7 +588,7 @@ class _PresetCompactNoticeStrip extends StatelessWidget {
         color: fill,
         shape: RoundedSuperellipseBorder(
           borderRadius: BorderRadius.circular(14),
-          side: BorderSide(color: border, width: 0.5),
+          side: side,
         ),
       ),
       child: Row(
@@ -612,10 +636,12 @@ class _PresetCompactNoticeStrip extends StatelessWidget {
               child: Container(
                 padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
                 decoration: ShapeDecoration(
-                  color: accent.withValues(alpha: t.isDark ? 0.22 : 0.14),
-                  shape: StadiumBorder(
-                    side: BorderSide(color: border, width: 0.5),
+                  color: accent.withValues(
+                    alpha: t.isDark
+                        ? (isSolid ? 0.28 : (isLiquid ? 0.22 : 0.25))
+                        : (isSolid ? 0.20 : (isLiquid ? 0.14 : 0.17)),
                   ),
+                  shape: StadiumBorder(side: side),
                 ),
                 child: Text(
                   actionLabel!,
@@ -648,16 +674,24 @@ class _PresetTag extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.highContrastOf(context);
     final fg = t.isDark ? Color.lerp(color, Colors.white, 0.22)! : color;
+    final fill = bg.withValues(
+      alpha: t.isDark
+          ? (isSolid ? 0.24 : (isLiquid ? 0.16 : 0.20))
+          : (isSolid ? 0.16 : (isLiquid ? 0.11 : 0.135)),
+    );
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
       decoration: ShapeDecoration(
-        color: bg,
+        color: fill,
         shape: StadiumBorder(
-          side: BorderSide(
-            color: color.withValues(alpha: t.isDark ? 0.28 : 0.18),
-            width: 0.5,
-          ),
+          side: highContrast
+              ? BorderSide(color: t.sepStrong, width: 1.0)
+              : BorderSide.none,
         ),
       ),
       child: Text(
@@ -1030,41 +1064,52 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
             runSpacing: 6,
             children: [
               for (final pl in d.plugins)
-                Container(
-                  key: ValueKey('preset-detail-plugin-chip-${pl.id}'),
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                  decoration: ShapeDecoration(
-                    color: pl.disabled
-                        ? (t.isDark
-                            ? Colors.white.withValues(alpha: 0.06)
-                            : const Color(0x0D122436))
-                        : t.primarySoft,
-                    shape: StadiumBorder(
-                      side: pl.disabled
-                          ? BorderSide.none
-                          : BorderSide(
-                              color: t.primary.withValues(
-                                alpha: t.isDark ? 0.26 : 0.16,
+                Builder(
+                  builder: (chipCtx) {
+                    final ambientTier = resolveAmbientGlassTier(chipCtx);
+                    final isSolid = ambientTier == GrassBagGlassTier.solid;
+                    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+                    final highContrast = MediaQuery.highContrastOf(chipCtx);
+                    return Container(
+                      key: ValueKey('preset-detail-plugin-chip-${pl.id}'),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                      decoration: ShapeDecoration(
+                        color: pl.disabled
+                            ? (t.isDark
+                                ? Colors.white.withValues(
+                                    alpha: isSolid ? 0.10 : (isLiquid ? 0.06 : 0.08),
+                                  )
+                                : const Color(0xFF122436).withValues(
+                                    alpha: isSolid ? 0.10 : (isLiquid ? 0.055 : 0.075),
+                                  ))
+                            : t.primary.withValues(
+                                alpha: t.isDark
+                                    ? (isSolid ? 0.24 : (isLiquid ? 0.16 : 0.20))
+                                    : (isSolid ? 0.16 : (isLiquid ? 0.105 : 0.13)),
                               ),
-                              width: 0.5,
-                            ),
-                    ),
-                  ),
-                  child: Text(
-                    pl.id,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w500,
-                      color: pl.disabled
-                          ? t.text3
-                          : (t.isDark
-                              ? Color.lerp(t.primary, Colors.white, 0.22)!
-                              : t.primary),
-                      decoration: pl.disabled ? TextDecoration.lineThrough : null,
-                    ),
-                  ),
+                        shape: StadiumBorder(
+                          side: highContrast
+                              ? BorderSide(color: t.sepStrong, width: 1.0)
+                              : BorderSide.none,
+                        ),
+                      ),
+                      child: Text(
+                        pl.id,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w500,
+                          color: pl.disabled
+                              ? t.text3
+                              : (t.isDark
+                                  ? Color.lerp(t.primary, Colors.white, 0.22)!
+                                  : t.primary),
+                          decoration: pl.disabled ? TextDecoration.lineThrough : null,
+                        ),
+                      ),
+                    );
+                  },
                 ),
             ],
           ),

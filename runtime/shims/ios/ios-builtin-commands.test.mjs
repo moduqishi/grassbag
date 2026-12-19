@@ -321,20 +321,23 @@ test('system, encoding, checksums, gzip/tar, curl, node, git, and help commands'
     const gzRes = await executeIosShellScript('echo compressed | gzip | gunzip', { cwd: tmp });
     assert.equal(gzRes.stdout.toString('utf8'), 'compressed\n');
 
-    // curl (GET, HEAD, POST with headers & data, -o output)
+    // curl (GET, HEAD, POST with headers & data, -o output) — explicit loopback opt-in for local test server
     const curlPost = await executeIosShellScript(
       `curl -s -X POST -H "X-Test: neon" -d "payload" --max-time 5 http://127.0.0.1:${port}/echo | jq -r '.body'`,
-      { cwd: tmp },
+      { cwd: tmp, allowLoopbackCurl: true },
     );
     assert.equal(curlPost.exitCode, 0);
     assert.equal(curlPost.stdout.toString('utf8').trim(), 'payload');
 
-    const curlHead = await executeIosShellScript(`curl -s -I http://127.0.0.1:${port}/ping`, { cwd: tmp });
+    const curlHead = await executeIosShellScript(`curl -s -I http://127.0.0.1:${port}/ping`, {
+      cwd: tmp,
+      allowLoopbackCurl: true,
+    });
     assert.match(curlHead.stdout.toString('utf8'), /HTTP\/1\.1 200/);
 
     const curlOut = await executeIosShellScript(
       `curl -s -o downloaded.txt http://127.0.0.1:${port}/ping && cat downloaded.txt`,
-      { cwd: tmp },
+      { cwd: tmp, allowLoopbackCurl: true },
     );
     assert.equal(curlOut.stdout.toString('utf8'), 'pong');
 
@@ -579,5 +582,258 @@ test('python and python3 builtins bridge to /v1/python/exec with pipelines, scri
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('node builtin blocks VM prototype-chain escapes, dynamic codegen, host objects, and sensitive env tokens', async () => {
+  const tmp = makeTempWorkspace('gb-ios-node-sec-');
+  try {
+    const sensitiveEnv = {
+      IOS_NATIVE_RPC_TOKEN: 'rpc-secret-123',
+      IOS_NATIVE_RPC_PORT: '9999',
+      IOS_SUPERVISOR_TOKEN: 'sup-secret-456',
+      GBRIDGE_AUTH_TOKEN: 'gb-secret-789',
+      MY_API_KEY: 'api-secret-000',
+      SAFE_USER_FLAG: 'visible-ok',
+    };
+
+    const escapePayloads = [
+      `this.constructor.constructor("return process")()`,
+      `({}).constructor.constructor("return process")()`,
+      `console.log.constructor.constructor("return process")()`,
+      `process.cwd.constructor.constructor("return process")()`,
+      `process.argv.constructor.constructor("return process")()`,
+      `eval("1 + 1")`,
+      `new Function("return 1")()`,
+    ];
+
+    for (const payload of escapePayloads) {
+      const res = await executeIosBuiltinArgv(['node', '-e', payload], { cwd: tmp, env: sensitiveEnv });
+      assert.equal(res.handled, true);
+      assert.equal(res.exitCode, 1, `expected escape payload to fail: ${payload}`);
+      assert.equal(res.stdout.toString('utf8'), '');
+      assert.match(res.stderr.toString('utf8'), /Code generation from strings disallowed|TypeError|EvalError/i);
+    }
+
+    // Host Buffer / URL / TextEncoder must not be exposed; sensitive env vars must be stripped
+    const inspectCode = [
+      'console.log(JSON.stringify({',
+      '  hasBuffer: typeof Buffer !== "undefined",',
+      '  hasURL: typeof URL !== "undefined",',
+      '  hasTextEncoder: typeof TextEncoder !== "undefined",',
+      '  globalProtoIsNull: Object.getPrototypeOf(globalThis) === null,',
+      '  processProtoIsNull: Object.getPrototypeOf(process) === null,',
+      '  envProtoIsNull: Object.getPrototypeOf(process.env) === null,',
+      '  rpcToken: process.env.IOS_NATIVE_RPC_TOKEN ?? null,',
+      '  rpcPort: process.env.IOS_NATIVE_RPC_PORT ?? null,',
+      '  supToken: process.env.IOS_SUPERVISOR_TOKEN ?? null,',
+      '  gbToken: process.env.GBRIDGE_AUTH_TOKEN ?? null,',
+      '  apiKey: process.env.MY_API_KEY ?? null,',
+      '  safeFlag: process.env.SAFE_USER_FLAG ?? null,',
+      '  hasExit: typeof process.exit !== "undefined",',
+      '}));',
+    ].join('\n');
+
+    const inspectRes = await executeIosBuiltinArgv(['node', '-e', inspectCode], { cwd: tmp, env: sensitiveEnv });
+    assert.equal(inspectRes.exitCode, 0, inspectRes.stderr.toString('utf8'));
+    const info = JSON.parse(inspectRes.stdout.toString('utf8').trim());
+    assert.deepEqual(info, {
+      hasBuffer: false,
+      hasURL: false,
+      hasTextEncoder: false,
+      globalProtoIsNull: true,
+      processProtoIsNull: true,
+      envProtoIsNull: true,
+      rpcToken: null,
+      rpcPort: null,
+      supToken: null,
+      gbToken: null,
+      apiKey: null,
+      safeFlag: 'visible-ok',
+      hasExit: false,
+    });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('curl builtin blocks non-http protocols, loopback/link-local SSRF, malicious redirects, and >16 MiB OOM bodies', async () => {
+  const tmp = makeTempWorkspace('gb-ios-curl-sec-');
+  let localHits = 0;
+  const server = http.createServer((req, res) => {
+    localHits += 1;
+    if (req.url === '/large-chunked') {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+      const chunk = Buffer.alloc(1024 * 1024, 0x41); // 1 MiB
+      for (let i = 0; i < 17; i += 1) {
+        if (!res.writable) break;
+        res.write(chunk);
+      }
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/plain' }).end('secret-local');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  try {
+    // 1. Disallowed protocols rejected
+    for (const badProto of ['file:///etc/passwd', 'ftp://example.com/file', 'data:text/plain,hello', 'gopher://127.0.0.1:6379/']) {
+      const res = await executeIosBuiltinArgv(['curl', '-s', badProto], { cwd: tmp });
+      assert.notEqual(res.exitCode, 0, `expected protocol block for ${badProto}`);
+      assert.match(res.stderr.toString('utf8'), /unsupported protocol/i);
+    }
+
+    // 2. Default fail-closed SSRF blocking for loopback, unspecified, link-local, and IPv4-mapped IPv6
+    const ssrfTargets = [
+      `http://127.0.0.1:${port}/`,
+      `http://127.2.3.4/`,
+      `http://localhost:${port}/`,
+      `http://api.localhost:${port}/`,
+      `http://0.0.0.0:${port}/`,
+      `http://169.254.169.254/latest/meta-data/`,
+      `http://[::1]:${port}/`,
+      `http://[::]:${port}/`,
+      `http://[fe80::1]/`,
+      `http://[::ffff:127.0.0.1]:${port}/`,
+      `http://[::ffff:169.254.169.254]/`,
+    ];
+    for (const target of ssrfTargets) {
+      const res = await executeIosBuiltinArgv(['curl', '-s', target], { cwd: tmp });
+      assert.notEqual(res.exitCode, 0, `expected SSRF block for ${target}`);
+      assert.match(res.stderr.toString('utf8'), /blocked SSRF target/i);
+    }
+    assert.equal(localHits, 0, 'SSRF guard must block before issuing network requests');
+
+    // 3. -L redirect SSRF protection (blocks redirect to loopback or non-http protocol)
+    const redirectCalls = [];
+    const mockFetchSsrf = async (url) => {
+      redirectCalls.push(url);
+      if (url === 'https://public.example/to-loopback') {
+        return new Response('', { status: 302, headers: { location: `http://127.0.0.1:${port}/secret` } });
+      }
+      if (url === 'https://public.example/to-file') {
+        return new Response('', { status: 302, headers: { location: 'file:///etc/passwd' } });
+      }
+      return new Response('unexpected', { status: 200 });
+    };
+
+    const redirLoopback = await executeIosBuiltinArgv(['curl', '-s', '-L', 'https://public.example/to-loopback'], {
+      cwd: tmp,
+      curlFetch: mockFetchSsrf,
+    });
+    assert.notEqual(redirLoopback.exitCode, 0);
+    assert.match(redirLoopback.stderr.toString('utf8'), /blocked SSRF target/i);
+    assert.deepEqual(redirectCalls, ['https://public.example/to-loopback']);
+
+    const redirFile = await executeIosBuiltinArgv(['curl', '-s', '-L', 'https://public.example/to-file'], {
+      cwd: tmp,
+      curlFetch: mockFetchSsrf,
+    });
+    assert.notEqual(redirFile.exitCode, 0);
+    assert.match(redirFile.stderr.toString('utf8'), /unsupported protocol/i);
+
+    // 4. -L redirect hop cap (max 5 hops) and cross-origin Authorization stripping
+    const seenHeaders = [];
+    const mockFetchChain = async (url, init) => {
+      seenHeaders.push({ url, auth: init?.headers?.authorization ?? init?.headers?.Authorization ?? null });
+      const m = /\/hop\/(\d+)$/.exec(url);
+      if (m) {
+        const n = Number(m[1]);
+        return new Response('', { status: 302, headers: { location: `https://public.example/hop/${n + 1}` } });
+      }
+      if (url === 'https://public.example/cross-origin') {
+        return new Response('', { status: 302, headers: { location: 'https://other.example/final' } });
+      }
+      return new Response('ok-final', { status: 200 });
+    };
+
+    const tooManyHops = await executeIosBuiltinArgv(['curl', '-s', '-L', 'https://public.example/hop/0'], {
+      cwd: tmp,
+      curlFetch: mockFetchChain,
+    });
+    assert.equal(tooManyHops.exitCode, 47);
+    assert.match(tooManyHops.stderr.toString('utf8'), /Maximum \(5\) redirects followed/);
+
+    seenHeaders.length = 0;
+    const crossOriginRes = await executeIosBuiltinArgv(
+      ['curl', '-s', '-L', '-H', 'Authorization: Bearer secret', 'https://public.example/cross-origin'],
+      { cwd: tmp, curlFetch: mockFetchChain },
+    );
+    assert.equal(crossOriginRes.exitCode, 0);
+    assert.equal(crossOriginRes.stdout.toString('utf8'), 'ok-final');
+    assert.equal(seenHeaders[0].auth, 'Bearer secret');
+    assert.equal(seenHeaders[1].auth, null);
+
+    // 5. Streaming response body cap (> 16 MiB rejected with exitCode 63)
+    const largeRes = await executeIosBuiltinArgv(
+      ['curl', '-s', `http://127.0.0.1:${port}/large-chunked`],
+      { cwd: tmp, allowLoopbackCurl: true },
+    );
+    assert.equal(largeRes.exitCode, 63);
+    assert.match(largeRes.stderr.toString('utf8'), /exceeded maximum allowed size/i);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('gzip and tar builtins reject decompression bombs and malformed/out-of-bounds tar headers', async () => {
+  const tmp = makeTempWorkspace('gb-ios-archive-sec-');
+  try {
+    // 1. Gzip decompression bomb (> 32 MiB uncompressed zeros, ~35 KiB compressed)
+    const bombPlain = Buffer.alloc(33 * 1024 * 1024, 0);
+    const bombGz = zlib.gzipSync(bombPlain);
+    fs.writeFileSync(path.join(tmp, 'bomb.gz'), bombGz);
+
+    const gunzipBomb = await executeIosShellScript('gunzip -c bomb.gz', { cwd: tmp });
+    assert.equal(gunzipBomb.exitCode, 1);
+    assert.match(gunzipBomb.stderr.toString('utf8'), /larger than|maxOutputLength|too large|buffer/i);
+
+    const tarGzBomb = await executeIosShellScript('tar -tzf bomb.gz', { cwd: tmp });
+    assert.equal(tarGzBomb.exitCode, 1);
+    assert.match(tarGzBomb.stderr.toString('utf8'), /larger than|maxOutputLength|too large|buffer/i);
+
+    // 2. Malformed tar header with negative octal size (-1000 = -512) must not infinite-loop
+    const negHeader = Buffer.alloc(512, 0);
+    negHeader.write('loop.txt', 0, 'utf8');
+    negHeader.write('0000644\0', 100, 'ascii');
+    negHeader.write('-0000001000\0', 124, 'ascii');
+    negHeader[156] = 0x30;
+    negHeader.write('ustar\0', 257, 'ascii');
+    fs.writeFileSync(path.join(tmp, 'neg.tar'), Buffer.concat([negHeader, Buffer.alloc(1024, 0)]));
+
+    const negTarRes = await executeIosShellScript('tar -tf neg.tar', { cwd: tmp });
+    assert.equal(negTarRes.exitCode, 1);
+    assert.match(negTarRes.stderr.toString('utf8'), /invalid octal size/i);
+
+    // 3. Malformed tar header with non-octal size
+    const badOctalHeader = Buffer.alloc(512, 0);
+    badOctalHeader.write('bad.txt', 0, 'utf8');
+    badOctalHeader.write('0000644\0', 100, 'ascii');
+    badOctalHeader.write('00000000099\0', 124, 'ascii');
+    badOctalHeader[156] = 0x30;
+    badOctalHeader.write('ustar\0', 257, 'ascii');
+    fs.writeFileSync(path.join(tmp, 'bad-octal.tar'), Buffer.concat([badOctalHeader, Buffer.alloc(1024, 0)]));
+
+    const badOctalRes = await executeIosShellScript('tar -tf bad-octal.tar', { cwd: tmp });
+    assert.equal(badOctalRes.exitCode, 1);
+    assert.match(badOctalRes.stderr.toString('utf8'), /invalid octal size/i);
+
+    // 4. Truncated / out-of-bounds tar entry size (offset + size > buf.length)
+    const oobHeader = Buffer.alloc(512, 0);
+    oobHeader.write('oob.txt', 0, 'utf8');
+    oobHeader.write('0000644\0', 100, 'ascii');
+    oobHeader.write('00000100000\0', 124, 'ascii'); // 32768 bytes, but buffer only has 512 bytes remaining
+    oobHeader[156] = 0x30;
+    oobHeader.write('ustar\0', 257, 'ascii');
+    fs.writeFileSync(path.join(tmp, 'oob.tar'), Buffer.concat([oobHeader, Buffer.alloc(512, 0)]));
+
+    const oobRes = await executeIosShellScript('tar -xf oob.tar', { cwd: tmp });
+    assert.equal(oobRes.exitCode, 1);
+    assert.match(oobRes.stderr.toString('utf8'), /out of bounds/i);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

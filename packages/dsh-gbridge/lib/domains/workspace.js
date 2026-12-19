@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { copyFile, mkdir, open, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, open, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { createReadStream, existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
@@ -26,7 +26,7 @@ function loadArchiveInspector() {
 
 const execFileAsync = promisify(execFile);
 
-export function assertContainedWorkspacePath(baseDir, requestedPath) {
+function resolveContainedCandidate(baseDir, requestedPath) {
   // Security boundary check: always resolve live realpaths without touching SAFE_REALPATH_CACHE
   // so symlink swaps cannot bypass containment during any cache TTL window (TOCTOU).
   const realBase = resolveRealpathUncached(baseDir);
@@ -60,11 +60,33 @@ export function assertContainedWorkspacePath(baseDir, requestedPath) {
       throw new GbridgeError(403, 'gbridge/path_outside_workspace', 'requested path escapes workspace root');
     }
   }
+  return { realBase, candidate, reqIsAbs };
+}
+
+export function assertContainedWorkspacePath(baseDir, requestedPath) {
+  const { realBase, candidate } = resolveContainedCandidate(baseDir, requestedPath);
   const realTarget = resolveRealpathUncached(candidate);
   if (!realTarget || (realTarget !== realBase && !realTarget.startsWith(realBase + sep))) {
     throw new GbridgeError(403, 'gbridge/path_outside_workspace', 'resolved symlink escapes workspace root');
   }
   return { realBase, fullPath: realTarget };
+}
+
+export function assertContainedWorkspaceLeafPath(baseDir, requestedPath) {
+  const { realBase, candidate, reqIsAbs } = resolveContainedCandidate(baseDir, requestedPath);
+  if (candidate === realBase) {
+    return { realBase, fullPath: realBase };
+  }
+  const parentDir = dirname(candidate);
+  const leafName = basename(candidate);
+  const realParent = resolveRealpathUncached(parentDir);
+  if (realParent && (realParent === realBase || realParent.startsWith(realBase + sep))) {
+    return { realBase, fullPath: join(realParent, leafName) };
+  }
+  if (reqIsAbs && resolveRealpathUncached(candidate) === realBase) {
+    return { realBase, fullPath: realBase };
+  }
+  throw new GbridgeError(403, 'gbridge/path_outside_workspace', 'resolved symlink escapes workspace root');
 }
 
 function expandHomePath(p) {
@@ -1433,7 +1455,8 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     if (!rel || rel === '.') {
       throw new GbridgeError(400, 'gbridge/protected_path', 'cannot overwrite or delete workspace root directory');
     }
-    if (rel === '.git' || rel.startsWith('.git/')) {
+    const segments = rel.split('/');
+    if (segments.some((seg) => seg.toLowerCase() === '.git')) {
       throw new GbridgeError(403, 'gbridge/protected_path', 'direct mutation of .git internals is forbidden');
     }
     return rel;
@@ -1519,7 +1542,10 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     if (!dirPath) {
       throw new GbridgeError(403, 'gbridge/workspace_not_allowed', 'requested workspace path is outside allowed roots');
     }
-    const { realBase, fullPath } = assertContainedWorkspacePath(dirPath, reqPath);
+    const useLeafPath = action === 'delete' || action === 'rename';
+    const { realBase, fullPath } = useLeafPath
+      ? assertContainedWorkspaceLeafPath(dirPath, reqPath)
+      : assertContainedWorkspacePath(dirPath, reqPath);
     const relPathClean = assertNotProtectedGitInternal(realBase, fullPath);
 
     if (action === 'create') {
@@ -1542,13 +1568,33 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       if (!rawNewPath) {
         throw new GbridgeError(400, 'gbridge/validation_error', 'newPath is required for rename');
       }
-      const { fullPath: destFull } = assertContainedWorkspacePath(dirPath, rawNewPath);
+      const { fullPath: destFull } = assertContainedWorkspaceLeafPath(dirPath, rawNewPath);
       const destRelClean = assertNotProtectedGitInternal(realBase, destFull);
-      if (!existsSync(fullPath)) {
-        throw new GbridgeError(404, 'gbridge/file_not_found', `source path not found: ${relPathClean}`);
+      if (fullPath === destFull) {
+        throw new GbridgeError(400, 'gbridge/validation_error', 'source and destination paths must be different');
       }
-      if (!body.overwrite && existsSync(destFull)) {
-        throw new GbridgeError(409, 'gbridge/file_exists', `destination already exists: ${destRelClean}`);
+      if (destFull.startsWith(fullPath + sep)) {
+        throw new GbridgeError(400, 'gbridge/validation_error', 'cannot rename path into a subdirectory of itself');
+      }
+      try {
+        await lstat(fullPath);
+      } catch (err) {
+        if (err?.code === 'ENOENT') {
+          throw new GbridgeError(404, 'gbridge/file_not_found', `source path not found: ${relPathClean}`);
+        }
+        throw err;
+      }
+      if (!body.overwrite) {
+        let destExists = false;
+        try {
+          await lstat(destFull);
+          destExists = true;
+        } catch (err) {
+          if (err?.code !== 'ENOENT') throw err;
+        }
+        if (destExists) {
+          throw new GbridgeError(409, 'gbridge/file_exists', `destination already exists: ${destRelClean}`);
+        }
       }
       await mkdir(dirname(destFull), { recursive: true });
       await rename(fullPath, destFull);
@@ -1557,11 +1603,21 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       return;
     }
     if (action === 'delete') {
-      if (!existsSync(fullPath)) {
-        sendJson(res, 200, { v: 1, action, path: relPathClean, deleted: false });
-        return;
+      let targetStat;
+      try {
+        targetStat = await lstat(fullPath);
+      } catch (err) {
+        if (err?.code === 'ENOENT') {
+          sendJson(res, 200, { v: 1, action, path: relPathClean, deleted: false });
+          return;
+        }
+        throw err;
       }
-      await rm(fullPath, { recursive: Boolean(body.recursive ?? true), force: false });
+      if (targetStat.isSymbolicLink()) {
+        await unlink(fullPath);
+      } else {
+        await rm(fullPath, { recursive: Boolean(body.recursive ?? true), force: false });
+      }
       SAFE_REALPATH_CACHE.clear();
       sendJson(res, 200, { v: 1, action, path: relPathClean, deleted: true });
       return;

@@ -161,7 +161,7 @@ class GrassBagFeatureSkeletonList extends StatelessWidget {
 ///
 /// Renders directly on the atmospheric silk canvas with ZERO enclosing outer
 /// card: a 70dp floating Liquid Glass superellipse icon badge with gentle
-/// radial theme glow and 0.5px 135° Fresnel specular rim, crisp 18pt title +
+/// radial theme glow and calm Fresnel rim, crisp 18pt title +
 /// concise 13.5pt subtitle (260pt max-width), and restrained floating Liquid
 /// Glass capsule actions.
 class GrassBagFeatureEmptyCard extends StatelessWidget {
@@ -350,7 +350,7 @@ class _FloatingLiquidGlassHeroBadge extends StatelessWidget {
               ),
             ),
           ),
-          // Pure exterior-clipped Liquid Glass floating badge with silky 135° sheen
+          // Pure exterior-clipped Liquid Glass floating badge on a uniform clear base
           SizedBox(
             width: size,
             height: size,
@@ -361,31 +361,8 @@ class _FloatingLiquidGlassHeroBadge extends StatelessWidget {
               isDark: isDark,
               highContrast: highContrast,
               elevated: true,
-              child: DecoratedBox(
-                decoration: ShapeDecoration(
-                  gradient: LinearGradient(
-                    begin: const Alignment(-0.85, -0.95),
-                    end: const Alignment(0.85, 0.95),
-                    colors: isDark
-                        ? [
-                            Colors.white.withValues(alpha: 0.18),
-                            Colors.white.withValues(alpha: 0.04),
-                            accent.withValues(alpha: 0.09),
-                          ]
-                        : [
-                            Colors.white.withValues(alpha: 0.94),
-                            Colors.white.withValues(alpha: 0.58),
-                            auraColor.withValues(alpha: 0.15),
-                          ],
-                    stops: const [0.0, 0.44, 1.0],
-                  ),
-                  shape: RoundedSuperellipseBorder(
-                    borderRadius: BorderRadius.circular(radius),
-                  ),
-                ),
-                child: Center(
-                  child: Icon(icon, size: 30, color: glyphColor),
-                ),
+              child: Center(
+                child: Icon(icon, size: 30, color: glyphColor),
               ),
             ),
           ),
@@ -395,8 +372,8 @@ class _FloatingLiquidGlassHeroBadge extends StatelessWidget {
   }
 }
 
-/// Crisp floating secondary Liquid Glass capsule button with 0.5px 135°
-/// Fresnel specular rim and zero dirty drop shadows.
+/// Crisp floating secondary Liquid Glass capsule button with a calm Fresnel rim
+/// and zero dirty drop shadows.
 class _FloatingGlassActionPill extends StatelessWidget {
   const _FloatingGlassActionPill({
     required this.label,
@@ -495,28 +472,13 @@ class _FloatingFresnelSquircleSurface extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final surface = GrassBagFresnelGlassSurface(
+    return GrassBagFresnelGlassSurface(
       borderRadius: borderRadius,
       elevated: elevated,
-      paintTopSheen: true,
+      paintTopSheen: false,
       tintColor: fillColor,
       clipBehavior: Clip.antiAlias,
       child: child,
-    );
-    if (highContrast) return surface;
-    final isSolidTier =
-        resolveAmbientGlassTier(context) == GrassBagGlassTier.solid;
-    if (!isSolidTier) return surface;
-    return CustomPaint(
-      foregroundPainter: GrassBagFresnelRimPainter(
-        isDark: isDark,
-        borderRadius: borderRadius,
-        accent: accent,
-        tinted: true,
-        paintTopSheen: true,
-        strokeWidth: 0.55,
-      ),
-      child: surface,
     );
   }
 }
@@ -538,28 +500,13 @@ class _FloatingFresnelPillSurface extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final surface = GrassBagFresnelGlassSurface(
+    return GrassBagFresnelGlassSurface(
       isPill: true,
       elevated: false,
-      paintTopSheen: true,
+      paintTopSheen: false,
       tintColor: fillColor,
       clipBehavior: Clip.antiAlias,
       child: child,
-    );
-    if (highContrast) return surface;
-    final isSolidTier =
-        resolveAmbientGlassTier(context) == GrassBagGlassTier.solid;
-    if (!isSolidTier) return surface;
-    return CustomPaint(
-      foregroundPainter: GrassBagFresnelRimPainter(
-        isDark: isDark,
-        isPill: true,
-        accent: accent,
-        tinted: true,
-        paintTopSheen: true,
-        strokeWidth: 0.55,
-      ),
-      child: surface,
     );
   }
 }

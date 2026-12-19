@@ -147,9 +147,11 @@ public final class IosRuntimeController {
   private var backgroundKeepAliveBox: BackgroundTaskBox?
   private var backgroundKeepAliveTimer: DispatchWorkItem?
   private static let backgroundGraceWindowSeconds: TimeInterval = 20.0
+  private static let backupMaxEntryCount = 8192
   private static let backupMaxSingleFileBytes = 16 * 1024 * 1024
   private static let backupMaxTotalUncompressedBytes = 64 * 1024 * 1024
   private static let backupMaxEncryptedArchiveBytes = 96 * 1024 * 1024
+  private static let allowedPersistedSlots: Set<String> = ["slot-a", "slot-b"]
 
   private var engineLogs: [String] = []
   private let maxLogLines = 320
@@ -431,16 +433,35 @@ public final class IosRuntimeController {
     workerQueue.asyncAfter(deadline: .now() + delaySeconds, execute: item)
   }
 
+  private static func sanitizePersistedSlot(_ raw: String?, fallback: String = "slot-a") -> String {
+    let safeFallback = allowedPersistedSlots.contains(fallback) ? fallback : "slot-a"
+    guard let candidate = raw, allowedPersistedSlots.contains(candidate) else {
+      return safeFallback
+    }
+    return candidate
+  }
+
+  private static func sanitizePersistedCustomMirrorUrl(_ raw: String?) -> String {
+    guard let raw = raw else { return "" }
+    switch IosRuntimeDownloadPolicy.validateAndNormalizeCustomMirrorUrl(raw) {
+    case let .success(normalized):
+      return normalized
+    case .failure:
+      return ""
+    }
+  }
+
   private func loadPersistedState() {
     guard let data = try? Data(contentsOf: stateJsonFile),
           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
       return
     }
-    activeSlot = (obj["activeSlot"] as? String) ?? "slot-a"
-    lkgSlot = (obj["lkgSlot"] as? String) ?? activeSlot
+    let sanitizedActiveSlot = Self.sanitizePersistedSlot(obj["activeSlot"] as? String, fallback: "slot-a")
+    activeSlot = sanitizedActiveSlot
+    lkgSlot = Self.sanitizePersistedSlot(obj["lkgSlot"] as? String, fallback: sanitizedActiveSlot)
     canRollback = (obj["canRollback"] as? Bool) ?? false
     dshPrevVersion = (obj["dshPrevVersion"] as? String) ?? ""
-    customMirrorUrl = (obj["customMirrorUrl"] as? String) ?? ""
+    customMirrorUrl = Self.sanitizePersistedCustomMirrorUrl(obj["customMirrorUrl"] as? String)
     useSystemProxy = (obj["useSystemProxy"] as? Bool) ?? false
     if let savedToken = obj["bridgeToken"] as? String, savedToken.count >= 24 {
       bridgeToken = savedToken
@@ -2898,6 +2919,174 @@ public final class IosRuntimeController {
     }
   }
 
+  private enum BackupRestoreValidationError: LocalizedError {
+    case tooManyEntries(count: Int, maxCount: Int)
+    case invalidEntryPath(String)
+    case duplicateNormalizedPath(String)
+    case invalidBase64(String)
+    case singleFileTooLarge(path: String, maxMB: Int)
+    case totalSizeTooLarge(maxMB: Int)
+    case symlinkNotAllowed(String)
+    case pathEscapesHome(String)
+
+    var errorDescription: String? {
+      switch self {
+      case let .tooManyEntries(count, maxCount):
+        return "备份包含 \(count) 个条目，超过上限 \(maxCount)"
+      case let .invalidEntryPath(path):
+        return "备份包含非法路径条目：\(path)"
+      case let .duplicateNormalizedPath(path):
+        return "备份包含重复的规范化路径条目：\(path)"
+      case let .invalidBase64(path):
+        return "备份条目内容编码无效：\(path)"
+      case let .singleFileTooLarge(path, maxMB):
+        return "备份条目 \(path) 超过单文件 \(maxMB) MB 上限"
+      case let .totalSizeTooLarge(maxMB):
+        return "备份解压总大小超过 \(maxMB) MB 上限"
+      case let .symlinkNotAllowed(path):
+        return "备份恢复目标路径包含符号链接，已拒绝：\(path)"
+      case let .pathEscapesHome(path):
+        return "备份恢复目标路径越界，已拒绝：\(path)"
+      }
+    }
+  }
+
+  private struct ValidatedBackupRestoreEntry {
+    let cleanRel: String
+    let data: Data
+  }
+
+  private static func normalizeBackupEntryRelativePath(_ raw: String) -> String? {
+    if raw.isEmpty || raw.hasPrefix("/") || raw.hasSuffix("/") || raw.contains("\\") || raw.contains("\0") {
+      return nil
+    }
+    let rawParts = raw.split(separator: "/", omittingEmptySubsequences: false)
+    if rawParts.isEmpty {
+      return nil
+    }
+    var cleanParts: [String] = []
+    for part in rawParts {
+      if part.isEmpty || part == ".." {
+        return nil
+      }
+      if part == "." {
+        continue
+      }
+      cleanParts.append(String(part))
+    }
+    if cleanParts.isEmpty {
+      return nil
+    }
+    return cleanParts.joined(separator: "/")
+  }
+
+  private static func validateBackupRestoreEntries(
+    _ files: [String: String],
+    maxEntryCount: Int = backupMaxEntryCount,
+    maxSingleFileBytes: Int = backupMaxSingleFileBytes,
+    maxTotalUncompressedBytes: Int = backupMaxTotalUncompressedBytes
+  ) throws -> [ValidatedBackupRestoreEntry] {
+    guard files.count <= maxEntryCount else {
+      throw BackupRestoreValidationError.tooManyEntries(count: files.count, maxCount: maxEntryCount)
+    }
+    let maxBase64Chars = ((maxSingleFileBytes + 2) / 3) * 4
+    let singleLimitMB = max(1, maxSingleFileBytes / (1024 * 1024))
+    let totalLimitMB = max(1, maxTotalUncompressedBytes / (1024 * 1024))
+    var totalUncompressedBytes = 0
+    var seenCleanPaths = Set<String>()
+    var validated: [ValidatedBackupRestoreEntry] = []
+    validated.reserveCapacity(files.count)
+
+    for rel in files.keys.sorted() {
+      guard let b64 = files[rel] else { continue }
+      guard let cleanRel = normalizeBackupEntryRelativePath(rel) else {
+        throw BackupRestoreValidationError.invalidEntryPath(rel)
+      }
+      guard seenCleanPaths.insert(cleanRel).inserted else {
+        throw BackupRestoreValidationError.duplicateNormalizedPath(cleanRel)
+      }
+      if b64.utf8.count > maxBase64Chars {
+        throw BackupRestoreValidationError.singleFileTooLarge(path: cleanRel, maxMB: singleLimitMB)
+      }
+      guard let fileBytes = Data(base64Encoded: b64) else {
+        throw BackupRestoreValidationError.invalidBase64(cleanRel)
+      }
+      guard fileBytes.count <= maxSingleFileBytes else {
+        throw BackupRestoreValidationError.singleFileTooLarge(path: cleanRel, maxMB: singleLimitMB)
+      }
+      let (nextTotal, overflow) = totalUncompressedBytes.addingReportingOverflow(fileBytes.count)
+      guard !overflow, nextTotal <= maxTotalUncompressedBytes else {
+        throw BackupRestoreValidationError.totalSizeTooLarge(maxMB: totalLimitMB)
+      }
+      totalUncompressedBytes = nextTotal
+      validated.append(ValidatedBackupRestoreEntry(cleanRel: cleanRel, data: fileBytes))
+    }
+
+    var dirPrefixes = Set<String>()
+    for entry in validated {
+      let parts = entry.cleanRel.split(separator: "/")
+      if parts.count > 1 {
+        var prefix = String(parts[0])
+        dirPrefixes.insert(prefix)
+        for idx in 1..<(parts.count - 1) {
+          prefix += "/\(parts[idx])"
+          dirPrefixes.insert(prefix)
+        }
+      }
+    }
+    for entry in validated {
+      if dirPrefixes.contains(entry.cleanRel) {
+        throw BackupRestoreValidationError.invalidEntryPath(entry.cleanRel)
+      }
+    }
+    return validated
+  }
+
+  private static func validateBackupRestoreTargetPath(
+    cleanRel: String,
+    canonicalHomeURL: URL
+  ) throws -> (target: URL, parent: URL) {
+    let canonicalHomeDir = canonicalHomeURL.path
+    let components = cleanRel.split(separator: "/").map(String.init)
+    var cursor = canonicalHomeURL
+    for (idx, comp) in components.enumerated() {
+      cursor = cursor.appendingPathComponent(comp, isDirectory: idx < components.count - 1)
+      var st = stat()
+      if lstat(cursor.path, &st) == 0 {
+        let mode = st.st_mode & S_IFMT
+        if mode == S_IFLNK {
+          throw BackupRestoreValidationError.symlinkNotAllowed(cleanRel)
+        }
+        if idx < components.count - 1 {
+          if mode != S_IFDIR {
+            throw BackupRestoreValidationError.invalidEntryPath(cleanRel)
+          }
+        } else if mode == S_IFDIR {
+          throw BackupRestoreValidationError.invalidEntryPath(cleanRel)
+        }
+      }
+    }
+
+    let target = canonicalHomeURL.appendingPathComponent(cleanRel).standardizedFileURL
+    let parent = target.deletingLastPathComponent()
+    let preParentCanon = parent.resolvingSymlinksInPath().standardizedFileURL.path
+    guard stripPathPrefix(preParentCanon, prefixDir: canonicalHomeDir) != nil else {
+      throw BackupRestoreValidationError.pathEscapesHome(cleanRel)
+    }
+    let targetCanon = target.resolvingSymlinksInPath().standardizedFileURL.path
+    guard let relAfterResolve = stripPathPrefix(targetCanon, prefixDir: canonicalHomeDir),
+          !relAfterResolve.isEmpty else {
+      throw BackupRestoreValidationError.pathEscapesHome(cleanRel)
+    }
+    return (target, parent)
+  }
+
+  private static func makeEncryptedBackupFilename(now: Date = Date(), randomSuffix: String? = nil) -> String {
+    let stampMs = Int64((now.timeIntervalSince1970 * 1000.0).rounded())
+    let suffix = randomSuffix ?? randomHexToken(byteCount: 4)
+    return "GrassBag-iOS-Backup-\(stampMs)-\(suffix).gbag.enc"
+  }
+
   private static func readBoundedRegularFileData(at url: URL, maxBytes: Int, rejectSymlink: Bool = true) -> Data? {
     guard maxBytes >= 0 else { return nil }
     if rejectSymlink {
@@ -3006,22 +3195,41 @@ public final class IosRuntimeController {
       let canonicalHomeDir = homeDir.resolvingSymlinksInPath().standardizedFileURL.path
       if let enumerator = fm.enumerator(
         at: homeDir,
-        includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .isDirectoryKey, .fileSizeKey]
       ) {
         for case let fileURL as URL in enumerator {
+          if count >= Self.backupMaxEntryCount {
+            break
+          }
           autoreleasepool {
-            guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
-                  vals.isSymbolicLink == false,
-                  vals.isRegularFile == true else {
+            var lst = stat()
+            if lstat(fileURL.path, &lst) == 0 && (lst.st_mode & S_IFMT) == S_IFLNK {
+              enumerator.skipDescendants()
+              return
+            }
+            guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .isDirectoryKey, .fileSizeKey]) else {
+              return
+            }
+            if vals.isSymbolicLink == true {
+              enumerator.skipDescendants()
               return
             }
 
             let fileCanonPath = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
             guard let rel = Self.stripPathPrefix(fileCanonPath, prefixDir: canonicalHomeDir),
                   !rel.isEmpty else {
+              if vals.isDirectory == true {
+                enumerator.skipDescendants()
+              }
               return
             }
             if rel == ".cache" || rel.hasPrefix(".cache/") || rel == "node_modules" || rel.hasPrefix("node_modules/") || rel.contains("/node_modules/") {
+              if vals.isDirectory == true {
+                enumerator.skipDescendants()
+              }
+              return
+            }
+            guard vals.isRegularFile == true else {
               return
             }
 
@@ -3064,8 +3272,7 @@ public final class IosRuntimeController {
       ]
       let plain = try JSONSerialization.data(withJSONObject: payload)
       let encrypted = try IosTarGzExtractor.encryptBackupBundle(plainJsonData: plain, passphrase: passphrase)
-      let stamp = Int(Date().timeIntervalSince1970)
-      let outFile = backupsDir.appendingPathComponent("GrassBag-iOS-Backup-\(stamp).gbag.enc")
+      let outFile = backupsDir.appendingPathComponent(Self.makeEncryptedBackupFilename())
       try encrypted.write(to: outFile, options: .atomic)
       return [
         "ok": true,
@@ -3080,15 +3287,31 @@ public final class IosRuntimeController {
   }
 
   public func listEncryptedBackups() -> [String: Any] {
-    let urls = (try? fm.contentsOfDirectory(at: backupsDir, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey])) ?? []
+    let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
+    let urls = (try? fm.contentsOfDirectory(at: backupsDir, includingPropertiesForKeys: keys)) ?? []
+    let canonicalBackupsDir = backupsDir.resolvingSymlinksInPath().standardizedFileURL.path
     var items: [[String: Any]] = []
     for u in urls where u.pathExtension == "enc" {
-      let vals = try? u.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+      var lst = stat()
+      guard lstat(u.path, &lst) == 0,
+            (lst.st_mode & S_IFMT) == S_IFREG else {
+        continue
+      }
+      guard let vals = try? u.resourceValues(forKeys: Set(keys)),
+            vals.isSymbolicLink == false,
+            vals.isRegularFile == true else {
+        continue
+      }
+      let canonicalPath = u.resolvingSymlinksInPath().standardizedFileURL.path
+      guard let rel = Self.stripPathPrefix(canonicalPath, prefixDir: canonicalBackupsDir),
+            !rel.isEmpty else {
+        continue
+      }
       items.append([
         "path": u.path,
         "filename": u.lastPathComponent,
-        "bytes": vals?.fileSize ?? 0,
-        "modifiedMs": Int64((vals?.contentModificationDate ?? Date()).timeIntervalSince1970 * 1000),
+        "bytes": vals.fileSize ?? Int(lst.st_size),
+        "modifiedMs": Int64((vals.contentModificationDate ?? Date()).timeIntervalSince1970 * 1000),
       ])
     }
     items.sort { (($0["modifiedMs"] as? Int64) ?? 0) > (($1["modifiedMs"] as? Int64) ?? 0) }
@@ -3119,6 +3342,19 @@ public final class IosRuntimeController {
     workerQueue.async {
       self.engineLifecycleLock.lock()
       defer { self.engineLifecycleLock.unlock() }
+      var engineStoppedForRestore = false
+      var wroteAnyFile = false
+      let restoreEngineAndCacheIfNeeded = {
+        if wroteAnyFile {
+          self.invalidateHomeSizeCache()
+          wroteAnyFile = false
+        }
+        if engineStoppedForRestore {
+          engineStoppedForRestore = false
+          _ = self.startEngineSync()
+        }
+      }
+      defer { restoreEngineAndCacheIfNeeded() }
       do {
         let data = try self.readValidatedBackupArchiveData(atPath: path)
         let plain = try IosTarGzExtractor.decryptBackupBundle(encryptedData: data, passphrase: passphrase)
@@ -3127,59 +3363,59 @@ public final class IosRuntimeController {
           completion(["ok": false, "error": "备份内容无效"])
           return
         }
+
+        // Pre-validate all backup entries and target paths BEFORE stopping the running engine.
+        let validatedEntries = try Self.validateBackupRestoreEntries(files)
+        let canonicalHomeURL = self.homeDir.resolvingSymlinksInPath().standardizedFileURL
+        let canonicalHomeDir = canonicalHomeURL.path
+        var plannedWrites: [(entry: ValidatedBackupRestoreEntry, target: URL, parent: URL)] = []
+        plannedWrites.reserveCapacity(validatedEntries.count)
+        for entry in validatedEntries {
+          let resolved = try Self.validateBackupRestoreTargetPath(
+            cleanRel: entry.cleanRel,
+            canonicalHomeURL: canonicalHomeURL
+          )
+          plannedWrites.append((entry: entry, target: resolved.target, parent: resolved.parent))
+        }
+
         self.stateLock.lock()
         let wasRunning = self.engineRunning
         self.stateLock.unlock()
-        if wasRunning { _ = self.stopEngineSync() }
-
-        let canonicalHomeURL = self.homeDir.resolvingSymlinksInPath().standardizedFileURL
-        let canonicalHomeDir = canonicalHomeURL.path
-        let homePrefix = canonicalHomeDir.hasSuffix("/") ? canonicalHomeDir : (canonicalHomeDir + "/")
-        func isWithinHome(_ candidatePath: String) -> Bool {
-          candidatePath == canonicalHomeDir || candidatePath.hasPrefix(homePrefix)
+        if wasRunning {
+          _ = self.stopEngineSync()
+          engineStoppedForRestore = true
         }
 
         var restored = 0
-        for (rel, b64) in files {
+        for item in plannedWrites {
           try autoreleasepool {
-            if rel.isEmpty || rel.hasPrefix("/") || rel.contains("\\") || rel.contains("\0") {
-              return
+            _ = try Self.validateBackupRestoreTargetPath(
+              cleanRel: item.entry.cleanRel,
+              canonicalHomeURL: canonicalHomeURL
+            )
+            try self.fm.createDirectory(at: item.parent, withIntermediateDirectories: true)
+            let postParentCanon = item.parent.resolvingSymlinksInPath().standardizedFileURL.path
+            guard Self.stripPathPrefix(postParentCanon, prefixDir: canonicalHomeDir) != nil else {
+              throw BackupRestoreValidationError.pathEscapesHome(item.entry.cleanRel)
             }
-            let parts = rel.split(separator: "/", omittingEmptySubsequences: true)
-            if parts.isEmpty || parts.contains("..") {
-              return
-            }
-            let cleanParts = parts.filter { $0 != "." }.map(String.init)
-            if cleanParts.isEmpty { return }
-            let cleanRel = cleanParts.joined(separator: "/")
-
-            guard let fileBytes = Data(base64Encoded: b64) else { return }
-            let target = canonicalHomeURL.appendingPathComponent(cleanRel).standardizedFileURL
-            let parent = target.deletingLastPathComponent()
-            let preParentCanon = parent.resolvingSymlinksInPath().standardizedFileURL.path
-            guard isWithinHome(preParentCanon) else { return }
-
-            try self.fm.createDirectory(at: parent, withIntermediateDirectories: true)
-            let postParentCanon = parent.resolvingSymlinksInPath().standardizedFileURL.path
-            guard isWithinHome(postParentCanon) else { return }
-
             var st = stat()
-            if lstat(target.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK {
-              return
+            if lstat(item.target.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK {
+              throw BackupRestoreValidationError.symlinkNotAllowed(item.entry.cleanRel)
             }
-            let targetCanon = target.resolvingSymlinksInPath().standardizedFileURL.path
-            guard isWithinHome(targetCanon) else { return }
-
-            try fileBytes.write(to: target, options: .atomic)
+            let targetCanon = item.target.resolvingSymlinksInPath().standardizedFileURL.path
+            guard let relAfterResolve = Self.stripPathPrefix(targetCanon, prefixDir: canonicalHomeDir),
+                  !relAfterResolve.isEmpty else {
+              throw BackupRestoreValidationError.pathEscapesHome(item.entry.cleanRel)
+            }
+            try item.entry.data.write(to: item.target, options: .atomic)
+            wroteAnyFile = true
             restored += 1
           }
         }
-        self.invalidateHomeSizeCache()
-        if wasRunning {
-          _ = self.startEngineSync()
-        }
+        restoreEngineAndCacheIfNeeded()
         completion(["ok": true, "restoredFiles": restored])
       } catch {
+        restoreEngineAndCacheIfNeeded()
         completion(["ok": false, "error": "恢复失败：\(error.localizedDescription)"])
       }
     }

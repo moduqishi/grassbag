@@ -737,23 +737,60 @@ void main() {
           final connBox = tester.widget<Container>(find.byKey(const ValueKey('stepper-connector-0')));
           final connSize = tester.getSize(find.byKey(const ValueKey('stepper-connector-0')));
 
-          final doneBorder = doneDec.border! as Border;
-          final activeBorder = activeDec.border! as Border;
-          final pendingBorder = pendingDec.border! as Border;
+          final doneRim = tester.widget<CustomPaint>(
+            find.byKey(const ValueKey('stepper-node-rim-0')),
+          );
+          final activeRim = tester.widget<CustomPaint>(
+            find.byKey(const ValueKey('stepper-node-rim-1')),
+          );
+          final pendingRim = tester.widget<CustomPaint>(
+            find.byKey(const ValueKey('stepper-node-rim-2')),
+          );
+          final connRim = tester.widget<CustomPaint>(
+            find.byKey(const ValueKey('stepper-connector-rim-0')),
+          );
 
           doneAlphas[tier.name] = doneDec.color!.a;
-          activeBorderWidths[tier.name] = activeBorder.top.width;
           trackHeights[tier.name] = connSize.height;
           trackAlphas[tier.name] = (connBox.color ?? Colors.transparent).a;
 
           if (tier == GrassBagGlassTier.solid) {
+            expect(doneRim.foregroundPainter, isNull);
+            expect(activeRim.foregroundPainter, isNull);
+            expect(pendingRim.foregroundPainter, isNull);
+            expect(connRim.foregroundPainter, isNull);
+
+            final doneBorder = doneDec.border! as Border;
+            final activeBorder = activeDec.border! as Border;
+            final pendingBorder = pendingDec.border! as Border;
+            activeBorderWidths[tier.name] = activeBorder.top.width;
+
             expect(doneBorder.top.width, greaterThanOrEqualTo(0.8));
             expect(activeBorder.top.width, greaterThanOrEqualTo(1.0));
             expect(pendingBorder.top.width, greaterThanOrEqualTo(0.75));
           } else {
-            expect(doneBorder.top.width, closeTo(0.5, 0.01));
-            expect(activeBorder.top.width, closeTo(0.5, 0.01));
-            expect(pendingBorder.top.width, closeTo(0.5, 0.01));
+            expect(doneDec.border, isNull);
+            expect(activeDec.border, isNull);
+            expect(pendingDec.border, isNull);
+            expect(doneRim.foregroundPainter, isA<GrassBagFresnelRimPainter>());
+            expect(activeRim.foregroundPainter, isA<GrassBagFresnelRimPainter>());
+            expect(pendingRim.foregroundPainter, isA<GrassBagFresnelRimPainter>());
+            expect(connRim.foregroundPainter, isA<GrassBagFresnelRimPainter>());
+
+            final doneFp = doneRim.foregroundPainter! as GrassBagFresnelRimPainter;
+            final activeFp = activeRim.foregroundPainter! as GrassBagFresnelRimPainter;
+            final pendingFp = pendingRim.foregroundPainter! as GrassBagFresnelRimPainter;
+            final connFp = connRim.foregroundPainter! as GrassBagFresnelRimPainter;
+
+            expect(doneFp.isCircle, isTrue);
+            expect(activeFp.isCircle, isTrue);
+            expect(pendingFp.isCircle, isTrue);
+            expect(connFp.isPill, isTrue);
+            expect(doneFp.frosted, equals(tier == GrassBagGlassTier.frosted));
+            expect(activeFp.frosted, equals(tier == GrassBagGlassTier.frosted));
+            expect(pendingFp.frosted, equals(tier == GrassBagGlassTier.frosted));
+
+            activeBorderWidths[tier.name] = activeFp.strokeWidth ?? 0.65;
           }
         }
 
@@ -770,6 +807,22 @@ void main() {
         final hcPending = _animatedBoxDecOf(tester, find.byKey(const ValueKey('stepper-node-2')));
         final hcConnSize = tester.getSize(find.byKey(const ValueKey('stepper-connector-0')));
 
+        expect(
+          tester.widget<CustomPaint>(find.byKey(const ValueKey('stepper-node-rim-0'))).foregroundPainter,
+          isNull,
+        );
+        expect(
+          tester.widget<CustomPaint>(find.byKey(const ValueKey('stepper-node-rim-1'))).foregroundPainter,
+          isNull,
+        );
+        expect(
+          tester.widget<CustomPaint>(find.byKey(const ValueKey('stepper-node-rim-2'))).foregroundPainter,
+          isNull,
+        );
+        expect(
+          tester.widget<CustomPaint>(find.byKey(const ValueKey('stepper-connector-rim-0'))).foregroundPainter,
+          isNull,
+        );
         expect((hcDone.border! as Border).top.width, greaterThanOrEqualTo(1.1));
         expect((hcActive.border! as Border).top.width, greaterThanOrEqualTo(1.3));
         expect((hcPending.border! as Border).top.width, greaterThanOrEqualTo(1.0));

@@ -71,6 +71,7 @@ class GrassBagThreeStageStepper extends StatelessWidget {
     final isSolid = ambientTier == GrassBagGlassTier.solid;
     final isLiquid = ambientTier == GrassBagGlassTier.liquid;
     final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+    final useSolidRim = isSolid || highContrast;
     final reduceMotion = GrassBagMotion.reduceMotion(context);
     final animDuration = GrassBagMotion.duration(
       context,
@@ -191,44 +192,78 @@ class GrassBagThreeStageStepper extends StatelessWidget {
         );
       }
 
-      return AnimatedContainer(
-        key: ValueKey('stepper-node-$idx'),
-        duration: animDuration,
-        curve: Curves.easeOutCubic,
-        width: nodeSize,
-        height: nodeSize,
-        decoration: BoxDecoration(
-          color: bg,
-          shape: BoxShape.circle,
-          border: Border.all(color: borderColor, width: borderWidth),
+      return CustomPaint(
+        key: ValueKey('stepper-node-rim-$idx'),
+        foregroundPainter: useSolidRim
+            ? null
+            : GrassBagFresnelRimPainter(
+                isDark: t.isDark,
+                isCircle: true,
+                tinted: isDone || isActive,
+                accent: isDone ? t.ok : (isActive ? t.primary : null),
+                frosted: !isLiquid,
+                paintTopSheen: false,
+                strokeWidth: isActive
+                    ? (isLiquid ? 0.9 : 1.0)
+                    : (isLiquid ? 0.7 : 0.8),
+              ),
+        child: AnimatedContainer(
+          key: ValueKey('stepper-node-$idx'),
+          duration: animDuration,
+          curve: Curves.easeOutCubic,
+          width: nodeSize,
+          height: nodeSize,
+          decoration: BoxDecoration(
+            color: bg,
+            shape: BoxShape.circle,
+            border: useSolidRim
+                ? Border.all(color: borderColor, width: borderWidth)
+                : null,
+          ),
+          alignment: Alignment.center,
+          child: inner,
         ),
-        alignment: Alignment.center,
-        child: inner,
       );
     }
 
     Widget buildConnector(int leftIdx) {
       final isCompletedSeg = completedAll || leftIdx < clampedActive;
+      final completedColor = useSolidRim
+          ? t.ok
+          : t.ok.withValues(alpha: isLiquid ? 0.88 : 0.94);
       return Expanded(
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 6),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(999),
-            child: Container(
-              key: ValueKey('stepper-connector-$leftIdx'),
-              height: trackHeight,
-              color: trackColor,
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: AnimatedFractionallySizedBox(
-                  duration: animDuration,
-                  curve: Curves.easeOutCubic,
-                  widthFactor: isCompletedSeg ? 1.0 : 0.0,
-                  heightFactor: 1.0,
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(999),
-                      color: t.ok,
+          child: CustomPaint(
+            key: ValueKey('stepper-connector-rim-$leftIdx'),
+            foregroundPainter: useSolidRim
+                ? null
+                : GrassBagFresnelRimPainter(
+                    isDark: t.isDark,
+                    isPill: true,
+                    innerWell: true,
+                    frosted: !isLiquid,
+                    paintTopSheen: false,
+                    strokeWidth: 0.45,
+                  ),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(999),
+              child: Container(
+                key: ValueKey('stepper-connector-$leftIdx'),
+                height: trackHeight,
+                color: trackColor,
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: AnimatedFractionallySizedBox(
+                    duration: animDuration,
+                    curve: Curves.easeOutCubic,
+                    widthFactor: isCompletedSeg ? 1.0 : 0.0,
+                    heightFactor: 1.0,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(999),
+                        color: completedColor,
+                      ),
                     ),
                   ),
                 ),

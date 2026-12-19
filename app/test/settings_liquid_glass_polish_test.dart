@@ -478,12 +478,26 @@ void main() {
             isNull,
             reason: 'Selected theme swatch must remove colored diffused BoxShadow ($modeName)',
           );
-          final border = dotDeco.border;
-          expect(border, isA<Border>());
           expect(
-            (border! as Border).top.width,
-            greaterThan(1.0),
-            reason: 'Selected theme swatch should use a crisp fitted ring ($modeName)',
+            dotDeco.border,
+            isNull,
+            reason: 'Selected theme swatch in frosted tier drops hard Border.all in favor of FresnelRim ($modeName)',
+          );
+          final swatchRim = find
+              .ancestor(of: chkFinder, matching: find.byType(CustomPaint))
+              .evaluate()
+              .map((e) => e.widget as CustomPaint)
+              .firstWhere((cp) => cp.foregroundPainter is GrassBagFresnelRimPainter);
+          final rimPainter = swatchRim.foregroundPainter! as GrassBagFresnelRimPainter;
+          expect(
+            rimPainter.isCircle,
+            isTrue,
+            reason: 'Selected theme swatch must use GrassBagFresnelRimPainter(isCircle: true) ($modeName)',
+          );
+          expect(
+            rimPainter.frosted,
+            isTrue,
+            reason: 'Frosted tier theme swatch FresnelRim must match frosted state ($modeName)',
           );
         }
 

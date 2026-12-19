@@ -1208,11 +1208,60 @@ class _SettingsNavList extends ConsumerWidget {
             }
 
             final hostTitle = curHost.isLocal ? '本机' : curHost.name;
+            final heroTier = resolveAmbientGlassTier(context);
+            final heroSolid = heroTier == GrassBagGlassTier.solid;
+            final heroLiquid = heroTier == GrassBagGlassTier.liquid;
+            final heroFrosted = heroTier == GrassBagGlassTier.frosted;
+            final heroHighContrast =
+                MediaQuery.maybeHighContrastOf(context) ?? false;
+            final heroUseSolidRim = heroSolid || heroHighContrast;
 
             if (isSplit) {
               final accountSelected = selected == SettingsSection.account;
-              final (selStart, selEnd) = _padSelectedAccentColors(t);
+              final (_, selEnd) = _padSelectedAccentColors(t);
+              final selectedBase = t.isDark ? selEnd : t.primary;
               const innerR = GrassBagPageTransitionsBuilder.kPadSidebarInnerRadius;
+              final Color cardFill = accountSelected
+                  ? (heroUseSolidRim
+                      ? selectedBase
+                      : selectedBase.withValues(
+                          alpha: heroLiquid ? 0.80 : 0.89,
+                        ))
+                  : (heroHighContrast
+                      ? (t.isDark
+                          ? Colors.white.withValues(alpha: 0.14)
+                          : Colors.white.withValues(alpha: 0.92))
+                      : (heroSolid
+                          ? (t.isDark
+                              ? Colors.white.withValues(alpha: 0.095)
+                              : Colors.white.withValues(alpha: 0.88))
+                          : (t.isDark
+                              ? Colors.white.withValues(
+                                  alpha: heroLiquid ? 0.052 : 0.082,
+                                )
+                              : Colors.white.withValues(
+                                  alpha: heroLiquid ? 0.56 : 0.72,
+                                ))));
+              final Color avatarFill = accountSelected
+                  ? Colors.white.withValues(
+                      alpha: heroUseSolidRim
+                          ? 0.24
+                          : (heroLiquid ? 0.19 : 0.23),
+                    )
+                  : (heroUseSolidRim
+                      ? selectedBase
+                      : selectedBase.withValues(
+                          alpha: heroLiquid ? 0.86 : 0.94,
+                        ));
+              final Color splitDotCutout = heroUseSolidRim
+                  ? (accountSelected ? selectedBase : t.cardSolid)
+                  : (accountSelected
+                      ? selectedBase.withValues(
+                          alpha: heroLiquid ? 0.48 : 0.64,
+                        )
+                      : t.cardSolid.withValues(
+                          alpha: heroLiquid ? 0.36 : 0.54,
+                        ));
               return Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -1225,134 +1274,177 @@ class _SettingsNavList extends ConsumerWidget {
                       borderRadius: innerR,
                       enablePointerGlow: false,
                       haptic: true,
-                      child: AnimatedContainer(
-                        key: accountSelected
-                            ? const ValueKey('settings-split-selected-rail')
-                            : null,
-                        duration: GrassBagMotion.duration(
-                          context,
-                          const Duration(milliseconds: 160),
-                        ),
-                        curve: Curves.easeOutCubic,
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
-                        decoration: ShapeDecoration(
-                          gradient: accountSelected
-                              ? LinearGradient(
-                                  begin: Alignment.topCenter,
-                                  end: Alignment.bottomCenter,
-                                  colors: [selStart, selEnd],
-                                )
+                      child: CustomPaint(
+                        key: const ValueKey('settings-split-account-rim'),
+                        foregroundPainter: heroUseSolidRim
+                            ? null
+                            : GrassBagFresnelRimPainter(
+                                isDark: t.isDark,
+                                borderRadius: innerR,
+                                tinted: accountSelected,
+                                accent: accountSelected ? t.primaryHi : null,
+                                frosted: heroFrosted,
+                                paintTopSheen: false,
+                                strokeWidth: accountSelected
+                                    ? (heroLiquid ? 0.85 : 0.95)
+                                    : (heroLiquid ? 0.62 : 0.72),
+                              ),
+                        child: AnimatedContainer(
+                          key: accountSelected
+                              ? const ValueKey('settings-split-selected-rail')
                               : null,
-                          color: accountSelected
-                              ? null
-                              : (t.isDark
-                                  ? Colors.white.withValues(alpha: 0.055)
-                                  : Colors.white.withValues(alpha: 0.68)),
-                          shape: RoundedSuperellipseBorder(
-                            borderRadius: BorderRadius.circular(innerR),
-                            side: BorderSide.none,
+                          duration: GrassBagMotion.duration(
+                            context,
+                            const Duration(milliseconds: 160),
                           ),
-                        ),
-                        child: Row(
-                          children: [
-                            SizedBox(
-                              key: const ValueKey('settings-hero-avatar-badge'),
-                              width: 44,
-                              height: 44,
-                              child: Stack(
-                                clipBehavior: Clip.none,
-                                children: [
-                                  Container(
-                                    width: 44,
-                                    height: 44,
-                                    decoration: BoxDecoration(
-                                      gradient: accountSelected
-                                          ? null
-                                          : LinearGradient(
-                                              begin: Alignment.topCenter,
-                                              end: Alignment.bottomCenter,
-                                              colors: [selStart, selEnd],
+                          curve: Curves.easeOutCubic,
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                          decoration: ShapeDecoration(
+                            color: cardFill,
+                            shape: RoundedSuperellipseBorder(
+                              borderRadius: BorderRadius.circular(innerR),
+                              side: (accountSelected && heroUseSolidRim)
+                                  ? BorderSide(
+                                      color: heroHighContrast
+                                          ? (t.isDark
+                                              ? Colors.white.withValues(alpha: 0.78)
+                                              : Colors.black.withValues(alpha: 0.34))
+                                          : Colors.white.withValues(
+                                              alpha: t.isDark ? 0.22 : 0.28,
                                             ),
-                                      color: accountSelected
-                                          ? Colors.white.withValues(alpha: 0.22)
-                                          : null,
-                                      shape: BoxShape.circle,
-                                    ),
-                                    alignment: Alignment.center,
-                                    child: Text(
-                                      kernel.accountBadgeLabel,
-                                      style: const TextStyle(
-                                        fontSize: 15,
-                                        fontWeight: FontWeight.w700,
-                                        letterSpacing: -0.25,
-                                        color: Colors.white,
-                                      ),
-                                    ),
-                                  ),
-                                  Positioned(
-                                    right: 0,
-                                    bottom: 0,
-                                    child: Container(
-                                      key: const ValueKey('settings-hero-online-dot'),
-                                      width: 11.5,
-                                      height: 11.5,
-                                      decoration: BoxDecoration(
-                                        color: heroStatusColor,
-                                        shape: BoxShape.circle,
-                                        border: Border.all(
-                                          color: accountSelected
-                                              ? selEnd
-                                              : (t.isDark
-                                                  ? const Color(0xFF162133)
-                                                  : Colors.white),
-                                          width: 1.8,
+                                      width: heroHighContrast ? 1.2 : 0.85,
+                                    )
+                                  : BorderSide.none,
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              SizedBox(
+                                key: const ValueKey('settings-hero-avatar-badge'),
+                                width: 44,
+                                height: 44,
+                                child: Stack(
+                                  clipBehavior: Clip.none,
+                                  children: [
+                                    CustomPaint(
+                                      key: const ValueKey('settings-split-avatar-rim'),
+                                      foregroundPainter: heroUseSolidRim
+                                          ? null
+                                          : GrassBagFresnelRimPainter(
+                                              isDark: t.isDark,
+                                              isCircle: true,
+                                              tinted: !accountSelected,
+                                              accent: accountSelected
+                                                  ? Colors.white
+                                                  : t.primaryHi,
+                                              frosted: heroFrosted,
+                                              paintTopSheen: false,
+                                              strokeWidth: heroLiquid ? 0.75 : 0.85,
+                                            ),
+                                      child: Container(
+                                        width: 44,
+                                        height: 44,
+                                        decoration: BoxDecoration(
+                                          color: avatarFill,
+                                          shape: BoxShape.circle,
+                                          border: heroUseSolidRim
+                                              ? Border.all(
+                                                  color: accountSelected
+                                                      ? Colors.white.withValues(alpha: 0.44)
+                                                      : (t.isDark
+                                                          ? Colors.white.withValues(alpha: 0.24)
+                                                          : Colors.black.withValues(alpha: 0.14)),
+                                                  width: heroHighContrast ? 1.15 : 0.8,
+                                                )
+                                              : null,
+                                        ),
+                                        alignment: Alignment.center,
+                                        child: Text(
+                                          kernel.accountBadgeLabel,
+                                          style: const TextStyle(
+                                            fontSize: 15,
+                                            fontWeight: FontWeight.w700,
+                                            letterSpacing: -0.25,
+                                            color: Colors.white,
+                                          ),
                                         ),
                                       ),
                                     ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Text(
-                                    kernel.accountSectionTitle,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 15.5,
-                                      fontWeight: FontWeight.w600,
-                                      letterSpacing: -0.25,
-                                      color: accountSelected ? Colors.white : t.text,
+                                    Positioned(
+                                      right: 0,
+                                      bottom: 0,
+                                      child: CustomPaint(
+                                        key: const ValueKey('settings-hero-online-dot-rim'),
+                                        foregroundPainter: heroUseSolidRim
+                                            ? null
+                                            : GrassBagFresnelRimPainter(
+                                                isDark: t.isDark,
+                                                isCircle: true,
+                                                frosted: heroFrosted,
+                                                paintTopSheen: false,
+                                                strokeWidth: 0.55,
+                                              ),
+                                        child: Container(
+                                          key: const ValueKey('settings-hero-online-dot'),
+                                          width: 11.5,
+                                          height: 11.5,
+                                          decoration: BoxDecoration(
+                                            color: heroStatusColor,
+                                            shape: BoxShape.circle,
+                                            border: Border.all(
+                                              color: splitDotCutout,
+                                              width: heroUseSolidRim
+                                                  ? (heroHighContrast ? 2.0 : 1.8)
+                                                  : (heroLiquid ? 1.2 : 1.4),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
                                     ),
-                                  ),
-                                  const SizedBox(height: 2),
-                                  Text(
-                                    accountSummary,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      color: accountSelected
-                                          ? Colors.white.withValues(alpha: 0.86)
-                                          : t.text2,
-                                    ),
-                                  ),
-                                ],
+                                  ],
+                                ),
                               ),
-                            ),
-                            Icon(
-                              CupertinoIcons.chevron_right,
-                              size: 13,
-                              color: accountSelected
-                                  ? Colors.white.withValues(alpha: 0.82)
-                                  : t.text3.withValues(alpha: 0.65),
-                            ),
-                          ],
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      kernel.accountSectionTitle,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 15.5,
+                                        fontWeight: FontWeight.w600,
+                                        letterSpacing: -0.25,
+                                        color: accountSelected ? Colors.white : t.text,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      accountSummary,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: accountSelected
+                                            ? Colors.white.withValues(alpha: 0.86)
+                                            : t.text2,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              Icon(
+                                CupertinoIcons.chevron_right,
+                                size: 13,
+                                color: accountSelected
+                                    ? Colors.white.withValues(alpha: 0.82)
+                                    : t.text3.withValues(alpha: 0.65),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
@@ -1445,33 +1537,64 @@ class _SettingsNavList extends ConsumerWidget {
                             child: Stack(
                               clipBehavior: Clip.none,
                               children: [
-                                Container(
-                                  width: 46,
-                                  height: 46,
-                                  decoration: BoxDecoration(
-                                    color: t.primary.withValues(alpha: t.isDark ? 0.14 : 0.09),
-                                    shape: BoxShape.circle,
-                                    border: Border.all(
-                                      color: t.primary.withValues(alpha: t.isDark ? 0.28 : 0.18),
-                                      width: 0.5,
-                                    ),
-                                  ),
-                                  alignment: Alignment.center,
+                                CustomPaint(
+                                  key: const ValueKey('settings-hero-avatar-ring-rim'),
+                                  foregroundPainter: heroUseSolidRim
+                                      ? null
+                                      : GrassBagFresnelRimPainter(
+                                          isDark: t.isDark,
+                                          isCircle: true,
+                                          tinted: true,
+                                          accent: t.primary,
+                                          frosted: heroFrosted,
+                                          paintTopSheen: false,
+                                          strokeWidth: heroLiquid ? 0.85 : 0.95,
+                                        ),
                                   child: Container(
-                                    width: 38,
-                                    height: 38,
+                                    key: const ValueKey('settings-hero-avatar-ring'),
+                                    width: 46,
+                                    height: 46,
                                     decoration: BoxDecoration(
-                                      color: t.primary,
+                                      color: t.primary.withValues(
+                                        alpha: heroHighContrast
+                                            ? (t.isDark ? 0.24 : 0.16)
+                                            : (heroSolid
+                                                ? (t.isDark ? 0.19 : 0.13)
+                                                : (t.isDark
+                                                    ? (heroLiquid ? 0.12 : 0.16)
+                                                    : (heroLiquid ? 0.075 : 0.105))),
+                                      ),
                                       shape: BoxShape.circle,
+                                      border: heroUseSolidRim
+                                          ? Border.all(
+                                              color: heroHighContrast
+                                                  ? t.primary.withValues(
+                                                      alpha: t.isDark ? 0.72 : 0.56,
+                                                    )
+                                                  : t.primary.withValues(
+                                                      alpha: t.isDark ? 0.36 : 0.26,
+                                                    ),
+                                              width: heroHighContrast ? 1.2 : 0.85,
+                                            )
+                                          : null,
                                     ),
                                     alignment: Alignment.center,
-                                    child: Text(
-                                      kernel.accountBadgeLabel,
-                                      style: TextStyle(
-                                        fontSize: 14.5,
-                                        fontWeight: FontWeight.w700,
-                                        letterSpacing: -0.3,
-                                        color: t.onPrimary,
+                                    child: Container(
+                                      width: 38,
+                                      height: 38,
+                                      decoration: BoxDecoration(
+                                        color: t.primary,
+                                        shape: BoxShape.circle,
+                                      ),
+                                      alignment: Alignment.center,
+                                      child: Text(
+                                        kernel.accountBadgeLabel,
+                                        style: TextStyle(
+                                          fontSize: 14.5,
+                                          fontWeight: FontWeight.w700,
+                                          letterSpacing: -0.3,
+                                          color: t.onPrimary,
+                                        ),
                                       ),
                                     ),
                                   ),
@@ -1479,16 +1602,34 @@ class _SettingsNavList extends ConsumerWidget {
                                 Positioned(
                                   right: -1,
                                   bottom: -1,
-                                  child: Container(
-                                    key: const ValueKey('settings-hero-online-dot'),
-                                    width: 13,
-                                    height: 13,
-                                    decoration: BoxDecoration(
-                                      color: heroStatusColor,
-                                      shape: BoxShape.circle,
-                                      border: Border.all(
-                                        color: t.cardSolid,
-                                        width: 2.0,
+                                  child: CustomPaint(
+                                    key: const ValueKey('settings-hero-online-dot-rim'),
+                                    foregroundPainter: heroUseSolidRim
+                                        ? null
+                                        : GrassBagFresnelRimPainter(
+                                            isDark: t.isDark,
+                                            isCircle: true,
+                                            frosted: heroFrosted,
+                                            paintTopSheen: false,
+                                            strokeWidth: 0.6,
+                                          ),
+                                    child: Container(
+                                      key: const ValueKey('settings-hero-online-dot'),
+                                      width: 13,
+                                      height: 13,
+                                      decoration: BoxDecoration(
+                                        color: heroStatusColor,
+                                        shape: BoxShape.circle,
+                                        border: Border.all(
+                                          color: heroUseSolidRim
+                                              ? t.cardSolid
+                                              : t.cardSolid.withValues(
+                                                  alpha: heroLiquid ? 0.34 : 0.52,
+                                                ),
+                                          width: heroUseSolidRim
+                                              ? (heroHighContrast ? 2.0 : 1.8)
+                                              : (heroLiquid ? 1.25 : 1.45),
+                                        ),
                                       ),
                                     ),
                                   ),
@@ -2608,6 +2749,13 @@ class _SettingsDetailBody extends ConsumerWidget {
                               acc,
                               t.isDark ? Brightness.dark : Brightness.light,
                             );
+                            final swatchTier = resolveAmbientGlassTier(context);
+                            final swatchSolid = swatchTier == GrassBagGlassTier.solid;
+                            final swatchFrosted = swatchTier == GrassBagGlassTier.frosted;
+                            final swatchLiquid = swatchTier == GrassBagGlassTier.liquid;
+                            final swatchHighContrast =
+                                MediaQuery.maybeHighContrastOf(context) ?? false;
+                            final swatchUseSolidRim = swatchSolid || swatchHighContrast;
                             return Expanded(
                               child: GrassBagSpringTap(
                                 onTap: () => ctrl.setAccent(acc),
@@ -2643,28 +2791,56 @@ class _SettingsDetailBody extends ConsumerWidget {
                                     child: Row(
                                       mainAxisAlignment: MainAxisAlignment.center,
                                       children: [
-                                        AnimatedContainer(
-                                          duration: GrassBagMotion.duration(
-                                            context,
-                                            const Duration(milliseconds: 200),
-                                          ),
-                                          curve: Curves.easeOutCubic,
-                                          width: 22,
-                                          height: 22,
-                                          decoration: BoxDecoration(
-                                            color: swatch,
-                                            shape: BoxShape.circle,
-                                            border: Border.all(
-                                              color: selected
-                                                  ? (t.isDark
-                                                      ? Colors.white.withValues(alpha: 0.80)
-                                                      : Colors.black.withValues(alpha: 0.28))
-                                                  : (t.isDark
-                                                      ? Colors.white.withValues(alpha: 0.18)
-                                                      : Colors.black.withValues(alpha: 0.10)),
-                                              width: selected ? 1.6 : 0.65,
+                                        CustomPaint(
+                                          key: ValueKey('settings-theme-swatch-rim-${acc.name}'),
+                                          foregroundPainter: swatchUseSolidRim
+                                              ? null
+                                              : GrassBagFresnelRimPainter(
+                                                  isDark: t.isDark,
+                                                  isCircle: true,
+                                                  tinted: selected,
+                                                  accent: swatch,
+                                                  frosted: swatchFrosted,
+                                                  paintTopSheen: false,
+                                                  strokeWidth: selected
+                                                      ? (swatchLiquid ? 1.05 : 1.15)
+                                                      : (swatchLiquid ? 0.7 : 0.8),
+                                                ),
+                                          child: AnimatedContainer(
+                                            key: ValueKey('settings-theme-swatch-dot-${acc.name}'),
+                                            duration: GrassBagMotion.duration(
+                                              context,
+                                              const Duration(milliseconds: 200),
                                             ),
-                                          ),
+                                            curve: Curves.easeOutCubic,
+                                            width: 22,
+                                            height: 22,
+                                            decoration: BoxDecoration(
+                                              color: swatch,
+                                              shape: BoxShape.circle,
+                                              border: swatchUseSolidRim
+                                                  ? Border.all(
+                                                      color: selected
+                                                          ? (swatchHighContrast
+                                                              ? (t.isDark
+                                                                  ? Colors.white
+                                                                  : const Color(0xFF0E1117))
+                                                              : (t.isDark
+                                                                  ? Colors.white.withValues(alpha: 0.82)
+                                                                  : Colors.black.withValues(alpha: 0.34)))
+                                                          : (swatchHighContrast
+                                                              ? (t.isDark
+                                                                  ? Colors.white.withValues(alpha: 0.42)
+                                                                  : Colors.black.withValues(alpha: 0.28))
+                                                              : (t.isDark
+                                                                  ? Colors.white.withValues(alpha: 0.22)
+                                                                  : Colors.black.withValues(alpha: 0.14))),
+                                                      width: swatchHighContrast
+                                                          ? (selected ? 1.85 : 1.0)
+                                                          : (selected ? 1.6 : 0.75),
+                                                    )
+                                                  : null,
+                                            ),
                                           child: AnimatedSwitcher(
                                             duration: GrassBagMotion.duration(
                                               context,
@@ -2692,6 +2868,7 @@ class _SettingsDetailBody extends ConsumerWidget {
                                                 : const SizedBox.shrink(key: ValueKey('sw-none')),
                                           ),
                                         ),
+                                      ),
                                         const SizedBox(width: 7),
                                         Flexible(
                                           child: AnimatedDefaultTextStyle(

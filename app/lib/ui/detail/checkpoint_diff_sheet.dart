@@ -874,11 +874,20 @@ class _CheckpointDiffSheetState extends ConsumerState<CheckpointDiffSheet> {
       state,
       hasCustomExecutor: widget.restoreExecutor != null,
     );
-    final effectiveTier = resolveEffectiveGlassTier(context, state.glassTier);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final stateTier = resolveEffectiveGlassTier(context, state.glassTier);
+    final effectiveTier = ambientTier == GrassBagGlassTier.solid ||
+            stateTier == GrassBagGlassTier.solid
+        ? GrassBagGlassTier.solid
+        : (ambientTier == GrassBagGlassTier.frosted ||
+                stateTier == GrassBagGlassTier.frosted
+            ? GrassBagGlassTier.frosted
+            : GrassBagGlassTier.liquid);
+    final isSolid = effectiveTier == GrassBagGlassTier.solid;
+    final isLiquid = effectiveTier == GrassBagGlassTier.liquid;
     final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
     final reduceTransparency =
-        GlassAccessibilityData.of(context).reduceTransparency ||
-            effectiveTier == GrassBagGlassTier.solid;
+        GlassAccessibilityData.of(context).reduceTransparency || isSolid;
 
     final files = _diffResult?.files ?? const <WorkspaceCheckpointDiffFile>[];
     final stats = computeCheckpointSelectionStats(files, _selectedPaths);
@@ -889,62 +898,81 @@ class _CheckpointDiffSheetState extends ConsumerState<CheckpointDiffSheet> {
 
     // Pure neutral midnight black-gray in dark mode; luminous pure white glass in light mode.
     final sheetTint = t.isDark
-        ? const Color(0xFF14171F).withValues(alpha: 0.84)
-        : Colors.white.withValues(alpha: 0.80);
+        ? const Color(0xFF14171F).withValues(alpha: isLiquid ? 0.80 : 0.88)
+        : Colors.white.withValues(alpha: isLiquid ? 0.76 : 0.86);
+    final hairlineColor = highContrast
+        ? t.sepStrong
+        : isSolid
+            ? t.sep
+            : (t.isDark
+                ? Colors.white.withValues(alpha: isLiquid ? 0.055 : 0.075)
+                : Color(isLiquid ? 0x0E0E1E32 : 0x130E1E32));
+    final hairlineWidth = highContrast ? 1.0 : 0.5;
 
-    final innerContent = Material(
-      type: MaterialType.transparency,
-      child: LayoutBuilder(
-        builder: (ctx, box) {
-          final isWideLayout = box.maxWidth >= 660.0;
-          final bodyWidget = _buildBody(
-            ctx,
-            t: t,
-            state: state,
-            availability: availability,
-            files: files,
-            activeFile: activeFile,
-            stats: stats,
-            canPartial: canPartial,
-            isWideLayout: isWideLayout,
-            hasBoundedHeight: box.hasBoundedHeight,
-          );
-          final useExpandedBody = isWideLayout &&
-              box.hasBoundedHeight &&
-              availability == CheckpointDiffAvailability.ready &&
-              !_loading &&
-              _loadError == null &&
-              files.isNotEmpty;
-          return Column(
-            mainAxisSize: useExpandedBody ? MainAxisSize.max : MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              _buildHeader(ctx, t, availability, stats, files.isNotEmpty),
-              Container(
-                height: 0.5,
-                color: t.isDark
-                    ? Colors.white.withValues(alpha: 0.08)
-                    : const Color(0x140E1E32),
-              ),
-              if (useExpandedBody)
-                Expanded(child: bodyWidget)
-              else
-                Flexible(fit: FlexFit.loose, child: bodyWidget),
-              if (availability == CheckpointDiffAvailability.ready &&
-                  !_loading &&
-                  _loadError == null &&
-                  files.isNotEmpty)
-                _buildFooter(
+    final innerContent = GrassBagGlassTierScope(
+      tier: effectiveTier,
+      child: Material(
+        type: MaterialType.transparency,
+        child: LayoutBuilder(
+          builder: (ctx, box) {
+            final isWideLayout = box.maxWidth >= 660.0;
+            final bodyWidget = _buildBody(
+              ctx,
+              t: t,
+              state: state,
+              availability: availability,
+              files: files,
+              activeFile: activeFile,
+              stats: stats,
+              canPartial: canPartial,
+              glassTier: effectiveTier,
+              highContrast: highContrast,
+              isWideLayout: isWideLayout,
+              hasBoundedHeight: box.hasBoundedHeight,
+            );
+            final useExpandedBody = isWideLayout &&
+                box.hasBoundedHeight &&
+                availability == CheckpointDiffAvailability.ready &&
+                !_loading &&
+                _loadError == null &&
+                files.isNotEmpty;
+            return Column(
+              mainAxisSize: useExpandedBody ? MainAxisSize.max : MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _buildHeader(
                   ctx,
-                  t: t,
-                  stats: stats,
-                  canPartial: canPartial,
+                  t,
+                  availability,
+                  stats,
+                  files.isNotEmpty,
                   glassTier: effectiveTier,
-                  isWideLayout: isWideLayout,
                 ),
-            ],
-          );
-        },
+                Container(
+                  height: hairlineWidth,
+                  color: hairlineColor,
+                ),
+                if (useExpandedBody)
+                  Expanded(child: bodyWidget)
+                else
+                  Flexible(fit: FlexFit.loose, child: bodyWidget),
+                if (availability == CheckpointDiffAvailability.ready &&
+                    !_loading &&
+                    _loadError == null &&
+                    files.isNotEmpty)
+                  _buildFooter(
+                    ctx,
+                    t: t,
+                    stats: stats,
+                    canPartial: canPartial,
+                    glassTier: effectiveTier,
+                    highContrast: highContrast,
+                    isWideLayout: isWideLayout,
+                  ),
+              ],
+            );
+          },
+        ),
       ),
     );
 
@@ -956,18 +984,10 @@ class _CheckpointDiffSheetState extends ConsumerState<CheckpointDiffSheet> {
           color: t.cardSolid,
           shape: RoundedSuperellipseBorder(
             borderRadius: BorderRadius.circular(sheetRadius),
-            side: BorderSide(
-              color: highContrast ? t.sepStrong : t.sep,
-              width: highContrast ? 1.0 : 0.5,
-            ),
+            side: highContrast
+                ? BorderSide(color: t.sepStrong, width: 1.0)
+                : BorderSide.none,
           ),
-          shadows: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: t.isDark ? 0.16 : 0.06),
-              blurRadius: 18,
-              offset: const Offset(0, 6),
-            ),
-          ],
         ),
         child: ClipRSuperellipse(
           borderRadius: BorderRadius.circular(sheetRadius),
@@ -991,8 +1011,9 @@ class _CheckpointDiffSheetState extends ConsumerState<CheckpointDiffSheet> {
     GrassBagTokens t,
     CheckpointDiffAvailability availability,
     CheckpointSelectionStats stats,
-    bool hasFiles,
-  ) {
+    bool hasFiles, {
+    required GrassBagGlassTier glassTier,
+  }) {
     final ckpt = widget.checkpoint;
     final metaParts = <String>[
       if (ckpt.branch.isNotEmpty) ckpt.branch,
@@ -1001,6 +1022,13 @@ class _CheckpointDiffSheetState extends ConsumerState<CheckpointDiffSheet> {
     ];
     final addColor = t.isDark ? const Color(0xFF34D399) : const Color(0xFF0E9F6E);
     final delColor = t.isDark ? const Color(0xFFF87171) : const Color(0xFFE03E3E);
+    final isSolid = glassTier == GrassBagGlassTier.solid;
+    final isLiquid = glassTier == GrassBagGlassTier.liquid;
+    final closeTint = isSolid
+        ? (t.isDark ? t.fill2 : t.fill1)
+        : (t.isDark
+            ? Colors.white.withValues(alpha: isLiquid ? 0.085 : 0.11)
+            : Colors.black.withValues(alpha: isLiquid ? 0.048 : 0.06));
 
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
@@ -1130,41 +1158,20 @@ class _CheckpointDiffSheetState extends ConsumerState<CheckpointDiffSheet> {
                   ),
                 ),
                 const SizedBox(width: 8),
-                Semantics(
-                  button: true,
-                  label: '关闭快照差异预览',
-                  child: GrassBagSpringTap(
-                    key: const ValueKey('ckpt-close-btn'),
-                    enabled: !_restoring,
-                    onTap: () => widget.onClose?.call(null),
-                    pressedScale: 0.88,
-                    isCircle: true,
-                    enablePointerGlow: false,
-                    haptic: true,
-                    minHitWidth: 44,
-                    minHitHeight: 44,
-                    child: Container(
-                      width: 30,
-                      height: 30,
-                      alignment: Alignment.center,
-                      decoration: ShapeDecoration(
-                        color: t.isDark
-                            ? Colors.white.withValues(alpha: 0.08)
-                            : Colors.black.withValues(alpha: 0.055),
-                        shape: CircleBorder(
-                          side: BorderSide(
-                            color: t.isDark
-                                ? Colors.white.withValues(alpha: 0.10)
-                                : const Color(0x160E1E32),
-                            width: 0.5,
-                          ),
-                        ),
-                      ),
-                      child: Icon(
-                        CupertinoIcons.xmark,
-                        size: 13,
-                        color: t.text2,
-                      ),
+                IgnorePointer(
+                  ignoring: _restoring,
+                  child: Opacity(
+                    opacity: _restoring ? 0.45 : 1.0,
+                    child: GrassBagGlassCircleButton(
+                      key: const ValueKey('ckpt-close-btn'),
+                      icon: CupertinoIcons.xmark,
+                      tooltip: '关闭快照差异预览',
+                      tier: glassTier,
+                      size: 32,
+                      iconSize: 13.5,
+                      iconColor: t.text2,
+                      tintColor: closeTint,
+                      onTap: () => widget.onClose?.call(null),
                     ),
                   ),
                 ),
@@ -1185,6 +1192,8 @@ class _CheckpointDiffSheetState extends ConsumerState<CheckpointDiffSheet> {
     required WorkspaceCheckpointDiffFile? activeFile,
     required CheckpointSelectionStats stats,
     required bool canPartial,
+    required GrassBagGlassTier glassTier,
+    required bool highContrast,
     required bool isWideLayout,
     required bool hasBoundedHeight,
   }) {
@@ -1271,15 +1280,29 @@ class _CheckpointDiffSheetState extends ConsumerState<CheckpointDiffSheet> {
                 activeFile: activeFile,
                 stats: stats,
                 canPartial: canPartial,
+                glassTier: glassTier,
+                highContrast: highContrast,
               ),
             ),
           ),
           if (hasBoundedHeight)
             Container(
-              width: 0.5,
-              color: t.isDark
-                  ? Colors.white.withValues(alpha: 0.08)
-                  : const Color(0x140E1E32),
+              width: highContrast ? 1.0 : 0.5,
+              color: highContrast
+                  ? t.sepStrong
+                  : (glassTier == GrassBagGlassTier.solid
+                      ? t.sep
+                      : (t.isDark
+                          ? Colors.white.withValues(
+                              alpha: glassTier == GrassBagGlassTier.liquid
+                                  ? 0.055
+                                  : 0.075,
+                            )
+                          : Color(
+                              glassTier == GrassBagGlassTier.liquid
+                                  ? 0x0E0E1E32
+                                  : 0x130E1E32,
+                            ))),
             ),
           Expanded(
             child: SingleChildScrollView(
@@ -1313,6 +1336,8 @@ class _CheckpointDiffSheetState extends ConsumerState<CheckpointDiffSheet> {
             activeFile: activeFile,
             stats: stats,
             canPartial: canPartial,
+            glassTier: glassTier,
+            highContrast: highContrast,
           ),
           if (activeFile != null) ...[
             const SizedBox(height: 12),
@@ -1441,10 +1466,23 @@ class _CheckpointDiffSheetState extends ConsumerState<CheckpointDiffSheet> {
     required WorkspaceCheckpointDiffFile? activeFile,
     required CheckpointSelectionStats stats,
     required bool canPartial,
+    required GrassBagGlassTier glassTier,
+    required bool highContrast,
   }) {
-    final rowDividerColor = t.isDark
-        ? Colors.white.withValues(alpha: 0.065)
-        : const Color(0x110E1E32);
+    final isSolid = glassTier == GrassBagGlassTier.solid;
+    final isLiquid = glassTier == GrassBagGlassTier.liquid;
+    final rowDividerColor = highContrast
+        ? t.sepStrong
+        : isSolid
+            ? t.sep
+            : (t.isDark
+                ? Colors.white.withValues(alpha: isLiquid ? 0.05 : 0.07)
+                : Color(isLiquid ? 0x0C0E1E32 : 0x110E1E32));
+    final checklistBg = isSolid
+        ? (t.isDark ? t.fill1 : t.fill1)
+        : (t.isDark
+            ? const Color(0xFF1B1F29).withValues(alpha: isLiquid ? 0.66 : 0.78)
+            : Colors.white.withValues(alpha: isLiquid ? 0.68 : 0.78));
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1524,9 +1562,7 @@ class _CheckpointDiffSheetState extends ConsumerState<CheckpointDiffSheet> {
         GrassBagNeutralGlassCard(
           borderRadius: 18,
           padding: EdgeInsets.zero,
-          backgroundColor: t.isDark
-              ? const Color(0xFF1B1F29).withValues(alpha: 0.78)
-              : Colors.white.withValues(alpha: 0.72),
+          backgroundColor: checklistBg,
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1535,7 +1571,10 @@ class _CheckpointDiffSheetState extends ConsumerState<CheckpointDiffSheet> {
                 if (i > 0)
                   Padding(
                     padding: const EdgeInsets.only(left: 44),
-                    child: Container(height: 0.5, color: rowDividerColor),
+                    child: Container(
+                      height: highContrast ? 1.0 : 0.5,
+                      color: rowDividerColor,
+                    ),
                   ),
                 _CheckpointFileRow(
                   file: files[i],
@@ -1705,6 +1744,7 @@ class _CheckpointDiffSheetState extends ConsumerState<CheckpointDiffSheet> {
     required CheckpointSelectionStats stats,
     required bool canPartial,
     required GrassBagGlassTier glassTier,
+    required bool highContrast,
     required bool isWideLayout,
   }) {
     final String confirmLabel;
@@ -1817,19 +1857,22 @@ class _CheckpointDiffSheetState extends ConsumerState<CheckpointDiffSheet> {
       onTap: confirmEnabled ? () => unawaited(_executeRollback()) : null,
     );
 
+    final isSolid = glassTier == GrassBagGlassTier.solid;
+    final isLiquid = glassTier == GrassBagGlassTier.liquid;
+    final footerBg = isSolid
+        ? (t.isDark
+            ? Color.lerp(t.cardSolid, Colors.black, 0.16)!
+            : Color.lerp(t.cardSolid, const Color(0xFFEBF0F6), 0.55)!)
+        : (t.isDark
+            ? const Color(0xFF10131A).withValues(alpha: isLiquid ? 0.58 : 0.72)
+            : Colors.white.withValues(alpha: isLiquid ? 0.52 : 0.66));
+
     return Container(
       decoration: BoxDecoration(
-        color: t.isDark
-            ? const Color(0xFF10131A).withValues(alpha: 0.72)
-            : Colors.white.withValues(alpha: 0.62),
-        border: Border(
-          top: BorderSide(
-            color: t.isDark
-                ? Colors.white.withValues(alpha: 0.085)
-                : const Color(0x140E1E32),
-            width: 0.5,
-          ),
-        ),
+        color: footerBg,
+        border: highContrast
+            ? Border(top: BorderSide(color: t.sepStrong, width: 1.0))
+            : null,
       ),
       padding: const EdgeInsets.fromLTRB(14, 11, 14, 14),
       child: Column(
@@ -1912,6 +1955,15 @@ class _MiniActionPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+    final pillColor = isSolid
+        ? (t.isDark ? t.fill2 : t.fill1)
+        : (t.isDark
+            ? Colors.white.withValues(alpha: isLiquid ? 0.08 : 0.105)
+            : Colors.black.withValues(alpha: isLiquid ? 0.048 : 0.06));
     return GrassBagSpringTap(
       enabled: enabled,
       onTap: onTap,
@@ -1923,16 +1975,11 @@ class _MiniActionPill extends StatelessWidget {
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 9.5, vertical: 4),
           decoration: ShapeDecoration(
-            color: t.isDark
-                ? Colors.white.withValues(alpha: 0.08)
-                : Colors.black.withValues(alpha: 0.05),
+            color: pillColor,
             shape: StadiumBorder(
-              side: BorderSide(
-                color: t.isDark
-                    ? Colors.white.withValues(alpha: 0.10)
-                    : const Color(0x140E1E32),
-                width: 0.5,
-              ),
+              side: highContrast
+                  ? BorderSide(color: t.sepStrong, width: 0.9)
+                  : BorderSide.none,
             ),
           ),
           child: Text(
@@ -2009,6 +2056,9 @@ class _CheckpointFileRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
     final slash = file.path.lastIndexOf('/');
     final fileName = slash >= 0 ? file.path.substring(slash + 1) : file.path;
     final dirPath = slash > 0 ? file.path.substring(0, slash) : '';
@@ -2017,7 +2067,11 @@ class _CheckpointFileRow extends StatelessWidget {
     final delColor = t.isDark ? const Color(0xFFF87171) : const Color(0xFFE03E3E);
 
     final rowBg = isPreviewing
-        ? t.primary.withValues(alpha: t.isDark ? 0.13 : 0.075)
+        ? t.primary.withValues(
+            alpha: t.isDark
+                ? (isLiquid ? 0.12 : 0.14)
+                : (isLiquid ? 0.068 : 0.085),
+          )
         : Colors.transparent;
 
     return ColoredBox(
@@ -2054,14 +2108,16 @@ class _CheckpointFileRow extends StatelessWidget {
                             : Colors.black.withValues(alpha: 0.035)),
                     shape: RoundedSuperellipseBorder(
                       borderRadius: BorderRadius.circular(6.5),
-                      side: BorderSide(
-                        color: checked
-                            ? t.primary
-                            : (t.isDark
-                                ? Colors.white.withValues(alpha: 0.24)
-                                : const Color(0x300E1E32)),
-                        width: checked ? 0.0 : 1.0,
-                      ),
+                      side: checked
+                          ? BorderSide.none
+                          : BorderSide(
+                              color: highContrast
+                                  ? t.sepStrong
+                                  : (t.isDark
+                                      ? Colors.white.withValues(alpha: 0.18)
+                                      : const Color(0x240E1E32)),
+                              width: highContrast ? 1.2 : 0.8,
+                            ),
                     ),
                   ),
                   child: checked
@@ -2422,6 +2478,10 @@ class _CheckpointUnifiedDiffBoxState extends State<_CheckpointUnifiedDiffBox> {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
     final textScale =
         MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.8);
     final diffScaler = TextScaler.linear(textScale);
@@ -2463,35 +2523,51 @@ class _CheckpointUnifiedDiffBoxState extends State<_CheckpointUnifiedDiffBox> {
         : const Color(0xFFB42318).withValues(alpha: 0.82);
     final ctxGutterFg = t.text3.withValues(alpha: t.isDark ? 0.52 : 0.58);
 
-    final gutterDividerColor = t.isDark
-        ? Colors.white.withValues(alpha: 0.085)
-        : const Color(0x160E1E32);
-    final innerGutterSepColor = t.isDark
-        ? Colors.white.withValues(alpha: 0.05)
-        : const Color(0x0E0E1E32);
+    final gutterDividerColor = highContrast
+        ? t.sepStrong
+        : isSolid
+            ? t.sep
+            : (t.isDark
+                ? Colors.white.withValues(alpha: isLiquid ? 0.048 : 0.072)
+                : Color(isLiquid ? 0x0C0E1E32 : 0x120E1E32));
+    final innerGutterSepColor = highContrast
+        ? t.sep
+        : (t.isDark
+            ? Colors.white.withValues(alpha: isLiquid ? 0.032 : 0.048)
+            : Color(isLiquid ? 0x080E1E32 : 0x0D0E1E32));
     final gutterBaseBg = t.isDark
-        ? Colors.white.withValues(alpha: 0.022)
-        : const Color(0x050E1E32);
+        ? Colors.white.withValues(alpha: isSolid ? 0.035 : 0.022)
+        : Color(isSolid ? 0x080E1E32 : 0x050E1E32);
 
     final hunkBandBg = t.isDark
-        ? const Color(0xFF38BDF8).withValues(alpha: 0.082)
-        : const Color(0xFF0284C7).withValues(alpha: 0.052);
-    final hunkBorderColor = t.isDark
-        ? const Color(0xFF7DD3FC).withValues(alpha: 0.14)
-        : const Color(0xFF0284C7).withValues(alpha: 0.12);
+        ? const Color(0xFF38BDF8).withValues(alpha: isLiquid ? 0.072 : 0.09)
+        : const Color(0xFF0284C7).withValues(alpha: isLiquid ? 0.044 : 0.056);
+    final hunkBorderColor = highContrast
+        ? t.sepStrong
+        : (isSolid
+            ? t.sep
+            : (t.isDark
+                ? const Color(0xFF7DD3FC)
+                    .withValues(alpha: isLiquid ? 0.08 : 0.12)
+                : const Color(0xFF0284C7)
+                    .withValues(alpha: isLiquid ? 0.07 : 0.11)));
     final hunkCapsuleTint = t.isDark
-        ? const Color(0xFF38BDF8).withValues(alpha: 0.16)
-        : const Color(0xFFE0F2FE).withValues(alpha: 0.90);
+        ? const Color(0xFF38BDF8).withValues(alpha: isSolid ? 0.20 : 0.15)
+        : const Color(0xFFE0F2FE).withValues(alpha: isSolid ? 0.96 : 0.86);
     final hunkAccentFg =
         t.isDark ? const Color(0xFF7DD3FC) : const Color(0xFF0369A1);
 
-    // Pure neutral obsidian well in dark mode; crisp clean paper-glass well in light mode.
-    final wellSurface = t.isDark
-        ? const Color(0xFF0E1117).withValues(alpha: 0.92)
-        : Colors.white.withValues(alpha: 0.84);
-    final wellBorder = t.isDark
-        ? Colors.white.withValues(alpha: 0.085)
-        : const Color(0x140E1E32);
+    // Pure neutral obsidian tonal well in dark mode; crisp clean paper-glass well in light mode.
+    final wellSurface = isSolid
+        ? (t.isDark
+            ? Color.lerp(t.cardSolid, Colors.black, 0.22)!
+            : t.fill1)
+        : (t.isDark
+            ? const Color(0xFF0E1117).withValues(alpha: isLiquid ? 0.80 : 0.90)
+            : Colors.white.withValues(alpha: isLiquid ? 0.72 : 0.84));
+    final wellSide = highContrast
+        ? BorderSide(color: t.sepStrong, width: 1.0)
+        : BorderSide.none;
 
     Widget buildHunkBanner(_CkptParsedDiffLine hunk, {required bool isFirst}) {
       return SelectionContainer.disabled(
@@ -2499,12 +2575,20 @@ class _CheckpointUnifiedDiffBoxState extends State<_CheckpointUnifiedDiffBox> {
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
           decoration: BoxDecoration(
             color: hunkBandBg,
-            border: Border(
-              top: isFirst
-                  ? BorderSide.none
-                  : BorderSide(color: hunkBorderColor, width: 0.5),
-              bottom: BorderSide(color: hunkBorderColor, width: 0.5),
-            ),
+            border: isLiquid && !highContrast
+                ? null
+                : Border(
+                    top: isFirst
+                        ? BorderSide.none
+                        : BorderSide(
+                            color: hunkBorderColor,
+                            width: highContrast ? 1.0 : 0.5,
+                          ),
+                    bottom: BorderSide(
+                      color: hunkBorderColor,
+                      width: highContrast ? 1.0 : 0.5,
+                    ),
+                  ),
           ),
           child: Row(
             children: [
@@ -2564,9 +2648,14 @@ class _CheckpointUnifiedDiffBoxState extends State<_CheckpointUnifiedDiffBox> {
               key: const ValueKey('ckpt-diff-dual-gutter'),
               decoration: BoxDecoration(
                 color: gutterBaseBg,
-                border: Border(
-                  right: BorderSide(color: gutterDividerColor, width: 0.5),
-                ),
+                border: isLiquid && !highContrast
+                    ? null
+                    : Border(
+                        right: BorderSide(
+                          color: gutterDividerColor,
+                          width: highContrast ? 1.0 : 0.5,
+                        ),
+                      ),
               ),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -2750,11 +2839,12 @@ class _CheckpointUnifiedDiffBoxState extends State<_CheckpointUnifiedDiffBox> {
       child: ClipRSuperellipse(
         borderRadius: BorderRadius.circular(15),
         child: DecoratedBox(
+          key: const ValueKey('ckpt-diff-well-surface'),
           decoration: ShapeDecoration(
             color: wellSurface,
             shape: RoundedSuperellipseBorder(
               borderRadius: BorderRadius.circular(15),
-              side: BorderSide(color: wellBorder, width: 0.5),
+              side: wellSide,
             ),
           ),
           child: SelectionArea(
@@ -2780,12 +2870,14 @@ class _CheckpointUnifiedDiffBoxState extends State<_CheckpointUnifiedDiffBox> {
                         color: t.isDark
                             ? Colors.white.withValues(alpha: 0.03)
                             : const Color(0x060E1E32),
-                        border: Border(
-                          top: BorderSide(
-                            color: gutterDividerColor,
-                            width: 0.5,
-                          ),
-                        ),
+                        border: isLiquid && !highContrast
+                            ? null
+                            : Border(
+                                top: BorderSide(
+                                  color: gutterDividerColor,
+                                  width: highContrast ? 1.0 : 0.5,
+                                ),
+                              ),
                       ),
                       child: Text(
                         '差异内容较长，预览已按安全字节上限截断；勾选回滚仍会完整恢复原文件。',

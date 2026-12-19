@@ -726,6 +726,10 @@ class _WorkspaceSearchPaneState extends ConsumerState<WorkspaceSearchPane> {
     final state = ref.watch(appProvider);
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final effectiveTier = GrassBagGlassTierScope.maybeOf(context) != null
+        ? ambientTier
+        : resolveEffectiveGlassTier(context, state.glassTier);
     final client = ctrl.liveClient;
     final scope = resolveWorkspaceSearchScope(
       state,
@@ -749,6 +753,7 @@ class _WorkspaceSearchPaneState extends ConsumerState<WorkspaceSearchPane> {
         state: state,
         ctrl: ctrl,
         t: t,
+        tier: effectiveTier,
       );
     }
 
@@ -768,7 +773,7 @@ class _WorkspaceSearchPaneState extends ConsumerState<WorkspaceSearchPane> {
           placeholder: scope.isTemporary
               ? '搜索临时沙箱代码内容…'
               : '搜索工作区代码内容…',
-          tier: state.glassTier,
+          tier: effectiveTier,
           onChanged: _onQueryChanged,
           onSubmitted: (_) => _triggerSearch(immediate: true),
         ),
@@ -828,17 +833,14 @@ class _WorkspaceSearchPaneState extends ConsumerState<WorkspaceSearchPane> {
         ),
 
         // 3. Collapsible Glob path filter well
-        AnimatedSize(
-          duration: GrassBagMotion.duration(
-            context,
-            const Duration(milliseconds: 180),
-          ),
-          curve: Curves.easeOutCubic,
+        GrassBagMotion.resize(
+          context,
+          duration: const Duration(milliseconds: 180),
           alignment: Alignment.topCenter,
           child: (_showGlob || _globCtrl.text.trim().isNotEmpty)
               ? Padding(
                   padding: const EdgeInsets.only(top: 8),
-                  child: _buildGlobFilterField(context, t),
+                  child: _buildGlobFilterField(context, t, effectiveTier),
                 )
               : const SizedBox.shrink(),
         ),
@@ -860,7 +862,7 @@ class _WorkspaceSearchPaneState extends ConsumerState<WorkspaceSearchPane> {
             title: '搜索未能完成',
             subtitle: _errorMessage,
             accentColor: t.warn,
-            tier: state.glassTier,
+            tier: effectiveTier,
             actionLabel: '重试搜索',
             actionIcon: CupertinoIcons.refresh,
             onAction: () => _triggerSearch(immediate: true),
@@ -872,7 +874,7 @@ class _WorkspaceSearchPaneState extends ConsumerState<WorkspaceSearchPane> {
             title: scope.isTemporary ? '搜索临时沙箱代码' : '搜索工作区代码',
             subtitle: '输入关键词、符号名或正则表达式，支持 Glob 路径筛选与点击直跳行号',
             accentColor: t.primary,
-            tier: state.glassTier,
+            tier: effectiveTier,
           )
         else if (_result != null && _groups.isEmpty)
           GrassBagFeatureEmptyCard(
@@ -883,7 +885,7 @@ class _WorkspaceSearchPaneState extends ConsumerState<WorkspaceSearchPane> {
                 ? '当前筛选未命中「$queryText」，可清除筛选或放宽规则'
                 : '工作区中未找到包含「$queryText」的代码片段',
             accentColor: t.primary,
-            tier: state.glassTier,
+            tier: effectiveTier,
             actionLabel: hasActiveFilter ? '清除筛选条件' : null,
             actionIcon: hasActiveFilter ? CupertinoIcons.xmark_circle : null,
             onAction: hasActiveFilter ? _clearFiltersAndRescan : null,
@@ -921,20 +923,16 @@ class _WorkspaceSearchPaneState extends ConsumerState<WorkspaceSearchPane> {
     );
   }
 
-  Widget _buildGlobFilterField(BuildContext context, GrassBagTokens t) {
+  Widget _buildGlobFilterField(
+    BuildContext context,
+    GrassBagTokens t,
+    GrassBagGlassTier tier,
+  ) {
     final hasGlob = _globCtrl.text.isNotEmpty;
-    final tint = t.isDark
-        ? Colors.white.withValues(alpha: 0.06)
-        : Colors.white.withValues(alpha: 0.62);
-    return GrassBagFresnelGlassSurface(
-      key: const ValueKey('workspace-search-glob-field'),
-      borderRadius: 13,
-      elevated: false,
-      innerWell: true,
-      paintTopSheen: false,
-      tintColor: tint,
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
-      child: Row(
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+    final isSolid = tier == GrassBagGlassTier.solid;
+    final isLiquid = tier == GrassBagGlassTier.liquid;
+    final fieldContent = Row(
         children: [
           Text(
             'GLOB',
@@ -989,7 +987,35 @@ class _WorkspaceSearchPaneState extends ConsumerState<WorkspaceSearchPane> {
               ),
             ),
         ],
-      ),
+      );
+    if (isSolid || highContrast) {
+      return Container(
+        key: const ValueKey('workspace-search-glob-field'),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+        decoration: ShapeDecoration(
+          color: t.isDark ? t.fill2 : t.fill1,
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(13),
+            side: highContrast
+                ? BorderSide(color: t.sepStrong, width: 1.0)
+                : BorderSide.none,
+          ),
+        ),
+        child: fieldContent,
+      );
+    }
+    final tint = t.isDark
+        ? Colors.white.withValues(alpha: isLiquid ? 0.055 : 0.075)
+        : Colors.white.withValues(alpha: isLiquid ? 0.58 : 0.70);
+    return GrassBagFresnelGlassSurface(
+      key: const ValueKey('workspace-search-glob-field'),
+      borderRadius: 13,
+      elevated: false,
+      innerWell: true,
+      paintTopSheen: false,
+      tintColor: tint,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+      child: fieldContent,
     );
   }
 
@@ -1066,6 +1092,7 @@ class _WorkspaceSearchPaneState extends ConsumerState<WorkspaceSearchPane> {
     required GrassBagAppState state,
     required GrassBagController ctrl,
     required GrassBagTokens t,
+    required GrassBagGlassTier tier,
   }) {
     final kernelName = state.kernel.descriptor.effectiveShortName;
     return switch (availability) {
@@ -1075,7 +1102,7 @@ class _WorkspaceSearchPaneState extends ConsumerState<WorkspaceSearchPane> {
           title: '当前内核暂不支持全文搜索',
           subtitle: '$kernelName 运行时未声明工作区内容搜索能力，切换至支持全文检索的主机后可用',
           accentColor: t.text3,
-          tier: state.glassTier,
+          tier: tier,
         ),
       WorkspaceSearchAvailability.directModeUnsupported =>
         GrassBagFeatureEmptyCard(
@@ -1084,7 +1111,7 @@ class _WorkspaceSearchPaneState extends ConsumerState<WorkspaceSearchPane> {
           title: '直连模式暂不支持全文搜索',
           subtitle: '工作区代码全文检索需要连接启用桥接服务的 $kernelName 主机',
           accentColor: t.warn,
-          tier: state.glassTier,
+          tier: tier,
         ),
       WorkspaceSearchAvailability.hostCapabilityUnsupported =>
         GrassBagFeatureEmptyCard(
@@ -1093,7 +1120,7 @@ class _WorkspaceSearchPaneState extends ConsumerState<WorkspaceSearchPane> {
           title: '当前主机未开放搜索接口',
           subtitle: '请升级主机桥接服务或确认文件检索能力已开启后重试',
           accentColor: t.warn,
-          tier: state.glassTier,
+          tier: tier,
           actionLabel: '重新探测主机',
           actionIcon: CupertinoIcons.refresh,
           onAction: () => unawaited(ctrl.probeAndRefreshHost(state.activeHostId)),
@@ -1104,7 +1131,7 @@ class _WorkspaceSearchPaneState extends ConsumerState<WorkspaceSearchPane> {
           title: '尚未连接到 $kernelName 主机',
           subtitle: '连接在线主机后即可全文搜索工作区代码并直跳对应行号',
           accentColor: t.warn,
-          tier: state.glassTier,
+          tier: tier,
           actionLabel: '重新探测主机',
           actionIcon: CupertinoIcons.refresh,
           onAction: () => unawaited(ctrl.probeAndRefreshHost(state.activeHostId)),
@@ -1117,7 +1144,7 @@ class _WorkspaceSearchPaneState extends ConsumerState<WorkspaceSearchPane> {
               ? '发送首条消息初始化临时沙箱后即可检索沙箱内代码'
               : '选择一个工作区目录后即可全文检索代码内容',
           accentColor: t.primary,
-          tier: state.glassTier,
+          tier: tier,
         ),
       WorkspaceSearchAvailability.ready => const SizedBox.shrink(),
     };
@@ -1149,13 +1176,55 @@ class _SearchFilterKeycap extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final activeTint = t.isDark
-        ? Color.lerp(Colors.white, t.primary, 0.38)!.withValues(alpha: 0.22)
-        : Color.lerp(Colors.white, t.primary, 0.14)!.withValues(alpha: 0.90);
-    final idleTint = t.isDark
-        ? Colors.white.withValues(alpha: 0.075)
-        : Colors.white.withValues(alpha: 0.68);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+    final activeTint = isSolid
+        ? (t.isDark
+            ? t.primary.withValues(alpha: 0.24)
+            : t.primarySoft)
+        : (t.isDark
+            ? Color.lerp(Colors.white, t.primary, 0.38)!
+                .withValues(alpha: isLiquid ? 0.20 : 0.24)
+            : Color.lerp(Colors.white, t.primary, 0.14)!
+                .withValues(alpha: isLiquid ? 0.84 : 0.92));
+    final idleTint = isSolid
+        ? (t.isDark ? t.fill2 : t.fill1)
+        : (t.isDark
+            ? Colors.white.withValues(alpha: isLiquid ? 0.068 : 0.09)
+            : Colors.white.withValues(alpha: isLiquid ? 0.64 : 0.78));
     final fg = active ? (t.isDark ? t.primaryHi : t.primary) : t.text2;
+    final keycapContent = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (icon != null) ...[
+          Icon(icon, size: 12, color: fg),
+          const SizedBox(width: 4),
+        ],
+        Text(
+          label,
+          style: TextStyle(
+            fontFamily: monospace ? 'monospace' : null,
+            fontSize: monospace ? 12.0 : 11.8,
+            fontWeight: active ? FontWeight.w700 : FontWeight.w600,
+            letterSpacing: monospace ? -0.1 : -0.05,
+            color: fg,
+          ),
+        ),
+        if (hasDot) ...[
+          const SizedBox(width: 5),
+          Container(
+            width: 5.5,
+            height: 5.5,
+            decoration: BoxDecoration(
+              color: t.isDark ? t.primaryHi : t.primary,
+              shape: BoxShape.circle,
+            ),
+          ),
+        ],
+      ],
+    );
 
     return Tooltip(
       message: tooltip,
@@ -1169,45 +1238,34 @@ class _SearchFilterKeycap extends StatelessWidget {
           enablePointerGlow: false,
           haptic: false,
           onTap: onTap,
-          child: GrassBagFresnelGlassSurface(
-            isPill: true,
-            elevated: false,
-            innerWell: !active,
-            interactive: true,
-            paintTopSheen: active,
-            tintColor: active ? activeTint : idleTint,
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5.5),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (icon != null) ...[
-                  Icon(icon, size: 12, color: fg),
-                  const SizedBox(width: 4),
-                ],
-                Text(
-                  label,
-                  style: TextStyle(
-                    fontFamily: monospace ? 'monospace' : null,
-                    fontSize: monospace ? 12.0 : 11.8,
-                    fontWeight: active ? FontWeight.w700 : FontWeight.w600,
-                    letterSpacing: monospace ? -0.1 : -0.05,
-                    color: fg,
-                  ),
-                ),
-                if (hasDot) ...[
-                  const SizedBox(width: 5),
-                  Container(
-                    width: 5.5,
-                    height: 5.5,
-                    decoration: BoxDecoration(
-                      color: t.isDark ? t.primaryHi : t.primary,
-                      shape: BoxShape.circle,
+          child: (isSolid || highContrast)
+              ? Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 5.5),
+                  decoration: ShapeDecoration(
+                    color: active ? activeTint : idleTint,
+                    shape: StadiumBorder(
+                      side: highContrast
+                          ? BorderSide(
+                              color: active ? t.primary : t.sepStrong,
+                              width: 1.0,
+                            )
+                          : BorderSide.none,
                     ),
                   ),
-                ],
-              ],
-            ),
-          ),
+                  child: keycapContent,
+                )
+              : GrassBagFresnelGlassSurface(
+                  isPill: true,
+                  elevated: false,
+                  innerWell: !active,
+                  interactive: true,
+                  paintTopSheen: active && isLiquid,
+                  tintColor: active ? activeTint : idleTint,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 5.5),
+                  child: keycapContent,
+                ),
         ),
       ),
     );
@@ -1272,6 +1330,10 @@ class _SearchFileGroupCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
     final textScale = MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.8);
     final (fileIcon, fileIconColor) = _resolveFileIcon(group.fileName, t);
 
@@ -1280,23 +1342,41 @@ class _SearchFileGroupCard extends StatelessWidget {
       if (m.line > maxLine) maxLine = m.line;
     }
     final digits = math.max(2, maxLine.toString().length);
-    final gutterWidth = (digits * 7.4 * textScale + 14.0).ceilToDouble();
+    final gutterWidth = (digits * 7.9 * textScale + 15.0).ceilToDouble();
 
-    final cardTint = t.isDark
-        ? Colors.white.withValues(alpha: 0.068)
-        : Colors.white.withValues(alpha: 0.74);
-    final headerBg = t.isDark
-        ? Colors.white.withValues(alpha: 0.032)
-        : t.primary.withValues(alpha: 0.032);
-    final gutterBg = t.isDark
-        ? Colors.white.withValues(alpha: 0.024)
-        : t.primary.withValues(alpha: 0.028);
-    final dividerColor = t.isDark
-        ? Colors.white.withValues(alpha: 0.085)
-        : t.sep.withValues(alpha: t.sep.a * 0.92);
-    final countPillTint = t.isDark
-        ? Colors.white.withValues(alpha: 0.09)
-        : t.primary.withValues(alpha: 0.085);
+    final cardTint = isSolid
+        ? t.cardSolid
+        : (t.isDark
+            ? Colors.white.withValues(alpha: isLiquid ? 0.062 : 0.082)
+            : Colors.white.withValues(alpha: isLiquid ? 0.72 : 0.84));
+    final headerBg = isSolid
+        ? (t.isDark
+            ? Color.lerp(t.cardSolid, Colors.white, 0.045)!
+            : Color.lerp(t.cardSolid, const Color(0xFF0E1E32), 0.035)!)
+        : (t.isDark
+            ? Colors.white.withValues(alpha: isLiquid ? 0.026 : 0.036)
+            : Color(isLiquid ? 0x070E1E32 : 0x0B0E1E32));
+    final gutterBg = isSolid
+        ? (t.isDark
+            ? Color.lerp(t.cardSolid, Colors.white, 0.030)!
+            : Color.lerp(t.cardSolid, const Color(0xFF0E1E32), 0.025)!)
+        : (t.isDark
+            ? Colors.white.withValues(alpha: isLiquid ? 0.020 : 0.028)
+            : Color(isLiquid ? 0x050E1E32 : 0x080E1E32));
+    final dividerColor = highContrast
+        ? t.sepStrong
+        : isSolid
+            ? t.sep
+            : (t.isDark
+                ? Colors.white.withValues(alpha: isLiquid ? 0.05 : 0.072)
+                : Color(isLiquid ? 0x0C0E1E32 : 0x120E1E32));
+    final dividerWidth = highContrast ? 1.0 : 0.5;
+    final showSectionRule = highContrast || !isLiquid;
+    final countPillTint = isSolid
+        ? (t.isDark ? t.fill2 : t.fill1)
+        : (t.isDark
+            ? Colors.white.withValues(alpha: isLiquid ? 0.08 : 0.10)
+            : t.primary.withValues(alpha: isLiquid ? 0.075 : 0.095));
 
     return GrassBagFresnelGlassSurface(
       key: ValueKey('workspace-search-group-${group.path}'),
@@ -1320,10 +1400,13 @@ class _SearchFileGroupCard extends StatelessWidget {
                 padding: const EdgeInsets.fromLTRB(12, 9, 10, 9),
                 decoration: BoxDecoration(
                   color: headerBg,
-                  border: collapsed
+                  border: collapsed || !showSectionRule
                       ? null
                       : Border(
-                          bottom: BorderSide(color: dividerColor, width: 0.5),
+                          bottom: BorderSide(
+                            color: dividerColor,
+                            width: dividerWidth,
+                          ),
                         ),
                 ),
                 child: Row(
@@ -1397,8 +1480,8 @@ class _SearchFileGroupCard extends StatelessWidget {
               for (var i = 0; i < group.matches.length; i++) ...[
                 if (i > 0)
                   Divider(
-                    height: 0.5,
-                    thickness: 0.5,
+                    height: dividerWidth,
+                    thickness: dividerWidth,
                     color: dividerColor,
                   ),
                 _buildMatchRow(
@@ -1407,6 +1490,10 @@ class _SearchFileGroupCard extends StatelessWidget {
                   gutterWidth: gutterWidth,
                   gutterBg: gutterBg,
                   dividerColor: dividerColor,
+                  dividerWidth: dividerWidth,
+                  showGutterRule: showSectionRule,
+                  ambientTier: ambientTier,
+                  highContrast: highContrast,
                   t: t,
                 ),
               ],
@@ -1421,6 +1508,10 @@ class _SearchFileGroupCard extends StatelessWidget {
     required double gutterWidth,
     required Color gutterBg,
     required Color dividerColor,
+    required double dividerWidth,
+    required bool showGutterRule,
+    required GrassBagGlassTier ambientTier,
+    required bool highContrast,
     required GrassBagTokens t,
   }) {
     final snippet = buildWorkspaceSearchSnippet(
@@ -1429,6 +1520,8 @@ class _SearchFileGroupCard extends StatelessWidget {
       regex: regex,
       caseSensitive: caseSensitive,
     );
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
     final codeFg = t.isDark
         ? Colors.white.withValues(alpha: 0.88)
         : t.text.withValues(alpha: 0.90);
@@ -1436,11 +1529,8 @@ class _SearchFileGroupCard extends StatelessWidget {
         ? t.primaryHi.withValues(alpha: 0.72)
         : t.primary.withValues(alpha: 0.74);
     final highlightBg = t.isDark
-        ? t.primaryHi.withValues(alpha: 0.24)
-        : t.primary.withValues(alpha: 0.14);
-    final highlightBorder = t.isDark
-        ? t.primaryHi.withValues(alpha: 0.42)
-        : t.primary.withValues(alpha: 0.28);
+        ? t.primaryHi.withValues(alpha: isLiquid ? 0.22 : (isSolid ? 0.28 : 0.25))
+        : t.primary.withValues(alpha: isLiquid ? 0.13 : (isSolid ? 0.18 : 0.15));
     final highlightFg = t.isDark ? const Color(0xFFE0F4FF) : t.primary;
 
     final baseStyle = TextStyle(
@@ -1469,8 +1559,10 @@ class _SearchFileGroupCard extends StatelessWidget {
             padding: const EdgeInsets.symmetric(horizontal: 3.5, vertical: 0.5),
             decoration: BoxDecoration(
               color: highlightBg,
-              borderRadius: BorderRadius.circular(4.5),
-              border: Border.all(color: highlightBorder, width: 0.5),
+              borderRadius: BorderRadius.circular(5.0),
+              border: highContrast
+                  ? Border.all(color: t.primary, width: 1.0)
+                  : null,
             ),
             child: Text(
               matchedText,
@@ -1519,9 +1611,14 @@ class _SearchFileGroupCard extends StatelessWidget {
                 padding: const EdgeInsets.fromLTRB(6, 6.5, 7, 6.5),
                 decoration: BoxDecoration(
                   color: gutterBg,
-                  border: Border(
-                    right: BorderSide(color: dividerColor, width: 0.5),
-                  ),
+                  border: showGutterRule
+                      ? Border(
+                          right: BorderSide(
+                            color: dividerColor,
+                            width: dividerWidth,
+                          ),
+                        )
+                      : null,
                 ),
                 child: Text(
                   '${match.line}',

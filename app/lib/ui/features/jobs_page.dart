@@ -355,9 +355,7 @@ class _JobsPageState extends ConsumerState<JobsPage> {
                               padding: EdgeInsets.only(bottom: 40 + botPad),
                               child: const Align(
                                 alignment: Alignment(0, -0.34),
-                                child: GrassBagFeatureSkeletonList(
-                                  preset: GrassBagFeatureSkeletonPreset.job,
-                                ),
+                                child: _JobsLoadingCapsule(),
                               ),
                             ),
                           )
@@ -427,6 +425,128 @@ class _JobsPageState extends ConsumerState<JobsPage> {
         ),
         ),
       ),
+    );
+  }
+}
+
+class _JobsLoadingCapsule extends StatelessWidget {
+  const _JobsLoadingCapsule();
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isFrosted = ambientTier == GrassBagGlassTier.frosted;
+    final fill = isSolid
+        ? t.cardSolid
+        : (t.isDark
+            ? Color.lerp(t.cardSolid, Colors.white, 0.05)!
+                .withValues(alpha: isFrosted ? 0.82 : 0.70)
+            : Colors.white.withValues(alpha: isFrosted ? 0.86 : 0.78));
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 28),
+      child: Center(
+        child: GrassBagFresnelGlassSurface(
+          isPill: true,
+          elevated: false,
+          paintTopSheen: false,
+          tintColor: fill,
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const SizedBox(
+                width: 26,
+                height: 26,
+                child: OverflowBox(
+                  alignment: Alignment.center,
+                  minWidth: 26,
+                  maxWidth: 26,
+                  minHeight: 84,
+                  maxHeight: 84,
+                  child: GrassBagFeatureSkeletonList(
+                    preset: GrassBagFeatureSkeletonPreset.job,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              ExcludeSemantics(
+                child: Text(
+                  '正在加载后台任务…',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w500,
+                    letterSpacing: -0.15,
+                    color: t.text2,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Lightweight flat superellipse/stadium recessed inner well for nesting inside
+/// [GrassBagCard] or floating sheets without double Fresnel rims, wireframe
+/// double borders, or plastic top sheen across Liquid, Frosted, and Solid tiers.
+class _JobInnerWell extends StatelessWidget {
+  const _JobInnerWell({
+    required this.child,
+    this.borderRadius = 12,
+    this.isPill = false,
+    this.padding,
+    this.tintColor,
+  });
+
+  final Widget child;
+  final double borderRadius;
+  final bool isPill;
+  final EdgeInsetsGeometry? padding;
+  final Color? tintColor;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final highContrast = MediaQuery.highContrastOf(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isFrosted = ambientTier == GrassBagGlassTier.frosted;
+
+    final Color bg;
+    if (isSolid) {
+      final baseUntinted = t.isDark
+          ? Color.lerp(t.cardSolid, Colors.white, 0.085)!
+          : const Color(0xFFF0F4F8);
+      bg = tintColor != null ? Color.alphaBlend(tintColor!, t.cardSolid) : baseUntinted;
+    } else {
+      bg = tintColor ??
+          (t.isDark
+              ? Colors.white.withValues(alpha: isFrosted ? 0.095 : 0.078)
+              : const Color(0x0D122436));
+    }
+
+    final side = highContrast
+        ? BorderSide(color: t.sepStrong, width: 1.0)
+        : BorderSide.none;
+    final ShapeBorder shape = isPill
+        ? StadiumBorder(side: side)
+        : RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(borderRadius),
+            side: side,
+          );
+
+    final Widget body = padding != null
+        ? Padding(padding: padding!, child: child)
+        : child;
+
+    return DecoratedBox(
+      decoration: ShapeDecoration(color: bg, shape: shape),
+      child: body,
     );
   }
 }
@@ -589,10 +709,8 @@ class _JobCard extends StatelessWidget {
                 onTap: onToggle,
                 enablePointerGlow: false,
                 haptic: true,
-                child: GrassBagFresnelGlassSurface(
+                child: _JobInnerWell(
                   isPill: true,
-                  innerWell: true,
-                  interactive: true,
                   padding: const EdgeInsets.symmetric(horizontal: 10.5, vertical: 5),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
@@ -634,10 +752,8 @@ class _JobCard extends StatelessWidget {
                       Navigator.of(context).popUntil((r) => r.isFirst);
                     }
                   },
-                  child: GrassBagFresnelGlassSurface(
+                  child: _JobInnerWell(
                     isPill: true,
-                    innerWell: true,
-                    interactive: true,
                     tintColor: (isFailed || isKilled) ? t.errSoft : t.primarySoft,
                     padding: const EdgeInsets.symmetric(horizontal: 10.5, vertical: 5),
                     child: Row(
@@ -671,10 +787,8 @@ class _JobCard extends StatelessWidget {
                         .read(appProvider.notifier)
                         .showToast('已复制任务日志到剪贴板', tone: ToastTone.ok);
                   },
-                  child: GrassBagFresnelGlassSurface(
+                  child: _JobInnerWell(
                     isPill: true,
-                    innerWell: true,
-                    interactive: true,
                     tintColor: t.primarySoft,
                     padding: const EdgeInsets.symmetric(horizontal: 10.5, vertical: 5),
                     child: Row(
@@ -695,10 +809,8 @@ class _JobCard extends StatelessWidget {
                   onTap: onRerun!,
                   enablePointerGlow: false,
                   haptic: true,
-                  child: GrassBagFresnelGlassSurface(
+                  child: _JobInnerWell(
                     isPill: true,
-                    innerWell: true,
-                    interactive: true,
                     tintColor: t.primarySoft,
                     padding: const EdgeInsets.symmetric(horizontal: 10.5, vertical: 5),
                     child: Row(
@@ -719,10 +831,8 @@ class _JobCard extends StatelessWidget {
                   onTap: onKill!,
                   enablePointerGlow: false,
                   haptic: true,
-                  child: GrassBagFresnelGlassSurface(
+                  child: _JobInnerWell(
                     isPill: true,
-                    innerWell: true,
-                    interactive: true,
                     tintColor: t.errSoft,
                     padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
                     child: Row(
@@ -828,7 +938,11 @@ class _JobLogConsoleState extends State<_JobLogConsole> {
             .clamp(minRunningHeight, 260.0);
     final logTier = resolveAmbientGlassTier(context);
     final logSolid = logTier == GrassBagGlassTier.solid;
-    final logBox = ClipRSuperellipse(
+    final highContrast = MediaQuery.highContrastOf(context);
+    final logBg = logSolid
+        ? Color.alphaBlend(t.codeBg, t.cardSolid)
+        : t.codeBg;
+    return ClipRSuperellipse(
       borderRadius: BorderRadius.circular(14),
       child: AnimatedContainer(
         duration: GrassBagMotion.duration(context, const Duration(milliseconds: 140)),
@@ -837,14 +951,11 @@ class _JobLogConsoleState extends State<_JobLogConsole> {
         height: viewportHeight,
         padding: const EdgeInsets.all(11),
         decoration: ShapeDecoration(
-          color: t.codeBg,
+          color: logBg,
           shape: RoundedSuperellipseBorder(
             borderRadius: BorderRadius.circular(14),
-            side: logSolid
-                ? BorderSide(
-                    color: t.isDark ? Colors.white.withValues(alpha: 0.08) : t.sep,
-                    width: 0.65,
-                  )
+            side: highContrast
+                ? BorderSide(color: t.sepStrong, width: 1.0)
                 : BorderSide.none,
           ),
         ),
@@ -941,19 +1052,6 @@ class _JobLogConsoleState extends State<_JobLogConsole> {
               ),
       ),
     );
-    if (logSolid) return logBox;
-    return CustomPaint(
-      foregroundPainter: GrassBagFresnelRimPainter(
-        isDark: t.isDark,
-        borderRadius: 14,
-        accent: t.isDark ? t.primaryHi : null,
-        innerWell: true,
-        frosted: logTier == GrassBagGlassTier.frosted,
-        paintTopSheen: false,
-        strokeWidth: 0.8,
-      ),
-      child: logBox,
-    );
   }
 }
 
@@ -1044,9 +1142,8 @@ class _LaunchJobSheetBodyState extends ConsumerState<_LaunchJobSheetBody> {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        GrassBagFresnelGlassSurface(
+        _JobInnerWell(
           borderRadius: 12,
-          innerWell: true,
           padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
           child: Row(
             children: [
@@ -1098,10 +1195,8 @@ class _LaunchJobSheetBodyState extends ConsumerState<_LaunchJobSheetBody> {
                   _syncDraft();
                   if (_err != null) setState(() => _err = null);
                 },
-                child: GrassBagFresnelGlassSurface(
+                child: _JobInnerWell(
                   isPill: true,
-                  innerWell: true,
-                  interactive: true,
                   padding: const EdgeInsets.symmetric(horizontal: 10.5, vertical: 6),
                   child: Text(
                     '${pair.$1} · ${pair.$2}',

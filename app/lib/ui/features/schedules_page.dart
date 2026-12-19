@@ -500,9 +500,7 @@ class _SchedulesPageState extends ConsumerState<SchedulesPage> {
                               padding: EdgeInsets.only(bottom: 40 + botPad),
                               child: const Align(
                                 alignment: Alignment(0, -0.36),
-                                child: GrassBagFeatureSkeletonList(
-                                  preset: GrassBagFeatureSkeletonPreset.schedule,
-                                ),
+                                child: _SchedulesLoadingCapsule(),
                               ),
                             ),
                           )
@@ -589,6 +587,130 @@ class _SchedulesPageState extends ConsumerState<SchedulesPage> {
   }
 }
 
+class _SchedulesLoadingCapsule extends StatelessWidget {
+  const _SchedulesLoadingCapsule();
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isFrosted = ambientTier == GrassBagGlassTier.frosted;
+    final fill = isSolid
+        ? t.cardSolid
+        : (t.isDark
+            ? Color.lerp(t.cardSolid, Colors.white, 0.05)!
+                .withValues(alpha: isFrosted ? 0.82 : 0.70)
+            : Colors.white.withValues(alpha: isFrosted ? 0.86 : 0.78));
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 28),
+      child: Center(
+        child: GrassBagFresnelGlassSurface(
+          isPill: true,
+          elevated: false,
+          paintTopSheen: false,
+          tintColor: fill,
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const SizedBox(
+                width: 26,
+                height: 26,
+                child: OverflowBox(
+                  alignment: Alignment.center,
+                  minWidth: 26,
+                  maxWidth: 26,
+                  minHeight: 84,
+                  maxHeight: 84,
+                  child: GrassBagFeatureSkeletonList(
+                    preset: GrassBagFeatureSkeletonPreset.schedule,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              ExcludeSemantics(
+                child: Text(
+                  '正在加载定时任务…',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w500,
+                    letterSpacing: -0.15,
+                    color: t.text2,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Lightweight flat superellipse/stadium recessed inner well for nesting inside
+/// [GrassBagCard] or floating sheets without double Fresnel rims, wireframe
+/// double borders, or plastic top sheen across Liquid, Frosted, and Solid tiers.
+class _ScheduleInnerWell extends StatelessWidget {
+  const _ScheduleInnerWell({
+    required this.child,
+    this.borderRadius = 12,
+    this.isPill = false,
+    this.padding,
+    this.width,
+    this.tintColor,
+  });
+
+  final Widget child;
+  final double borderRadius;
+  final bool isPill;
+  final EdgeInsetsGeometry? padding;
+  final double? width;
+  final Color? tintColor;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final highContrast = MediaQuery.highContrastOf(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isFrosted = ambientTier == GrassBagGlassTier.frosted;
+
+    final Color bg;
+    if (isSolid) {
+      final baseUntinted = t.isDark
+          ? Color.lerp(t.cardSolid, Colors.white, 0.085)!
+          : const Color(0xFFF0F4F8);
+      bg = tintColor != null ? Color.alphaBlend(tintColor!, t.cardSolid) : baseUntinted;
+    } else {
+      bg = tintColor ??
+          (t.isDark
+              ? Colors.white.withValues(alpha: isFrosted ? 0.095 : 0.078)
+              : const Color(0x0D122436));
+    }
+
+    final side = highContrast
+        ? BorderSide(color: t.sepStrong, width: 1.0)
+        : BorderSide.none;
+    final ShapeBorder shape = isPill
+        ? StadiumBorder(side: side)
+        : RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(borderRadius),
+            side: side,
+          );
+
+    final Widget body = (padding != null || width != null)
+        ? Container(width: width, padding: padding, child: child)
+        : child;
+
+    return DecoratedBox(
+      decoration: ShapeDecoration(color: bg, shape: shape),
+      child: body,
+    );
+  }
+}
+
 class _ScheduleCard extends StatelessWidget {
   const _ScheduleCard({
     required this.item,
@@ -670,9 +792,8 @@ class _ScheduleCard extends StatelessWidget {
                         if (item.cronExpr.trim().isNotEmpty)
                           ConstrainedBox(
                             constraints: const BoxConstraints(maxWidth: 132),
-                            child: GrassBagFresnelGlassSurface(
+                            child: _ScheduleInnerWell(
                               isPill: true,
-                              innerWell: true,
                               padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 2),
                               child: Text(
                                 item.cronExpr,
@@ -786,10 +907,8 @@ class _ScheduleCard extends StatelessWidget {
                     onTap: onRunNow,
                     enablePointerGlow: false,
                     haptic: true,
-                    child: GrassBagFresnelGlassSurface(
+                    child: _ScheduleInnerWell(
                       isPill: true,
-                      innerWell: true,
-                      interactive: connected && !runningNow,
                       tintColor: t.primarySoft,
                       padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
                       child: Row(
@@ -858,10 +977,8 @@ class _ScheduleCard extends StatelessWidget {
             duration: const Duration(milliseconds: 220),
             child: Padding(
               padding: const EdgeInsets.only(top: 10),
-              child: GrassBagFresnelGlassSurface(
+              child: _ScheduleInnerWell(
                 borderRadius: 12,
-                innerWell: true,
-                paintTopSheen: !t.isDark,
                 width: double.infinity,
                 tintColor: t.isDark ? t.codeBg : null,
                 padding: const EdgeInsets.all(10),
@@ -944,9 +1061,8 @@ class _CollapsibleSchedulePromptBoxState extends State<_CollapsibleSchedulePromp
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: isLong ? () => setState(() => _expanded = !_expanded) : null,
-      child: GrassBagFresnelGlassSurface(
+      child: _ScheduleInnerWell(
         borderRadius: 13,
-        innerWell: true,
         width: double.infinity,
         padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
         child: Column(
@@ -1261,9 +1377,8 @@ class _CreateScheduleSheetBodyState extends ConsumerState<_CreateScheduleSheetBo
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        GrassBagFresnelGlassSurface(
+        _ScheduleInnerWell(
           borderRadius: 12,
-          innerWell: true,
           padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7.5),
           child: Row(
             children: [
@@ -1305,10 +1420,8 @@ class _CreateScheduleSheetBodyState extends ConsumerState<_CreateScheduleSheetBo
                     });
                     _syncDirty();
                   },
-                  child: GrassBagFresnelGlassSurface(
+                  child: _ScheduleInnerWell(
                     isPill: true,
-                    innerWell: true,
-                    interactive: true,
                     tintColor: t.primarySoft,
                     padding: const EdgeInsets.symmetric(horizontal: 10.5, vertical: 6),
                     child: Text(
@@ -1442,9 +1555,8 @@ class _CreateScheduleSheetBodyState extends ConsumerState<_CreateScheduleSheetBo
             ),
             const SizedBox(height: 10),
           ],
-          GrassBagFresnelGlassSurface(
+          _ScheduleInnerWell(
             borderRadius: 14,
-            innerWell: true,
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,

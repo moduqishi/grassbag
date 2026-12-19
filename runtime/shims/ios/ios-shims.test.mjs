@@ -1067,6 +1067,276 @@ test('ios-dsh-slot-installer rejects tampered integrity, tar traversal/symlink e
   }
 });
 
+test('ios-dsh-slot-installer enforces HTTPS/explicit-loopback policy for dist.tarball URLs', async () => {
+  const { installDshIntoSlot } = await import('./ios-dsh-slot-installer.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gb-ios-dsh-https-'));
+
+  try {
+    const goodTgz = buildTestTarGz([
+      { name: 'package/package.json', data: JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.4' }) },
+      { name: 'package/lib/bin.js', data: 'export {};\n' },
+    ]);
+    const integrity = `sha512-${crypto.createHash('sha512').update(goodTgz).digest('base64')}`;
+
+    // 1. Reject plaintext non-loopback HTTP, illegal schemes, and mismatched-origin loopback HTTP
+    const rejectedCases = [
+      {
+        label: 'plaintext-http',
+        registries: ['https://reg.example.test'],
+        tarball: 'http://evil.example.test/dsh-0.3.4.tgz',
+      },
+      {
+        label: 'file-scheme',
+        registries: ['https://reg.example.test'],
+        tarball: 'file:///etc/passwd',
+      },
+      {
+        label: 'ftp-scheme',
+        registries: ['https://reg.example.test'],
+        tarball: 'ftp://reg.example.test/dsh-0.3.4.tgz',
+      },
+      {
+        label: 'loopback-not-configured',
+        registries: ['https://reg.example.test'],
+        tarball: 'http://127.0.0.1:9999/dsh-0.3.4.tgz',
+      },
+      {
+        label: 'loopback-different-origin',
+        registries: ['http://127.0.0.1:18080'],
+        tarball: 'http://127.0.0.1:19999/dsh-0.3.4.tgz',
+      },
+    ];
+
+    for (const item of rejectedCases) {
+      const requested = [];
+      const stageDir = path.join(tmp, `reject-${item.label}`);
+      const fetcher = async (url) => {
+        requested.push(url);
+        return makeFakeResponse(200, {
+          versions: {
+            '0.3.4': {
+              name: '@deepseek-ai/dsh',
+              version: '0.3.4',
+              dist: { tarball: item.tarball, integrity },
+            },
+          },
+        });
+      };
+
+      await assert.rejects(
+        () =>
+          installDshIntoSlot({
+            version: '0.3.4',
+            stageDir,
+            registries: item.registries,
+            fetcher,
+          }),
+        /拒绝不安全的 dist\.tarball 下载地址/,
+        `must reject tarball URL for case: ${item.label}`,
+      );
+      assert.equal(requested.includes(item.tarball), false, `must never fetch untrusted URL: ${item.tarball}`);
+      assert.equal(fs.existsSync(stageDir), false, 'failed stageDir must be cleaned up');
+    }
+
+    // 2. Allow same-origin loopback HTTP when explicitly passed in registries
+    for (const loopbackOrigin of ['http://127.0.0.1:18081', 'http://localhost:18082', 'http://[::1]:18083']) {
+      const stageDir = path.join(tmp, `allow-${crypto.randomBytes(4).toString('hex')}`);
+      const tarballUrl = `${loopbackOrigin}/tarballs/dsh-0.3.4.tgz`;
+      const fetcher = async (url) => {
+        if (url === tarballUrl) {
+          return makeFakeResponse(200, goodTgz, 'application/octet-stream');
+        }
+        return makeFakeResponse(200, {
+          versions: {
+            '0.3.4': {
+              name: '@deepseek-ai/dsh',
+              version: '0.3.4',
+              dist: { tarball: tarballUrl, integrity },
+            },
+          },
+        });
+      };
+      const res = await installDshIntoSlot({
+        version: '0.3.4',
+        stageDir,
+        registries: [loopbackOrigin],
+        fetcher,
+      });
+      assert.equal(res.ok, true);
+      assert.equal(res.registry, loopbackOrigin);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('ios-dsh-slot-installer caps packument response size via bounded buffer read instead of res.json()', async () => {
+  const { installDshIntoSlot, DEFAULT_MAX_PACKUMENT_BYTES } = await import('./ios-dsh-slot-installer.mjs');
+  assert.equal(DEFAULT_MAX_PACKUMENT_BYTES, 16 * 1024 * 1024);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gb-ios-dsh-packcap-'));
+  try {
+    // 1. Reject when Content-Length header exceeds maxPackumentBytes
+    const stageHeaderCap = path.join(tmp, 'stage-header-cap');
+    const oversizedPayload = JSON.stringify({ versions: { '0.3.5': { pad: 'x'.repeat(2048) } } });
+    await assert.rejects(
+      () =>
+        installDshIntoSlot({
+          version: '0.3.5',
+          stageDir: stageHeaderCap,
+          registries: ['https://reg.example.test'],
+          maxPackumentBytes: 512,
+          fetcher: async () => {
+            const res = makeFakeResponse(200, oversizedPayload);
+            res.json = async () => {
+              throw new Error('res.json() must not be invoked');
+            };
+            return res;
+          },
+        }),
+      /超出安全上限/,
+    );
+    assert.equal(fs.existsSync(stageHeaderCap), false);
+
+    // 2. Reject when streaming body exceeds maxPackumentBytes without Content-Length header
+    const stageStreamCap = path.join(tmp, 'stage-stream-cap');
+    await assert.rejects(
+      () =>
+        installDshIntoSlot({
+          version: '0.3.5',
+          stageDir: stageStreamCap,
+          registries: ['https://reg.example.test'],
+          maxPackumentBytes: 512,
+          fetcher: async () => ({
+            ok: true,
+            status: 200,
+            headers: new Map([['content-type', 'application/json']]),
+            async json() {
+              throw new Error('res.json() must not be invoked');
+            },
+            body: {
+              async *[Symbol.asyncIterator]() {
+                yield Buffer.from('{"versions":{"0.3.5":{"pad":"', 'utf8');
+                yield Buffer.from('A'.repeat(600), 'utf8');
+                yield Buffer.from('"}}}', 'utf8');
+              },
+            },
+          }),
+        }),
+      /超出安全上限/,
+    );
+    assert.equal(fs.existsSync(stageStreamCap), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('ios-dsh-slot-installer readTarNumber and extractTarGzSafe reject negative and overflowing GNU base-256 numbers', async () => {
+  const { readTarNumber, extractTarGzSafe } = await import('./ios-dsh-slot-installer.mjs');
+
+  // Valid positive base-256: 512
+  const valid512 = Buffer.from([0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x00]);
+  assert.equal(readTarNumber(valid512, 0, 12), 512);
+
+  // Exact Number.MAX_SAFE_INTEGER (0x001F_FFFF_FFFF_FFFF)
+  const maxSafe = Buffer.from([0x80, 0, 0, 0, 0, 0x1f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+  assert.equal(readTarNumber(maxSafe, 0, 12), Number.MAX_SAFE_INTEGER);
+
+  // Negative two's complement (0xFF... and 0xC0...)
+  const negAllFf = Buffer.alloc(12, 0xff);
+  assert.throws(() => readTarNumber(negAllFf, 0, 12), /拒绝 TAR 负数 base-256/);
+  const negC0 = Buffer.from([0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+  assert.throws(() => readTarNumber(negC0, 0, 12), /拒绝 TAR 负数 base-256/);
+
+  // Overflow: Number.MAX_SAFE_INTEGER + 1 (0x0020_0000_0000_0000) and high non-zero byte (0x81...)
+  const overflowOne = Buffer.from([0x80, 0, 0, 0, 0, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+  assert.throws(() => readTarNumber(overflowOne, 0, 12), /拒绝 TAR 溢出 base-256/);
+  const overflowHigh = Buffer.from([0x81, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+  assert.throws(() => readTarNumber(overflowHigh, 0, 12), /拒绝 TAR 溢出 base-256/);
+
+  // End-to-end TAR extraction with crafted base-256 size header
+  const buildCraftedSizeTarGz = (sizeFieldBytes) => {
+    const header = Buffer.alloc(512, 0);
+    header.write('package/index.js', 0, 'utf8');
+    header.write('0000644\0', 100, 'ascii');
+    header.write('0000000\0', 108, 'ascii');
+    header.write('0000000\0', 116, 'ascii');
+    sizeFieldBytes.copy(header, 124);
+    header.write(`${Math.floor(1735689600).toString(8).padStart(11, '0')}\0`, 136, 'ascii');
+    header.fill(0x20, 148, 156);
+    header.write('0', 156, 1, 'ascii');
+    header.write('ustar\0', 257, 'ascii');
+    header.write('00', 263, 'ascii');
+    let chksum = 0;
+    for (let i = 0; i < 512; i += 1) chksum += header[i];
+    header.write(`${chksum.toString(8).padStart(6, '0')}\0 `, 148, 'ascii');
+    return zlib.gzipSync(Buffer.concat([header, Buffer.alloc(1024, 0)]));
+  };
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gb-ios-dsh-base256-'));
+  try {
+    await assert.rejects(
+      () => extractTarGzSafe(buildCraftedSizeTarGz(negAllFf), path.join(tmp, 'neg')),
+      /拒绝 TAR 负数 base-256/,
+    );
+    await assert.rejects(
+      () => extractTarGzSafe(buildCraftedSizeTarGz(overflowOne), path.join(tmp, 'ovf')),
+      /拒绝 TAR 溢出 base-256/,
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('ios-dsh-slot-installer deferredLinks replaces dangling symlinks and rejects non-regular hardlink sources', async () => {
+  const { extractTarGzSafe } = await import('./ios-dsh-slot-installer.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gb-ios-dsh-links-'));
+
+  try {
+    // 1. Pre-existing dangling symlink at link target must be cleaned up via lstatSync (no EEXIST)
+    const destDangling = path.join(tmp, 'dangling-replace');
+    fs.mkdirSync(path.join(destDangling, 'bin'), { recursive: true });
+    fs.symlinkSync('nonexistent-target.js', path.join(destDangling, 'bin', 'cli.js'));
+
+    const tgzReplace = buildTestTarGz([
+      { name: 'package/lib/real.js', data: 'console.log("ok");\n' },
+      { name: 'package/bin/cli.js', type: '2', linkName: '../lib/real.js' },
+      { name: 'package/bin/cli-hard.js', type: '1', linkName: 'package/lib/real.js' },
+    ]);
+    await extractTarGzSafe(tgzReplace, destDangling, { filterUnused: false });
+    assert.equal(fs.readlinkSync(path.join(destDangling, 'bin', 'cli.js')), '../lib/real.js');
+    assert.equal(
+      fs.lstatSync(path.join(destDangling, 'bin', 'cli-hard.js')).ino,
+      fs.lstatSync(path.join(destDangling, 'lib', 'real.js')).ino,
+    );
+
+    // 2. Hardlink targeting a directory must be rejected
+    const destHardDir = path.join(tmp, 'hard-to-dir');
+    const tgzHardDir = buildTestTarGz([
+      { name: 'package/sub/', type: '5' },
+      { name: 'package/hl-dir', type: '1', linkName: 'package/sub' },
+    ]);
+    await assert.rejects(
+      () => extractTarGzSafe(tgzHardDir, destHardDir, { filterUnused: false }),
+      /拒绝硬链接指向非常规文件目标/,
+    );
+
+    // 3. Hardlink targeting a symlink (even pointing to a regular file) must be rejected
+    const destHardSym = path.join(tmp, 'hard-to-sym');
+    const tgzHardSym = buildTestTarGz([
+      { name: 'package/real.js', data: 'export const x = 1;\n' },
+      { name: 'package/sym.js', type: '2', linkName: 'real.js' },
+      { name: 'package/hl-sym.js', type: '1', linkName: 'package/sym.js' },
+    ]);
+    await assert.rejects(
+      () => extractTarGzSafe(tgzHardSym, destHardSym, { filterUnused: false }),
+      /拒绝硬链接指向非常规文件目标/,
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('ios-node-supervisor resolveWorkerResourceLimits enforces safe bounds and RAM scaling', async () => {
   const { resolveWorkerResourceLimits } = await import('./ios-node-supervisor.mjs');
   const GiB = 1024 * 1024 * 1024;

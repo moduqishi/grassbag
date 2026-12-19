@@ -48,6 +48,25 @@ function getDeflateRawSync() {
 const MAX_IMPORT_BYTES = 16 * 1024 * 1024;
 const MAX_ARCHIVE_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_ARCHIVE_EXTRACT_FILES = 64;
+export const MAX_ARCHIVE_TOTAL_UNPACKED_BYTES = 16 * 1024 * 1024;
+const RESERVED_PRESET_BUNDLE_FILES = new Set(['package.json', 'cordis.patch.yml']);
+
+/**
+ * Validate a relative path for an extra file inside a preset archive/bundle.
+ * Rejects empty paths, NUL / C0 control characters (and DEL), and any `/`
+ * segment that is empty, `.`, or `..` while allowing legitimate filenames
+ * such as `prompt..v2.md`.
+ */
+export function isSafePresetExtraRelPath(rel) {
+  if (typeof rel !== 'string' || !rel) return false;
+  if (/[\u0000-\u001f\u007f]/.test(rel)) return false;
+  const normalized = rel.replace(/\\/g, '/');
+  const segments = normalized.split('/');
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..') return false;
+  }
+  return true;
+}
 
 const PROTECTED_PRESET_IDS = new Set(['standard', 'readonly', 'minimal']);
 
@@ -108,7 +127,7 @@ export function buildZipBuffer(entries) {
     const cleanPath = String(entry.path || '')
       .replace(/\\/g, '/')
       .replace(/^\/+/, '');
-    if (!cleanPath || cleanPath.includes('..')) continue;
+    if (!isSafePresetExtraRelPath(cleanPath)) continue;
     const nameBuf = Buffer.from(cleanPath, 'utf8');
     const rawBuf = Buffer.isBuffer(entry.content) ? entry.content : Buffer.from(String(entry.content ?? ''), 'utf8');
     const sum = crc32(rawBuf);
@@ -2150,15 +2169,37 @@ async function materializeAndInstallPreset({
     await writeFile(join(stagingDir, 'cordis.patch.yml'), patchYaml, 'utf8');
 
     const resolvedStaging = resolve(stagingDir);
+    const seenLowerFiles = new Set(RESERVED_PRESET_BUNDLE_FILES);
+    const seenLowerDirs = new Set();
     for (const extra of extraFiles) {
-      const cleanRel = String(extra.path || '')
+      const cleanRel = String(extra?.path || '')
         .replace(/\\/g, '/')
         .replace(/^\/+/, '');
-      if (!cleanRel || cleanRel.includes('..') || cleanRel === 'package.json' || cleanRel === 'cordis.patch.yml') continue;
+      if (!isSafePresetExtraRelPath(cleanRel)) continue;
+      const lowerRel = cleanRel.toLowerCase();
+      if (RESERVED_PRESET_BUNDLE_FILES.has(lowerRel)) continue;
+      if (seenLowerFiles.has(lowerRel) || seenLowerDirs.has(lowerRel)) continue;
+      const segments = lowerRel.split('/');
+      let hasCollision = false;
+      let dirPrefix = '';
+      for (let i = 0; i < segments.length - 1; i++) {
+        dirPrefix = dirPrefix ? `${dirPrefix}/${segments[i]}` : segments[i];
+        if (seenLowerFiles.has(dirPrefix)) {
+          hasCollision = true;
+          break;
+        }
+      }
+      if (hasCollision) continue;
       const dest = resolve(resolvedStaging, cleanRel);
       if (!dest.startsWith(`${resolvedStaging}${sep}`)) continue;
       await mkdir(dirname(dest), { recursive: true });
       await writeFile(dest, extra.content);
+      seenLowerFiles.add(lowerRel);
+      dirPrefix = '';
+      for (let i = 0; i < segments.length - 1; i++) {
+        dirPrefix = dirPrefix ? `${dirPrefix}/${segments[i]}` : segments[i];
+        seenLowerDirs.add(dirPrefix);
+      }
     }
 
     // Swap stagingDir into targetDir atomically on the shared presets root filesystem.
@@ -2386,14 +2427,47 @@ export async function importPresetPackage({ ctx, gateway, hub, peer, body }) {
       const commonPrefix = stripCommonArchivePrefix(fileEntries.map((e) => e.path));
       const filesByRel = new Map();
       let extractedCount = 0;
+      let totalUnpackedBytes = 0;
       for (const entry of fileEntries) {
         if (extractedCount >= MAX_ARCHIVE_EXTRACT_FILES) break;
         if (entry.size > MAX_ARCHIVE_FILE_BYTES) continue;
         const rel = commonPrefix && entry.path.startsWith(commonPrefix)
           ? entry.path.slice(commonPrefix.length)
           : entry.path;
-        if (!rel || rel.includes('..')) continue;
-        const extracted = await readArchiveEntry(archivePath, entry.path, { maxBytes: MAX_ARCHIVE_FILE_BYTES });
+        if (!isSafePresetExtraRelPath(rel)) continue;
+        const remainingBytes = MAX_ARCHIVE_TOTAL_UNPACKED_BYTES - totalUnpackedBytes;
+        const declaredSize = Number.isFinite(entry.size) && entry.size > 0 ? entry.size : 0;
+        if (declaredSize > remainingBytes) {
+          throw new GbridgeError(
+            413,
+            'gbridge/payload_too_large',
+            `preset archive exceeds ${Math.round(MAX_ARCHIVE_TOTAL_UNPACKED_BYTES / (1024 * 1024))}MB unpacked limit`,
+          );
+        }
+        let extracted;
+        try {
+          extracted = await readArchiveEntry(archivePath, entry.path, {
+            maxBytes: Math.min(MAX_ARCHIVE_FILE_BYTES, remainingBytes),
+          });
+        } catch (err) {
+          if (err?.status === 413) {
+            throw new GbridgeError(
+              413,
+              'gbridge/payload_too_large',
+              `preset archive exceeds ${Math.round(MAX_ARCHIVE_TOTAL_UNPACKED_BYTES / (1024 * 1024))}MB unpacked limit`,
+            );
+          }
+          throw err;
+        }
+        const unpackedLen = extracted?.bytes?.length ?? 0;
+        totalUnpackedBytes += unpackedLen;
+        if (totalUnpackedBytes > MAX_ARCHIVE_TOTAL_UNPACKED_BYTES) {
+          throw new GbridgeError(
+            413,
+            'gbridge/payload_too_large',
+            `preset archive exceeds ${Math.round(MAX_ARCHIVE_TOTAL_UNPACKED_BYTES / (1024 * 1024))}MB unpacked limit`,
+          );
+        }
         filesByRel.set(rel, extracted.bytes);
         extractedCount++;
       }
@@ -2493,7 +2567,7 @@ export async function importPresetPackage({ ctx, gateway, hub, peer, body }) {
         const mdEntry =
           [...filesByRel.entries()].find(([rel]) => /^prompt/i.test(basename(rel)) && /\.(md|txt)$/i.test(rel)) ||
           [...filesByRel.entries()].find(([rel]) => /\.(md|txt)$/i.test(rel) && !/^readme/i.test(basename(rel))) ||
-          [...filesByRel.entries()].find(([rel]) => /\.json$/i.test(rel) && basename(rel) !== 'package.json');
+          [...filesByRel.entries()].find(([rel]) => /\.json$/i.test(rel) && basename(rel).toLowerCase() !== 'package.json');
 
         if (!mdEntry) {
           throw new GbridgeError(

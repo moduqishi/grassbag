@@ -832,4 +832,169 @@ void main() {
       expect(capturedBodies[1].containsKey('paths'), isFalse);
     });
   });
+
+  group('GbridgeHttpTransport loopback proxy bypass & SSE redirect hardening', () {
+    test('probeDshSseVersion does not follow 302 redirects and returns null', () async {
+      final sseTargetServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final redirectServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() async {
+        await sseTargetServer.close(force: true);
+        await redirectServer.close(force: true);
+      });
+
+      var targetHits = 0;
+      sseTargetServer.listen((req) async {
+        targetHits++;
+        req.response.statusCode = 200;
+        req.response.headers.contentType = ContentType('text', 'event-stream', charset: 'utf-8');
+        req.response.write('data: {"graph":{"release":{"version":"2.4.6"}}}\n\n');
+        await req.response.close();
+      });
+
+      var redirectHits = 0;
+      redirectServer.listen((req) async {
+        redirectHits++;
+        req.response.statusCode = HttpStatus.found;
+        req.response.headers.set(
+          HttpHeaders.locationHeader,
+          'http://127.0.0.1:${sseTargetServer.port}/plugins/events',
+        );
+        req.response.write('redirecting to another sse endpoint');
+        await req.response.close();
+      });
+
+      final redirectTransport = GbridgeHttpTransport(
+        HostEndpoint.http(baseUri: Uri.parse('http://127.0.0.1:${redirectServer.port}')),
+      );
+      addTearDown(() => redirectTransport.close(force: true));
+
+      final probed = await redirectTransport.probeDshSseVersion(timeout: const Duration(seconds: 2));
+      expect(probed, isNull);
+      expect(redirectHits, 1);
+      expect(targetHits, 0, reason: 'probeDshSseVersion must not follow 3xx redirects');
+
+      // Sanity check: the target SSE endpoint itself returns the version when probed directly.
+      final directTransport = GbridgeHttpTransport(
+        HostEndpoint.http(baseUri: Uri.parse('http://127.0.0.1:${sseTargetServer.port}')),
+      );
+      addTearDown(() => directTransport.close(force: true));
+
+      final directVersion = await directTransport.probeDshSseVersion(timeout: const Duration(seconds: 2));
+      expect(directVersion, '2.4.6');
+      expect(targetHits, 1);
+    });
+
+    test('loopback HostEndpoint routes DIRECT bypassing external proxy while remote hosts still use proxy', () async {
+      final targetServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final proxyServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() async {
+        await targetServer.close(force: true);
+        await proxyServer.close(force: true);
+      });
+
+      var targetHits = 0;
+      String? targetAuth;
+      String? targetCookie;
+      targetServer.listen((req) async {
+        targetHits++;
+        targetAuth = req.headers.value(HttpHeaders.authorizationHeader);
+        targetCookie = req.headers.value(HttpHeaders.cookieHeader);
+        req.response.statusCode = 200;
+        req.response.headers.contentType = ContentType.json;
+        req.response.write('{"via":"direct"}');
+        await req.response.close();
+      });
+
+      var proxyHits = 0;
+      final proxySeenHosts = <String>[];
+      proxyServer.listen((req) async {
+        proxyHits++;
+        proxySeenHosts.add(req.headers.host ?? '');
+        req.response.statusCode = 200;
+        req.response.headers.contentType = ContentType.json;
+        req.response.write('{"via":"proxy"}');
+        await req.response.close();
+      });
+
+      final proxyLookupHosts = <String>[];
+
+      await HttpOverrides.runZoned(
+        () async {
+          // 1. Live loopback request with Bearer token & dsh-auth cookie goes DIRECT and never hits proxy.
+          final loopbackTransport = GbridgeHttpTransport(
+            HostEndpoint.http(
+              baseUri: Uri.parse('http://127.0.0.1:${targetServer.port}'),
+              token: 'tok-loopback-secret',
+              cookie: 'dsh-auth-v1=cookie-loopback-secret',
+            ),
+          );
+          addTearDown(() => loopbackTransport.close(force: true));
+
+          final loopbackRes = await loopbackTransport.requestJson('GET', '/gbridge/v1/ping');
+          expect(loopbackRes['via'], 'direct');
+          expect(targetHits, 1);
+          expect(targetAuth, 'Bearer tok-loopback-secret');
+          expect(targetCookie, 'dsh-auth-v1=cookie-loopback-secret');
+          expect(proxyHits, 0, reason: 'loopback HostEndpoint must bypass external proxy');
+          expect(proxyLookupHosts, isEmpty, reason: 'DIRECT client must not query env proxy for 127.0.0.1');
+
+          // 2. Additional loopback forms (localhost, *.localhost, 127.0.0.0/8, 0.0.0.0, ::1, ::ffff:127.x.x.x,
+          //    case & trailing dot) must also bypass proxy lookup completely.
+          for (final loopbackUri in [
+            'http://localhost:${targetServer.port}',
+            'http://LOCALHOST.:${targetServer.port}',
+            'http://sub.localhost:1',
+            'http://127.0.0.2:1',
+            'http://0.0.0.0:1',
+            'http://[::1]:1',
+            'http://[::ffff:127.0.0.1]:1',
+          ]) {
+            final t = GbridgeHttpTransport(
+              HostEndpoint.http(
+                baseUri: Uri.parse(loopbackUri),
+                token: 'tok-loopback-secret',
+                cookie: 'dsh-auth-v1=cookie-loopback-secret',
+              ),
+              timeout: const Duration(milliseconds: 400),
+            );
+            try {
+              await t.requestJson('GET', '/gbridge/v1/ping');
+            } catch (_) {
+              // Unbound loopback ports / unresolvable *.localhost are expected to fail directly, never via proxy.
+            } finally {
+              t.close(force: true);
+            }
+          }
+          expect(proxyHits, 0, reason: 'no loopback variant may leak credentials to external proxy');
+          expect(proxyLookupHosts, isEmpty, reason: 'no loopback variant may invoke findProxyFromEnvironment');
+
+          // 3. Non-loopback remote hosts remain unaffected and continue using the configured proxy.
+          for (final remoteUri in const [
+            'http://remote.example.test:8080',
+            'http://localhost.example.com:8080',
+            'http://192.168.1.10:8080',
+            'http://[::ffff:192.168.1.10]:8080',
+          ]) {
+            final remoteTransport = GbridgeHttpTransport(
+              HostEndpoint.http(baseUri: Uri.parse(remoteUri)),
+            );
+            try {
+              final remoteRes = await remoteTransport.requestJson('GET', '/gbridge/v1/ping');
+              expect(remoteRes['via'], 'proxy', reason: 'expected $remoteUri to route via proxy');
+            } finally {
+              remoteTransport.close(force: true);
+            }
+          }
+          expect(proxyHits, 4);
+          expect(proxyLookupHosts.length, greaterThanOrEqualTo(4));
+          expect(proxySeenHosts, contains('remote.example.test'));
+          expect(proxySeenHosts, contains('localhost.example.com'));
+        },
+        findProxyFromEnvironment: (uri, _) {
+          proxyLookupHosts.add(uri.host);
+          return 'PROXY 127.0.0.1:${proxyServer.port}';
+        },
+      );
+    });
+  });
 }

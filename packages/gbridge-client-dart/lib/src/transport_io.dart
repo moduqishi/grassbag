@@ -72,6 +72,46 @@ class GbridgeHttpTransport {
     }
   }
 
+  static bool _isLoopbackHost(String host) {
+    var normalized = host.trim().toLowerCase();
+    if (normalized.isEmpty) return false;
+    if (normalized.startsWith('[') && normalized.endsWith(']') && normalized.length > 2) {
+      normalized = normalized.substring(1, normalized.length - 1).trim();
+    }
+    while (normalized.endsWith('.')) {
+      normalized = normalized.substring(0, normalized.length - 1);
+    }
+    if (normalized.isEmpty) return false;
+    if (normalized == 'localhost' ||
+        (normalized.endsWith('.localhost') && normalized.length > '.localhost'.length)) {
+      return true;
+    }
+    final zoneIdx = normalized.indexOf('%');
+    final addrCandidate = zoneIdx == -1 ? normalized : normalized.substring(0, zoneIdx);
+    final addr = InternetAddress.tryParse(addrCandidate);
+    if (addr == null) return false;
+    if (addr.isLoopback) return true;
+    final raw = addr.rawAddress;
+    if (addr.type == InternetAddressType.IPv4 && raw.length == 4) {
+      return raw[0] == 127 || (raw[0] == 0 && raw[1] == 0 && raw[2] == 0 && raw[3] == 0);
+    }
+    if (addr.type == InternetAddressType.IPv6 && raw.length == 16) {
+      var isIpv4Mapped = raw[10] == 0xff && raw[11] == 0xff;
+      if (isIpv4Mapped) {
+        for (var i = 0; i < 10; i++) {
+          if (raw[i] != 0) {
+            isIpv4Mapped = false;
+            break;
+          }
+        }
+      }
+      if (isIpv4Mapped && raw[12] == 127) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   static HttpClient _createHttpClient(
     HostEndpoint endpoint, {
     bool allowBadCertificates = false,
@@ -93,9 +133,12 @@ class GbridgeHttpTransport {
       client.badCertificateCallback = (_, host, port) =>
           host.toLowerCase() == targetHost && port == targetPort;
     }
-    if (endpoint.isUnixSocket) {
-      // Never route Unix Domain Socket `http://localhost/...` traffic through env HTTP_PROXY!
+    if (endpoint.isUnixSocket || (baseUri != null && _isLoopbackHost(baseUri.host))) {
+      // Never route Unix Domain Socket or loopback TCP (`localhost`, `127.0.0.0/8`, `::1`, ...)
+      // traffic through env/system proxies so Bearer tokens and `dsh-auth-*` cookies never leak.
       client.findProxy = (_) => 'DIRECT';
+    }
+    if (endpoint.isUnixSocket) {
       final addr = InternetAddress(
         endpoint.unixSocketPath!,
         type: InternetAddressType.unix,
@@ -393,8 +436,13 @@ class GbridgeHttpTransport {
     try {
       final uri = endpoint.resolveHttpUri('/plugins/events');
       req = await _openUrlWithTimeout('GET', uri, rem());
+      req.followRedirects = false;
       req.headers.set(HttpHeaders.acceptHeader, 'text/event-stream');
       final res = await _closeRequestWithTimeout(req, rem());
+      if (res.statusCode >= 300 && res.statusCode < 400) {
+        unawaited(_drainResponseWithTimeout(res, const Duration(milliseconds: 500)).catchError((_) {}));
+        return null;
+      }
       if (res.statusCode != 200) {
         unawaited(_drainResponseWithTimeout(res, const Duration(milliseconds: 500)).catchError((_) {}));
         return null;

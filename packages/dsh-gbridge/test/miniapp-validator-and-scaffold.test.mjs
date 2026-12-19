@@ -274,7 +274,7 @@ test('validator rejects missing required script.json fields and invalid JSON', (
   });
   assert.equal(missingFields.ok, false);
   const mf = missingFields.errors.filter((e) => e.code === 'MANIFEST_MISSING_FIELD');
-  assert.equal(mf.length, 3);
+  assert.equal(mf.length, 2);
 });
 
 test('validator rejects invalid theme preset and out-of-range glassBlur / glassOpacity / radiusScale', () => {

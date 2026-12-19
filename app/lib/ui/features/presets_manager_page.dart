@@ -995,19 +995,23 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
             ],
           ),
           const SizedBox(height: 6),
-          Container(
+          ConstrainedBox(
             constraints: const BoxConstraints(maxHeight: 190),
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: t.fill2,
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: t.sep, width: 0.6),
-            ),
-            child: SingleChildScrollView(
-              child: SelectableText(
-                persona,
-                contextMenuBuilder: buildGrassBagEditableContextMenu,
-                style: TextStyle(fontSize: 12.5, color: t.text, height: 1.45),
+            child: GrassBagFresnelGlassSurface(
+              key: const ValueKey('preset-detail-persona-well'),
+              width: double.infinity,
+              borderRadius: 14,
+              innerWell: true,
+              elevated: false,
+              paintTopSheen: false,
+              padding: const EdgeInsets.all(12),
+              clipBehavior: Clip.antiAlias,
+              child: SingleChildScrollView(
+                child: SelectableText(
+                  persona,
+                  contextMenuBuilder: buildGrassBagEditableContextMenu,
+                  style: TextStyle(fontSize: 12.5, color: t.text, height: 1.45),
+                ),
               ),
             ),
           ),
@@ -1027,17 +1031,37 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
             children: [
               for (final pl in d.plugins)
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                  decoration: BoxDecoration(
-                    color: pl.disabled ? t.fill2 : t.primarySoft,
-                    borderRadius: BorderRadius.circular(8),
+                  key: ValueKey('preset-detail-plugin-chip-${pl.id}'),
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  decoration: ShapeDecoration(
+                    color: pl.disabled
+                        ? (t.isDark
+                            ? Colors.white.withValues(alpha: 0.06)
+                            : const Color(0x0D122436))
+                        : t.primarySoft,
+                    shape: StadiumBorder(
+                      side: pl.disabled
+                          ? BorderSide.none
+                          : BorderSide(
+                              color: t.primary.withValues(
+                                alpha: t.isDark ? 0.26 : 0.16,
+                              ),
+                              width: 0.5,
+                            ),
+                    ),
                   ),
                   child: Text(
                     pl.id,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       fontSize: 11.5,
                       fontWeight: FontWeight.w500,
-                      color: pl.disabled ? t.text3 : t.primary,
+                      color: pl.disabled
+                          ? t.text3
+                          : (t.isDark
+                              ? Color.lerp(t.primary, Colors.white, 0.22)!
+                              : t.primary),
                       decoration: pl.disabled ? TextDecoration.lineThrough : null,
                     ),
                   ),
@@ -1111,23 +1135,32 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
             expanded: _showYaml,
             child: Padding(
               padding: const EdgeInsets.only(top: 6),
-              child: Container(
+              child: ConstrainedBox(
                 constraints: const BoxConstraints(maxHeight: 220),
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: t.codeBg,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: t.sep, width: 0.6),
-                ),
-                child: SingleChildScrollView(
-                  child: SelectableText(
-                    yaml,
-                    contextMenuBuilder: buildGrassBagEditableContextMenu,
-                    style: TextStyle(
-                      fontFamily: 'monospace',
-                      fontSize: 11.5,
-                      color: t.text,
-                      height: 1.4,
+                child: GrassBagFresnelGlassSurface(
+                  key: const ValueKey('preset-detail-yaml-well'),
+                  width: double.infinity,
+                  borderRadius: 14,
+                  innerWell: true,
+                  elevated: false,
+                  paintTopSheen: false,
+                  padding: const EdgeInsets.all(12),
+                  clipBehavior: Clip.antiAlias,
+                  tintColor: resolveAmbientGlassTier(context) == GrassBagGlassTier.solid
+                      ? t.codeBg
+                      : (t.isDark
+                          ? t.codeBg.withValues(alpha: 0.56)
+                          : const Color(0x11122436)),
+                  child: SingleChildScrollView(
+                    child: SelectableText(
+                      yaml,
+                      contextMenuBuilder: buildGrassBagEditableContextMenu,
+                      style: TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 11.5,
+                        color: t.text,
+                        height: 1.4,
+                      ),
                     ),
                   ),
                 ),
@@ -1293,16 +1326,15 @@ class _ImportPresetSheetBodyState extends ConsumerState<_ImportPresetSheetBody> 
                     pressedScale: 0.985,
                     borderRadius: 16,
                     onTap: _pickFile,
-                    child: Container(
+                    child: GrassBagFresnelGlassSurface(
+                      key: const ValueKey('preset-import-picker-well'),
+                      borderRadius: 16,
+                      innerWell: true,
+                      elevated: false,
+                      paintTopSheen: false,
+                      tintColor: _picked != null ? t.primarySoft : null,
                       padding: const EdgeInsets.all(16),
-                      decoration: BoxDecoration(
-                        color: _picked != null ? t.primarySoft : t.fill2,
-                        borderRadius: BorderRadius.circular(16),
-                        border: Border.all(
-                          color: _picked != null ? t.primary.withValues(alpha: 0.45) : t.sep,
-                          width: 1,
-                        ),
-                      ),
+                      clipBehavior: Clip.antiAlias,
                       child: Row(
                         children: [
                           GrassBagFrostedIconBadge(

@@ -3246,21 +3246,40 @@ class ScriptingParser {
     _skipWs();
     final quote = _peek();
     if (quote != 0x27 && quote != 0x22) _fail('缺少字符串引号');
+    final startPos = _pos;
     _pos++;
     final sb = StringBuffer();
     while (!_eof) {
+      final charPos = _pos;
       final c = _src.codeUnitAt(_pos++);
       if (c == quote) return sb.toString();
+      if (c == 0x0A || c == 0x0D) {
+        _fail('字符串字面量中不允许未转义的换行符', charPos);
+      }
       if (c == 0x5C /* \ */ && !_eof) {
         sb.write(_readEscape());
       } else {
         sb.writeCharCode(c);
       }
     }
-    _fail('字符串未正确闭合');
+    _fail('字符串未正确闭合', startPos);
+  }
+
+  static bool _isHexDigits(String s) {
+    if (s.isEmpty) return false;
+    for (var i = 0; i < s.length; i++) {
+      final c = s.codeUnitAt(i);
+      final isHex =
+          (c >= 0x30 && c <= 0x39) || // 0-9
+          (c >= 0x41 && c <= 0x46) || // A-F
+          (c >= 0x61 && c <= 0x66); // a-f
+      if (!isHex) return false;
+    }
+    return true;
   }
 
   String _readEscape() {
+    final escapeStart = _pos - 1;
     final e = _src.codeUnitAt(_pos++);
     switch (e) {
       case 0x6E: // n
@@ -3269,6 +3288,12 @@ class ScriptingParser {
         return '\r';
       case 0x74: // t
         return '\t';
+      case 0x62: // b
+        return '\b';
+      case 0x66: // f
+        return '\f';
+      case 0x76: // v
+        return '\v';
       case 0x5C: // \
         return '\\';
       case 0x27: // '
@@ -3297,24 +3322,46 @@ class ScriptingParser {
         }
         return 'x';
       case 0x75: // u
-        if (_peek() == 0x7B) {
+        if (!_eof && _peek() == 0x7B) {
           _pos++;
           final start = _pos;
-          while (!_eof && _peek() != 0x7D) {
+          while (!_eof && _peek() != 0x7D && _peek() != 0x0A && _peek() != 0x0D) {
             _pos++;
           }
+          if (_eof || _peek() != 0x7D) {
+            _fail('Unicode 码点转义序列未闭合', escapeStart);
+          }
           final hex = _src.substring(start, _pos);
-          if (!_eof) _pos++;
-          final code = int.tryParse(hex, radix: 16);
-          return code != null ? String.fromCharCode(code) : '';
+          _pos++; // consume '}'
+          if (hex.isEmpty) {
+            _fail('空的 Unicode 码点转义序列 "\\u{}"', escapeStart);
+          }
+          if (!_isHexDigits(hex)) {
+            _fail('非法的 Unicode 码点转义序列 "\\u{$hex}"', escapeStart);
+          }
+          final trimmed = hex.replaceFirst(RegExp(r'^0+'), '');
+          final int code;
+          if (trimmed.isEmpty) {
+            code = 0;
+          } else if (trimmed.length > 6) {
+            _fail('Unicode 码点超出有效范围 (0x0..0x10FFFF): "\\u{$hex}"', escapeStart);
+          } else {
+            code = int.parse(trimmed, radix: 16);
+          }
+          if (code < 0 || code > 0x10FFFF) {
+            _fail('Unicode 码点超出有效范围 (0x0..0x10FFFF): "\\u{$hex}"', escapeStart);
+          }
+          return String.fromCharCode(code);
         }
-        if (_pos + 4 <= _len) {
-          final hex = _src.substring(_pos, _pos + 4);
-          _pos += 4;
-          final code = int.tryParse(hex, radix: 16);
-          return code != null ? String.fromCharCode(code) : '';
+        if (_pos + 4 > _len) {
+          _fail('非法的 Unicode 转义序列，\\u 后需要 4 位十六进制数字', escapeStart);
         }
-        return 'u';
+        final hex = _src.substring(_pos, _pos + 4);
+        if (!_isHexDigits(hex)) {
+          _fail('非法的 Unicode 转义序列 "\\u$hex"', escapeStart);
+        }
+        _pos += 4;
+        return String.fromCharCode(int.parse(hex, radix: 16));
       default:
         return String.fromCharCode(e);
     }
@@ -3353,25 +3400,65 @@ class ScriptingParser {
     _fail('模板字符串未正确闭合');
   }
 
+  static const _validRegexFlags = <int>{
+    0x64, // d
+    0x67, // g
+    0x69, // i
+    0x6D, // m
+    0x73, // s
+    0x75, // u
+    0x76, // v
+    0x79, // y
+  };
+
   ScRegexLiteralExpr _parseRegexLiteral() {
+    _skipWs();
+    final regexStart = _pos;
     _expectSym('/');
     final sb = StringBuffer();
     var inClass = false;
+    var closed = false;
     while (!_eof) {
+      final charPos = _pos;
       final c = _src.codeUnitAt(_pos++);
-      if (c == 0x5C /* \ */ && !_eof) {
+      if (c == 0x0A || c == 0x0D || c == 0x2028 || c == 0x2029) {
+        _fail('正则表达式字面量中不允许未转义的行终结符', charPos);
+      }
+      if (c == 0x5C /* \ */) {
+        if (_eof) {
+          _fail('正则表达式字面量未闭合', regexStart);
+        }
+        final nextPos = _pos;
+        final next = _src.codeUnitAt(_pos++);
+        if (next == 0x0A || next == 0x0D || next == 0x2028 || next == 0x2029) {
+          _fail('正则表达式字面量中不允许行终结符', nextPos);
+        }
         sb.writeCharCode(c);
-        sb.writeCharCode(_src.codeUnitAt(_pos++));
+        sb.writeCharCode(next);
         continue;
       }
       if (c == 0x5B) inClass = true;
       if (c == 0x5D) inClass = false;
-      if (c == 0x2F && !inClass) break;
+      if (c == 0x2F && !inClass) {
+        closed = true;
+        break;
+      }
       sb.writeCharCode(c);
     }
+    if (!closed) {
+      _fail('正则表达式字面量未闭合', regexStart);
+    }
     final flagStart = _pos;
-    while (!_eof && _isIdentStart(_peek())) {
-      _pos++;
+    final seenFlags = <int>{};
+    while (!_eof && _isIdentPart(_peek())) {
+      final flagPos = _pos;
+      final fc = _src.codeUnitAt(_pos++);
+      if (!_validRegexFlags.contains(fc)) {
+        _fail('正则表达式包含非法修饰符 "${String.fromCharCode(fc)}"', flagPos);
+      }
+      if (!seenFlags.add(fc)) {
+        _fail('正则表达式包含重复修饰符 "${String.fromCharCode(fc)}"', flagPos);
+      }
     }
     return ScRegexLiteralExpr(sb.toString(), _src.substring(flagStart, _pos));
   }

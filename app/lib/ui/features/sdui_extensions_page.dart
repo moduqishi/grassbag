@@ -124,8 +124,16 @@ class _SduiExtensionsPageState extends ConsumerState<SduiExtensionsPage> {
       return err;
     }
 
-    return GrassBagGlassPage(
-      child: Scaffold(
+    final ambientTier = resolveAmbientGlassTier(context);
+    final effectiveTier = resolveEffectiveGlassTier(context, state.glassTier);
+    final resolvedGlassTier = effectiveTier.index > ambientTier.index
+        ? effectiveTier
+        : ambientTier;
+
+    return GrassBagGlassTierScope(
+      tier: resolvedGlassTier,
+      child: GrassBagGlassPage(
+        child: Scaffold(
         backgroundColor: Colors.transparent,
         body: GrassBagScrollProgressHost(
           builder: (context, scrollProgress) => Stack(
@@ -315,6 +323,7 @@ class _SduiExtensionsPageState extends ConsumerState<SduiExtensionsPage> {
         ),
         ),
       ),
+      ),
     );
   }
 }
@@ -355,12 +364,15 @@ class _SduiFramelessLoadingPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final isSolid = resolveAmbientGlassTier(context) == GrassBagGlassTier.solid;
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
     final fill = isSolid
         ? t.cardSolid
         : (t.isDark
-            ? Color.lerp(t.cardSolid, Colors.white, 0.05)!.withValues(alpha: 0.72)
-            : Colors.white.withValues(alpha: 0.80));
+            ? Color.lerp(t.cardSolid, Colors.white, 0.05)!
+                .withValues(alpha: isLiquid ? 0.58 : 0.74)
+            : Colors.white.withValues(alpha: isLiquid ? 0.68 : 0.84));
 
     return Semantics(
       label: label,
@@ -425,21 +437,20 @@ class _SduiFramelessEmptyHero extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final isSolid = resolveAmbientGlassTier(context) == GrassBagGlassTier.solid;
-    final highContrast = MediaQuery.highContrastOf(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
     final badgeFill = isSolid
         ? t.cardSolid
         : (t.isDark
-            ? Colors.white.withValues(alpha: 0.075)
-            : Colors.white.withValues(alpha: 0.80));
+            ? Colors.white.withValues(alpha: isLiquid ? 0.065 : 0.105)
+            : Colors.white.withValues(alpha: isLiquid ? 0.68 : 0.84));
     final badgeBorder = highContrast
         ? BorderSide(color: t.sepStrong, width: 1.0)
-        : BorderSide(
-            color: t.isDark
-                ? Colors.white.withValues(alpha: 0.11)
-                : const Color(0x180E1E32),
-            width: 0.5,
-          );
+        : (isSolid
+            ? BorderSide(color: t.sep, width: 0.65)
+            : BorderSide.none);
     final iconColor = t.isDark ? Color.lerp(t.primary, Colors.white, 0.22)! : t.primary;
 
     return Padding(

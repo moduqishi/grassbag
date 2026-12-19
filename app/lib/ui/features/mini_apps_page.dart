@@ -1379,7 +1379,11 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
 
   @override
   Widget build(BuildContext context) {
-    final tier = ref.watch(appProvider.select((s) => s.glassTier));
+    final ambientTier = resolveAmbientGlassTier(context);
+    final requestedTier = ref.watch(appProvider.select((s) => s.glassTier));
+    final effectiveTier = resolveEffectiveGlassTier(context, requestedTier);
+    final tier =
+        effectiveTier.index > ambientTier.index ? effectiveTier : ambientTier;
     final t = GrassBagTokens.of(context);
     final metrics = GbViewportMetrics.of(context);
     final topPad = metrics.effectiveTopInset;
@@ -1464,7 +1468,9 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
           );
         }
 
-        return GrassBagGlassPage(
+        return GrassBagGlassTierScope(
+          tier: tier,
+          child: GrassBagGlassPage(
           child: Scaffold(
             backgroundColor: Colors.transparent,
             body: GrassBagScrollProgressHost(
@@ -1681,6 +1687,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
               ),
             ),
           ),
+          ),
         );
       },
     );
@@ -1705,6 +1712,9 @@ class _MiniAppCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
     final permCount = GbMiniAppPermissionManager.detectPermissions(package).length;
     final flagshipMeta = flagshipMiniAppMetaForId(package.id);
     final tagColor = flagshipMeta != null
@@ -1712,9 +1722,6 @@ class _MiniAppCard extends StatelessWidget {
         : (package.isScripting
             ? t.dusk
             : (package.builtIn ? t.text2 : t.primary));
-    final pillHairline = t.isDark
-        ? Colors.white.withValues(alpha: 0.08)
-        : const Color(0x140E1E32);
 
     if (compactFlagship && flagshipMeta != null) {
       return GrassBagSpringTap(
@@ -1776,12 +1783,15 @@ class _MiniAppCard extends StatelessWidget {
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
                 decoration: ShapeDecoration(
-                  color: color.withValues(alpha: t.isDark ? 0.16 : 0.10),
+                  color: color.withValues(
+                    alpha: t.isDark
+                        ? (isSolid ? 0.22 : (ambientTier == GrassBagGlassTier.liquid ? 0.16 : 0.19))
+                        : (isSolid ? 0.15 : (ambientTier == GrassBagGlassTier.liquid ? 0.10 : 0.12)),
+                  ),
                   shape: StadiumBorder(
-                    side: BorderSide(
-                      color: color.withValues(alpha: t.isDark ? 0.24 : 0.18),
-                      width: 0.5,
-                    ),
+                    side: highContrast
+                        ? BorderSide(color: color, width: 0.9)
+                        : BorderSide.none,
                   ),
                 ),
                 child: Text(
@@ -1835,23 +1845,35 @@ class _MiniAppCard extends StatelessWidget {
                         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                         decoration: ShapeDecoration(
                           color: flagshipMeta != null
-                              ? color.withValues(alpha: t.isDark ? 0.16 : 0.10)
+                              ? color.withValues(
+                                  alpha: t.isDark
+                                      ? (isSolid ? 0.22 : (ambientTier == GrassBagGlassTier.liquid ? 0.16 : 0.19))
+                                      : (isSolid ? 0.15 : (ambientTier == GrassBagGlassTier.liquid ? 0.10 : 0.12)),
+                                )
                               : (package.isScripting
-                                  ? t.dusk.withValues(alpha: t.isDark ? 0.16 : 0.10)
+                                  ? t.dusk.withValues(
+                                      alpha: t.isDark
+                                          ? (isSolid ? 0.22 : (ambientTier == GrassBagGlassTier.liquid ? 0.16 : 0.19))
+                                          : (isSolid ? 0.15 : (ambientTier == GrassBagGlassTier.liquid ? 0.10 : 0.12)),
+                                    )
                                   : (package.builtIn
                                       ? (t.isDark
-                                          ? Colors.white.withValues(alpha: 0.065)
-                                          : const Color(0x0D0E1E32))
-                                      : t.primary.withValues(alpha: t.isDark ? 0.16 : 0.10))),
+                                          ? Colors.white.withValues(alpha: isSolid ? 0.11 : 0.08)
+                                          : const Color(0x0E0E1E32))
+                                      : t.primary.withValues(
+                                          alpha: t.isDark
+                                              ? (isSolid ? 0.22 : (ambientTier == GrassBagGlassTier.liquid ? 0.16 : 0.19))
+                                              : (isSolid ? 0.15 : (ambientTier == GrassBagGlassTier.liquid ? 0.10 : 0.12)),
+                                        ))),
                           shape: StadiumBorder(
-                            side: BorderSide(
-                              color: flagshipMeta != null
-                                  ? color.withValues(alpha: t.isDark ? 0.24 : 0.18)
-                                  : (package.isScripting
-                                      ? t.dusk.withValues(alpha: t.isDark ? 0.22 : 0.16)
-                                      : pillHairline),
-                              width: 0.5,
-                            ),
+                            side: highContrast
+                                ? BorderSide(
+                                    color: flagshipMeta != null
+                                        ? color
+                                        : (package.isScripting ? t.dusk : t.sepStrong),
+                                    width: 0.9,
+                                  )
+                                : BorderSide.none,
                           ),
                         ),
                         child: Text(
@@ -1873,10 +1895,12 @@ class _MiniAppCard extends StatelessWidget {
                           padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
                           decoration: ShapeDecoration(
                             color: t.isDark
-                                ? Colors.white.withValues(alpha: 0.06)
-                                : const Color(0x0B0E1E32),
+                                ? Colors.white.withValues(alpha: isSolid ? 0.10 : 0.075)
+                                : const Color(0x0C0E1E32),
                             shape: StadiumBorder(
-                              side: BorderSide(color: pillHairline, width: 0.5),
+                              side: highContrast
+                                  ? BorderSide(color: t.sepStrong, width: 0.9)
+                                  : BorderSide.none,
                             ),
                           ),
                           child: Row(
@@ -2186,6 +2210,12 @@ class _MiniAppAiBuilderSheetContentState
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final effectiveTier = resolveEffectiveGlassTier(context, widget.glassTier);
+    final tier =
+        effectiveTier.index > ambientTier.index ? effectiveTier : ambientTier;
+    final isSolid = tier == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
     final activeAccent = _resolvedActiveAccent(t);
     final goalReady = _goalCtrl.text.trim().isNotEmpty;
     final canSubmit = !widget.isTemporaryChat && goalReady && !_sending;
@@ -2197,7 +2227,9 @@ class _MiniAppAiBuilderSheetContentState
     final showSwatchDrawer =
         _showSwatches || _themePreset == MiniAppThemePreset.custom;
 
-    return Column(
+    return GrassBagGlassTierScope(
+      tier: tier,
+      child: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -2327,17 +2359,21 @@ class _MiniAppAiBuilderSheetContentState
               padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
               decoration: ShapeDecoration(
                 color: showSwatchDrawer
-                    ? activeAccent.withValues(alpha: t.isDark ? 0.16 : 0.10)
+                    ? activeAccent.withValues(
+                        alpha: t.isDark
+                            ? (isSolid ? 0.22 : (tier == GrassBagGlassTier.liquid ? 0.16 : 0.19))
+                            : (isSolid ? 0.15 : (tier == GrassBagGlassTier.liquid ? 0.10 : 0.12)),
+                      )
                     : (t.isDark
-                        ? Colors.white.withValues(alpha: 0.06)
-                        : const Color(0x0B0E1E32)),
+                        ? Colors.white.withValues(alpha: isSolid ? 0.10 : 0.075)
+                        : const Color(0x0D0E1E32)),
                 shape: StadiumBorder(
-                  side: BorderSide(
-                    color: showSwatchDrawer
-                        ? activeAccent.withValues(alpha: t.isDark ? 0.28 : 0.20)
-                        : hairline,
-                    width: 0.5,
-                  ),
+                  side: highContrast
+                      ? BorderSide(
+                          color: showSwatchDrawer ? activeAccent : t.sepStrong,
+                          width: 0.9,
+                        )
+                      : BorderSide.none,
                 ),
               ),
               child: Row(
@@ -2554,7 +2590,7 @@ class _MiniAppAiBuilderSheetContentState
                 caption: '默认关',
                 value: _exposeAiSkill,
                 accent: activeAccent,
-                tier: widget.glassTier,
+                tier: tier,
                 enabled: isInteractive && _preferScripting,
                 switchKey: const ValueKey('ai-builder-skill-switch'),
                 onChanged: (v) => setState(() => _exposeAiSkill = v),
@@ -2566,7 +2602,7 @@ class _MiniAppAiBuilderSheetContentState
                 caption: '默认关',
                 value: _enableInAppAi,
                 accent: activeAccent,
-                tier: widget.glassTier,
+                tier: tier,
                 enabled: isInteractive && _preferScripting,
                 switchKey: const ValueKey('ai-builder-inapp-ai-switch'),
                 onChanged: (v) => setState(() => _enableInAppAi = v),
@@ -2592,7 +2628,7 @@ class _MiniAppAiBuilderSheetContentState
                       GrassBagSegmentedControl(
                         labels: const ['Scripting TSX（推荐）', '声明式 JSON'],
                         selectedIndex: _preferScripting ? 0 : 1,
-                        tier: widget.glassTier,
+                        tier: tier,
                         onSelected: (i) =>
                             setState(() => _preferScripting = i == 0),
                       ),
@@ -2687,11 +2723,16 @@ class _MiniAppAiBuilderSheetContentState
               builder: (context) {
                 final copyEnabled = !widget.isTemporaryChat && goalReady;
                 final copyFill = t.isDark
-                    ? Colors.white.withValues(alpha: copyEnabled ? 0.08 : 0.034)
-                    : Colors.white.withValues(alpha: copyEnabled ? 0.78 : 0.36);
-                final copyRim = copyEnabled
-                    ? hairline
-                    : hairline.withValues(alpha: hairline.a * 0.48);
+                    ? Colors.white.withValues(
+                        alpha: copyEnabled
+                            ? (isSolid ? 0.12 : (tier == GrassBagGlassTier.liquid ? 0.09 : 0.105))
+                            : 0.038,
+                      )
+                    : Colors.white.withValues(
+                        alpha: copyEnabled
+                            ? (isSolid ? 0.92 : (tier == GrassBagGlassTier.liquid ? 0.78 : 0.86))
+                            : 0.38,
+                      );
                 final copyIconColor = copyEnabled
                     ? t.text2
                     : t.text2.withValues(alpha: t.text2.a * 0.42);
@@ -2713,7 +2754,9 @@ class _MiniAppAiBuilderSheetContentState
                         decoration: ShapeDecoration(
                           color: copyFill,
                           shape: CircleBorder(
-                            side: BorderSide(color: copyRim, width: 0.5),
+                            side: highContrast
+                                ? BorderSide(color: t.sepStrong, width: 1.0)
+                                : BorderSide.none,
                           ),
                         ),
                         child: Icon(
@@ -2744,6 +2787,7 @@ class _MiniAppAiBuilderSheetContentState
           ],
         ),
       ],
+      ),
     );
   }
 }
@@ -2865,22 +2909,24 @@ class _MiniPillChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
     final baseBg = selected
-        ? accent.withValues(alpha: t.isDark ? 0.20 : 0.12)
+        ? accent.withValues(
+            alpha: t.isDark
+                ? (isSolid ? 0.24 : (ambientTier == GrassBagGlassTier.liquid ? 0.20 : 0.22))
+                : (isSolid ? 0.16 : (ambientTier == GrassBagGlassTier.liquid ? 0.12 : 0.14)),
+          )
         : (t.isDark
-            ? Colors.white.withValues(alpha: 0.065)
-            : const Color(0x0B0E1E32));
-    final baseRim = selected
-        ? accent.withValues(alpha: t.isDark ? 0.36 : 0.24)
-        : (t.isDark
-            ? Colors.white.withValues(alpha: 0.07)
-            : const Color(0x100E1E32));
+            ? Colors.white.withValues(alpha: isSolid ? 0.10 : 0.075)
+            : const Color(0x0D0E1E32));
     final baseFg = selected
         ? (t.isDark ? Color.lerp(accent, Colors.white, 0.28)! : accent)
         : t.text2;
     final bg = enabled ? baseBg : baseBg.withValues(alpha: baseBg.a * 0.48);
-    final rim = enabled ? baseRim : baseRim.withValues(alpha: baseRim.a * 0.48);
     final fg = enabled ? baseFg : baseFg.withValues(alpha: baseFg.a * 0.48);
+    final baseRim = selected ? accent : t.sepStrong;
 
     final chip = Container(
       padding: EdgeInsets.symmetric(
@@ -2889,7 +2935,14 @@ class _MiniPillChip extends StatelessWidget {
       ),
       decoration: ShapeDecoration(
         color: bg,
-        shape: StadiumBorder(side: BorderSide(color: rim, width: 0.5)),
+        shape: StadiumBorder(
+          side: highContrast
+              ? BorderSide(
+                  color: enabled ? baseRim : baseRim.withValues(alpha: 0.48),
+                  width: 0.9,
+                )
+              : BorderSide.none,
+        ),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -2953,12 +3006,20 @@ class _MiniAppThemePresetCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final hairline = t.isDark
-        ? Colors.white.withValues(alpha: 0.09)
-        : const Color(0x160E1E32);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
     final cardFill = t.isDark
-        ? Colors.white.withValues(alpha: selected ? 0.095 : 0.045)
-        : Colors.white.withValues(alpha: selected ? 0.92 : 0.64);
+        ? Colors.white.withValues(
+            alpha: selected
+                ? (isSolid ? 0.12 : 0.095)
+                : (isSolid ? 0.072 : 0.052),
+          )
+        : Colors.white.withValues(
+            alpha: selected
+                ? (isSolid ? 0.98 : 0.92)
+                : (isSolid ? 0.86 : 0.68),
+          );
     final checkFg = MiniAppThemeColorUtils.accessibleOnColor(accentColor);
 
     final body = Container(
@@ -2968,10 +3029,14 @@ class _MiniAppThemePresetCard extends StatelessWidget {
         color: cardFill,
         shape: RoundedSuperellipseBorder(
           borderRadius: BorderRadius.circular(15),
-          side: BorderSide(
-            color: selected ? accentColor : hairline,
-            width: selected ? 1.5 : 0.5,
-          ),
+          side: selected
+              ? BorderSide(
+                  color: accentColor,
+                  width: highContrast ? 1.8 : 1.5,
+                )
+              : (highContrast
+                  ? BorderSide(color: t.sepStrong, width: 0.9)
+                  : BorderSide.none),
         ),
       ),
       child: Column(
@@ -3071,11 +3136,8 @@ class _MiniAppThemePresetThumbnail extends StatelessWidget {
     final topBg = isDark ? const Color(0xFF10141C) : const Color(0xFFE7F0FA);
     final botBg = isDark ? const Color(0xFF0B0E14) : const Color(0xFFF5F8FD);
     final glassFill = isDark
-        ? Colors.white.withValues(alpha: 0.11)
-        : Colors.white.withValues(alpha: 0.80);
-    final glassRim = isDark
-        ? Colors.white.withValues(alpha: 0.16)
-        : Colors.white.withValues(alpha: 0.92);
+        ? Colors.white.withValues(alpha: 0.12)
+        : Colors.white.withValues(alpha: 0.84);
     final barMain = isDark
         ? Colors.white.withValues(alpha: 0.55)
         : const Color(0xFF1F2B3D).withValues(alpha: 0.48);
@@ -3122,7 +3184,6 @@ class _MiniAppThemePresetThumbnail extends StatelessWidget {
                     color: glassFill,
                     shape: RoundedSuperellipseBorder(
                       borderRadius: BorderRadius.circular(6),
-                      side: BorderSide(color: glassRim, width: 0.5),
                     ),
                   ),
                   child: Row(
@@ -3175,7 +3236,6 @@ class _MiniAppThemePresetThumbnail extends StatelessWidget {
                             color: glassFill,
                             shape: RoundedSuperellipseBorder(
                               borderRadius: BorderRadius.circular(6),
-                              side: BorderSide(color: glassRim, width: 0.5),
                             ),
                           ),
                           child: Align(
@@ -3199,7 +3259,6 @@ class _MiniAppThemePresetThumbnail extends StatelessWidget {
                             color: glassFill,
                             shape: RoundedSuperellipseBorder(
                               borderRadius: BorderRadius.circular(6),
-                              side: BorderSide(color: glassRim, width: 0.5),
                             ),
                           ),
                           child: Align(
@@ -3243,8 +3302,10 @@ class _MiniAppThemePresetThumbnail extends StatelessWidget {
               height: 22,
               padding: const EdgeInsets.symmetric(horizontal: 5),
               decoration: BoxDecoration(
+                color: isDark
+                    ? Colors.white.withValues(alpha: 0.06)
+                    : const Color(0x0B14181F),
                 borderRadius: BorderRadius.circular(4),
-                border: Border.all(color: line, width: 0.75),
               ),
               child: Row(
                 children: [
@@ -3496,6 +3557,7 @@ class _AccentSwatchDot extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final highContrast = MediaQuery.highContrastOf(context);
     final alphaScale = enabled ? 1.0 : 0.45;
     final baseRingColor = color ?? t.primary;
     final ringColor = enabled
@@ -3503,13 +3565,15 @@ class _AccentSwatchDot extends StatelessWidget {
         : baseRingColor.withValues(alpha: baseRingColor.a * alphaScale);
     final baseFill = color ??
         (t.isDark
-            ? Colors.white.withValues(alpha: 0.10)
+            ? Colors.white.withValues(alpha: 0.11)
             : const Color(0x140E1E32));
     final fillColor =
         enabled ? baseFill : baseFill.withValues(alpha: baseFill.a * alphaScale);
-    final baseInnerBorder = t.isDark
-        ? Colors.white.withValues(alpha: 0.22)
-        : const Color(0x280E1E32);
+    final baseInnerBorder = highContrast
+        ? t.sepStrong
+        : (t.isDark
+            ? Colors.white.withValues(alpha: 0.14)
+            : const Color(0x180E1E32));
     final innerBorderColor = enabled
         ? baseInnerBorder
         : baseInnerBorder.withValues(alpha: baseInnerBorder.a * alphaScale);
@@ -3531,10 +3595,9 @@ class _AccentSwatchDot extends StatelessWidget {
         color: fillColor,
         shape: BoxShape.circle,
         border: (color == null && !selected)
-            ? Border.all(
-                color: innerBorderColor,
-                width: 0.8,
-              )
+            ? (highContrast
+                ? Border.all(color: innerBorderColor, width: 1.0)
+                : null)
             : null,
       ),
       child: color == null
@@ -3561,7 +3624,9 @@ class _AccentSwatchDot extends StatelessWidget {
       alignment: Alignment.center,
       decoration: BoxDecoration(
         shape: BoxShape.circle,
-        border: selected ? Border.all(color: ringColor, width: 1.6) : null,
+        border: selected
+            ? Border.all(color: ringColor, width: highContrast ? 1.9 : 1.5)
+            : null,
       ),
       child: inner,
     );

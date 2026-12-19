@@ -139,13 +139,15 @@ class _PendingInboxLiquidGlassSheetState
     final kbInset = MediaQuery.viewInsetsOf(context).bottom;
     final isDesktop = size.width >= 680;
 
-    final tier = ref.watch(
-      appProvider.select((s) => resolveEffectiveGlassTier(context, s.glassTier)),
-    );
+    final ambientTier = resolveAmbientGlassTier(context);
+    final requestedTier = ref.watch(appProvider.select((s) => s.glassTier));
+    final effectiveTier = resolveEffectiveGlassTier(context, requestedTier);
+    final tier =
+        effectiveTier.index > ambientTier.index ? effectiveTier : ambientTier;
+    final isSolid = tier == GrassBagGlassTier.solid;
     final highContrast = MediaQuery.highContrastOf(context);
     final reduceTransparency =
-        GlassAccessibilityData.of(context).reduceTransparency ||
-            tier == GrassBagGlassTier.solid;
+        GlassAccessibilityData.of(context).reduceTransparency || isSolid;
     final useLiveBackdrop = !highContrast && !reduceTransparency;
 
     final topMargin = viewPad.top + (isDesktop ? 40.0 : 54.0);
@@ -178,13 +180,18 @@ class _PendingInboxLiquidGlassSheetState
 
     const sheetRadius = 30.0;
     final sheetTint = t.isDark
-        ? Color.lerp(t.cardSolid, Colors.black, 0.22)!
-            .withValues(alpha: 0.50)
-        : Colors.white.withValues(alpha: 0.66);
+        ? Color.lerp(t.cardSolid, Colors.black, 0.22)!.withValues(
+            alpha: tier == GrassBagGlassTier.liquid ? 0.50 : 0.62,
+          )
+        : Colors.white.withValues(
+            alpha: tier == GrassBagGlassTier.liquid ? 0.66 : 0.78,
+          );
 
-    final sheetContent = Material(
-      type: MaterialType.transparency,
-      child: Column(
+    final sheetContent = GrassBagGlassTierScope(
+      tier: tier,
+      child: Material(
+        type: MaterialType.transparency,
+        child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -270,41 +277,22 @@ class _PendingInboxLiquidGlassSheetState
                         ),
                       ),
                       const SizedBox(width: 8),
-                      Semantics(
-                        button: true,
-                        label: '关闭',
-                        child: GrassBagSpringTap(
-                          onTap: () => Navigator.of(context).maybePop(),
-                          pressedScale: 0.88,
-                          isCircle: true,
-                          enablePointerGlow: false,
-                          haptic: true,
-                          minHitWidth: 44,
-                          minHitHeight: 44,
-                          child: Container(
-                            width: 30,
-                            height: 30,
-                            alignment: Alignment.center,
-                            decoration: ShapeDecoration(
-                              color: t.isDark
-                                  ? Colors.white.withValues(alpha: 0.09)
-                                  : Colors.black.withValues(alpha: 0.06),
-                              shape: CircleBorder(
-                                side: BorderSide(
-                                  color: t.isDark
-                                      ? Colors.white.withValues(alpha: 0.12)
-                                      : const Color(0x160E1E32),
-                                  width: 0.5,
-                                ),
-                              ),
-                            ),
-                            child: Icon(
-                              CupertinoIcons.xmark,
-                              size: 13,
-                              color: t.text2,
-                            ),
-                          ),
-                        ),
+                      GrassBagGlassCircleButton(
+                        key: const ValueKey('inbox-close-button'),
+                        icon: CupertinoIcons.xmark,
+                        tier: tier,
+                        size: 32,
+                        iconSize: 13.5,
+                        iconColor: t.text2,
+                        tooltip: '关闭',
+                        clearGlass: true,
+                        useOwnLayer: false,
+                        tintColor: isSolid
+                            ? (t.isDark
+                                ? Colors.white.withValues(alpha: 0.10)
+                                : Colors.black.withValues(alpha: 0.06))
+                            : null,
+                        onTap: () => Navigator.of(context).maybePop(),
                       ),
                     ],
                   ),
@@ -326,6 +314,7 @@ class _PendingInboxLiquidGlassSheetState
             ),
           ),
         ],
+      ),
       ),
     );
 
@@ -359,18 +348,10 @@ class _PendingInboxLiquidGlassSheetState
           color: t.cardSolid,
           shape: RoundedSuperellipseBorder(
             borderRadius: BorderRadius.circular(sheetRadius),
-            side: BorderSide(
-              color: highContrast ? t.sepStrong : t.sep,
-              width: highContrast ? 1.0 : 0.5,
-            ),
+            side: highContrast
+                ? BorderSide(color: t.sepStrong, width: 1.0)
+                : BorderSide.none,
           ),
-          shadows: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: t.isDark ? 0.16 : 0.06),
-              blurRadius: 18,
-              offset: const Offset(0, 6),
-            ),
-          ],
         ),
         child: ClipRSuperellipse(
           borderRadius: BorderRadius.circular(sheetRadius),
@@ -645,7 +626,11 @@ class _PendingInboxSheetBodyState
     };
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
-    final tier = slice.glassTier;
+    final ambientTier = resolveAmbientGlassTier(context);
+    final requestedTier = slice.glassTier;
+    final effectiveTier = resolveEffectiveGlassTier(context, requestedTier);
+    final tier =
+        effectiveTier.index > ambientTier.index ? effectiveTier : ambientTier;
     final connected = slice.isDshConnected;
 
     final pending = fullState.pendingInteractions.where(
@@ -1556,18 +1541,23 @@ class _InboxUnifiedGroup extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
     final highContrast = MediaQuery.highContrastOf(context);
     final bg = t.isDark
-        ? Colors.white.withValues(alpha: 0.052)
-        : Colors.white.withValues(alpha: 0.58);
-    final rim = highContrast
-        ? t.sepStrong
-        : (t.isDark
-            ? Colors.white.withValues(alpha: 0.095)
-            : const Color(0x160E1E32));
+        ? Colors.white.withValues(
+            alpha: isSolid
+                ? 0.072
+                : (ambientTier == GrassBagGlassTier.liquid ? 0.056 : 0.066),
+          )
+        : Colors.white.withValues(
+            alpha: isSolid
+                ? 0.90
+                : (ambientTier == GrassBagGlassTier.liquid ? 0.62 : 0.74),
+          );
     final dividerColor = t.isDark
-        ? Colors.white.withValues(alpha: 0.08)
-        : const Color(0x140E1E32);
+        ? Colors.white.withValues(alpha: highContrast ? 0.18 : 0.08)
+        : (highContrast ? t.sepStrong : const Color(0x140E1E32));
 
     final rows = <Widget>[];
     for (var i = 0; i < children.length; i++) {
@@ -1590,7 +1580,9 @@ class _InboxUnifiedGroup extends StatelessWidget {
         color: bg,
         shape: RoundedSuperellipseBorder(
           borderRadius: BorderRadius.circular(20),
-          side: BorderSide(color: rim, width: highContrast ? 1.0 : 0.5),
+          side: highContrast
+              ? BorderSide(color: t.sepStrong, width: 1.0)
+              : BorderSide.none,
         ),
       ),
       child: ClipRSuperellipse(
@@ -2012,6 +2004,9 @@ class _InboxSlimPillButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
     final active = enabled && onTap != null;
 
     final Color bg;
@@ -2025,45 +2020,47 @@ class _InboxSlimPillButton extends StatelessWidget {
             ? t.primary
             : t.primary.withValues(alpha: t.isDark ? 0.36 : 0.42);
         fg = active ? t.onPrimary : t.onPrimary.withValues(alpha: 0.72);
-        rim = null;
+        rim = highContrast ? t.sepStrong : null;
         weight = FontWeight.w600;
       case _InboxPillVariant.destructivePrimary:
         bg = active ? t.err : t.err.withValues(alpha: 0.40);
         fg = active ? Colors.white : Colors.white.withValues(alpha: 0.75);
-        rim = null;
+        rim = highContrast ? t.sepStrong : null;
         weight = FontWeight.w600;
       case _InboxPillVariant.tintedPrimary:
         bg = t.primary.withValues(
           alpha: active
-              ? (t.isDark ? 0.16 : 0.10)
-              : (t.isDark ? 0.08 : 0.05),
+              ? (t.isDark
+                  ? (isSolid ? 0.22 : 0.18)
+                  : (isSolid ? 0.14 : 0.11))
+              : (t.isDark ? 0.09 : 0.06),
         );
         fg = active
             ? (t.isDark ? Color.lerp(t.primary, Colors.white, 0.28)! : t.primary)
             : t.text3;
-        rim = t.primary.withValues(
-          alpha: active
-              ? (t.isDark ? 0.30 : 0.22)
-              : (t.isDark ? 0.14 : 0.10),
-        );
+        rim = highContrast ? t.primary : null;
         weight = FontWeight.w600;
       case _InboxPillVariant.neutral:
         bg = t.isDark
-            ? Colors.white.withValues(alpha: active ? 0.08 : 0.04)
-            : Colors.black.withValues(alpha: active ? 0.055 : 0.03);
+            ? Colors.white.withValues(
+                alpha: active ? (isSolid ? 0.12 : 0.095) : 0.045,
+              )
+            : Colors.black.withValues(
+                alpha: active ? (isSolid ? 0.075 : 0.06) : 0.03,
+              );
         fg = active ? t.text2 : t.text3;
-        rim = t.isDark
-            ? Colors.white.withValues(alpha: active ? 0.13 : 0.07)
-            : const Color(0x180E1E32);
+        rim = highContrast ? t.sepStrong : null;
         weight = FontWeight.w500;
       case _InboxPillVariant.quietGhost:
         bg = t.isDark
-            ? Colors.white.withValues(alpha: active ? 0.05 : 0.025)
-            : Colors.black.withValues(alpha: active ? 0.04 : 0.02);
+            ? Colors.white.withValues(
+                alpha: active ? (isSolid ? 0.085 : 0.065) : 0.03,
+              )
+            : Colors.black.withValues(
+                alpha: active ? (isSolid ? 0.06 : 0.048) : 0.02,
+              );
         fg = active ? t.text2 : t.text3;
-        rim = t.isDark
-            ? Colors.white.withValues(alpha: active ? 0.10 : 0.06)
-            : const Color(0x140E1E32);
+        rim = highContrast ? t.sepStrong : null;
         weight = FontWeight.w500;
     }
 
@@ -2073,8 +2070,8 @@ class _InboxSlimPillButton extends StatelessWidget {
       decoration: ShapeDecoration(
         color: bg,
         shape: StadiumBorder(
-          side: rim != null
-              ? BorderSide(color: rim, width: 0.5)
+          side: highContrast && rim != null
+              ? BorderSide(color: rim, width: 1.0)
               : BorderSide.none,
         ),
       ),
@@ -2197,14 +2194,22 @@ class _InboxTypeTag extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
     final fg = t.isDark ? Color.lerp(accent, Colors.white, 0.24)! : accent;
-    final bg = accent.withValues(alpha: t.isDark ? 0.13 : 0.09);
-    final border = accent.withValues(alpha: t.isDark ? 0.22 : 0.16);
+    final bg = accent.withValues(
+      alpha: t.isDark
+          ? (isSolid ? 0.18 : (ambientTier == GrassBagGlassTier.liquid ? 0.14 : 0.16))
+          : (isSolid ? 0.13 : (ambientTier == GrassBagGlassTier.liquid ? 0.10 : 0.12)),
+    );
     return DecoratedBox(
       decoration: ShapeDecoration(
         color: bg,
         shape: StadiumBorder(
-          side: BorderSide(color: border, width: 0.5),
+          side: highContrast
+              ? BorderSide(color: fg, width: 0.9)
+              : BorderSide.none,
         ),
       ),
       child: Padding(
@@ -2237,15 +2242,21 @@ class _InboxCountPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
     final fg = t.isDark ? Color.lerp(accent, Colors.white, 0.24)! : accent;
     return DecoratedBox(
       decoration: ShapeDecoration(
-        color: accent.withValues(alpha: t.isDark ? 0.15 : 0.10),
+        color: accent.withValues(
+          alpha: t.isDark
+              ? (isSolid ? 0.20 : (ambientTier == GrassBagGlassTier.liquid ? 0.16 : 0.18))
+              : (isSolid ? 0.14 : (ambientTier == GrassBagGlassTier.liquid ? 0.11 : 0.13)),
+        ),
         shape: StadiumBorder(
-          side: BorderSide(
-            color: accent.withValues(alpha: t.isDark ? 0.26 : 0.18),
-            width: 0.5,
-          ),
+          side: highContrast
+              ? BorderSide(color: fg, width: 0.9)
+              : BorderSide.none,
         ),
       ),
       child: Padding(

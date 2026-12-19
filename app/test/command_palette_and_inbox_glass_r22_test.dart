@@ -976,10 +976,9 @@ void main() {
           final dec = solidBox.decoration as ShapeDecoration;
           final tokens = GrassBagTokens.resolve(GrassBagAccent.teal, brightness);
           expect(dec.color, equals(tokens.cardSolid));
-          expect(dec.shadows, isNotNull);
-          expect(dec.shadows!.length, equals(1));
-          expect(dec.shadows!.first.blurRadius, inInclusiveRange(16.0, 18.0));
-          expect(dec.shadows!.first.spreadRadius, equals(0.0));
+          final solidShape = dec.shape as RoundedSuperellipseBorder;
+          expect(solidShape.side, equals(BorderSide.none));
+          expect(dec.shadows, isNull);
         } else {
           final backdropFinder = find.byKey(
             const ValueKey('inbox-live-backdrop-filter'),

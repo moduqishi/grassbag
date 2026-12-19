@@ -415,6 +415,61 @@ class GbMiniAppRegistry extends ChangeNotifier {
         return copy;
       });
 
+  /// Discovers all standard Scripting multi-entry files (`index.tsx`, `widget.tsx`,
+  /// `intent.tsx`/`app_intents.tsx`, `assistant_tool.tsx`, `live_activity.tsx`,
+  /// `control_widget.tsx`) for the installed app with [appId].
+  List<MiniAppEntrypointDescriptor> discoverEntrypointsForApp(
+    String appId, {
+    Map<String, String>? overrideFiles,
+  }) {
+    final pkg = findById(appId);
+    if (pkg == null) return const <MiniAppEntrypointDescriptor>[];
+    return MiniAppEntrypointRegistry.discoverEntrypoints(pkg, overrideFiles: overrideFiles);
+  }
+
+  /// Builds an index mapping each installed app's ID to its discovered entrypoints.
+  Map<String, List<MiniAppEntrypointDescriptor>> buildEntrypointIndex() {
+    final index = <String, List<MiniAppEntrypointDescriptor>>{};
+    for (final pkg in allApps) {
+      final entries = MiniAppEntrypointRegistry.discoverEntrypoints(pkg);
+      if (entries.isNotEmpty) {
+        index[pkg.id] = entries;
+      }
+    }
+    return index;
+  }
+
+  /// Returns all discovered entrypoints of [kind] across all installed apps.
+  List<MiniAppEntrypointDescriptor> findAppsWithEntrypoint(MiniAppEntrypointKind kind) {
+    final out = <MiniAppEntrypointDescriptor>[];
+    for (final pkg in allApps) {
+      for (final ep in MiniAppEntrypointRegistry.discoverEntrypoints(pkg)) {
+        if (ep.kind == kind) out.add(ep);
+      }
+    }
+    return out;
+  }
+
+  /// Reads normalized `remoteResource` metadata from `script.json` or `scriptingMeta`
+  /// for the installed app with [appId].
+  MiniAppRemoteResourceSpec? remoteResourceForApp(
+    String appId, {
+    Map<String, String>? overrideFiles,
+  }) {
+    final pkg = findById(appId);
+    if (pkg == null) return null;
+    return MiniAppEntrypointRegistry.readRemoteResource(pkg, overrideFiles: overrideFiles);
+  }
+
+  /// Lists all statically discovered `AssistantTool` definitions across all installed apps.
+  List<MiniAppAssistantToolDescriptor> listAllAssistantTools() {
+    final out = <MiniAppAssistantToolDescriptor>[];
+    for (final pkg in allApps) {
+      out.addAll(MiniAppEntrypointRegistry.discoverAssistantTools(pkg));
+    }
+    return out;
+  }
+
   /// Resets in-memory cache for unit/widget tests.
   void resetForTest() {
     _loaded = false;
@@ -1921,3 +1976,722 @@ Navigation.present(<SuperAgentHub />);
     },
   ),
 ];
+
+// =============================================================================
+// Phase 3-C: Multi-Entrypoint Registry & Remote Resource Metadata Helpers
+// =============================================================================
+
+/// Standard iOS Scripting / WidgetKit widget families supported by `widget.tsx`.
+const List<String> kScriptingWidgetFamilies = <String>[
+  'systemSmall',
+  'systemMedium',
+  'systemLarge',
+  'accessoryCircular',
+  'accessoryRectangular',
+  'accessoryInline',
+];
+
+/// Canonical logical display dimensions (pt) for each supported Widget family.
+const Map<String, Map<String, double>> kScriptingWidgetFamilySizes = <String, Map<String, double>>{
+  'systemSmall': <String, double>{'width': 170.0, 'height': 170.0},
+  'systemMedium': <String, double>{'width': 364.0, 'height': 170.0},
+  'systemLarge': <String, double>{'width': 364.0, 'height': 382.0},
+  'systemExtraLarge': <String, double>{'width': 716.0, 'height': 382.0},
+  'accessoryCircular': <String, double>{'width': 76.0, 'height': 76.0},
+  'accessoryRectangular': <String, double>{'width': 172.0, 'height': 76.0},
+  'accessoryInline': <String, double>{'width': 257.0, 'height': 26.0},
+};
+
+/// Standard entrypoint categories inside a `.scripting` Mini-App package.
+enum MiniAppEntrypointKind {
+  main,
+  widget,
+  intent,
+  assistantTool,
+  liveActivity,
+  controlWidget,
+}
+
+/// Standardized descriptor for an AI-callable tool exposed by `assistant_tool.tsx`.
+@immutable
+class MiniAppAssistantToolDescriptor {
+  const MiniAppAssistantToolDescriptor({
+    required this.appId,
+    required this.appName,
+    required this.entryFile,
+    required this.name,
+    this.description = '',
+    this.parametersSchema = const <String, dynamic>{},
+    this.requiresApproval = false,
+    this.exportName,
+  });
+
+  final String appId;
+  final String appName;
+  final String entryFile;
+  final String name;
+  final String description;
+  final Map<String, dynamic> parametersSchema;
+  final bool requiresApproval;
+  final String? exportName;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'appId': appId,
+        'appName': appName,
+        'entryFile': entryFile,
+        'name': name,
+        if (description.isNotEmpty) 'description': description,
+        'parameters': parametersSchema,
+        'requiresApproval': requiresApproval,
+        if (exportName != null && exportName!.isNotEmpty) 'exportName': exportName,
+      };
+}
+
+/// Standardized descriptor for any discovered entrypoint in a `.scripting` package.
+@immutable
+class MiniAppEntrypointDescriptor {
+  const MiniAppEntrypointDescriptor({
+    required this.appId,
+    required this.appName,
+    required this.kind,
+    required this.filePath,
+    required this.label,
+    this.supportedWidgetFamilies = const <String>[],
+    this.intentInputTypes = const <String>[],
+    this.assistantTools = const <MiniAppAssistantToolDescriptor>[],
+    this.runInBackground = false,
+    this.metadata = const <String, dynamic>{},
+  });
+
+  final String appId;
+  final String appName;
+  final MiniAppEntrypointKind kind;
+  final String filePath;
+  final String label;
+  final List<String> supportedWidgetFamilies;
+  final List<String> intentInputTypes;
+  final List<MiniAppAssistantToolDescriptor> assistantTools;
+  final bool runInBackground;
+  final Map<String, dynamic> metadata;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'appId': appId,
+        'appName': appName,
+        'kind': kind.name,
+        'filePath': filePath,
+        'label': label,
+        if (supportedWidgetFamilies.isNotEmpty)
+          'supportedWidgetFamilies': supportedWidgetFamilies,
+        if (intentInputTypes.isNotEmpty) 'intentInputTypes': intentInputTypes,
+        if (assistantTools.isNotEmpty)
+          'assistantTools': [for (final t in assistantTools) t.toJson()],
+        'runInBackground': runInBackground,
+        if (metadata.isNotEmpty) 'metadata': metadata,
+      };
+}
+
+/// Normalized `remoteResource` metadata read from `script.json` or `scriptingMeta`.
+@immutable
+class MiniAppRemoteResourceSpec {
+  const MiniAppRemoteResourceSpec({
+    required this.url,
+    this.autoUpdateInterval,
+    this.version,
+    this.hash,
+    this.etag,
+    this.extra = const <String, dynamic>{},
+  });
+
+  final String url;
+  final num? autoUpdateInterval;
+  final String? version;
+  final String? hash;
+  final String? etag;
+  final Map<String, dynamic> extra;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        ...extra,
+        'url': url,
+        if (autoUpdateInterval != null) 'autoUpdateInterval': autoUpdateInterval,
+        if (version != null) 'version': version,
+        if (hash != null) 'hash': hash,
+        if (etag != null) 'etag': etag,
+      };
+}
+
+/// Multi-entrypoint discovery, `AssistantTool` metadata extraction, and `remoteResource`
+/// URL/SSRF validation helpers for `.scripting` Mini-App packages.
+abstract final class MiniAppEntrypointRegistry {
+  static const List<String> _codeExts = <String>['tsx', 'ts', 'jsx', 'js', 'mjs', 'cjs'];
+
+  static String _normalizePath(String path) =>
+      path.trim().replaceAll('\\', '/').replaceFirst(RegExp(r'^\./'), '');
+
+  static Map<String, dynamic> _parseScriptJson(
+    GbMiniAppPackage pkg,
+    Map<String, String> files,
+  ) {
+    final raw = files['script.json'];
+    if (raw != null && raw.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          return Map<String, dynamic>.from(decoded);
+        }
+      } catch (_) {}
+    }
+    return Map<String, dynamic>.from(pkg.scriptingMeta);
+  }
+
+  static String? _findFileByStems(Map<String, String> files, List<String> stems) {
+    for (final stem in stems) {
+      for (final ext in _codeExts) {
+        final target = '$stem.$ext';
+        for (final entry in files.entries) {
+          if (_normalizePath(entry.key).toLowerCase() == target &&
+              entry.value.trim().isNotEmpty) {
+            return entry.key;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  static List<String> _findAllFilesByStems(Map<String, String> files, List<String> stems) {
+    final found = <String>[];
+    final seen = <String>{};
+    for (final stem in stems) {
+      for (final ext in _codeExts) {
+        final target = '$stem.$ext';
+        for (final entry in files.entries) {
+          final norm = _normalizePath(entry.key).toLowerCase();
+          if (norm == target && entry.value.trim().isNotEmpty && seen.add(norm)) {
+            found.add(entry.key);
+          }
+        }
+      }
+    }
+    return found;
+  }
+
+  /// Scans [pkg] (or [overrideFiles]) for all standard `.scripting` entrypoints:
+  /// `index.tsx`/`index.ts`, `widget.tsx`, `intent.tsx`/`app_intents.tsx`,
+  /// `assistant_tool.tsx`, `live_activity.tsx`, and `control_widget.tsx`.
+  static List<MiniAppEntrypointDescriptor> discoverEntrypoints(
+    GbMiniAppPackage pkg, {
+    Map<String, String>? overrideFiles,
+  }) {
+    final files = overrideFiles ?? pkg.files;
+    if (files.isEmpty) return const <MiniAppEntrypointDescriptor>[];
+
+    final manifest = _parseScriptJson(pkg, files);
+    final runInBackground = manifest['runInBackground'] == true;
+    final rawIntentTypes = manifest['intentInputTypes'];
+    final intentInputTypes = <String>[
+      if (rawIntentTypes is List)
+        for (final item in rawIntentTypes)
+          if (item.toString().trim().isNotEmpty) item.toString().trim(),
+    ];
+
+    final results = <MiniAppEntrypointDescriptor>[];
+    final seenNormalized = <String>{};
+
+    // 1. Main app entrypoint (`index.tsx` / `index.ts` / `main.*` / declared non-extension entryFile)
+    String? mainFile = _findFileByStems(files, const <String>['index', 'main', 'app']);
+    if (mainFile == null &&
+        pkg.entryFile.trim().isNotEmpty &&
+        !ScriptingPackageImporter.isExtensionOnly(pkg.entryFile) &&
+        !_normalizePath(pkg.entryFile).toLowerCase().startsWith('widget.') &&
+        files[pkg.entryFile]?.trim().isNotEmpty == true) {
+      mainFile = pkg.entryFile;
+    }
+    if (mainFile != null && seenNormalized.add(_normalizePath(mainFile).toLowerCase())) {
+      results.add(
+        MiniAppEntrypointDescriptor(
+          appId: pkg.id,
+          appName: pkg.name,
+          kind: MiniAppEntrypointKind.main,
+          filePath: mainFile,
+          label: '主应用入口',
+          runInBackground: runInBackground,
+        ),
+      );
+    }
+
+    // 2. Home Screen Widget entrypoint (`widget.tsx` / `widget.ts` / `pkg.widgetFile`)
+    String? widgetFile = _findFileByStems(files, const <String>['widget']);
+    if (widgetFile == null &&
+        pkg.widgetFile != null &&
+        files[pkg.widgetFile!]?.trim().isNotEmpty == true) {
+      widgetFile = pkg.widgetFile;
+    }
+    if (widgetFile != null && seenNormalized.add(_normalizePath(widgetFile).toLowerCase())) {
+      final declaredFamilies = _parseWidgetFamilies(manifest, files[widgetFile] ?? '');
+      results.add(
+        MiniAppEntrypointDescriptor(
+          appId: pkg.id,
+          appName: pkg.name,
+          kind: MiniAppEntrypointKind.widget,
+          filePath: widgetFile,
+          label: '桌面小组件',
+          supportedWidgetFamilies: declaredFamilies,
+          runInBackground: true,
+        ),
+      );
+    }
+
+    // 3. Headless Shortcuts / App Intents (`intent.tsx` / `app_intents.tsx`)
+    final intentFiles = _findAllFilesByStems(files, const <String>['intent', 'app_intents']);
+    for (final intentFile in intentFiles) {
+      if (!seenNormalized.add(_normalizePath(intentFile).toLowerCase())) continue;
+      final isAppIntents = _normalizePath(intentFile).toLowerCase().startsWith('app_intents.');
+      results.add(
+        MiniAppEntrypointDescriptor(
+          appId: pkg.id,
+          appName: pkg.name,
+          kind: MiniAppEntrypointKind.intent,
+          filePath: intentFile,
+          label: isAppIntents ? 'App Intents 快捷指令' : '无头快捷指令',
+          intentInputTypes: intentInputTypes,
+          runInBackground: true,
+        ),
+      );
+    }
+
+    // 4. AI Assistant Tool (`assistant_tool.tsx` / `assistant_tool.ts`)
+    final toolFile = _findFileByStems(files, const <String>['assistant_tool']);
+    if (toolFile != null && seenNormalized.add(_normalizePath(toolFile).toLowerCase())) {
+      final tools = _extractAssistantToolsFromSource(
+        appId: pkg.id,
+        appName: pkg.name,
+        entryFile: toolFile,
+        source: files[toolFile] ?? '',
+        manifest: manifest,
+      );
+      results.add(
+        MiniAppEntrypointDescriptor(
+          appId: pkg.id,
+          appName: pkg.name,
+          kind: MiniAppEntrypointKind.assistantTool,
+          filePath: toolFile,
+          label: 'AI 助手工具',
+          assistantTools: tools,
+          runInBackground: true,
+        ),
+      );
+    }
+
+    // 5. Live Activity (`live_activity.tsx` / `alarm_live_activity.tsx`)
+    final liveFiles =
+        _findAllFilesByStems(files, const <String>['live_activity', 'alarm_live_activity']);
+    for (final liveFile in liveFiles) {
+      if (!seenNormalized.add(_normalizePath(liveFile).toLowerCase())) continue;
+      results.add(
+        MiniAppEntrypointDescriptor(
+          appId: pkg.id,
+          appName: pkg.name,
+          kind: MiniAppEntrypointKind.liveActivity,
+          filePath: liveFile,
+          label: '实时活动',
+          runInBackground: true,
+        ),
+      );
+    }
+
+    // 6. Control Center Widget (`control_widget.tsx` / `control_widget_toggle.tsx` / `control_widget_button.tsx`)
+    final controlFiles = _findAllFilesByStems(
+      files,
+      const <String>['control_widget', 'control_widget_toggle', 'control_widget_button'],
+    );
+    for (final controlFile in controlFiles) {
+      if (!seenNormalized.add(_normalizePath(controlFile).toLowerCase())) continue;
+      results.add(
+        MiniAppEntrypointDescriptor(
+          appId: pkg.id,
+          appName: pkg.name,
+          kind: MiniAppEntrypointKind.controlWidget,
+          filePath: controlFile,
+          label: '控制中心组件',
+          runInBackground: true,
+        ),
+      );
+    }
+
+    return results;
+  }
+
+  static List<String> _parseWidgetFamilies(Map<String, dynamic> manifest, String source) {
+    final out = <String>[];
+    final raw = manifest['widgetFamilies'] ?? manifest['supportedFamilies'];
+    if (raw is List) {
+      for (final item in raw) {
+        final fam = item.toString().trim();
+        if (kScriptingWidgetFamilySizes.containsKey(fam) && !out.contains(fam)) {
+          out.add(fam);
+        }
+      }
+    }
+    if (out.isEmpty) {
+      final headerMatch = RegExp(r'@widgetFamilies\s+([^\r\n]+)').firstMatch(source);
+      if (headerMatch != null) {
+        for (final part in headerMatch.group(1)!.split(RegExp(r'[,\s]+'))) {
+          final fam = part.trim();
+          if (kScriptingWidgetFamilySizes.containsKey(fam) && !out.contains(fam)) {
+            out.add(fam);
+          }
+        }
+      }
+    }
+    return out.isNotEmpty ? out : kScriptingWidgetFamilies;
+  }
+
+  /// Extracts statically declared `AssistantTool` descriptors from [pkg].
+  static List<MiniAppAssistantToolDescriptor> discoverAssistantTools(
+    GbMiniAppPackage pkg, {
+    Map<String, String>? overrideFiles,
+  }) {
+    final out = <MiniAppAssistantToolDescriptor>[];
+    for (final ep in discoverEntrypoints(pkg, overrideFiles: overrideFiles)) {
+      if (ep.kind == MiniAppEntrypointKind.assistantTool) {
+        out.addAll(ep.assistantTools);
+      }
+    }
+    return out;
+  }
+
+  static List<MiniAppAssistantToolDescriptor> _extractAssistantToolsFromSource({
+    required String appId,
+    required String appName,
+    required String entryFile,
+    required String source,
+    required Map<String, dynamic> manifest,
+  }) {
+    final byName = <String, MiniAppAssistantToolDescriptor>{};
+
+    // 1. Optional manifest declarations in `script.json` -> `assistantTools`
+    final rawManifestTools = manifest['assistantTools'];
+    if (rawManifestTools is List) {
+      for (final item in rawManifestTools) {
+        if (item is! Map) continue;
+        final name = (item['name'] ?? item['id'] ?? '').toString().trim();
+        if (name.isEmpty) continue;
+        final desc = (item['description'] ?? '').toString().trim();
+        final params = item['parameters'] is Map
+            ? Map<String, dynamic>.from(item['parameters'] as Map)
+            : const <String, dynamic>{};
+        byName[name] = MiniAppAssistantToolDescriptor(
+          appId: appId,
+          appName: appName,
+          entryFile: entryFile,
+          name: name,
+          description: desc,
+          parametersSchema: params,
+          requiresApproval: item['requiresApproval'] == true || item['approval'] == true,
+          exportName: item['exportName']?.toString().trim(),
+        );
+      }
+    }
+
+    // 2. `AssistantTool.registerExecuteTool("toolName", ...)` / `registerExecuteToolWithApproval(...)`
+    final regStringRe = RegExp(
+      r'AssistantTool\.(registerExecuteTool(?:WithApproval)?)\s*\(\s*(?:"([^"]+)"|'
+      "'"
+      r"([^']+)'"
+      r')',
+      multiLine: true,
+    );
+    for (final m in regStringRe.allMatches(source)) {
+      final method = m.group(1) ?? '';
+      final name = (m.group(2) ?? m.group(3) ?? '').trim();
+      if (name.isEmpty) continue;
+      final requiresApproval = method.endsWith('WithApproval');
+      byName.putIfAbsent(
+        name,
+        () => MiniAppAssistantToolDescriptor(
+          appId: appId,
+          appName: appName,
+          entryFile: entryFile,
+          name: name,
+          requiresApproval: requiresApproval,
+        ),
+      );
+    }
+
+    // 3. Object-style `AssistantTool.registerExecuteTool({ name: "...", description: "...", ... })`
+    final regObjRe = RegExp(
+      r'AssistantTool\.(registerExecuteTool(?:WithApproval)?)\s*\(\s*\{([\s\S]{1,1600}?)\}',
+      multiLine: true,
+    );
+    for (final m in regObjRe.allMatches(source)) {
+      final method = m.group(1) ?? '';
+      final body = m.group(2) ?? '';
+      final name = _extractJsStringProp(body, 'name') ?? _extractJsStringProp(body, 'id');
+      if (name == null || name.isEmpty) continue;
+      final desc = _extractJsStringProp(body, 'description') ?? '';
+      final requiresApproval =
+          method.endsWith('WithApproval') || RegExp(r'requiresApproval\s*:\s*true').hasMatch(body);
+      byName[name] = MiniAppAssistantToolDescriptor(
+        appId: appId,
+        appName: appName,
+        entryFile: entryFile,
+        name: name,
+        description: desc,
+        requiresApproval: requiresApproval,
+      );
+    }
+
+    // 4. Named exported functions `export [async] function toolName(...)`
+    final exportFnRe = RegExp(
+      r'export\s+(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(',
+      multiLine: true,
+    );
+    for (final m in exportFnRe.allMatches(source)) {
+      final fnName = m.group(1)!.trim();
+      if (fnName == 'default') continue;
+      byName.putIfAbsent(
+        fnName,
+        () => MiniAppAssistantToolDescriptor(
+          appId: appId,
+          appName: appName,
+          entryFile: entryFile,
+          name: fnName,
+          exportName: fnName,
+        ),
+      );
+    }
+
+    return byName.values.toList(growable: false);
+  }
+
+  static String? _extractJsStringProp(String objectBody, String propName) {
+    final re = RegExp(
+      '(?:["\']?)$propName(?:["\']?)\\s*:\\s*(?:"([^"\\\\]*(?:\\\\.[^"\\\\]*)*)"|\'([^\'\\\\]*(?:\\\\.[^\'\\\\]*)*)\')',
+    );
+    final m = re.firstMatch(objectBody);
+    if (m == null) return null;
+    final raw = m.group(1) ?? m.group(2);
+    return raw?.replaceAll(r'\"', '"').replaceAll(r"\'", "'").trim();
+  }
+
+  /// Reads `remoteResource` metadata (`url`, `autoUpdateInterval`, `version`, `hash`, `etag`)
+  /// from `script.json` (highest priority) or `pkg.scriptingMeta['remoteResource']`.
+  static MiniAppRemoteResourceSpec? readRemoteResource(
+    GbMiniAppPackage pkg, {
+    Map<String, String>? overrideFiles,
+  }) {
+    final files = overrideFiles ?? pkg.files;
+    final manifest = _parseScriptJson(pkg, files);
+    final raw = manifest['remoteResource'] ?? pkg.scriptingMeta['remoteResource'];
+    final parsed = ScriptingRemoteResource.tryParse(raw);
+    if (parsed == null) return null;
+
+    final rawMap = raw is Map ? Map<String, dynamic>.from(raw) : const <String, dynamic>{};
+    final remoteVersion = rawMap['version']?.toString().trim();
+    final manifestVersion = manifest['version']?.toString().trim();
+    final effectiveVersion = (remoteVersion != null && remoteVersion.isNotEmpty)
+        ? remoteVersion
+        : (manifestVersion != null && manifestVersion.isNotEmpty)
+            ? manifestVersion
+            : (pkg.version.trim().isNotEmpty ? pkg.version.trim() : null);
+    final etag = rawMap['etag']?.toString().trim();
+    return MiniAppRemoteResourceSpec(
+      url: parsed.url,
+      autoUpdateInterval: parsed.autoUpdateInterval,
+      version: effectiveVersion,
+      hash: parsed.hash,
+      etag: (etag != null && etag.isNotEmpty) ? etag : null,
+      extra: parsed.extra,
+    );
+  }
+
+  /// Validates that [rawUrl] is a strict `https://` public URL and rejects all
+  /// loopback, RFC1918 private, CGNAT, link-local, metadata, and internal hosts.
+  ///
+  /// Throws [StateError] when blocked by SSRF policy, or [ArgumentError] on malformed URLs.
+  static Uri validateRemoteResourceUrl(String rawUrl) {
+    final trimmed = rawUrl.trim();
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || !uri.hasScheme) {
+      throw ArgumentError('无效的 remoteResource.url：$rawUrl');
+    }
+    if (uri.scheme.toLowerCase() != 'https') {
+      throw StateError('安全策略拦截：remoteResource.url 必须使用 HTTPS 协议（收到 ${uri.scheme}://）');
+    }
+    if (uri.host.trim().isEmpty) {
+      throw ArgumentError('无效的 remoteResource.url：$rawUrl');
+    }
+    if (uri.userInfo.isNotEmpty) {
+      throw StateError('安全策略拦截：remoteResource.url 禁止包含内嵌认证信息');
+    }
+    if (isPrivateOrLoopbackHost(uri.host)) {
+      throw StateError('安全策略拦截：禁止 remoteResource 访问环回、内网或链路本地地址 (${uri.host})');
+    }
+    return uri;
+  }
+
+  /// Returns `true` if [rawHost] identifies a loopback, RFC1918 private, CGNAT,
+  /// link-local, cloud metadata, multicast, ULA, or internal hostname.
+  static bool isPrivateOrLoopbackHost(String rawHost) {
+    var host = rawHost.trim().toLowerCase();
+    if (host.startsWith('[') && host.endsWith(']') && host.length >= 2) {
+      host = host.substring(1, host.length - 1);
+    }
+    final zoneIdx = host.indexOf('%');
+    if (zoneIdx >= 0) {
+      host = host.substring(0, zoneIdx);
+    }
+    while (host.endsWith('.')) {
+      host = host.substring(0, host.length - 1);
+    }
+    if (host.isEmpty) return true;
+
+    const blockedNames = <String>{
+      'localhost',
+      'ip6-localhost',
+      'ip6-loopback',
+      'broadcasthost',
+      'metadata',
+      'metadata.google.internal',
+      'metadata.goog',
+    };
+    if (blockedNames.contains(host)) return true;
+    if (host.endsWith('.localhost') ||
+        host.endsWith('.local') ||
+        host.endsWith('.internal') ||
+        host.endsWith('.lan') ||
+        host.endsWith('.home.arpa') ||
+        host.endsWith('.localdomain')) {
+      return true;
+    }
+
+    final ipv4 = _tryParseIpv4Bytes(host);
+    if (ipv4 != null) {
+      return _isBlockedIpv4(ipv4);
+    }
+
+    if (host.contains(':')) {
+      try {
+        final v6 = Uri.parseIPv6Address(host);
+        return _isBlockedIpv6(v6);
+      } catch (_) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  static List<int>? _tryParseIpv4Bytes(String host) {
+    // Handle standard dotted-quad IPv4 (including leading-zero/octal/hex segments).
+    final parts = host.split('.');
+    if (parts.length == 4) {
+      final out = <int>[];
+      for (final p in parts) {
+        if (p.isEmpty) return null;
+        final val = _parseIpv4Segment(p);
+        if (val == null || val < 0 || val > 255) return null;
+        out.add(val);
+      }
+      return out;
+    }
+    // Handle single integer / hex IPv4 literal (e.g. `2130706433` or `0x7f000001`).
+    if (parts.length == 1 && RegExp(r'^(?:0x[0-9a-f]+|\d+)$').hasMatch(host)) {
+      final val = host.startsWith('0x')
+          ? int.tryParse(host.substring(2), radix: 16)
+          : int.tryParse(host);
+      if (val != null && val >= 0 && val <= 0xFFFFFFFF) {
+        return <int>[
+          (val >> 24) & 0xFF,
+          (val >> 16) & 0xFF,
+          (val >> 8) & 0xFF,
+          val & 0xFF,
+        ];
+      }
+    }
+    return null;
+  }
+
+  static int? _parseIpv4Segment(String segment) {
+    if (segment.startsWith('0x')) {
+      return int.tryParse(segment.substring(2), radix: 16);
+    }
+    if (segment.length > 1 && segment.startsWith('0') && RegExp(r'^[0-7]+$').hasMatch(segment)) {
+      return int.tryParse(segment, radix: 8);
+    }
+    return int.tryParse(segment);
+  }
+
+  static bool _isBlockedIpv4(List<int> b) {
+    final a = b[0];
+    final c = b[1];
+    if (a == 0) return true; // 0.0.0.0/8 unspecified
+    if (a == 10) return true; // 10.0.0.0/8 RFC1918 private
+    if (a == 100 && c >= 64 && c <= 127) return true; // 100.64.0.0/10 CGNAT
+    if (a == 127) return true; // 127.0.0.0/8 loopback
+    if (a == 169 && c == 254) return true; // 169.254.0.0/16 link-local / cloud metadata
+    if (a == 172 && c >= 16 && c <= 31) return true; // 172.16.0.0/12 RFC1918 private
+    if (a == 192 && c == 168) return true; // 192.168.0.0/16 RFC1918 private
+    if (a == 192 && c == 0 && b[2] == 0) return true; // 192.0.0.0/24 IETF protocol assignments
+    if (a == 198 && (c == 18 || c == 19)) return true; // 198.18.0.0/15 benchmark private
+    if (a >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
+    return false;
+  }
+
+  static bool _isBlockedIpv6(List<int> b) {
+    if (b.length != 16) return true;
+    final allZero = b.every((x) => x == 0);
+    if (allZero) return true; // ::
+    final isLoopback = b[15] == 1 && b.sublist(0, 15).every((x) => x == 0);
+    if (isLoopback) return true; // ::1
+    if ((b[0] & 0xFE) == 0xFC) return true; // fc00::/7 ULA private
+    if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) return true; // fe80::/10 link-local
+    if (b[0] == 0xFF) return true; // ff00::/8 multicast
+    // IPv4-mapped IPv6 `::ffff:a.b.c.d`
+    final isV4Mapped =
+        b.sublist(0, 10).every((x) => x == 0) && b[10] == 0xFF && b[11] == 0xFF;
+    if (isV4Mapped) {
+      return _isBlockedIpv4(b.sublist(12, 16));
+    }
+    // IPv4-compatible `::a.b.c.d`
+    final isV4Compat = b.sublist(0, 12).every((x) => x == 0);
+    if (isV4Compat) {
+      return _isBlockedIpv4(b.sublist(12, 16));
+    }
+    // NAT64 well-known prefix `64:ff9b::/96`
+    final isNat64 = b[0] == 0x00 &&
+        b[1] == 0x64 &&
+        b[2] == 0xFF &&
+        b[3] == 0x9B &&
+        b.sublist(4, 12).every((x) => x == 0);
+    if (isNat64) {
+      return _isBlockedIpv4(b.sublist(12, 16));
+    }
+    return false;
+  }
+
+  /// Converts any [List<int>] into a [Uint8List] without copying when already typed.
+  static Uint8List toUint8List(List<int> bytes) =>
+      bytes is Uint8List ? bytes : Uint8List.fromList(bytes);
+
+  /// Fetches a validated HTTPS `remoteResource` URL through GrassBag's SSRF-hardened
+  /// [miniAppHttpFetch] transport, re-validating the final post-redirect URL as well.
+  static Future<MiniAppHttpResponse> fetchRemoteResourceBytes(
+    String url, {
+    Map<String, String> headers = const <String, String>{},
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
+    final validated = validateRemoteResourceUrl(url);
+    final resp = await miniAppHttpFetch(
+      validated.toString(),
+      method: 'GET',
+      scriptImport: true,
+      headers: headers,
+      timeout: timeout,
+    );
+    if (resp.url.trim().isNotEmpty) {
+      validateRemoteResourceUrl(resp.url);
+    }
+    return resp;
+  }
+}

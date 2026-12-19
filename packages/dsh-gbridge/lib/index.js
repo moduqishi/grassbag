@@ -351,7 +351,7 @@ function destroyLanProxiedSockets(curEntry) {
   curEntry.proxiedSockets.clear();
 }
 
-async function ensureUpstreamDshCookie(curEntry, ctx, wsInfo, { forceRefresh = false } = {}) {
+export async function ensureUpstreamDshCookie(curEntry, ctx, wsInfo, { forceRefresh = false, timeoutMs = 2500 } = {}) {
   if (!wsInfo?.port) return '';
   const cache = curEntry.upstreamCookies ?? (curEntry.upstreamCookies = new Map());
   const cached = cache.get(wsInfo.port);
@@ -370,6 +370,12 @@ async function ensureUpstreamDshCookie(curEntry, ctx, wsInfo, { forceRefresh = f
     return '';
   }
   const cookieHeader = await new Promise((resolve) => {
+    let settled = false;
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
     const req = httpRequest(
       {
         host: '127.0.0.1',
@@ -380,7 +386,7 @@ async function ensureUpstreamDshCookie(curEntry, ctx, wsInfo, { forceRefresh = f
           host: `127.0.0.1:${wsInfo.port}`,
           connection: 'close',
         },
-        timeout: 2500,
+        timeout: timeoutMs,
       },
       (res) => {
         const rawSet = res.headers['set-cookie'];
@@ -391,21 +397,26 @@ async function ensureUpstreamDshCookie(curEntry, ctx, wsInfo, { forceRefresh = f
           if (pair && pair.includes('=')) pairs.push(pair);
         }
         res.resume();
-        resolve(pairs.join('; '));
+        done(pairs.join('; '));
       },
     );
     req.on('timeout', () => {
       req.destroy();
-      resolve('');
+      done('');
     });
-    req.on('error', () => resolve(''));
+    req.on('error', () => done(''));
+    req.on('close', () => done(''));
     req.end();
   });
-  cache.set(wsInfo.port, { cookieHeader, fetchedAt: Date.now() });
+  if (cookieHeader) {
+    cache.set(wsInfo.port, { cookieHeader, fetchedAt: Date.now() });
+  } else if (forceRefresh) {
+    cache.delete(wsInfo.port);
+  }
   return cookieHeader;
 }
 
-function buildUpstreamWebHeaders(req, wsInfo, upstreamCookie) {
+export function buildUpstreamWebHeaders(req, wsInfo, upstreamCookie) {
   const upstreamOrigin = `http://127.0.0.1:${wsInfo.port}`;
   const out = {};
   for (const [k, v] of Object.entries(req.headers || {})) {
@@ -431,7 +442,11 @@ function buildUpstreamWebHeaders(req, wsInfo, upstreamCookie) {
   const filteredCookies = String(req.headers?.cookie || '')
     .split(';')
     .map((c) => c.trim())
-    .filter((c) => c && !c.startsWith('gbridge-lan-auth'));
+    .filter((c) => {
+      if (!c) return false;
+      const lower = c.toLowerCase();
+      return !lower.startsWith('gbridge-lan-auth') && !lower.startsWith('dsh-auth');
+    });
   if (upstreamCookie) {
     filteredCookies.push(upstreamCookie);
   }
@@ -441,27 +456,89 @@ function buildUpstreamWebHeaders(req, wsInfo, upstreamCookie) {
   return out;
 }
 
-async function proxyHttpToLocalWebServer(req, res, curEntry, ctx, wsInfo) {
+export async function proxyHttpToLocalWebServer(
+  req,
+  res,
+  curEntry,
+  ctx,
+  wsInfo,
+  { upstreamTimeoutMs = 30_000, cookieTimeoutMs = 2500 } = {},
+) {
   const method = (req.method || 'GET').toUpperCase();
   const isBodyless = method === 'GET' || method === 'HEAD';
 
   const forwardAttempt = (upstreamCookie, canRetry401) => new Promise((resolve, reject) => {
-    const upstreamReq = httpRequest(
+    if (req.destroyed || req.aborted || res.destroyed || res.writableEnded) {
+      resolve({ retry401: false, aborted: true });
+      return;
+    }
+    let settled = false;
+    let upstreamResRef = null;
+    let upstreamReq = null;
+
+    const cleanupListeners = () => {
+      res.removeListener('close', onClientClose);
+      req.removeListener('aborted', onClientAbort);
+      req.removeListener('error', onClientAbort);
+    };
+    const destroyUpstream = () => {
+      if (!isBodyless && upstreamReq) {
+        try { req.unpipe?.(upstreamReq); } catch (err) { ignoreCleanupError(err); }
+      }
+      try { upstreamReq?.destroy?.(); } catch (err) { ignoreCleanupError(err); }
+      try { upstreamResRef?.destroy?.(); } catch (err) { ignoreCleanupError(err); }
+    };
+    const finishResolve = (value) => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      resolve(value);
+    };
+    const finishReject = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      reject(err);
+    };
+    const onClientClose = () => {
+      const aborted = !res.writableEnded;
+      finishResolve({ retry401: false, aborted });
+      if (aborted) {
+        destroyUpstream();
+      }
+    };
+    const onClientAbort = () => {
+      finishResolve({ retry401: false, aborted: true });
+      destroyUpstream();
+    };
+
+    upstreamReq = httpRequest(
       {
         host: '127.0.0.1',
         port: wsInfo.port,
         method,
         path: req.url || '/',
         headers: buildUpstreamWebHeaders(req, wsInfo, upstreamCookie),
+        timeout: upstreamTimeoutMs,
       },
       (upstreamRes) => {
+        upstreamResRef = upstreamRes;
+        if (settled || req.destroyed || req.aborted || res.destroyed || res.writableEnded) {
+          upstreamRes.destroy();
+          finishResolve({ retry401: false, aborted: true });
+          return;
+        }
         if ((upstreamRes.statusCode === 401 || upstreamRes.statusCode === 403) && canRetry401 && isBodyless) {
           upstreamRes.resume();
-          resolve({ retry401: true });
+          finishResolve({ retry401: true });
           return;
         }
         if (upstreamRes.statusCode === 401) {
           curEntry.upstreamCookies?.delete?.(wsInfo.port);
+        }
+        const contentType = String(upstreamRes.headers?.['content-type'] || '').toLowerCase();
+        if (contentType.includes('text/event-stream')) {
+          upstreamReq.setTimeout(0);
         }
         const outHeaders = { ...upstreamRes.headers };
         if (outHeaders['set-cookie']) {
@@ -486,18 +563,26 @@ async function proxyHttpToLocalWebServer(req, res, curEntry, ctx, wsInfo) {
           res.writeHead(upstreamRes.statusCode || 200, outHeaders);
         }
         upstreamRes.pipe(res);
-        upstreamRes.on('end', () => resolve({ retry401: false }));
-        upstreamRes.on('error', reject);
+        upstreamRes.once('end', () => finishResolve({ retry401: false }));
+        upstreamRes.once('close', () => finishResolve({ retry401: false }));
+        upstreamRes.once('error', finishReject);
       },
     );
-    const onClientClose = () => {
-      if (!res.writableEnded) upstreamReq.destroy();
-    };
     res.once('close', onClientClose);
-    upstreamReq.once('close', () => {
-      res.removeListener('close', onClientClose);
+    req.once('aborted', onClientAbort);
+    req.once('error', onClientAbort);
+    upstreamReq.once('timeout', () => {
+      const timeoutErr = new Error('upstream webServer request timed out');
+      timeoutErr.code = 'ETIMEDOUT';
+      finishReject(timeoutErr);
+      destroyUpstream();
     });
-    upstreamReq.on('error', reject);
+    upstreamReq.once('error', finishReject);
+    upstreamReq.once('close', () => {
+      if (!upstreamResRef) {
+        finishResolve({ retry401: false });
+      }
+    });
     if (isBodyless) {
       upstreamReq.end();
     } else {
@@ -506,10 +591,12 @@ async function proxyHttpToLocalWebServer(req, res, curEntry, ctx, wsInfo) {
   });
 
   try {
-    let cookie = await ensureUpstreamDshCookie(curEntry, ctx, wsInfo);
+    let cookie = await ensureUpstreamDshCookie(curEntry, ctx, wsInfo, { timeoutMs: cookieTimeoutMs });
+    if (req.destroyed || req.aborted || res.destroyed || res.writableEnded) return;
     const first = await forwardAttempt(cookie, true);
-    if (first?.retry401) {
-      cookie = await ensureUpstreamDshCookie(curEntry, ctx, wsInfo, { forceRefresh: true });
+    if (first?.retry401 && !req.destroyed && !req.aborted && !res.destroyed && !res.writableEnded) {
+      cookie = await ensureUpstreamDshCookie(curEntry, ctx, wsInfo, { forceRefresh: true, timeoutMs: cookieTimeoutMs });
+      if (req.destroyed || req.aborted || res.destroyed || res.writableEnded) return;
       await forwardAttempt(cookie, false);
     }
   } catch (err) {
@@ -521,7 +608,23 @@ async function proxyHttpToLocalWebServer(req, res, curEntry, ctx, wsInfo) {
   }
 }
 
-async function proxyUpgradeToLocalWebServer(req, socket, head, curEntry, ctx, wsInfo) {
+export async function proxyUpgradeToLocalWebServer(
+  req,
+  socket,
+  head,
+  curEntry,
+  ctx,
+  wsInfo,
+  { connectTimeoutMs = 5_000, cookieTimeoutMs = 2500, connectImpl = netConnect } = {},
+) {
+  let upgraded = false;
+  let connectTimer = null;
+  const clearConnectTimer = () => {
+    if (connectTimer) {
+      clearTimeout(connectTimer);
+      connectTimer = null;
+    }
+  };
   try {
     if (typeof req.headers?.origin === 'string' && req.headers.origin) {
       try {
@@ -536,32 +639,49 @@ async function proxyUpgradeToLocalWebServer(req, socket, head, curEntry, ctx, ws
         return;
       }
     }
-    const cookie = await ensureUpstreamDshCookie(curEntry, ctx, wsInfo);
+    const cookie = await ensureUpstreamDshCookie(curEntry, ctx, wsInfo, { timeoutMs: cookieTimeoutMs });
     if (socket.destroyed) return;
     const headers = buildUpstreamWebHeaders(req, wsInfo, cookie);
-    const upstreamSocket = netConnect(wsInfo.port, '127.0.0.1');
+    const upstreamSocket = connectImpl(wsInfo.port, '127.0.0.1');
     curEntry.proxiedSockets?.add?.(socket);
     curEntry.proxiedSockets?.add?.(upstreamSocket);
-    const cleanup = () => {
+    const cleanup = ({ destroyClient = true } = {}) => {
+      clearConnectTimer();
       curEntry.proxiedSockets?.delete?.(socket);
       curEntry.proxiedSockets?.delete?.(upstreamSocket);
-      try { if (!socket.destroyed) socket.destroy(); } catch (err) { ignoreCleanupError(err); }
+      if (destroyClient) {
+        try { if (!socket.destroyed) socket.destroy(); } catch (err) { ignoreCleanupError(err); }
+      }
       try { if (!upstreamSocket.destroyed) upstreamSocket.destroy(); } catch (err) { ignoreCleanupError(err); }
     };
-    socket.on('error', cleanup);
-    socket.on('close', cleanup);
-    upstreamSocket.on('error', () => {
-      if (!socket.destroyed && socket.writable) {
+    connectTimer = setTimeout(() => {
+      connectTimer = null;
+      if (!upgraded && !socket.destroyed && socket.writable) {
         try { rejectUpgrade(socket, 502, 'Bad Gateway'); } catch (err) { ignoreCleanupError(err); }
+        cleanup({ destroyClient: false });
+        return;
+      }
+      cleanup();
+    }, connectTimeoutMs);
+    connectTimer.unref?.();
+    socket.on('error', () => cleanup());
+    socket.on('close', () => cleanup());
+    upstreamSocket.on('error', () => {
+      if (!upgraded && !socket.destroyed && socket.writable) {
+        try { rejectUpgrade(socket, 502, 'Bad Gateway'); } catch (err) { ignoreCleanupError(err); }
+        cleanup({ destroyClient: false });
+        return;
       }
       cleanup();
     });
-    upstreamSocket.on('close', cleanup);
+    upstreamSocket.on('close', () => cleanup());
     upstreamSocket.once('connect', () => {
+      clearConnectTimer();
       if (socket.destroyed) {
         cleanup();
         return;
       }
+      upgraded = true;
       const lines = [`${req.method || 'GET'} ${req.url || '/'} HTTP/${req.httpVersion || '1.1'}`];
       for (const [k, v] of Object.entries(headers)) {
         if (Array.isArray(v)) {
@@ -579,7 +699,12 @@ async function proxyUpgradeToLocalWebServer(req, socket, head, curEntry, ctx, ws
       socket.pipe(upstreamSocket);
     });
   } catch {
-    rejectUpgrade(socket, 502, 'Bad Gateway');
+    clearConnectTimer();
+    if (!upgraded && !socket.destroyed && socket.writable) {
+      rejectUpgrade(socket, 502, 'Bad Gateway');
+    } else {
+      try { if (!socket.destroyed) socket.destroy(); } catch (err) { ignoreCleanupError(err); }
+    }
   }
 }
 

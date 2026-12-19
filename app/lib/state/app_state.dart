@@ -2978,6 +2978,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   int _hostConnectGen = 0;
   int _hydrationGen = 0;
   int _modelSelectionGen = 0;
+  int _temporaryModelChoiceRevision = 0;
   int _presetSelectionGen = 0;
   int _permissionSelectionGen = 0;
   int _inFlightModelSelections = 0;
@@ -4014,12 +4015,37 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     int turnIndex, {
     bool Function()? canReplace,
     void Function(ChatSessionScope)? onScopedCommit,
+    ({
+      DeferredChatModel choice,
+      bool Function() stillStaged,
+      DeferredChatModel? Function() newerStaged,
+    })? temporaryRetryModel,
   }) async {
-    if (canReplace != null && !canReplace()) return false;
+    bool canStartReplacement() => (canReplace?.call() ?? true) &&
+        (temporaryRetryModel?.stillStaged() ?? true);
+    if (!canStartReplacement()) return false;
 
     void publishReplacement(GrassBagAppState next) {
-      state = next;
-      onScopedCommit?.call(next.chatScope);
+      final ticket = temporaryRetryModel;
+      // A remote rollback can already have replaced the old lease. Reconcile
+      // our own valid replacement even if a newer model superseded this
+      // ticket during the RPC. Keep that new choice staged, never resend the
+      // old turn on its behalf or migrate other controls.
+      final model = next.isTemporaryChat && ticket != null
+          ? (ticket.stillStaged() ? ticket.choice : ticket.newerStaged())
+          : null;
+      final replacement = model == null
+          ? next
+          : next.activeSessionId == null
+              ? next.copyWith(temporarySessionModel: model)
+              : next.copyWith(deferredChatControls: (
+                  scope: next.chatScope,
+                  model: model,
+                  permission: null,
+                  plan: null,
+                ));
+      state = replacement;
+      onScopedCommit?.call(replacement.chatScope);
     }
     final liveTurns = _turnReducer.turns.isNotEmpty ? _turnReducer.turns : state.turns;
     final oldSid = state.activeSessionId;
@@ -4148,7 +4174,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         } catch (_) {}
       }
 
-      if (canReplace != null && !canReplace()) return false;
+      if (!canStartReplacement()) return false;
       final resp = await client.forkSession(
         oldSid,
         turnId: prevTurn.turnId,
@@ -15691,6 +15717,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         provider: nextProvider, id: nextModelId, name: resolvedName,
         short: resolvedShort, effort: nextEffortLabel, effortId: nextEffortId,
       );
+      _temporaryModelChoiceRevision++;
       if (sid == null) {
         // Opening selection stays local until a leased session exists.
         state = state.copyWith(temporarySessionModel: choice);
@@ -22870,13 +22897,27 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
 
     if (!ownsPrivateRetry()) return false;
+    // Retry is the next turn. Only carry the model the user already staged
+    // for this temporary scope; never preserve other deferred controls.
+    final retryModel = forkBefore && openingScope.temporary
+        ? state.nextChatControls?.model
+        : null;
+    final modelRevision = _temporaryModelChoiceRevision;
+    bool ownsStagedModel() => retryModel == null ||
+        (_temporaryModelChoiceRevision == modelRevision &&
+            state.nextChatControls?.model == retryModel);
+    DeferredChatModel? newerStagedModel() =>
+        ownsPrivateRetry() && state.chatScope == openingScope &&
+            _temporaryModelChoiceRevision > modelRevision
+        ? state.nextChatControls?.model
+        : null;
     final userMsg = turn.userMessage;
     final prompt = userMsg?.text.trim() ?? '';
     final refs = userMsg?.references ?? const <Map<String, dynamic>>[];
 
     // Rehydrate attachments from in-memory bytes OR download historical `attachmentId`s from the host!
     final reconstructed = await reconstructTurnAttachments(turn);
-    if (!mounted || !ownsPrivateRetry()) return false;
+    if (!mounted || !ownsPrivateRetry() || !ownsStagedModel()) return false;
 
     if (prompt.isEmpty && reconstructed.isEmpty) {
       showToast('该消息仅含历史附件，无法自动重发，请重新选择附件发送', tone: ToastTone.warn);
@@ -22895,6 +22936,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           final rolled = await _inPlaceRollbackBeforeTurn(
             idx,
             canReplace: privateRetryScope != null ? ownsPrivateRetry : null,
+            temporaryRetryModel: retryModel == null ? null : (
+              choice: retryModel,
+              stillStaged: ownsStagedModel,
+              newerStaged: newerStagedModel,
+            ),
             onScopedCommit: privateRetryScope != null
                 ? (scope) {
                     // Only the replacement published by this retry can advance
@@ -22906,6 +22952,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 : null,
           );
           if (!rolled || !ownsPrivateRetry()) return false;
+          if (retryModel != null &&
+              (_temporaryModelChoiceRevision != modelRevision ||
+                  (state.activeSessionId == null
+                      ? state.temporarySessionModel
+                      : state.nextChatControls?.model) != retryModel)) {
+            return false;
+          }
         }
       } else if (idx > 0) {
         final forked = await forkActiveSession(

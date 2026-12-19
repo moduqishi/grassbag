@@ -36,6 +36,10 @@ class _MockEphemeralHost {
 
   final List<Map<String, dynamic>> createPayloads = [];
   final List<String> deletedEphemeralIds = [];
+  final temporaryRetryForks = <(String, Map<String, dynamic>)>[];
+  final completedTemporaryRetryForks = <String>[];
+  bool allowTemporaryRetryFork = false;
+  Completer<void>? holdTemporaryRetryFork;
   final List<String> deletedNormalIds = [];
   final deleteResults = <String, Map<String, dynamic>>{};
   Map<String, dynamic>? ephemeralDeleteResult;
@@ -322,6 +326,21 @@ class _MockEphemeralHost {
         } else {
           await resJson({'v': 1, 'ok': true, 'result': {'kind': 'success'}});
         }
+        return;
+      }
+
+      if (allowTemporaryRetryFork && req.method == 'POST' && path.endsWith('/fork')) {
+        final sid = req.uri.pathSegments[3];
+        final body = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>;
+        temporaryRetryForks.add((sid, body));
+        await holdTemporaryRetryFork?.future;
+        expect(body['replaceEphemeral'], isTrue);
+        expect(body.containsKey('title'), isFalse);
+        final replacement = 'ephem-live-${++_ephemCounter}';
+        // The connector returns the exact replacement and keeps the same lease.
+        historyOverride = historyOverride!.take(1).toList();
+        await resJson({'v': 1, 'result': {'sessionId': replacement}});
+        completedTemporaryRetryForks.add(replacement);
         return;
       }
 
@@ -7363,7 +7382,16 @@ export default function App() {
     }
   }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
-  for (final scenario in ['retired-private', 'current-private-rollback', 'current-ordinary']) {
+  for (final scenario in [
+    'retired-private',
+    'current-private-rollback',
+    'current-private-mid-rollback',
+    'private-mid-rollback-selection-superseded',
+    'private-mid-rollback-owner-replaced',
+    'private-rollback-model-refused',
+    'private-rollback-selection-superseded',
+    'current-ordinary',
+  ]) {
     testWidgets('model sheet scope: real model retry menu $scenario',
         (tester) async {
       tester.view.devicePixelRatio = 1;
@@ -7382,10 +7410,34 @@ export default function App() {
       });
       final container = ProviderContainer();
       final ordinary = scenario == 'current-ordinary';
-      final rollback = scenario == 'current-private-rollback';
+      final duringFork = scenario == 'private-mid-rollback-selection-superseded';
+      final ownerReplaced = scenario == 'private-mid-rollback-owner-replaced';
+      final holdFork = duringFork || ownerReplaced;
+      final mid = scenario == 'current-private-mid-rollback' || holdFork;
+      final editor = duringFork ? GrassBagComposerTextController() : null;
+      final focus = duringFork ? FocusNode() : null;
+      if (duringFork) {
+        addTearDown(() {
+          editor!.dispose();
+          focus!.dispose();
+        });
+      }
+      if (holdFork) {
+        final gate = host.holdTemporaryRetryFork = Completer<void>();
+        addTearDown(() {
+          if (!gate.isCompleted) gate.complete();
+        });
+      }
+      final refused = scenario == 'private-rollback-model-refused';
+      final superseded = scenario == 'private-rollback-selection-superseded';
+      final rollback = scenario == 'current-private-rollback' || mid || refused || superseded;
       const marker = 'synthetic model retry marker';
       final turn = NormalizedTurn(
-        turnId: rollback ? 'fixture-remote-turn-zero' : 'client-turn-fixture-retry',
+        turnId: mid
+            ? 'fixture-remote-retry-turn'
+            : rollback
+                ? 'fixture-remote-turn-zero'
+                : 'client-turn-fixture-retry',
         status: 'error',
         errorMessage: 'synthetic unclassified failure',
         userMessage: const NormalizedUserMessage(
@@ -7405,7 +7457,20 @@ export default function App() {
           expect(await c.sendPrompt('synthetic temporary seed'), isTrue);
           c.state = c.state.copyWith(isStreaming: false, sendStage: SendStage.idle);
         }
-        if (rollback) {
+        if (mid) {
+          // Use the real history sync to populate both provider state and reducer.
+          const earlier = NormalizedTurn(
+            turnId: 'fixture-prefix-turn',
+            status: 'completed',
+            seqEnd: 11,
+            userMessage: NormalizedUserMessage(id: 'fixture-prefix-user', text: 'fixture first'),
+          );
+          host
+            ..allowTemporaryRetryFork = true
+            ..historyOverride = [earlier.toJson(), turn.toJson()];
+          await c.retryLoadActiveSession();
+          expect(c.state.turns.take(2).map((t) => t.turnId), [earlier.turnId, turn.turnId]);
+        } else if (rollback) {
           // A server Turn 0 uses the real private in-place rollback route.
           c.state = c.state.copyWith(turns: [turn]);
         }
@@ -7414,13 +7479,22 @@ export default function App() {
       try {
         final openingSid = ctrl.state.activeSessionId!;
         final sendsBefore = List<String>.of(host.sentMessageSessionIds);
+        final settingsBefore = host.settingsWrites.length;
+        final controlTraceBefore = host.turnControlTrace.length;
+        final createsBefore = host.createPayloads.length;
         await tester.pumpWidget(UncontrolledProviderScope(
           container: container,
           child: MaterialApp(
             theme: GrassBagTokens.resolve(GrassBagAccent.teal, Brightness.light)
                 .toMaterialTheme(),
-            home: Scaffold(body: SingleChildScrollView(
-              child: TurnView(turn: turn, isLastTurn: true, onOpenTerminal: () {}),
+            home: Scaffold(body: Column(
+              children: [
+                Expanded(child: SingleChildScrollView(
+                  child: TurnView(turn: turn, isLastTurn: true, onOpenTerminal: () {}),
+                )),
+                if (duringFork)
+                  ChatComposerDock(controller: editor!, focusNode: focus!, onOpenTerminal: () {}),
+              ],
             )),
           ),
         ));
@@ -7448,6 +7522,33 @@ export default function App() {
         await pumpUntilCondition(tester, () => host.attachmentReads.contains(openingSid),
             reason: 'real model retry menu must reach the held attachment request');
         expect(host.sentMessageSessionIds, sendsBefore);
+        if (rollback) {
+          expect(ctrl.state.selectedModelId, 'fixture-next');
+          expect(ctrl.state.nextChatControls?.model?.id, 'fixture-next');
+          expect(host.settingsWrites.length, settingsBefore);
+          if (mid) {
+            // These are unrelated pending controls from the old scope, not
+            // values this model choice is authorized to migrate.
+            final before = ctrl.state.nextChatControls!;
+            ctrl.state = ctrl.state.copyWith(deferredChatControls: (
+              scope: before.scope,
+              model: before.model,
+              permission: 'read-only',
+              plan: true,
+            ));
+          }
+          if (refused) host.failModelReceipt = true;
+          if (superseded) {
+            // Even a later selection sequence ending at the same value is
+            // not the original retry's selection.
+            final selected = ctrl.state.nextChatControls?.model;
+            await tester.runAsync(() async {
+              await ctrl.setReasoningEffort('high');
+              await ctrl.setReasoningEffort('low');
+            });
+            expect(ctrl.state.nextChatControls?.model, selected);
+          }
+        }
         if (scenario == 'retired-private') {
           await tester.runAsync(() async {
             ctrl.exitTemporaryChat(silent: true);
@@ -7461,11 +7562,98 @@ export default function App() {
           host.holdAttachment!.complete();
           await drainEventLoop(turns: 12);
         });
-        if (scenario == 'retired-private') {
+        ChatSessionScope? newOwnerScope;
+        if (holdFork) {
+          await pumpUntilCondition(tester, () => host.temporaryRetryForks.isNotEmpty,
+              reason: 'remote rollback must already be awaiting its result');
+          if (duringFork) {
+            final modelPill = find.byKey(const ValueKey('composer-model-pill')).hitTestable();
+            expect(modelPill, findsOneWidget);
+            await tester.tap(modelPill);
+            await pumpAsyncFrames(tester, count: 6);
+            final high = find.text('高').hitTestable();
+            expect(high, findsOneWidget);
+            await tester.tap(high);
+            await pumpAsyncFrames(tester, count: 5);
+            expect(ctrl.state.selectedModelEffortId, 'high');
+          } else {
+            await tester.runAsync(() async {
+              ctrl.exitTemporaryChat(silent: true);
+              ctrl.startTemporaryChat(announce: false);
+              expect(await ctrl.setModel('Base', 'Base', provider: 'deepseek', modelId: 'deepseek-chat'), isTrue);
+              newOwnerScope = ctrl.state.chatScope;
+            });
+          }
+          await tester.runAsync(() async => host.holdTemporaryRetryFork!.complete());
+          await pumpUntilCondition(tester, () => host.completedTemporaryRetryForks.isNotEmpty);
+          if (duringFork) {
+            await pumpUntilCondition(tester, () =>
+                ctrl.state.isTemporaryChat && ctrl.state.activeSessionId == host.completedTemporaryRetryForks.single,
+                reason: 'already accepted private rollback must still adopt its own replacement');
+          }
+        }
+        if (scenario == 'retired-private' || refused || superseded || holdFork) {
+          if (refused) {
+            await pumpUntilCondition(tester, () =>
+                host.deletedEphemeralIds.where((id) => id != openingSid).isNotEmpty,
+                reason: 'the rejected model receipt must retire the new temporary lease');
+            expect(host.createPayloads.length, createsBefore + 1);
+            expect(host.turnControlTrace.skip(controlTraceBefore), ['temp:fixture-next:low']);
+          }
           await pumpAsyncFrames(tester, count: 12);
           expect(host.sentMessageSessionIds, sendsBefore);
           expect(host.lastPrompt, isNot(marker));
           expect(host.uploadedFiles, isEmpty);
+          if (superseded || duringFork) {
+            if (duringFork) {
+              expect(ctrl.state.activeSessionId, startsWith('ephem-live-'));
+              final queued = ctrl.state.nextChatControls;
+              expect(queued?.scope, ctrl.state.chatScope);
+              expect(queued?.model?.id, 'fixture-next');
+              expect(queued?.model?.effortId, 'high');
+              expect(queued?.permission, isNull);
+              expect(queued?.plan, isNull);
+            } else {
+              expect(ctrl.state.activeSessionId, openingSid);
+            }
+            expect(host.createPayloads.length, createsBefore);
+            expect(host.turnControlTrace.skip(controlTraceBefore), isEmpty);
+          }
+          if (ownerReplaced) {
+            expect(newOwnerScope, isNotNull);
+            expect(ctrl.state.chatScope, newOwnerScope);
+            expect(ctrl.state.activeSessionId, isNull);
+            expect(ctrl.state.selectedModelId, 'deepseek-chat');
+            expect(host.turnControlTrace.skip(controlTraceBefore), isEmpty);
+          }
+          expect(host.settingsWrites.length, settingsBefore);
+          if (duringFork) {
+            // The kept choice is a draft, not permission to replay the old
+            // message. The real composer can commit it only on a fresh send.
+            final modelTitle = find.text('模型与思考深度').hitTestable();
+            if (modelTitle.evaluate().isNotEmpty) {
+              Navigator.of(tester.element(modelTitle)).pop();
+              await pumpAsyncFrames(tester, count: 6);
+            }
+            const followup = 'synthetic explicit follow-up';
+            final input = find.descendant(
+              of: find.byType(ChatComposerDock), matching: find.byType(EditableText),
+            );
+            expect(input, findsOneWidget);
+            await tester.enterText(input, followup);
+            await pumpAsyncFrames(tester);
+            final send = find.byKey(const ValueKey('composer-action-btn')).hitTestable();
+            expect(send, findsOneWidget);
+            await tester.tap(send);
+            await pumpUntilCondition(tester, () => host.lastPrompt == followup);
+            expect(host.sentMessageSessionIds, [...sendsBefore, ctrl.state.activeSessionId]);
+            expect(host.turnControlTrace.skip(controlTraceBefore), [
+              'temp:fixture-next:high', 'send:$followup',
+            ]);
+            expect(host.receivedModels.last, 'fixture-next');
+            expect(host.settingsWrites.length, settingsBefore);
+            expect(host.uploadedFiles, isEmpty);
+          }
         } else {
           await pumpUntilCondition(tester, () => host.lastPrompt == marker);
           expect(host.sentMessageSessionIds, hasLength(sendsBefore.length + 1));
@@ -7474,6 +7662,31 @@ export default function App() {
             expect(ctrl.state.isTemporaryChat, isTrue);
             expect(host.sentMessageSessionIds.last, startsWith('ephem-live-'));
             expect(host.sentMessageSessionIds.last, isNot(openingSid));
+            final replacementSid = host.sentMessageSessionIds.last;
+            final trace = host.turnControlTrace.skip(controlTraceBefore).toList();
+            debugPrint('D03_MODEL_ASSAY receipt=${host.temporaryModels[replacementSid]} '
+                'dispatched=${host.receivedModels.last} trace=$trace '
+                'externalDefault=${host.explicitGlobalModel?['model']} '
+                'settingsWrites=${host.settingsWrites.length - settingsBefore}');
+            expect(host.explicitGlobalModel?['model'], 'deepseek-chat');
+            expect(host.settingsWrites.length, settingsBefore);
+            expect(host.createPayloads.last['model'], isNull);
+            if (mid) {
+              expect(host.createPayloads.length, createsBefore);
+              final (requestedSid, forkRequest) = host.temporaryRetryForks.single;
+              expect(requestedSid, openingSid);
+              expect(forkRequest, {
+                'turnId': 'fixture-prefix-turn',
+                'atSeq': 11,
+                'replaceEphemeral': true,
+              });
+            } else {
+              expect(host.createPayloads.length, createsBefore + 1);
+              expect(host.temporaryRetryForks, isEmpty);
+            }
+            expect(host.temporaryModels[replacementSid], 'fixture-next');
+            expect(host.receivedModels.last, 'fixture-next');
+            expect(trace, ['temp:fixture-next:low', 'send:$marker']);
           } else {
             expect(ctrl.state.isTemporaryChat, isFalse);
             expect(host.sentMessageSessionIds.last, host.ordinarySessionId);

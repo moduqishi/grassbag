@@ -15,6 +15,7 @@ import '../theme/grassbag_theme.dart';
 import '../ui/common/grassbag_sheets.dart';
 import 'mini_app_registry.dart';
 import 'mini_app_theme.dart';
+import 'scripting_navigation_shell.dart';
 
 /// Returns `true` if [rawUrl] is a syntactically valid `http` or `https` URL
 /// targeting a public host (blocking loopback, RFC1918 private, CGNAT,
@@ -1279,6 +1280,7 @@ class GbColorPickerControl extends StatelessWidget {
           final t = GrassBagTokens.of(sheetCtx);
           return StatefulBuilder(
             builder: (innerCtx, setSheetState) {
+              final style = GrassBagIos27Style.of(innerCtx);
               final preview = hsv.toColor();
               final activeUpper = _toHex(preview);
               return Column(
@@ -1307,17 +1309,23 @@ class GbColorPickerControl extends StatelessWidget {
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
                                   Container(
+                                    key: ValueKey('gb-color-picker-swatch-${sw.hex.toUpperCase()}'),
                                     width: 38,
                                     height: 38,
                                     decoration: BoxDecoration(
                                       color: sw.color,
                                       shape: BoxShape.circle,
-                                      border: Border.all(
-                                        color: sw.hex.toUpperCase() == activeUpper
-                                            ? t.text
-                                            : Colors.white.withValues(alpha: 0.30),
-                                        width: sw.hex.toUpperCase() == activeUpper ? 2.5 : 1.0,
-                                      ),
+                                      border: (sw.hex.toUpperCase() == activeUpper ||
+                                              style.highContrast)
+                                          ? Border.all(
+                                              color: sw.hex.toUpperCase() == activeUpper
+                                                  ? t.text
+                                                  : style.borderStrong,
+                                              width: sw.hex.toUpperCase() == activeUpper
+                                                  ? 2.5
+                                                  : 1.0,
+                                            )
+                                          : null,
                                     ),
                                     child: sw.hex.toUpperCase() == activeUpper
                                         ? Icon(
@@ -1360,12 +1368,15 @@ class GbColorPickerControl extends StatelessWidget {
                   Row(
                     children: [
                       Container(
+                        key: const ValueKey('gb-color-picker-preview'),
                         width: 34,
                         height: 34,
                         decoration: BoxDecoration(
                           color: preview,
                           shape: BoxShape.circle,
-                          border: Border.all(color: t.sep, width: 1),
+                          border: style.highContrast
+                              ? Border.all(color: style.borderStrong, width: 1.0)
+                              : null,
                         ),
                       ),
                       const SizedBox(width: 10),
@@ -2403,6 +2414,7 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
   }
 
   Widget _buildCrosshairTooltip(
+    BuildContext context,
     GrassBagIos27Style style,
     GbChartSelection sel,
     List<String> seriesOrder,
@@ -2410,6 +2422,11 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
     double maxWidth,
     double centerPx,
   ) {
+    final shellTheme = resolveMiniAppShellTheme(context);
+    final tooltipTier = resolveMiniAppFloatingGlassTier(
+      shellTheme,
+      tier: resolveAmbientGlassTier(context),
+    );
     final items = sel.matchedData.take(3).toList();
     final content = Row(
       mainAxisSize: MainAxisSize.min,
@@ -2420,9 +2437,7 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
               width: 0.5,
               height: 22,
               margin: const EdgeInsets.symmetric(horizontal: 9),
-              color: style.isDark
-                  ? Colors.white.withValues(alpha: 0.14)
-                  : Colors.black.withValues(alpha: 0.10),
+              color: shellTheme.colors.border,
             ),
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -2453,9 +2468,7 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                       fontSize: 9.5,
                       fontWeight: FontWeight.w500,
                       letterSpacing: -0.05,
-                      color: style.isDark
-                          ? const Color(0xFFAEAEB2)
-                          : const Color(0xFF6E6E73),
+                      color: shellTheme.colors.textSecondary,
                     ),
                   ),
                 ],
@@ -2469,7 +2482,7 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                   letterSpacing: -0.25,
                   height: 1.08,
                   fontFeatures: const [FontFeature.tabularFigures()],
-                  color: style.isDark ? Colors.white : const Color(0xFF1C1C1E),
+                  color: shellTheme.colors.text,
                 ),
               ),
             ],
@@ -2488,47 +2501,18 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
       left: clampedLeft,
       top: 0,
       child: IgnorePointer(
-        child: Container(
+        child: ScriptingIos27GlassSurface(
           key: const ValueKey('gb-chart-crosshair-tooltip'),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(11),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: style.isDark ? 0.36 : 0.08),
-                blurRadius: 16,
-                offset: const Offset(0, 4),
-              ),
-              BoxShadow(
-                color: Colors.black.withValues(alpha: style.isDark ? 0.20 : 0.03),
-                blurRadius: 3,
-                offset: const Offset(0, 1),
-              ),
-            ],
+          theme: shellTheme,
+          tier: tooltipTier,
+          borderRadius: BorderRadius.circular(
+            style.scaleRadius(11, min: 8, max: 14),
           ),
-          child: ClipRSuperellipse(
-            borderRadius: BorderRadius.circular(11),
-            child: BackdropFilter(
-              filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5.5),
-                decoration: ShapeDecoration(
-                  color: style.isDark
-                      ? const Color(0xCC2C2C2E)
-                      : const Color(0xE6FFFFFF),
-                  shape: RoundedSuperellipseBorder(
-                    borderRadius: BorderRadius.circular(11),
-                    side: BorderSide(
-                      color: style.isDark
-                          ? Colors.white.withValues(alpha: 0.16)
-                          : Colors.black.withValues(alpha: 0.07),
-                      width: 0.5,
-                    ),
-                  ),
-                ),
-                child: content,
-              ),
-            ),
-          ),
+          blurSigma: 20.0,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5.5),
+          clearGlass: true,
+          elevatedShadow: false,
+          child: content,
         ),
       ),
     );
@@ -3006,6 +2990,7 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                       ),
                       if (currentSelLocal != null)
                         _buildCrosshairTooltip(
+                          ctx,
                           style,
                           currentSelLocal,
                           seriesOrder,
@@ -3296,19 +3281,28 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                                 if (primaryRule?.label != null &&
                                     primaryRule!.label!.isNotEmpty)
                                   Container(
+                                    key: const ValueKey('gb-chart-rule-label-badge'),
                                     margin: const EdgeInsets.only(left: 4),
                                     padding: const EdgeInsets.symmetric(
                                       horizontal: 6,
                                       vertical: 1.5,
                                     ),
                                     decoration: BoxDecoration(
-                                      color: style.surfaceSolid.withValues(alpha: 0.94),
-                                      borderRadius: BorderRadius.circular(6),
-                                      border: Border.all(
-                                        color: (primaryRule.color ?? style.warn)
-                                            .withValues(alpha: 0.65),
-                                        width: 0.7,
+                                      color: Color.alphaBlend(
+                                        (primaryRule.color ?? style.warn).withValues(
+                                          alpha: style.highContrast
+                                              ? (style.isDark ? 0.28 : 0.20)
+                                              : (style.isDark ? 0.22 : 0.14),
+                                        ),
+                                        style.surfaceSolid,
                                       ),
+                                      borderRadius: BorderRadius.circular(6),
+                                      border: style.highContrast
+                                          ? Border.all(
+                                              color: primaryRule.color ?? style.warn,
+                                              width: 1.0,
+                                            )
+                                          : null,
                                     ),
                                     child: Text(
                                       primaryRule.label!,
@@ -3325,6 +3319,7 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                         ),
                       if (currentSel != null && _isScrubbing)
                         _buildCrosshairTooltip(
+                          ctx,
                           style,
                           currentSel,
                           seriesOrder,
@@ -4094,15 +4089,18 @@ class GbAvatarBadge extends StatelessWidget {
         clipBehavior: Clip.none,
         children: [
           Container(
+            key: const ValueKey('gb-avatar-badge-circle'),
             width: size,
             height: size,
             decoration: BoxDecoration(
               color: bg.withValues(alpha: style.isDark ? 0.18 : 0.11),
               shape: BoxShape.circle,
-              border: Border.all(
-                color: bg.withValues(alpha: style.isDark ? 0.28 : 0.20),
-                width: style.borderWidth,
-              ),
+              border: style.highContrast
+                  ? Border.all(
+                      color: style.borderStrong,
+                      width: 1.0,
+                    )
+                  : null,
             ),
             clipBehavior: Clip.antiAlias,
             child: (imageUrl != null && isSafeScriptingNetworkUrl(imageUrl))

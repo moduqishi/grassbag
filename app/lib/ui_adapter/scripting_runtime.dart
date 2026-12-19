@@ -5202,7 +5202,7 @@ class ScriptingEngine extends ChangeNotifier {
           'parse': ScriptingHostFunction.sync((a) {
             final raw = a.firstOrNull?.toString() ?? '';
             final clean = raw.startsWith('?') ? raw.substring(1) : raw;
-            return Map<String, Object?>.from(Uri.splitQueryString(clean));
+            return _parseQueryStringLenient(clean);
           }),
           'stringify': ScriptingHostFunction.sync((a) {
             if (a.isEmpty || a.first is! Map) return '';
@@ -5212,7 +5212,7 @@ class ScriptingEngine extends ChangeNotifier {
                 .join('&');
           }),
           'escape': ScriptingHostFunction.sync((a) => Uri.encodeQueryComponent(a.firstOrNull?.toString() ?? '')),
-          'unescape': ScriptingHostFunction.sync((a) => Uri.decodeQueryComponent(a.firstOrNull?.toString() ?? '')),
+          'unescape': ScriptingHostFunction.sync((a) => _decodeQueryComponentLenient(a.firstOrNull?.toString() ?? '')),
         };
         return <String, Object?>{'default': qsApi, ...qsApi};
       case 'assert':
@@ -6323,15 +6323,115 @@ class ScriptingEngine extends ChangeNotifier {
     return ws;
   }
 
-  static Object? _deepCloneValue(Object? v) {
-    if (v == null || v is bool || v is num || v is String) return v;
-    if (v is List) return [for (final e in v) _deepCloneValue(e)];
-    if (v is Map) {
-      return <String, Object?>{
-        for (final e in v.entries) e.key.toString(): _deepCloneValue(e.value),
-      };
+  Object? _deepCloneValue(Object? v) {
+    const maxDepth = 128;
+    const maxNodes = 65536;
+    final seen = Map<Object, Object>.identity();
+    var nodeCount = 0;
+
+    Object? clone(Object? value, int depth) {
+      if (value == null || value is bool || value is num || value is String) {
+        return value;
+      }
+      final existing = seen[value];
+      if (existing != null) return existing;
+      if (depth > maxDepth) {
+        _throwJsRangeError('structuredClone: maximum clone depth exceeded');
+      }
+      nodeCount++;
+      if (nodeCount > maxNodes) {
+        _throwJsRangeError('structuredClone: maximum clone node limit exceeded');
+      }
+      if (value is _ScRegExp) {
+        final copy = _ScRegExp(value.source, value.flags);
+        seen[value] = copy;
+        return copy;
+      }
+      if (value is RegExp) {
+        final copy = RegExp(
+          value.pattern,
+          multiLine: value.isMultiLine,
+          caseSensitive: value.isCaseSensitive,
+          unicode: value.isUnicode,
+          dotAll: value.isDotAll,
+        );
+        seen[value] = copy;
+        return copy;
+      }
+      if (value is DateTime) {
+        final copy = DateTime.fromMicrosecondsSinceEpoch(
+          value.microsecondsSinceEpoch,
+          isUtc: value.isUtc,
+        );
+        seen[value] = copy;
+        return copy;
+      }
+      if (value is List) {
+        final out = <Object?>[];
+        seen[value] = out;
+        for (final e in value) {
+          out.add(clone(e, depth + 1));
+        }
+        return out;
+      }
+      if (value is Map) {
+        if (value.containsKey('__gb_date__')) {
+          final rawDt = value['__gb_date__'];
+          final dtCopy = rawDt is DateTime
+              ? DateTime.fromMillisecondsSinceEpoch(
+                  rawDt.millisecondsSinceEpoch,
+                  isUtc: rawDt.isUtc,
+                )
+              : null;
+          final clonedDate = _wrapDate(dtCopy);
+          seen[value] = clonedDate;
+          return clonedDate;
+        }
+        if (value['__gb_uint8__'] is List<int>) {
+          final rawBytes = value['__gb_uint8__'] as List<int>;
+          final clonedTyped = createJsUint8Array(List<int>.from(rawBytes));
+          if (value.containsKey('__gb_array_buffer__')) {
+            clonedTyped['__gb_array_buffer__'] = clonedTyped['__gb_uint8__'];
+          }
+          seen[value] = clonedTyped;
+          return clonedTyped;
+        }
+        if (value['__gb_map__'] is Map<Object?, Object?>) {
+          final clonedMap = _createJsMap(null);
+          seen[value] = clonedMap;
+          final srcStore = value['__gb_map__'] as Map<Object?, Object?>;
+          final dstStore = clonedMap['__gb_map__'] as Map<Object?, Object?>;
+          for (final entry in srcStore.entries) {
+            final origKey = _denormalizeMapKey(entry.key);
+            final clonedKey = _normalizeMapKey(clone(origKey, depth + 1));
+            dstStore[clonedKey] = clone(entry.value, depth + 1);
+          }
+          return clonedMap;
+        }
+        if (value['__gb_set__'] is List<Object?>) {
+          final clonedSet = _createJsSet(null);
+          seen[value] = clonedSet;
+          final srcItems = value['__gb_set__'] as List<Object?>;
+          final dstItems = clonedSet['__gb_set__'] as List<Object?>;
+          for (final item in srcItems) {
+            final clonedItem = _normalizeSameValueZeroValue(clone(item, depth + 1));
+            if (!dstItems.any((e) => _sameValueZero(e, clonedItem))) {
+              dstItems.add(clonedItem);
+            }
+          }
+          return clonedSet;
+        }
+        final out = <String, Object?>{};
+        seen[value] = out;
+        for (final e in value.entries) {
+          out[e.key.toString()] = clone(e.value, depth + 1);
+        }
+        return out;
+      }
+      return value;
     }
-    return v;
+
+    return clone(v, 0);
   }
 
   Map<String, Object?> _createJsMap(Object? init) {
@@ -7025,11 +7125,11 @@ class ScriptingEngine extends ChangeNotifier {
           if (seg.isEmpty) continue;
           final eq = seg.indexOf('=');
           if (eq < 0) {
-            pairs.add([Uri.decodeQueryComponent(seg), '']);
+            pairs.add([_decodeQueryComponentLenient(seg), '']);
           } else {
             pairs.add([
-              Uri.decodeQueryComponent(seg.substring(0, eq)),
-              Uri.decodeQueryComponent(seg.substring(eq + 1)),
+              _decodeQueryComponentLenient(seg.substring(0, eq)),
+              _decodeQueryComponentLenient(seg.substring(eq + 1)),
             ]);
           }
         }
@@ -12114,6 +12214,78 @@ class ScriptingEngine extends ChangeNotifier {
     return reviver.callSync([name, val], thisObj: holder);
   }
 
+  static Never _throwJsTypeError(String message) {
+    throw _JsThrown(<String, Object?>{
+      '__gb_error__': true,
+      'name': 'TypeError',
+      'message': message,
+    });
+  }
+
+  static int _hexDigitValue(int codeUnit) {
+    if (codeUnit >= 0x30 && codeUnit <= 0x39) return codeUnit - 0x30;
+    if (codeUnit >= 0x41 && codeUnit <= 0x46) return codeUnit - 0x41 + 10;
+    if (codeUnit >= 0x61 && codeUnit <= 0x66) return codeUnit - 0x61 + 10;
+    return -1;
+  }
+
+  static String _decodeQueryComponentLenient(String input) {
+    if (input.isEmpty) return '';
+    try {
+      return Uri.decodeQueryComponent(input);
+    } on ArgumentError {
+      // Fall through to lenient percent-decoding below.
+    } on FormatException {
+      // Fall through to lenient percent-decoding below.
+    }
+    final sb = StringBuffer();
+    final byteBuf = <int>[];
+    void flushBytes() {
+      if (byteBuf.isEmpty) return;
+      sb.write(utf8.decode(byteBuf, allowMalformed: true));
+      byteBuf.clear();
+    }
+
+    var i = 0;
+    while (i < input.length) {
+      final cu = input.codeUnitAt(i);
+      if (cu == 0x25 /* % */ && i + 2 < input.length) {
+        final hi = _hexDigitValue(input.codeUnitAt(i + 1));
+        final lo = _hexDigitValue(input.codeUnitAt(i + 2));
+        if (hi >= 0 && lo >= 0) {
+          byteBuf.add((hi << 4) | lo);
+          i += 3;
+          continue;
+        }
+      }
+      flushBytes();
+      if (cu == 0x2B /* + */) {
+        sb.write(' ');
+      } else {
+        sb.writeCharCode(cu);
+      }
+      i++;
+    }
+    flushBytes();
+    return sb.toString();
+  }
+
+  static Map<String, Object?> _parseQueryStringLenient(String clean) {
+    final result = <String, Object?>{};
+    if (clean.isEmpty) return result;
+    for (final seg in clean.split('&')) {
+      if (seg.isEmpty) continue;
+      final eq = seg.indexOf('=');
+      if (eq < 0) {
+        result[_decodeQueryComponentLenient(seg)] = '';
+      } else {
+        result[_decodeQueryComponentLenient(seg.substring(0, eq))] =
+            _decodeQueryComponentLenient(seg.substring(eq + 1));
+      }
+    }
+    return result;
+  }
+
   static Object? _prepareJsonValue(
     Object holder,
     String key,
@@ -12121,6 +12293,7 @@ class ScriptingEngine extends ChangeNotifier {
     ScriptingCallable? replacerFn,
     List<String>? whitelist,
     int depth = 0,
+    Set<Object>? activeAncestors,
   }) {
     if (depth > 64) return null;
     var val = rawVal;
@@ -12146,56 +12319,77 @@ class ScriptingEngine extends ChangeNotifier {
       if (val is double && (val.isNaN || val.isInfinite)) return null;
       return val;
     }
+    final ancestors = activeAncestors ?? Set<Object>.identity();
     if (val is List) {
-      final out = <Object?>[];
-      for (var i = 0; i < val.length; i++) {
-        final el = _prepareJsonValue(
-          val,
-          '$i',
-          val[i],
-          replacerFn: replacerFn,
-          whitelist: whitelist,
-          depth: depth + 1,
-        );
-        out.add(identical(el, _jsonOmitSentinel) ? null : el);
+      if (!ancestors.add(val)) {
+        _throwJsTypeError('Converting circular structure to JSON');
       }
-      return out;
+      try {
+        final out = <Object?>[];
+        for (var i = 0; i < val.length; i++) {
+          final el = _prepareJsonValue(
+            val,
+            '$i',
+            val[i],
+            replacerFn: replacerFn,
+            whitelist: whitelist,
+            depth: depth + 1,
+            activeAncestors: ancestors,
+          );
+          out.add(identical(el, _jsonOmitSentinel) ? null : el);
+        }
+        return out;
+      } finally {
+        ancestors.remove(val);
+      }
     }
     if (val is Map) {
       final mapVal = val;
-      final out = <String, Object?>{};
-      final Iterable<String> keys = whitelist != null
-          ? whitelist.where((k) => mapVal.containsKey(k) && !k.startsWith('__gb_'))
-          : mapVal.keys.map((k) => k.toString()).where((k) => !k.startsWith('__gb_'));
-      for (final k in keys) {
-        final propVal = mapVal[k];
-        if (replacerFn == null && _isJsFunction(propVal)) continue;
-        final prepared = _prepareJsonValue(
-          mapVal,
-          k,
-          propVal,
-          replacerFn: replacerFn,
-          whitelist: whitelist,
-          depth: depth + 1,
-        );
-        if (!identical(prepared, _jsonOmitSentinel)) {
-          out[k] = prepared;
-        }
+      if (!ancestors.add(mapVal)) {
+        _throwJsTypeError('Converting circular structure to JSON');
       }
-      return out;
+      try {
+        final out = <String, Object?>{};
+        final Iterable<String> keys = whitelist != null
+            ? whitelist.where((k) => mapVal.containsKey(k) && !k.startsWith('__gb_'))
+            : mapVal.keys.map((k) => k.toString()).where((k) => !k.startsWith('__gb_'));
+        for (final k in keys) {
+          final propVal = mapVal[k];
+          if (replacerFn == null && _isJsFunction(propVal)) continue;
+          final prepared = _prepareJsonValue(
+            mapVal,
+            k,
+            propVal,
+            replacerFn: replacerFn,
+            whitelist: whitelist,
+            depth: depth + 1,
+            activeAncestors: ancestors,
+          );
+          if (!identical(prepared, _jsonOmitSentinel)) {
+            out[k] = prepared;
+          }
+        }
+        return out;
+      } finally {
+        ancestors.remove(mapVal);
+      }
     }
     return val.toString();
   }
 
   static String _toJsString(Object? v) {
     if (v == null) return '';
-    if (v is double && v == v.roundToDouble() && v.isFinite) return v.toInt().toString();
+    if (v is double && v == v.roundToDouble() && v.isFinite) {
+      if (v.abs() <= 9007199254740991) return v.toInt().toString();
+      final s = v.toString();
+      return s.endsWith('.0') ? s.substring(0, s.length - 2) : s;
+    }
     return v.toString();
   }
 
   static bool _strictEq(Object? a, Object? b) {
-    if (identical(a, b)) return true;
     if (a is num && b is num) return a == b;
+    if (identical(a, b)) return true;
     return a == b;
   }
 
@@ -12260,31 +12454,61 @@ class ScriptingEngine extends ChangeNotifier {
     return a == b;
   }
 
-  static Object? _toJsonSafe(Object? v, {int depth = 0}) {
+  static Object? _toJsonSafe(
+    Object? v, {
+    int depth = 0,
+    Set<Object>? activeAncestors,
+  }) {
     if (depth > 64) return null;
     if (v == null || v is bool || v is String) return v;
     if (v is num) {
       if (v is double && (v.isNaN || v.isInfinite)) return null;
       return v;
     }
+    final ancestors = activeAncestors ?? Set<Object>.identity();
     if (v is List) {
-      return [
-        for (final e in v) _isJsFunction(e) ? null : _toJsonSafe(e, depth: depth + 1),
-      ];
+      if (!ancestors.add(v)) {
+        _throwJsTypeError('Converting circular structure to JSON');
+      }
+      try {
+        return [
+          for (final e in v)
+            _isJsFunction(e)
+                ? null
+                : _toJsonSafe(e, depth: depth + 1, activeAncestors: ancestors),
+        ];
+      } finally {
+        ancestors.remove(v);
+      }
     }
     if (v is Map) {
       final toJsonFn = v['toJSON'];
       if (toJsonFn is ScriptingCallable) {
         final converted = toJsonFn.callSync(const [], thisObj: v);
         if (!identical(converted, v)) {
-          return _toJsonSafe(converted, depth: depth + 1);
+          return _toJsonSafe(
+            converted,
+            depth: depth + 1,
+            activeAncestors: ancestors,
+          );
         }
       }
-      return <String, Object?>{
-        for (final e in v.entries)
-          if (!e.key.toString().startsWith('__gb_') && !_isJsFunction(e.value))
-            e.key.toString(): _toJsonSafe(e.value, depth: depth + 1),
-      };
+      if (!ancestors.add(v)) {
+        _throwJsTypeError('Converting circular structure to JSON');
+      }
+      try {
+        return <String, Object?>{
+          for (final e in v.entries)
+            if (!e.key.toString().startsWith('__gb_') && !_isJsFunction(e.value))
+              e.key.toString(): _toJsonSafe(
+                e.value,
+                depth: depth + 1,
+                activeAncestors: ancestors,
+              ),
+        };
+      } finally {
+        ancestors.remove(v);
+      }
     }
     return v.toString();
   }

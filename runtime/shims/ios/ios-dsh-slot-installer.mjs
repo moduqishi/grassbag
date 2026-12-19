@@ -35,7 +35,20 @@ export const DEFAULT_MAX_TARBALL_BYTES = 64 * 1024 * 1024; // 64 MiB compressed 
 export const DEFAULT_MAX_UNPACKED_TARBALL_BYTES = 160 * 1024 * 1024; // 160 MiB uncompressed per package
 export const DEFAULT_MAX_TOTAL_UNPACKED_BYTES = 512 * 1024 * 1024; // 512 MiB total slot cap
 export const DEFAULT_MAX_TAR_ENTRIES = 20_000;
+export const DEFAULT_MAX_REDIRECTS = 5;
+export const DEFAULT_MAX_PACKAGES = 1500;
+export const DEFAULT_MAX_DEPENDENCY_DEPTH = 16;
 export const DEFAULT_CONCURRENCY = 6;
+
+const NPM_PACKAGE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+const CROSS_ORIGIN_STRIPPED_HEADERS = new Set([
+  'authorization',
+  'proxy-authorization',
+  'cookie',
+  'x-api-key',
+  'x-auth-token',
+]);
 
 const SEMVER_STRICT_RE =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?$/;
@@ -398,18 +411,51 @@ export function resolveBestVersion(packument, rangeSpec) {
   return candidates[0].key;
 }
 
+export function isValidNpmPackageName(name) {
+  if (typeof name !== 'string') return false;
+  if (name.length === 0 || name.length > 214) return false;
+  if (
+    name.includes('\0') ||
+    name.includes('\\') ||
+    name.includes('..') ||
+    name.startsWith('/') ||
+    /^[A-Za-z]:/.test(name)
+  ) {
+    return false;
+  }
+  if (name.startsWith('@')) {
+    const parts = name.split('/');
+    if (parts.length !== 2) return false;
+    const scope = parts[0].slice(1);
+    const pkg = parts[1];
+    return NPM_PACKAGE_SEGMENT_RE.test(scope) && NPM_PACKAGE_SEGMENT_RE.test(pkg);
+  }
+  if (name.includes('/')) return false;
+  return NPM_PACKAGE_SEGMENT_RE.test(name);
+}
+
+function assertValidNpmPackageName(name, label = '依赖包名') {
+  if (!isValidNpmPackageName(name)) {
+    throw new Error(`拒绝非法的${label}: ${String(name)}`);
+  }
+}
+
 export function parseNpmDependencySpec(depName, rawRange) {
+  assertValidNpmPackageName(depName, '依赖别名');
   const spec = String(rawRange || '').trim();
   if (spec.startsWith('npm:')) {
     const rest = spec.slice(4);
     const atIdx = rest.startsWith('@') ? rest.indexOf('@', 1) : rest.indexOf('@');
     if (atIdx > 0) {
+      const packageName = rest.slice(0, atIdx);
+      assertValidNpmPackageName(packageName, '依赖包名');
       return {
         aliasName: depName,
-        packageName: rest.slice(0, atIdx),
+        packageName,
         range: rest.slice(atIdx + 1) || '*',
       };
     }
+    assertValidNpmPackageName(rest, '依赖包名');
     return {
       aliasName: depName,
       packageName: rest,
@@ -450,10 +496,75 @@ export function shouldSkipIosPackage(packageName, meta = null, { isOptional = fa
 }
 
 function isLoopbackHostname(hostname) {
-  return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]';
+  const h = String(hostname || '').toLowerCase();
+  return h === '127.0.0.1' || h === 'localhost' || h === '[::1]';
 }
 
-function isAllowedTarballUrl(rawUrl, allowedLoopbackOrigins) {
+function isPrivateOrLoopbackIpv4(octets) {
+  const [a, b] = octets;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // RFC 6598 CGNAT
+  if (a === 169 && b === 254) return true; // Link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // RFC 1918
+  if (a === 192 && b === 168) return true; // RFC 1918
+  if (a >= 224) return true; // Multicast & reserved
+  return false;
+}
+
+function parseIpv4Octets(host) {
+  const parts = host.split('.');
+  if (parts.length !== 4) return null;
+  const octets = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    octets.push(n);
+  }
+  return octets;
+}
+
+function isPrivateOrLoopbackHostname(hostname) {
+  const raw = String(hostname || '').trim().toLowerCase().replace(/\.$/, '');
+  if (!raw) return true;
+  if (raw === 'localhost' || raw.endsWith('.localhost')) return true;
+
+  const ipv4 = parseIpv4Octets(raw);
+  if (ipv4) {
+    return isPrivateOrLoopbackIpv4(ipv4);
+  }
+
+  if (raw.startsWith('[') && raw.endsWith(']')) {
+    const inner = raw.slice(1, -1);
+    if (inner === '::' || inner === '::1' || inner === '0:0:0:0:0:0:0:0' || inner === '0:0:0:0:0:0:0:1') {
+      return true;
+    }
+    // IPv4-mapped IPv6: ::ffff:a.b.c.d or ::ffff:xxxx:yyyy
+    if (inner.startsWith('::ffff:')) {
+      const tail = inner.slice('::ffff:'.length);
+      const mappedV4 = parseIpv4Octets(tail);
+      if (mappedV4) return isPrivateOrLoopbackIpv4(mappedV4);
+      const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+      if (hexMatch) {
+        const hi = parseInt(hexMatch[1], 16);
+        const lo = parseInt(hexMatch[2], 16);
+        return isPrivateOrLoopbackIpv4([(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff]);
+      }
+      return true;
+    }
+    // Unique local (fc00::/7), link-local (fe80::/10), multicast (ff00::/8)
+    const firstHextetMatch = /^([0-9a-f]{1,4}):/.exec(inner);
+    if (firstHextetMatch) {
+      const h0 = parseInt(firstHextetMatch[1], 16);
+      if ((h0 & 0xfe00) === 0xfc00 || (h0 & 0xffc0) === 0xfe80 || (h0 & 0xff00) === 0xff00) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function isAllowedTarballUrl(rawUrl, allowedLoopbackOrigins = new Set()) {
   let parsed;
   try {
     parsed = new URL(rawUrl);
@@ -461,6 +572,12 @@ function isAllowedTarballUrl(rawUrl, allowedLoopbackOrigins) {
     return null;
   }
   if (parsed.protocol === 'https:') {
+    if (isPrivateOrLoopbackHostname(parsed.hostname)) {
+      if (isLoopbackHostname(parsed.hostname) && allowedLoopbackOrigins.has(parsed.origin)) {
+        return parsed;
+      }
+      return null;
+    }
     return parsed;
   }
   if (
@@ -514,42 +631,130 @@ function throwIfAborted(signal) {
   }
 }
 
-async function fetchWithTimeout(fetcher, url, { headers = {}, signal, timeoutMs }) {
-  throwIfAborted(signal);
-  const controller = new AbortController();
-  let timedOut = false;
-  const onOuterAbort = () => {
-    controller.abort(signal.reason || makeAbortError('安装已取消'));
-  };
-  if (signal) {
-    signal.addEventListener('abort', onOuterAbort, { once: true });
+function stripSensitiveHeadersForCrossOrigin(headers) {
+  const cleaned = {};
+  for (const [key, val] of Object.entries(headers || {})) {
+    if (!CROSS_ORIGIN_STRIPPED_HEADERS.has(key.toLowerCase())) {
+      cleaned[key] = val;
+    }
   }
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort(new Error(`请求超时 (${timeoutMs}ms): ${url}`));
-  }, timeoutMs);
-  timer.unref?.();
+  return cleaned;
+}
 
-  try {
-    return await fetcher(url, {
-      method: 'GET',
-      headers,
-      signal: controller.signal,
-    });
-  } catch (err) {
-    if (signal?.aborted) {
-      throw makeAbortError(signal.reason?.message || '安装已取消');
-    }
-    if (timedOut) {
-      throw new Error(`下载超时 (${timeoutMs}ms): ${url}`);
-    }
-    throw err;
-  } finally {
-    clearTimeout(timer);
-    if (signal) {
-      signal.removeEventListener('abort', onOuterAbort);
+function getResponseHeaderCaseInsensitive(res, name) {
+  if (!res?.headers) return null;
+  if (typeof res.headers.get === 'function') {
+    const direct = res.headers.get(name);
+    if (direct !== null && direct !== undefined) return direct;
+    const lower = res.headers.get(name.toLowerCase());
+    if (lower !== null && lower !== undefined) return lower;
+  }
+  if (typeof res.headers.entries === 'function') {
+    const target = name.toLowerCase();
+    for (const [k, v] of res.headers.entries()) {
+      if (String(k).toLowerCase() === target) return v;
     }
   }
+  return null;
+}
+
+export async function fetchWithTimeout(
+  fetcher,
+  url,
+  {
+    headers = {},
+    signal,
+    timeoutMs,
+    allowedLoopbackOrigins = new Set(),
+    maxRedirects = DEFAULT_MAX_REDIRECTS,
+  },
+) {
+  throwIfAborted(signal);
+  let currentParsed = isAllowedTarballUrl(url, allowedLoopbackOrigins);
+  if (!currentParsed) {
+    throw new Error(`拒绝不安全的请求地址: ${url}`);
+  }
+  let currentUrl = currentParsed.href;
+  let currentHeaders = { ...headers };
+
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    throwIfAborted(signal);
+    const controller = new AbortController();
+    let timedOut = false;
+    const onOuterAbort = () => {
+      controller.abort(signal.reason || makeAbortError('安装已取消'));
+    };
+    if (signal) {
+      signal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error(`请求超时 (${timeoutMs}ms): ${currentUrl}`));
+    }, timeoutMs);
+    timer.unref?.();
+
+    let res;
+    try {
+      res = await fetcher(currentUrl, {
+        method: 'GET',
+        headers: currentHeaders,
+        signal: controller.signal,
+        redirect: 'manual',
+      });
+    } catch (err) {
+      if (signal?.aborted) {
+        throw makeAbortError(signal.reason?.message || '安装已取消');
+      }
+      if (timedOut) {
+        throw new Error(`下载超时 (${timeoutMs}ms): ${currentUrl}`);
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      if (signal) {
+        signal.removeEventListener('abort', onOuterAbort);
+      }
+    }
+
+    if (!REDIRECT_STATUS_CODES.has(res?.status)) {
+      return res;
+    }
+
+    try {
+      await res?.body?.cancel?.();
+    } catch {}
+
+    if (hop >= maxRedirects) {
+      throw new Error(`重定向次数超出安全上限 (${maxRedirects}): ${currentUrl}`);
+    }
+
+    const location = getResponseHeaderCaseInsensitive(res, 'location');
+    if (typeof location !== 'string' || !location.trim()) {
+      throw new Error(`重定向响应缺少 Location 头 (HTTP ${res.status}): ${currentUrl}`);
+    }
+
+    let nextUrl;
+    try {
+      nextUrl = new URL(location.trim(), currentUrl).href;
+    } catch {
+      throw new Error(`拒绝非法的重定向目标地址: ${location}`);
+    }
+
+    const nextParsed = isAllowedTarballUrl(nextUrl, allowedLoopbackOrigins);
+    if (!nextParsed) {
+      throw new Error(`拒绝不安全的重定向目标地址: ${nextUrl}`);
+    }
+    if (currentParsed.protocol === 'https:' && nextParsed.protocol !== 'https:') {
+      throw new Error(`拒绝不安全的重定向协议降级 (${currentParsed.protocol} -> ${nextParsed.protocol}): ${nextUrl}`);
+    }
+    if (nextParsed.origin !== currentParsed.origin) {
+      currentHeaders = stripSensitiveHeadersForCrossOrigin(currentHeaders);
+    }
+    currentUrl = nextParsed.href;
+    currentParsed = nextParsed;
+  }
+
+  throw new Error(`重定向次数超出安全上限 (${maxRedirects}): ${url}`);
 }
 
 async function readResponseBufferBounded(res, maxBytes, signal) {
@@ -717,10 +922,75 @@ function sanitizeTarEntryPath(rawPath, { stripComponents = 1 } = {}) {
   return cleaned.slice(stripComponents).join('/');
 }
 
-function assertPathWithinRoot(rootResolved, targetResolved, rawLabel) {
+function assertPathWithinRoot(rootResolved, targetResolved, rawLabel, context = 'TAR') {
   const prefix = rootResolved.endsWith(path.sep) ? rootResolved : rootResolved + path.sep;
   if (targetResolved !== rootResolved && !targetResolved.startsWith(prefix)) {
-    throw new Error(`拒绝越界 TAR 路径: ${rawLabel}`);
+    throw new Error(`拒绝越界 ${context} 路径: ${rawLabel}`);
+  }
+}
+
+function verifyTarHeaderChecksum(header) {
+  const raw = readTarString(header, 148, 8).trim();
+  if (!raw || !/^[0-7]+$/.test(raw)) {
+    throw new Error('TAR 头部校验和格式非法');
+  }
+  const expected = parseInt(raw, 8);
+  let unsignedSum = 0;
+  let signedSum = 0;
+  for (let i = 0; i < 512; i += 1) {
+    const b = i >= 148 && i < 156 ? 0x20 : header[i];
+    unsignedSum += b;
+    signedSum += b >= 128 ? b - 256 : b;
+  }
+  if (expected !== unsignedSum && expected !== signedSum) {
+    throw new Error(`TAR 头部校验和不匹配 (expected=${expected}, actual=${unsignedSum})`);
+  }
+}
+
+function resolveSymlinkTargetAllowingMissing(baseDir, linkTarget) {
+  let cur = fs.realpathSync(baseDir);
+  const parts = String(linkTarget || '').split('/');
+  for (const part of parts) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      cur = path.dirname(cur);
+      continue;
+    }
+    const next = path.join(cur, part);
+    const st = lstatOrNull(next);
+    if (st) {
+      try {
+        cur = fs.realpathSync(next);
+      } catch (err) {
+        if (err && err.code === 'ENOENT') {
+          cur = next;
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      cur = next;
+    }
+  }
+  return cur;
+}
+
+function verifyCreatedLinkWithinRoot(rootReal, targetPath, linkLabel) {
+  try {
+    const realTarget = fs.realpathSync(targetPath);
+    assertPathWithinRoot(rootReal, realTarget, linkLabel);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      const parentReal = fs.realpathSync(path.dirname(targetPath));
+      assertPathWithinRoot(rootReal, parentReal, linkLabel);
+      const canonicalDest = resolveSymlinkTargetAllowingMissing(parentReal, fs.readlinkSync(targetPath));
+      assertPathWithinRoot(rootReal, canonicalDest, linkLabel);
+      return;
+    }
+    if (err && err.code === 'ELOOP') {
+      throw new Error(`拒绝循环符号链接: ${linkLabel}`);
+    }
+    throw err;
   }
 }
 
@@ -833,8 +1103,10 @@ export async function extractTarGzSafe(
 
   fs.mkdirSync(destDir, { recursive: true });
   const rootResolved = path.resolve(destDir);
+  const rootReal = fs.realpathSync(rootResolved);
 
   let offset = 0;
+  let endedByZeroBlock = false;
   let entryCount = 0;
   let totalWrittenBytes = 0;
   let globalPax = {};
@@ -854,7 +1126,12 @@ export async function extractTarGzSafe(
         break;
       }
     }
-    if (allZero) break;
+    if (allZero) {
+      endedByZeroBlock = true;
+      break;
+    }
+
+    verifyTarHeaderChecksum(header);
 
     const rawName = readTarString(header, 0, 100);
     const mode = readTarNumber(header, 100, 8);
@@ -872,13 +1149,21 @@ export async function extractTarGzSafe(
       if (Number.isFinite(paxSize) && paxSize >= 0) size = paxSize;
     }
 
+    if (!Number.isSafeInteger(size) || size < 0) {
+      throw new Error('TAR 条目长度非法');
+    }
+
     offset += 512;
     const dataEnd = offset + size;
-    if (dataEnd > tarBuf.length) {
-      throw new Error('TAR 归档截断或条目长度非法');
+    const paddedSize = Math.ceil(size / 512) * 512;
+    if (
+      !Number.isSafeInteger(paddedSize) ||
+      dataEnd > tarBuf.length ||
+      offset + paddedSize > tarBuf.length
+    ) {
+      throw new Error('TAR 归档截断或条目填充长度越界');
     }
     const entryData = tarBuf.subarray(offset, dataEnd);
-    const paddedSize = Math.ceil(size / 512) * 512;
     offset += paddedSize;
 
     // PAX & GNU LongName / LongLink metadata headers
@@ -978,14 +1263,39 @@ export async function extractTarGzSafe(
     }
   }
 
-  for (const link of deferredLinks) {
-    assertNoSymlinkAncestor(rootResolved, path.dirname(link.targetPath));
-    fs.mkdirSync(path.dirname(link.targetPath), { recursive: true });
-    if (lstatOrNull(link.targetPath)) {
-      fs.rmSync(link.targetPath, { recursive: true, force: true });
+  if (!endedByZeroBlock && offset < tarBuf.length) {
+    for (let i = offset; i < tarBuf.length; i += 1) {
+      if (tarBuf[i] !== 0) {
+        throw new Error('TAR 归档末尾存在截断的非空头部');
+      }
     }
+  }
+
+  for (const link of deferredLinks) {
+    const targetParent = path.dirname(link.targetPath);
+    assertNoSymlinkAncestor(rootResolved, targetParent);
+    fs.mkdirSync(targetParent, { recursive: true });
+    const parentReal = fs.realpathSync(targetParent);
+    assertPathWithinRoot(rootReal, parentReal, link.targetPath);
+
+    const existingStat = lstatOrNull(link.targetPath);
+    if (existingStat) {
+      if (existingStat.isDirectory() && !existingStat.isSymbolicLink()) {
+        throw new Error(`拒绝用链接替换已有非符号链接目录: ${link.targetPath}`);
+      }
+      fs.unlinkSync(link.targetPath);
+    }
+
     if (link.kind === 'symlink') {
       fs.symlinkSync(link.linkName, link.targetPath);
+      try {
+        verifyCreatedLinkWithinRoot(rootReal, link.targetPath, `${link.targetPath} -> ${link.linkName}`);
+      } catch (err) {
+        try {
+          fs.unlinkSync(link.targetPath);
+        } catch {}
+        throw err;
+      }
     } else if (link.kind === 'hardlink') {
       const srcStat = lstatOrNull(link.resolvedHardTarget);
       if (!srcStat) {
@@ -995,7 +1305,35 @@ export async function extractTarGzSafe(
         throw new Error(`拒绝硬链接指向非常规文件目标: ${link.resolvedHardTarget}`);
       }
       assertNoSymlinkAncestor(rootResolved, path.dirname(link.resolvedHardTarget));
+      const srcReal = fs.realpathSync(link.resolvedHardTarget);
+      assertPathWithinRoot(rootReal, srcReal, link.resolvedHardTarget);
       fs.linkSync(link.resolvedHardTarget, link.targetPath);
+      try {
+        const createdReal = fs.realpathSync(link.targetPath);
+        assertPathWithinRoot(rootReal, createdReal, link.targetPath);
+      } catch (err) {
+        try {
+          fs.unlinkSync(link.targetPath);
+        } catch {}
+        throw err;
+      }
+    }
+  }
+
+  // Re-verify all created deferred links after the full set is materialized to block multi-hop symlink chain escapes.
+  for (const link of deferredLinks) {
+    if (!lstatOrNull(link.targetPath)) continue;
+    try {
+      verifyCreatedLinkWithinRoot(
+        rootReal,
+        link.targetPath,
+        link.kind === 'symlink' ? `${link.targetPath} -> ${link.linkName}` : link.targetPath,
+      );
+    } catch (err) {
+      try {
+        fs.unlinkSync(link.targetPath);
+      } catch {}
+      throw err;
     }
   }
 
@@ -1072,6 +1410,9 @@ export async function installDshIntoSlot({
   maxPackumentBytes = DEFAULT_MAX_PACKUMENT_BYTES,
   maxTarballBytes = DEFAULT_MAX_TARBALL_BYTES,
   maxTotalUnpackedBytes = DEFAULT_MAX_TOTAL_UNPACKED_BYTES,
+  maxRedirects = DEFAULT_MAX_REDIRECTS,
+  maxPackages = DEFAULT_MAX_PACKAGES,
+  maxDependencyDepth = DEFAULT_MAX_DEPENDENCY_DEPTH,
 } = {}) {
   const startedAt = Date.now();
   const targetVersion = typeof version === 'string' ? version.trim() : '';
@@ -1094,7 +1435,7 @@ export async function installDshIntoSlot({
   for (const reg of normalizedRegistries) {
     try {
       const parsed = new URL(reg);
-      if (parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname)) {
+      if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && isLoopbackHostname(parsed.hostname)) {
         allowedLoopbackOrigins.add(parsed.origin);
       }
     } catch {}
@@ -1118,6 +1459,7 @@ export async function installDshIntoSlot({
   const packumentCache = new Map(); // packageName -> Promise<{ packument, registry }>
 
   const fetchPackument = (pkgName) => {
+    assertValidNpmPackageName(pkgName, '依赖包名');
     if (packumentCache.has(pkgName)) {
       return packumentCache.get(pkgName);
     }
@@ -1138,6 +1480,8 @@ export async function installDshIntoSlot({
             },
             signal,
             timeoutMs: metadataTimeoutMs,
+            allowedLoopbackOrigins,
+            maxRedirects,
           });
           if (!res.ok) {
             throw new Error(`HTTP ${res.status}`);
@@ -1190,8 +1534,10 @@ export async function installDshIntoSlot({
       version: targetVersion,
       meta: rootMeta,
       registry: rootFetched.registry,
+      nestingDepth: 0,
       ancestors: new Map([[DSH_PACKAGE_NAME, { packageName: DSH_PACKAGE_NAME, version: targetVersion }]]),
     };
+    assertPathWithinRoot(resolvedStageDir, path.resolve(resolvedStageDir, rootNode.relDir), rootNode.relDir, '安装');
     placedByRelDir.set(rootNode.relDir, rootNode);
     rootModulesInstalled.set(DSH_PACKAGE_NAME, { packageName: DSH_PACKAGE_NAME, version: targetVersion });
 
@@ -1283,9 +1629,11 @@ export async function installDshIntoSlot({
           // Try hoisting to root `node_modules/<aliasName>`
           const rootProvided = rootModulesInstalled.get(parsed.aliasName);
           let targetRelDir = null;
+          let childNestingDepth = 1;
           if (!rootProvided) {
             targetRelDir = path.join('node_modules', ...parsed.aliasName.split('/'));
             rootModulesInstalled.set(parsed.aliasName, { packageName: parsed.packageName, version: bestVer });
+            childNestingDepth = 1;
           } else if (
             rootProvided.packageName === parsed.packageName &&
             (rootProvided.version === bestVer || satisfiesRange(rootProvided.version, parsed.range))
@@ -1295,10 +1643,26 @@ export async function installDshIntoSlot({
           } else {
             // Conflict with root version -> place nested under parent's `node_modules/<aliasName>`
             targetRelDir = path.join(node.relDir, 'node_modules', ...parsed.aliasName.split('/'));
+            childNestingDepth = node.nestingDepth + 1;
           }
+
+          if (childNestingDepth > maxDependencyDepth) {
+            throw new Error(`依赖嵌套深度超出安全上限 (${maxDependencyDepth}): ${targetRelDir}`);
+          }
+
+          assertPathWithinRoot(
+            resolvedStageDir,
+            path.resolve(resolvedStageDir, targetRelDir),
+            targetRelDir,
+            '安装',
+          );
 
           if (placedByRelDir.has(targetRelDir)) {
             continue;
+          }
+
+          if (placedByRelDir.size >= maxPackages) {
+            throw new Error(`依赖包总数超出安全上限 (${maxPackages})`);
           }
 
           const childAncestors = new Map(node.ancestors);
@@ -1310,6 +1674,7 @@ export async function installDshIntoSlot({
             version: bestVer,
             meta: depMeta,
             registry: fetched.registry,
+            nestingDepth: childNestingDepth,
             ancestors: childAncestors,
           };
           placedByRelDir.set(targetRelDir, childNode);
@@ -1383,6 +1748,8 @@ export async function installDshIntoSlot({
             headers: { 'user-agent': 'GrassBag-iOS-NodeMobile/1.0' },
             signal,
             timeoutMs: tarballTimeoutMs,
+            allowedLoopbackOrigins,
+            maxRedirects,
           });
           if (!res.ok) {
             throw new Error(`HTTP ${res.status}`);
@@ -1394,9 +1761,12 @@ export async function installDshIntoSlot({
           if (signal?.aborted || err?.name === 'AbortError') {
             throw makeAbortError(err?.message);
           }
-          // Integrity mismatch must fail immediately — do NOT silently mask tampering unless another mirror exists?
-          // Actually if integrity fails on a mirror, reject immediately per security requirement!
-          if (/完整性校验失败|缺少 dist\.integrity|dist\.integrity 算法不受支持|dist\.shasum 格式非法/.test(err?.message || '')) {
+          // Integrity mismatch or redirect SSRF/downgrade rejection must fail immediately!
+          if (
+            /完整性校验失败|缺少 dist\.integrity|dist\.integrity 算法不受支持|dist\.shasum 格式非法|拒绝不安全的重定向|拒绝非法的重定向|重定向次数超出安全上限/.test(
+              err?.message || '',
+            )
+          ) {
             throw err;
           }
           errors.push(`${tarballUrl}: ${err?.message || String(err)}`);
@@ -1412,6 +1782,7 @@ export async function installDshIntoSlot({
         const tgzBuffer = await downloadTarballWithFallback(item);
         for (const relDir of item.targets) {
           const destDir = path.join(resolvedStageDir, relDir);
+          assertPathWithinRoot(resolvedStageDir, path.resolve(destDir), relDir, '安装');
           const { bytesWritten } = await extractTarGzSafe(tgzBuffer, destDir, {
             packageName: item.packageName,
             stripComponents: 1,

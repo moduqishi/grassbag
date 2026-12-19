@@ -105,38 +105,31 @@ const ONCHANGE_TAGS = new Set(['TextField', 'SecureField', 'TextEditor', 'Search
 const STYLE_KEYS = new Set(
   'padding margin width height minWidth maxWidth minHeight maxHeight flex alignSelf surfaceStyle glassBlur glassOpacity backgroundColor backgroundGradient borderRadius borderWidth borderColor borderLeftWidth opacity shadow color fontSize fontWeight lineHeight letterSpacing textAlign fontFamily'.split(' '),
 );
-const PERM_ALIASES = {
-  http: 'network', internet: 'network', fetch: 'network', websocket: 'network', eventsource: 'network',
-  pasteboard: 'clipboard', notification: 'notifications', notify: 'notifications',
-  file: 'files', filemanager: 'files', fs: 'files', document: 'files',
-  photo: 'media', photos: 'media', gallery: 'media', vision: 'media', ocr: 'media',
-  mic: 'speech', microphone: 'speech', tts: 'speech',
-  localauth: 'biometrics', local_auth: 'biometrics', biometric: 'biometrics', faceid: 'biometrics', touchid: 'biometrics',
-  calendars: 'calendar', reminder: 'calendar', reminders: 'calendar', eventkit: 'calendar',
-  contact: 'contacts', addressbook: 'contacts',
-  phone: 'phone_control', phonecontrol: 'phone_control', hostrpc: 'host_rpc',
-};
+const PERM_ALIASES = Object.fromEntries(
+  'http:network internet:network fetch:network websocket:network eventsource:network pasteboard:clipboard notification:notifications notify:notifications file:files filemanager:files fs:files document:files photo:media photos:media gallery:media vision:media ocr:media mic:speech microphone:speech tts:speech localauth:biometrics local_auth:biometrics biometric:biometrics faceid:biometrics touchid:biometrics calendars:calendar reminder:calendar reminders:calendar eventkit:calendar contact:contacts addressbook:contacts phone:phone_control phonecontrol:phone_control hostrpc:host_rpc'
+    .split(' ').map((p) => p.split(':')),
+);
 const PERM_RULES = [
-  { re: /\bfetch\s*\(/g, perm: 'network', api: 'fetch' },
-  { re: /\bnew\s+WebSocket\s*\(/g, perm: 'network', api: 'WebSocket' },
-  { re: /\b(?:new\s+)?EventSource\s*\(/g, perm: 'network', api: 'EventSource' },
-  { re: /\bFileManager\s*\./g, perm: 'files', api: 'FileManager' },
-  { re: /\bDocumentPicker\s*\./g, perm: 'files', api: 'DocumentPicker' },
-  { re: /\bKeychain\s*\./g, perm: 'keychain', api: 'Keychain' },
-  { re: /\bLocalAuth\s*\./g, perm: 'biometrics', api: 'LocalAuth' },
-  { re: /\b(?:Contacts|Contact)\s*\./g, perm: 'contacts', api: 'Contacts' },
-  { re: /\bCalendar\s*\./g, perm: 'calendar', api: 'Calendar' },
-  { re: /\b(?:Reminder|Reminders)\s*\./g, perm: 'calendar', api: 'Reminder' },
-  { re: /\bVision\s*\./g, perm: 'media', api: 'Vision' },
-  { re: /\b(?:GrassBag|gb)\s*\.\s*ai\b/g, perm: 'ai', api: 'GrassBag.ai' },
-  { re: /\b(?:GrassBag|gb)\s*\.\s*phone\b/g, perm: 'phone_control', api: 'GrassBag.phone' },
-  { re: /\b(?:GrassBag|gb)\s*\.\s*workspace\b/g, perm: 'workspace', api: 'GrassBag.workspace' },
-  { re: /\b(?:GrassBag|gb)\s*\.\s*host\b/g, perm: 'host_rpc', api: 'GrassBag.host' },
-  { re: /\b(?:GrassBag|gb)\s*\.\s*automation\b/g, perm: 'automation', api: 'GrassBag.automation' },
-  { re: /\bLocation\s*\./g, perm: 'location', api: 'Location' },
-  { re: /\bCamera\s*\./g, perm: 'camera', api: 'Camera' },
-  { re: /\bNotification\s*\./g, perm: 'notifications', api: 'Notification' },
-  { re: /\b(?:Pasteboard|Clipboard)\s*\./g, perm: 'clipboard', api: 'Clipboard' },
+  [/\bfetch\s*\(/g, 'network', 'fetch'],
+  [/\bnew\s+WebSocket\s*\(/g, 'network', 'WebSocket'],
+  [/\b(?:new\s+)?EventSource\s*\(/g, 'network', 'EventSource'],
+  [/\bFileManager\s*\./g, 'files', 'FileManager'],
+  [/\bDocumentPicker\s*\./g, 'files', 'DocumentPicker'],
+  [/\bKeychain\s*\./g, 'keychain', 'Keychain'],
+  [/\bLocalAuth\s*\./g, 'biometrics', 'LocalAuth'],
+  [/\b(?:Contacts|Contact)\s*\./g, 'contacts', 'Contacts'],
+  [/\bCalendar\s*\./g, 'calendar', 'Calendar'],
+  [/\b(?:Reminder|Reminders)\s*\./g, 'calendar', 'Reminder'],
+  [/\bVision\s*\./g, 'media', 'Vision'],
+  [/\b(?:GrassBag|gb)\s*\.\s*ai\b/g, 'ai', 'GrassBag.ai'],
+  [/\b(?:GrassBag|gb)\s*\.\s*phone\b/g, 'phone_control', 'GrassBag.phone'],
+  [/\b(?:GrassBag|gb)\s*\.\s*workspace\b/g, 'workspace', 'GrassBag.workspace'],
+  [/\b(?:GrassBag|gb)\s*\.\s*host\b/g, 'host_rpc', 'GrassBag.host'],
+  [/\b(?:GrassBag|gb)\s*\.\s*automation\b/g, 'automation', 'GrassBag.automation'],
+  [/\bLocation\s*\./g, 'location', 'Location'],
+  [/\bCamera\s*\./g, 'camera', 'Camera'],
+  [/\bNotification\s*\./g, 'notifications', 'Notification'],
+  [/\b(?:Pasteboard|Clipboard)\s*\./g, 'clipboard', 'Clipboard'],
 ];
 const EXPR_KEYWORDS = new Set('return case yield await typeof default else in of throw void delete new'.split(' '));
 const HARDCODED_BW_RE = /^(?:#000(?:000)?|#fff(?:fff)?|black|white|rgb\(\s*0\s*,\s*0\s*,\s*0\s*\)|rgb\(\s*255\s*,\s*255\s*,\s*255\s*\))$/i;
@@ -154,126 +147,107 @@ function posAt(src, idx) {
   return { line, column: col };
 }
 
-function normalizeVirtualPath(rawPath, baseParts = []) {
-  if (typeof rawPath !== 'string' || rawPath.startsWith('/') || UNSAFE_PATH_RE.test(rawPath)) {
-    return { traversal: true, normalized: null };
+const isObj = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+
+function normPath(raw, base = []) {
+  if (typeof raw !== 'string' || raw.startsWith('/') || UNSAFE_PATH_RE.test(raw)) return null;
+  const p = [...base];
+  for (const s of raw.split('/')) {
+    if (!s || s === '.') continue;
+    if (s === '..') { if (!p.length) return null; p.pop(); } else p.push(s);
   }
-  const parts = [...baseParts];
-  for (const seg of rawPath.split('/')) {
-    if (!seg || seg === '.') continue;
-    if (seg === '..') {
-      if (!parts.length) return { traversal: true, normalized: null };
-      parts.pop();
-    } else parts.push(seg);
-  }
-  const joined = parts.join('/');
-  return joined && !isSafeMiniAppPath(joined) ? { traversal: true, normalized: null } : { traversal: false, normalized: joined };
+  const j = p.join('/');
+  return j && !isSafeMiniAppPath(j) ? null : j;
 }
 
-function probeVirtualFile(base, files) {
+function probeFile(base, files) {
   if (base && !isSafeMiniAppPath(base)) return null;
-  if (base && Object.prototype.hasOwnProperty.call(files, base)) return base;
+  if (base && hasOwn(files, base)) return base;
   if (/\.(?:[mc]?jsx?)$/i.test(base)) {
-    const stem = base.slice(0, base.lastIndexOf('.'));
-    for (const ext of ['ts', 'tsx']) {
-      if (Object.prototype.hasOwnProperty.call(files, `${stem}.${ext}`)) return `${stem}.${ext}`;
-    }
+    const st = base.slice(0, base.lastIndexOf('.'));
+    for (const e of ['ts', 'tsx']) if (hasOwn(files, `${st}.${e}`)) return `${st}.${e}`;
   }
-  for (const cand of [base, base ? `${base}/index` : 'index']) {
-    if (!cand) continue;
-    for (const ext of ['tsx', 'ts', 'jsx', 'js', 'mjs', 'cjs', 'json']) {
-      if (Object.prototype.hasOwnProperty.call(files, `${cand}.${ext}`)) return `${cand}.${ext}`;
-    }
+  for (const c of [base, base ? `${base}/index` : 'index']) {
+    if (!c) continue;
+    for (const e of ['tsx', 'ts', 'jsx', 'js', 'mjs', 'cjs', 'json']) if (hasOwn(files, `${c}.${e}`)) return `${c}.${e}`;
   }
   return null;
 }
 
 function resolveRelative(spec, from, files) {
-  const norm = normalizeVirtualPath(spec, from.split('/').slice(0, -1));
-  return norm.traversal ? { traversal: true, resolved: null } : { traversal: false, resolved: probeVirtualFile(norm.normalized, files) };
-}
-
-function stripJsonc(raw) {
-  return raw
-    .replace(/"(?:\\.|[^"\\])*"|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (m) => (m[0] === '"' ? m : ''))
-    .replace(/"(?:\\.|[^"\\])*"|,\s*(?=[}\]])/g, (m) => (m[0] === '"' ? m : ''));
+  const n = normPath(spec, from.split('/').slice(0, -1));
+  return n === null ? { traversal: true, resolved: null } : { traversal: false, resolved: probeFile(n, files) };
 }
 
 function parseTsconfigPaths(files) {
-  const key = Object.keys(files).find((k) => /^(?:ts|js)config\.json$/i.test(k) && typeof files[k] === 'string');
-  if (!key || !files[key].trim()) return null;
-  let opts = null;
+  const k = Object.keys(files).find((x) => /^(?:ts|js)config\.json$/i.test(x) && typeof files[x] === 'string');
+  if (!k || !files[k].trim()) return null;
+  let o;
   try {
-    const parsed = JSON.parse(stripJsonc(files[key]));
-    opts = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed.compilerOptions : null;
-  } catch {
-    return null;
+    const p = JSON.parse(files[k].replace(/"(?:\\.|[^"\\])*"|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (m) => (m[0] === '"' ? m : '')).replace(/"(?:\\.|[^"\\])*"|,\s*(?=[}\]])/g, (m) => (m[0] === '"' ? m : '')));
+    o = isObj(p) && isObj(p.compilerOptions) ? p.compilerOptions : null;
+  } catch { return null; }
+  if (!o) return null;
+  let base = [], hasBase = false, badBase = false;
+  if (typeof o.baseUrl === 'string' && o.baseUrl.trim()) {
+    hasBase = true;
+    const nb = normPath(o.baseUrl.trim());
+    if (nb === null) badBase = true;
+    else if (nb) base = nb.split('/');
   }
-  if (!opts || typeof opts !== 'object' || Array.isArray(opts)) return null;
-
-  let baseParts = [], hasBaseUrl = false, baseUrlTraversal = false;
-  if (typeof opts.baseUrl === 'string' && opts.baseUrl.trim()) {
-    hasBaseUrl = true;
-    const normBase = normalizeVirtualPath(opts.baseUrl.trim());
-    if (normBase.traversal) baseUrlTraversal = true;
-    else if (normBase.normalized) baseParts = normBase.normalized.split('/');
-  }
-
-  const exact = new Map(), wildcards = [];
-  if (opts.paths && typeof opts.paths === 'object' && !Array.isArray(opts.paths)) {
-    for (const [patRaw, val] of Object.entries(opts.paths)) {
-      const pat = patRaw.trim();
-      const targets = (Array.isArray(val) ? val : [val]).filter((v) => typeof v === 'string' && v.trim()).map((v) => v.trim());
-      if (!pat || !targets.length) continue;
-      const star = pat.indexOf('*');
-      if (star < 0) exact.set(pat, targets);
-      else if (pat.indexOf('*', star + 1) < 0) wildcards.push({ prefix: pat.slice(0, star), suffix: pat.slice(star + 1), targets });
+  const exact = new Map(), wild = [];
+  if (isObj(o.paths)) {
+    for (const [pk, pv] of Object.entries(o.paths)) {
+      const pat = pk.trim();
+      const tgts = (Array.isArray(pv) ? pv : [pv]).filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim());
+      if (!pat || !tgts.length) continue;
+      const st = pat.indexOf('*');
+      if (st < 0) exact.set(pat, tgts);
+      else if (pat.indexOf('*', st + 1) < 0) wild.push([pat.slice(0, st), pat.slice(st + 1), tgts]);
     }
-    wildcards.sort((a, b) => b.prefix.length - a.prefix.length);
+    wild.sort((a, b) => b[0].length - a[0].length);
   }
-  return { baseParts, hasBaseUrl, baseUrlTraversal, exact, wildcards };
+  return { base, hasBase, badBase, exact, wild };
 }
 
-function resolveAliasImport(spec, files, ts) {
+function resolveAlias(spec, files, ts) {
   if (ts) {
     const cands = [...(ts.exact.get(spec) || [])];
-    for (const w of ts.wildcards) {
-      if (spec.startsWith(w.prefix) && spec.endsWith(w.suffix) && spec.length >= w.prefix.length + w.suffix.length) {
-        const cap = spec.slice(w.prefix.length, spec.length - w.suffix.length);
-        for (const t of w.targets) cands.push(t.replaceAll('*', cap));
+    for (const [pre, suf, tgts] of ts.wild) {
+      if (spec.startsWith(pre) && spec.endsWith(suf) && spec.length >= pre.length + suf.length) {
+        const cap = spec.slice(pre.length, spec.length - suf.length);
+        for (const t of tgts) cands.push(t.replaceAll('*', cap));
       }
     }
     if (cands.length) {
-      if (ts.baseUrlTraversal) return { matched: true, traversal: true, resolved: null };
-      let sawTraversal = false;
-      for (const target of cands) {
-        const norm = normalizeVirtualPath(target, ts.baseParts);
-        if (norm.traversal) { sawTraversal = true; continue; }
-        const hit = probeVirtualFile(norm.normalized, files);
-        if (hit) return { matched: true, traversal: false, resolved: hit };
+      if (ts.badBase) return { matched: true, traversal: true, resolved: null };
+      let bad = false;
+      for (const t of cands) {
+        const n = normPath(t, ts.base);
+        if (n === null) { bad = true; continue; }
+        const h = probeFile(n, files);
+        if (h) return { matched: true, traversal: false, resolved: h };
       }
-      return { matched: true, traversal: sawTraversal, resolved: null };
+      return { matched: true, traversal: bad, resolved: null };
     }
   }
   if (spec.startsWith('@/') || spec.startsWith('~/')) {
-    const rest = spec.slice(2);
-    if (!rest) return { matched: true, traversal: false, resolved: null };
-    const restNorm = normalizeVirtualPath(rest);
-    if (restNorm.traversal) return { matched: true, traversal: true, resolved: null };
-    for (const prefix of ['src/', '']) {
-      const norm = normalizeVirtualPath(`${prefix}${restNorm.normalized}`);
-      if (!norm.traversal) {
-        const hit = probeVirtualFile(norm.normalized, files);
-        if (hit) return { matched: true, traversal: false, resolved: hit };
-      }
+    const r = spec.slice(2);
+    if (!r) return { matched: true, traversal: false, resolved: null };
+    const rn = normPath(r);
+    if (rn === null) return { matched: true, traversal: true, resolved: null };
+    for (const pre of ['src/', '']) {
+      const h = probeFile(`${pre}${rn}`, files);
+      if (h) return { matched: true, traversal: false, resolved: h };
     }
     return { matched: true, traversal: false, resolved: null };
   }
-  if (ts?.hasBaseUrl && !ts.baseUrlTraversal) {
-    const norm = normalizeVirtualPath(spec, ts.baseParts);
-    if (!norm.traversal) {
-      const hit = probeVirtualFile(norm.normalized, files);
-      if (hit) return { matched: true, traversal: false, resolved: hit };
+  if (ts?.hasBase && !ts.badBase) {
+    const n = normPath(spec, ts.base);
+    if (n !== null) {
+      const h = probeFile(n, files);
+      if (h) return { matched: true, traversal: false, resolved: h };
     }
   }
   return { matched: false, traversal: false, resolved: null };
@@ -406,71 +380,48 @@ function parseProps(raw, baseOffset) {
 }
 
 function validateManifest(raw, file, push) {
-  let manifest = null;
-  try {
-    manifest = JSON.parse(raw);
-  } catch (err) {
-    push('error', file, 1, 1, 'MANIFEST_INVALID_JSON', `script.json JSON 语法错误：${err.message}`, '修复 script.json 的 JSON 格式');
+  let manifest;
+  try { manifest = JSON.parse(raw); } catch (err) {
+    push('error', file, 1, 1, 'MANIFEST_INVALID_JSON', `script.json JSON 语法错误：${err.message}`, '修复 JSON 格式');
     return null;
   }
-  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
-    push('error', file, 1, 1, 'MANIFEST_INVALID', 'script.json 根节点必须是 JSON 对象', '将 script.json 改为合法对象');
+  if (!isObj(manifest)) {
+    push('error', file, 1, 1, 'MANIFEST_INVALID', 'script.json 根节点必须是对象', '改为合法 JSON 对象');
     return null;
   }
   if (typeof manifest.id !== 'string' || !manifest.id.trim()) {
-    push('error', file, 1, 1, 'MANIFEST_MISSING_FIELD', 'script.json 缺少必填字段 "id"', '在 script.json 中补充非空字符串字段 "id"');
+    push('error', file, 1, 1, 'MANIFEST_MISSING_FIELD', 'script.json 缺少必填字段 "id"', '补充非空 "id"');
   }
-  const hasValidName =
-    (typeof manifest.name === 'string' && manifest.name.trim().length > 0) ||
-    (Boolean(manifest.name) &&
-      typeof manifest.name === 'object' &&
-      !Array.isArray(manifest.name) &&
-      Object.values(manifest.name).some((v) => typeof v === 'string' && v.trim().length > 0));
-  if (!hasValidName) {
-    push(
-      'error',
-      file,
-      1,
-      1,
-      'MANIFEST_MISSING_FIELD',
-      'script.json 缺少必填字段 "name"（需为非空字符串或包含至少一个非空本地化字符串的对象）',
-      '在 script.json 中补充非空字符串 "name" 或多语言对象（如 { "en": "App", "zh": "应用" }）',
-    );
+  const n = manifest.name;
+  const okName = (typeof n === 'string' && n.trim()) || (isObj(n) && Object.values(n).some((v) => typeof v === 'string' && v.trim()));
+  if (!okName) {
+    push('error', file, 1, 1, 'MANIFEST_MISSING_FIELD', 'script.json 缺少必填字段 "name"', '补充非空字符串或多语言对象');
   }
   if (manifest.entryFile !== undefined && (typeof manifest.entryFile !== 'string' || !manifest.entryFile.trim())) {
-    push('error', file, 1, 1, 'MANIFEST_MISSING_FIELD', 'script.json 的 "entryFile" 若显式声明必须为非空字符串', '移除 "entryFile"（默认回退 index.tsx）或填写有效入口文件路径');
+    push('error', file, 1, 1, 'MANIFEST_MISSING_FIELD', 'script.json 的 "entryFile" 必须为非空字符串', '省略以默认 index.tsx 或填有效路径');
   }
   if (manifest.theme !== undefined) {
     const t = manifest.theme;
-    if (!t || typeof t !== 'object' || Array.isArray(t)) {
-      push('error', file, 1, 1, 'THEME_INVALID', 'script.json 的 theme 必须是对象', '使用 theme: { preset: "liquidGlass", ... }');
+    if (!isObj(t)) {
+      push('error', file, 1, 1, 'THEME_INVALID', 'theme 必须是对象', '使用 theme: { preset: "liquidGlass" }');
     } else {
-      if (t.preset !== undefined && !THEME_PRESETS.has(t.preset)) {
-        push('error', file, 1, 1, 'THEME_INVALID_PRESET', `非法的 theme.preset: "${t.preset}"`, `可选值：${[...THEME_PRESETS].join(', ')}`);
+      for (const [k, s, code] of [
+        ['preset', THEME_PRESETS, 'THEME_INVALID_PRESET'],
+        ['surfaceStyle', SURFACE_STYLES, 'THEME_INVALID_SURFACE'],
+        ['colorScheme', COLOR_SCHEMES, 'THEME_INVALID_COLOR_SCHEME'],
+        ['density', DENSITIES, 'THEME_INVALID_DENSITY'],
+      ]) {
+        if (t[k] !== undefined && !s.has(t[k])) push('error', file, 1, 1, code, `非法的 theme.${k}: "${t[k]}"`, `可选值：${[...s].join(', ')}`);
       }
-      if (t.surfaceStyle !== undefined && !SURFACE_STYLES.has(t.surfaceStyle)) {
-        push('error', file, 1, 1, 'THEME_INVALID_SURFACE', `非法的 theme.surfaceStyle: "${t.surfaceStyle}"`, `可选值：${[...SURFACE_STYLES].join(', ')}`);
-      }
-      if (t.colorScheme !== undefined && !COLOR_SCHEMES.has(t.colorScheme)) {
-        push('error', file, 1, 1, 'THEME_INVALID_COLOR_SCHEME', `非法的 theme.colorScheme: "${t.colorScheme}"`, '可选值：system, light, dark');
-      }
-      if (t.density !== undefined && !DENSITIES.has(t.density)) {
-        push('error', file, 1, 1, 'THEME_INVALID_DENSITY', `非法的 theme.density: "${t.density}"`, '可选值：compact, comfortable, spacious');
-      }
-      const checkRange = (key, min, max) => {
-        if (t[key] === undefined) return;
-        if (typeof t[key] !== 'number' || !Number.isFinite(t[key]) || t[key] < min || t[key] > max) {
-          push('error', file, 1, 1, 'THEME_OUT_OF_RANGE', `theme.${key} 越界（${t[key]}），合法范围 [${min}, ${max}]`, `将 theme.${key} 调整至 ${min}..${max}`);
+      for (const [k, min, max] of [['glassBlur', 0, 32], ['glassOpacity', 0.35, 1], ['radiusScale', 0.4, 1.8], ['typographyScale', 0.85, 1.35]]) {
+        if (t[k] !== undefined && (typeof t[k] !== 'number' || !Number.isFinite(t[k]) || t[k] < min || t[k] > max)) {
+          push('error', file, 1, 1, 'THEME_OUT_OF_RANGE', `theme.${k} 越界（${t[k]}），范围 [${min}, ${max}]`, `调整至 ${min}..${max}`);
         }
-      };
-      checkRange('glassBlur', 0, 32);
-      checkRange('glassOpacity', 0.35, 1.0);
-      checkRange('radiusScale', 0.4, 1.8);
-      checkRange('typographyScale', 0.85, 1.35);
+      }
       if (t.accentColor !== undefined) {
         const ac = t.accentColor;
         if (typeof ac !== 'string' || !ac.trim() || (ac.trim().startsWith('#') && !/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(ac.trim()))) {
-          push('error', file, 1, 1, 'THEME_INVALID_COLOR', `非法的 theme.accentColor: "${ac}"`, '使用语义色名（如 teal/indigo）或 #RRGGBB 色值');
+          push('error', file, 1, 1, 'THEME_INVALID_COLOR', `非法的 theme.accentColor: "${ac}"`, '使用语义色名或 #RRGGBB');
         }
       }
       if (t.background?.type !== undefined && !BG_TYPES.has(t.background.type)) {
@@ -494,42 +445,30 @@ export function validateMiniAppProject({ files, entryFile, strictDesignAudit = f
     else designWarnings.push(item);
   };
 
-  if (!files || typeof files !== 'object' || Array.isArray(files) || Object.keys(files).length === 0) {
-    push('error', '', 1, 1, 'EMPTY_PROJECT', 'files 必须为非空文件映射对象', '至少提供 script.json 与 index.tsx');
+  if (!isObj(files) || !Object.keys(files).length) {
+    push('error', '', 1, 1, 'EMPTY_PROJECT', 'files 必须为非空对象', '提供 script.json 与 index.tsx');
     return { ok: false, errors, warnings, designWarnings, stats: { fileCount: 0, scriptFileCount: 0, errorCount: 1, warningCount: 0, designWarningCount: 0, durationMs: Date.now() - started, entryFile: entryFile || 'index.tsx' } };
   }
 
   for (const [p, content] of Object.entries(files)) {
-    if (!isSafeMiniAppPath(p)) {
-      push('error', p, 1, 1, 'UNSAFE_PATH', `文件路径不安全：${p}`, '使用相对路径，禁止绝对路径、.. 越界或反斜杠');
-    }
-    if (typeof content !== 'string') {
-      push('error', p, 1, 1, 'INVALID_FILE_CONTENT', `文件内容必须为 UTF-8 字符串：${p}`, '将文件内容转为字符串');
-    }
+    if (!isSafeMiniAppPath(p)) push('error', p, 1, 1, 'UNSAFE_PATH', `文件路径不安全：${p}`, '改用包内相对路径');
+    if (typeof content !== 'string') push('error', p, 1, 1, 'INVALID_FILE_CONTENT', `文件内容必须为字符串：${p}`, '转为字符串');
   }
 
   let manifest = null;
-  if (typeof files['script.json'] === 'string') {
-    manifest = validateManifest(files['script.json'], 'script.json', push);
-  } else {
-    push('warning', 'script.json', 1, 1, 'MANIFEST_MISSING', '项目缺少 script.json 清单文件', '补充含 id/name/entryFile/theme 的 script.json');
-  }
+  if (typeof files['script.json'] === 'string') manifest = validateManifest(files['script.json'], 'script.json', push);
+  else push('warning', 'script.json', 1, 1, 'MANIFEST_MISSING', '缺少 script.json', '补充 script.json');
 
   const declaredPerms = new Set(Array.isArray(manifest?.permissions) ? manifest.permissions.map(normalizePerm) : []);
   if (Array.isArray(manifest?.skills)) {
     for (const sk of manifest.skills) {
-      if (sk?.entry && !Object.prototype.hasOwnProperty.call(files, sk.entry)) {
-        push('error', 'script.json', 1, 1, 'SKILL_ENTRY_MISSING', `技能 "${sk.id || ''}" 指向的入口文件不存在：${sk.entry}`, `创建 ${sk.entry} 或修正 skills[].entry`);
-      }
+      if (sk?.entry && !hasOwn(files, sk.entry)) push('error', 'script.json', 1, 1, 'SKILL_ENTRY_MISSING', `技能 "${sk.id || ''}" 入口不存在：${sk.entry}`, `创建 ${sk.entry}`);
     }
   }
 
   const resolvedEntry = entryFile || (typeof manifest?.entryFile === 'string' && manifest.entryFile.trim()) || 'index.tsx';
-  if (!isSafeMiniAppPath(resolvedEntry)) {
-    push('error', resolvedEntry, 1, 1, 'UNSAFE_PATH', `入口路径不安全：${resolvedEntry}`, '将 entryFile 改为包内相对路径（如 index.tsx）');
-  } else if (!Object.prototype.hasOwnProperty.call(files, resolvedEntry)) {
-    push('error', resolvedEntry, 1, 1, 'MISSING_ENTRY_FILE', `找不到入口文件：${resolvedEntry}`, `创建 ${resolvedEntry} 或修正 entryFile`);
-  }
+  if (!isSafeMiniAppPath(resolvedEntry)) push('error', resolvedEntry, 1, 1, 'UNSAFE_PATH', `入口路径不安全：${resolvedEntry}`, '改为相对路径');
+  else if (!hasOwn(files, resolvedEntry)) push('error', resolvedEntry, 1, 1, 'MISSING_ENTRY_FILE', `找不到入口文件：${resolvedEntry}`, `创建 ${resolvedEntry}`);
 
   const tsConfig = parseTsconfigPaths(files);
 
@@ -537,123 +476,83 @@ export function validateMiniAppProject({ files, entryFile, strictDesignAudit = f
   for (const [file, src] of Object.entries(files)) {
     if (typeof src !== 'string' || !SCRIPT_EXT_RE.test(file) || file.toLowerCase().endsWith('.d.ts')) continue;
     scriptFileCount++;
+    const emit = (b, off, code, msg, hint) => {
+      const p = posAt(src, off);
+      push(b, file, p.line, p.column, code, msg, hint);
+    };
     const { masked, unterminated } = stripCommentsAndStrings(src);
-    for (const u of unterminated) {
-      const p = posAt(src, u.offset);
-      push('error', file, p.line, p.column, 'SYNTAX_UNTERMINATED', `未闭合的${u.kind}`, '补全对应的闭合符号');
-    }
+    for (const u of unterminated) emit('error', u.offset, 'SYNTAX_UNTERMINATED', `未闭合的${u.kind}`, '补全闭合符号');
 
-    // 1) Bracket balance
-    const bStack = [];
-    const pairs = { '(': ')', '{': '}', '[': ']' };
-    const closers = { ')': '(', '}': '{', ']': '[' };
+    const bStack = [], pairs = { '(': ')', '{': '}', '[': ']' }, closers = { ')': '(', '}': '{', ']': '[' };
     for (let i = 0; i < masked.length; i++) {
       const c = masked[i];
       if (pairs[c]) bStack.push({ c, i });
       else if (closers[c]) {
         const top = bStack[bStack.length - 1];
-        if (!top || top.c !== closers[c]) {
-          const p = posAt(src, i);
-          push('error', file, p.line, p.column, 'SYNTAX_UNMATCHED_BRACKET', `多余或不匹配的闭合括号 "${c}"`, '检查括号配对');
-        } else bStack.pop();
+        if (!top || top.c !== closers[c]) emit('error', i, 'SYNTAX_UNMATCHED_BRACKET', `不匹配的括号 "${c}"`, '检查括号配对');
+        else bStack.pop();
       }
     }
-    for (const unclosed of bStack) {
-      const p = posAt(src, unclosed.i);
-      push('error', file, p.line, p.column, 'SYNTAX_UNCLOSED_BRACKET', `未闭合的括号 "${unclosed.c}"`, `补充对应的 "${pairs[unclosed.c]}"`);
-    }
+    for (const u of bStack) emit('error', u.i, 'SYNTAX_UNCLOSED_BRACKET', `未闭合的括号 "${u.c}"`, `补充 "${pairs[u.c]}"`);
 
-    // 2) Imports & module graph
     const localSymbols = collectLocalSymbols(masked);
-    const importRe = /\b(import|export)\s+(type\s+)?([\s\S]*?)\bfrom\s*(['"])([^'"]+)\4/g;
-    for (const m of src.matchAll(importRe)) {
-      if (masked[m.index] === ' ') continue; // inside comment or string
-      const isTypeOnly = Boolean(m[2]);
-      const clause = m[3].trim();
-      const spec = m[5].trim();
-      const p = posAt(src, m.index);
-
+    const trackLocal = (clause) => { for (const im of clause.matchAll(/\b([A-Z][A-Za-z0-9_]*)\b/g)) localSymbols.add(im[1]); };
+    for (const m of src.matchAll(/\b(import|export)\s+(type\s+)?([\s\S]*?)\bfrom\s*(['"])([^'"]+)\4/g)) {
+      if (masked[m.index] === ' ') continue;
+      const isTypeOnly = Boolean(m[2]), clause = m[3].trim(), spec = m[5].trim();
       if (spec.startsWith('./') || spec.startsWith('../') || spec.startsWith('/')) {
-        if (spec.startsWith('/')) {
-          push('error', file, p.line, p.column, 'IMPORT_PATH_TRAVERSAL', `禁止绝对路径导入 "${spec}"`, '改用包内相对路径（如 ./utils）');
-        } else {
+        if (spec.startsWith('/')) emit('error', m.index, 'IMPORT_PATH_TRAVERSAL', `禁止绝对路径导入 "${spec}"`, '改用相对路径');
+        else {
           const res = resolveRelative(spec, file, files);
-          if (res.traversal) {
-            push('error', file, p.line, p.column, 'IMPORT_PATH_TRAVERSAL', `相对导入越界包根目录："${spec}"`, '移除越界的 .. 路径段');
-          } else if (!res.resolved) {
-            push('error', file, p.line, p.column, 'IMPORT_NOT_FOUND', `找不到相对导入模块："${spec}"`, `确认目标文件已包含在 files 中或修正路径`);
-          } else {
-            // Track imported local components
-            for (const im of clause.matchAll(/\b([A-Z][A-Za-z0-9_]*)\b/g)) localSymbols.add(im[1]);
-          }
+          if (res.traversal) emit('error', m.index, 'IMPORT_PATH_TRAVERSAL', `相对导入越界："${spec}"`, '移除越界 ..');
+          else if (!res.resolved) emit('error', m.index, 'IMPORT_NOT_FOUND', `找不到模块："${spec}"`, '确认文件存在');
+          else trackLocal(clause);
         }
         continue;
       }
-
       if (spec === 'scripting' || spec === 'grassbag' || spec === '@grassbag/scripting' || spec.startsWith('scripting/')) {
-        const namedBlock = clause.match(/\{([\s\S]*?)\}/);
-        if (namedBlock && !isTypeOnly) {
-          for (const rawItem of namedBlock[1].split(',')) {
+        const nb = clause.match(/\{([\s\S]*?)\}/);
+        if (nb && !isTypeOnly) {
+          for (const rawItem of nb[1].split(',')) {
             const item = rawItem.trim();
             if (!item || item.startsWith('type ')) continue;
             const orig = item.split(/\s+as\s+/)[0].trim();
-            if (!orig) continue;
-            if (!SCRIPTING_EXPORTS.has(orig)) {
-              const hint = COMPONENT_MISTAKES[orig] || '请核对 "scripting" 支持的组件与 API 白名单';
-              push('error', file, p.line, p.column, 'SCRIPTING_UNKNOWN_IMPORT', `"scripting" 不存在导出符号 "${orig}"`, hint);
+            if (orig && !SCRIPTING_EXPORTS.has(orig)) {
+              emit('error', m.index, 'SCRIPTING_UNKNOWN_IMPORT', `"scripting" 不存在 "${orig}"`, COMPONENT_MISTAKES[orig] || '核对 "scripting" 白名单');
             }
           }
         }
         continue;
       }
-
-      const aliasRes = resolveAliasImport(spec, files, tsConfig);
-      if (aliasRes.matched) {
-        if (aliasRes.traversal) {
-          push('error', file, p.line, p.column, 'IMPORT_PATH_TRAVERSAL', `路径别名导入越界包根目录："${spec}"`, '移除越界的 .. 或绝对路径映射，确保目标位于小程序根目录内');
-        } else if (!aliasRes.resolved) {
-          push('error', file, p.line, p.column, 'IMPORT_NOT_FOUND', `找不到别名导入模块："${spec}"`, '确认目标文件已包含在 files 中或检查 tsconfig.json 的 compilerOptions.paths 映射');
-        } else {
-          for (const im of clause.matchAll(/\b([A-Z][A-Za-z0-9_]*)\b/g)) localSymbols.add(im[1]);
-        }
+      const ar = resolveAlias(spec, files, tsConfig);
+      if (ar.matched) {
+        if (ar.traversal) emit('error', m.index, 'IMPORT_PATH_TRAVERSAL', `别名导入越界："${spec}"`, '移除越界路径映射');
+        else if (!ar.resolved) emit('error', m.index, 'IMPORT_NOT_FOUND', `找不到别名模块："${spec}"`, '检查文件或 tsconfig.json paths');
+        else trackLocal(clause);
         continue;
       }
-
       const bare = spec.startsWith('node:') ? spec.slice(5) : spec;
-      const rootPkg = spec.split('/')[0];
-      if (BANNED_PACKAGES.has(rootPkg)) {
-        push('error', file, p.line, p.column, 'IMPORT_BANNED_PACKAGE', `禁止导入 "${spec}"`, '改用 from "scripting" 导入组件与 Hooks（如 useState/useEffect）');
-      } else if (!NODE_BUILTIN_SHIMS.has(bare)) {
-        push('error', file, p.line, p.column, 'IMPORT_UNSUPPORTED_PACKAGE', `不支持第三方 npm 包导入："${spec}"`, '改用 "scripting" 内置能力或将轻量工具放入包内相对模块');
-      }
+      if (BANNED_PACKAGES.has(spec.split('/')[0])) emit('error', m.index, 'IMPORT_BANNED_PACKAGE', `禁止导入 "${spec}"`, '改用 from "scripting"');
+      else if (!NODE_BUILTIN_SHIMS.has(bare)) emit('error', m.index, 'IMPORT_UNSUPPORTED_PACKAGE', `不支持第三方包："${spec}"`, '改用 "scripting" 或包内模块');
     }
 
-    // 3) Security & permissions static audit
-    const secChecks = [
-      { re: /\bdocument\s*\./g, code: 'SECURITY_FORBIDDEN_DOM', msg: '禁止访问浏览器 DOM (document.*)', hint: '改用 Scripting 声明式组件与状态驱动 UI' },
-      { re: /\bwindow\s*\.\s*(?:alert|confirm|prompt|open|location|document)\b/g, code: 'SECURITY_FORBIDDEN_DOM', msg: '禁止使用浏览器 window.* 弹窗/导航 API', hint: '改用 Dialog.alert / Dialog.confirm 或 Safari.openURL' },
-      { re: /\beval\s*\(/g, code: 'SECURITY_FORBIDDEN_EVAL', msg: '禁止调用 eval()', hint: '移除动态代码求值，改用显式逻辑' },
-      { re: /\bnew\s+Function\s*\(/g, code: 'SECURITY_FORBIDDEN_EVAL', msg: '禁止使用 new Function()', hint: '移除动态函数构造，改用静态函数' },
-      { re: /\b(?:e|ev|evt|event)\s*\.\s*target\s*\.\s*value\b/g, code: 'DOM_EVENT_TARGET', msg: '禁止读取 DOM event.target.value', hint: 'Scripting 的 onChanged 直接传入新值：onChanged={(text) => ...}' },
-    ];
-    for (const sc of secChecks) {
-      for (const m of masked.matchAll(sc.re)) {
-        const p = posAt(src, m.index);
-        push('error', file, p.line, p.column, sc.code, sc.msg, sc.hint);
-      }
+    for (const [re, code, msg, hint] of [
+      [/\bdocument\s*\./g, 'SECURITY_FORBIDDEN_DOM', '禁止访问 document.*', '改用 Scripting 组件'],
+      [/\bwindow\s*\.\s*(?:alert|confirm|prompt|open|location|document)\b/g, 'SECURITY_FORBIDDEN_DOM', '禁止使用 window.* API', '改用 Dialog/Safari'],
+      [/\beval\s*\(/g, 'SECURITY_FORBIDDEN_EVAL', '禁止调用 eval()', '移除 eval'],
+      [/\bnew\s+Function\s*\(/g, 'SECURITY_FORBIDDEN_EVAL', '禁止 new Function()', '改用静态函数'],
+      [/\b(?:e|ev|evt|event)\s*\.\s*target\s*\.\s*value\b/g, 'DOM_EVENT_TARGET', '禁止读取 event.target.value', 'onChanged 直接传新值'],
+    ]) {
+      for (const m of masked.matchAll(re)) emit('error', m.index, code, msg, hint);
     }
     for (const m of src.matchAll(/\b(?:sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b/g)) {
-      const p = posAt(src, m.index);
-      push('warning', file, p.line, p.column, 'SECURITY_HARDCODED_SECRET', '检测到疑似硬编码密钥或令牌', '改用 Keychain 安全存储凭据，勿硬编码在源码中');
+      emit('warning', m.index, 'SECURITY_HARDCODED_SECRET', '疑似硬编码密钥', '改用 Keychain');
     }
-    for (const pr of PERM_RULES) {
-      if (declaredPerms.has(pr.perm)) continue;
-      const m = pr.re.exec(masked);
-      pr.re.lastIndex = 0;
-      if (m) {
-        const p = posAt(src, m.index);
-        push('warning', file, p.line, p.column, 'PERMISSION_UNDECLARED', `调用了 ${pr.api}，但未在 script.json 的 permissions 中声明 "${pr.perm}"`, `在 script.json 的 permissions 数组中加入 "${pr.perm}"`);
-      }
+    for (const [re, perm, api] of PERM_RULES) {
+      if (declaredPerms.has(perm)) continue;
+      const m = re.exec(masked);
+      re.lastIndex = 0;
+      if (m) emit('warning', m.index, 'PERMISSION_UNDECLARED', `调用 ${api} 未声明权限 "${perm}"`, `在 permissions 加入 "${perm}"`);
     }
 
     // 4) JSX tag matching, whitelist, props contract & iOS 27 design audit

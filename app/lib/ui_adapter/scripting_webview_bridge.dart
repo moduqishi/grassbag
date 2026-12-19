@@ -8,6 +8,7 @@ import 'package:webview_flutter/webview_flutter.dart' as wv;
 import '../theme/grassbag_glass.dart';
 import '../theme/grassbag_theme.dart';
 import '../ui/common/preview_webview_pane.dart';
+import 'mini_app_host_policy.dart';
 import 'scripting_runtime.dart';
 
 /// Native WebView cookie bridge callbacks matching `NativeBridge`'s
@@ -278,64 +279,23 @@ class GbScriptingWebViewSession extends ChangeNotifier {
     return _jsIdentifierPattern.hasMatch(name) && !_disallowedJsIdentifiers.contains(name);
   }
 
-  static String _normalizeHostLiteral(String rawHost) {
-    var h = rawHost.trim().toLowerCase();
-    if (h.startsWith('[') && h.endsWith(']') && h.length >= 2) {
-      h = h.substring(1, h.length - 1);
-    }
-    final pct = h.indexOf('%');
-    if (pct >= 0) h = h.substring(0, pct);
-    while (h.endsWith('.')) {
-      h = h.substring(0, h.length - 1);
-    }
-    return h;
-  }
-
   /// Returns `true` if [rawHost] identifies localhost, loopback (`127.0.0.0/8`,
-  /// `::1`), unspecified (`0.0.0.0/8`, `::`), or link-local/metadata addresses
-  /// (`169.254.0.0/16`, `fe80::/10`), including IPv4-mapped IPv6 forms.
+  /// `::1`, `ip6-localhost`, `ip6-loopback`), unspecified (`0.0.0.0/8`, `::`),
+  /// link-local/cloud-metadata addresses (`169.254.0.0/16`, `fe80::/10`,
+  /// `metadata.google.internal`, `metadata.goog`, `*.local`), legacy IPv4
+  /// shorthand/octal/hex forms, IPv4-mapped/IPv4-compatible/NAT64 IPv6 forms,
+  /// or malformed IPv6 literals (strict fail-closed).
   ///
-  /// Uses pure-Dart `Uri` IP parsers so this file stays Web-safe without `dart:io`.
+  /// Delegates to the pure-Dart Web-safe [isMiniAppRestrictedHost] policy.
   static bool isLoopbackOrLinkLocalHost(String rawHost) {
-    final h = _normalizeHostLiteral(rawHost);
-    if (h.isEmpty) return true;
-    if (h == 'localhost' || h.endsWith('.localhost')) return true;
-
-    try {
-      final v4 = Uri.parseIPv4Address(h);
-      if (v4.length == 4) {
-        return v4[0] == 127 || v4[0] == 0 || (v4[0] == 169 && v4[1] == 254);
-      }
-    } on FormatException {
-      // Not a dotted-quad IPv4 literal.
-    }
-
-    try {
-      final v6 = Uri.parseIPv6Address(h);
-      if (v6.length == 16) {
-        final isUnspecified = v6.every((b) => b == 0);
-        if (isUnspecified) return true;
-        final isLoopback = v6[15] == 1 && v6.sublist(0, 15).every((b) => b == 0);
-        if (isLoopback) return true;
-        final isLinkLocal = v6[0] == 0xfe && (v6[1] & 0xc0) == 0x80;
-        if (isLinkLocal) return true;
-        final isV4Mapped =
-            v6.sublist(0, 10).every((b) => b == 0) && v6[10] == 0xff && v6[11] == 0xff;
-        if (isV4Mapped) {
-          return v6[12] == 127 || v6[12] == 0 || (v6[12] == 169 && v6[13] == 254);
-        }
-      }
-    } on FormatException {
-      // Not an IPv6 literal.
-    }
-
-    return false;
+    return isMiniAppRestrictedHost(rawHost);
   }
 
   /// Normalizes [rawUrl] to a canonical origin (`scheme://host:port` or
   /// `about:blank`), returning `null` for unsupported schemes or invalid URLs.
   static String? normalizeOrigin(String? rawUrl) {
     if (rawUrl == null) return null;
+    if (hasMiniAppUnsafeUrlCharacters(rawUrl)) return null;
     final clean = rawUrl.trim();
     if (clean.isEmpty) return null;
     if (clean.toLowerCase() == 'about:blank') return 'about:blank';
@@ -343,7 +303,10 @@ class GbScriptingWebViewSession extends ChangeNotifier {
     if (uri == null) return null;
     final scheme = uri.scheme.toLowerCase();
     if ((scheme == 'http' || scheme == 'https') && uri.host.isNotEmpty) {
-      final host = _normalizeHostLiteral(uri.host);
+      if (uri.userInfo.isNotEmpty || hasMiniAppAuthorityUserInfo(clean)) {
+        return null;
+      }
+      final host = normalizeMiniAppHostLiteral(uri.host);
       if (host.isEmpty) return null;
       final port = uri.hasPort ? uri.port : (scheme == 'https' ? 443 : 80);
       final formattedHost = host.contains(':') ? '[$host]' : host;
@@ -386,16 +349,21 @@ class GbScriptingWebViewSession extends ChangeNotifier {
 
   /// Returns whether [rawUrl] uses an allowed WebView `loadURL` scheme
   /// (`http://`, `https://`, `about:blank`, or harmless non-HTML `data:` media),
-  /// rejecting loopback/link-local SSRF hosts, active document data URLs
-  /// (`data:text/html`, `data:application/xhtml+xml`, `data:image/svg+xml`, XML),
+  /// rejecting loopback/link-local/metadata SSRF hosts, credentialed URLs
+  /// (`userInfo`), backslashes (`\`), ASCII control characters, active document
+  /// data URLs (`data:text/html`, `data:application/xhtml+xml`, `data:image/svg+xml`, XML),
   /// and unsafe schemes (`javascript:`, `file:`, `content:`, `intent:`, `tel:`, `itms-apps:`).
   static bool isAllowedNavigationUrl(String rawUrl) {
+    if (hasMiniAppUnsafeUrlCharacters(rawUrl)) return false;
     final clean = rawUrl.trim();
     if (clean.isEmpty) return false;
     final uri = Uri.tryParse(clean);
     if (uri == null) return false;
     final scheme = uri.scheme.toLowerCase();
     if (scheme == 'http' || scheme == 'https') {
+      if (uri.userInfo.isNotEmpty || hasMiniAppAuthorityUserInfo(clean)) {
+        return false;
+      }
       return uri.host.isNotEmpty && !isLoopbackOrLinkLocalHost(uri.host);
     }
     if (scheme == 'about') {
@@ -429,14 +397,20 @@ class GbScriptingWebViewSession extends ChangeNotifier {
 
   /// Strict allowlist for platform WebView `onNavigationRequest`:
   /// permits ONLY non-loopback/non-link-local `http://`, `https://`, and `about:blank`,
-  /// blocking `javascript:`, `intent:`, `tel:`, `itms-apps:`, `file:`, `content:`, `data:`, etc.
+  /// rejecting credentialed URLs (`userInfo`), backslashes (`\`), ASCII control
+  /// characters, and unsafe schemes (`javascript:`, `intent:`, `tel:`, `itms-apps:`,
+  /// `file:`, `content:`, `data:`, etc.).
   static bool isAllowedWebViewNavigationRequest(String rawUrl) {
+    if (hasMiniAppUnsafeUrlCharacters(rawUrl)) return false;
     final clean = rawUrl.trim();
     if (clean.isEmpty) return false;
     final uri = Uri.tryParse(clean);
     if (uri == null) return false;
     final scheme = uri.scheme.toLowerCase();
     if (scheme == 'http' || scheme == 'https') {
+      if (uri.userInfo.isNotEmpty || hasMiniAppAuthorityUserInfo(clean)) {
+        return false;
+      }
       return uri.host.isNotEmpty && !isLoopbackOrLinkLocalHost(uri.host);
     }
     if (scheme == 'about') {
@@ -447,6 +421,7 @@ class GbScriptingWebViewSession extends ChangeNotifier {
 
   static String? _sanitizeBaseUrl(String? base) {
     if (base == null) return null;
+    if (hasMiniAppUnsafeUrlCharacters(base)) return null;
     final clean = base.trim();
     if (clean.isEmpty) return null;
     final uri = Uri.tryParse(clean);
@@ -454,6 +429,8 @@ class GbScriptingWebViewSession extends ChangeNotifier {
     final scheme = uri.scheme.toLowerCase();
     if ((scheme == 'http' || scheme == 'https') &&
         uri.host.isNotEmpty &&
+        uri.userInfo.isEmpty &&
+        !hasMiniAppAuthorityUserInfo(clean) &&
         !isLoopbackOrLinkLocalHost(uri.host)) {
       return clean;
     }

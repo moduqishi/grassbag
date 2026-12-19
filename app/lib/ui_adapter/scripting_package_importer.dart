@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'dart:ui' show Locale;
 
 import '../ui/common/archive_preview_utils.dart';
+import 'mini_app_host_policy.dart';
 import 'mini_app_io.dart';
 import 'mini_app_permissions.dart';
 import 'mini_app_theme.dart';
@@ -306,69 +307,18 @@ abstract final class ScriptingPackageImporter {
         s.startsWith('<!--') && s.contains('<html');
   }
 
-  static String _normalizeHostLiteral(String rawHost) {
-    var h = rawHost.trim().toLowerCase();
-    if (h.startsWith('[') && h.endsWith(']') && h.length >= 2) {
-      h = h.substring(1, h.length - 1);
-    }
-    final pct = h.indexOf('%');
-    if (pct >= 0) h = h.substring(0, pct);
-    while (h.endsWith('.')) {
-      h = h.substring(0, h.length - 1);
-    }
-    return h;
-  }
-
-  /// Pure-Dart (IO + Web compatible) check matching `isMiniAppLoopbackOrLinkLocalHost`:
-  /// rejects `localhost`, `*.localhost`, IPv4 loopback/unspecified/link-local
-  /// (`127.0.0.0/8`, `0.0.0.0/8`, `169.254.0.0/16`), IPv6 loopback/unspecified/link-local
-  /// (`::1`, `::`, `fe80::/10`), and IPv4-mapped IPv6 forms.
-  static bool _isLoopbackOrLinkLocalHost(String rawHost) {
-    final h = _normalizeHostLiteral(rawHost);
-    if (h.isEmpty) return false;
-    if (h == 'localhost' || h.endsWith('.localhost')) return true;
-
-    try {
-      final v4 = Uri.parseIPv4Address(h);
-      if (v4.length == 4) {
-        return v4[0] == 127 || v4[0] == 0 || (v4[0] == 169 && v4[1] == 254);
-      }
-    } on FormatException {
-      // Not a dotted-quad IPv4 literal.
-    }
-
-    if (h.contains(':')) {
-      try {
-        final v6 = Uri.parseIPv6Address(h);
-        if (v6.length == 16) {
-          if (v6.every((b) => b == 0)) return true; // ::
-          if (v6.sublist(0, 15).every((b) => b == 0) && v6[15] == 1) return true; // ::1
-          if (v6[0] == 0xfe && (v6[1] & 0xc0) == 0x80) return true; // fe80::/10
-          final isV4Mapped = v6.sublist(0, 10).every((b) => b == 0) &&
-              v6[10] == 0xff &&
-              v6[11] == 0xff;
-          if (isV4Mapped) {
-            return v6[12] == 127 || v6[12] == 0 || (v6[12] == 169 && v6[13] == 254);
-          }
-        }
-      } on FormatException {
-        // Not a valid IPv6 literal.
-      }
-    }
-    return false;
-  }
-
   /// Remote imports never crawl an arbitrary page or use credentials. The
   /// source hosts are shown for confirmation before the first request.
   static bool acceptsDownload(String raw) {
     if (raw.length > 8192) return false;
+    if (hasMiniAppUnsafeUrlCharacters(raw)) return false;
     final uri = Uri.tryParse(raw);
     return uri != null &&
         uri.scheme == 'https' &&
         uri.host.isNotEmpty &&
         uri.userInfo.isEmpty &&
-        !raw.contains(r'\') &&
-        !_isLoopbackOrLinkLocalHost(uri.host);
+        !hasMiniAppAuthorityUserInfo(raw) &&
+        !isMiniAppRestrictedHost(uri.host);
   }
 
   static ({String downloadUrl, String? subdirFilter, String? fallbackZipUrl}) _resolveRemoteTarget(

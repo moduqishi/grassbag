@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'mini_app_host_policy.dart';
+
 class MiniAppHttpResponse {
   const MiniAppHttpResponse({
     required this.status,
@@ -417,114 +419,66 @@ String? _resolveExistingFileInsideSandboxSync(String rawPath, String sandboxRoot
   }
 }
 
-String _normalizeHostLiteral(String rawHost) {
-  var h = rawHost.trim().toLowerCase();
-  if (h.startsWith('[') && h.endsWith(']') && h.length >= 2) {
-    h = h.substring(1, h.length - 1);
-  }
-  final pct = h.indexOf('%');
-  if (pct >= 0) h = h.substring(0, pct);
-  while (h.endsWith('.')) {
-    h = h.substring(0, h.length - 1);
-  }
-  return h;
-}
-
 /// Returns `true` if [addr] is a link-local address (`169.254.0.0/16`, `fe80::/10`,
-/// or IPv4-mapped IPv6 `::ffff:169.254.x.x`).
+/// or IPv4-mapped / IPv4-compatible / NAT64 IPv6 embedding `169.254.x.x`).
 bool isMiniAppLinkLocalAddress(InternetAddress addr) {
   final raw = addr.rawAddress;
   if (addr.type == InternetAddressType.IPv4 && raw.length == 4) {
-    return raw[0] == 169 && raw[1] == 254;
+    return isMiniAppLinkLocalIpv4Bytes(raw);
   }
   if (addr.type == InternetAddressType.IPv6 && raw.length == 16) {
     if (addr.isLinkLocal) return true;
-    // IPv4-mapped IPv6: ::ffff:a.b.c.d
-    final isV4Mapped = raw.sublist(0, 10).every((b) => b == 0) &&
-        raw[10] == 0xff &&
-        raw[11] == 0xff;
-    if (isV4Mapped) {
-      return raw[12] == 169 && raw[13] == 254;
-    }
+    return isMiniAppLinkLocalIpv6Bytes(raw);
   }
   return false;
 }
 
 /// Returns `true` if [addr] is a loopback address (`127.0.0.0/8`, `::1`,
-/// or IPv4-mapped IPv6 loopback `::ffff:127.0.0.0/104`).
+/// or IPv4-mapped / IPv4-compatible / NAT64 IPv6 loopback).
 bool isMiniAppLoopbackAddress(InternetAddress addr) {
   if (addr.isLoopback) return true;
   final raw = addr.rawAddress;
   if (addr.type == InternetAddressType.IPv4 && raw.length == 4) {
-    return raw[0] == 127;
+    return isMiniAppLoopbackIpv4Bytes(raw);
   }
   if (addr.type == InternetAddressType.IPv6 && raw.length == 16) {
-    final isV4Mapped = raw.sublist(0, 10).every((b) => b == 0) &&
-        raw[10] == 0xff &&
-        raw[11] == 0xff;
-    if (isV4Mapped) {
-      return raw[12] == 127;
-    }
+    return isMiniAppLoopbackIpv6Bytes(raw);
   }
   return false;
 }
 
 /// Returns `true` if [addr] is loopback (`127.0.0.0/8`, `::1`, `0.0.0.0/8`, `::`)
-/// or link-local (`169.254.0.0/16`, `fe80::/10`), including IPv4-mapped IPv6 forms.
+/// or link-local (`169.254.0.0/16`, `fe80::/10`), including IPv4-mapped,
+/// IPv4-compatible, and NAT64 IPv6 forms.
 bool isMiniAppLoopbackOrLinkLocalAddress(InternetAddress addr) {
   if (isMiniAppLinkLocalAddress(addr) || isMiniAppLoopbackAddress(addr)) {
     return true;
   }
-  final raw = addr.rawAddress;
-  if (addr.type == InternetAddressType.IPv4 && raw.length == 4) {
-    return raw[0] == 0;
-  }
-  if (addr.type == InternetAddressType.IPv6 && raw.length == 16) {
-    if (raw.every((b) => b == 0)) return true; // ::
-    final isV4Mapped = raw.sublist(0, 10).every((b) => b == 0) &&
-        raw[10] == 0xff &&
-        raw[11] == 0xff;
-    if (isV4Mapped) {
-      return raw[12] == 0;
-    }
-  }
-  return false;
+  return isMiniAppLoopbackOrLinkLocalIpBytes(addr.rawAddress);
 }
 
-/// Returns `true` if [rawHost] syntactically identifies a link-local address.
+/// Returns `true` if [rawHost] syntactically identifies a link-local or cloud
+/// metadata address (including legacy IPv4, IPv4-mapped/IPv4-compatible/NAT64
+/// IPv6, `metadata.google.internal`, `metadata.goog`, `*.local`, and malformed
+/// IPv6 fail-closed).
 bool isMiniAppLinkLocalHost(String rawHost) {
-  final h = _normalizeHostLiteral(rawHost);
-  if (h.isEmpty) return false;
-  final ip = InternetAddress.tryParse(h);
-  if (ip != null) return isMiniAppLinkLocalAddress(ip);
-  return false;
+  return isMiniAppCloudMetadataOrLinkLocalHost(rawHost);
 }
 
 /// Returns `true` if [rawHost] syntactically identifies a loopback host
-/// (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`, or IPv4-mapped IPv6
-/// loopback such as `::ffff:127.0.0.1` / `::ffff:7f00:1`).
+/// (`localhost`, `*.localhost`, `ip6-localhost`, `ip6-loopback`, `127.0.0.0/8`,
+/// `::1`, legacy IPv4 loopback forms, or IPv4-mapped/IPv4-compatible/NAT64 IPv6
+/// loopback).
 bool isMiniAppLoopbackHost(String rawHost) {
-  final h = _normalizeHostLiteral(rawHost);
-  if (h.isEmpty) return false;
-  if (h == 'localhost' ||
-      (h.endsWith('.localhost') && h.length > '.localhost'.length)) {
-    return true;
-  }
-  final ip = InternetAddress.tryParse(h);
-  if (ip != null) return isMiniAppLoopbackAddress(ip);
-  return false;
+  return isMiniAppLoopbackHostPolicy(rawHost);
 }
 
 /// Returns `true` if [rawHost] syntactically identifies localhost, loopback,
-/// unspecified (`0.0.0.0`/`::`), or link-local (`169.254.0.0/16`/`fe80::/10`).
+/// unspecified (`0.0.0.0`/`::`), link-local (`169.254.0.0/16`/`fe80::/10`/`*.local`),
+/// cloud metadata (`metadata.google.internal`/`metadata.goog`), or malformed IPv6
+/// (fail-closed).
 bool isMiniAppLoopbackOrLinkLocalHost(String rawHost) {
-  if (isMiniAppLoopbackHost(rawHost)) return true;
-  final h = _normalizeHostLiteral(rawHost);
-  if (h.isEmpty) return false;
-  if (h.endsWith('.localhost')) return true;
-  final ip = InternetAddress.tryParse(h);
-  if (ip != null) return isMiniAppLoopbackOrLinkLocalAddress(ip);
-  return false;
+  return isMiniAppRestrictedHost(rawHost, treatEmptyAsRestricted: false);
 }
 
 /// Resolves the proxy policy for mini-app HTTP/WebSocket [uri]:
@@ -598,12 +552,15 @@ Future<void> _validateMiniAppHostWithDnsFailClosed({
   required String targetLabel,
   MiniAppHostResolver? hostResolver,
 }) async {
-  final normHost = _normalizeHostLiteral(targetUri.host);
+  final normHost = normalizeMiniAppHostLiteral(targetUri.host);
   if (normHost.isEmpty) {
     throw StateError('安全策略拦截：$targetLabel目标缺少主机名');
   }
   // IP literals are already checked syntactically; no DNS lookup needed.
-  if (InternetAddress.tryParse(normHost) != null) return;
+  if (tryParseMiniAppIpLiteral(targetUri.host) != null ||
+      InternetAddress.tryParse(normHost) != null) {
+    return;
+  }
 
   final resolver = hostResolver ?? InternetAddress.lookup;
   final List<InternetAddress> resolved;
@@ -641,6 +598,7 @@ void validateMiniAppHttpRedirectTarget({
   }
 
   final initialIsLocal = !treatInitialHostAsExternalForTest &&
+      !isMiniAppMalformedIpv6Host(initialUri.host) &&
       isMiniAppLoopbackOrLinkLocalHost(initialUri.host);
 
   if (isMiniAppLinkLocalHost(targetUri.host)) {

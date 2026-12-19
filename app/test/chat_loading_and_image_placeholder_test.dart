@@ -630,7 +630,8 @@ void main() {
             }
           }
           expect(find.byType(GrassBagActivityIndicator), findsOneWidget);
-          expect(find.byType(CircularProgressIndicator), findsOneWidget);
+          expect(find.byType(GrassBagGlassProgressRing), findsOneWidget);
+          expect(find.byType(CircularProgressIndicator), findsNothing);
         }
 
         await _maybeSaveScreenshot(tester, boundaryKey, '$prefix-image-placeholder-$mode.png');

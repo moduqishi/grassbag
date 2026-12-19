@@ -16991,15 +16991,19 @@ class _MarkdownImageCardState extends ConsumerState<_MarkdownImageCard> {
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         if (pct != null)
-                          SizedBox(
-                            width: 26,
-                            height: 26,
-                            child: CircularProgressIndicator(
-                              value: pct,
-                              strokeWidth: 2.2,
-                              color: t.primary,
-                              backgroundColor: t.sep,
-                            ),
+                          GrassBagGlassProgressRing(
+                            value: pct,
+                            size: 30,
+                            strokeWidth: 2.4,
+                            color: t.primary,
+                            trackColor: t.isDark
+                                ? Colors.white.withValues(alpha: 0.14)
+                                : Colors.black.withValues(alpha: 0.08),
+                            surfaceColor: t.isDark
+                                ? Colors.white.withValues(alpha: 0.055)
+                                : Colors.white.withValues(alpha: 0.50),
+                            rimColor: Colors.white.withValues(alpha: t.isDark ? 0.18 : 0.72),
+                            semanticLabel: '图片加载进度',
                           )
                         else
                           GrassBagActivityIndicator(

@@ -10543,35 +10543,30 @@ class _LightboxPhotoPageState extends State<_LightboxPhotoPage>
                           final pct = total != null && total > 0
                               ? (progress.cumulativeBytesLoaded / total).clamp(0.0, 1.0)
                               : null;
-                          return Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (pct != null)
-                                SizedBox(
-                                  width: 38,
-                                  height: 38,
-                                  child: CircularProgressIndicator(
-                                    value: pct,
-                                    strokeWidth: 2.6,
-                                    color: fg,
-                                    backgroundColor: fg.withValues(alpha: 0.18),
-                                  ),
-                                )
-                              else
-                                GrassBagActivityIndicator(radius: 13, color: fg),
-                              if (pct != null) ...[
-                                const SizedBox(height: 10),
-                                Text(
-                                  '${(pct * 100).round()}%',
-                                  style: TextStyle(
-                                    color: muted,
-                                    fontSize: 12,
-                                    fontFeatures: const [FontFeature.tabularFigures()],
-                                  ),
-                                ),
-                              ],
-                            ],
-                          );
+                          final isLight = widget.isLightSurface;
+                          final accent = GrassBagTokens.of(ctx).primary;
+                          if (pct != null) {
+                            return GrassBagGlassProgressRing(
+                              value: pct,
+                              size: 56,
+                              strokeWidth: 2.8,
+                              color: isLight ? accent : Colors.white.withValues(alpha: 0.94),
+                              trackColor: isLight
+                                  ? Colors.black.withValues(alpha: 0.09)
+                                  : Colors.white.withValues(alpha: 0.16),
+                              surfaceColor: isLight
+                                  ? Colors.white.withValues(alpha: 0.62)
+                                  : Colors.white.withValues(alpha: 0.09),
+                              rimColor: isLight
+                                  ? Colors.white.withValues(alpha: 0.85)
+                                  : Colors.white.withValues(alpha: 0.24),
+                              centerLabel: '${(pct * 100).round()}%',
+                              centerLabelColor: fg,
+                              centerLabelSize: 12.5,
+                              semanticLabel: '大图加载进度',
+                            );
+                          }
+                          return GrassBagActivityIndicator(radius: 13, color: fg);
                         },
                         errorBuilder: (_, __, ___) => _buildErrorCard(fg, muted, allowRetry: true),
                       );
@@ -10980,4 +10975,244 @@ class _RuntimeMirrorSheetBodyState extends ConsumerState<_RuntimeMirrorSheetBody
       ],
     );
   }
+}
+
+/// Determinate iOS 26/27 liquid-glass circular progress ring replacing bare
+/// Material [CircularProgressIndicator] widgets.
+///
+/// Renders a delicate translucent frosted well, a vertical specular outer rim
+/// hairline, a soft translucent track, and a smooth rounded-cap progress arc
+/// with a subtle leading meniscus highlight. Supports an optional centered
+/// `tabularFigures` percentage label for larger previews such as the lightbox.
+class GrassBagGlassProgressRing extends StatelessWidget {
+  const GrassBagGlassProgressRing({
+    super.key,
+    required this.value,
+    this.size = 30.0,
+    this.strokeWidth = 2.4,
+    this.color,
+    this.trackColor,
+    this.rimColor,
+    this.surfaceColor,
+    this.centerLabel,
+    this.centerLabelColor,
+    this.centerLabelSize = 11.5,
+    this.semanticLabel,
+  });
+
+  final double value;
+  final double size;
+  final double strokeWidth;
+  final Color? color;
+  final Color? trackColor;
+  final Color? rimColor;
+  final Color? surfaceColor;
+  final String? centerLabel;
+  final Color? centerLabelColor;
+  final double centerLabelSize;
+  final String? semanticLabel;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final isDark = t.isDark;
+    final clamped = value.isFinite ? value.clamp(0.0, 1.0) : 0.0;
+    final reduceMotion = GrassBagMotion.reduceMotion(context);
+
+    final arcColor = color ?? t.primary;
+    final resolvedTrack = trackColor ??
+        (isDark
+            ? Colors.white.withValues(alpha: 0.14)
+            : Colors.black.withValues(alpha: 0.08));
+    final resolvedRim = rimColor ??
+        Colors.white.withValues(alpha: isDark ? 0.20 : 0.72);
+    final resolvedSurface = surfaceColor ??
+        (isDark
+            ? Colors.white.withValues(alpha: 0.06)
+            : Colors.white.withValues(alpha: 0.50));
+    final resolvedLabelColor = centerLabelColor ?? t.text;
+    final label = centerLabel;
+    final pctText = '${(clamped * 100).round()}%';
+
+    final visual = RepaintBoundary(
+      child: SizedBox(
+        width: size,
+        height: size,
+        child: TweenAnimationBuilder<double>(
+          tween: Tween<double>(end: clamped),
+          duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 140),
+          curve: Curves.easeOutCubic,
+          builder: (_, animatedValue, child) {
+            return CustomPaint(
+              painter: _GrassBagGlassProgressRingPainter(
+                value: animatedValue,
+                strokeWidth: strokeWidth,
+                arcColor: arcColor,
+                trackColor: resolvedTrack,
+                rimColor: resolvedRim,
+                surfaceColor: resolvedSurface,
+                isDark: isDark,
+              ),
+              child: child,
+            );
+          },
+          child: label == null
+              ? null
+              : ExcludeSemantics(
+                  child: Center(
+                    child: Padding(
+                      padding: EdgeInsets.all(strokeWidth + 4),
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          label,
+                          maxLines: 1,
+                          style: TextStyle(
+                            color: resolvedLabelColor,
+                            fontSize: centerLabelSize,
+                            fontWeight: FontWeight.w600,
+                            height: 1.0,
+                            letterSpacing: -0.2,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+        ),
+      ),
+    );
+
+    if (semanticLabel == null || semanticLabel!.isEmpty) {
+      return visual;
+    }
+    return Semantics(
+      label: semanticLabel,
+      value: pctText,
+      child: visual,
+    );
+  }
+}
+
+class _GrassBagGlassProgressRingPainter extends CustomPainter {
+  const _GrassBagGlassProgressRingPainter({
+    required this.value,
+    required this.strokeWidth,
+    required this.arcColor,
+    required this.trackColor,
+    required this.rimColor,
+    required this.surfaceColor,
+    required this.isDark,
+  });
+
+  final double value;
+  final double strokeWidth;
+  final Color arcColor;
+  final Color trackColor;
+  final Color rimColor;
+  final Color surfaceColor;
+  final bool isDark;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2, size.height / 2);
+    final outerR = math.min(size.width, size.height) / 2;
+    if (outerR <= 1.0) return;
+
+    final ringR = math.max(1.0, outerR - strokeWidth / 2 - 1.0);
+    final discR = ringR + strokeWidth / 2;
+    final rect = Rect.fromCircle(center: center, radius: ringR);
+
+    // 1. Subtle translucent frosted well behind the ring.
+    if (surfaceColor.a > 0) {
+      final wellPaint = Paint()
+        ..color = surfaceColor
+        ..style = PaintingStyle.fill;
+      canvas.drawCircle(center, discR, wellPaint);
+    }
+
+    // 2. Delicate vertical specular crystal bezel hairline (no diagonal slash).
+    if (rimColor.a > 0) {
+      final rimR = discR + 0.35;
+      final rimRect = Rect.fromCircle(center: center, radius: rimR);
+      final rimPaint = Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 0.65
+        ..shader = LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [
+            rimColor,
+            rimColor.withValues(alpha: rimColor.a * 0.22),
+          ],
+        ).createShader(rimRect);
+      canvas.drawCircle(center, rimR, rimPaint);
+    }
+
+    // 3. Soft translucent ring track.
+    final trackPaint = Paint()
+      ..color = trackColor
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = strokeWidth;
+    canvas.drawCircle(center, ringR, trackPaint);
+
+    // 4. Rounded-cap determinate progress arc with quiet luminous meniscus.
+    final clamped = value.clamp(0.0, 1.0);
+    if (clamped <= 0.001) return;
+
+    final sweep = math.min(2 * math.pi, 2 * math.pi * clamped);
+
+    final haloPaint = Paint()
+      ..color = arcColor.withValues(alpha: arcColor.a * 0.16)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = strokeWidth + 1.6
+      ..strokeCap = StrokeCap.round;
+
+    if (clamped >= 0.999) {
+      canvas.drawCircle(center, ringR, haloPaint);
+      final fullPaint = Paint()
+        ..color = arcColor
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = strokeWidth;
+      canvas.drawCircle(center, ringR, fullPaint);
+      return;
+    }
+
+    const startAngle = -math.pi / 2;
+    canvas.drawArc(rect, startAngle, sweep, false, haloPaint);
+
+    final arcPaint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = strokeWidth
+      ..strokeCap = StrokeCap.round;
+    if (sweep > 0.08) {
+      final tailColor = arcColor.withValues(alpha: arcColor.a * 0.84);
+      final tipColor = Color.lerp(
+        arcColor,
+        Colors.white,
+        isDark ? 0.16 : 0.08,
+      )!;
+      arcPaint.shader = SweepGradient(
+        startAngle: 0.0,
+        endAngle: sweep,
+        colors: [tailColor, arcColor, tipColor],
+        stops: const [0.0, 0.70, 1.0],
+        transform: const GradientRotation(startAngle),
+      ).createShader(rect);
+    } else {
+      arcPaint.color = arcColor;
+    }
+    canvas.drawArc(rect, startAngle, sweep, false, arcPaint);
+  }
+
+  @override
+  bool shouldRepaint(covariant _GrassBagGlassProgressRingPainter old) =>
+      old.value != value ||
+      old.strokeWidth != strokeWidth ||
+      old.arcColor != arcColor ||
+      old.trackColor != trackColor ||
+      old.rimColor != rimColor ||
+      old.surfaceColor != surfaceColor ||
+      old.isDark != isDark;
 }

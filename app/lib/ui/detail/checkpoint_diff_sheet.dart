@@ -953,7 +953,7 @@ class _CheckpointDiffSheetState extends ConsumerState<CheckpointDiffSheet> {
       return DecoratedBox(
         key: const ValueKey('checkpoint-diff-sheet-surface'),
         decoration: ShapeDecoration(
-          color: t.isDark ? const Color(0xFF13161C) : t.cardSolid,
+          color: t.cardSolid,
           shape: RoundedSuperellipseBorder(
             borderRadius: BorderRadius.circular(sheetRadius),
             side: BorderSide(
@@ -961,6 +961,13 @@ class _CheckpointDiffSheetState extends ConsumerState<CheckpointDiffSheet> {
               width: highContrast ? 1.0 : 0.5,
             ),
           ),
+          shadows: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: t.isDark ? 0.16 : 0.06),
+              blurRadius: 18,
+              offset: const Offset(0, 6),
+            ),
+          ],
         ),
         child: ClipRSuperellipse(
           borderRadius: BorderRadius.circular(sheetRadius),
@@ -969,30 +976,13 @@ class _CheckpointDiffSheetState extends ConsumerState<CheckpointDiffSheet> {
       );
     }
 
-    return DecoratedBox(
-      decoration: ShapeDecoration(
-        shape: RoundedSuperellipseBorder(
-          borderRadius: BorderRadius.circular(sheetRadius),
-        ),
-        shadows: [
-          BoxShadow(
-            color: t.isDark
-                ? const Color(0x4A030508)
-                : const Color(0x1A0E2238),
-            blurRadius: 32,
-            spreadRadius: -4,
-            offset: const Offset(0, 12),
-          ),
-        ],
-      ),
-      child: GrassBagGlass(
-        key: const ValueKey('checkpoint-diff-sheet-surface'),
-        tier: effectiveTier,
-        useSheetSettings: true,
-        borderRadius: sheetRadius,
-        tintColor: sheetTint,
-        child: innerContent,
-      ),
+    return GrassBagGlass(
+      key: const ValueKey('checkpoint-diff-sheet-surface'),
+      tier: effectiveTier,
+      useSheetSettings: true,
+      borderRadius: sheetRadius,
+      tintColor: sheetTint,
+      child: innerContent,
     );
   }
 

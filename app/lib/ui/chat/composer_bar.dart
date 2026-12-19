@@ -9921,9 +9921,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                   },
                                 ),
                               ),
-                              const SizedBox(width: 6),
+                              SizedBox(width: math.max(0.0, 6.0 - inset)),
 
-                              // Isolated RepaintBoundary Context Ring (smooth horizontal slot morph!)
+                              // Isolated RepaintBoundary Context Usage orb (pure 36×36 circle matching '+' & Action orb)
                               _AnimatedToolbarSlot(
                                 visible: showInlineRing,
                                 child: _ComposerContextRingButton(
@@ -10344,31 +10344,65 @@ class _ContextRingPainter extends CustomPainter {
     required this.percent,
     required this.trackColor,
     required this.arcColor,
+    this.emptyOriginColor,
+    this.strokeWidth = 1.9,
   });
 
   final double percent;
   final Color trackColor;
   final Color arcColor;
+  final Color? emptyOriginColor;
+  final double strokeWidth;
 
   @override
   void paint(Canvas canvas, Size size) {
     final center = Offset(size.width / 2, size.height / 2);
-    final radius = size.width / 2 - 1.6;
+    final radius = math.max(0.0, (size.shortestSide - strokeWidth) / 2);
+    final clamped = percent.clamp(0.0, 1.0);
+
+    // 0% ready state: crisp 12-segment watch-dial micro-ring with a gentle
+    // 12-o'clock origin mark (zero chart_pie clutter, never looks stuck loading).
+    if (clamped <= 0.001) {
+      const segments = 12;
+      const step = 2 * math.pi / segments;
+      const sweep = step * 0.44;
+      final rect = Rect.fromCircle(center: center, radius: radius);
+      final originPaint = Paint()
+        ..color = emptyOriginColor ?? trackColor
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = strokeWidth
+        ..strokeCap = StrokeCap.round;
+      final tickPaint = Paint()
+        ..color = trackColor
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = strokeWidth
+        ..strokeCap = StrokeCap.round;
+      for (var i = 0; i < segments; i++) {
+        final start = -math.pi / 2 + i * step - sweep / 2;
+        canvas.drawArc(rect, start, sweep, false, i == 0 ? originPaint : tickPaint);
+      }
+      return;
+    }
+
     final trackPaint = Paint()
       ..color = trackColor
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 2.1;
+      ..strokeWidth = strokeWidth;
     canvas.drawCircle(center, radius, trackPaint);
 
     final arcPaint = Paint()
       ..color = arcColor
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 2.1
+      ..strokeWidth = strokeWidth
       ..strokeCap = StrokeCap.round;
+    if (clamped >= 0.999) {
+      canvas.drawCircle(center, radius, arcPaint);
+      return;
+    }
     canvas.drawArc(
       Rect.fromCircle(center: center, radius: radius),
       -math.pi / 2,
-      2 * math.pi * percent.clamp(0.03, 1.0),
+      2 * math.pi * clamped.clamp(0.025, 1.0),
       false,
       arcPaint,
     );
@@ -10376,7 +10410,11 @@ class _ContextRingPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _ContextRingPainter old) =>
-      old.percent != percent || old.arcColor != arcColor || old.trackColor != trackColor;
+      old.percent != percent ||
+      old.arcColor != arcColor ||
+      old.trackColor != trackColor ||
+      old.emptyOriginColor != emptyOriginColor ||
+      old.strokeWidth != strokeWidth;
 }
 
 class _PlusQuickAction extends StatelessWidget {
@@ -12673,12 +12711,16 @@ class _CordisRunTakeoverCardState extends State<_CordisRunTakeoverCard> {
   }
 }
 
-/// Isolated context-pressure ring button so `contextPct` ticks during streaming
-/// repaint ONLY this 19×19 ring inside a `RepaintBoundary` and NEVER rebuild `ChatComposerDock`!
+/// Isolated context-pressure circular orb (`36×36`, matching the adjacent '+' and
+/// Action orbs) so `contextPct` ticks during streaming repaint ONLY this 18×18
+/// Activity Ring inside a `RepaintBoundary` and NEVER rebuild `ChatComposerDock`.
 class _ComposerContextRingButton extends ConsumerWidget {
   const _ComposerContextRingButton({this.onBeforeOpen});
 
   final VoidCallback? onBeforeOpen;
+
+  static const int _kWarnPct = 70;
+  static const int _kCriticalPct = 90;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -12687,6 +12729,8 @@ class _ComposerContextRingButton extends ConsumerWidget {
         (s) => (
           isEmptyChat: s.isEmptyChat,
           contextPct: s.contextPct,
+          contextUsedK: s.contextUsedK,
+          contextMaxK: s.contextMaxK,
           hasAnyData: s.sessionTelemetry.hasAnyData,
           isCompactingContext: s.isCompactingContext,
           glassTier: s.glassTier,
@@ -12697,38 +12741,56 @@ class _ComposerContextRingButton extends ConsumerWidget {
         (!slice.isCompactingContext && slice.contextPct <= 0 && !slice.hasAnyData)) {
       return const SizedBox.shrink();
     }
+
     final t = GrassBagTokens.of(context);
     final ctrl = ref.read(appProvider.notifier);
-    final pctInt = slice.contextPct;
-    Widget buildRingVisual() {
-      return GrassBagFresnelGlassSurface(
-        isPill: true,
-        innerWell: true,
-        interactive: true,
+    final pctInt = slice.contextPct.clamp(0, 100);
+    final isCompacting = slice.isCompactingContext;
+    final isCritical = !isCompacting && pctInt >= _kCriticalPct;
+    final isWarn = !isCompacting && !isCritical && pctInt >= _kWarnPct;
+    final isEmptyUsage = !isCompacting && pctInt <= 0;
+
+    final Color semanticAccent = isCompacting
+        ? t.primary
+        : isCritical
+            ? t.err
+            : isWarn
+                ? t.warn
+                : t.primary;
+    final Color trackColor = isCritical
+        ? t.err.withValues(alpha: t.isDark ? 0.30 : 0.24)
+        : isWarn
+            ? t.warn.withValues(alpha: t.isDark ? 0.28 : 0.22)
+            : isEmptyUsage
+                ? t.text2.withValues(alpha: t.isDark ? 0.38 : 0.30)
+                : t.text2.withValues(alpha: t.isDark ? 0.22 : 0.18);
+    final Color emptyOriginColor = t.text2.withValues(alpha: t.isDark ? 0.88 : 0.80);
+    final Color? orbTint = isCompacting
+        ? t.primary
+        : isCritical
+            ? t.err
+            : isWarn
+                ? t.warn
+                : null;
+
+    final usageDetail = slice.contextMaxK > 0
+        ? '（${slice.contextUsedK.round()}K / ${slice.contextMaxK}K）'
+        : '';
+    final semanticLabel = isCompacting ? '正在精简上下文' : '上下文占用 $pctInt%$usageDetail';
+    final tooltipMessage = isCompacting
+        ? '正在精简上下文…'
+        : '上下文占用 $pctInt%$usageDetail · 点击查看 · 长按精简与分支';
+
+    Widget buildOrbVisual() {
+      return _ComposerFlatGlassPill(
+        isCircle: true,
+        width: 36,
         height: 36,
-        padding: EdgeInsets.symmetric(horizontal: pctInt >= 65 ? 9 : 8.5),
-        tintColor: slice.isCompactingContext
-            ? t.primarySoft
-            : (pctInt >= 85
-                ? t.errSoft
-                : (pctInt >= 65 ? t.warnSoft : null)),
-        child: AnimatedSize(
-          duration: GrassBagMotion.duration(context, const Duration(milliseconds: 180)),
-          curve: Curves.easeOutCubic,
-          alignment: Alignment.centerLeft,
-          child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (slice.isCompactingContext)
-              GrassBagActivityIndicator(radius: 7, color: t.primary)
-            else if (pctInt <= 0)
-              Icon(
-                CupertinoIcons.chart_pie,
-                size: 15,
-                color: t.primary.withValues(alpha: 0.85),
-              )
-            else
-              RepaintBoundary(
+        alignment: Alignment.center,
+        accentTint: orbTint,
+        child: isCompacting
+            ? GrassBagActivityIndicator(radius: 7, color: t.primary)
+            : RepaintBoundary(
                 child: TweenAnimationBuilder<double>(
                   tween: Tween<double>(end: pctInt / 100.0),
                   duration: GrassBagMotion.duration(
@@ -12737,95 +12799,77 @@ class _ComposerContextRingButton extends ConsumerWidget {
                   ),
                   curve: Curves.easeOutCubic,
                   builder: (context, pct, _) => SizedBox(
-                    width: 19,
-                    height: 19,
+                    width: 18,
+                    height: 18,
                     child: CustomPaint(
                       painter: _ContextRingPainter(
                         percent: pct,
-                        trackColor: t.text3.withValues(alpha: 0.24),
-                        arcColor: pctInt >= 85
-                            ? t.err
-                            : pctInt >= 65
-                                ? t.warn
-                                : t.primary,
+                        trackColor: trackColor,
+                        arcColor: semanticAccent,
+                        emptyOriginColor: emptyOriginColor,
+                        strokeWidth: 1.9,
                       ),
                     ),
                   ),
                 ),
               ),
-            if (pctInt >= 65) ...[
-              const SizedBox(width: 4),
-              Text(
-                '$pctInt%',
-                style: TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w700,
-                  fontFeatures: const [FontFeature.tabularFigures()],
-                  color: pctInt >= 85 ? t.err : t.warn,
-                ),
-              ),
-            ],
-          ],
-        ),
-        ),
       );
     }
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Tooltip(
-          message: slice.isCompactingContext
-              ? '正在精简上下文…'
-              : '上下文占用 $pctInt% · 点击查看 · 长按精简与分支',
-          child: GrassBagGlassLongPressTrigger(
-            key: const ValueKey('composer-context-ring-trigger'),
-            tier: slice.glassTier,
-            anticipationBorderRadius: 18.0,
-            onWillOpen: onBeforeOpen,
-            liftedBuilder: (_) => buildRingVisual(),
-            menuBuilder: (_) => GrassBagLongPressMenuSpec(
-              headerTitle: '上下文占用 $pctInt%',
-              headerSubtitle: slice.isCompactingContext ? '正在精简上下文…' : null,
-              preferAbove: true,
-              menuWidth: 232.0,
-              items: [
-                GrassBagContextMenuItem(
-                  label: '立即精简上下文',
-                  icon: CupertinoIcons.arrow_down_right_arrow_up_left,
-                  enabled: !slice.isCompactingContext,
-                  accentColor: pctInt >= 85 ? t.err : (pctInt >= 65 ? t.warn : t.primary),
-                  onTap: () => unawaited(ctrl.compactContext()),
-                ),
-                GrassBagContextMenuItem(
-                  label: '创建分支对话 (Fork)',
-                  icon: CupertinoIcons.arrow_branch,
-                  onTap: () => unawaited(ctrl.forkActiveSession()),
-                ),
-                GrassBagContextMenuItem(
-                  label: '查看 Token 明细',
-                  icon: CupertinoIcons.chart_pie,
-                  dividerBefore: true,
-                  onTap: () => showContextSheet(context, ref),
-                ),
-              ],
-            ),
-            child: GrassBagSpringTap(
-              key: const ValueKey('composer-context-ring-btn'),
-              minHitWidth: _composerHitSize,
-              minHitHeight: _composerHitSize,
-              onTap: () {
-                onBeforeOpen?.call();
-                showContextSheet(context, ref);
-              },
-              pressedScale: 0.88,
-              enablePointerGlow: false,
-              haptic: true,
-              child: buildRingVisual(),
-            ),
+
+    return Semantics(
+      button: true,
+      label: semanticLabel,
+      hint: isCompacting ? null : '点击查看详情，长按精简上下文或创建分支',
+      child: Tooltip(
+        message: tooltipMessage,
+        excludeFromSemantics: true,
+        child: GrassBagGlassLongPressTrigger(
+          key: const ValueKey('composer-context-ring-trigger'),
+          tier: slice.glassTier,
+          isCircle: true,
+          onWillOpen: onBeforeOpen,
+          liftedBuilder: (_) => buildOrbVisual(),
+          menuBuilder: (_) => GrassBagLongPressMenuSpec(
+            headerTitle: '上下文占用 $pctInt%',
+            headerSubtitle: isCompacting ? '正在精简上下文…' : null,
+            preferAbove: true,
+            menuWidth: 232.0,
+            items: [
+              GrassBagContextMenuItem(
+                label: '立即精简上下文',
+                icon: CupertinoIcons.arrow_down_right_arrow_up_left,
+                enabled: !isCompacting,
+                accentColor: semanticAccent,
+                onTap: () => unawaited(ctrl.compactContext()),
+              ),
+              GrassBagContextMenuItem(
+                label: '创建分支对话 (Fork)',
+                icon: CupertinoIcons.arrow_branch,
+                onTap: () => unawaited(ctrl.forkActiveSession()),
+              ),
+              GrassBagContextMenuItem(
+                label: '查看 Token 明细',
+                icon: CupertinoIcons.chart_pie,
+                dividerBefore: true,
+                onTap: () => showContextSheet(context, ref),
+              ),
+            ],
+          ),
+          child: GrassBagSpringTap(
+            key: const ValueKey('composer-context-ring-btn'),
+            minHitWidth: _composerHitSize,
+            minHitHeight: _composerHitSize,
+            onTap: () {
+              onBeforeOpen?.call();
+              showContextSheet(context, ref);
+            },
+            pressedScale: 0.88,
+            enablePointerGlow: false,
+            haptic: true,
+            child: buildOrbVisual(),
           ),
         ),
-        const SizedBox(width: 5),
-      ],
+      ),
     );
   }
 }

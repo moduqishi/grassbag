@@ -21,8 +21,7 @@ Map<String, List<SchemaDynamicOption>> buildDynamicSchemaOptions(GrassBagAppStat
         SchemaDynamicOption(value: o.value, label: o.label, description: o.description),
     ];
   }
-  final permKey =
-      settingsPort.dynamicOptionKey(SettingsDomain.permissions, 'defaultPreset');
+  final permKey = settingsPort.defaultPermissionPresetOptionKey;
   if (!out.containsKey(permKey) && state.effectivePermissionTiers.isNotEmpty) {
     out[permKey] = [
       for (final p in state.effectivePermissionTiers)
@@ -30,8 +29,7 @@ Map<String, List<SchemaDynamicOption>> buildDynamicSchemaOptions(GrassBagAppStat
           SchemaDynamicOption(value: p.id, label: p.name, description: p.desc),
     ];
   }
-  final presetKey = settingsPort.dynamicOptionKey(
-      SettingsDomain.presetRegistry, 'selectedDefault');
+  final presetKey = settingsPort.defaultPresetOptionKey;
   if (!out.containsKey(presetKey) && state.presets.isNotEmpty) {
     out[presetKey] = [
       for (final p in state.presets)

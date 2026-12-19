@@ -118,7 +118,8 @@ class DshGeneralSettingsView extends ConsumerWidget {
     final sessionLogNs = nsMap[sessionLogNsKey];
     final presetRegistryNs =
         nsMap[settingsPort.namespaceFor(SettingsDomain.presetRegistry)];
-    final sessionLogEnabled = sessionLogNs?.value['enabled'] == true;
+    final sessionLogEnabled =
+        settingsPort.readSessionTelemetryEnabled(sessionLogNs?.value);
     final permTiers = state.effectivePermissionTiers.where((o) => o.id != 'auto').toList(growable: false);
     final defaultPermId = _effectiveDefaultPermissionId(state, nsMap);
 
@@ -370,7 +371,10 @@ class DshGeneralSettingsView extends ConsumerWidget {
                   tier: state.glassTier,
                   activeColor: t.ok,
                   onChanged: sessionLogNs.writable && state.isDshConnected
-                      ? (v) => ctrl.patchDshNamespace(sessionLogNsKey, {'enabled': v})
+                      ? (v) => ctrl.patchDshNamespace(
+                            sessionLogNsKey,
+                            settingsPort.buildSessionTelemetryTogglePatch(v),
+                          )
                       : null,
                 ),
               ),

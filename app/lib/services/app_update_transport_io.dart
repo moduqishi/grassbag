@@ -21,13 +21,206 @@ bool isAppUpdateGitHubHost(Uri uri) {
   return host == 'github.com' || host.endsWith('.github.com');
 }
 
+String _normalizeHostForPolicy(String rawHost) {
+  var host = rawHost.trim().toLowerCase();
+  if (host.startsWith('[') && host.endsWith(']') && host.length >= 2) {
+    host = host.substring(1, host.length - 1);
+  }
+  while (host.endsWith('.')) {
+    host = host.substring(0, host.length - 1);
+  }
+  return host;
+}
+
+Uint8List? _tryParseLegacyIpv4(String host) {
+  if (host.isEmpty) return null;
+  final parts = host.split('.');
+  if (parts.isEmpty || parts.length > 4) return null;
+  final values = <int>[];
+  for (final part in parts) {
+    if (part.isEmpty) return null;
+    int? parsed;
+    if (part.startsWith('0x')) {
+      if (part.length <= 2) return null;
+      final hex = part.substring(2);
+      if (!RegExp(r'^[0-9a-f]+$').hasMatch(hex)) return null;
+      parsed = int.tryParse(hex, radix: 16);
+    } else if (part.length > 1 && part.startsWith('0')) {
+      if (!RegExp(r'^[0-7]+$').hasMatch(part)) return null;
+      parsed = int.tryParse(part, radix: 8);
+    } else {
+      if (!RegExp(r'^[0-9]+$').hasMatch(part)) return null;
+      parsed = int.tryParse(part, radix: 10);
+    }
+    if (parsed == null || parsed < 0) return null;
+    values.add(parsed);
+  }
+  for (var i = 0; i < values.length - 1; i++) {
+    if (values[i] > 255) return null;
+  }
+  final maxLast = 1 << (8 * (5 - values.length));
+  if (values.last >= maxLast) return null;
+  var ipv4 = values.last;
+  for (var i = 0; i < values.length - 1; i++) {
+    ipv4 += values[i] << (8 * (3 - i));
+  }
+  return Uint8List.fromList([
+    (ipv4 >> 24) & 0xff,
+    (ipv4 >> 16) & 0xff,
+    (ipv4 >> 8) & 0xff,
+    ipv4 & 0xff,
+  ]);
+}
+
+Uint8List? _extractEmbeddedIpv4FromIpv6(Uint8List raw) {
+  if (raw.length != 16) return null;
+  var prefixZero = true;
+  for (var i = 0; i < 10; i++) {
+    if (raw[i] != 0) {
+      prefixZero = false;
+      break;
+    }
+  }
+  if (!prefixZero) return null;
+  // IPv4-mapped IPv6 (::ffff:a.b.c.d)
+  if (raw[10] == 0xff && raw[11] == 0xff) {
+    return Uint8List.sublistView(raw, 12, 16);
+  }
+  // IPv4-compatible IPv6 (::a.b.c.d), excluding :: and ::1
+  if (raw[10] == 0 &&
+      raw[11] == 0 &&
+      (raw[12] != 0 || raw[13] != 0 || raw[14] != 0 || raw[15] > 1)) {
+    return Uint8List.sublistView(raw, 12, 16);
+  }
+  return null;
+}
+
+({bool isIpv6, Uint8List bytes})? _parseIpLiteral(String normalizedHost) {
+  if (normalizedHost.isEmpty) return null;
+  final zoneIdx = normalizedHost.indexOf('%');
+  final stripped = zoneIdx >= 0 ? normalizedHost.substring(0, zoneIdx) : normalizedHost;
+  // Parse legacy/octal/hex/short IPv4 forms before InternetAddress.tryParse,
+  // because Dart's InternetAddress.tryParse interprets leading-zero octets
+  // (e.g. 0177.0.0.1) as decimal rather than octal.
+  final legacyV4 = _tryParseLegacyIpv4(stripped);
+  if (legacyV4 != null) {
+    return (isIpv6: false, bytes: legacyV4);
+  }
+  final parsed = InternetAddress.tryParse(stripped);
+  if (parsed != null) {
+    return (isIpv6: parsed.type == InternetAddressType.IPv6, bytes: parsed.rawAddress);
+  }
+  return null;
+}
+
+bool _isLinkLocalOrMetadataHost(String rawHost) {
+  final host = _normalizeHostForPolicy(rawHost);
+  if (host == 'metadata.google.internal' || host == 'metadata.goog') {
+    return true;
+  }
+  final ip = _parseIpLiteral(host);
+  if (ip == null) return false;
+  if (!ip.isIpv6) {
+    return ip.bytes[0] == 169 && ip.bytes[1] == 254;
+  }
+  // fe80::/10
+  if (ip.bytes[0] == 0xfe && (ip.bytes[1] & 0xc0) == 0x80) {
+    return true;
+  }
+  final embeddedV4 = _extractEmbeddedIpv4FromIpv6(ip.bytes);
+  if (embeddedV4 != null) {
+    return embeddedV4[0] == 169 && embeddedV4[1] == 254;
+  }
+  return false;
+}
+
+bool _isLoopbackHost(String rawHost) {
+  final host = _normalizeHostForPolicy(rawHost);
+  if (host == 'localhost' || host.endsWith('.localhost')) {
+    return true;
+  }
+  final ip = _parseIpLiteral(host);
+  if (ip == null) return false;
+  if (!ip.isIpv6) {
+    return ip.bytes[0] == 127;
+  }
+  // ::1
+  var first15Zero = true;
+  for (var i = 0; i < 15; i++) {
+    if (ip.bytes[i] != 0) {
+      first15Zero = false;
+      break;
+    }
+  }
+  if (first15Zero && ip.bytes[15] == 1) {
+    return true;
+  }
+  final embeddedV4 = _extractEmbeddedIpv4FromIpv6(ip.bytes);
+  if (embeddedV4 != null) {
+    return embeddedV4[0] == 127;
+  }
+  return false;
+}
+
+bool _isUnspecifiedHost(String rawHost) {
+  final host = _normalizeHostForPolicy(rawHost);
+  final ip = _parseIpLiteral(host);
+  if (ip == null) return false;
+  if (!ip.isIpv6) {
+    return ip.bytes[0] == 0;
+  }
+  var allZero = true;
+  for (var i = 0; i < 16; i++) {
+    if (ip.bytes[i] != 0) {
+      allZero = false;
+      break;
+    }
+  }
+  if (allZero) return true;
+  final embeddedV4 = _extractEmbeddedIpv4FromIpv6(ip.bytes);
+  if (embeddedV4 != null) {
+    return embeddedV4[0] == 0;
+  }
+  return false;
+}
+
+String _formatAppUpdateByteLimit(int maxBytes) {
+  const oneMiB = 1024 * 1024;
+  const oneKiB = 1024;
+  if (maxBytes >= oneMiB) {
+    if (maxBytes % oneMiB == 0) {
+      return '${maxBytes ~/ oneMiB} MB';
+    }
+    return '${(maxBytes / oneMiB).toStringAsFixed(1)} MB';
+  }
+  if (maxBytes >= oneKiB) {
+    if (maxBytes % oneKiB == 0) {
+      return '${maxBytes ~/ oneKiB} KB';
+    }
+    return '${(maxBytes / oneKiB).toStringAsFixed(1)} KB';
+  }
+  return '$maxBytes B';
+}
+
 /// Resolves an HTTP redirect `Location` relative to [currentUri] and blocks
-/// non-HTTP(S) schemes, insecure protocol downgrades (`https` -> non-`https`),
-/// and targets missing a hostname.
+/// control-character injection, backslash authority confusion, credentialed
+/// targets, non-HTTP(S) schemes, insecure protocol downgrades (`https` ->
+/// non-`https`), missing hostnames, link-local/cloud metadata endpoints, and
+/// public-to-loopback/unspecified SSRF redirects.
 Uri resolveSafeAppUpdateRedirectUri(Uri currentUri, String rawLocation) {
+  for (var i = 0; i < rawLocation.length; i++) {
+    final code = rawLocation.codeUnitAt(i);
+    if (code <= 0x1F || code == 0x7F) {
+      throw HttpException('更新请求重定向目标包含非法控制字符', uri: currentUri);
+    }
+  }
   final loc = rawLocation.trim();
   if (loc.isEmpty) {
     throw HttpException('更新请求重定向缺少 Location 响应头', uri: currentUri);
+  }
+  final beforeQueryOrFragment = loc.split(RegExp(r'[?#]')).first;
+  if (beforeQueryOrFragment.contains(r'\')) {
+    throw HttpException('更新请求重定向目标包含非法反斜杠', uri: currentUri);
   }
   final Uri nextUri;
   try {
@@ -43,8 +236,18 @@ Uri resolveSafeAppUpdateRedirectUri(Uri currentUri, String rawLocation) {
   if (currentScheme == 'https' && nextScheme != 'https') {
     throw HttpException('拒绝不安全的 HTTPS 降级重定向', uri: nextUri);
   }
+  if (nextUri.userInfo.isNotEmpty) {
+    throw HttpException('拒绝含用户凭据的重定向目标', uri: currentUri);
+  }
   if (nextUri.host.isEmpty) {
     throw HttpException('更新请求重定向目标缺少主机名', uri: nextUri);
+  }
+  if (_isLinkLocalOrMetadataHost(nextUri.host)) {
+    throw HttpException('拒绝重定向到链路本地或云元数据地址', uri: nextUri);
+  }
+  if (!_isLoopbackHost(currentUri.host) &&
+      (_isLoopbackHost(nextUri.host) || _isUnspecifiedHost(nextUri.host))) {
+    throw HttpException('拒绝从公网地址重定向到本机回环或未指定地址', uri: nextUri);
   }
   return nextUri;
 }
@@ -83,7 +286,7 @@ Future<AppUpdateHttpResponse> fetchAppUpdateJson(
       final candidateResp = await req.close().timeout(remainingBudget());
       final sc = candidateResp.statusCode;
       if (sc == 301 || sc == 302 || sc == 303 || sc == 307 || sc == 308) {
-        final loc = candidateResp.headers.value(HttpHeaders.locationHeader)?.trim() ?? '';
+        final loc = candidateResp.headers.value(HttpHeaders.locationHeader) ?? '';
         unawaited(candidateResp.drain<void>().catchError((_) {}));
         if (hop == kAppUpdateMaxRedirects) {
           throw HttpException(
@@ -111,7 +314,7 @@ Future<AppUpdateHttpResponse> fetchAppUpdateJson(
           if (!done.isCompleted) {
             done.completeError(
               HttpException(
-                '更新元数据响应体超过 ${(maxBytes / (1024 * 1024)).toStringAsFixed(0)} MB 安全上限',
+                '更新元数据响应体超过 ${_formatAppUpdateByteLimit(maxBytes)} 安全上限',
                 uri: currentUri,
               ),
             );
@@ -169,7 +372,10 @@ Future<AppUpdateMirrorProbeResult> probeAppUpdateMirror(
     final deadline = DateTime.now().add(timeout);
     Duration remainingBudget() {
       final rem = deadline.difference(DateTime.now());
-      return rem > const Duration(milliseconds: 150) ? rem : const Duration(milliseconds: 150);
+      if (rem <= Duration.zero) {
+        throw TimeoutException('Mirror probe timed out', timeout);
+      }
+      return rem;
     }
 
     var currentUri = uri;
@@ -190,7 +396,7 @@ Future<AppUpdateMirrorProbeResult> probeAppUpdateMirror(
       final candidateResp = await req.close().timeout(remainingBudget());
       final sc = candidateResp.statusCode;
       if (sc == 301 || sc == 302 || sc == 303 || sc == 307 || sc == 308) {
-        final loc = candidateResp.headers.value(HttpHeaders.locationHeader)?.trim() ?? '';
+        final loc = candidateResp.headers.value(HttpHeaders.locationHeader) ?? '';
         unawaited(candidateResp.drain<void>().catchError((_) {}));
         if (hop == kAppUpdateMaxRedirects) {
           return AppUpdateMirrorProbeResult(
@@ -244,6 +450,10 @@ Future<AppUpdateMirrorProbeResult> probeAppUpdateMirror(
       );
     }
 
+    final remaining = remainingBudget();
+    final maxStreamWait = maxStreamDuration + const Duration(milliseconds: 400);
+    final streamWaitBudget = remaining < maxStreamWait ? remaining : maxStreamWait;
+
     final latencyMs = sw.elapsedMilliseconds;
     final transferSw = Stopwatch();
     final magic = <int>[];
@@ -288,9 +498,6 @@ Future<AppUpdateMirrorProbeResult> probeAppUpdateMirror(
       cancelOnError: true,
     );
 
-    final streamWaitBudget = remainingBudget() > maxStreamDuration + const Duration(milliseconds: 400)
-        ? remainingBudget()
-        : maxStreamDuration + const Duration(milliseconds: 400);
     await done.future.timeout(
       streamWaitBudget,
       onTimeout: () {
@@ -412,7 +619,7 @@ Future<String> downloadAppUpdateApk(
       }
       final sc = candidateResp.statusCode;
       if (sc == 301 || sc == 302 || sc == 303 || sc == 307 || sc == 308) {
-        final loc = candidateResp.headers.value(HttpHeaders.locationHeader)?.trim() ?? '';
+        final loc = candidateResp.headers.value(HttpHeaders.locationHeader) ?? '';
         unawaited(candidateResp.drain<void>().catchError((_) {}));
         if (hop == kAppUpdateMaxRedirects) {
           throw HttpException(

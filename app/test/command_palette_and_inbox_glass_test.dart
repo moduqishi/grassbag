@@ -445,8 +445,8 @@ void main() {
           final decoration = solidBox.decoration as ShapeDecoration;
           expect(decoration.color, equals(tokens.cardSolid));
           final border = decoration.shape as RoundedSuperellipseBorder;
-          expect(border.side.width, equals(0.5));
-          expect(border.side.color, equals(tokens.sep));
+          expect(border.side, equals(BorderSide.none));
+          expect(decoration.shadows, isNull);
         }
 
         // 2. reduceTransparency: true even when appProvider requests liquid tier.

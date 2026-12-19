@@ -63,6 +63,18 @@ class PluginIconAvatar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final highContrast = MediaQuery.highContrastOf(context);
+    final iconBorderSide = highContrast
+        ? BorderSide(color: t.sepStrong, width: 1.0)
+        : ambientTier == GrassBagGlassTier.solid
+            ? BorderSide(color: t.sep, width: 0.5)
+            : BorderSide(
+                color: t.isDark
+                    ? Colors.white.withValues(alpha: 0.08)
+                    : const Color(0x0D0E1E32),
+                width: 0.5,
+              );
     final bytes = _decodeRasterDataUrl(iconDataUrl);
     if (bytes != null) {
       return DecoratedBox(
@@ -70,22 +82,24 @@ class PluginIconAvatar extends StatelessWidget {
         decoration: ShapeDecoration(
           shape: RoundedSuperellipseBorder(
             borderRadius: BorderRadius.circular(size * 0.28),
-            side: BorderSide(color: t.sep, width: 0.5),
+            side: iconBorderSide,
           ),
         ),
         child: ClipRSuperellipse(
           borderRadius: BorderRadius.circular(size * 0.28),
-          child: Container(
-            width: size,
-            height: size,
+          child: ColoredBox(
             color: t.fill2,
-            child: Image.memory(
-              bytes,
+            child: SizedBox(
               width: size,
               height: size,
-              fit: BoxFit.cover,
-              gaplessPlayback: true,
-              errorBuilder: (_, __, ___) => _fallback(t),
+              child: Image.memory(
+                bytes,
+                width: size,
+                height: size,
+                fit: BoxFit.cover,
+                gaplessPlayback: true,
+                errorBuilder: (_, __, ___) => _fallback(t),
+              ),
             ),
           ),
         ),
@@ -575,7 +589,7 @@ class _PluginDetailPageState extends ConsumerState<PluginDetailPage> {
                       runSpacing: 6,
                       children: [
                         if (plugin.version.isNotEmpty)
-                          _BadgeChip(label: 'v${plugin.version}', color: t.text2, bg: t.fill2),
+                          _BadgeChip(label: 'v${plugin.version}', color: t.text2),
                         _BadgeChip(
                           label: plugin.official ? '官方扩展' : '第三方插件',
                           color: plugin.official ? t.primary : t.ok,
@@ -590,12 +604,12 @@ class _PluginDetailPageState extends ConsumerState<PluginDetailPage> {
                         if (plugin.isManagementRequired)
                           _BadgeChip(label: '核心管理保护', color: t.warn, bg: t.warnSoft)
                         else if (!plugin.installed)
-                          _BadgeChip(label: '未安装（按需）', color: t.text2, bg: t.fill2)
+                          _BadgeChip(label: '未安装（按需）', color: t.text2)
                         else
                           _BadgeChip(
                             label: plugin.enabled ? '已启用' : '已停用',
                             color: plugin.enabled ? t.ok : t.text3,
-                            bg: plugin.enabled ? t.okSoft : t.fill2,
+                            bg: plugin.enabled ? t.okSoft : null,
                           ),
                       ],
                     ),
@@ -868,18 +882,19 @@ class _PluginDetailPageState extends ConsumerState<PluginDetailPage> {
       'pending' => (t.warn, '待启动'),
       'failed' => (t.err, '失败'),
       'unloading' => (t.warn, '卸载中'),
-      _ => (row.enabled ? t.text3 : t.text3, row.enabled ? '就绪' : '已停用'),
+      _ => (t.text3, row.enabled ? '就绪' : '已停用'),
     };
     final busy = row.entryId != null && _busyRows.contains(row.entryId);
 
     return GrassBagListTile(
-      leading: Container(
-        width: 10,
-        height: 10,
-        margin: const EdgeInsets.only(left: 6),
-        decoration: BoxDecoration(
-          color: dotColor,
-          shape: BoxShape.circle,
+      leading: Padding(
+        padding: const EdgeInsets.only(left: 6),
+        child: DecoratedBox(
+          decoration: ShapeDecoration(
+            color: dotColor,
+            shape: const CircleBorder(),
+          ),
+          child: const SizedBox(width: 9, height: 9),
         ),
       ),
       title: Row(
@@ -893,7 +908,11 @@ class _PluginDetailPageState extends ConsumerState<PluginDetailPage> {
             ),
           ),
           const SizedBox(width: 6),
-          _BadgeChip(label: phaseLabel, color: dotColor, bg: dotColor.withValues(alpha: 0.14)),
+          _BadgeChip(
+            label: phaseLabel,
+            color: dotColor,
+            bg: dotColor.withValues(alpha: t.isDark ? 0.20 : 0.13),
+          ),
         ],
       ),
       subtitle: Column(
@@ -1059,12 +1078,10 @@ class _PluginDetailPageState extends ConsumerState<PluginDetailPage> {
                         await ctrl.updatePluginBundle(plugin.id, version: v);
                         if (mounted) setState(() => _busyAction = false);
                       },
-                      child: Container(
+                      child: _PluginInnerWell(
+                        borderRadius: 11,
                         padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
-                        decoration: BoxDecoration(
-                          color: v == plugin.version ? t.primary : t.fill2,
-                          borderRadius: BorderRadius.circular(10),
-                        ),
+                        tintColor: v == plugin.version ? t.primary : null,
                         child: Text(
                           v == plugin.version ? 'v$v (当前)' : 'v$v',
                           style: TextStyle(
@@ -1122,25 +1139,108 @@ class _PluginDetailPageState extends ConsumerState<PluginDetailPage> {
   }
 }
 
+/// Borderless recessed inner well tailored for nesting inside [GrassBagCard].
+/// Uses [GrassBagFresnelGlassSurface] (`innerWell: true`) in Liquid/Frosted and
+/// High Contrast modes, and a pure borderless [ShapeDecoration] in Solid mode
+/// so no second wireframe outline leaks inside the parent card's hairline edge.
+class _PluginInnerWell extends StatelessWidget {
+  const _PluginInnerWell({
+    required this.child,
+    this.borderRadius = 12,
+    this.isPill = false,
+    this.padding,
+    this.width,
+    this.height,
+    this.alignment,
+    this.tintColor,
+    this.clipBehavior = Clip.none,
+  });
+
+  final Widget child;
+  final double borderRadius;
+  final bool isPill;
+  final EdgeInsetsGeometry? padding;
+  final double? width;
+  final double? height;
+  final AlignmentGeometry? alignment;
+  final Color? tintColor;
+  final Clip clipBehavior;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final highContrast = MediaQuery.highContrastOf(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+
+    if (!isSolid || highContrast) {
+      return GrassBagFresnelGlassSurface(
+        borderRadius: borderRadius,
+        isPill: isPill,
+        innerWell: true,
+        elevated: false,
+        paintTopSheen: false,
+        padding: padding,
+        width: width,
+        height: height,
+        alignment: alignment,
+        tintColor: tintColor,
+        clipBehavior: clipBehavior,
+        child: child,
+      );
+    }
+
+    final solidColor = tintColor ??
+        (t.isDark ? Colors.white.withValues(alpha: 0.085) : const Color(0x0F122436));
+    final ShapeBorder shape = isPill
+        ? const StadiumBorder()
+        : RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(borderRadius));
+    Widget body = (padding != null || alignment != null || width != null || height != null)
+        ? Container(
+            width: width,
+            height: height,
+            padding: padding,
+            alignment: alignment,
+            child: child,
+          )
+        : child;
+    if (clipBehavior != Clip.none) {
+      body = isPill
+          ? ClipRRect(
+              borderRadius: BorderRadius.circular(999),
+              clipBehavior: clipBehavior,
+              child: body,
+            )
+          : ClipRSuperellipse(
+              borderRadius: BorderRadius.circular(borderRadius),
+              clipBehavior: clipBehavior,
+              child: body,
+            );
+    }
+    return DecoratedBox(
+      decoration: ShapeDecoration(color: solidColor, shape: shape),
+      child: body,
+    );
+  }
+}
+
 class _BadgeChip extends StatelessWidget {
   const _BadgeChip({
     required this.label,
     required this.color,
-    required this.bg,
+    this.bg,
   });
 
   final String label;
   final Color color;
-  final Color bg;
+  final Color? bg;
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
-      decoration: BoxDecoration(
-        color: bg,
-        borderRadius: BorderRadius.circular(7),
-      ),
+    return _PluginInnerWell(
+      isPill: true,
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
+      tintColor: bg,
       child: Text(
         label,
         style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: color),
@@ -1210,6 +1310,10 @@ class _PluginReadmeMarkdownViewState extends State<PluginReadmeMarkdownView> {
   Widget build(BuildContext context) {
     _clearRecognizers();
     final t = GrassBagTokens.of(context);
+    final isSolid = resolveAmbientGlassTier(context) == GrassBagGlassTier.solid;
+    final codeBlockBg = isSolid
+        ? t.codeBg
+        : t.codeBg.withValues(alpha: t.isDark ? 0.72 : 0.85);
     final lines = widget.markdown.replaceAll('\r\n', '\n').split('\n');
     final blocks = <Widget>[];
 
@@ -1233,21 +1337,26 @@ class _PluginReadmeMarkdownViewState extends State<PluginReadmeMarkdownView> {
         if (i < lines.length) i++;
         final codeText = codeLines.join('\n');
         blocks.add(
-          Container(
-            width: double.infinity,
-            margin: const EdgeInsets.symmetric(vertical: 6),
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              color: t.codeBg,
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: t.sep, width: 0.6),
-            ),
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: SelectableText(
-                codeText,
-                contextMenuBuilder: buildGrassBagEditableContextMenu,
-                style: TextStyle(fontFamily: 'monospace', fontSize: 12, color: t.text, height: 1.45),
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            child: _PluginInnerWell(
+              borderRadius: 12,
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              clipBehavior: Clip.antiAlias,
+              tintColor: codeBlockBg,
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: SelectableText(
+                  codeText,
+                  contextMenuBuilder: buildGrassBagEditableContextMenu,
+                  style: TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 12,
+                    color: t.codeFg,
+                    height: 1.48,
+                  ),
+                ),
               ),
             ),
           ),
@@ -1297,20 +1406,35 @@ class _PluginReadmeMarkdownViewState extends State<PluginReadmeMarkdownView> {
           i++;
         }
         blocks.add(
-          Container(
-            margin: const EdgeInsets.symmetric(vertical: 5),
-            padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
-            decoration: BoxDecoration(
-              color: t.fill1,
-              border: Border(left: BorderSide(color: t.primary, width: 3)),
-              borderRadius: const BorderRadius.only(
-                topRight: Radius.circular(8),
-                bottomRight: Radius.circular(8),
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 5),
+            child: _PluginInnerWell(
+              borderRadius: 12,
+              width: double.infinity,
+              clipBehavior: Clip.antiAlias,
+              child: Stack(
+                children: [
+                  Positioned(
+                    left: 8,
+                    top: 8,
+                    bottom: 8,
+                    width: 3,
+                    child: DecoratedBox(
+                      decoration: ShapeDecoration(
+                        color: t.primary.withValues(alpha: t.isDark ? 0.85 : 0.78),
+                        shape: const StadiumBorder(),
+                      ),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(19, 8, 12, 8),
+                    child: Text(
+                      quoteLines.join('\n'),
+                      style: TextStyle(fontSize: 13, color: t.text2, height: 1.48),
+                    ),
+                  ),
+                ],
               ),
-            ),
-            child: Text(
-              quoteLines.join('\n'),
-              style: TextStyle(fontSize: 13, color: t.text2, height: 1.45),
             ),
           ),
         );
@@ -1406,7 +1530,7 @@ class _PluginReadmeMarkdownViewState extends State<PluginReadmeMarkdownView> {
               fontFamily: 'monospace',
               fontSize: 12,
               backgroundColor: t.fill2,
-              color: t.primary,
+              color: t.isDark ? t.primaryHi : t.primary,
             ),
           ),
         );
@@ -1547,17 +1671,17 @@ class _PluginReadmeImageBlockState extends State<_PluginReadmeImageBlock> {
           url: widget.target,
           title: widget.altText.isEmpty ? '插件说明图片' : widget.altText,
         ),
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(10),
+        child: ClipRSuperellipse(
+          borderRadius: BorderRadius.circular(12),
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxHeight: 220),
             child: Image.network(
               widget.target,
               headers: hdrs,
               fit: BoxFit.contain,
-              errorBuilder: (_, __, ___) => Container(
-                padding: const EdgeInsets.all(8),
-                color: t.fill2,
+              errorBuilder: (_, __, ___) => _PluginInnerWell(
+                borderRadius: 12,
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
                 child: Text(
                   widget.altText.isEmpty ? widget.target : widget.altText,
                   style: TextStyle(fontSize: 12, color: t.text3),
@@ -1569,24 +1693,18 @@ class _PluginReadmeImageBlockState extends State<_PluginReadmeImageBlock> {
       );
     }
     if (_loading) {
-      return Container(
+      return _PluginInnerWell(
         height: 96,
+        borderRadius: 12,
         alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: t.fill1,
-          borderRadius: BorderRadius.circular(10),
-        ),
         child: GrassBagActivityIndicator(radius: 8, color: t.text3),
       );
     }
     final data = _bytes;
     if (data == null) {
-      return Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-        decoration: BoxDecoration(
-          color: t.fill1,
-          borderRadius: BorderRadius.circular(8),
-        ),
+      return _PluginInnerWell(
+        borderRadius: 10,
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
         child: Text(
           widget.altText.isEmpty ? widget.target : widget.altText,
           style: TextStyle(fontSize: 12, color: t.text3),
@@ -1596,8 +1714,8 @@ class _PluginReadmeImageBlockState extends State<_PluginReadmeImageBlock> {
     final cleanLower = widget.target.split('?').first.toLowerCase();
     if (cleanLower.endsWith('.svg') || widget.target.startsWith('data:image/svg')) {
       final svgText = utf8.decode(data, allowMalformed: true);
-      return ClipRRect(
-        borderRadius: BorderRadius.circular(10),
+      return ClipRSuperellipse(
+        borderRadius: BorderRadius.circular(12),
         child: SizedBox(
           height: 180,
           child: SvgVectorPreviewPane(svgMarkup: svgText, isDark: t.isDark),
@@ -1610,8 +1728,8 @@ class _PluginReadmeImageBlockState extends State<_PluginReadmeImageBlock> {
         bytes: data,
         title: widget.altText.isEmpty ? '插件说明图片' : widget.altText,
       ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(10),
+      child: ClipRSuperellipse(
+        borderRadius: BorderRadius.circular(12),
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxHeight: 220),
           child: Image.memory(

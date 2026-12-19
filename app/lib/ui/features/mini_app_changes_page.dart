@@ -424,6 +424,7 @@ class _PaginationCapsule extends StatelessWidget {
               filter: ImageFilter.blur(
                 sigmaX: tier == GrassBagGlassTier.liquid ? 20 : 14,
                 sigmaY: tier == GrassBagGlassTier.liquid ? 20 : 14,
+                tileMode: TileMode.clamp,
               ),
               child: const SizedBox.expand(),
             ),

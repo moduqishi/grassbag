@@ -356,8 +356,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(MiniAppChangesPage), findsOneWidget);
 
-    await tester.pageBack();
+    await tester.tap(find.byTooltip('返回'));
     await tester.pumpAndSettle();
+    expect(find.byType(MiniAppChangesPage), findsNothing);
+    expect(find.text('应用 AI 修改？'), findsOneWidget);
 
     final cancelBtn = find.text('暂不保存');
     await tester.ensureVisible(cancelBtn);

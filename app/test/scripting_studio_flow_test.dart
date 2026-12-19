@@ -994,8 +994,9 @@ export default function Demo() {
     expect(find.text('删除文件  ·  只读，尚未保存'), findsOneWidget);
     expect(find.text(deleted, findRichText: true), findsWidgets);
     expect(find.text('确认保存'), findsNothing);
-    await tester.pageBack();
+    await tester.tap(find.byTooltip('返回'));
     await settle(tester);
+    expect(find.text('删除文件  ·  只读，尚未保存'), findsNothing);
     await tap(tester, '暂不保存');
     expect(result?['saved'], isFalse);
     expect(registry.customApps.single.files['notes.txt'], deleted);

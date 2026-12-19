@@ -1388,137 +1388,164 @@ class _OverlayLivePreviewStrip extends StatelessWidget {
     final isLiquid = glassTier == GrassBagGlassTier.liquid;
     final isFrosted = glassTier == GrassBagGlassTier.frosted;
     final isSolid = glassTier == GrassBagGlassTier.solid;
+    final useOpaqueSolid = isSolid || style.highContrast || style.reduceTransparency;
+    final stateAccent = isStopped ? t.err : (isListening ? t.warn : t.primary);
+    final secondaryGlowAccent = isStopped ? t.warn : t.primaryHi;
 
-    final viewportColors = switch ((isDark, glassTier)) {
-      (true, GrassBagGlassTier.liquid) => const [Color(0xFF192434), Color(0xFF141E2B)],
-      (true, GrassBagGlassTier.frosted) => const [Color(0xFF1E2735), Color(0xFF19222E)],
-      (true, GrassBagGlassTier.solid) => [
+    // Theme-harmonized neutral glass viewport surface derived strictly from GrassBagTokens.
+    // Avoids cold blue-gray slabs in Dark mode and loud pale-blue fills in Light mode.
+    final viewportColors = switch ((isDark, useOpaqueSolid, isLiquid)) {
+      (true, true, _) => [
           Color.alphaBlend(Colors.white.withValues(alpha: 0.055), t.cardSolid),
-          Color.alphaBlend(Colors.white.withValues(alpha: 0.04), t.cardSolid),
+          Color.alphaBlend(Colors.white.withValues(alpha: 0.040), t.cardSolid),
         ],
-      (false, GrassBagGlassTier.liquid) => const [Color(0xFFE9F2FC), Color(0xFFDFECF9)],
-      (false, GrassBagGlassTier.frosted) => const [Color(0xFFECF2F8), Color(0xFFE5EEF6)],
-      (false, GrassBagGlassTier.solid) => [
-          Color.alphaBlend(t.primary.withValues(alpha: 0.055), t.fill1),
-          Color.alphaBlend(t.primary.withValues(alpha: 0.035), t.fill1),
+      (true, false, true) => [
+          Color.alphaBlend(
+            t.primary.withValues(alpha: 0.050),
+            Color.alphaBlend(Colors.white.withValues(alpha: 0.048), t.cardSolid),
+          ),
+          Color.alphaBlend(Colors.white.withValues(alpha: 0.024), t.cardSolid),
+        ],
+      (true, false, false) => [
+          Color.alphaBlend(
+            t.primary.withValues(alpha: 0.030),
+            Color.alphaBlend(Colors.white.withValues(alpha: 0.050), t.cardSolid),
+          ),
+          Color.alphaBlend(Colors.white.withValues(alpha: 0.034), t.cardSolid),
+        ],
+      (false, true, _) => [
+          Color.alphaBlend(
+            t.primary.withValues(alpha: 0.045),
+            Color.alphaBlend(t.fill1, t.cardSolid),
+          ),
+          Color.alphaBlend(
+            t.primary.withValues(alpha: 0.025),
+            Color.alphaBlend(t.fill1, t.cardSolid),
+          ),
+        ],
+      (false, false, true) => [
+          Color.alphaBlend(t.primary.withValues(alpha: 0.052), t.bgSolid),
+          Color.alphaBlend(
+            t.primary.withValues(alpha: 0.024),
+            Color.alphaBlend(t.fill1, t.cardSolid),
+          ),
+        ],
+      (false, false, false) => [
+          Color.alphaBlend(
+            t.primary.withValues(alpha: 0.032),
+            Color.alphaBlend(t.fill1, t.cardSolid),
+          ),
+          Color.alphaBlend(t.fill1, t.cardSolid),
         ],
     };
 
-    final capsuleGradient = switch ((isDark, glassTier)) {
-      (true, GrassBagGlassTier.liquid) => LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [
-            const Color(0xFF2D3C52).withValues(alpha: 0.78),
-            const Color(0xFF1D2838).withValues(alpha: 0.84),
-          ],
-        ),
-      (true, GrassBagGlassTier.frosted) => LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [
-            const Color(0xFF283345).withValues(alpha: 0.88),
-            const Color(0xFF222C3B).withValues(alpha: 0.90),
-          ],
-        ),
-      (true, GrassBagGlassTier.solid) => null,
-      (false, GrassBagGlassTier.liquid) => LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [
-            Colors.white.withValues(alpha: 0.88),
-            Colors.white.withValues(alpha: 0.68),
-          ],
-        ),
-      (false, GrassBagGlassTier.frosted) => LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [
-            Colors.white.withValues(alpha: 0.92),
-            const Color(0xFFF6F9FC).withValues(alpha: 0.88),
-          ],
-        ),
-      (false, GrassBagGlassTier.solid) => null,
-    };
+    final capsuleGradient = useOpaqueSolid
+        ? null
+        : switch ((isDark, isLiquid)) {
+            (true, true) => LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [
+                  Color.alphaBlend(
+                    t.primary.withValues(alpha: 0.035),
+                    Color.alphaBlend(Colors.white.withValues(alpha: 0.135), t.cardSolid),
+                  ).withValues(alpha: 0.74),
+                  Color.alphaBlend(Colors.white.withValues(alpha: 0.068), t.cardSolid)
+                      .withValues(alpha: 0.80),
+                ],
+              ),
+            (true, false) => LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [
+                  Color.alphaBlend(Colors.white.withValues(alpha: 0.112), t.cardSolid)
+                      .withValues(alpha: 0.88),
+                  Color.alphaBlend(Colors.white.withValues(alpha: 0.072), t.cardSolid)
+                      .withValues(alpha: 0.90),
+                ],
+              ),
+            (false, true) => LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [
+                  Color.alphaBlend(Colors.white.withValues(alpha: 0.78), style.surface)
+                      .withValues(alpha: 0.78),
+                  Color.alphaBlend(t.primary.withValues(alpha: 0.018), t.cardSolid)
+                      .withValues(alpha: 0.64),
+                ],
+              ),
+            (false, false) => LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [
+                  t.cardSolid.withValues(alpha: 0.90),
+                  Color.alphaBlend(t.fill1.withValues(alpha: t.fill1.a * 0.4), t.cardSolid)
+                      .withValues(alpha: 0.86),
+                ],
+              ),
+          };
 
     final capsuleSolidColor = isDark
         ? Color.alphaBlend(Colors.white.withValues(alpha: 0.095), t.cardSolid)
         : t.cardSolid;
 
-    final capsuleRim = switch ((isDark, glassTier)) {
-      (true, GrassBagGlassTier.liquid) => BorderSide(
-          color: Colors.white.withValues(alpha: 0.16),
-          width: 0.5,
-        ),
-      (true, GrassBagGlassTier.frosted) => BorderSide(
-          color: Colors.white.withValues(alpha: 0.09),
-          width: 0.5,
-        ),
-      (true, GrassBagGlassTier.solid) => BorderSide(
-          color: style.border,
-          width: 0.5,
-        ),
-      (false, GrassBagGlassTier.liquid) => BorderSide(
-          color: Colors.white.withValues(alpha: 0.95),
-          width: 0.5,
-        ),
-      (false, GrassBagGlassTier.frosted) => const BorderSide(
-          color: Color(0x140E1E32),
-          width: 0.5,
-        ),
-      (false, GrassBagGlassTier.solid) => BorderSide(
-          color: style.border,
-          width: 0.5,
-        ),
-    };
+    // Non-opaque tiers delegate specular edging to GrassBagFresnelRimPainter instead of
+    // hardcoded 0.5px BorderSides; solid / high-contrast tiers use crisp theme borders.
+    final resolvedBorderColor = style.highContrast ? style.borderStrong : style.border;
+    final capsuleRim = useOpaqueSolid
+        ? BorderSide(color: resolvedBorderColor, width: style.borderWidth)
+        : BorderSide.none;
 
-    final capsuleShadows = isSolid
+    final capsuleShadows = useOpaqueSolid
         ? null
         : [
             BoxShadow(
               color: isDark
-                  ? Colors.black.withValues(alpha: isLiquid ? 0.24 : 0.15)
-                  : const Color(0xFF0E223A).withValues(alpha: isLiquid ? 0.09 : 0.055),
-              blurRadius: isLiquid ? 12 : 8,
-              offset: Offset(0, isLiquid ? 3 : 2),
+                  ? Colors.black.withValues(alpha: isLiquid ? 0.16 : 0.10)
+                  : t.text.withValues(alpha: isLiquid ? 0.060 : 0.036),
+              blurRadius: isLiquid ? 10 : 7,
+              offset: Offset(0, isLiquid ? 2.5 : 1.5),
             ),
           ];
 
-    final statusDotColor = isStopped
-        ? (isDark ? const Color(0xFFF47C84) : t.err)
-        : (isListening
-            ? (isDark ? const Color(0xFFF6D396) : t.warn)
-            : (isDark ? const Color(0xFF7BC4FF) : t.primary));
-
-    final capsuleFg = isDark ? const Color(0xFFF4F8FC) : style.text;
-    final hintFg = isDark
-        ? const Color(0xFFA9BACD)
-        : style.textSecondary.withValues(alpha: 0.90);
+    final statusDotColor = stateAccent;
+    final capsuleFg = style.text;
+    final hintFg = style.textSecondary.withValues(alpha: isDark ? 0.92 : 0.90);
 
     final keyboardWellBg = isDark
-        ? Colors.white.withValues(alpha: isLiquid ? 0.14 : (isFrosted ? 0.11 : 0.10))
-        : const Color(0xFF0E1E32).withValues(alpha: isLiquid ? 0.07 : (isFrosted ? 0.06 : 0.085));
-    final stopAccent = isDark ? const Color(0xFFF47C84) : t.err;
+        ? Colors.white.withValues(alpha: isLiquid ? 0.12 : (isFrosted ? 0.10 : 0.09))
+        : t.text.withValues(alpha: isLiquid ? 0.065 : (isFrosted ? 0.055 : 0.075));
+    final stopAccent = t.err;
     final stopWellBg = stopAccent.withValues(
       alpha: isDark
           ? (isLiquid ? 0.22 : (isFrosted ? 0.18 : 0.20))
-          : (isLiquid ? 0.13 : (isFrosted ? 0.11 : 0.14)),
+          : (isLiquid ? 0.12 : (isFrosted ? 0.10 : 0.13)),
     );
-    final stopIconFg = isDark ? const Color(0xFFF99CA3) : t.err;
+    final stopIconFg = t.err;
 
     final outerShape = RoundedSuperellipseBorder(
       borderRadius: BorderRadius.circular(20),
-      side: glowEnabled
+      side: (glowEnabled || !useOpaqueSolid)
           ? BorderSide.none
-          : BorderSide(
-              color: isSolid
-                  ? style.border
-                  : (isDark
-                      ? Colors.white.withValues(alpha: 0.08)
-                      : const Color(0x140E1E32)),
-              width: 0.5,
-            ),
+          : BorderSide(color: resolvedBorderColor, width: style.borderWidth),
     );
+
+    final outerForegroundPainter = glowEnabled
+        ? _MiniEdgeAuroraPainter(
+            isDark: isDark,
+            glassTier: glassTier,
+            isListening: isListening,
+            isStopped: isStopped,
+          )
+        : (!useOpaqueSolid
+            ? GrassBagFresnelRimPainter(
+                isDark: isDark,
+                borderRadius: 20,
+                frosted: isFrosted,
+                accent: stateAccent,
+                paintTopSheen: isLiquid,
+              )
+            : null);
 
     return GrassBagSpringTap(
       onTap: onPreviewTap,
@@ -1529,14 +1556,7 @@ class _OverlayLivePreviewStrip extends StatelessWidget {
         key: const ValueKey('phone-control-overlay-preview'),
         borderRadius: BorderRadius.circular(20),
         child: CustomPaint(
-          foregroundPainter: glowEnabled
-              ? _MiniEdgeAuroraPainter(
-                  isDark: isDark,
-                  glassTier: glassTier,
-                  isListening: isListening,
-                  isStopped: isStopped,
-                )
-              : null,
+          foregroundPainter: outerForegroundPainter,
           child: Container(
             height: 86,
             decoration: ShapeDecoration(
@@ -1549,7 +1569,7 @@ class _OverlayLivePreviewStrip extends StatelessWidget {
             ),
             child: Stack(
               children: [
-                if (!isSolid)
+                if (!useOpaqueSolid)
                   Positioned.fill(
                     child: IgnorePointer(
                       child: DecoratedBox(
@@ -1558,15 +1578,10 @@ class _OverlayLivePreviewStrip extends StatelessWidget {
                             center: const Alignment(-0.72, -0.85),
                             radius: 1.05,
                             colors: [
-                              (isStopped
-                                      ? const Color(0xFFF48B82)
-                                      : (isListening
-                                          ? const Color(0xFFF5C97B)
-                                          : const Color(0xFF7BC4FF)))
-                                  .withValues(
+                              stateAccent.withValues(
                                 alpha: isDark
-                                    ? (isLiquid ? 0.18 : 0.09)
-                                    : (isLiquid ? 0.24 : 0.10),
+                                    ? (isLiquid ? 0.13 : 0.065)
+                                    : (isLiquid ? 0.11 : 0.05),
                               ),
                               Colors.transparent,
                             ],
@@ -1575,7 +1590,7 @@ class _OverlayLivePreviewStrip extends StatelessWidget {
                       ),
                     ),
                   ),
-                if (!isSolid)
+                if (!useOpaqueSolid)
                   Positioned.fill(
                     child: IgnorePointer(
                       child: DecoratedBox(
@@ -1584,15 +1599,10 @@ class _OverlayLivePreviewStrip extends StatelessWidget {
                             center: const Alignment(0.76, -0.55),
                             radius: 0.95,
                             colors: [
-                              (isStopped
-                                      ? const Color(0xFFF59B7E)
-                                      : (isListening
-                                          ? const Color(0xFFF9E0B0)
-                                          : const Color(0xFF8BE2D6)))
-                                  .withValues(
+                              secondaryGlowAccent.withValues(
                                 alpha: isDark
-                                    ? (isLiquid ? 0.13 : 0.06)
-                                    : (isLiquid ? 0.20 : 0.08),
+                                    ? (isLiquid ? 0.085 : 0.04)
+                                    : (isLiquid ? 0.08 : 0.035),
                               ),
                               Colors.transparent,
                             ],
@@ -1608,80 +1618,93 @@ class _OverlayLivePreviewStrip extends StatelessWidget {
                     children: [
                       // Top-safe-zone clear Liquid Glass capsule preview
                       Center(
-                        child: Container(
-                          key: const ValueKey('phone-control-overlay-capsule'),
-                          height: 34,
-                          padding: const EdgeInsets.fromLTRB(6, 0, 5, 0),
-                          decoration: ShapeDecoration(
-                            color: capsuleGradient == null ? capsuleSolidColor : null,
-                            gradient: capsuleGradient,
-                            shape: StadiumBorder(side: capsuleRim),
-                            shadows: capsuleShadows,
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Container(
-                                width: 22,
-                                height: 22,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: statusDotColor.withValues(alpha: isDark ? 0.22 : 0.14),
-                                ),
-                                alignment: Alignment.center,
-                                child: Container(
-                                  width: 7.5,
-                                  height: 7.5,
+                        child: CustomPaint(
+                          foregroundPainter: !useOpaqueSolid
+                              ? GrassBagFresnelRimPainter(
+                                  isDark: isDark,
+                                  isPill: true,
+                                  frosted: isFrosted,
+                                  accent: stateAccent,
+                                  tinted: isLiquid,
+                                  paintTopSheen: isLiquid,
+                                  strokeWidth: isLiquid ? 0.85 : 0.65,
+                                )
+                              : null,
+                          child: Container(
+                            key: const ValueKey('phone-control-overlay-capsule'),
+                            height: 34,
+                            padding: const EdgeInsets.fromLTRB(6, 0, 5, 0),
+                            decoration: ShapeDecoration(
+                              color: capsuleGradient == null ? capsuleSolidColor : null,
+                              gradient: capsuleGradient,
+                              shape: StadiumBorder(side: capsuleRim),
+                              shadows: capsuleShadows,
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Container(
+                                  width: 22,
+                                  height: 22,
                                   decoration: BoxDecoration(
                                     shape: BoxShape.circle,
-                                    color: statusDotColor,
+                                    color: statusDotColor.withValues(alpha: isDark ? 0.22 : 0.14),
+                                  ),
+                                  alignment: Alignment.center,
+                                  child: Container(
+                                    width: 7.5,
+                                    height: 7.5,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      color: statusDotColor,
+                                    ),
                                   ),
                                 ),
-                              ),
-                              const SizedBox(width: 7),
-                              Flexible(
-                                child: Text(
-                                  activeAction,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: style.textStyle(
-                                    fontSize: 11.4,
-                                    fontWeight: FontWeight.w600,
+                                const SizedBox(width: 7),
+                                Flexible(
+                                  child: Text(
+                                    activeAction,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: style.textStyle(
+                                      fontSize: 11.4,
+                                      fontWeight: FontWeight.w600,
+                                      color: capsuleFg,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Container(
+                                  key: const ValueKey('phone-control-overlay-keyboard-btn'),
+                                  width: 23,
+                                  height: 23,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color: keyboardWellBg,
+                                  ),
+                                  child: Icon(
+                                    CupertinoIcons.keyboard,
+                                    size: 11.5,
                                     color: capsuleFg,
                                   ),
                                 ),
-                              ),
-                              const SizedBox(width: 8),
-                              Container(
-                                key: const ValueKey('phone-control-overlay-keyboard-btn'),
-                                width: 23,
-                                height: 23,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: keyboardWellBg,
+                                const SizedBox(width: 4),
+                                Container(
+                                  key: const ValueKey('phone-control-overlay-stop-btn'),
+                                  width: 23,
+                                  height: 23,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color: stopWellBg,
+                                  ),
+                                  child: Icon(
+                                    CupertinoIcons.stop_fill,
+                                    size: 9.5,
+                                    color: stopIconFg,
+                                  ),
                                 ),
-                                child: Icon(
-                                  CupertinoIcons.keyboard,
-                                  size: 11.5,
-                                  color: capsuleFg,
-                                ),
-                              ),
-                              const SizedBox(width: 4),
-                              Container(
-                                key: const ValueKey('phone-control-overlay-stop-btn'),
-                                width: 23,
-                                height: 23,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: stopWellBg,
-                                ),
-                                child: Icon(
-                                  CupertinoIcons.stop_fill,
-                                  size: 9.5,
-                                  color: stopIconFg,
-                                ),
-                              ),
-                            ],
+                              ],
+                            ),
                           ),
                         ),
                       ),

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { mkdir, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, extname, join, resolve, sep } from 'node:path';
@@ -286,6 +286,39 @@ function isLinkLocalOrMetadataHost(hostname) {
   return false;
 }
 
+export function isBlockedMarketOrRegistryHost(hostname) {
+  if (isLinkLocalOrMetadataHost(hostname)) return true;
+  let host = String(hostname || '').trim().toLowerCase().replace(/\.+$/, '');
+  if (!host) return true;
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  if (host.startsWith('[') && host.endsWith(']')) {
+    host = host.slice(1, -1);
+  }
+  if (/^(?:127|0)\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) {
+    return true;
+  }
+  if (host.includes(':')) {
+    const groups = expandIpv6Groups(host);
+    if (!groups) return true;
+    const isZeroPrefix4 = groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0;
+    const isZeroPrefix6 = isZeroPrefix4 && groups[4] === 0 && groups[5] === 0;
+    if (isZeroPrefix6 && groups[6] === 0 && (groups[7] === 0 || groups[7] === 1)) {
+      return true;
+    }
+    const isIpv4Embedded =
+      isZeroPrefix4 && (
+        (groups[4] === 0 && groups[5] === 0xffff) ||
+        (groups[4] === 0xffff && groups[5] === 0) ||
+        (groups[4] === 0 && groups[5] === 0)
+      );
+    if (isIpv4Embedded) {
+      const firstOctet = (groups[6] >> 8) & 0xff;
+      if (firstOctet === 127 || firstOctet === 0) return true;
+    }
+  }
+  return false;
+}
+
 export function normalizeDiscoverUrl(raw) {
   if (typeof raw !== 'string' || !raw.trim()) return null;
   try {
@@ -300,7 +333,10 @@ export function normalizeDiscoverUrl(raw) {
 }
 
 export function validateHttpMarketUrl(raw) {
-  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (typeof raw !== 'string' || hasControlChars(raw)) {
+    throw new GbridgeError(400, 'gbridge/validation_error', '无效的插件市场索引 URL');
+  }
+  const trimmed = raw.trim();
   if (!trimmed) {
     throw new GbridgeError(400, 'gbridge/validation_error', '无效的插件市场索引 URL');
   }
@@ -312,6 +348,12 @@ export function validateHttpMarketUrl(raw) {
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     throw new GbridgeError(400, 'gbridge/validation_error', `插件市场索引必须使用 http 或 https: ${trimmed}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new GbridgeError(400, 'gbridge/validation_error', '插件市场索引 URL 不允许包含用户名或密码凭据');
+  }
+  if (isBlockedMarketOrRegistryHost(parsed.hostname)) {
+    throw new GbridgeError(400, 'gbridge/validation_error', '插件市场索引 URL 不允许指向本机、回环或元数据地址');
   }
   return trimmed;
 }
@@ -348,48 +390,84 @@ async function readJsonResponseWithLimit(resp, maxBytes) {
   return JSON.parse(text);
 }
 
+const NPM_UNSCOPED_BUNDLE_NAME_RE = /^[a-z0-9][a-z0-9._-]*$/;
+const NPM_SCOPED_BUNDLE_NAME_RE = /^@[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*$/;
+
+export function isValidNpmBundleName(name) {
+  if (typeof name !== 'string' || !name || name.length > 214) return false;
+  if (hasControlChars(name) || name.includes('..') || name.includes('\\')) return false;
+  return NPM_UNSCOPED_BUNDLE_NAME_RE.test(name) || NPM_SCOPED_BUNDLE_NAME_RE.test(name);
+}
+
+function isPathStrictlyWithinRoot(targetPath, rootPath) {
+  if (!targetPath || !rootPath) return false;
+  const prefix = rootPath.endsWith(sep) ? rootPath : `${rootPath}${sep}`;
+  return targetPath.startsWith(prefix);
+}
+
 export function resolveBundleDirectory(bundleName, roots) {
-  if (
-    !bundleName ||
-    typeof bundleName !== 'string' ||
-    hasControlChars(bundleName) ||
-    bundleName.includes('..') ||
-    bundleName.includes('\\')
-  ) {
+  if (!isValidNpmBundleName(bundleName)) {
     return null;
   }
   if (bundleName === 'dsh-gbridge') {
     const selfDir = resolve(MODULE_DIR, '..', '..');
     if (existsSync(join(selfDir, 'package.json'))) return selfDir;
   }
-  for (const root of roots) {
-    const cand = join(root, ...bundleName.split('/'));
-    if (existsSync(join(cand, 'package.json'))) return cand;
+  const segs = bundleName.split('/');
+  for (const root of Array.isArray(roots) ? roots : []) {
+    if (typeof root !== 'string' || !root) continue;
+    let realRoot;
+    try {
+      realRoot = realpathSync(root);
+    } catch {
+      continue;
+    }
+    const cand = join(root, ...segs);
+    const pkgPath = join(cand, 'package.json');
+    if (!existsSync(pkgPath)) continue;
+    let realCand;
+    let realPkg;
+    try {
+      realCand = realpathSync(cand);
+      realPkg = realpathSync(pkgPath);
+    } catch {
+      continue;
+    }
+    if (!isPathStrictlyWithinRoot(realCand, realRoot)) continue;
+    if (!isPathStrictlyWithinRoot(realPkg, realCand)) continue;
+    return cand;
   }
   return null;
 }
 
 export async function resolveBundlePackageAsync(bundleName, roots) {
-  if (
-    !bundleName ||
-    typeof bundleName !== 'string' ||
-    hasControlChars(bundleName) ||
-    bundleName.includes('..') ||
-    bundleName.includes('\\')
-  ) {
+  if (!isValidNpmBundleName(bundleName)) {
     return null;
   }
-  const candidates = [];
   if (bundleName === 'dsh-gbridge') {
-    candidates.push(resolve(MODULE_DIR, '..', '..'));
+    const selfDir = resolve(MODULE_DIR, '..', '..');
+    try {
+      const raw = await readFile(join(selfDir, 'package.json'), 'utf8');
+      return { bundleDir: selfDir, pkg: JSON.parse(raw) };
+    } catch (err) {
+      if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') {
+        ignoreCleanupError(err);
+      }
+    }
   }
   const segs = bundleName.split('/');
-  for (const root of roots) {
-    candidates.push(join(root, ...segs));
-  }
-  for (const dir of candidates) {
+  for (const root of Array.isArray(roots) ? roots : []) {
+    if (typeof root !== 'string' || !root) continue;
+    const realRoot = await realpath(root).catch(() => null);
+    if (!realRoot) continue;
+    const dir = join(root, ...segs);
+    const pkgPath = join(dir, 'package.json');
     try {
-      const raw = await readFile(join(dir, 'package.json'), 'utf8');
+      const realDir = await realpath(dir);
+      if (!isPathStrictlyWithinRoot(realDir, realRoot)) continue;
+      const realPkg = await realpath(pkgPath);
+      if (!isPathStrictlyWithinRoot(realPkg, realDir)) continue;
+      const raw = await readFile(realPkg, 'utf8');
       return { bundleDir: dir, pkg: JSON.parse(raw) };
     } catch (err) {
       if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') continue;
@@ -1399,7 +1477,10 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
   const handleListBundleVersions = async (name, searchParams, res, peer) => {
     const pkgName = String(name || '').trim();
     if (!pkgName) throw new GbridgeError(400, 'gbridge/validation_error', 'bundle name is required');
-    const registry = searchParams.get('registry') || undefined;
+    const rawRegistry = searchParams.get('registry');
+    const registry = rawRegistry !== null && (hasControlChars(rawRegistry) || rawRegistry.trim() !== '')
+      ? validateHttpMarketUrl(rawRegistry)
+      : undefined;
     if (!gateway.has('pluginManager/listVersions')) {
       sendJson(res, 200, { v: 1, name: pkgName, versions: [] });
       return;
@@ -1489,7 +1570,9 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
   router.put('/plugins/market/indexes', async (req, res, { peer }) => {
     const body = await readJsonBody(req);
     const urls = Array.isArray(body.urls)
-      ? body.urls.map((u) => String(u || '').trim()).filter(Boolean).map((u) => validateHttpMarketUrl(u))
+      ? body.urls
+        .filter((u) => u !== null && u !== undefined && (hasControlChars(String(u)) || String(u).trim() !== ''))
+        .map((u) => validateHttpMarketUrl(typeof u === 'string' ? u : String(u)))
       : [];
     if (!gateway.has('pluginMarket/setIndexes')) {
       throw new GbridgeError(501, 'gbridge/unsupported', '当前 DSH 版本不支持自定义插件市场索引');
@@ -1502,7 +1585,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
     const body = await readJsonBody(req);
     const name = String(body.name || '').trim();
     if (!name) throw new GbridgeError(400, 'gbridge/validation_error', 'plugin name is required');
-    const hasBodyUrl = body.url !== undefined && body.url !== null && String(body.url).trim() !== '';
+    const hasBodyUrl = body.url !== undefined && body.url !== null && (hasControlChars(String(body.url)) || String(body.url).trim() !== '');
     let url = hasBodyUrl ? validateHttpMarketUrl(typeof body.url === 'string' ? body.url : '') : null;
     const version = typeof body.version === 'string' && body.version.trim() ? body.version.trim() : undefined;
     const language = typeof body.language === 'string' && body.language.trim() ? body.language.trim() : 'zh-CN';
@@ -1564,7 +1647,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
     const rawLimit = Number(body.limit ?? body.query?.limit ?? 20);
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(50, Math.round(rawLimit))) : 20;
 
-    const hasBodyUrl = body.url !== undefined && body.url !== null && String(body.url).trim() !== '';
+    const hasBodyUrl = body.url !== undefined && body.url !== null && (hasControlChars(String(body.url)) || String(body.url).trim() !== '');
     let validatedBodyUrl = hasBodyUrl ? validateHttpMarketUrl(typeof body.url === 'string' ? body.url : '') : null;
 
     if (gateway.has('pluginMarket/search')) {

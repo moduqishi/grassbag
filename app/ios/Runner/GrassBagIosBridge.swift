@@ -1,11 +1,14 @@
 import AVFoundation
 import AudioToolbox
+import Contacts
 import CoreGraphics
 import CoreLocation
 import Darwin
+import EventKit
 import Flutter
 import Foundation
 import GrassBagIosContainer
+import LocalAuthentication
 import Network
 import PDFKit
 import Photos
@@ -853,6 +856,10 @@ final class GrassBagIosBridge: NSObject,
   // Serialized off-main-thread JSON store queue
   private let jsonStoreQueue = DispatchQueue(label: "dev.grassbag.ios.json-store", qos: .userInitiated)
 
+  // Phase 3-A: EventKit serial queue & shared store
+  private let eventKitQueue = DispatchQueue(label: "dev.grassbag.ios.eventkit", qos: .userInitiated)
+  private lazy var eventStore = EKEventStore()
+
   // LAN scan cancellation
   private let lanScanLock = NSLock()
   private var activeLanScanToken: LanScanCancelToken?
@@ -1432,6 +1439,36 @@ final class GrassBagIosBridge: NSObject,
         IosRuntimeController.shared.closeLocalShell(tabId: tabId)
         DispatchQueue.main.async { result(true) }
       }
+
+    // 11. Phase 3-A: Scripting System Bridges (LocalAuth / EventKit / Contacts / Vision OCR / Device Status)
+    case "localAuth.canEvaluate":
+      handleLocalAuthCanEvaluate(args: args, result: result)
+    case "localAuth.authenticate":
+      handleLocalAuthAuthenticate(args: args, result: result)
+    case "calendar.listCalendars":
+      handleCalendarListCalendars(args: args, result: result)
+    case "calendar.listEvents":
+      handleCalendarListEvents(args: args, result: result)
+    case "calendar.createEvent":
+      handleCalendarCreateEvent(args: args, result: result)
+    case "calendar.deleteEvent":
+      handleCalendarDeleteEvent(args: args, result: result)
+    case "reminder.list":
+      handleReminderList(args: args, result: result)
+    case "reminder.create":
+      handleReminderCreate(args: args, result: result)
+    case "reminder.complete":
+      handleReminderComplete(args: args, result: result)
+    case "contacts.search":
+      handleContactsSearch(args: args, result: result)
+    case "contacts.getAll":
+      handleContactsGetAll(args: args, result: result)
+    case "vision.recognizeText":
+      handleVisionRecognizeText(args: args, result: result)
+    case "device.getStatus":
+      handleDeviceGetStatus(result: result)
+    case "device.setBrightness":
+      handleDeviceSetBrightness(args: args, result: result)
 
     default:
       result(FlutterMethodNotImplemented)
@@ -3605,5 +3642,895 @@ extension GrassBagIosBridge: IosNativeOffloadDelegate {
       return
     }
     result(FlutterStandardTypedData(bytes: pngData))
+  }
+
+  // MARK: - Phase 3-A: Scripting System Bridges (LocalAuth / EventKit / Contacts / Vision OCR / Device Status)
+
+  private static func mapBiometryType(_ type: LABiometryType) -> String {
+    switch type {
+    case .faceID:
+      return "faceID"
+    case .touchID:
+      return "touchID"
+    default:
+      if #available(iOS 17.0, *), type == .opticID {
+        return "opticID"
+      }
+      return "none"
+    }
+  }
+
+  private func handleLocalAuthCanEvaluate(args: [String: Any], result: @escaping FlutterResult) {
+    let allowDeviceCredential = (args["allowDeviceCredential"] as? Bool) ?? true
+    let policy: LAPolicy = allowDeviceCredential
+      ? .deviceOwnerAuthentication
+      : .deviceOwnerAuthenticationWithBiometrics
+    let context = LAContext()
+    var authError: NSError?
+    let canEvaluate = context.canEvaluatePolicy(policy, error: &authError)
+    let biometryType = Self.mapBiometryType(context.biometryType)
+    var payload: [String: Any] = [
+      "ok": true,
+      "canEvaluate": canEvaluate,
+      "biometryType": biometryType,
+    ]
+    if let err = authError {
+      payload["error"] = err.localizedDescription
+    }
+    result(payload)
+  }
+
+  private func handleLocalAuthAuthenticate(args: [String: Any], result: @escaping FlutterResult) {
+    let reasonRaw = (args["reason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let reason = reasonRaw.isEmpty ? "验证身份以继续" : reasonRaw
+    let allowDeviceCredential = (args["allowDeviceCredential"] as? Bool) ?? true
+    let policy: LAPolicy = allowDeviceCredential
+      ? .deviceOwnerAuthentication
+      : .deviceOwnerAuthenticationWithBiometrics
+
+    let context = LAContext()
+    if let cancelTitle = args["cancelTitle"] as? String, !cancelTitle.isEmpty {
+      context.localizedCancelTitle = cancelTitle
+    }
+    if let fallbackTitle = args["fallbackTitle"] as? String {
+      context.localizedFallbackTitle = fallbackTitle
+    }
+
+    var authError: NSError?
+    let canEvaluate = context.canEvaluatePolicy(policy, error: &authError)
+    let biometryType = Self.mapBiometryType(context.biometryType)
+    guard canEvaluate else {
+      result([
+        "ok": false,
+        "biometryType": biometryType,
+        "error": authError?.localizedDescription ?? "当前设备不支持本地身份验证",
+      ])
+      return
+    }
+
+    context.evaluatePolicy(policy, localizedReason: reason) { success, evalError in
+      DispatchQueue.main.async {
+        var payload: [String: Any] = [
+          "ok": success,
+          "biometryType": biometryType,
+        ]
+        if let err = evalError {
+          payload["error"] = err.localizedDescription
+        }
+        result(payload)
+      }
+    }
+  }
+
+  private static func parseSystemBridgeDate(_ value: Any?) -> Date? {
+    if let num = value as? NSNumber {
+      let raw = num.doubleValue
+      guard raw.isFinite else { return nil }
+      // Values > 1e10 are treated as epoch milliseconds; otherwise epoch seconds.
+      let seconds = abs(raw) > 10_000_000_000 ? (raw / 1000.0) : raw
+      return Date(timeIntervalSince1970: seconds)
+    }
+    if let str = value as? String {
+      let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty else { return nil }
+      if let num = Double(trimmed), num.isFinite {
+        let seconds = abs(num) > 10_000_000_000 ? (num / 1000.0) : num
+        return Date(timeIntervalSince1970: seconds)
+      }
+      let fracFmt = ISO8601DateFormatter()
+      fracFmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+      if let d = fracFmt.date(from: trimmed) {
+        return d
+      }
+      let baseFmt = ISO8601DateFormatter()
+      baseFmt.formatOptions = [.withInternetDateTime]
+      return baseFmt.date(from: trimmed)
+    }
+    return nil
+  }
+
+  private static func formatIsoDate(_ date: Date) -> String {
+    let fmt = ISO8601DateFormatter()
+    fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return fmt.string(from: date)
+  }
+
+  private static func cgColorToHex(_ cgColor: CGColor?) -> String? {
+    guard let cgColor = cgColor else { return nil }
+    let color = UIColor(cgColor: cgColor)
+    var r: CGFloat = 0
+    var g: CGFloat = 0
+    var b: CGFloat = 0
+    var a: CGFloat = 0
+    guard color.getRed(&r, green: &g, blue: &b, alpha: &a) else { return nil }
+    return String(
+      format: "#%02X%02X%02X",
+      max(0, min(255, Int((r * 255.0).rounded()))),
+      max(0, min(255, Int((g * 255.0).rounded()))),
+      max(0, min(255, Int((b * 255.0).rounded())))
+    )
+  }
+
+  private func ensureEventKitAccess(
+    entityType: EKEntityType,
+    completion: @escaping (Bool, String?) -> Void
+  ) {
+    if #available(iOS 17.0, *) {
+      let status = EKEventStore.authorizationStatus(for: entityType)
+      if status == .fullAccess {
+        completion(true, nil)
+        return
+      }
+      if status == .notDetermined {
+        let handler: (Bool, Error?) -> Void = { granted, error in
+          completion(granted, error?.localizedDescription)
+        }
+        if entityType == .event {
+          eventStore.requestFullAccessToEvents(completion: handler)
+        } else {
+          eventStore.requestFullAccessToReminders(completion: handler)
+        }
+        return
+      }
+      completion(false, entityType == .event ? "未授予日历完全访问权限" : "未授予提醒事项完全访问权限")
+    } else {
+      let status = EKEventStore.authorizationStatus(for: entityType)
+      if status == .authorized {
+        completion(true, nil)
+        return
+      }
+      if status == .notDetermined {
+        eventStore.requestAccess(to: entityType) { granted, error in
+          completion(granted, error?.localizedDescription)
+        }
+        return
+      }
+      completion(false, entityType == .event ? "未授予日历访问权限" : "未授予提醒事项访问权限")
+    }
+  }
+
+  private static func serializeCalendar(_ cal: EKCalendar) -> [String: Any] {
+    let typeName: String
+    switch cal.type {
+    case .local: typeName = "local"
+    case .calDAV: typeName = "calDAV"
+    case .exchange: typeName = "exchange"
+    case .subscription: typeName = "subscription"
+    case .birthday: typeName = "birthday"
+    @unknown default: typeName = "unknown"
+    }
+    var item: [String: Any] = [
+      "id": cal.calendarIdentifier,
+      "title": cal.title,
+      "type": typeName,
+      "allowsContentModifications": cal.allowsContentModifications,
+      "source": cal.source?.title ?? "",
+    ]
+    if let hex = cgColorToHex(cal.cgColor) {
+      item["color"] = hex
+    }
+    return item
+  }
+
+  private static func serializeEvent(_ event: EKEvent) -> [String: Any] {
+    let start = event.startDate ?? Date()
+    let end = event.endDate ?? start
+    var item: [String: Any] = [
+      "id": event.eventIdentifier ?? "",
+      "calendarId": event.calendar?.calendarIdentifier ?? "",
+      "title": event.title ?? "",
+      "startDate": formatIsoDate(start),
+      "endDate": formatIsoDate(end),
+      "startTimestampMs": Int64((start.timeIntervalSince1970 * 1000.0).rounded()),
+      "endTimestampMs": Int64((end.timeIntervalSince1970 * 1000.0).rounded()),
+      "isAllDay": event.isAllDay,
+    ]
+    if let notes = event.notes, !notes.isEmpty {
+      item["notes"] = notes
+    }
+    if let location = event.location, !location.isEmpty {
+      item["location"] = location
+    }
+    if let url = event.url?.absoluteString, !url.isEmpty {
+      item["url"] = url
+    }
+    return item
+  }
+
+  private static func serializeReminder(_ rem: EKReminder) -> [String: Any] {
+    var item: [String: Any] = [
+      "id": rem.calendarItemIdentifier,
+      "calendarId": rem.calendar?.calendarIdentifier ?? "",
+      "title": rem.title ?? "",
+      "isCompleted": rem.isCompleted,
+      "priority": rem.priority,
+    ]
+    if let notes = rem.notes, !notes.isEmpty {
+      item["notes"] = notes
+    }
+    if let dueComps = rem.dueDateComponents, let dueDate = Calendar.current.date(from: dueComps) {
+      item["dueDate"] = formatIsoDate(dueDate)
+      item["dueTimestampMs"] = Int64((dueDate.timeIntervalSince1970 * 1000.0).rounded())
+    }
+    if let compDate = rem.completionDate {
+      item["completionDate"] = formatIsoDate(compDate)
+      item["completionTimestampMs"] = Int64((compDate.timeIntervalSince1970 * 1000.0).rounded())
+    }
+    return item
+  }
+
+  private func handleCalendarListCalendars(args: [String: Any], result: @escaping FlutterResult) {
+    let rawEntity = (args["entityType"] as? String)?.lowercased() ?? "event"
+    let entityType: EKEntityType = (rawEntity == "reminder") ? .reminder : .event
+    ensureEventKitAccess(entityType: entityType) { [weak self] granted, errMsg in
+      guard let self = self else {
+        DispatchQueue.main.async { result(["ok": false, "error": "桥接实例已释放"]) }
+        return
+      }
+      guard granted else {
+        DispatchQueue.main.async {
+          result([
+            "ok": false,
+            "permissionDenied": true,
+            "error": errMsg ?? "未授予日历访问权限",
+          ])
+        }
+        return
+      }
+      self.eventKitQueue.async {
+        let calendars = self.eventStore.calendars(for: entityType).map { Self.serializeCalendar($0) }
+        DispatchQueue.main.async {
+          result(["ok": true, "calendars": calendars])
+        }
+      }
+    }
+  }
+
+  private func handleCalendarListEvents(args: [String: Any], result: @escaping FlutterResult) {
+    let now = Date()
+    let startDate = Self.parseSystemBridgeDate(args["startDate"]) ?? now.addingTimeInterval(-7 * 86400)
+    let endDate = Self.parseSystemBridgeDate(args["endDate"]) ?? now.addingTimeInterval(30 * 86400)
+    let safeEndDate = endDate >= startDate ? endDate : startDate.addingTimeInterval(86400)
+    let calendarIds = (args["calendarIds"] as? [String])?.filter { !$0.isEmpty }
+    let limit = max(1, min(1000, (args["limit"] as? NSNumber)?.intValue ?? 200))
+
+    ensureEventKitAccess(entityType: .event) { [weak self] granted, errMsg in
+      guard let self = self else {
+        DispatchQueue.main.async { result(["ok": false, "error": "桥接实例已释放"]) }
+        return
+      }
+      guard granted else {
+        DispatchQueue.main.async {
+          result([
+            "ok": false,
+            "permissionDenied": true,
+            "error": errMsg ?? "未授予日历访问权限",
+          ])
+        }
+        return
+      }
+      self.eventKitQueue.async {
+        var targetCalendars: [EKCalendar]? = nil
+        if let ids = calendarIds, !ids.isEmpty {
+          let idSet = Set(ids)
+          targetCalendars = self.eventStore.calendars(for: .event).filter { idSet.contains($0.calendarIdentifier) }
+        }
+        let predicate = self.eventStore.predicateForEvents(
+          withStart: startDate,
+          end: safeEndDate,
+          calendars: targetCalendars
+        )
+        let events = self.eventStore.events(matching: predicate)
+          .sorted { ($0.startDate ?? .distantPast) < ($1.startDate ?? .distantPast) }
+          .prefix(limit)
+          .map { Self.serializeEvent($0) }
+        DispatchQueue.main.async {
+          result(["ok": true, "events": Array(events)])
+        }
+      }
+    }
+  }
+
+  private func handleCalendarCreateEvent(args: [String: Any], result: @escaping FlutterResult) {
+    let title = ((args["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !title.isEmpty else {
+      result(["ok": false, "error": "日程标题不能为空"])
+      return
+    }
+    let startDate = Self.parseSystemBridgeDate(args["startDate"]) ?? Date()
+    let endDate = Self.parseSystemBridgeDate(args["endDate"]) ?? startDate.addingTimeInterval(3600)
+    let safeEndDate = endDate >= startDate ? endDate : startDate.addingTimeInterval(3600)
+    let notes = args["notes"] as? String
+    let location = args["location"] as? String
+    let urlString = args["url"] as? String
+    let isAllDay = (args["isAllDay"] as? Bool) ?? false
+    let calendarId = args["calendarId"] as? String
+
+    ensureEventKitAccess(entityType: .event) { [weak self] granted, errMsg in
+      guard let self = self else {
+        DispatchQueue.main.async { result(["ok": false, "error": "桥接实例已释放"]) }
+        return
+      }
+      guard granted else {
+        DispatchQueue.main.async {
+          result([
+            "ok": false,
+            "permissionDenied": true,
+            "error": errMsg ?? "未授予日历访问权限",
+          ])
+        }
+        return
+      }
+      self.eventKitQueue.async {
+        let targetCalendar: EKCalendar?
+        if let cid = calendarId, !cid.isEmpty {
+          targetCalendar = self.eventStore.calendar(withIdentifier: cid)
+        } else {
+          targetCalendar = self.eventStore.defaultCalendarForNewEvents
+        }
+        guard let cal = targetCalendar else {
+          DispatchQueue.main.async { result(["ok": false, "error": "未找到可用的目标日历"]) }
+          return
+        }
+        let event = EKEvent(eventStore: self.eventStore)
+        event.calendar = cal
+        event.title = title
+        event.startDate = startDate
+        event.endDate = safeEndDate
+        event.isAllDay = isAllDay
+        if let notes = notes { event.notes = notes }
+        if let location = location { event.location = location }
+        if let u = urlString, let parsedUrl = URL(string: u) { event.url = parsedUrl }
+        do {
+          try self.eventStore.save(event, span: .thisEvent, commit: true)
+          let serialized = Self.serializeEvent(event)
+          DispatchQueue.main.async {
+            result([
+              "ok": true,
+              "id": event.eventIdentifier ?? "",
+              "event": serialized,
+            ])
+          }
+        } catch {
+          DispatchQueue.main.async {
+            result(["ok": false, "error": error.localizedDescription])
+          }
+        }
+      }
+    }
+  }
+
+  private func handleCalendarDeleteEvent(args: [String: Any], result: @escaping FlutterResult) {
+    let eventId = ((args["id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !eventId.isEmpty else {
+      result(["ok": false, "error": "缺少日程 id"])
+      return
+    }
+    ensureEventKitAccess(entityType: .event) { [weak self] granted, errMsg in
+      guard let self = self else {
+        DispatchQueue.main.async { result(["ok": false, "error": "桥接实例已释放"]) }
+        return
+      }
+      guard granted else {
+        DispatchQueue.main.async {
+          result([
+            "ok": false,
+            "permissionDenied": true,
+            "error": errMsg ?? "未授予日历访问权限",
+          ])
+        }
+        return
+      }
+      self.eventKitQueue.async {
+        guard let event = self.eventStore.event(withIdentifier: eventId) else {
+          DispatchQueue.main.async {
+            result(["ok": false, "error": "未找到对应日程"])
+          }
+          return
+        }
+        do {
+          try self.eventStore.remove(event, span: .thisEvent, commit: true)
+          DispatchQueue.main.async {
+            result(["ok": true, "deleted": true, "id": eventId])
+          }
+        } catch {
+          DispatchQueue.main.async {
+            result(["ok": false, "error": error.localizedDescription])
+          }
+        }
+      }
+    }
+  }
+
+  private func handleReminderList(args: [String: Any], result: @escaping FlutterResult) {
+    let completedFilter = args["completed"] as? Bool
+    let calendarIds = (args["calendarIds"] as? [String])?.filter { !$0.isEmpty }
+    let limit = max(1, min(1000, (args["limit"] as? NSNumber)?.intValue ?? 200))
+
+    ensureEventKitAccess(entityType: .reminder) { [weak self] granted, errMsg in
+      guard let self = self else {
+        DispatchQueue.main.async { result(["ok": false, "error": "桥接实例已释放"]) }
+        return
+      }
+      guard granted else {
+        DispatchQueue.main.async {
+          result([
+            "ok": false,
+            "permissionDenied": true,
+            "error": errMsg ?? "未授予提醒事项访问权限",
+          ])
+        }
+        return
+      }
+      self.eventKitQueue.async {
+        var targetCalendars: [EKCalendar]? = nil
+        if let ids = calendarIds, !ids.isEmpty {
+          let idSet = Set(ids)
+          targetCalendars = self.eventStore.calendars(for: .reminder).filter { idSet.contains($0.calendarIdentifier) }
+        }
+        let predicate: NSPredicate
+        if let completed = completedFilter {
+          if completed {
+            predicate = self.eventStore.predicateForCompletedReminders(
+              withCompletionDateStarting: nil,
+              ending: nil,
+              calendars: targetCalendars
+            )
+          } else {
+            predicate = self.eventStore.predicateForIncompleteReminders(
+              withDueDateStarting: nil,
+              ending: nil,
+              calendars: targetCalendars
+            )
+          }
+        } else {
+          predicate = self.eventStore.predicateForReminders(in: targetCalendars)
+        }
+        self.eventStore.fetchReminders(matching: predicate) { reminders in
+          let mapped = (reminders ?? []).prefix(limit).map { Self.serializeReminder($0) }
+          DispatchQueue.main.async {
+            result(["ok": true, "reminders": Array(mapped)])
+          }
+        }
+      }
+    }
+  }
+
+  private func handleReminderCreate(args: [String: Any], result: @escaping FlutterResult) {
+    let title = ((args["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !title.isEmpty else {
+      result(["ok": false, "error": "提醒标题不能为空"])
+      return
+    }
+    let notes = args["notes"] as? String
+    let dueDate = Self.parseSystemBridgeDate(args["dueDate"])
+    let priority = max(0, min(9, (args["priority"] as? NSNumber)?.intValue ?? 0))
+    let calendarId = args["calendarId"] as? String
+
+    ensureEventKitAccess(entityType: .reminder) { [weak self] granted, errMsg in
+      guard let self = self else {
+        DispatchQueue.main.async { result(["ok": false, "error": "桥接实例已释放"]) }
+        return
+      }
+      guard granted else {
+        DispatchQueue.main.async {
+          result([
+            "ok": false,
+            "permissionDenied": true,
+            "error": errMsg ?? "未授予提醒事项访问权限",
+          ])
+        }
+        return
+      }
+      self.eventKitQueue.async {
+        let targetCalendar: EKCalendar?
+        if let cid = calendarId, !cid.isEmpty {
+          targetCalendar = self.eventStore.calendar(withIdentifier: cid)
+        } else {
+          targetCalendar = self.eventStore.defaultCalendarForNewReminders()
+        }
+        guard let cal = targetCalendar else {
+          DispatchQueue.main.async { result(["ok": false, "error": "未找到可用的提醒列表"]) }
+          return
+        }
+        let reminder = EKReminder(eventStore: self.eventStore)
+        reminder.calendar = cal
+        reminder.title = title
+        if let notes = notes { reminder.notes = notes }
+        reminder.priority = priority
+        if let due = dueDate {
+          reminder.dueDateComponents = Calendar.current.dateComponents(
+            [.year, .month, .day, .hour, .minute, .second],
+            from: due
+          )
+        }
+        do {
+          try self.eventStore.save(reminder, commit: true)
+          let serialized = Self.serializeReminder(reminder)
+          DispatchQueue.main.async {
+            result([
+              "ok": true,
+              "id": reminder.calendarItemIdentifier,
+              "reminder": serialized,
+            ])
+          }
+        } catch {
+          DispatchQueue.main.async {
+            result(["ok": false, "error": error.localizedDescription])
+          }
+        }
+      }
+    }
+  }
+
+  private func handleReminderComplete(args: [String: Any], result: @escaping FlutterResult) {
+    let reminderId = ((args["id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !reminderId.isEmpty else {
+      result(["ok": false, "error": "缺少提醒 id"])
+      return
+    }
+    let completed = (args["completed"] as? Bool) ?? true
+    ensureEventKitAccess(entityType: .reminder) { [weak self] granted, errMsg in
+      guard let self = self else {
+        DispatchQueue.main.async { result(["ok": false, "error": "桥接实例已释放"]) }
+        return
+      }
+      guard granted else {
+        DispatchQueue.main.async {
+          result([
+            "ok": false,
+            "permissionDenied": true,
+            "error": errMsg ?? "未授予提醒事项访问权限",
+          ])
+        }
+        return
+      }
+      self.eventKitQueue.async {
+        guard let reminder = self.eventStore.calendarItem(withIdentifier: reminderId) as? EKReminder else {
+          DispatchQueue.main.async {
+            result(["ok": false, "error": "未找到对应提醒事项"])
+          }
+          return
+        }
+        reminder.isCompleted = completed
+        reminder.completionDate = completed ? Date() : nil
+        do {
+          try self.eventStore.save(reminder, commit: true)
+          DispatchQueue.main.async {
+            result([
+              "ok": true,
+              "id": reminderId,
+              "isCompleted": completed,
+            ])
+          }
+        } catch {
+          DispatchQueue.main.async {
+            result(["ok": false, "error": error.localizedDescription])
+          }
+        }
+      }
+    }
+  }
+
+  private func ensureContactsAccess(completion: @escaping (Bool, String?) -> Void) {
+    let status = CNContactStore.authorizationStatus(for: .contacts)
+    if status == .authorized {
+      completion(true, nil)
+      return
+    }
+    if #available(iOS 18.0, *), status == .limited {
+      completion(true, nil)
+      return
+    }
+    if status == .notDetermined {
+      CNContactStore().requestAccess(for: .contacts) { granted, error in
+        completion(granted, error?.localizedDescription)
+      }
+      return
+    }
+    completion(false, "未授予通讯录访问权限")
+  }
+
+  private static func serializeContact(_ c: CNContact) -> [String: Any] {
+    let phones = c.phoneNumbers.map { $0.value.stringValue }.filter { !$0.isEmpty }
+    let emails = c.emailAddresses.map { String($0.value) }.filter { !$0.isEmpty }
+    let display = [c.givenName, c.familyName]
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty }
+      .joined(separator: " ")
+    return [
+      "id": c.identifier,
+      "givenName": c.givenName,
+      "familyName": c.familyName,
+      "displayName": display.isEmpty ? c.organizationName : display,
+      "organization": c.organizationName,
+      "phones": phones,
+      "emails": emails,
+    ]
+  }
+
+  private static let safeContactKeys: [CNKeyDescriptor] = [
+    CNContactIdentifierKey as CNKeyDescriptor,
+    CNContactGivenNameKey as CNKeyDescriptor,
+    CNContactFamilyNameKey as CNKeyDescriptor,
+    CNContactOrganizationNameKey as CNKeyDescriptor,
+    CNContactPhoneNumbersKey as CNKeyDescriptor,
+    CNContactEmailAddressesKey as CNKeyDescriptor,
+  ]
+
+  private func handleContactsSearch(args: [String: Any], result: @escaping FlutterResult) {
+    let query = ((args["query"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let limit = max(1, min(500, (args["limit"] as? NSNumber)?.intValue ?? 50))
+    ensureContactsAccess { granted, errMsg in
+      guard granted else {
+        DispatchQueue.main.async {
+          result([
+            "ok": false,
+            "permissionDenied": true,
+            "error": errMsg ?? "未授予通讯录访问权限",
+          ])
+        }
+        return
+      }
+      DispatchQueue.global(qos: .userInitiated).async {
+        let store = CNContactStore()
+        let request = CNContactFetchRequest(keysToFetch: Self.safeContactKeys)
+        let needle = query.lowercased()
+        var matched: [[String: Any]] = []
+        do {
+          try store.enumerateContacts(with: request) { contact, stop in
+            if needle.isEmpty {
+              matched.append(Self.serializeContact(contact))
+            } else {
+              let fullName = "\(contact.givenName) \(contact.familyName) \(contact.familyName)\(contact.givenName)".lowercased()
+              let org = contact.organizationName.lowercased()
+              let phoneMatch = contact.phoneNumbers.contains { $0.value.stringValue.lowercased().contains(needle) }
+              let emailMatch = contact.emailAddresses.contains { String($0.value).lowercased().contains(needle) }
+              if fullName.contains(needle) || org.contains(needle) || phoneMatch || emailMatch {
+                matched.append(Self.serializeContact(contact))
+              }
+            }
+            if matched.count >= limit {
+              stop.pointee = true
+            }
+          }
+          DispatchQueue.main.async {
+            result(["ok": true, "contacts": matched, "total": matched.count])
+          }
+        } catch {
+          DispatchQueue.main.async {
+            result(["ok": false, "error": error.localizedDescription])
+          }
+        }
+      }
+    }
+  }
+
+  private func handleContactsGetAll(args: [String: Any], result: @escaping FlutterResult) {
+    let limit = max(1, min(1000, (args["limit"] as? NSNumber)?.intValue ?? 200))
+    let offset = max(0, (args["offset"] as? NSNumber)?.intValue ?? 0)
+    ensureContactsAccess { granted, errMsg in
+      guard granted else {
+        DispatchQueue.main.async {
+          result([
+            "ok": false,
+            "permissionDenied": true,
+            "error": errMsg ?? "未授予通讯录访问权限",
+          ])
+        }
+        return
+      }
+      DispatchQueue.global(qos: .userInitiated).async {
+        let store = CNContactStore()
+        let request = CNContactFetchRequest(keysToFetch: Self.safeContactKeys)
+        var items: [[String: Any]] = []
+        var total = 0
+        do {
+          try store.enumerateContacts(with: request) { contact, _ in
+            if total >= offset && items.count < limit {
+              items.append(Self.serializeContact(contact))
+            }
+            total += 1
+          }
+          DispatchQueue.main.async {
+            result(["ok": true, "contacts": items, "total": total])
+          }
+        } catch {
+          DispatchQueue.main.async {
+            result(["ok": false, "error": error.localizedDescription])
+          }
+        }
+      }
+    }
+  }
+
+  private static func loadVisionImageData(args: [String: Any]) -> (data: Data?, error: String?) {
+    if let typed = args["bytes"] as? FlutterStandardTypedData {
+      guard !typed.data.isEmpty, typed.data.count <= gbMaxAttachmentBytes else {
+        return (nil, "图片数据为空或超过 32MB 限制")
+      }
+      return (typed.data, nil)
+    }
+    if let rawBase64 = args["base64"] as? String {
+      let trimmed = rawBase64.trimmingCharacters(in: .whitespacesAndNewlines)
+      let payload: String
+      if let commaIdx = trimmed.firstIndex(of: ","), trimmed.hasPrefix("data:") {
+        payload = String(trimmed[trimmed.index(after: commaIdx)...])
+      } else {
+        payload = trimmed
+      }
+      guard let decoded = Data(base64Encoded: payload, options: .ignoreUnknownCharacters),
+            !decoded.isEmpty,
+            decoded.count <= gbMaxAttachmentBytes else {
+        return (nil, "Base64 图片解码失败或超过 32MB 限制")
+      }
+      return (decoded, nil)
+    }
+    if let rawPath = args["path"] as? String {
+      let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty, !trimmed.contains("\0") else {
+        return (nil, "图片路径无效")
+      }
+      let fileUrl = URL(fileURLWithPath: trimmed).standardizedFileURL
+      guard let values = try? fileUrl.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+            values.isRegularFile == true else {
+        return (nil, "图片文件不存在或不是常规文件")
+      }
+      if let size = values.fileSize, size > gbMaxAttachmentBytes {
+        return (nil, "图片文件超过 32MB 限制")
+      }
+      guard let data = try? Data(contentsOf: fileUrl, options: [.mappedIfSafe]), !data.isEmpty else {
+        return (nil, "无法读取图片文件")
+      }
+      return (data, nil)
+    }
+    return (nil, "缺少图片输入（需提供 base64、bytes 或 path）")
+  }
+
+  private func handleVisionRecognizeText(args: [String: Any], result: @escaping FlutterResult) {
+    let accurate = (args["accurate"] as? Bool) ?? true
+    let usesLanguageCorrection = (args["usesLanguageCorrection"] as? Bool) ?? true
+    let languages = (args["languages"] as? [String])?.filter { !$0.isEmpty } ?? []
+
+    DispatchQueue.global(qos: .userInitiated).async {
+      let loaded = Self.loadVisionImageData(args: args)
+      guard let imageData = loaded.data else {
+        DispatchQueue.main.async {
+          result(["ok": false, "error": loaded.error ?? "图片数据无效"])
+        }
+        return
+      }
+
+      let request = VNRecognizeTextRequest()
+      request.recognitionLevel = accurate ? .accurate : .fast
+      request.usesLanguageCorrection = usesLanguageCorrection
+      if #available(iOS 16.0, *) {
+        request.automaticallyDetectsLanguage = true
+      }
+      if !languages.isEmpty {
+        request.recognitionLanguages = languages
+      }
+
+      let handler = VNImageRequestHandler(data: imageData, options: [:])
+      do {
+        try handler.perform([request])
+        let observations = request.results ?? []
+        var lines: [String] = []
+        var blocks: [[String: Any]] = []
+        for obs in observations {
+          guard let candidate = obs.topCandidates(1).first else { continue }
+          let box = obs.boundingBox
+          let topY = max(0.0, min(1.0, 1.0 - box.origin.y - box.size.height))
+          lines.append(candidate.string)
+          blocks.append([
+            "text": candidate.string,
+            "confidence": Double(candidate.confidence),
+            "boundingBox": [
+              "x": Double(box.origin.x),
+              "y": Double(topY),
+              "width": Double(box.size.width),
+              "height": Double(box.size.height),
+            ],
+          ])
+        }
+        DispatchQueue.main.async {
+          result([
+            "ok": true,
+            "text": lines.joined(separator: "\n"),
+            "blocks": blocks,
+          ])
+        }
+      } catch {
+        DispatchQueue.main.async {
+          result(["ok": false, "error": error.localizedDescription])
+        }
+      }
+    }
+  }
+
+  private func handleDeviceGetStatus(result: @escaping FlutterResult) {
+    let snapshot: [String: Any] = runOnMainSync {
+      let device = UIDevice.current
+      if !device.isBatteryMonitoringEnabled {
+        device.isBatteryMonitoringEnabled = true
+      }
+      let rawBattery = device.batteryLevel
+      let batteryLevel: Double = rawBattery >= 0 ? Double(max(0.0, min(1.0, rawBattery))) : -1.0
+      let batteryState: String
+      switch device.batteryState {
+      case .charging: batteryState = "charging"
+      case .unplugged: batteryState = "unplugged"
+      case .full: batteryState = "full"
+      case .unknown: batteryState = "unknown"
+      @unknown default: batteryState = "unknown"
+      }
+
+      let activeScene = gbActiveWindow()?.windowScene
+      let screen = activeScene?.screen ?? UIScreen.main
+      let brightness = Double(max(0.0, min(1.0, screen.brightness)))
+
+      let orientation: String
+      if let interfaceOrientation = activeScene?.interfaceOrientation {
+        switch interfaceOrientation {
+        case .portrait: orientation = "portrait"
+        case .portraitUpsideDown: orientation = "portraitUpsideDown"
+        case .landscapeLeft: orientation = "landscapeLeft"
+        case .landscapeRight: orientation = "landscapeRight"
+        default: orientation = "unknown"
+        }
+      } else {
+        switch device.orientation {
+        case .portrait: orientation = "portrait"
+        case .portraitUpsideDown: orientation = "portraitUpsideDown"
+        case .landscapeLeft: orientation = "landscapeLeft"
+        case .landscapeRight: orientation = "landscapeRight"
+        default: orientation = "unknown"
+        }
+      }
+
+      return [
+        "ok": true,
+        "batteryLevel": batteryLevel,
+        "batteryState": batteryState,
+        "isLowPowerMode": ProcessInfo.processInfo.isLowPowerModeEnabled,
+        "brightness": brightness,
+        "orientation": orientation,
+        "platform": "ios",
+      ]
+    }
+    result(snapshot)
+  }
+
+  private func handleDeviceSetBrightness(args: [String: Any], result: @escaping FlutterResult) {
+    guard let raw = (args["brightness"] as? NSNumber)?.doubleValue, raw.isFinite else {
+      result(["ok": false, "error": "缺少有效的 brightness 参数（0.0..1.0）"])
+      return
+    }
+    let clamped = max(0.0, min(1.0, raw))
+    runOnMainSync {
+      let screen = gbActiveWindow()?.windowScene?.screen ?? UIScreen.main
+      screen.brightness = CGFloat(clamped)
+    }
+    result(["ok": true, "brightness": clamped])
   }
 }

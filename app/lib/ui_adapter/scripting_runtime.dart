@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 
 import 'scripting_modules.dart';
 import 'scripting_parser.dart';
@@ -145,6 +147,7 @@ class _ScUserFunction extends ScriptingCallable {
     required this.params,
     required this.body,
     required this.isAsync,
+    this.isGenerator = false,
     this.name,
     this.superClass,
   });
@@ -154,11 +157,18 @@ class _ScUserFunction extends ScriptingCallable {
   final List<ScFuncParam> params;
   final ScNode body;
   final bool isAsync;
+  final bool isGenerator;
   final String? name;
   final _ScClassDef? superClass;
 
   @override
   Object? callSync(List<Object?> args, {Object? thisObj}) {
+    if (isGenerator) {
+      if (isAsync) {
+        return engine._createAsyncGenerator(this, args, thisObj: thisObj);
+      }
+      return engine._createSyncGenerator(this, args, thisObj: thisObj);
+    }
     if (isAsync) {
       return ScriptingPromise(callAsync(args, thisObj: thisObj));
     }
@@ -166,7 +176,13 @@ class _ScUserFunction extends ScriptingCallable {
   }
 
   @override
-  Future<Object?> callAsync(List<Object?> args, {Object? thisObj}) {
+  Future<Object?> callAsync(List<Object?> args, {Object? thisObj}) async {
+    if (isGenerator) {
+      if (isAsync) {
+        return engine._createAsyncGenerator(this, args, thisObj: thisObj);
+      }
+      return engine._createSyncGenerator(this, args, thisObj: thisObj);
+    }
     return engine._invokeUserAsync(this, args, thisObj: thisObj);
   }
 }
@@ -189,9 +205,9 @@ class _ScClassDef {
   final _ScClassDef? superClass;
   final _ScUserFunction? ctor;
   final List<ScClassField> instanceFields;
-  final Map<String, _ScUserFunction> methods;
-  final Map<String, _ScUserFunction> getters;
-  final Map<String, _ScUserFunction> setters;
+  final Map<String, ScriptingCallable> methods;
+  final Map<String, ScriptingCallable> getters;
+  final Map<String, ScriptingCallable> setters;
 
   bool isSubclassOf(_ScClassDef target) {
     _ScClassDef? cur = this;
@@ -202,7 +218,7 @@ class _ScClassDef {
     return false;
   }
 
-  _ScUserFunction? lookupMethod(String key) {
+  ScriptingCallable? lookupMethod(String key) {
     _ScClassDef? cur = this;
     while (cur != null) {
       final m = cur.methods[key];
@@ -212,7 +228,7 @@ class _ScClassDef {
     return null;
   }
 
-  _ScUserFunction? lookupGetter(String key) {
+  ScriptingCallable? lookupGetter(String key) {
     _ScClassDef? cur = this;
     while (cur != null) {
       final g = cur.getters[key];
@@ -222,7 +238,7 @@ class _ScClassDef {
     return null;
   }
 
-  _ScUserFunction? lookupSetter(String key) {
+  ScriptingCallable? lookupSetter(String key) {
     _ScClassDef? cur = this;
     while (cur != null) {
       final s = cur.setters[key];
@@ -233,7 +249,46 @@ class _ScClassDef {
   }
 }
 
-/// JS-compatible RegExp wrapper preserving flags (`g`, `i`, `m`, `s`) alongside Dart's [RegExp].
+/// JS-compatible RegExp match array exposing `.groups`, `.index`, and `.input`.
+class _ScRegExpMatch extends ListBase<Object?> {
+  _ScRegExpMatch(
+    this._items, {
+    required this.index,
+    required this.input,
+    this.groups,
+  });
+
+  final List<Object?> _items;
+  final int index;
+  final String input;
+  final Map<String, Object?>? groups;
+
+  @override
+  int get length => _items.length;
+
+  @override
+  set length(int newLength) => _items.length = newLength;
+
+  @override
+  Object? operator [](int i) => _items[i];
+
+  @override
+  void operator []=(int i, Object? value) => _items[i] = value;
+
+  static _ScRegExpMatch fromDartMatch(RegExpMatch m, String input) {
+    final items = <Object?>[for (var i = 0; i <= m.groupCount; i++) m.group(i)];
+    Map<String, Object?>? groups;
+    final names = m.groupNames;
+    if (names.isNotEmpty) {
+      groups = <String, Object?>{
+        for (final name in names) name: m.namedGroup(name),
+      };
+    }
+    return _ScRegExpMatch(items, index: m.start, input: input, groups: groups);
+  }
+}
+
+/// JS-compatible RegExp wrapper preserving flags (`g`, `i`, `m`, `s`, `u`, `y`) alongside Dart's [RegExp].
 class _ScRegExp {
   _ScRegExp(this.source, this.flags)
       : regex = RegExp(
@@ -241,18 +296,207 @@ class _ScRegExp {
           caseSensitive: !flags.contains('i'),
           multiLine: flags.contains('m'),
           dotAll: flags.contains('s'),
+          unicode: flags.contains('u'),
         );
 
   final String source;
   final String flags;
   final RegExp regex;
+  int lastIndex = 0;
 
   bool get global => flags.contains('g');
   bool get ignoreCase => flags.contains('i');
   bool get multiline => flags.contains('m');
+  bool get dotAll => flags.contains('s');
+  bool get unicode => flags.contains('u');
+  bool get sticky => flags.contains('y');
+
+  RegExpMatch? execMatch(String input) {
+    if (!global && !sticky) {
+      return regex.firstMatch(input);
+    }
+    if (lastIndex < 0 || lastIndex > input.length) {
+      lastIndex = 0;
+      return null;
+    }
+    if (sticky) {
+      final m = regex.matchAsPrefix(input, lastIndex) as RegExpMatch?;
+      if (m == null) {
+        lastIndex = 0;
+        return null;
+      }
+      lastIndex = m.end;
+      return m;
+    }
+    final m = regex.allMatches(input, lastIndex).firstOrNull;
+    if (m == null) {
+      lastIndex = 0;
+      return null;
+    }
+    lastIndex = m.end == m.start ? m.end + 1 : m.end;
+    return m;
+  }
 
   @override
   String toString() => '/$source/$flags';
+}
+
+/// ES6 `Proxy(target, handler)` runtime wrapper.
+class _ScProxy {
+  _ScProxy(this.target, this.handler);
+
+  final Object target;
+  final Map<String, Object?> handler;
+  bool revoked = false;
+}
+
+/// Sentinel for WeakMap null values so `.has(k)` distinguishes stored `null` from missing keys.
+final Object _weakMapNullSentinel = Object();
+
+/// Reactive hook state backing `useAgentResponse()`.
+class _AgentResponseState {
+  String status = 'idle';
+  String text = '';
+  Object? error;
+  int requestId = 0;
+  bool cancelled = false;
+}
+
+/// WidgetsBindingObserver bridge for `useWindowDimensions` and `useKeyboardVisible`.
+class _ViewportMetricsObserver with WidgetsBindingObserver {
+  _ViewportMetricsObserver(this.onMetricsChanged);
+
+  final VoidCallback onMetricsChanged;
+
+  @override
+  void didChangeMetrics() {
+    onMetricsChanged();
+  }
+}
+
+/// Internal pause signal thrown inside a sync generator step when a `yield` or `yield*` is hit.
+class _SyncYieldPause {
+  const _SyncYieldPause(this.value, {this.delegate = false});
+  final Object? value;
+  final bool delegate;
+}
+
+/// Internal resume command sent into an `async function*` coroutine.
+class _AsyncGenResume {
+  const _AsyncGenResume.next(this.value)
+      : isReturn = false,
+        isThrow = false;
+  const _AsyncGenResume.ret(this.value)
+      : isReturn = true,
+        isThrow = false;
+  const _AsyncGenResume.err(this.value)
+      : isReturn = false,
+        isThrow = true;
+
+  final Object? value;
+  final bool isReturn;
+  final bool isThrow;
+}
+
+/// Active coroutine context for `async function*` execution.
+class _AsyncGenContext {
+  Completer<Map<String, Object?>>? pendingStep;
+  Completer<_AsyncGenResume>? resumeCompleter;
+  bool started = false;
+  bool done = false;
+
+  Future<Object?> yieldValue(Object? value) async {
+    final step = pendingStep;
+    pendingStep = null;
+    if (step != null && !step.isCompleted) {
+      step.complete(<String, Object?>{'value': value, 'done': false});
+    }
+    final nextResume = Completer<_AsyncGenResume>();
+    resumeCompleter = nextResume;
+    final cmd = await nextResume.future;
+    if (cmd.isReturn) {
+      throw _ReturnSignal(cmd.value);
+    }
+    if (cmd.isThrow) {
+      throw _JsThrown(cmd.value);
+    }
+    return cmd.value;
+  }
+}
+
+sealed class _SyncGenFrame {}
+
+class _SyncBlockFrame extends _SyncGenFrame {
+  _SyncBlockFrame(this.stmts, this.env);
+  List<ScStmt> stmts;
+  final _JsEnv env;
+  int index = 0;
+}
+
+class _SyncExprResumeFrame extends _SyncGenFrame {
+  _SyncExprResumeFrame(this.expr, this.env, this.onComplete);
+  final ScExpr expr;
+  final _JsEnv env;
+  final void Function(Object? value) onComplete;
+  final List<Object?> yieldResults = <Object?>[];
+}
+
+abstract class _SyncLoopFrame extends _SyncGenFrame {
+  _SyncLoopFrame(this.label);
+  final String? label;
+}
+
+class _SyncWhileFrame extends _SyncLoopFrame {
+  _SyncWhileFrame(this.stmt, this.env) : super(null);
+  final ScWhileStmt stmt;
+  final _JsEnv env;
+}
+
+class _SyncDoWhileFrame extends _SyncLoopFrame {
+  _SyncDoWhileFrame(this.stmt, this.env) : super(null);
+  final ScDoWhileStmt stmt;
+  final _JsEnv env;
+  bool first = true;
+}
+
+class _SyncForFrame extends _SyncLoopFrame {
+  _SyncForFrame(this.stmt, this.loopEnv) : super(null);
+  final ScForStmt stmt;
+  final _JsEnv loopEnv;
+  bool initialized = false;
+  bool needsUpdate = false;
+}
+
+class _SyncForOfFrame extends _SyncLoopFrame {
+  _SyncForOfFrame(this.stmt, this.items, this.env) : super(null);
+  final ScForOfInStmt stmt;
+  final List<Object?> items;
+  final _JsEnv env;
+  int index = 0;
+}
+
+class _SyncTryFrame extends _SyncGenFrame {
+  _SyncTryFrame(this.stmt, this.env);
+  final ScTryStmt stmt;
+  final _JsEnv env;
+  bool enteredTry = false;
+  int phase = 0; // 0 = try, 1 = catch, 2 = finally
+  Object? pendingAbrupt;
+}
+
+class _SyncYieldStarFrame extends _SyncGenFrame {
+  _SyncYieldStarFrame({
+    required this.iterator,
+    required this.nextFn,
+    this.returnFn,
+    this.throwFn,
+  });
+  final Map<String, Object?> iterator;
+  final ScriptingCallable nextFn;
+  final ScriptingCallable? returnFn;
+  final ScriptingCallable? throwFn;
+  bool hasStepped = false;
+  Object? pendingSent;
 }
 
 /// Sentinel exceptions for control flow inside statement evaluation.
@@ -406,6 +650,10 @@ class _MemoDeps {
   bool? reducedMotion;
   bool readColorScheme = false;
   String? colorScheme;
+  bool readKeyboardVisible = false;
+  bool? keyboardVisible;
+  bool readWindowDimensions = false;
+  Map<String, Object?>? windowDimensions;
   final Map<Object, Object?> contexts = <Object, Object?>{};
 }
 
@@ -414,12 +662,16 @@ class _MemoDepFrame {
     required this.entryThemeSnapshot,
     required this.entryReducedMotion,
     required this.entryColorScheme,
+    required this.entryKeyboardVisible,
+    required this.entryWindowDimensions,
     required this.entryContextDepth,
   });
 
   final Map<String, Object?> entryThemeSnapshot;
   final bool entryReducedMotion;
   final String entryColorScheme;
+  final bool entryKeyboardVisible;
+  final Map<String, Object?> entryWindowDimensions;
   final int entryContextDepth;
   final _MemoDeps deps = _MemoDeps();
 }
@@ -460,12 +712,14 @@ class _PendingEffect {
 
 class _PresentedEntry {
   _PresentedEntry({
+    required this.id,
     required this.element,
     required this.completer,
     this.title,
     this.asSheet = false,
   });
 
+  final int id;
   final ScriptingVNode element;
   final Completer<Object?> completer;
   final String? title;
@@ -481,6 +735,8 @@ class ScriptingEngine extends ChangeNotifier {
     this.colorSchemeProvider,
     this.themeSnapshotProvider,
     this.reducedMotionProvider,
+    this.keyboardVisibleProvider,
+    this.windowDimensionsProvider,
     this.onExitRequested,
     this.restrictedPreview = false,
     this.isolationLabel = '试用中已隔离',
@@ -496,6 +752,8 @@ class ScriptingEngine extends ChangeNotifier {
   final String Function()? colorSchemeProvider;
   final Map<String, dynamic> Function()? themeSnapshotProvider;
   final bool Function()? reducedMotionProvider;
+  final bool Function()? keyboardVisibleProvider;
+  final Map<String, Object?> Function()? windowDimensionsProvider;
   final VoidCallback? onExitRequested;
 
   final String isolationLabel;
@@ -541,6 +799,182 @@ class ScriptingEngine extends ChangeNotifier {
   final List<_PendingEffect> _pendingEffects = <_PendingEffect>[];
   final Map<int, Timer> _timers = <int, Timer>{};
   int _nextTimerId = 1;
+  int _nextPresentedId = 1;
+
+  // Reactive viewport & keyboard subscription state
+  _ViewportMetricsObserver? _viewportObserver;
+  final Set<String> _keyboardVisibleSubscribers = <String>{};
+  final Set<String> _windowDimensionSubscribers = <String>{};
+  bool? _viewportKeyboardOverride;
+  Map<String, Object?>? _viewportDimensionsOverride;
+  bool? _lastObservedKeyboardVisible;
+  Map<String, Object?>? _lastObservedWindowDimensions;
+  final List<_AsyncGenContext> _asyncGenStack = <_AsyncGenContext>[];
+
+  void _ensureViewportObserverAttached() {
+    if (_disposed || _viewportObserver != null) return;
+    try {
+      final binding = WidgetsBinding.instance;
+      _lastObservedKeyboardVisible = _readCurrentKeyboardVisible();
+      _lastObservedWindowDimensions = _readCurrentWindowDimensions();
+      final obs = _ViewportMetricsObserver(_onPlatformMetricsChanged);
+      binding.addObserver(obs);
+      _viewportObserver = obs;
+    } catch (_) {
+      // Pure Dart unit tests without WidgetsFlutterBinding initialized.
+    }
+  }
+
+  void _onPlatformMetricsChanged() {
+    if (_disposed) return;
+    final nextKb = _readCurrentKeyboardVisible();
+    final nextDims = _readCurrentWindowDimensions();
+    var changed = false;
+    if (_lastObservedKeyboardVisible != nextKb) {
+      _lastObservedKeyboardVisible = nextKb;
+      for (final slotKey in _keyboardVisibleSubscribers) {
+        _markSlotDirty(slotKey);
+      }
+      changed = true;
+    }
+    if (!_windowDimsEqual(_lastObservedWindowDimensions, nextDims)) {
+      _lastObservedWindowDimensions = nextDims;
+      for (final slotKey in _windowDimensionSubscribers) {
+        _markSlotDirty(slotKey);
+      }
+      changed = true;
+    }
+    if (changed) {
+      _scheduleNotify();
+    }
+  }
+
+  static bool _windowDimsEqual(Map<String, Object?>? a, Map<String, Object?>? b) {
+    if (a == null || b == null) return a == b;
+    return a['width'] == b['width'] &&
+        a['height'] == b['height'] &&
+        a['scale'] == b['scale'];
+  }
+
+  /// Updates viewport dimensions and/or keyboard visibility explicitly (e.g. from host
+  /// MediaQuery or tests) and triggers reactive re-renders for subscribed components.
+  void updateViewportMetrics({
+    double? width,
+    double? height,
+    double? scale,
+    bool? keyboardVisible,
+  }) {
+    if (_disposed) return;
+    var changed = false;
+    if (keyboardVisible != null) {
+      final prev = _readCurrentKeyboardVisible();
+      _viewportKeyboardOverride = keyboardVisible;
+      _lastObservedKeyboardVisible = keyboardVisible;
+      if (prev != keyboardVisible) {
+        for (final slotKey in _keyboardVisibleSubscribers) {
+          _markSlotDirty(slotKey);
+        }
+        changed = true;
+      }
+    }
+    if (width != null || height != null || scale != null) {
+      final prev = _readCurrentWindowDimensions();
+      final next = <String, Object?>{
+        'width': width ?? prev['width'] ?? 390.0,
+        'height': height ?? prev['height'] ?? 844.0,
+        'scale': scale ?? prev['scale'] ?? 2.0,
+      };
+      _viewportDimensionsOverride = next;
+      _lastObservedWindowDimensions = next;
+      if (!_windowDimsEqual(prev, next)) {
+        for (final slotKey in _windowDimensionSubscribers) {
+          _markSlotDirty(slotKey);
+        }
+        changed = true;
+      }
+    }
+    if (changed) {
+      _scheduleNotify();
+    }
+  }
+
+  /// Syncs viewport metrics from a Flutter [BuildContext] via `MediaQuery`.
+  void syncViewportFromContext(BuildContext context) {
+    final mq = MediaQuery.maybeOf(context);
+    if (mq == null) return;
+    updateViewportMetrics(
+      width: mq.size.width,
+      height: mq.size.height,
+      scale: mq.devicePixelRatio,
+      keyboardVisible: mq.viewInsets.bottom > 0,
+    );
+  }
+
+  bool _readCurrentKeyboardVisible() {
+    if (_viewportKeyboardOverride != null) return _viewportKeyboardOverride!;
+    if (keyboardVisibleProvider != null) return keyboardVisibleProvider!();
+    try {
+      final views = WidgetsBinding.instance.platformDispatcher.views;
+      if (views.isNotEmpty) {
+        final v = views.first;
+        final dpr = v.devicePixelRatio > 0 ? v.devicePixelRatio : 1.0;
+        return (v.viewInsets.bottom / dpr) > 0;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  Map<String, Object?> _readCurrentWindowDimensions([Map<String, Object?>? hostBindings]) {
+    if (_viewportDimensionsOverride != null) {
+      return Map<String, Object?>.from(_viewportDimensionsOverride!);
+    }
+    if (windowDimensionsProvider != null) {
+      return Map<String, Object?>.from(windowDimensionsProvider!());
+    }
+    try {
+      final views = WidgetsBinding.instance.platformDispatcher.views;
+      if (views.isNotEmpty) {
+        final v = views.first;
+        if (v.physicalSize.width > 0 && v.physicalSize.height > 0) {
+          final dpr = v.devicePixelRatio > 0 ? v.devicePixelRatio : 1.0;
+          return <String, Object?>{
+            'width': v.physicalSize.width / dpr,
+            'height': v.physicalSize.height / dpr,
+            'scale': dpr,
+          };
+        }
+      }
+    } catch (_) {}
+    final dev = hostBindings?['Device'];
+    if (dev is Map && dev['screen'] is Map) {
+      return Map<String, Object?>.from(dev['screen'] as Map);
+    }
+    return const <String, Object?>{'width': 390.0, 'height': 844.0, 'scale': 2.0};
+  }
+
+  void _runSlotCleanups(_HookSlot slot) {
+    _keyboardVisibleSubscribers.remove(slot.slotKey);
+    _windowDimensionSubscribers.remove(slot.slotKey);
+    for (final cleanup in slot.effectCleanups.values) {
+      try {
+        cleanup?.callSync(const []);
+      } catch (_) {}
+    }
+    slot.effectCleanups.clear();
+  }
+
+  void _cleanupHookSlotsWithPrefix(String prefix) {
+    final matching = _hookSlots.keys
+        .where((k) => k == prefix || k.startsWith('$prefix/') || k.startsWith('$prefix[') || k.startsWith('$prefix.'))
+        .toList(growable: false);
+    for (final path in matching) {
+      _mountedPathsLastRender.remove(path);
+      final slot = _hookSlots.remove(path);
+      if (slot != null) {
+        _runSlotCleanups(slot);
+      }
+    }
+  }
 
   @visibleForTesting
   int get activeTimerCount => _timers.length;
@@ -637,14 +1071,15 @@ class ScriptingEngine extends ChangeNotifier {
     bool asSheet = false,
   }) {
     final completer = Completer<Object?>();
+    final id = _nextPresentedId++;
     if (_rootElement == null && !asSheet) {
       _rootElement = element;
       _scheduleNotify();
       // For the primary root `Navigation.present(<App />)`, keep promise pending until dismissed or exit.
-      _presentedStack.add(_PresentedEntry(element: element, completer: completer, title: title));
+      _presentedStack.add(_PresentedEntry(id: id, element: element, completer: completer, title: title));
     } else {
       _presentedStack.add(
-        _PresentedEntry(element: element, completer: completer, title: title, asSheet: asSheet),
+        _PresentedEntry(id: id, element: element, completer: completer, title: title, asSheet: asSheet),
       );
       _scheduleNotify();
     }
@@ -662,18 +1097,22 @@ class ScriptingEngine extends ChangeNotifier {
   bool dismissPresented([Object? result]) {
     if (_presentedStack.length > 1) {
       final top = _presentedStack.removeLast();
+      _cleanupHookSlotsWithPrefix('present_${top.id}');
       if (!top.completer.isCompleted) top.completer.complete(result);
       _scheduleNotify();
       return true;
     }
     if (_presentedStack.length == 1 && _rootElement != _presentedStack.first.element) {
       final top = _presentedStack.removeLast();
+      _cleanupHookSlotsWithPrefix('present_${top.id}');
       if (!top.completer.isCompleted) top.completer.complete(result);
       _scheduleNotify();
       return true;
     }
     if (_presentedStack.isNotEmpty) {
       final top = _presentedStack.removeLast();
+      _cleanupHookSlotsWithPrefix('present_${top.id}');
+      _cleanupHookSlotsWithPrefix('root');
       if (!top.completer.isCompleted) top.completer.complete(result);
       _scheduleNotify();
       return false;
@@ -685,8 +1124,10 @@ class ScriptingEngine extends ChangeNotifier {
     _exited = true;
     while (_presentedStack.isNotEmpty) {
       final top = _presentedStack.removeLast();
+      _cleanupHookSlotsWithPrefix('present_${top.id}');
       if (!top.completer.isCompleted) top.completer.complete(value);
     }
+    _cleanupHookSlotsWithPrefix('root');
     onExitRequested?.call();
     _scheduleNotify();
   }
@@ -779,7 +1220,10 @@ class ScriptingEngine extends ChangeNotifier {
     _renderRootReducedMotion = reducedMotionProvider?.call();
     _renderRootThemeSnapshot = _resolveRootThemeSnapshot();
     try {
-      final expanded = _expandVNode(active, 'root', seenPaths);
+      final rootPath = _presentedStack.isNotEmpty && !identical(active, _rootElement)
+          ? 'present_${_presentedStack.last.id}'
+          : 'root';
+      final expanded = _expandVNode(active, rootPath, seenPaths);
       _lastRenderSteps = _steps;
       _dirtySlotKeys.clear();
       // Cleanup unmounted component hooks
@@ -787,11 +1231,7 @@ class ScriptingEngine extends ChangeNotifier {
       for (final path in unmounted) {
         final slot = _hookSlots.remove(path);
         if (slot != null) {
-          for (final cleanup in slot.effectCleanups.values) {
-            try {
-              cleanup?.callSync(const []);
-            } catch (_) {}
-          }
+          _runSlotCleanups(slot);
         }
       }
       _mountedPathsLastRender
@@ -812,6 +1252,8 @@ class ScriptingEngine extends ChangeNotifier {
           }
 
           for (final eff in batch) {
+            // Skip effects for components that unmounted before the microtask ran.
+            if (!identical(_hookSlots[eff.slot.slotKey], eff.slot)) continue;
             final prevCleanup = eff.slot.effectCleanups[eff.index];
             if (prevCleanup != null) {
               try {
@@ -822,7 +1264,13 @@ class ScriptingEngine extends ChangeNotifier {
             try {
               final ret = eff.callback.callSync(const []);
               if (ret is ScriptingCallable) {
-                eff.slot.effectCleanups[eff.index] = ret;
+                if (identical(_hookSlots[eff.slot.slotKey], eff.slot)) {
+                  eff.slot.effectCleanups[eff.index] = ret;
+                } else {
+                  try {
+                    ret.callSync(const []);
+                  } catch (_) {}
+                }
               } else if (ret is ScriptingPromise) {
                 ret.future.catchError((Object err) {
                   reportError(err);
@@ -985,6 +1433,74 @@ class ScriptingEngine extends ChangeNotifier {
         expandedProps[entry.key] = _expandChildren(v, '$path.prop.${entry.key}', seenPaths);
       } else {
         expandedProps[entry.key] = v;
+      }
+    }
+
+    // For controlled TabView (`selection` or `tabIndex` prop), only expand the active tab's
+    // component subtree so switching tabs unmounts inactive tabs and runs their useEffect cleanups.
+    if (node.tag == 'TabView' &&
+        (node.props.containsKey('selection') || node.props.containsKey('tabIndex'))) {
+      final flatRawTabs = <ScriptingVNode>[];
+      void collectTabChildren(List<Object?> list) {
+        for (final item in list) {
+          if (item is List) {
+            collectTabChildren(item);
+          } else if (item is ScriptingVNode) {
+            if (item.isFragment) {
+              collectTabChildren(item.children);
+            } else {
+              flatRawTabs.add(item);
+            }
+          }
+        }
+      }
+      collectTabChildren(node.children);
+      if (flatRawTabs.isNotEmpty) {
+        final rawSel = node.props['selection'] ?? node.props['tabIndex'];
+        Object? resolvedSel = rawSel;
+        if (rawSel is Map && rawSel['__gb_observable__'] is ScriptingObservable) {
+          resolvedSel = (rawSel['__gb_observable__'] as ScriptingObservable).value;
+        }
+        var activeIdx = 0;
+        if (resolvedSel is num) {
+          final byVal = flatRawTabs.indexWhere(
+            (tab) => tab.props['value'] == resolvedSel || tab.props['tag'] == resolvedSel,
+          );
+          activeIdx = (byVal >= 0 ? byVal : resolvedSel.toInt()).clamp(0, flatRawTabs.length - 1);
+        } else if (resolvedSel is String && resolvedSel.isNotEmpty) {
+          final matched = flatRawTabs.indexWhere(
+            (tab) => (tab.props['value'] ?? tab.props['tag'] ?? tab.props['title']).toString() == resolvedSel,
+          );
+          if (matched >= 0) activeIdx = matched;
+        }
+        final tabChildren = <Object?>[];
+        for (var i = 0; i < flatRawTabs.length; i++) {
+          final tab = flatRawTabs[i];
+          if (i == activeIdx) {
+            final expandedTab = _expandVNode(tab, '$path[$i]', seenPaths);
+            if (expandedTab != null) tabChildren.add(expandedTab);
+          } else {
+            final metaProps = <String, Object?>{};
+            tab.props.forEach((k, v) {
+              if (v is! ScriptingVNode) metaProps[k] = v;
+            });
+            tabChildren.add(
+              ScriptingVNode(
+                tag: tab.componentFn != null ? 'Group' : tab.tag,
+                props: metaProps,
+                children: const <Object?>[],
+                key: tab.key,
+              ),
+            );
+          }
+        }
+        return ScriptingVNode(
+          tag: node.tag,
+          props: expandedProps,
+          children: tabChildren,
+          key: node.key,
+          isFragment: node.isFragment,
+        );
       }
     }
 
@@ -1736,6 +2252,13 @@ class ScriptingEngine extends ChangeNotifier {
     if (deps.readColorScheme && deps.colorScheme != (colorSchemeProvider?.call() ?? 'dark')) {
       return false;
     }
+    if (deps.readKeyboardVisible && deps.keyboardVisible != _readCurrentKeyboardVisible()) {
+      return false;
+    }
+    if (deps.readWindowDimensions &&
+        !_windowDimsEqual(deps.windowDimensions, _readCurrentWindowDimensions())) {
+      return false;
+    }
     for (final entry in deps.contexts.entries) {
       if (!_sameValue(entry.value, _lookupContextValue(entry.key))) {
         return false;
@@ -1757,6 +2280,14 @@ class ScriptingEngine extends ChangeNotifier {
       if (childDeps.readColorScheme && !frame.deps.readColorScheme) {
         frame.deps.readColorScheme = true;
         frame.deps.colorScheme = frame.entryColorScheme;
+      }
+      if (childDeps.readKeyboardVisible && !frame.deps.readKeyboardVisible) {
+        frame.deps.readKeyboardVisible = true;
+        frame.deps.keyboardVisible = frame.entryKeyboardVisible;
+      }
+      if (childDeps.readWindowDimensions && !frame.deps.readWindowDimensions) {
+        frame.deps.readWindowDimensions = true;
+        frame.deps.windowDimensions = Map<String, Object?>.from(frame.entryWindowDimensions);
       }
       for (final ctxObj in childDeps.contexts.keys) {
         frame.deps.contexts.putIfAbsent(
@@ -1798,6 +2329,8 @@ class ScriptingEngine extends ChangeNotifier {
       entryThemeSnapshot: _currentThemeSnapshot(),
       entryReducedMotion: _currentReducedMotion(),
       entryColorScheme: colorSchemeProvider?.call() ?? 'dark',
+      entryKeyboardVisible: _readCurrentKeyboardVisible(),
+      entryWindowDimensions: _readCurrentWindowDimensions(),
       entryContextDepth: _contextStack.length,
     );
     _memoDepStack.add(frame);
@@ -1921,14 +2454,35 @@ class ScriptingEngine extends ChangeNotifier {
         });
       }),
       'useWindowDimensions': ScriptingHostFunction.sync((_) {
-        final dev = hostBindings['Device'];
-        if (dev is Map && dev['screen'] is Map) {
-          return Map<String, Object?>.from(dev['screen'] as Map);
+        _ensureViewportObserverAttached();
+        final slot = _activeHookSlot;
+        if (slot != null) {
+          _windowDimensionSubscribers.add(slot.slotKey);
         }
-        return const <String, Object?>{'width': 390.0, 'height': 844.0, 'scale': 2.0};
+        final current = _readCurrentWindowDimensions(hostBindings);
+        for (final frame in _memoDepStack) {
+          if (!frame.deps.readWindowDimensions) {
+            frame.deps.readWindowDimensions = true;
+            frame.deps.windowDimensions = Map<String, Object?>.from(frame.entryWindowDimensions);
+          }
+        }
+        return current;
       }),
       'useNavigation': ScriptingHostFunction.sync((_) => hostBindings['Navigation']),
-      'useKeyboardVisible': ScriptingHostFunction.sync((_) => false),
+      'useKeyboardVisible': ScriptingHostFunction.sync((_) {
+        _ensureViewportObserverAttached();
+        final slot = _activeHookSlot;
+        if (slot != null) {
+          _keyboardVisibleSubscribers.add(slot.slotKey);
+        }
+        for (final frame in _memoDepStack) {
+          if (!frame.deps.readKeyboardVisible) {
+            frame.deps.readKeyboardVisible = true;
+            frame.deps.keyboardVisible = frame.entryKeyboardVisible;
+          }
+        }
+        return _readCurrentKeyboardVisible();
+      }),
       'useEffectEvent': ScriptingHostFunction.sync((args) {
         final fn = args.isNotEmpty ? args[0] : null;
         return ScriptingHostFunction.sync((callArgs) {
@@ -1954,17 +2508,89 @@ class ScriptingEngine extends ChangeNotifier {
       'useCancelToken': ScriptingHostFunction.sync((_) => _createCancelTokenObject()),
       'useAgentResponse': ScriptingHostFunction.sync((args) {
         final gb = hostBindings['GrassBag'];
+        final slot = _activeHookSlot;
+        _AgentResponseState state;
+        String? ownerSlotKey;
+        if (slot != null) {
+          ownerSlotKey = slot.slotKey;
+          final idx = _activeHookIndex++;
+          if (idx >= slot.hooks.length) {
+            state = _AgentResponseState();
+            slot.hooks.add(state);
+          } else if (slot.hooks[idx] is _AgentResponseState) {
+            state = slot.hooks[idx] as _AgentResponseState;
+          } else {
+            state = _AgentResponseState();
+            slot.hooks[idx] = state;
+          }
+        } else {
+          state = _AgentResponseState();
+        }
+
+        void notifyStateChange() {
+          if (ownerSlotKey != null) _markSlotDirty(ownerSlotKey);
+          _scheduleNotify();
+        }
+
         return <String, Object?>{
-          'status': 'idle',
-          'text': '',
-          'error': null,
+          'status': state.status,
+          'text': state.text,
+          'error': state.error,
+          'loading': state.status == 'loading' || state.status == 'streaming',
           'send': ScriptingHostFunction.async((sendArgs) async {
-            if (gb is Map && gb['ai'] is Map && (gb['ai'] as Map)['ask'] is ScriptingCallable) {
-              return ((gb['ai'] as Map)['ask'] as ScriptingCallable).callAsync(sendArgs);
+            final reqId = ++state.requestId;
+            state.cancelled = false;
+            state.status = 'loading';
+            state.text = '';
+            state.error = null;
+            notifyStateChange();
+            try {
+              Object? rawResult = '';
+              if (gb is Map && gb['ai'] is Map && (gb['ai'] as Map)['ask'] is ScriptingCallable) {
+                rawResult = await ((gb['ai'] as Map)['ask'] as ScriptingCallable).callAsync(sendArgs);
+                if (rawResult is ScriptingPromise) {
+                  rawResult = await rawResult.future;
+                }
+              }
+              if (_disposed || state.cancelled || state.requestId != reqId) {
+                return state.text;
+              }
+              final resolvedText = rawResult is String
+                  ? rawResult
+                  : (rawResult is Map && rawResult['text'] != null
+                      ? rawResult['text'].toString()
+                      : _toJsString(rawResult));
+              state.status = 'done';
+              state.text = resolvedText;
+              state.error = null;
+              notifyStateChange();
+              return resolvedText;
+            } catch (e) {
+              if (_disposed || state.cancelled || state.requestId != reqId) {
+                return '';
+              }
+              state.status = 'error';
+              state.error = e is _JsThrown ? _formatJsValue(e.value) : e.toString();
+              notifyStateChange();
+              return '';
             }
-            return '';
           }),
-          'cancel': ScriptingHostFunction.sync((_) => null),
+          'cancel': ScriptingHostFunction.sync((_) {
+            state.requestId++;
+            state.cancelled = true;
+            state.status = 'cancelled';
+            notifyStateChange();
+            return null;
+          }),
+          'reset': ScriptingHostFunction.sync((_) {
+            state.requestId++;
+            state.cancelled = false;
+            state.status = 'idle';
+            state.text = '';
+            state.error = null;
+            notifyStateChange();
+            return null;
+          }),
         };
       }),
       'CancelToken': <String, Object?>{
@@ -2458,42 +3084,26 @@ class ScriptingEngine extends ChangeNotifier {
     });
 
     env.define('Object', <String, Object?>{
-      'keys': ScriptingHostFunction.sync(
-        (a) => a.isNotEmpty && a.first is Map
-            ? (a.first as Map)
-                .keys
-                .map((k) => k.toString())
-                .where((k) => !k.startsWith('__gb_') && k != '__ctor__' && k != '__call__')
-                .toList()
-            : <Object?>[],
-      ),
-      'values': ScriptingHostFunction.sync(
-        (a) => a.isNotEmpty && a.first is Map
-            ? [
-                for (final e in (a.first as Map).entries)
-                  if (!e.key.toString().startsWith('__gb_') && e.key != '__ctor__' && e.key != '__call__')
-                    e.value,
-              ]
-            : <Object?>[],
-      ),
-      'entries': ScriptingHostFunction.sync(
-        (a) => a.isNotEmpty && a.first is Map
-            ? [
-                for (final e in (a.first as Map).entries)
-                  if (!e.key.toString().startsWith('__gb_') && e.key != '__ctor__' && e.key != '__call__')
-                    <Object?>[e.key.toString(), e.value],
-              ]
-            : <Object?>[],
-      ),
+      'keys': ScriptingHostFunction.sync((a) => a.isNotEmpty ? _enumerableKeysOf(a.first) : <Object?>[]),
+      'values': ScriptingHostFunction.sync((a) {
+        if (a.isEmpty || a.first == null) return <Object?>[];
+        final target = a.first!;
+        return [for (final k in _enumerableKeysOf(target)) _getProperty(target, k)];
+      }),
+      'entries': ScriptingHostFunction.sync((a) {
+        if (a.isEmpty || a.first == null) return <Object?>[];
+        final target = a.first!;
+        return [for (final k in _enumerableKeysOf(target)) <Object?>[k, _getProperty(target, k)]];
+      }),
       'assign': ScriptingHostFunction.sync((a) {
-        if (a.isEmpty || a.first is! Map) return <String, Object?>{};
-        final target = a.first as Map;
+        if (a.isEmpty || a.first == null) return <String, Object?>{};
+        final target = a.first!;
         for (var i = 1; i < a.length; i++) {
-          if (a[i] is Map) {
-            (a[i] as Map).forEach((k, v) {
-              final ks = k.toString();
-              if (!ks.startsWith('__gb_')) target[ks] = v;
-            });
+          final src = a[i];
+          if (src is Map || src is _ScProxy) {
+            for (final k in _enumerableKeysOf(src)) {
+              _setProperty(target, k, _getProperty(src!, k));
+            }
           }
         }
         return target;
@@ -2511,8 +3121,8 @@ class ScriptingEngine extends ChangeNotifier {
         return out;
       }),
       'hasOwn': ScriptingHostFunction.sync((a) {
-        if (a.length < 2 || a.first is! Map) return false;
-        return (a.first as Map).containsKey(a[1]?.toString() ?? '');
+        if (a.length < 2 || a.first == null) return false;
+        return _hasOwnKey(a.first!, a[1]?.toString() ?? '');
       }),
       'is': ScriptingHostFunction.sync((a) {
         final x = a.isNotEmpty ? a[0] : null;
@@ -2520,38 +3130,24 @@ class ScriptingEngine extends ChangeNotifier {
         if (x is num && y is num && x.isNaN && y.isNaN) return true;
         return _strictEq(x, y);
       }),
-      'getOwnPropertyNames': ScriptingHostFunction.sync((a) {
-        final target = a.firstOrNull;
-        if (target is Map) {
-          return target.keys
-              .map((k) => k.toString())
-              .where((k) => !k.startsWith('__gb_') && k != '__ctor__' && k != '__call__')
-              .toList();
-        }
-        if (target is List) {
-          return [...List<String>.generate(target.length, (i) => i.toString()), 'length'];
-        }
-        return <Object?>[];
+      'getOwnPropertyNames': ScriptingHostFunction.sync(
+        (a) => a.isNotEmpty ? _ownKeysOf(a.first) : <Object?>[],
+      ),
+      'getOwnPropertyDescriptor': ScriptingHostFunction.sync((a) {
+        if (a.length < 2) return null;
+        return _getOwnPropertyDescriptorImpl(a[0], a[1]);
       }),
       'getPrototypeOf': ScriptingHostFunction.sync((_) => <String, Object?>{}),
       'setPrototypeOf': ScriptingHostFunction.sync((a) => a.firstOrNull),
       'prototype': <String, Object?>{
         'hasOwnProperty': ScriptingHostFunction.withThis((thisObj, a) {
           final key = a.isNotEmpty ? (a[0]?.toString() ?? '') : '';
-          if (thisObj is Map) {
-            return !key.startsWith('__gb_') && thisObj.containsKey(key);
-          }
-          if (thisObj is List) {
-            if (key == 'length') return true;
-            final idx = int.tryParse(key);
-            return idx != null && idx >= 0 && idx < thisObj.length;
-          }
-          return false;
+          return thisObj != null && _hasOwnKey(thisObj, key);
         }),
         'propertyIsEnumerable': ScriptingHostFunction.withThis((thisObj, a) {
           final key = a.isNotEmpty ? (a[0]?.toString() ?? '') : '';
           if (thisObj is Map) {
-            return !key.startsWith('__gb_') && thisObj.containsKey(key);
+            return _hasOwnKey(thisObj, key) && _isEnumerableKey(thisObj, key);
           }
           return false;
         }),
@@ -2563,10 +3159,13 @@ class ScriptingEngine extends ChangeNotifier {
           if (thisObj is bool) return '[object Boolean]';
           if (thisObj is ScriptingCallable) return '[object Function]';
           if (thisObj is _ScRegExp || thisObj is RegExp) return '[object RegExp]';
+          if (thisObj is _ScProxy) return '[object Object]';
           if (thisObj is Map) {
             if (thisObj.containsKey('__gb_date__')) return '[object Date]';
             if (thisObj.containsKey('__gb_map__')) return '[object Map]';
             if (thisObj.containsKey('__gb_set__')) return '[object Set]';
+            if (thisObj.containsKey('__gb_weakmap__')) return '[object WeakMap]';
+            if (thisObj.containsKey('__gb_weakset__')) return '[object WeakSet]';
             if (thisObj.containsKey('__gb_uint8__')) return '[object Uint8Array]';
             if (thisObj['__gb_error__'] == true) return '[object Error]';
             return '[object Object]';
@@ -2590,22 +3189,17 @@ class ScriptingEngine extends ChangeNotifier {
         return out;
       }),
       'defineProperty': ScriptingHostFunction.sync((a) {
-        if (a.length >= 3 && a[0] is Map && a[2] is Map) {
-          final target = a[0] as Map;
-          final key = a[1]?.toString() ?? '';
-          final desc = a[2] as Map;
-          if (desc.containsKey('value')) {
-            target[key] = desc['value'];
-          }
-          if (desc['get'] is ScriptingCallable) {
-            final getters = target.putIfAbsent('__gb_getters__', () => <String, ScriptingCallable>{})
-                as Map<String, ScriptingCallable>;
-            getters[key] = desc['get'] as ScriptingCallable;
-          }
-          if (desc['set'] is ScriptingCallable) {
-            final setters = target.putIfAbsent('__gb_setters__', () => <String, ScriptingCallable>{})
-                as Map<String, ScriptingCallable>;
-            setters[key] = desc['set'] as ScriptingCallable;
+        if (a.length >= 3) {
+          _definePropertyImpl(a[0], a[1], a[2]);
+        }
+        return a.firstOrNull;
+      }),
+      'defineProperties': ScriptingHostFunction.sync((a) {
+        if (a.length >= 2 && a[1] is Map) {
+          final target = a[0];
+          final props = a[1] as Map;
+          for (final k in _enumerableKeysOf(props)) {
+            _definePropertyImpl(target, k, props[k]);
           }
         }
         return a.firstOrNull;
@@ -2889,6 +3483,97 @@ class ScriptingEngine extends ChangeNotifier {
     env.define('Set', <String, Object?>{
       '__gb_builtin_type__': 'Set',
       '__ctor__': ScriptingHostFunction.sync((a) => _createJsSet(a.firstOrNull)),
+    });
+
+    env.define('WeakMap', <String, Object?>{
+      '__gb_builtin_type__': 'WeakMap',
+      '__ctor__': ScriptingHostFunction.sync((a) => _createJsWeakMap(a.firstOrNull)),
+    });
+
+    env.define('WeakSet', <String, Object?>{
+      '__gb_builtin_type__': 'WeakSet',
+      '__ctor__': ScriptingHostFunction.sync((a) => _createJsWeakSet(a.firstOrNull)),
+    });
+
+    env.define('Proxy', <String, Object?>{
+      '__gb_builtin_type__': 'Proxy',
+      '__ctor__': ScriptingHostFunction.sync((a) {
+        if (a.length < 2 || a[0] == null || a[1] is! Map) {
+          throw _JsThrown(<String, Object?>{
+            '__gb_error__': true,
+            'name': 'TypeError',
+            'message': 'Cannot create proxy with a non-object as target or handler',
+          });
+        }
+        return _ScProxy(a[0]!, Map<String, Object?>.from(a[1] as Map));
+      }),
+      'revocable': ScriptingHostFunction.sync((a) {
+        if (a.length < 2 || a[0] == null || a[1] is! Map) {
+          throw _JsThrown(<String, Object?>{
+            '__gb_error__': true,
+            'name': 'TypeError',
+            'message': 'Cannot create proxy with a non-object as target or handler',
+          });
+        }
+        final proxy = _ScProxy(a[0]!, Map<String, Object?>.from(a[1] as Map));
+        return <String, Object?>{
+          'proxy': proxy,
+          'revoke': ScriptingHostFunction.sync((_) {
+            proxy.revoked = true;
+            return null;
+          }),
+        };
+      }),
+    });
+
+    env.define('Reflect', <String, Object?>{
+      'get': ScriptingHostFunction.sync((a) {
+        if (a.isEmpty || a[0] == null) return null;
+        final target = a[0]!;
+        final prop = a.length > 1 ? a[1] : null;
+        final receiver = a.length > 2 ? a[2] : target;
+        return _reflectGet(target, prop, receiver);
+      }),
+      'set': ScriptingHostFunction.sync((a) {
+        if (a.length < 2 || a[0] == null) return false;
+        final target = a[0]!;
+        final prop = a[1];
+        final value = a.length > 2 ? a[2] : null;
+        final receiver = a.length > 3 ? a[3] : target;
+        return _reflectSet(target, prop, value, receiver);
+      }),
+      'has': ScriptingHostFunction.sync((a) {
+        if (a.length < 2) return false;
+        return _hasProperty(a[0], a[1]);
+      }),
+      'deleteProperty': ScriptingHostFunction.sync((a) {
+        if (a.length < 2) return false;
+        return _deleteProperty(a[0], a[1]);
+      }),
+      'ownKeys': ScriptingHostFunction.sync((a) => a.isNotEmpty ? _ownKeysOf(a[0]) : <Object?>[]),
+      'apply': ScriptingHostFunction.sync((a) {
+        if (a.isEmpty) return null;
+        final target = a[0];
+        final thisArg = a.length > 1 ? a[1] : null;
+        final argList = a.length > 2 ? (_extractIterable(a[2]) ?? const <Object?>[]) : const <Object?>[];
+        return _invokeCallableSync(target, argList, thisObj: thisArg);
+      }),
+      'construct': ScriptingHostFunction.sync((a) {
+        if (a.isEmpty) return <String, Object?>{};
+        final target = a[0];
+        final argList = a.length > 1 ? (_extractIterable(a[1]) ?? const <Object?>[]) : const <Object?>[];
+        return _constructTargetSync(target, argList);
+      }),
+      'defineProperty': ScriptingHostFunction.sync((a) {
+        if (a.length < 3) return false;
+        return _definePropertyImpl(a[0], a[1], a[2]);
+      }),
+      'getOwnPropertyDescriptor': ScriptingHostFunction.sync((a) {
+        if (a.length < 2) return null;
+        return _getOwnPropertyDescriptorImpl(a[0], a[1]);
+      }),
+      'getPrototypeOf': ScriptingHostFunction.sync((_) => <String, Object?>{}),
+      'setPrototypeOf': ScriptingHostFunction.sync((_) => true),
     });
 
     env.define('URLSearchParams', <String, Object?>{
@@ -3969,6 +4654,21 @@ class ScriptingEngine extends ChangeNotifier {
         final f = raw['__gb_formdata__'] as List<List<Object?>>;
         return [for (final pair in f) <Object?>[pair[0], pair[1]]];
       }
+      final iterMethod = raw['Symbol(Symbol.iterator)'];
+      if (iterMethod is ScriptingCallable) {
+        final iterator = iterMethod.callSync(const [], thisObj: raw);
+        if (iterator is Map && iterator['next'] is ScriptingCallable) {
+          final nextFn = iterator['next'] as ScriptingCallable;
+          final out = <Object?>[];
+          var guard = 0;
+          while (guard++ < 100000) {
+            final step = nextFn.callSync(const [], thisObj: iterator);
+            if (step is! Map || _isTruthy(step['done'])) break;
+            out.add(step['value']);
+          }
+          return out;
+        }
+      }
     }
     return null;
   }
@@ -4382,6 +5082,582 @@ class ScriptingEngine extends ChangeNotifier {
     return obj;
   }
 
+  static bool _isValidWeakKey(Object? key) {
+    return key != null && key is! num && key is! String && key is! bool;
+  }
+
+  Map<String, Object?> _createJsWeakMap(Object? init) {
+    final store = Expando<Object>('ScWeakMap');
+    void setEntry(Object? k, Object? v) {
+      if (!_isValidWeakKey(k)) {
+        throw _JsThrown(const <String, Object?>{
+          '__gb_error__': true,
+          'name': 'TypeError',
+          'message': 'Invalid value used as weak map key',
+        });
+      }
+      store[k!] = v ?? _weakMapNullSentinel;
+    }
+
+    final initial = _extractIterable(init);
+    if (initial != null) {
+      for (final entry in initial) {
+        if (entry is List && entry.isNotEmpty) {
+          setEntry(entry[0], entry.length > 1 ? entry[1] : null);
+        }
+      }
+    }
+    late final Map<String, Object?> obj;
+    obj = <String, Object?>{
+      '__gb_weakmap__': store,
+      'get': ScriptingHostFunction.sync((a) {
+        final k = a.firstOrNull;
+        if (!_isValidWeakKey(k)) return null;
+        final raw = store[k!];
+        if (raw == null || identical(raw, _weakMapNullSentinel)) return null;
+        return raw;
+      }),
+      'set': ScriptingHostFunction.sync((a) {
+        setEntry(a.firstOrNull, a.length > 1 ? a[1] : null);
+        return obj;
+      }),
+      'has': ScriptingHostFunction.sync((a) {
+        final k = a.firstOrNull;
+        if (!_isValidWeakKey(k)) return false;
+        return store[k!] != null;
+      }),
+      'delete': ScriptingHostFunction.sync((a) {
+        final k = a.firstOrNull;
+        if (!_isValidWeakKey(k)) return false;
+        final existed = store[k!] != null;
+        if (existed) store[k] = null;
+        return existed;
+      }),
+    };
+    return obj;
+  }
+
+  Map<String, Object?> _createJsWeakSet(Object? init) {
+    final store = Expando<bool>('ScWeakSet');
+    void addEntry(Object? v) {
+      if (!_isValidWeakKey(v)) {
+        throw _JsThrown(const <String, Object?>{
+          '__gb_error__': true,
+          'name': 'TypeError',
+          'message': 'Invalid value used in weak set',
+        });
+      }
+      store[v!] = true;
+    }
+
+    final initial = _extractIterable(init);
+    if (initial != null) {
+      for (final v in initial) {
+        addEntry(v);
+      }
+    }
+    late final Map<String, Object?> obj;
+    obj = <String, Object?>{
+      '__gb_weakset__': store,
+      'add': ScriptingHostFunction.sync((a) {
+        addEntry(a.firstOrNull);
+        return obj;
+      }),
+      'has': ScriptingHostFunction.sync((a) {
+        final v = a.firstOrNull;
+        if (!_isValidWeakKey(v)) return false;
+        return store[v!] == true;
+      }),
+      'delete': ScriptingHostFunction.sync((a) {
+        final v = a.firstOrNull;
+        if (!_isValidWeakKey(v)) return false;
+        final existed = store[v!] == true;
+        if (existed) store[v] = null;
+        return existed;
+      }),
+    };
+    return obj;
+  }
+
+  static bool _isInternalMapKey(String key) =>
+      key.startsWith('__gb_') || key == '__ctor__' || key == '__call__';
+
+  static bool _isEnumerableKey(Map target, String key) {
+    if (_isInternalMapKey(key)) return false;
+    final descriptors = target['__gb_descriptors__'];
+    if (descriptors is Map && descriptors[key] is Map) {
+      final desc = descriptors[key] as Map;
+      if (desc.containsKey('enumerable')) {
+        return _isTruthy(desc['enumerable']);
+      }
+    }
+    return true;
+  }
+
+  static bool _hasOwnKey(Object target, String key) {
+    if (_isInternalMapKey(key)) return false;
+    if (target is _ScProxy) {
+      if (target.revoked) {
+        throw _JsThrown(const <String, Object?>{
+          '__gb_error__': true,
+          'name': 'TypeError',
+          'message': "Cannot perform 'has' on a proxy that has been revoked",
+        });
+      }
+      return _hasOwnKey(target.target, key);
+    }
+    if (target is Map) {
+      if (target.containsKey(key)) return true;
+      final getters = target['__gb_getters__'];
+      if (getters is Map && getters.containsKey(key)) return true;
+      final setters = target['__gb_setters__'];
+      if (setters is Map && setters.containsKey(key)) return true;
+      return false;
+    }
+    if (target is List) {
+      if (key == 'length') return true;
+      final idx = int.tryParse(key);
+      return idx != null && idx >= 0 && idx < target.length;
+    }
+    return false;
+  }
+
+  List<Object?> _ownKeysOf(Object? target) {
+    if (target == null) return <Object?>[];
+    if (target is _ScProxy) {
+      if (target.revoked) {
+        throw _JsThrown(const <String, Object?>{
+          '__gb_error__': true,
+          'name': 'TypeError',
+          'message': "Cannot perform 'ownKeys' on a proxy that has been revoked",
+        });
+      }
+      final trap = target.handler['ownKeys'];
+      if (trap is ScriptingCallable) {
+        final res = trap.callSync(<Object?>[target.target], thisObj: target.handler);
+        return _extractIterable(res) ?? <Object?>[];
+      }
+      return _ownKeysOf(target.target);
+    }
+    if (target is Map) {
+      final seen = <String>{};
+      final out = <Object?>[];
+      for (final k in target.keys) {
+        final ks = k.toString();
+        if (!_isInternalMapKey(ks) && seen.add(ks)) {
+          out.add(ks);
+        }
+      }
+      final getters = target['__gb_getters__'];
+      if (getters is Map) {
+        for (final k in getters.keys) {
+          final ks = k.toString();
+          if (!_isInternalMapKey(ks) && seen.add(ks)) out.add(ks);
+        }
+      }
+      final setters = target['__gb_setters__'];
+      if (setters is Map) {
+        for (final k in setters.keys) {
+          final ks = k.toString();
+          if (!_isInternalMapKey(ks) && seen.add(ks)) out.add(ks);
+        }
+      }
+      return out;
+    }
+    if (target is List) {
+      return [...List<String>.generate(target.length, (i) => i.toString()), 'length'];
+    }
+    return <Object?>[];
+  }
+
+  List<Object?> _enumerableKeysOf(Object? target) {
+    if (target == null) return <Object?>[];
+    if (target is _ScProxy) {
+      final keys = _ownKeysOf(target);
+      final rawTarget = target.target;
+      if (rawTarget is Map) {
+        return [
+          for (final k in keys)
+            if (_isEnumerableKey(rawTarget, k.toString())) k,
+        ];
+      }
+      return keys;
+    }
+    if (target is Map) {
+      return [
+        for (final k in _ownKeysOf(target))
+          if (_isEnumerableKey(target, k.toString())) k,
+      ];
+    }
+    if (target is List) {
+      return List<Object?>.generate(target.length, (i) => i.toString());
+    }
+    return <Object?>[];
+  }
+
+  bool _definePropertyImpl(Object? target, Object? prop, Object? descriptor) {
+    if (target == null || descriptor is! Map) return false;
+    final key = prop?.toString() ?? '';
+    if (target is _ScProxy) {
+      if (target.revoked) {
+        throw _JsThrown(const <String, Object?>{
+          '__gb_error__': true,
+          'name': 'TypeError',
+          'message': "Cannot perform 'defineProperty' on a proxy that has been revoked",
+        });
+      }
+      final trap = target.handler['defineProperty'];
+      if (trap is ScriptingCallable) {
+        return _isTruthy(trap.callSync(<Object?>[target.target, key, descriptor], thisObj: target.handler));
+      }
+      return _definePropertyImpl(target.target, prop, descriptor);
+    }
+    if (target is! Map) return false;
+    final descriptors = target.putIfAbsent(
+      '__gb_descriptors__',
+      () => <String, Map<String, Object?>>{},
+    ) as Map<String, Map<String, Object?>>;
+    final existed = _hasOwnKey(target, key);
+    final prevDesc = descriptors[key];
+    final isAccessor = descriptor.containsKey('get') || descriptor.containsKey('set');
+    final nextDesc = <String, Object?>{
+      'enumerable': descriptor.containsKey('enumerable')
+          ? _isTruthy(descriptor['enumerable'])
+          : (prevDesc != null ? _isTruthy(prevDesc['enumerable']) : existed),
+      'configurable': descriptor.containsKey('configurable')
+          ? _isTruthy(descriptor['configurable'])
+          : (prevDesc != null ? _isTruthy(prevDesc['configurable']) : existed),
+    };
+    if (isAccessor) {
+      target.remove(key);
+      final getters = target.putIfAbsent('__gb_getters__', () => <String, ScriptingCallable>{})
+          as Map<String, ScriptingCallable>;
+      final setters = target.putIfAbsent('__gb_setters__', () => <String, ScriptingCallable>{})
+          as Map<String, ScriptingCallable>;
+      if (descriptor.containsKey('get')) {
+        if (descriptor['get'] is ScriptingCallable) {
+          getters[key] = descriptor['get'] as ScriptingCallable;
+          nextDesc['get'] = descriptor['get'];
+        } else {
+          getters.remove(key);
+          nextDesc['get'] = null;
+        }
+      } else if (getters.containsKey(key)) {
+        nextDesc['get'] = getters[key];
+      } else {
+        nextDesc['get'] = null;
+      }
+      if (descriptor.containsKey('set')) {
+        if (descriptor['set'] is ScriptingCallable) {
+          setters[key] = descriptor['set'] as ScriptingCallable;
+          nextDesc['set'] = descriptor['set'];
+        } else {
+          setters.remove(key);
+          nextDesc['set'] = null;
+        }
+      } else if (setters.containsKey(key)) {
+        nextDesc['set'] = setters[key];
+      } else {
+        nextDesc['set'] = null;
+      }
+    } else {
+      final getters = target['__gb_getters__'];
+      if (getters is Map) getters.remove(key);
+      final setters = target['__gb_setters__'];
+      if (setters is Map) setters.remove(key);
+      if (descriptor.containsKey('value')) {
+        target[key] = descriptor['value'];
+      } else if (!target.containsKey(key)) {
+        target[key] = null;
+      }
+      nextDesc['value'] = target[key];
+      nextDesc['writable'] = descriptor.containsKey('writable')
+          ? _isTruthy(descriptor['writable'])
+          : (prevDesc != null && prevDesc.containsKey('writable')
+              ? _isTruthy(prevDesc['writable'])
+              : existed);
+    }
+    descriptors[key] = nextDesc;
+    return true;
+  }
+
+  Map<String, Object?>? _getOwnPropertyDescriptorImpl(Object? target, Object? prop) {
+    if (target == null) return null;
+    final key = prop?.toString() ?? '';
+    if (target is _ScProxy) {
+      if (target.revoked) {
+        throw _JsThrown(const <String, Object?>{
+          '__gb_error__': true,
+          'name': 'TypeError',
+          'message': "Cannot perform 'getOwnPropertyDescriptor' on a proxy that has been revoked",
+        });
+      }
+      final trap = target.handler['getOwnPropertyDescriptor'];
+      if (trap is ScriptingCallable) {
+        final res = trap.callSync(<Object?>[target.target, key], thisObj: target.handler);
+        return res is Map ? Map<String, Object?>.from(res) : null;
+      }
+      return _getOwnPropertyDescriptorImpl(target.target, prop);
+    }
+    if (target is Map) {
+      if (!_hasOwnKey(target, key)) return null;
+      final descriptors = target['__gb_descriptors__'];
+      if (descriptors is Map && descriptors[key] is Map) {
+        final stored = Map<String, Object?>.from(descriptors[key] as Map);
+        if (!stored.containsKey('get') && !stored.containsKey('set')) {
+          stored['value'] = target[key];
+        }
+        return stored;
+      }
+      final getters = target['__gb_getters__'];
+      final setters = target['__gb_setters__'];
+      final hasGet = getters is Map && getters.containsKey(key);
+      final hasSet = setters is Map && setters.containsKey(key);
+      if (hasGet || hasSet) {
+        return <String, Object?>{
+          'get': hasGet ? getters[key] : null,
+          'set': hasSet ? setters[key] : null,
+          'enumerable': true,
+          'configurable': true,
+        };
+      }
+      return <String, Object?>{
+        'value': target[key],
+        'writable': true,
+        'enumerable': true,
+        'configurable': true,
+      };
+    }
+    if (target is List) {
+      if (key == 'length') {
+        return <String, Object?>{
+          'value': target.length,
+          'writable': true,
+          'enumerable': false,
+          'configurable': false,
+        };
+      }
+      final idx = int.tryParse(key);
+      if (idx != null && idx >= 0 && idx < target.length) {
+        return <String, Object?>{
+          'value': target[idx],
+          'writable': true,
+          'enumerable': true,
+          'configurable': true,
+        };
+      }
+    }
+    return null;
+  }
+
+  Object? _reflectGet(Object target, Object? prop, Object? receiver) {
+    if (target is _ScProxy) {
+      if (target.revoked) {
+        throw _JsThrown(const <String, Object?>{
+          '__gb_error__': true,
+          'name': 'TypeError',
+          'message': "Cannot perform 'get' on a proxy that has been revoked",
+        });
+      }
+      final trap = target.handler['get'];
+      if (trap is ScriptingCallable) {
+        return trap.callSync(<Object?>[target.target, prop?.toString() ?? '', receiver], thisObj: target.handler);
+      }
+      return _reflectGet(target.target, prop, receiver);
+    }
+    if (target is Map) {
+      final key = prop?.toString() ?? '';
+      if (target.containsKey('__gb_getters__')) {
+        final getters = target['__gb_getters__'] as Map<String, ScriptingCallable>;
+        final getter = getters[key];
+        if (getter != null) return getter.callSync(const [], thisObj: receiver);
+      }
+      if (target.containsKey('__gb_instance_of__')) {
+        final clsDef = target['__gb_instance_of__'] as _ScClassDef;
+        if (!target.containsKey(key)) {
+          final getter = clsDef.lookupGetter(key);
+          if (getter != null) return getter.callSync(const [], thisObj: receiver);
+        }
+      }
+    }
+    return _getProperty(target, prop);
+  }
+
+  bool _reflectSet(Object target, Object? prop, Object? value, Object? receiver) {
+    if (target is _ScProxy) {
+      if (target.revoked) {
+        throw _JsThrown(const <String, Object?>{
+          '__gb_error__': true,
+          'name': 'TypeError',
+          'message': "Cannot perform 'set' on a proxy that has been revoked",
+        });
+      }
+      final trap = target.handler['set'];
+      if (trap is ScriptingCallable) {
+        return _isTruthy(
+          trap.callSync(<Object?>[target.target, prop?.toString() ?? '', value, receiver], thisObj: target.handler),
+        );
+      }
+      return _reflectSet(target.target, prop, value, receiver);
+    }
+    if (target is Map) {
+      final key = prop?.toString() ?? '';
+      final descriptors = target['__gb_descriptors__'];
+      if (descriptors is Map && descriptors[key] is Map) {
+        final desc = descriptors[key] as Map;
+        if (desc.containsKey('writable') && !_isTruthy(desc['writable'])) {
+          return false;
+        }
+      }
+      if (target.containsKey('__gb_setters__')) {
+        final setters = target['__gb_setters__'] as Map<String, ScriptingCallable>;
+        final setter = setters[key];
+        if (setter != null) {
+          setter.callSync([value], thisObj: receiver);
+          return true;
+        }
+      }
+    }
+    _setProperty(target, prop, value);
+    return true;
+  }
+
+  bool _hasProperty(Object? target, Object? prop) {
+    if (target == null) return false;
+    final key = prop?.toString() ?? '';
+    if (target is _ScProxy) {
+      if (target.revoked) {
+        throw _JsThrown(const <String, Object?>{
+          '__gb_error__': true,
+          'name': 'TypeError',
+          'message': "Cannot perform 'has' on a proxy that has been revoked",
+        });
+      }
+      final trap = target.handler['has'];
+      if (trap is ScriptingCallable) {
+        return _isTruthy(trap.callSync(<Object?>[target.target, key], thisObj: target.handler));
+      }
+      return _hasProperty(target.target, prop);
+    }
+    if (target is Map) {
+      if (key.startsWith('#')) {
+        final priv = target['__gb_private__'];
+        if (priv is Map && priv.containsKey(key)) return true;
+        if (target['__gb_instance_of__'] is _ScClassDef) {
+          final clsDef = target['__gb_instance_of__'] as _ScClassDef;
+          return clsDef.lookupMethod(key) != null ||
+              clsDef.lookupGetter(key) != null ||
+              clsDef.lookupSetter(key) != null;
+        }
+        return false;
+      }
+      if (target.containsKey(key)) return true;
+      final getters = target['__gb_getters__'];
+      if (getters is Map && getters.containsKey(key)) return true;
+      final setters = target['__gb_setters__'];
+      if (setters is Map && setters.containsKey(key)) return true;
+      if (target['__gb_instance_of__'] is _ScClassDef) {
+        final clsDef = target['__gb_instance_of__'] as _ScClassDef;
+        if (clsDef.lookupMethod(key) != null ||
+            clsDef.lookupGetter(key) != null ||
+            clsDef.lookupSetter(key) != null) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (target is List) {
+      final idx = prop is num ? prop.toInt() : int.tryParse(key);
+      return idx != null && idx >= 0 && idx < target.length;
+    }
+    return false;
+  }
+
+  bool _deleteProperty(Object? target, Object? prop) {
+    if (target == null) return false;
+    final key = prop?.toString() ?? '';
+    if (target is _ScProxy) {
+      if (target.revoked) {
+        throw _JsThrown(const <String, Object?>{
+          '__gb_error__': true,
+          'name': 'TypeError',
+          'message': "Cannot perform 'deleteProperty' on a proxy that has been revoked",
+        });
+      }
+      final trap = target.handler['deleteProperty'];
+      if (trap is ScriptingCallable) {
+        return _isTruthy(trap.callSync(<Object?>[target.target, key], thisObj: target.handler));
+      }
+      return _deleteProperty(target.target, prop);
+    }
+    if (target is Map) {
+      final descriptors = target['__gb_descriptors__'];
+      if (descriptors is Map && descriptors[key] is Map) {
+        final desc = descriptors[key] as Map;
+        if (desc.containsKey('configurable') && !_isTruthy(desc['configurable'])) {
+          return false;
+        }
+        descriptors.remove(key);
+      }
+      target.remove(key);
+      final getters = target['__gb_getters__'];
+      if (getters is Map) getters.remove(key);
+      final setters = target['__gb_setters__'];
+      if (setters is Map) setters.remove(key);
+      return true;
+    }
+    return false;
+  }
+
+  Object? _invokeCallableSync(Object? target, List<Object?> args, {Object? thisObj}) {
+    if (target is _ScProxy) {
+      if (target.revoked) {
+        throw _JsThrown(const <String, Object?>{
+          '__gb_error__': true,
+          'name': 'TypeError',
+          'message': "Cannot perform 'apply' on a proxy that has been revoked",
+        });
+      }
+      final trap = target.handler['apply'];
+      if (trap is ScriptingCallable) {
+        return trap.callSync(<Object?>[target.target, thisObj, args], thisObj: target.handler);
+      }
+      return _invokeCallableSync(target.target, args, thisObj: thisObj);
+    }
+    Object? callee = target;
+    if (callee is Map && callee['__call__'] is ScriptingCallable) {
+      callee = callee['__call__'];
+    }
+    if (callee is ScriptingCallable) {
+      return callee.callSync(args, thisObj: thisObj);
+    }
+    throw ScriptingRuntimeError('尝试调用非函数对象 ($target)');
+  }
+
+  Object? _constructTargetSync(Object? target, List<Object?> args) {
+    if (target is _ScProxy) {
+      if (target.revoked) {
+        throw _JsThrown(const <String, Object?>{
+          '__gb_error__': true,
+          'name': 'TypeError',
+          'message': "Cannot perform 'construct' on a proxy that has been revoked",
+        });
+      }
+      final trap = target.handler['construct'];
+      if (trap is ScriptingCallable) {
+        return trap.callSync(<Object?>[target.target, args, target], thisObj: target.handler);
+      }
+      return _constructTargetSync(target.target, args);
+    }
+    if (target is Map && target['__ctor__'] is ScriptingCallable) {
+      return (target['__ctor__'] as ScriptingCallable).callSync(args);
+    }
+    if (target is ScriptingCallable) {
+      return target.callSync(args);
+    }
+    return <String, Object?>{};
+  }
+
   Map<String, Object?> _createUrlSearchParams(Object? init, {VoidCallback? onMutate}) {
     final pairs = <List<String>>[];
     if (init is String) {
@@ -4741,7 +6017,7 @@ class ScriptingEngine extends ChangeNotifier {
     };
   }
 
-  Map<String, Object?> _defineClassSync(ScClassDecl stmt, _JsEnv env) {
+  Object? _defineClassSync(ScClassDecl stmt, _JsEnv env) {
     _ScClassDef? superDef;
     if (stmt.superClass != null) {
       final sv = _evalSync(stmt.superClass!, env);
@@ -4749,10 +6025,10 @@ class ScriptingEngine extends ChangeNotifier {
         superDef = sv['__gb_class__'] as _ScClassDef;
       }
     }
-    return _assembleClassObject(stmt, env, superDef, evalField: (e) => _evalSync(e, env));
+    return _assembleClassObjectSync(stmt, env, superDef);
   }
 
-  Future<Map<String, Object?>> _defineClassAsync(ScClassDecl stmt, _JsEnv env) async {
+  Future<Object?> _defineClassAsync(ScClassDecl stmt, _JsEnv env) async {
     _ScClassDef? superDef;
     if (stmt.superClass != null) {
       final sv = await _evalAsync(stmt.superClass!, env);
@@ -4760,27 +6036,20 @@ class ScriptingEngine extends ChangeNotifier {
         superDef = sv['__gb_class__'] as _ScClassDef;
       }
     }
-    final staticVals = <String, Object?>{};
-    for (final f in stmt.fields) {
-      if (f.isStatic) {
-        staticVals[f.name] = f.init != null ? await _evalAsync(f.init!, env) : null;
-      }
-    }
-    return _assembleClassObject(stmt, env, superDef, preEvaluatedStatics: staticVals);
+    return _assembleClassObjectAsync(stmt, env, superDef);
   }
 
-  Map<String, Object?> _assembleClassObject(
-    ScClassDecl stmt,
-    _JsEnv env,
-    _ScClassDef? superDef, {
-    Object? Function(ScExpr)? evalField,
-    Map<String, Object?>? preEvaluatedStatics,
-  }) {
+  ({
+    Map<String, Object?> classObj,
+    _ScClassDef def,
+    Map<String, Object?> protoTarget,
+  }) _createClassSkeleton(ScClassDecl stmt, _JsEnv env, _ScClassDef? superDef) {
     _ScUserFunction? ctor;
-    final instanceMethods = <String, _ScUserFunction>{};
-    final getters = <String, _ScUserFunction>{};
-    final setters = <String, _ScUserFunction>{};
-    final staticMethods = <String, _ScUserFunction>{};
+    final instanceMethods = <String, ScriptingCallable>{};
+    final getters = <String, ScriptingCallable>{};
+    final setters = <String, ScriptingCallable>{};
+    final staticMethods = <String, ScriptingCallable>{};
+    final staticPrivateMethods = <String, ScriptingCallable>{};
     final instanceFields = <ScClassField>[];
 
     for (final m in stmt.methods) {
@@ -4790,13 +6059,18 @@ class ScriptingEngine extends ChangeNotifier {
         params: m.params,
         body: m.body,
         isAsync: m.isAsync,
+        isGenerator: m.isGenerator,
         name: m.name,
         superClass: superDef,
       );
       if (m.kind == 'constructor') {
         ctor = fn;
       } else if (m.isStatic) {
-        staticMethods[m.name] = fn;
+        if (m.name.startsWith('#')) {
+          staticPrivateMethods[m.name] = fn;
+        } else {
+          staticMethods[m.name] = fn;
+        }
       } else if (m.kind == 'get') {
         getters[m.name] = fn;
       } else if (m.kind == 'set') {
@@ -4806,22 +6080,28 @@ class ScriptingEngine extends ChangeNotifier {
       }
     }
 
-    final classObj = <String, Object?>{
-      'name': stmt.name,
-    };
-
     for (final f in stmt.fields) {
-      if (f.isStatic) {
-        if (preEvaluatedStatics != null) {
-          classObj[f.name] = preEvaluatedStatics[f.name];
-        } else {
-          classObj[f.name] = (f.init != null && evalField != null) ? evalField(f.init!) : null;
-        }
-      } else {
+      if (!f.isStatic) {
         instanceFields.add(f);
       }
     }
+
+    final classObj = <String, Object?>{
+      'name': stmt.name,
+    };
     classObj.addAll(staticMethods);
+    if (staticPrivateMethods.isNotEmpty) {
+      final priv = classObj.putIfAbsent('__gb_private__', () => <String, Object?>{})
+          as Map<String, Object?>;
+      priv.addAll(staticPrivateMethods);
+    }
+
+    final protoTarget = <String, Object?>{
+      ...instanceMethods,
+      if (getters.isNotEmpty) '__gb_getters__': Map<String, ScriptingCallable>.from(getters),
+      if (setters.isNotEmpty) '__gb_setters__': Map<String, ScriptingCallable>.from(setters),
+    };
+    classObj['prototype'] = protoTarget;
 
     final def = _ScClassDef(
       name: stmt.name,
@@ -4837,10 +6117,24 @@ class ScriptingEngine extends ChangeNotifier {
     void initInstanceFields(_ScClassDef d, Map<String, Object?> inst) {
       if (d.superClass != null) initInstanceFields(d.superClass!, inst);
       for (final f in d.instanceFields) {
+        final Object? val;
         if (f.init != null) {
           final fEnv = _JsEnv(d.closureEnv)..define('this', inst);
-          inst[f.name] = _evalSync(f.init!, fEnv);
+          val = _evalSync(f.init!, fEnv);
         } else {
+          val = null;
+        }
+        if (f.name.startsWith('#')) {
+          final priv = inst.putIfAbsent('__gb_private__', () => <String, Object?>{})
+              as Map<String, Object?>;
+          priv[f.name] = val;
+        } else if (f.init != null) {
+          if (d.lookupSetter(f.name) != null) {
+            _setProperty(inst, f.name, val);
+          } else {
+            inst[f.name] = val;
+          }
+        } else if (d.lookupGetter(f.name) == null && d.lookupSetter(f.name) == null) {
           inst.putIfAbsent(f.name, () => null);
         }
       }
@@ -4858,7 +6152,1056 @@ class ScriptingEngine extends ChangeNotifier {
       }
       return inst;
     });
-    return classObj;
+
+    return (classObj: classObj, def: def, protoTarget: protoTarget);
+  }
+
+  void _applyMemberDecorators(
+    ScClassDecl stmt,
+    Map<String, Object?> classObj,
+    _ScClassDef def,
+    Map<String, Object?> protoTarget,
+    List<List<Object?>> methodDecFns,
+    List<List<Object?>> fieldDecFns,
+  ) {
+    // Method decorators (applied bottom-up per TS/TC39 spec)
+    for (var i = 0; i < stmt.methods.length; i++) {
+      final m = stmt.methods[i];
+      final decs = methodDecFns[i];
+      if (decs.isEmpty) continue;
+      final target = m.isStatic ? classObj : protoTarget;
+      Object? currentFn;
+      if (m.isStatic) {
+        final privMap = classObj['__gb_private__'];
+        currentFn = m.name.startsWith('#')
+            ? (privMap is Map ? privMap[m.name] : null)
+            : classObj[m.name];
+      } else if (m.kind == 'get') {
+        currentFn = def.getters[m.name];
+      } else if (m.kind == 'set') {
+        currentFn = def.setters[m.name];
+      } else {
+        currentFn = def.methods[m.name];
+      }
+      var descriptor = <String, Object?>{
+        if (m.kind == 'get') 'get': currentFn,
+        if (m.kind == 'set') 'set': currentFn,
+        if (m.kind != 'get' && m.kind != 'set') 'value': currentFn,
+        'writable': true,
+        'enumerable': false,
+        'configurable': true,
+      };
+      for (final dec in decs.reversed) {
+        if (dec is! ScriptingCallable) continue;
+        final res = dec.callSync(<Object?>[target, m.name, descriptor]);
+        if (res is Map) {
+          descriptor = Map<String, Object?>.from(res);
+        } else if (res is ScriptingCallable) {
+          if (m.kind == 'get') {
+            descriptor['get'] = res;
+          } else if (m.kind == 'set') {
+            descriptor['set'] = res;
+          } else {
+            descriptor['value'] = res;
+          }
+        }
+      }
+      if (m.isStatic) {
+        final nextVal = descriptor['value'];
+        if (nextVal != null) {
+          if (m.name.startsWith('#')) {
+            final priv = classObj.putIfAbsent('__gb_private__', () => <String, Object?>{})
+                as Map<String, Object?>;
+            priv[m.name] = nextVal;
+          } else {
+            classObj[m.name] = nextVal;
+          }
+        }
+      } else if (m.kind == 'get') {
+        final g = descriptor['get'];
+        if (g is ScriptingCallable) {
+          def.getters[m.name] = g;
+        }
+      } else if (m.kind == 'set') {
+        final s = descriptor['set'];
+        if (s is ScriptingCallable) {
+          def.setters[m.name] = s;
+        }
+      } else {
+        final nextFn = descriptor['value'];
+        if (nextFn is ScriptingCallable) {
+          def.methods[m.name] = nextFn;
+          protoTarget[m.name] = nextFn;
+        }
+      }
+    }
+
+    // Field / property decorators
+    for (var i = 0; i < stmt.fields.length; i++) {
+      final f = stmt.fields[i];
+      final decs = fieldDecFns[i];
+      if (decs.isEmpty) continue;
+      final target = f.isStatic ? classObj : protoTarget;
+      for (final dec in decs.reversed) {
+        if (dec is! ScriptingCallable) continue;
+        final res = dec.callSync(<Object?>[target, f.name]);
+        if (res is Map) {
+          _definePropertyImpl(target, f.name, res);
+        }
+      }
+      if (!f.isStatic) {
+        final pg = protoTarget['__gb_getters__'];
+        if (pg is Map && pg[f.name] is ScriptingCallable) {
+          def.getters[f.name] = pg[f.name] as ScriptingCallable;
+        }
+        final ps = protoTarget['__gb_setters__'];
+        if (ps is Map && ps[f.name] is ScriptingCallable) {
+          def.setters[f.name] = ps[f.name] as ScriptingCallable;
+        }
+      }
+    }
+  }
+
+  Object? _applyClassDecorators(List<Object?> classDecFns, Object? classObj) {
+    Object? current = classObj;
+    for (final dec in classDecFns.reversed) {
+      if (dec is! ScriptingCallable) continue;
+      final res = dec.callSync(<Object?>[current]);
+      if (res != null) {
+        current = res;
+      }
+    }
+    return current;
+  }
+
+  Object? _assembleClassObjectSync(ScClassDecl stmt, _JsEnv env, _ScClassDef? superDef) {
+    final skel = _createClassSkeleton(stmt, env, superDef);
+    final classObj = skel.classObj;
+    final def = skel.def;
+    final protoTarget = skel.protoTarget;
+
+    final methodDecFns = [
+      for (final m in stmt.methods) [for (final d in m.decorators) _evalSync(d, env)],
+    ];
+    final fieldDecFns = [
+      for (final f in stmt.fields) [for (final d in f.decorators) _evalSync(d, env)],
+    ];
+    final classDecFns = [for (final d in stmt.decorators) _evalSync(d, env)];
+
+    final staticItems = stmt.staticItems.isNotEmpty
+        ? stmt.staticItems
+        : [for (final f in stmt.fields) if (f.isStatic) ScClassStaticItem.field(f)];
+    for (final item in staticItems) {
+      if (item.field != null) {
+        final f = item.field!;
+        final sEnv = _JsEnv(env)..define('this', classObj);
+        final val = f.init != null ? _evalSync(f.init!, sEnv) : null;
+        if (f.name.startsWith('#')) {
+          final priv = classObj.putIfAbsent('__gb_private__', () => <String, Object?>{})
+              as Map<String, Object?>;
+          priv[f.name] = val;
+        } else {
+          classObj[f.name] = val;
+        }
+      } else if (item.block != null) {
+        final bEnv = _JsEnv(env)..define('this', classObj);
+        _execBlockSync(item.block!, bEnv);
+      }
+    }
+
+    _applyMemberDecorators(stmt, classObj, def, protoTarget, methodDecFns, fieldDecFns);
+    return _applyClassDecorators(classDecFns, classObj);
+  }
+
+  Future<Object?> _assembleClassObjectAsync(ScClassDecl stmt, _JsEnv env, _ScClassDef? superDef) async {
+    final skel = _createClassSkeleton(stmt, env, superDef);
+    final classObj = skel.classObj;
+    final def = skel.def;
+    final protoTarget = skel.protoTarget;
+
+    final methodDecFns = <List<Object?>>[];
+    for (final m in stmt.methods) {
+      final list = <Object?>[];
+      for (final d in m.decorators) {
+        list.add(await _evalAsync(d, env));
+      }
+      methodDecFns.add(list);
+    }
+    final fieldDecFns = <List<Object?>>[];
+    for (final f in stmt.fields) {
+      final list = <Object?>[];
+      for (final d in f.decorators) {
+        list.add(await _evalAsync(d, env));
+      }
+      fieldDecFns.add(list);
+    }
+    final classDecFns = <Object?>[];
+    for (final d in stmt.decorators) {
+      classDecFns.add(await _evalAsync(d, env));
+    }
+
+    final staticItems = stmt.staticItems.isNotEmpty
+        ? stmt.staticItems
+        : [for (final f in stmt.fields) if (f.isStatic) ScClassStaticItem.field(f)];
+    for (final item in staticItems) {
+      if (item.field != null) {
+        final f = item.field!;
+        final sEnv = _JsEnv(env)..define('this', classObj);
+        final val = f.init != null ? await _evalAsync(f.init!, sEnv) : null;
+        if (f.name.startsWith('#')) {
+          final priv = classObj.putIfAbsent('__gb_private__', () => <String, Object?>{})
+              as Map<String, Object?>;
+          priv[f.name] = val;
+        } else {
+          classObj[f.name] = val;
+        }
+      } else if (item.block != null) {
+        final bEnv = _JsEnv(env)..define('this', classObj);
+        await _execBlockAsync(item.block!, bEnv);
+      }
+    }
+
+    _applyMemberDecorators(stmt, classObj, def, protoTarget, methodDecFns, fieldDecFns);
+    return _applyClassDecorators(classDecFns, classObj);
+  }
+
+  Map<String, Object?> _resolveOrCreateNamespaceTarget(List<String> path, _JsEnv env) {
+    final rootName = path.first;
+    Map<String, Object?> rootNs;
+    if (env.hasLocal(rootName)) {
+      final existing = env.get(rootName);
+      if (existing is Map<String, Object?>) {
+        rootNs = existing;
+      } else if (existing is ScriptingCallable) {
+        rootNs = <String, Object?>{
+          '__call__': existing,
+          '__gb_ns_merged__': true,
+        };
+        env.define(rootName, rootNs);
+      } else {
+        rootNs = <String, Object?>{};
+        env.define(rootName, rootNs);
+      }
+    } else {
+      rootNs = <String, Object?>{};
+      env.define(rootName, rootNs);
+    }
+    var cur = rootNs;
+    for (var i = 1; i < path.length; i++) {
+      final seg = path[i];
+      final existing = cur[seg];
+      if (existing is Map<String, Object?>) {
+        cur = existing;
+      } else if (existing is ScriptingCallable) {
+        final merged = <String, Object?>{
+          '__call__': existing,
+          '__gb_ns_merged__': true,
+        };
+        cur[seg] = merged;
+        cur = merged;
+      } else {
+        final next = <String, Object?>{};
+        cur[seg] = next;
+        cur = next;
+      }
+    }
+    return cur;
+  }
+
+  void _execNamespaceSync(ScNamespaceDecl stmt, _JsEnv env) {
+    final targetNs = _resolveOrCreateNamespaceTarget(stmt.path, env);
+    final nsEnv = _JsEnv(env);
+    for (final s in stmt.body) {
+      final inner = s is ScExportNamedDecl ? s.declaration : s;
+      if (inner is ScFuncDecl) {
+        final fn = _ScUserFunction(
+          engine: this,
+          closureEnv: nsEnv,
+          params: inner.params,
+          body: inner.body,
+          isAsync: inner.isAsync,
+          isGenerator: inner.isGenerator,
+          name: inner.name,
+        );
+        nsEnv.define(inner.name, fn);
+        if (s is ScExportNamedDecl) targetNs[inner.name] = fn;
+      }
+    }
+    for (final s in stmt.body) {
+      if (s is ScFuncDecl) continue;
+      if (s is ScExportNamedDecl) {
+        final decl = s.declaration;
+        if (decl is ScFuncDecl) continue;
+        if (decl != null) {
+          _execStmtSync(decl, nsEnv);
+          if (decl is ScVarDecl) {
+            for (final item in decl.declarations) {
+              for (final name in _collectPatternNames(item.pattern)) {
+                targetNs[name] = nsEnv.get(name);
+              }
+            }
+          } else if (decl is ScClassDecl) {
+            targetNs[decl.name] = nsEnv.get(decl.name);
+          } else if (decl is ScEnumDecl) {
+            targetNs[decl.name] = nsEnv.get(decl.name);
+          } else if (decl is ScNamespaceDecl) {
+            targetNs[decl.path.first] = nsEnv.get(decl.path.first);
+          }
+        }
+        for (final spec in s.specifiers) {
+          targetNs[spec.local] = nsEnv.get(spec.imported);
+        }
+      } else {
+        _execStmtSync(s, nsEnv);
+      }
+    }
+  }
+
+  Future<void> _execNamespaceAsync(ScNamespaceDecl stmt, _JsEnv env) async {
+    final targetNs = _resolveOrCreateNamespaceTarget(stmt.path, env);
+    final nsEnv = _JsEnv(env);
+    for (final s in stmt.body) {
+      final inner = s is ScExportNamedDecl ? s.declaration : s;
+      if (inner is ScFuncDecl) {
+        final fn = _ScUserFunction(
+          engine: this,
+          closureEnv: nsEnv,
+          params: inner.params,
+          body: inner.body,
+          isAsync: inner.isAsync,
+          isGenerator: inner.isGenerator,
+          name: inner.name,
+        );
+        nsEnv.define(inner.name, fn);
+        if (s is ScExportNamedDecl) targetNs[inner.name] = fn;
+      }
+    }
+    for (final s in stmt.body) {
+      if (s is ScFuncDecl) continue;
+      if (s is ScExportNamedDecl) {
+        final decl = s.declaration;
+        if (decl is ScFuncDecl) continue;
+        if (decl != null) {
+          await _execStmtAsync(decl, nsEnv);
+          if (decl is ScVarDecl) {
+            for (final item in decl.declarations) {
+              for (final name in _collectPatternNames(item.pattern)) {
+                targetNs[name] = nsEnv.get(name);
+              }
+            }
+          } else if (decl is ScClassDecl) {
+            targetNs[decl.name] = nsEnv.get(decl.name);
+          } else if (decl is ScEnumDecl) {
+            targetNs[decl.name] = nsEnv.get(decl.name);
+          } else if (decl is ScNamespaceDecl) {
+            targetNs[decl.path.first] = nsEnv.get(decl.path.first);
+          }
+        }
+        for (final spec in s.specifiers) {
+          targetNs[spec.local] = nsEnv.get(spec.imported);
+        }
+      } else {
+        await _execStmtAsync(s, nsEnv);
+      }
+    }
+  }
+
+  /// Creates a spec-compliant JS synchronous generator (`function*`).
+  Map<String, Object?> _createSyncGenerator(
+    _ScUserFunction fn,
+    List<Object?> args, {
+    Object? thisObj,
+  }) {
+    final callEnv = _JsEnv(fn.closureEnv);
+    if (thisObj != null) callEnv.define('this', thisObj);
+    if (fn.superClass != null) callEnv.define('super', _buildSuperProxy(fn.superClass!, thisObj));
+    for (var i = 0; i < fn.params.length; i++) {
+      final p = fn.params[i];
+      if (p.isRest) {
+        _bindPatternSync(p.pattern, args.skip(i).toList(), callEnv, isConst: false);
+        break;
+      }
+      _bindPatternSync(p.pattern, i < args.length ? args[i] : null, callEnv, isConst: false);
+    }
+
+    final bodyStmts = fn.body is ScBlockStmt
+        ? (fn.body as ScBlockStmt).body
+        : <ScStmt>[ScReturnStmt(fn.body as ScExpr)];
+
+    // Hoist inner function declarations
+    for (final s in bodyStmts) {
+      if (s is ScFuncDecl) {
+        callEnv.define(
+          s.name,
+          _ScUserFunction(
+            engine: this,
+            closureEnv: callEnv,
+            params: s.params,
+            body: s.body,
+            isAsync: s.isAsync,
+            isGenerator: s.isGenerator,
+            name: s.name,
+          ),
+        );
+      }
+    }
+
+    final stack = <_SyncGenFrame>[_SyncBlockFrame(bodyStmts, callEnv)];
+    var done = false;
+    var started = false;
+
+    Object? evalGenExpr(ScExpr expr, _JsEnv env, List<Object?> yieldResults, List<int> cursor) {
+      if (expr is ScYieldExpr) {
+        final idx = cursor[0]++;
+        if (idx < yieldResults.length) {
+          return yieldResults[idx];
+        }
+        final val = expr.argument != null ? evalGenExpr(expr.argument!, env, yieldResults, cursor) : null;
+        throw _SyncYieldPause(val, delegate: expr.delegate);
+      }
+      if (!_containsYield(expr)) {
+        return _evalSync(expr, env);
+      }
+      if (expr is ScBinaryExpr) {
+        if (expr.op == '&&') {
+          final l = evalGenExpr(expr.left, env, yieldResults, cursor);
+          return _isTruthy(l) ? evalGenExpr(expr.right, env, yieldResults, cursor) : l;
+        }
+        if (expr.op == '||') {
+          final l = evalGenExpr(expr.left, env, yieldResults, cursor);
+          return _isTruthy(l) ? l : evalGenExpr(expr.right, env, yieldResults, cursor);
+        }
+        if (expr.op == '??') {
+          final l = evalGenExpr(expr.left, env, yieldResults, cursor);
+          return l ?? evalGenExpr(expr.right, env, yieldResults, cursor);
+        }
+        final l = evalGenExpr(expr.left, env, yieldResults, cursor);
+        final r = evalGenExpr(expr.right, env, yieldResults, cursor);
+        if (expr.op == 'in') return _hasProperty(r, l);
+        return _applyBinary(expr.op, l, r);
+      }
+      if (expr is ScUnaryExpr) {
+        return _applyUnary(expr.op, evalGenExpr(expr.argument, env, yieldResults, cursor));
+      }
+      if (expr is ScConditionalExpr) {
+        final t = evalGenExpr(expr.test, env, yieldResults, cursor);
+        return _isTruthy(t)
+            ? evalGenExpr(expr.consequent, env, yieldResults, cursor)
+            : evalGenExpr(expr.alternate, env, yieldResults, cursor);
+      }
+      if (expr is ScAssignExpr) {
+        final rhs = evalGenExpr(expr.right, env, yieldResults, cursor);
+        final next = expr.op == '='
+            ? rhs
+            : _applyCompoundAssign(expr.op, evalGenExpr(expr.left, env, yieldResults, cursor), () => rhs);
+        _assignTargetSync(expr.left, next, env);
+        return next;
+      }
+      if (expr is ScArrayExpr) {
+        final out = <Object?>[];
+        for (final e in expr.elements) {
+          final v = evalGenExpr(e.expr, env, yieldResults, cursor);
+          if (e.isSpread) {
+            final iter = _extractIterable(v);
+            if (iter != null) out.addAll(iter);
+          } else {
+            out.add(v);
+          }
+        }
+        return out;
+      }
+      if (expr is ScCallExpr) {
+        final callee = evalGenExpr(expr.callee, env, yieldResults, cursor);
+        final callArgs = <Object?>[
+          for (final a in expr.args) evalGenExpr(a.expr, env, yieldResults, cursor),
+        ];
+        return _invokeCallableSync(callee, callArgs);
+      }
+      if (expr is ScTemplateLiteralExpr) {
+        final sb = StringBuffer();
+        for (final p in expr.parts) {
+          if (p.text != null) {
+            sb.write(p.text);
+          } else if (p.expr != null) {
+            sb.write(_toJsString(evalGenExpr(p.expr!, env, yieldResults, cursor)));
+          }
+        }
+        return sb.toString();
+      }
+      return _evalSync(expr, env);
+    }
+
+    Map<String, Object?> step({Object? sent, bool isReturn = false, bool isThrow = false}) {
+      if (done) {
+        if (isThrow) throw _JsThrown(sent);
+        return <String, Object?>{'value': isReturn ? sent : null, 'done': true};
+      }
+      if (!started && isReturn) {
+        done = true;
+        return <String, Object?>{'value': sent, 'done': true};
+      }
+      if (!started && isThrow) {
+        done = true;
+        throw _JsThrown(sent);
+      }
+
+      Object? pendingAbrupt;
+      if (started) {
+        if (isReturn) {
+          pendingAbrupt = _ReturnSignal(sent);
+        } else if (isThrow) {
+          pendingAbrupt = _JsThrown(sent);
+        } else if (stack.isNotEmpty && stack.last is _SyncYieldStarFrame) {
+          final ysf = stack.last as _SyncYieldStarFrame;
+          ysf.pendingSent = sent;
+        } else if (stack.isNotEmpty && stack.last is _SyncExprResumeFrame) {
+          (stack.last as _SyncExprResumeFrame).yieldResults.add(sent);
+        }
+      }
+      started = true;
+
+      while (stack.isNotEmpty) {
+        _tickStep();
+        final top = stack.last;
+
+        if (pendingAbrupt != null) {
+          if (top is _SyncYieldStarFrame) {
+            if (pendingAbrupt is _ReturnSignal) {
+              final retFn = top.returnFn;
+              stack.removeLast();
+              if (retFn != null) {
+                final r = retFn.callSync([pendingAbrupt.value], thisObj: top.iterator);
+                if (r is Map && !_isTruthy(r['done'])) {
+                  return <String, Object?>{'value': r['value'], 'done': false};
+                }
+              }
+              continue;
+            }
+            if (pendingAbrupt is _JsThrown && top.throwFn != null) {
+              final errVal = pendingAbrupt.value;
+              pendingAbrupt = null;
+              try {
+                final r = top.throwFn!.callSync([errVal], thisObj: top.iterator);
+                if (r is Map && !_isTruthy(r['done'])) {
+                  return <String, Object?>{'value': r['value'], 'done': false};
+                }
+                stack.removeLast();
+                if (stack.isNotEmpty && stack.last is _SyncExprResumeFrame) {
+                  (stack.last as _SyncExprResumeFrame).yieldResults.add(r is Map ? r['value'] : null);
+                }
+                continue;
+              } catch (e) {
+                stack.removeLast();
+                pendingAbrupt = e;
+                continue;
+              }
+            }
+            stack.removeLast();
+            continue;
+          }
+          if (top is _SyncTryFrame) {
+            if (top.phase == 0 && pendingAbrupt is _JsThrown && top.stmt.catchBlock != null) {
+              top.phase = 1;
+              final cEnv = _JsEnv(top.env);
+              if (top.stmt.catchPattern != null) {
+                _bindPatternSync(top.stmt.catchPattern!, pendingAbrupt.value, cEnv, isConst: false);
+              } else if (top.stmt.catchParam != null) {
+                cEnv.define(top.stmt.catchParam!, pendingAbrupt.value);
+              }
+              pendingAbrupt = null;
+              stack.add(_SyncBlockFrame(top.stmt.catchBlock!.body, cEnv));
+              continue;
+            }
+            if (top.phase < 2 && top.stmt.finallyBlock != null) {
+              top.phase = 2;
+              top.pendingAbrupt = pendingAbrupt;
+              pendingAbrupt = null;
+              stack.add(_SyncBlockFrame(top.stmt.finallyBlock!.body, _JsEnv(top.env)));
+              continue;
+            }
+            stack.removeLast();
+            continue;
+          }
+          if (top is _SyncLoopFrame) {
+            if (pendingAbrupt is _BreakSignal &&
+                (pendingAbrupt.label == null || pendingAbrupt.label == top.label)) {
+              pendingAbrupt = null;
+              stack.removeLast();
+              continue;
+            }
+            if (pendingAbrupt is _ContinueSignal &&
+                (pendingAbrupt.label == null || pendingAbrupt.label == top.label)) {
+              pendingAbrupt = null;
+              continue;
+            }
+          }
+          stack.removeLast();
+          continue;
+        }
+
+        try {
+          if (top is _SyncYieldStarFrame) {
+            final res = top.nextFn.callSync(
+              top.hasStepped ? [top.pendingSent] : const [],
+              thisObj: top.iterator,
+            );
+            top.hasStepped = true;
+            top.pendingSent = null;
+            if (res is Map && !_isTruthy(res['done'])) {
+              return <String, Object?>{'value': res['value'], 'done': false};
+            }
+            final finalVal = res is Map ? res['value'] : null;
+            stack.removeLast();
+            if (stack.isNotEmpty && stack.last is _SyncExprResumeFrame) {
+              (stack.last as _SyncExprResumeFrame).yieldResults.add(finalVal);
+            }
+            continue;
+          }
+
+          if (top is _SyncExprResumeFrame) {
+            final cursor = <int>[0];
+            final val = evalGenExpr(top.expr, top.env, top.yieldResults, cursor);
+            stack.removeLast();
+            top.onComplete(val);
+            continue;
+          }
+
+          if (top is _SyncTryFrame) {
+            if (top.phase == 0) {
+              if (!top.enteredTry) {
+                top.enteredTry = true;
+                stack.add(_SyncBlockFrame(top.stmt.block.body, _JsEnv(top.env)));
+                continue;
+              }
+              if (top.stmt.finallyBlock != null) {
+                top.phase = 2;
+                stack.add(_SyncBlockFrame(top.stmt.finallyBlock!.body, _JsEnv(top.env)));
+                continue;
+              }
+              stack.removeLast();
+              continue;
+            }
+            if (top.phase == 1) {
+              if (top.stmt.finallyBlock != null) {
+                top.phase = 2;
+                stack.add(_SyncBlockFrame(top.stmt.finallyBlock!.body, _JsEnv(top.env)));
+                continue;
+              }
+              stack.removeLast();
+              continue;
+            }
+            final saved = top.pendingAbrupt;
+            stack.removeLast();
+            if (saved != null) pendingAbrupt = saved;
+            continue;
+          }
+
+          if (top is _SyncWhileFrame) {
+            if (_isTruthy(_evalSync(top.stmt.test, top.env))) {
+              stack.add(_SyncBlockFrame(
+                top.stmt.body is ScBlockStmt ? (top.stmt.body as ScBlockStmt).body : [top.stmt.body],
+                _JsEnv(top.env),
+              ));
+            } else {
+              stack.removeLast();
+            }
+            continue;
+          }
+
+          if (top is _SyncDoWhileFrame) {
+            if (top.first || _isTruthy(_evalSync(top.stmt.test, top.env))) {
+              top.first = false;
+              stack.add(_SyncBlockFrame(
+                top.stmt.body is ScBlockStmt ? (top.stmt.body as ScBlockStmt).body : [top.stmt.body],
+                _JsEnv(top.env),
+              ));
+            } else {
+              stack.removeLast();
+            }
+            continue;
+          }
+
+          if (top is _SyncForFrame) {
+            if (!top.initialized) {
+              top.initialized = true;
+              if (top.stmt.init is ScVarDecl) {
+                _execStmtSync(top.stmt.init as ScVarDecl, top.loopEnv);
+              } else if (top.stmt.init is ScExpr) {
+                _evalSync(top.stmt.init as ScExpr, top.loopEnv);
+              }
+            } else if (top.needsUpdate) {
+              top.needsUpdate = false;
+              if (top.stmt.update != null) _evalSync(top.stmt.update!, top.loopEnv);
+            }
+            if (top.stmt.test == null || _isTruthy(_evalSync(top.stmt.test!, top.loopEnv))) {
+              top.needsUpdate = true;
+              stack.add(_SyncBlockFrame(
+                top.stmt.body is ScBlockStmt ? (top.stmt.body as ScBlockStmt).body : [top.stmt.body],
+                _JsEnv(top.loopEnv),
+              ));
+            } else {
+              stack.removeLast();
+            }
+            continue;
+          }
+
+          if (top is _SyncForOfFrame) {
+            if (top.index < top.items.length) {
+              final item = top.items[top.index++];
+              final iterEnv = _JsEnv(top.env);
+              if (top.stmt.declKind == null && top.stmt.left is ScIdentPattern) {
+                top.env.set((top.stmt.left as ScIdentPattern).name, item);
+              } else {
+                _bindPatternSync(top.stmt.left, item, iterEnv, isConst: top.stmt.declKind == 'const');
+              }
+              stack.add(_SyncBlockFrame(
+                top.stmt.body is ScBlockStmt ? (top.stmt.body as ScBlockStmt).body : [top.stmt.body],
+                iterEnv,
+              ));
+            } else {
+              stack.removeLast();
+            }
+            continue;
+          }
+
+          if (top is _SyncBlockFrame) {
+            if (top.index >= top.stmts.length) {
+              stack.removeLast();
+              continue;
+            }
+            final stmt = top.stmts[top.index++];
+            if (stmt is ScEmptyStmt || stmt is ScFuncDecl) continue;
+            if (stmt is ScBlockStmt) {
+              stack.add(_SyncBlockFrame(stmt.body, _JsEnv(top.env)));
+              continue;
+            }
+            if (stmt is ScExprStmt) {
+              if (_containsYield(stmt.expr)) {
+                stack.add(_SyncExprResumeFrame(stmt.expr, top.env, (_) {}));
+              } else {
+                _evalSync(stmt.expr, top.env);
+              }
+              continue;
+            }
+            if (stmt is ScVarDecl) {
+              var pushed = false;
+              for (var dIdx = 0; dIdx < stmt.declarations.length; dIdx++) {
+                final d = stmt.declarations[dIdx];
+                if (d.init != null && _containsYield(d.init!)) {
+                  // Push remaining declarations after this one
+                  if (dIdx + 1 < stmt.declarations.length) {
+                    top.stmts = [
+                      ...top.stmts.sublist(0, top.index),
+                      ScVarDecl(kind: stmt.kind, declarations: stmt.declarations.sublist(dIdx + 1)),
+                      ...top.stmts.sublist(top.index),
+                    ];
+                  }
+                  stack.add(_SyncExprResumeFrame(
+                    d.init!,
+                    top.env,
+                    (v) => _bindPatternSync(d.pattern, v, top.env, isConst: stmt.kind == 'const'),
+                  ));
+                  pushed = true;
+                  break;
+                }
+                final val = d.init != null ? _evalSync(d.init!, top.env) : null;
+                _bindPatternSync(d.pattern, val, top.env, isConst: stmt.kind == 'const');
+              }
+              if (pushed) continue;
+              continue;
+            }
+            if (stmt is ScReturnStmt) {
+              if (stmt.argument != null && _containsYield(stmt.argument!)) {
+                stack.add(_SyncExprResumeFrame(
+                  stmt.argument!,
+                  top.env,
+                  (v) => throw _ReturnSignal(v),
+                ));
+                continue;
+              }
+              pendingAbrupt = _ReturnSignal(stmt.argument != null ? _evalSync(stmt.argument!, top.env) : null);
+              continue;
+            }
+            if (stmt is ScThrowStmt) {
+              pendingAbrupt = _JsThrown(_evalSync(stmt.argument, top.env));
+              continue;
+            }
+            if (stmt is ScBreakStmt) {
+              pendingAbrupt = _BreakSignal(stmt.label);
+              continue;
+            }
+            if (stmt is ScContinueStmt) {
+              pendingAbrupt = _ContinueSignal(stmt.label);
+              continue;
+            }
+            if (stmt is ScIfStmt) {
+              if (_isTruthy(_evalSync(stmt.test, top.env))) {
+                stack.add(_SyncBlockFrame(
+                  stmt.consequent is ScBlockStmt ? (stmt.consequent as ScBlockStmt).body : [stmt.consequent],
+                  _JsEnv(top.env),
+                ));
+              } else if (stmt.alternate != null) {
+                stack.add(_SyncBlockFrame(
+                  stmt.alternate is ScBlockStmt ? (stmt.alternate as ScBlockStmt).body : [stmt.alternate!],
+                  _JsEnv(top.env),
+                ));
+              }
+              continue;
+            }
+            if (stmt is ScWhileStmt) {
+              stack.add(_SyncWhileFrame(stmt, top.env));
+              continue;
+            }
+            if (stmt is ScDoWhileStmt) {
+              stack.add(_SyncDoWhileFrame(stmt, top.env));
+              continue;
+            }
+            if (stmt is ScForStmt) {
+              stack.add(_SyncForFrame(stmt, _JsEnv(top.env)));
+              continue;
+            }
+            if (stmt is ScForOfInStmt) {
+              final rhs = _evalSync(stmt.right, top.env);
+              final items = stmt.isIn
+                  ? _enumerableKeysOf(rhs)
+                  : (_extractIterable(rhs) ?? (rhs is String ? rhs.split('') : const <Object?>[]));
+              stack.add(_SyncForOfFrame(stmt, items.toList(), top.env));
+              continue;
+            }
+            if (stmt is ScTryStmt) {
+              stack.add(_SyncTryFrame(stmt, top.env));
+              continue;
+            }
+            // Fallback for non-yielding statements (enum, class, namespace, switch, etc.)
+            _execStmtSync(stmt, top.env);
+            continue;
+          }
+        } on _SyncYieldPause catch (pause) {
+          if (pause.delegate) {
+            final sub = pause.value;
+            Map<String, Object?>? subIter;
+            if (sub is Map && sub['Symbol(Symbol.iterator)'] is ScriptingCallable) {
+              final res = (sub['Symbol(Symbol.iterator)'] as ScriptingCallable).callSync(const [], thisObj: sub);
+              if (res is Map<String, Object?>) subIter = res;
+            } else {
+              final list = _extractIterable(sub) ?? (sub is String ? sub.split('') : const <Object?>[]);
+              var idx = 0;
+              subIter = <String, Object?>{
+                'next': ScriptingHostFunction.sync((_) {
+                  if (idx < list.length) {
+                    return <String, Object?>{'value': list[idx++], 'done': false};
+                  }
+                  return const <String, Object?>{'value': null, 'done': true};
+                }),
+              };
+            }
+            if (subIter != null && subIter['next'] is ScriptingCallable) {
+              stack.add(_SyncYieldStarFrame(
+                iterator: subIter,
+                nextFn: subIter['next'] as ScriptingCallable,
+                returnFn: subIter['return'] is ScriptingCallable ? subIter['return'] as ScriptingCallable : null,
+                throwFn: subIter['throw'] is ScriptingCallable ? subIter['throw'] as ScriptingCallable : null,
+              ));
+              continue;
+            }
+          }
+          return <String, Object?>{'value': pause.value, 'done': false};
+        } on _ReturnSignal catch (r) {
+          pendingAbrupt = r;
+        } on _BreakSignal catch (b) {
+          pendingAbrupt = b;
+        } on _ContinueSignal catch (c) {
+          pendingAbrupt = c;
+        } on _JsThrown catch (err) {
+          pendingAbrupt = err;
+        }
+      }
+
+      done = true;
+      if (pendingAbrupt is _ReturnSignal) {
+        return <String, Object?>{'value': pendingAbrupt.value, 'done': true};
+      }
+      if (pendingAbrupt is _JsThrown) {
+        throw pendingAbrupt;
+      }
+      return const <String, Object?>{'value': null, 'done': true};
+    }
+
+    late final Map<String, Object?> genObj;
+    genObj = <String, Object?>{
+      '__gb_generator__': true,
+      'next': ScriptingHostFunction.sync((a) => step(sent: a.firstOrNull)),
+      'return': ScriptingHostFunction.sync((a) => step(sent: a.firstOrNull, isReturn: true)),
+      'throw': ScriptingHostFunction.sync((a) => step(sent: a.firstOrNull, isThrow: true)),
+      'Symbol(Symbol.iterator)': ScriptingHostFunction.sync((_) => genObj),
+    };
+    return genObj;
+  }
+
+  static bool _containsYield(ScNode? node) {
+    if (node == null) return false;
+    if (node is ScYieldExpr) return true;
+    if (node is ScBinaryExpr) return _containsYield(node.left) || _containsYield(node.right);
+    if (node is ScUnaryExpr) return _containsYield(node.argument);
+    if (node is ScAssignExpr) return _containsYield(node.left) || _containsYield(node.right);
+    if (node is ScConditionalExpr) {
+      return _containsYield(node.test) || _containsYield(node.consequent) || _containsYield(node.alternate);
+    }
+    if (node is ScCallExpr) {
+      return _containsYield(node.callee) || node.args.any((a) => _containsYield(a.expr));
+    }
+    if (node is ScArrayExpr) return node.elements.any((e) => _containsYield(e.expr));
+    if (node is ScObjectExpr) return node.entries.any((e) => _containsYield(e.value) || _containsYield(e.keyExpr));
+    if (node is ScTemplateLiteralExpr) return node.parts.any((p) => _containsYield(p.expr));
+    if (node is ScMemberExpr) return _containsYield(node.object) || _containsYield(node.property);
+    if (node is ScSequenceExpr) return node.expressions.any(_containsYield);
+    return false;
+  }
+
+  Future<Object?> _yieldStarAsync(_AsyncGenContext ctx, Object? sub) async {
+    Future<Object?> unwrap(Object? v) async {
+      if (v is ScriptingPromise) return await v.future;
+      if (v is Future) return await v;
+      return v;
+    }
+
+    if (sub is Map && sub['Symbol(Symbol.asyncIterator)'] is ScriptingCallable) {
+      final iter = (sub['Symbol(Symbol.asyncIterator)'] as ScriptingCallable).callSync(const [], thisObj: sub);
+      if (iter is Map && iter['next'] is ScriptingCallable) {
+        final nextFn = iter['next'] as ScriptingCallable;
+        Object? sent;
+        var first = true;
+        while (true) {
+          final step = await unwrap(nextFn.callSync(first ? const [] : [sent], thisObj: iter));
+          first = false;
+          if (step is! Map || _isTruthy(step['done'])) {
+            return step is Map ? step['value'] : null;
+          }
+          sent = await ctx.yieldValue(await unwrap(step['value']));
+        }
+      }
+    }
+    if (sub is Map && sub['Symbol(Symbol.iterator)'] is ScriptingCallable) {
+      final iter = (sub['Symbol(Symbol.iterator)'] as ScriptingCallable).callSync(const [], thisObj: sub);
+      if (iter is Map && iter['next'] is ScriptingCallable) {
+        final nextFn = iter['next'] as ScriptingCallable;
+        Object? sent;
+        var first = true;
+        while (true) {
+          final step = nextFn.callSync(first ? const [] : [sent], thisObj: iter);
+          first = false;
+          if (step is! Map || _isTruthy(step['done'])) {
+            return step is Map ? step['value'] : null;
+          }
+          sent = await ctx.yieldValue(await unwrap(step['value']));
+        }
+      }
+    }
+    final list = _extractIterable(sub) ?? (sub is String ? sub.split('') : const <Object?>[]);
+    for (final item in list) {
+      await ctx.yieldValue(await unwrap(item));
+    }
+    return null;
+  }
+
+  /// Creates a spec-compliant JS asynchronous generator (`async function*`).
+  Map<String, Object?> _createAsyncGenerator(
+    _ScUserFunction fn,
+    List<Object?> args, {
+    Object? thisObj,
+  }) {
+    final ctx = _AsyncGenContext();
+
+    void startCoroutine() {
+      ctx.started = true;
+      unawaited(() async {
+        final callEnv = _JsEnv(fn.closureEnv);
+        if (thisObj != null) callEnv.define('this', thisObj);
+        if (fn.superClass != null) callEnv.define('super', _buildSuperProxy(fn.superClass!, thisObj));
+        for (var i = 0; i < fn.params.length; i++) {
+          final p = fn.params[i];
+          if (p.isRest) {
+            await _bindPatternAsync(p.pattern, args.skip(i).toList(), callEnv, isConst: false);
+            break;
+          }
+          await _bindPatternAsync(p.pattern, i < args.length ? args[i] : null, callEnv, isConst: false);
+        }
+        _asyncGenStack.add(ctx);
+        try {
+          Object? finalValue;
+          if (fn.body is ScBlockStmt) {
+            await _execBlockAsync(fn.body as ScBlockStmt, callEnv);
+          } else if (fn.body is ScExpr) {
+            finalValue = await _evalAsync(fn.body as ScExpr, callEnv);
+          }
+          ctx.done = true;
+          final step = ctx.pendingStep;
+          ctx.pendingStep = null;
+          if (step != null && !step.isCompleted) {
+            step.complete(<String, Object?>{'value': finalValue, 'done': true});
+          }
+        } on _ReturnSignal catch (r) {
+          ctx.done = true;
+          final step = ctx.pendingStep;
+          ctx.pendingStep = null;
+          if (step != null && !step.isCompleted) {
+            step.complete(<String, Object?>{'value': r.value, 'done': true});
+          }
+        } catch (err) {
+          ctx.done = true;
+          final step = ctx.pendingStep;
+          ctx.pendingStep = null;
+          if (step != null && !step.isCompleted) {
+            step.completeError(err);
+          }
+        } finally {
+          _asyncGenStack.remove(ctx);
+        }
+      }());
+    }
+
+    ScriptingPromise drive(_AsyncGenResume cmd) {
+      if (ctx.done) {
+        if (cmd.isThrow) {
+          return ScriptingPromise(Future<Object?>.error(_JsThrown(cmd.value)));
+        }
+        return ScriptingPromise(
+          Future<Object?>.value(<String, Object?>{'value': cmd.isReturn ? cmd.value : null, 'done': true}),
+        );
+      }
+      if (!ctx.started) {
+        if (cmd.isReturn) {
+          ctx.done = true;
+          return ScriptingPromise(Future<Object?>.value(<String, Object?>{'value': cmd.value, 'done': true}));
+        }
+        if (cmd.isThrow) {
+          ctx.done = true;
+          return ScriptingPromise(Future<Object?>.error(_JsThrown(cmd.value)));
+        }
+        final stepCompleter = Completer<Map<String, Object?>>();
+        ctx.pendingStep = stepCompleter;
+        startCoroutine();
+        return ScriptingPromise(stepCompleter.future);
+      }
+      final stepCompleter = Completer<Map<String, Object?>>();
+      ctx.pendingStep = stepCompleter;
+      final resume = ctx.resumeCompleter;
+      ctx.resumeCompleter = null;
+      if (resume != null && !resume.isCompleted) {
+        resume.complete(cmd);
+      }
+      return ScriptingPromise(stepCompleter.future);
+    }
+
+    late final Map<String, Object?> genObj;
+    genObj = <String, Object?>{
+      '__gb_async_generator__': true,
+      'next': ScriptingHostFunction.sync((a) => drive(_AsyncGenResume.next(a.firstOrNull))),
+      'return': ScriptingHostFunction.sync((a) => drive(_AsyncGenResume.ret(a.firstOrNull))),
+      'throw': ScriptingHostFunction.sync((a) => drive(_AsyncGenResume.err(a.firstOrNull))),
+      'Symbol(Symbol.asyncIterator)': ScriptingHostFunction.sync((_) => genObj),
+    };
+    return genObj;
   }
 
   Future<Map<String, Object?>> _loadModuleAsync(String filePath) async {
@@ -4912,6 +7255,7 @@ class ScriptingEngine extends ChangeNotifier {
             params: stmt.params,
             body: stmt.body,
             isAsync: stmt.isAsync,
+            isGenerator: stmt.isGenerator,
             name: stmt.name,
           ),
         );
@@ -4923,6 +7267,7 @@ class ScriptingEngine extends ChangeNotifier {
           params: f.params,
           body: f.body,
           isAsync: f.isAsync,
+          isGenerator: f.isGenerator,
           name: f.name,
         );
         modEnv.define(f.name, fn);
@@ -4935,6 +7280,7 @@ class ScriptingEngine extends ChangeNotifier {
           params: f.params,
           body: f.body,
           isAsync: f.isAsync,
+          isGenerator: f.isGenerator,
           name: f.name,
         );
         if (f.name != 'default') modEnv.define(f.name, fn);
@@ -5059,6 +7405,8 @@ class ScriptingEngine extends ChangeNotifier {
           exports[d.name] = env.get(d.name);
         } else if (d is ScClassDecl) {
           exports[d.name] = env.get(d.name);
+        } else if (d is ScNamespaceDecl) {
+          exports[d.path.first] = env.get(d.path.first);
         }
       }
       for (final spec in stmt.specifiers) {
@@ -5206,6 +7554,7 @@ class ScriptingEngine extends ChangeNotifier {
             params: stmt.params,
             body: stmt.body,
             isAsync: stmt.isAsync,
+            isGenerator: stmt.isGenerator,
             name: stmt.name,
           ),
         );
@@ -5254,6 +7603,10 @@ class ScriptingEngine extends ChangeNotifier {
     if (stmt is ScClassDecl) {
       final cls = _defineClassSync(stmt, env);
       env.define(stmt.name, cls, isConst: true);
+      return;
+    }
+    if (stmt is ScNamespaceDecl) {
+      _execNamespaceSync(stmt, env);
       return;
     }
     if (stmt is ScReturnStmt) {
@@ -5420,13 +7773,66 @@ class ScriptingEngine extends ChangeNotifier {
     }
     if (stmt is ScForOfInStmt) {
       final rhs = _evalSync(stmt.right, env);
-      final Iterable<Object?> items = stmt.isIn
-          ? (rhs is Map
-              ? rhs.keys
-                  .map((k) => k.toString())
-                  .where((k) => !k.startsWith('__gb_') && k != '__ctor__' && k != '__call__')
-              : (rhs is List ? List<Object?>.generate(rhs.length, (i) => i.toString()) : const []))
-          : (_extractIterable(rhs) ?? (rhs is String ? rhs.split('') : const <Object?>[]));
+      if (stmt.isIn) {
+        final keys = _enumerableKeysOf(rhs);
+        for (final key in keys) {
+          _tickStep();
+          final iterEnv = _JsEnv(env);
+          if (stmt.declKind == null && stmt.left is ScIdentPattern) {
+            env.set((stmt.left as ScIdentPattern).name, key);
+          } else {
+            _bindPatternSync(stmt.left, key, iterEnv, isConst: stmt.declKind == 'const');
+          }
+          try {
+            _execStmtSync(stmt.body, iterEnv);
+          } on _BreakSignal catch (b) {
+            if (b.label != null && b.label != label) rethrow;
+            break;
+          } on _ContinueSignal catch (c) {
+            if (c.label != null && c.label != label) rethrow;
+            continue;
+          }
+        }
+        return;
+      }
+      if (rhs is Map && rhs['Symbol(Symbol.iterator)'] is ScriptingCallable) {
+        final iterFn = rhs['Symbol(Symbol.iterator)'] as ScriptingCallable;
+        final iterator = iterFn.callSync(const [], thisObj: rhs);
+        if (iterator is Map && iterator['next'] is ScriptingCallable) {
+          final nextFn = iterator['next'] as ScriptingCallable;
+          final returnFn = iterator['return'] is ScriptingCallable
+              ? iterator['return'] as ScriptingCallable
+              : null;
+          while (true) {
+            _tickStep();
+            final step = nextFn.callSync(const [], thisObj: iterator);
+            if (step is! Map || _isTruthy(step['done'])) break;
+            final item = step['value'];
+            final iterEnv = _JsEnv(env);
+            if (stmt.declKind == null && stmt.left is ScIdentPattern) {
+              env.set((stmt.left as ScIdentPattern).name, item);
+            } else {
+              _bindPatternSync(stmt.left, item, iterEnv, isConst: stmt.declKind == 'const');
+            }
+            try {
+              _execStmtSync(stmt.body, iterEnv);
+            } on _BreakSignal catch (b) {
+              returnFn?.callSync(const [], thisObj: iterator);
+              if (b.label != null && b.label != label) rethrow;
+              break;
+            } on _ContinueSignal catch (c) {
+              if (c.label != null && c.label != label) rethrow;
+              continue;
+            } on _ReturnSignal {
+              returnFn?.callSync(const [], thisObj: iterator);
+              rethrow;
+            }
+          }
+          return;
+        }
+      }
+      final Iterable<Object?> items =
+          _extractIterable(rhs) ?? (rhs is String ? rhs.split('') : const <Object?>[]);
       for (final item in items) {
         _tickStep();
         final iterEnv = _JsEnv(env);
@@ -5529,6 +7935,7 @@ class ScriptingEngine extends ChangeNotifier {
         params: expr.params,
         body: expr.body,
         isAsync: expr.isAsync,
+        isGenerator: expr.isGenerator,
         name: expr.name,
       );
     }
@@ -5537,11 +7944,7 @@ class ScriptingEngine extends ChangeNotifier {
         final m = expr.argument as ScMemberExpr;
         final target = _evalSync(m.object, env);
         final prop = m.computed ? _evalSync(m.property, env) : (m.property as ScLiteralExpr).value;
-        if (target is Map) {
-          target.remove(prop?.toString() ?? '');
-          return true;
-        }
-        return false;
+        return _deleteProperty(target, prop);
       }
       final v = _evalSync(expr.argument, env);
       return _applyUnary(expr.op, v);
@@ -5567,6 +7970,7 @@ class ScriptingEngine extends ChangeNotifier {
       }
       final l = _evalSync(expr.left, env);
       final r = _evalSync(expr.right, env);
+      if (expr.op == 'in') return _hasProperty(r, l);
       return _applyBinary(expr.op, l, r);
     }
     if (expr is ScConditionalExpr) {
@@ -5610,6 +8014,11 @@ class ScriptingEngine extends ChangeNotifier {
       } else {
         callee = _evalSync(expr.callee, env);
       }
+      if (callee is _ScProxy) {
+        final args = _evalCallArgsSync(expr.args, env);
+        final res = _invokeCallableSync(callee, args, thisObj: thisObj);
+        return res is Future ? ScriptingPromise(res) : res;
+      }
       if (callee is Map && callee['__call__'] is ScriptingCallable) {
         callee = callee['__call__'];
       }
@@ -5626,13 +8035,7 @@ class ScriptingEngine extends ChangeNotifier {
     if (expr is ScNewExpr) {
       final callee = _evalSync(expr.callee, env);
       final args = _evalCallArgsSync(expr.args, env);
-      if (callee is Map && callee['__ctor__'] is ScriptingCallable) {
-        return (callee['__ctor__'] as ScriptingCallable).callSync(args);
-      }
-      if (callee is ScriptingCallable) {
-        return callee.callSync(args);
-      }
-      return <String, Object?>{};
+      return _constructTargetSync(callee, args);
     }
     if (expr is ScJsxElementExpr) {
       return _evalJsxSync(expr, env);
@@ -5647,8 +8050,13 @@ class ScriptingEngine extends ChangeNotifier {
     final out = <Object?>[];
     for (final a in raw) {
       final val = _evalSync(a.expr, env);
-      if (a.isSpread && val is Iterable) {
-        out.addAll(val);
+      if (a.isSpread) {
+        final iter = _extractIterable(val);
+        if (iter != null) {
+          out.addAll(iter);
+        } else if (val is String) {
+          out.addAll(val.split(''));
+        }
       } else {
         out.add(val);
       }
@@ -5862,6 +8270,7 @@ class ScriptingEngine extends ChangeNotifier {
             params: stmt.params,
             body: stmt.body,
             isAsync: stmt.isAsync,
+            isGenerator: stmt.isGenerator,
             name: stmt.name,
           ),
         );
@@ -5910,6 +8319,10 @@ class ScriptingEngine extends ChangeNotifier {
     if (stmt is ScClassDecl) {
       final cls = await _defineClassAsync(stmt, env);
       env.define(stmt.name, cls, isConst: true);
+      return;
+    }
+    if (stmt is ScNamespaceDecl) {
+      await _execNamespaceAsync(stmt, env);
       return;
     }
     if (stmt is ScReturnStmt) {
@@ -6076,15 +8489,151 @@ class ScriptingEngine extends ChangeNotifier {
     }
     if (stmt is ScForOfInStmt) {
       final rhs = await _evalAsync(stmt.right, env);
-      final Iterable<Object?> items = stmt.isIn
-          ? (rhs is Map
-              ? rhs.keys
-                  .map((k) => k.toString())
-                  .where((k) => !k.startsWith('__gb_') && k != '__ctor__' && k != '__call__')
-              : (rhs is List ? List<Object?>.generate(rhs.length, (i) => i.toString()) : const []))
-          : (_extractIterable(rhs) ?? (rhs is String ? rhs.split('') : const <Object?>[]));
-      for (final item in items) {
+      if (stmt.isIn) {
+        final keys = _enumerableKeysOf(rhs);
+        for (final key in keys) {
+          _tickStep();
+          final iterEnv = _JsEnv(env);
+          if (stmt.declKind == null && stmt.left is ScIdentPattern) {
+            env.set((stmt.left as ScIdentPattern).name, key);
+          } else {
+            await _bindPatternAsync(stmt.left, key, iterEnv, isConst: stmt.declKind == 'const');
+          }
+          try {
+            await _execStmtAsync(stmt.body, iterEnv);
+          } on _BreakSignal catch (b) {
+            if (b.label != null && b.label != label) rethrow;
+            break;
+          } on _ContinueSignal catch (c) {
+            if (c.label != null && c.label != label) rethrow;
+            continue;
+          }
+        }
+        return;
+      }
+
+      Future<Object?> unwrapPromise(Object? v) async {
+        if (v is ScriptingPromise) return await v.future;
+        if (v is Future) return await v;
+        return v;
+      }
+
+      if (stmt.isAwait) {
+        if (rhs is Map && rhs['Symbol(Symbol.asyncIterator)'] is ScriptingCallable) {
+          final iterFn = rhs['Symbol(Symbol.asyncIterator)'] as ScriptingCallable;
+          final iterator = iterFn.callSync(const [], thisObj: rhs);
+          if (iterator is Map && iterator['next'] is ScriptingCallable) {
+            final nextFn = iterator['next'] as ScriptingCallable;
+            final returnFn = iterator['return'] is ScriptingCallable
+                ? iterator['return'] as ScriptingCallable
+                : null;
+            while (true) {
+              _tickStep();
+              final step = await unwrapPromise(nextFn.callSync(const [], thisObj: iterator));
+              if (step is! Map || _isTruthy(step['done'])) break;
+              final item = await unwrapPromise(step['value']);
+              final iterEnv = _JsEnv(env);
+              if (stmt.declKind == null && stmt.left is ScIdentPattern) {
+                env.set((stmt.left as ScIdentPattern).name, item);
+              } else {
+                await _bindPatternAsync(stmt.left, item, iterEnv, isConst: stmt.declKind == 'const');
+              }
+              try {
+                await _execStmtAsync(stmt.body, iterEnv);
+              } on _BreakSignal catch (b) {
+                if (returnFn != null) await unwrapPromise(returnFn.callSync(const [], thisObj: iterator));
+                if (b.label != null && b.label != label) rethrow;
+                break;
+              } on _ContinueSignal catch (c) {
+                if (c.label != null && c.label != label) rethrow;
+                continue;
+              } on _ReturnSignal {
+                if (returnFn != null) await unwrapPromise(returnFn.callSync(const [], thisObj: iterator));
+                rethrow;
+              }
+            }
+            return;
+          }
+        }
+        if (rhs is Map && rhs['getReader'] is ScriptingCallable) {
+          final reader = (rhs['getReader'] as ScriptingCallable).callSync(const [], thisObj: rhs);
+          if (reader is Map && reader['read'] is ScriptingCallable) {
+            final readFn = reader['read'] as ScriptingCallable;
+            final releaseFn = reader['releaseLock'] is ScriptingCallable
+                ? reader['releaseLock'] as ScriptingCallable
+                : null;
+            try {
+              while (true) {
+                _tickStep();
+                final step = await unwrapPromise(readFn.callSync(const [], thisObj: reader));
+                if (step is! Map || _isTruthy(step['done'])) break;
+                final item = await unwrapPromise(step['value']);
+                final iterEnv = _JsEnv(env);
+                if (stmt.declKind == null && stmt.left is ScIdentPattern) {
+                  env.set((stmt.left as ScIdentPattern).name, item);
+                } else {
+                  await _bindPatternAsync(stmt.left, item, iterEnv, isConst: stmt.declKind == 'const');
+                }
+                try {
+                  await _execStmtAsync(stmt.body, iterEnv);
+                } on _BreakSignal catch (b) {
+                  if (b.label != null && b.label != label) rethrow;
+                  break;
+                } on _ContinueSignal catch (c) {
+                  if (c.label != null && c.label != label) rethrow;
+                  continue;
+                }
+              }
+            } finally {
+              releaseFn?.callSync(const [], thisObj: reader);
+            }
+            return;
+          }
+        }
+      }
+
+      if (rhs is Map && rhs['Symbol(Symbol.iterator)'] is ScriptingCallable) {
+        final iterFn = rhs['Symbol(Symbol.iterator)'] as ScriptingCallable;
+        final iterator = iterFn.callSync(const [], thisObj: rhs);
+        if (iterator is Map && iterator['next'] is ScriptingCallable) {
+          final nextFn = iterator['next'] as ScriptingCallable;
+          final returnFn = iterator['return'] is ScriptingCallable
+              ? iterator['return'] as ScriptingCallable
+              : null;
+          while (true) {
+            _tickStep();
+            final step = nextFn.callSync(const [], thisObj: iterator);
+            if (step is! Map || _isTruthy(step['done'])) break;
+            final item = stmt.isAwait ? await unwrapPromise(step['value']) : step['value'];
+            final iterEnv = _JsEnv(env);
+            if (stmt.declKind == null && stmt.left is ScIdentPattern) {
+              env.set((stmt.left as ScIdentPattern).name, item);
+            } else {
+              await _bindPatternAsync(stmt.left, item, iterEnv, isConst: stmt.declKind == 'const');
+            }
+            try {
+              await _execStmtAsync(stmt.body, iterEnv);
+            } on _BreakSignal catch (b) {
+              returnFn?.callSync(const [], thisObj: iterator);
+              if (b.label != null && b.label != label) rethrow;
+              break;
+            } on _ContinueSignal catch (c) {
+              if (c.label != null && c.label != label) rethrow;
+              continue;
+            } on _ReturnSignal {
+              returnFn?.callSync(const [], thisObj: iterator);
+              rethrow;
+            }
+          }
+          return;
+        }
+      }
+
+      final Iterable<Object?> items =
+          _extractIterable(rhs) ?? (rhs is String ? rhs.split('') : const <Object?>[]);
+      for (final rawItem in items) {
         _tickStep();
+        final item = stmt.isAwait ? await unwrapPromise(rawItem) : rawItem;
         final iterEnv = _JsEnv(env);
         if (stmt.declKind == null && stmt.left is ScIdentPattern) {
           env.set((stmt.left as ScIdentPattern).name, item);
@@ -6110,6 +8659,18 @@ class ScriptingEngine extends ChangeNotifier {
       final val = await _evalAsync(expr.argument, env);
       if (val is ScriptingPromise) return await val.future;
       return val is Future ? await val : val;
+    }
+    if (expr is ScYieldExpr) {
+      if (_asyncGenStack.isNotEmpty) {
+        final ctx = _asyncGenStack.last;
+        final val = expr.argument != null ? await _evalAsync(expr.argument!, env) : null;
+        if (expr.delegate) {
+          return await _yieldStarAsync(ctx, val);
+        }
+        final unwrapped = val is ScriptingPromise ? await val.future : (val is Future ? await val : val);
+        return await ctx.yieldValue(unwrapped);
+      }
+      return expr.argument != null ? await _evalAsync(expr.argument!, env) : null;
     }
     if (expr is ScLiteralExpr || expr is ScRegexLiteralExpr || expr is ScIdentExpr || expr is ScFuncExpr) {
       return _evalSync(expr, env);
@@ -6188,11 +8749,7 @@ class ScriptingEngine extends ChangeNotifier {
         final prop = m.computed
             ? await _evalAsync(m.property, env)
             : (m.property as ScLiteralExpr).value;
-        if (target is Map) {
-          target.remove(prop?.toString() ?? '');
-          return true;
-        }
-        return false;
+        return _deleteProperty(target, prop);
       }
       return _applyUnary(expr.op, await _evalAsync(expr.argument, env));
     }
@@ -6217,6 +8774,7 @@ class ScriptingEngine extends ChangeNotifier {
       }
       final l = await _evalAsync(expr.left, env);
       final r = await _evalAsync(expr.right, env);
+      if (expr.op == 'in') return _hasProperty(r, l);
       return _applyBinary(expr.op, l, r);
     }
     if (expr is ScConditionalExpr) {
@@ -6258,6 +8816,24 @@ class ScriptingEngine extends ChangeNotifier {
       } else {
         callee = await _evalAsync(expr.callee, env);
       }
+      if (callee is _ScProxy) {
+        final args = <Object?>[];
+        for (final a in expr.args) {
+          final val = await _evalAsync(a.expr, env);
+          if (a.isSpread) {
+            final iter = _extractIterable(val);
+            if (iter != null) {
+              args.addAll(iter);
+            } else if (val is String) {
+              args.addAll(val.split(''));
+            }
+          } else {
+            args.add(val);
+          }
+        }
+        final res = _invokeCallableSync(callee, args, thisObj: thisObj);
+        return res is Future ? ScriptingPromise(res) : res;
+      }
       if (callee is Map && callee['__call__'] is ScriptingCallable) {
         callee = callee['__call__'];
       }
@@ -6289,17 +8865,18 @@ class ScriptingEngine extends ChangeNotifier {
       final args = <Object?>[];
       for (final a in expr.args) {
         final val = await _evalAsync(a.expr, env);
-        if (a.isSpread && val is Iterable) {
-          args.addAll(val);
+        if (a.isSpread) {
+          final iter = _extractIterable(val);
+          if (iter != null) {
+            args.addAll(iter);
+          } else if (val is String) {
+            args.addAll(val.split(''));
+          }
         } else {
           args.add(val);
         }
       }
-      if (callee is Map && callee['__ctor__'] is ScriptingCallable) {
-        return (callee['__ctor__'] as ScriptingCallable).callSync(args);
-      }
-      if (callee is ScriptingCallable) return callee.callSync(args);
-      return <String, Object?>{};
+      return _constructTargetSync(callee, args);
     }
     if (expr is ScJsxElementExpr) {
       return _evalJsxSync(expr, env);
@@ -6384,7 +8961,33 @@ class ScriptingEngine extends ChangeNotifier {
 
   Object? _getProperty(Object obj, Object? prop) {
     final key = prop?.toString() ?? '';
+    if (obj is _ScProxy) {
+      if (obj.revoked) {
+        throw _JsThrown(const <String, Object?>{
+          '__gb_error__': true,
+          'name': 'TypeError',
+          'message': "Cannot perform 'get' on a proxy that has been revoked",
+        });
+      }
+      final trap = obj.handler['get'];
+      if (trap is ScriptingCallable) {
+        return trap.callSync(<Object?>[obj.target, key, obj], thisObj: obj.handler);
+      }
+      return _getProperty(obj.target, prop);
+    }
     if (obj is Map) {
+      if (key.startsWith('#')) {
+        final priv = obj['__gb_private__'];
+        if (priv is Map && priv.containsKey(key)) return priv[key];
+        if (obj.containsKey('__gb_instance_of__')) {
+          final clsDef = obj['__gb_instance_of__'] as _ScClassDef;
+          final getter = clsDef.lookupGetter(key);
+          if (getter != null) return getter.callSync(const [], thisObj: obj);
+          final method = clsDef.lookupMethod(key);
+          if (method != null) return method;
+        }
+        return null;
+      }
       if (obj.containsKey('__gb_modifiers_chain__')) {
         if (obj.containsKey(key)) return obj[key];
         final ops = obj['__gb_modifiers_ops__'] as List<Map<String, Object?>>;
@@ -6479,6 +9082,11 @@ class ScriptingEngine extends ChangeNotifier {
       if (key == 'length') return obj is _ScUserFunction ? obj.params.length : 0;
       return null;
     }
+    if (obj is _ScRegExpMatch) {
+      if (key == 'groups') return obj.groups;
+      if (key == 'index') return obj.index;
+      if (key == 'input') return obj.input;
+    }
     if (obj is List) {
       if (key == 'length') return obj.length;
       final idx = prop is num ? prop.toInt() : int.tryParse(key);
@@ -6500,14 +9108,22 @@ class ScriptingEngine extends ChangeNotifier {
       if (key == 'global') return obj.global;
       if (key == 'ignoreCase') return obj.ignoreCase;
       if (key == 'multiline') return obj.multiline;
+      if (key == 'dotAll') return obj.dotAll;
+      if (key == 'unicode') return obj.unicode;
+      if (key == 'sticky') return obj.sticky;
+      if (key == 'lastIndex') return obj.lastIndex;
       if (key == 'test') {
-        return ScriptingHostFunction.sync((a) => obj.regex.hasMatch(a.firstOrNull?.toString() ?? ''));
+        return ScriptingHostFunction.sync((a) {
+          final input = a.firstOrNull?.toString() ?? '';
+          return obj.execMatch(input) != null;
+        });
       }
       if (key == 'exec') {
         return ScriptingHostFunction.sync((a) {
-          final m = obj.regex.firstMatch(a.firstOrNull?.toString() ?? '');
+          final input = a.firstOrNull?.toString() ?? '';
+          final m = obj.execMatch(input);
           if (m == null) return null;
-          return [for (var i = 0; i <= m.groupCount; i++) m.group(i)];
+          return _ScRegExpMatch.fromDartMatch(m, input);
         });
       }
       return null;
@@ -6579,8 +9195,44 @@ class ScriptingEngine extends ChangeNotifier {
   }
 
   void _setProperty(Object? obj, Object? prop, Object? value) {
+    if (obj is _ScProxy) {
+      if (obj.revoked) {
+        throw _JsThrown(const <String, Object?>{
+          '__gb_error__': true,
+          'name': 'TypeError',
+          'message': "Cannot perform 'set' on a proxy that has been revoked",
+        });
+      }
+      final key = prop?.toString() ?? '';
+      final trap = obj.handler['set'];
+      if (trap is ScriptingCallable) {
+        trap.callSync(<Object?>[obj.target, key, value, obj], thisObj: obj.handler);
+        return;
+      }
+      _setProperty(obj.target, prop, value);
+      return;
+    }
+    if (obj is _ScRegExp) {
+      if (prop?.toString() == 'lastIndex') {
+        obj.lastIndex = _toNum(value).toInt().clamp(0, 0x7FFFFFFF);
+      }
+      return;
+    }
     if (obj is Map) {
       final key = prop?.toString() ?? '';
+      if (key.startsWith('#')) {
+        if (obj.containsKey('__gb_instance_of__')) {
+          final clsDef = obj['__gb_instance_of__'] as _ScClassDef;
+          final setter = clsDef.lookupSetter(key);
+          if (setter != null) {
+            setter.callSync([value], thisObj: obj);
+            return;
+          }
+        }
+        final priv = obj.putIfAbsent('__gb_private__', () => <String, Object?>{}) as Map<String, Object?>;
+        priv[key] = value;
+        return;
+      }
       if (obj.containsKey('__gb_observable__') && key == 'value') {
         (obj['__gb_observable__'] as ScriptingObservable).setValue(value);
         obj['value'] = value;
@@ -6607,6 +9259,16 @@ class ScriptingEngine extends ChangeNotifier {
         final setter = setters[key];
         if (setter != null) {
           setter.callSync([value], thisObj: obj);
+          return;
+        }
+      }
+      final descriptors = obj['__gb_descriptors__'];
+      if (descriptors is Map && descriptors[key] is Map) {
+        final desc = descriptors[key] as Map;
+        if (desc.containsKey('writable') && !_isTruthy(desc['writable'])) {
+          return;
+        }
+        if (desc.containsKey('get') && desc['set'] == null) {
           return;
         }
       }
@@ -6990,9 +9652,14 @@ class ScriptingEngine extends ChangeNotifier {
                 m.start,
                 s,
               ];
+              if (m is RegExpMatch && m.groupNames.isNotEmpty) {
+                groups.add(<String, Object?>{
+                  for (final name in m.groupNames) name: m.namedGroup(name),
+                });
+              }
               return _toJsString(repArg.callSync(groups));
             }
-            return _toJsString(repArg);
+            return _expandReplacePattern(_toJsString(repArg), m, s);
           }
 
           if (target is _ScRegExp) {
@@ -7017,9 +9684,14 @@ class ScriptingEngine extends ChangeNotifier {
                 m.start,
                 s,
               ];
+              if (m is RegExpMatch && m.groupNames.isNotEmpty) {
+                groups.add(<String, Object?>{
+                  for (final name in m.groupNames) name: m.namedGroup(name),
+                });
+              }
               return _toJsString(repArg.callSync(groups));
             }
-            return _toJsString(repArg);
+            return _expandReplacePattern(_toJsString(repArg), m, s);
           }
 
           if (target is _ScRegExp) return s.replaceAllMapped(target.regex, evalRep);
@@ -7078,7 +9750,7 @@ class ScriptingEngine extends ChangeNotifier {
               : (arg is RegExp ? arg : RegExp(arg?.toString() ?? ''));
           final m = re.firstMatch(s);
           if (m == null) return null;
-          return [for (var i = 0; i <= m.groupCount; i++) m.group(i)];
+          return _ScRegExpMatch.fromDartMatch(m, s);
         });
       case 'matchAll':
         return ScriptingHostFunction.sync((a) {
@@ -7087,8 +9759,7 @@ class ScriptingEngine extends ChangeNotifier {
               ? arg.regex
               : (arg is RegExp ? arg : RegExp(arg?.toString() ?? ''));
           return [
-            for (final m in re.allMatches(s))
-              [for (var i = 0; i <= m.groupCount; i++) m.group(i)],
+            for (final m in re.allMatches(s)) _ScRegExpMatch.fromDartMatch(m, s),
           ];
         });
       default:
@@ -7120,6 +9791,68 @@ class ScriptingEngine extends ChangeNotifier {
     }
   }
 
+  static String _expandReplacePattern(String template, Match m, String input) {
+    if (!template.contains(r'$')) return template;
+    final sb = StringBuffer();
+    var i = 0;
+    while (i < template.length) {
+      if (template.codeUnitAt(i) == 0x24 /* $ */ && i + 1 < template.length) {
+        final next = template[i + 1];
+        if (next == r'$') {
+          sb.write(r'$');
+          i += 2;
+          continue;
+        }
+        if (next == '&') {
+          sb.write(m.group(0) ?? '');
+          i += 2;
+          continue;
+        }
+        if (next == '`') {
+          sb.write(input.substring(0, m.start));
+          i += 2;
+          continue;
+        }
+        if (next == "'") {
+          sb.write(input.substring(m.end));
+          i += 2;
+          continue;
+        }
+        if (next == '<' && m is RegExpMatch) {
+          final close = template.indexOf('>', i + 2);
+          if (close > i + 2) {
+            final groupName = template.substring(i + 2, close);
+            if (m.groupNames.contains(groupName)) {
+              sb.write(m.namedGroup(groupName) ?? '');
+            }
+            i = close + 1;
+            continue;
+          }
+        }
+        final d1 = next.codeUnitAt(0) - 0x30;
+        if (d1 >= 0 && d1 <= 9) {
+          var numIdx = d1;
+          var consumed = 2;
+          if (i + 2 < template.length) {
+            final d2 = template.codeUnitAt(i + 2) - 0x30;
+            if (d2 >= 0 && d2 <= 9 && (numIdx * 10 + d2) <= m.groupCount) {
+              numIdx = numIdx * 10 + d2;
+              consumed = 3;
+            }
+          }
+          if (numIdx > 0 && numIdx <= m.groupCount) {
+            sb.write(m.group(numIdx) ?? '');
+            i += consumed;
+            continue;
+          }
+        }
+      }
+      sb.write(template[i]);
+      i++;
+    }
+    return sb.toString();
+  }
+
   static Object? _applyUnary(String op, Object? v) {
     switch (op) {
       case '!':
@@ -7138,6 +9871,17 @@ class ScriptingEngine extends ChangeNotifier {
         if (v is num) return 'number';
         if (v is String) return 'string';
         if (v is ScriptingCallable) return 'function';
+        if (v is Map && (v['__call__'] is ScriptingCallable || v['__gb_class__'] is _ScClassDef)) {
+          return 'function';
+        }
+        if (v is _ScProxy) {
+          final t = v.target;
+          if (t is ScriptingCallable ||
+              (t is Map && (t['__call__'] is ScriptingCallable || t['__gb_class__'] is _ScClassDef))) {
+            return 'function';
+          }
+          return 'object';
+        }
         return 'object';
       default:
         return v;
@@ -7218,6 +9962,8 @@ class ScriptingEngine extends ChangeNotifier {
       'Date' => instance is Map && instance.containsKey('__gb_date__'),
       'Map' => instance is Map && instance.containsKey('__gb_map__'),
       'Set' => instance is Map && instance.containsKey('__gb_set__'),
+      'WeakMap' => instance is Map && instance.containsKey('__gb_weakmap__'),
+      'WeakSet' => instance is Map && instance.containsKey('__gb_weakset__'),
       'URL' => instance is Map && instance.containsKey('__gb_url__'),
       'URLSearchParams' => instance is Map && instance.containsKey('__gb_usp__'),
       'Uint8Array' => instance is Map && instance.containsKey('__gb_uint8__'),
@@ -7387,6 +10133,15 @@ class ScriptingEngine extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    final obs = _viewportObserver;
+    _viewportObserver = null;
+    if (obs != null) {
+      try {
+        WidgetsBinding.instance.removeObserver(obs);
+      } catch (_) {}
+    }
+    _keyboardVisibleSubscribers.clear();
+    _windowDimensionSubscribers.clear();
     for (final timer in _timers.values) {
       timer.cancel();
     }
@@ -7399,6 +10154,7 @@ class ScriptingEngine extends ChangeNotifier {
       }
     }
     _hookSlots.clear();
+    _mountedPathsLastRender.clear();
     _dirtySlotKeys.clear();
     _themeStack.clear();
     _memoDepStack.clear();

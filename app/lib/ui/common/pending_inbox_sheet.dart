@@ -178,7 +178,7 @@ class _PendingInboxLiquidGlassSheetState
 
     const sheetRadius = 30.0;
     final sheetTint = t.isDark
-        ? Color.lerp(t.cardSolid, const Color(0xFF0C1524), 0.30)!
+        ? Color.lerp(t.cardSolid, Colors.black, 0.22)!
             .withValues(alpha: 0.50)
         : Colors.white.withValues(alpha: 0.66);
 
@@ -331,41 +331,24 @@ class _PendingInboxLiquidGlassSheetState
 
     Widget glassShell;
     if (useLiveBackdrop) {
-      glassShell = DecoratedBox(
-        decoration: ShapeDecoration(
-          shape: RoundedSuperellipseBorder(
-            borderRadius: BorderRadius.circular(sheetRadius),
+      glassShell = ClipRSuperellipse(
+        borderRadius: BorderRadius.circular(sheetRadius),
+        child: BackdropFilter(
+          key: const ValueKey('inbox-live-backdrop-filter'),
+          filter: ui.ImageFilter.blur(
+            sigmaX: 24,
+            sigmaY: 24,
+            tileMode: ui.TileMode.clamp,
           ),
-          shadows: [
-            BoxShadow(
-              color: t.isDark
-                  ? const Color(0x40040812)
-                  : const Color(0x180E2238),
-              blurRadius: 30,
-              spreadRadius: -4,
-              offset: const Offset(0, 12),
-            ),
-          ],
-        ),
-        child: ClipRSuperellipse(
-          borderRadius: BorderRadius.circular(sheetRadius),
-          child: BackdropFilter(
-            key: const ValueKey('inbox-live-backdrop-filter'),
-            filter: ui.ImageFilter.blur(
-              sigmaX: 24,
-              sigmaY: 24,
-              tileMode: ui.TileMode.clamp,
-            ),
-            child: GrassBagFresnelGlassSurface(
-              key: const ValueKey('inbox-sheet-glass-surface'),
-              borderRadius: sheetRadius,
-              elevated: false,
-              innerWell: false,
-              paintTopSheen: false,
-              tintColor: sheetTint,
-              clipBehavior: Clip.antiAlias,
-              child: sheetContent,
-            ),
+          child: GrassBagFresnelGlassSurface(
+            key: const ValueKey('inbox-sheet-glass-surface'),
+            borderRadius: sheetRadius,
+            elevated: false,
+            innerWell: false,
+            paintTopSheen: false,
+            tintColor: sheetTint,
+            clipBehavior: Clip.antiAlias,
+            child: sheetContent,
           ),
         ),
       );
@@ -381,6 +364,13 @@ class _PendingInboxLiquidGlassSheetState
               width: highContrast ? 1.0 : 0.5,
             ),
           ),
+          shadows: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: t.isDark ? 0.16 : 0.06),
+              blurRadius: 18,
+              offset: const Offset(0, 6),
+            ),
+          ],
         ),
         child: ClipRSuperellipse(
           borderRadius: BorderRadius.circular(sheetRadius),

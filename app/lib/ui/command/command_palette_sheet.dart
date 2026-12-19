@@ -424,8 +424,8 @@ class _CommandPalettePanelState extends State<CommandPalettePanel> {
         const radius = 22.0;
 
         final Color surfaceTint = t.isDark
-            ? Color.lerp(t.cardSolid, const Color(0xFF0C1524), 0.28)!
-                .withValues(alpha: 0.62)
+            ? Color.lerp(t.cardSolid, Colors.black, 0.22)!
+                .withValues(alpha: 0.56)
             : Colors.white.withValues(alpha: 0.72);
 
         final content = Column(
@@ -453,41 +453,24 @@ class _CommandPalettePanelState extends State<CommandPalettePanel> {
 
         final Widget glassShell;
         if (useLiveBackdrop) {
-          glassShell = DecoratedBox(
-            decoration: ShapeDecoration(
-              shape: RoundedSuperellipseBorder(
-                borderRadius: BorderRadius.circular(radius),
+          glassShell = ClipRSuperellipse(
+            borderRadius: BorderRadius.circular(radius),
+            child: BackdropFilter(
+              key: const ValueKey('command-palette-live-backdrop-filter'),
+              filter: ui.ImageFilter.blur(
+                sigmaX: 26,
+                sigmaY: 26,
+                tileMode: ui.TileMode.clamp,
               ),
-              shadows: [
-                BoxShadow(
-                  color: t.isDark
-                      ? const Color(0x36060B15)
-                      : const Color(0x160E2238),
-                  blurRadius: 30,
-                  spreadRadius: -4,
-                  offset: const Offset(0, 12),
-                ),
-              ],
-            ),
-            child: ClipRSuperellipse(
-              borderRadius: BorderRadius.circular(radius),
-              child: BackdropFilter(
-                key: const ValueKey('command-palette-live-backdrop-filter'),
-                filter: ui.ImageFilter.blur(
-                  sigmaX: 26,
-                  sigmaY: 26,
-                  tileMode: ui.TileMode.clamp,
-                ),
-                child: GrassBagFresnelGlassSurface(
-                  key: const ValueKey('command-palette-glass-surface'),
-                  borderRadius: radius,
-                  elevated: false,
-                  innerWell: false,
-                  paintTopSheen: false,
-                  tintColor: surfaceTint,
-                  clipBehavior: Clip.antiAlias,
-                  child: content,
-                ),
+              child: GrassBagFresnelGlassSurface(
+                key: const ValueKey('command-palette-glass-surface'),
+                borderRadius: radius,
+                elevated: false,
+                innerWell: false,
+                paintTopSheen: false,
+                tintColor: surfaceTint,
+                clipBehavior: Clip.antiAlias,
+                child: content,
               ),
             ),
           );
@@ -503,6 +486,13 @@ class _CommandPalettePanelState extends State<CommandPalettePanel> {
                   width: highContrast ? 1.0 : 0.5,
                 ),
               ),
+              shadows: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: t.isDark ? 0.16 : 0.06),
+                  blurRadius: 18,
+                  offset: const Offset(0, 6),
+                ),
+              ],
             ),
             child: ClipRSuperellipse(
               borderRadius: BorderRadius.circular(radius),
@@ -613,7 +603,9 @@ class _CommandPalettePanelState extends State<CommandPalettePanel> {
               enablePointerGlow: false,
               child: GrassBagFresnelGlassSurface(
                 isCircle: true,
+                elevated: false,
                 innerWell: true,
+                paintTopSheen: false,
                 width: 28,
                 height: 28,
                 alignment: Alignment.center,
@@ -800,7 +792,9 @@ class _CommandPalettePanelState extends State<CommandPalettePanel> {
         children: [
           GrassBagFresnelGlassSurface(
             isCircle: true,
+            elevated: false,
             innerWell: true,
+            paintTopSheen: false,
             width: 48,
             height: 48,
             alignment: Alignment.center,
@@ -836,7 +830,9 @@ class _CommandPalettePanelState extends State<CommandPalettePanel> {
               enablePointerGlow: false,
               child: GrassBagFresnelGlassSurface(
                 isPill: true,
+                elevated: false,
                 innerWell: true,
+                paintTopSheen: false,
                 padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
                 child: Text(
                   '清空筛选',
@@ -1249,6 +1245,8 @@ class _TemporaryModeBadge extends StatelessWidget {
     final t = GrassBagTokens.of(context);
     return GrassBagFresnelGlassSurface(
       isPill: true,
+      elevated: false,
+      paintTopSheen: false,
       tintColor: t.duskSoft,
       padding: EdgeInsets.symmetric(
         horizontal: compact ? 7.5 : 9,
@@ -1331,7 +1329,9 @@ class _GlassKeycap extends StatelessWidget {
     final t = GrassBagTokens.of(context);
     return GrassBagFresnelGlassSurface(
       borderRadius: 6,
+      elevated: false,
       innerWell: !active,
+      paintTopSheen: false,
       tintColor: active
           ? t.primary.withValues(alpha: t.isDark ? 0.24 : 0.14)
           : null,
@@ -1376,7 +1376,9 @@ class _CommandFilterCapsule extends StatelessWidget {
       enablePointerGlow: false,
       child: GrassBagFresnelGlassSurface(
         isPill: true,
+        elevated: false,
         innerWell: !selected,
+        paintTopSheen: false,
         tintColor: selected ? t.primary : null,
         padding: EdgeInsets.symmetric(
           horizontal: compact ? 11 : 12.5,

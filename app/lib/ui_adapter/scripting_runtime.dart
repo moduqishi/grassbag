@@ -3362,6 +3362,25 @@ class ScriptingEngine extends ChangeNotifier {
       }),
     });
 
+    Future<Object?> toPromiseFuture(Object? item) {
+      if (item is ScriptingPromise) return item.future;
+      if (item is Future<Object?>) return item;
+      if (item is Future) return item.then<Object?>((v) => v);
+      return Future<Object?>.value(item);
+    }
+
+    Map<String, Object?> makeAggregateError(
+      List<Object?> errors, [
+      String message = 'All promises were rejected',
+    ]) =>
+        <String, Object?>{
+          '__gb_error__': true,
+          '__gb_aggregate_error__': true,
+          'name': 'AggregateError',
+          'message': message,
+          'errors': errors,
+        };
+
     env.define('Promise', <String, Object?>{
       '__ctor__': ScriptingHostFunction.sync((args) {
         final completer = Completer<Object?>();
@@ -3394,63 +3413,142 @@ class ScriptingEngine extends ChangeNotifier {
         }
         return ScriptingPromise(completer.future);
       }),
-      'resolve': ScriptingHostFunction.async((a) async => a.firstOrNull),
+      'resolve': ScriptingHostFunction.sync((a) {
+        final val = a.firstOrNull;
+        if (val is ScriptingPromise) return val;
+        if (val is Future<Object?>) return ScriptingPromise(val);
+        if (val is Future) return ScriptingPromise(val.then<Object?>((v) => v));
+        return ScriptingPromise(Future<Object?>.value(val));
+      }),
       'reject': ScriptingHostFunction.async((a) async => throw _JsThrown(a.firstOrNull ?? 'Rejected')),
-      'all': ScriptingHostFunction.async((a) async {
-        final list = _extractIterable(a.firstOrNull) ?? const <Object?>[];
-        final out = <Object?>[];
-        for (final item in list) {
-          if (item is ScriptingPromise) {
-            out.add(await item.future);
-          } else if (item is Future) {
-            out.add(await item);
-          } else {
-            out.add(item);
+      'withResolvers': ScriptingHostFunction.sync((_) {
+        final completer = Completer<Object?>();
+        final resolveFn = ScriptingHostFunction.sync((rArgs) {
+          if (!completer.isCompleted) {
+            final val = rArgs.firstOrNull;
+            if (val is ScriptingPromise) {
+              completer.complete(val.future);
+            } else {
+              completer.complete(val);
+            }
           }
-        }
-        return out;
-      }),
-      'allSettled': ScriptingHostFunction.async((a) async {
-        final list = _extractIterable(a.firstOrNull) ?? const <Object?>[];
-        final out = <Object?>[];
-        for (final item in list) {
-          try {
-            final v = item is ScriptingPromise
-                ? await item.future
-                : (item is Future ? await item : item);
-            out.add(<String, Object?>{'status': 'fulfilled', 'value': v});
-          } catch (err) {
-            final reason = err is ScriptingJsException ? err.value : err.toString();
-            out.add(<String, Object?>{'status': 'rejected', 'reason': reason});
+          return null;
+        });
+        final rejectFn = ScriptingHostFunction.sync((rArgs) {
+          if (!completer.isCompleted) {
+            completer.completeError(_JsThrown(rArgs.firstOrNull ?? 'Rejected'));
           }
+          return null;
+        });
+        return <String, Object?>{
+          'promise': ScriptingPromise(completer.future),
+          'resolve': resolveFn,
+          'reject': rejectFn,
+        };
+      }),
+      'all': ScriptingHostFunction.sync((a) {
+        final list = _extractIterable(a.firstOrNull) ?? const <Object?>[];
+        if (list.isEmpty) {
+          return ScriptingPromise(Future<Object?>.value(<Object?>[]));
         }
-        return out;
+        final completer = Completer<Object?>();
+        final results = List<Object?>.filled(list.length, null);
+        var remaining = list.length;
+        for (var i = 0; i < list.length; i++) {
+          final idx = i;
+          toPromiseFuture(list[idx]).then(
+            (val) {
+              results[idx] = val;
+              remaining--;
+              if (remaining == 0 && !completer.isCompleted) {
+                completer.complete(results);
+              }
+            },
+            onError: (Object err, StackTrace st) {
+              if (!completer.isCompleted) {
+                completer.completeError(err, st);
+              }
+            },
+          );
+        }
+        return ScriptingPromise(completer.future);
       }),
-      'race': ScriptingHostFunction.async((a) async {
+      'allSettled': ScriptingHostFunction.sync((a) {
         final list = _extractIterable(a.firstOrNull) ?? const <Object?>[];
-        if (list.isEmpty) return null;
-        final futures = <Future<Object?>>[
-          for (final item in list)
-            item is ScriptingPromise
-                ? item.future
-                : (item is Future<Object?> ? item : Future<Object?>.value(item)),
-        ];
-        return Future.any(futures);
+        if (list.isEmpty) {
+          return ScriptingPromise(Future<Object?>.value(<Object?>[]));
+        }
+        final completer = Completer<Object?>();
+        final results = List<Object?>.filled(list.length, null);
+        var remaining = list.length;
+        for (var i = 0; i < list.length; i++) {
+          final idx = i;
+          toPromiseFuture(list[idx]).then(
+            (val) {
+              results[idx] = <String, Object?>{'status': 'fulfilled', 'value': val};
+              remaining--;
+              if (remaining == 0 && !completer.isCompleted) {
+                completer.complete(results);
+              }
+            },
+            onError: (Object err, StackTrace st) {
+              final reason = err is ScriptingJsException ? err.value : err.toString();
+              results[idx] = <String, Object?>{'status': 'rejected', 'reason': reason};
+              remaining--;
+              if (remaining == 0 && !completer.isCompleted) {
+                completer.complete(results);
+              }
+            },
+          );
+        }
+        return ScriptingPromise(completer.future);
       }),
-      'any': ScriptingHostFunction.async((a) async {
+      'race': ScriptingHostFunction.sync((a) {
         final list = _extractIterable(a.firstOrNull) ?? const <Object?>[];
-        if (list.isEmpty) throw _JsThrown('All promises were rejected');
-        Object? lastErr;
+        if (list.isEmpty) {
+          return ScriptingPromise(Completer<Object?>().future);
+        }
+        final completer = Completer<Object?>();
         for (final item in list) {
-          try {
-            if (item is ScriptingPromise) return await item.future;
-            if (item is Future) return await item;
-            return item;
-          } catch (e) {
-            lastErr = e;
-          }
+          toPromiseFuture(item).then(
+            (val) {
+              if (!completer.isCompleted) completer.complete(val);
+            },
+            onError: (Object err, StackTrace st) {
+              if (!completer.isCompleted) completer.completeError(err, st);
+            },
+          );
         }
-        throw lastErr ?? _JsThrown('All promises were rejected');
+        return ScriptingPromise(completer.future);
+      }),
+      'any': ScriptingHostFunction.sync((a) {
+        final list = _extractIterable(a.firstOrNull) ?? const <Object?>[];
+        if (list.isEmpty) {
+          return ScriptingPromise(
+            Future<Object?>.error(_JsThrown(makeAggregateError(<Object?>[]))),
+          );
+        }
+        final completer = Completer<Object?>();
+        final errors = List<Object?>.filled(list.length, null);
+        var remaining = list.length;
+        for (var i = 0; i < list.length; i++) {
+          final idx = i;
+          toPromiseFuture(list[idx]).then(
+            (val) {
+              if (!completer.isCompleted) {
+                completer.complete(val);
+              }
+            },
+            onError: (Object err, StackTrace st) {
+              errors[idx] = err is ScriptingJsException ? err.value : err.toString();
+              remaining--;
+              if (remaining == 0 && !completer.isCompleted) {
+                completer.completeError(_JsThrown(makeAggregateError(errors)));
+              }
+            },
+          );
+        }
+        return ScriptingPromise(completer.future);
       }),
     });
 
@@ -3526,21 +3624,95 @@ class ScriptingEngine extends ChangeNotifier {
     env.define('encodeURIComponent', ScriptingHostFunction.sync(
       (a) => Uri.encodeComponent(a.firstOrNull?.toString() ?? ''),
     ));
-    env.define('decodeURIComponent', ScriptingHostFunction.sync(
-      (a) => Uri.decodeComponent(a.firstOrNull?.toString() ?? ''),
-    ));
+    env.define('decodeURIComponent', ScriptingHostFunction.sync((a) {
+      final input = a.firstOrNull?.toString() ?? '';
+      try {
+        return Uri.decodeComponent(input);
+      } on ArgumentError catch (e) {
+        throw _JsThrown(<String, Object?>{
+          '__gb_error__': true,
+          'name': 'URIError',
+          'message': 'URI malformed: ${e.message ?? input}',
+        });
+      } on FormatException catch (e) {
+        throw _JsThrown(<String, Object?>{
+          '__gb_error__': true,
+          'name': 'URIError',
+          'message': 'URI malformed: ${e.message}',
+        });
+      }
+    }));
     env.define('encodeURI', ScriptingHostFunction.sync(
       (a) => Uri.encodeFull(a.firstOrNull?.toString() ?? ''),
     ));
-    env.define('decodeURI', ScriptingHostFunction.sync(
-      (a) => Uri.decodeFull(a.firstOrNull?.toString() ?? ''),
-    ));
-    env.define('btoa', ScriptingHostFunction.sync(
-      (a) => base64Encode(utf8.encode(a.firstOrNull?.toString() ?? '')),
-    ));
-    env.define('atob', ScriptingHostFunction.sync(
-      (a) => utf8.decode(base64Decode(a.firstOrNull?.toString().trim() ?? ''), allowMalformed: true),
-    ));
+    env.define('decodeURI', ScriptingHostFunction.sync((a) {
+      final input = a.firstOrNull?.toString() ?? '';
+      try {
+        return Uri.decodeFull(input);
+      } on ArgumentError catch (e) {
+        throw _JsThrown(<String, Object?>{
+          '__gb_error__': true,
+          'name': 'URIError',
+          'message': 'URI malformed: ${e.message ?? input}',
+        });
+      } on FormatException catch (e) {
+        throw _JsThrown(<String, Object?>{
+          '__gb_error__': true,
+          'name': 'URIError',
+          'message': 'URI malformed: ${e.message}',
+        });
+      }
+    }));
+    env.define('btoa', ScriptingHostFunction.sync((a) {
+      final input = a.firstOrNull?.toString() ?? '';
+      final bytes = <int>[];
+      for (var i = 0; i < input.length; i++) {
+        final cu = input.codeUnitAt(i);
+        if (cu > 0xFF) {
+          throw _JsThrown(<String, Object?>{
+            '__gb_error__': true,
+            'name': 'InvalidCharacterError',
+            'message': 'The string to be encoded contains characters outside of the Latin1 range.',
+          });
+        }
+        bytes.add(cu);
+      }
+      return base64Encode(bytes);
+    }));
+    env.define('atob', ScriptingHostFunction.sync((a) {
+      final raw = a.firstOrNull?.toString() ?? '';
+      // WHATWG Infra forgiving-base64 decode: strip ASCII whitespace (TAB, LF, FF, CR, SPACE).
+      var cleaned = raw.replaceAll(RegExp(r'[\t\n\f\r ]'), '');
+      if (cleaned.length % 4 == 0) {
+        if (cleaned.endsWith('==')) {
+          cleaned = cleaned.substring(0, cleaned.length - 2);
+        } else if (cleaned.endsWith('=')) {
+          cleaned = cleaned.substring(0, cleaned.length - 1);
+        }
+      }
+      if (cleaned.length % 4 == 1 ||
+          !RegExp(r'^[A-Za-z0-9+/]*$').hasMatch(cleaned)) {
+        throw _JsThrown(<String, Object?>{
+          '__gb_error__': true,
+          'name': 'InvalidCharacterError',
+          'message': 'The string to be decoded is not correctly encoded.',
+        });
+      }
+      final padded = switch (cleaned.length % 4) {
+        2 => '$cleaned==',
+        3 => '$cleaned=',
+        _ => cleaned,
+      };
+      try {
+        return String.fromCharCodes(base64Decode(padded));
+      } on FormatException {
+        throw _JsThrown(<String, Object?>{
+          '__gb_error__': true,
+          'name': 'InvalidCharacterError',
+          'message': 'The string to be decoded is not correctly encoded.',
+        });
+      }
+    }));
     env.define('structuredClone', ScriptingHostFunction.sync((a) => _deepCloneValue(a.firstOrNull)));
 
     // Standard JS Built-in Constructors: RegExp, Map, Set, URL, URLSearchParams, Uint8Array,
@@ -3665,9 +3837,23 @@ class ScriptingEngine extends ChangeNotifier {
     env.define('URL', <String, Object?>{
       '__gb_builtin_type__': 'URL',
       '__ctor__': ScriptingHostFunction.sync((a) => _createUrlObject(
-            a.firstOrNull?.toString() ?? '',
-            a.length > 1 ? a[1]?.toString() : null,
+            a.isNotEmpty && a[0] != null ? _urlArgToString(a[0]) : '',
+            a.length > 1 && a[1] != null ? _urlArgToString(a[1]) : null,
           )),
+      'canParse': ScriptingHostFunction.sync((a) {
+        if (a.isEmpty) return false;
+        final raw = a[0] != null ? _urlArgToString(a[0]) : 'undefined';
+        final base = a.length > 1 && a[1] != null ? _urlArgToString(a[1]) : null;
+        return _tryParseWhatwgUri(raw, base) != null;
+      }),
+      'parse': ScriptingHostFunction.sync((a) {
+        if (a.isEmpty) return null;
+        final raw = a[0] != null ? _urlArgToString(a[0]) : 'undefined';
+        final base = a.length > 1 && a[1] != null ? _urlArgToString(a[1]) : null;
+        final uri = _tryParseWhatwgUri(raw, base);
+        if (uri == null) return null;
+        return _buildUrlObjectFromUri(uri);
+      }),
     });
 
     env.define('Uint8Array', <String, Object?>{
@@ -3683,20 +3869,136 @@ class ScriptingEngine extends ChangeNotifier {
             'encode': ScriptingHostFunction.sync(
               (a) => _createUint8Array(utf8.encode(a.firstOrNull?.toString() ?? '')),
             ),
+            'encodeInto': ScriptingHostFunction.sync((a) {
+              final str = a.isNotEmpty && a[0] != null ? _toJsString(a[0]) : '';
+              final dest = a.length > 1 ? a[1] : null;
+              if (dest is! Map || dest['__gb_uint8__'] is! List<int>) {
+                throw _JsThrown(<String, Object?>{
+                  '__gb_error__': true,
+                  'name': 'TypeError',
+                  'message': 'The destination argument must be a Uint8Array.',
+                });
+              }
+              final destBytes = dest['__gb_uint8__'] as List<int>;
+              final cap = destBytes.length;
+              var read = 0;
+              var written = 0;
+              var i = 0;
+              while (i < str.length) {
+                final cu = str.codeUnitAt(i);
+                int codePoint;
+                int cuCount;
+                if (cu >= 0xD800 && cu <= 0xDBFF && i + 1 < str.length) {
+                  final next = str.codeUnitAt(i + 1);
+                  if (next >= 0xDC00 && next <= 0xDFFF) {
+                    codePoint = 0x10000 + ((cu - 0xD800) << 10) + (next - 0xDC00);
+                    cuCount = 2;
+                  } else {
+                    codePoint = 0xFFFD;
+                    cuCount = 1;
+                  }
+                } else if (cu >= 0xD800 && cu <= 0xDFFF) {
+                  codePoint = 0xFFFD;
+                  cuCount = 1;
+                } else {
+                  codePoint = cu;
+                  cuCount = 1;
+                }
+                final encoded = utf8.encode(String.fromCharCode(codePoint));
+                if (written + encoded.length > cap) break;
+                for (final b in encoded) {
+                  destBytes[written++] = b;
+                }
+                read += cuCount;
+                i += cuCount;
+              }
+              return <String, Object?>{'read': read, 'written': written};
+            }),
           }),
     });
 
     env.define('TextDecoder', <String, Object?>{
-      '__ctor__': ScriptingHostFunction.sync((_) => <String, Object?>{
-            'encoding': 'utf-8',
-            'decode': ScriptingHostFunction.sync((a) {
-              final raw = a.firstOrNull;
-              final list = _extractIterable(raw);
-              if (list == null) return '';
-              final bytes = <int>[for (final b in list) (_toNum(b).toInt() & 0xFF)];
-              return utf8.decode(bytes, allowMalformed: true);
-            }),
+      '__ctor__': ScriptingHostFunction.sync((ctorArgs) {
+        final rawLabel = ctorArgs.isNotEmpty && ctorArgs[0] != null
+            ? ctorArgs[0].toString().trim().toLowerCase()
+            : 'utf-8';
+        final String encoding;
+        switch (rawLabel) {
+          case '':
+          case 'utf-8':
+          case 'utf8':
+          case 'unicode-1-1-utf-8':
+            encoding = 'utf-8';
+            break;
+          case 'latin1':
+          case 'iso-8859-1':
+          case 'iso8859-1':
+          case 'iso88591':
+          case 'iso_8859-1':
+          case 'l1':
+          case 'windows-1252':
+            encoding = 'iso-8859-1';
+            break;
+          case 'ascii':
+          case 'us-ascii':
+            encoding = 'ascii';
+            break;
+          default:
+            throw _JsThrown(<String, Object?>{
+              '__gb_error__': true,
+              'name': 'RangeError',
+              'message': 'The encoding label provided (\'$rawLabel\') is invalid.',
+            });
+        }
+        final opts = ctorArgs.length > 1 && ctorArgs[1] is Map
+            ? ctorArgs[1] as Map
+            : const <String, Object?>{};
+        final fatal = _isTruthy(opts['fatal']);
+        final ignoreBOM = _isTruthy(opts['ignoreBOM']);
+
+        return <String, Object?>{
+          'encoding': encoding,
+          'fatal': fatal,
+          'ignoreBOM': ignoreBOM,
+          'decode': ScriptingHostFunction.sync((a) {
+            final raw = a.firstOrNull;
+            if (raw == null) return '';
+            final bytes = _extractBufferSourceBytes(raw);
+            if (bytes == null) return '';
+            switch (encoding) {
+              case 'iso-8859-1':
+                return latin1.decode(bytes);
+              case 'ascii':
+                try {
+                  return ascii.decode(bytes, allowInvalid: !fatal);
+                } on FormatException {
+                  throw _JsThrown(<String, Object?>{
+                    '__gb_error__': true,
+                    'name': 'TypeError',
+                    'message': 'The encoded data was not valid for encoding ascii.',
+                  });
+                }
+              case 'utf-8':
+              default:
+                final hasBom = bytes.length >= 3 &&
+                    bytes[0] == 0xEF &&
+                    bytes[1] == 0xBB &&
+                    bytes[2] == 0xBF;
+                final slice = hasBom ? bytes.sublist(3) : bytes;
+                try {
+                  final decoded = utf8.decode(slice, allowMalformed: !fatal);
+                  return (hasBom && ignoreBOM) ? '\uFEFF$decoded' : decoded;
+                } on FormatException {
+                  throw _JsThrown(<String, Object?>{
+                    '__gb_error__': true,
+                    'name': 'TypeError',
+                    'message': 'The encoded data was not valid for encoding utf-8.',
+                  });
+                }
+            }
           }),
+        };
+      }),
     });
 
     env.define('AbortController', _buildAbortControllerCtor());
@@ -3736,9 +4038,18 @@ class ScriptingEngine extends ChangeNotifier {
       '__gb_builtin_type__': 'DataView',
       '__ctor__': ScriptingHostFunction.sync((args) {
         final rawBuf = args.firstOrNull;
-        final List<int> bytes = (rawBuf is Map && rawBuf['__gb_uint8__'] is List<int>)
-            ? rawBuf['__gb_uint8__'] as List<int>
-            : (rawBuf is List<int> ? rawBuf : <int>[]);
+        List<int> bytes;
+        if (rawBuf is Map && rawBuf['__gb_uint8__'] is List<int>) {
+          bytes = rawBuf['__gb_uint8__'] as List<int>;
+        } else if (rawBuf is Map && rawBuf.containsKey('__gb_array_buffer__')) {
+          bytes = _tryExtractByteList(rawBuf['__gb_array_buffer__']) ?? <int>[];
+        } else if (rawBuf is Map && rawBuf.containsKey('__gb_arraybuffer__')) {
+          bytes = _tryExtractByteList(rawBuf['__gb_arraybuffer__']) ?? <int>[];
+        } else if (rawBuf is List<int>) {
+          bytes = rawBuf;
+        } else {
+          bytes = <int>[];
+        }
         final byteOffset = args.length > 1 ? _toNum(args[1]).toInt().clamp(0, bytes.length) : 0;
         final byteLength = args.length > 2
             ? _toNum(args[2]).toInt().clamp(0, bytes.length - byteOffset)
@@ -3754,6 +4065,7 @@ class ScriptingEngine extends ChangeNotifier {
         }
 
         return <String, Object?>{
+          '__gb_data_view__': bytes,
           'buffer': rawBuf,
           'byteOffset': byteOffset,
           'byteLength': byteLength,
@@ -3842,8 +4154,19 @@ class ScriptingEngine extends ChangeNotifier {
 
     env.define('ArrayBuffer', <String, Object?>{
       '__gb_builtin_type__': 'ArrayBuffer',
-      'isView': ScriptingHostFunction.sync((a) => a.firstOrNull is Map && (a.firstOrNull as Map).containsKey('__gb_uint8__')),
-      '__ctor__': ScriptingHostFunction.sync((a) => _createUint8Array(a.isNotEmpty ? _toNum(a.first).toInt().clamp(0, 1 << 20) : 0)),
+      'isView': ScriptingHostFunction.sync((a) {
+        final v = a.firstOrNull;
+        if (v is! Map) return false;
+        if (v.containsKey('__gb_array_buffer__') || v.containsKey('__gb_arraybuffer__')) {
+          return false;
+        }
+        return v.containsKey('__gb_uint8__') || v.containsKey('__gb_data_view__');
+      }),
+      '__ctor__': ScriptingHostFunction.sync((a) {
+        final ab = _createUint8Array(a.isNotEmpty ? _toNum(a.first).toInt().clamp(0, 1 << 20) : 0);
+        ab['__gb_array_buffer__'] = ab['__gb_uint8__'];
+        return ab;
+      }),
     });
     env.define('Float32Array', <String, Object?>{
       '__gb_builtin_type__': 'Float32Array',
@@ -4152,6 +4475,19 @@ class ScriptingEngine extends ChangeNotifier {
     env.define('SyntaxError', makeErrorType('SyntaxError'));
     env.define('ReferenceError', makeErrorType('ReferenceError'));
     env.define('URIError', makeErrorType('URIError'));
+    env.define('AggregateError', <String, Object?>{
+      '__gb_builtin_type__': 'AggregateError',
+      '__call__': ScriptingHostFunction.sync((a) {
+        final errs = _extractIterable(a.firstOrNull) ?? const <Object?>[];
+        final msg = a.length > 1 && a[1] != null ? _toJsString(a[1]) : '';
+        return makeAggregateError(List<Object?>.from(errs), msg);
+      }),
+      '__ctor__': ScriptingHostFunction.sync((a) {
+        final errs = _extractIterable(a.firstOrNull) ?? const <Object?>[];
+        final msg = a.length > 1 && a[1] != null ? _toJsString(a[1]) : '';
+        return makeAggregateError(List<Object?>.from(errs), msg);
+      }),
+    });
     env.define('NaN', double.nan);
     env.define('Infinity', double.infinity);
 
@@ -5600,6 +5936,44 @@ class ScriptingEngine extends ChangeNotifier {
     return null;
   }
 
+  static List<int>? _extractBufferSourceBytes(Object? raw) {
+    if (raw == null) return null;
+    if (raw is Map) {
+      if (raw.containsKey('__gb_data_view__')) {
+        List<int>? baseBytes = _tryExtractByteList(raw['__gb_data_view__']);
+        baseBytes ??= _extractBufferSourceBytes(raw['buffer']);
+        if (baseBytes == null) return const <int>[];
+        final offset = raw['byteOffset'] != null
+            ? _toNum(raw['byteOffset']).toInt().clamp(0, baseBytes.length)
+            : 0;
+        final length = raw['byteLength'] != null
+            ? _toNum(raw['byteLength']).toInt().clamp(0, baseBytes.length - offset)
+            : baseBytes.length - offset;
+        return baseBytes.sublist(offset, offset + length);
+      }
+      if (raw.containsKey('__gb_array_buffer__')) {
+        final ab = _tryExtractByteList(raw['__gb_array_buffer__']);
+        if (ab != null) return ab;
+        if (raw['__gb_uint8__'] is List<int>) {
+          return raw['__gb_uint8__'] as List<int>;
+        }
+      }
+      if (raw.containsKey('__gb_arraybuffer__')) {
+        final ab = _tryExtractByteList(raw['__gb_arraybuffer__']);
+        if (ab != null) return ab;
+        if (raw['__gb_uint8__'] is List<int>) {
+          return raw['__gb_uint8__'] as List<int>;
+        }
+      }
+      if (raw['__gb_uint8__'] is List<int>) {
+        return raw['__gb_uint8__'] as List<int>;
+      }
+    }
+    final iter = _extractIterable(raw);
+    if (iter == null) return null;
+    return <int>[for (final b in iter) (_toNum(b).toInt() & 0xFF)];
+  }
+
   static List<int> _extractBodyBytes(Object? rawBody) {
     if (rawBody == null) return const <int>[];
     if (rawBody is Map && rawBody['__gb_uint8__'] is List<int>) {
@@ -6625,13 +6999,71 @@ class ScriptingEngine extends ChangeNotifier {
     return obj;
   }
 
-  Map<String, Object?> _createUrlObject(String raw, [String? base]) {
-    Uri uri;
-    if (base != null && base.trim().isNotEmpty) {
-      uri = Uri.parse(base.trim()).resolve(raw.trim());
-    } else {
-      uri = Uri.parse(raw.trim());
+  static String _urlArgToString(Object? v) {
+    if (v is Map && v['__gb_url__'] == true) {
+      return v['href']?.toString() ?? '';
     }
+    return v?.toString() ?? '';
+  }
+
+  static bool _isSpecialUrlScheme(String scheme) {
+    switch (scheme.toLowerCase()) {
+      case 'http':
+      case 'https':
+      case 'ws':
+      case 'wss':
+      case 'ftp':
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  static Uri? _tryParseWhatwgUri(String raw, [String? base]) {
+    final trimmedRaw = raw.trim();
+    if (trimmedRaw.isEmpty && (base == null || base.trim().isEmpty)) {
+      return null;
+    }
+    try {
+      Uri uri;
+      if (base != null) {
+        final trimmedBase = base.trim();
+        if (trimmedBase.isEmpty) return null;
+        final baseUri = Uri.parse(trimmedBase);
+        if (baseUri.scheme.isEmpty) return null;
+        if (_isSpecialUrlScheme(baseUri.scheme) && baseUri.host.isEmpty) {
+          return null;
+        }
+        uri = baseUri.resolve(trimmedRaw);
+      } else {
+        uri = Uri.parse(trimmedRaw);
+      }
+      if (uri.scheme.isEmpty) return null;
+      if (_isSpecialUrlScheme(uri.scheme)) {
+        if (uri.host.isEmpty) return null;
+        if (uri.hasPort && (uri.port < 0 || uri.port > 65535)) return null;
+      }
+      return uri;
+    } on FormatException {
+      return null;
+    } on ArgumentError {
+      return null;
+    }
+  }
+
+  Map<String, Object?> _createUrlObject(String raw, [String? base]) {
+    final uri = _tryParseWhatwgUri(raw, base);
+    if (uri == null) {
+      throw _JsThrown(<String, Object?>{
+        '__gb_error__': true,
+        'name': 'TypeError',
+        'message': 'Invalid URL: $raw',
+      });
+    }
+    return _buildUrlObjectFromUri(uri);
+  }
+
+  Map<String, Object?> _buildUrlObjectFromUri(Uri uri) {
     late final Map<String, Object?> obj;
     late final Map<String, Object?> paramsObj;
 
@@ -10817,7 +11249,13 @@ class ScriptingEngine extends ChangeNotifier {
       'WeakSet' => instance is Map && instance.containsKey('__gb_weakset__'),
       'URL' => instance is Map && instance.containsKey('__gb_url__'),
       'URLSearchParams' => instance is Map && instance.containsKey('__gb_usp__'),
-      'Uint8Array' => instance is Map && instance.containsKey('__gb_uint8__'),
+      'Uint8Array' => instance is Map &&
+          instance.containsKey('__gb_uint8__') &&
+          !instance.containsKey('__gb_array_buffer__'),
+      'ArrayBuffer' => instance is Map &&
+          (instance.containsKey('__gb_array_buffer__') ||
+              instance.containsKey('__gb_arraybuffer__')),
+      'DataView' => instance is Map && instance.containsKey('__gb_data_view__'),
       'Headers' => instance is Map && instance.containsKey('__gb_headers__'),
       'FormData' => instance is Map && instance.containsKey('__gb_formdata__'),
       'Blob' => instance is Map && instance.containsKey('__gb_blob__'),
@@ -10825,6 +11263,9 @@ class ScriptingEngine extends ChangeNotifier {
       'Response' => instance is Map && instance['__gb_response__'] == true,
       'Observable' => instance is Map && instance.containsKey('__gb_observable__'),
       'WebSocket' => instance is Map && instance['__gb_ws__'] == true,
+      'AggregateError' => instance is Map &&
+          (instance['__gb_aggregate_error__'] == true ||
+              (instance['__gb_error__'] == true && instance['name'] == 'AggregateError')),
       'Error' => instance is Map && instance['__gb_error__'] == true,
       _ => false,
     };

@@ -5,6 +5,8 @@ import 'dart:ui' as ui;
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart'
+    show GlassAccessibilityData;
 
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
@@ -42,6 +44,7 @@ Future<CommandPaletteItem?> showCommandPaletteSheet(
   bool isApplePlatform = true,
   String initialQuery = '',
   CommandPaletteFilterTab initialFilterTab = CommandPaletteFilterTab.all,
+  GrassBagGlassTier? glassTier,
   VoidCallback? onDismissed,
 }) async {
   final tokens = GrassBagTokens.of(context);
@@ -66,6 +69,7 @@ Future<CommandPaletteItem?> showCommandPaletteSheet(
           isApplePlatform: isApplePlatform,
           initialQuery: initialQuery,
           initialFilterTab: initialFilterTab,
+          glassTier: glassTier,
         );
       },
       transitionBuilder: (dialogCtx, animation, _, child) {
@@ -103,6 +107,7 @@ class _CommandPaletteDialogFrame extends StatelessWidget {
     required this.isApplePlatform,
     required this.initialQuery,
     required this.initialFilterTab,
+    this.glassTier,
   });
 
   final CommandPaletteRegistry registry;
@@ -110,6 +115,7 @@ class _CommandPaletteDialogFrame extends StatelessWidget {
   final bool isApplePlatform;
   final String initialQuery;
   final CommandPaletteFilterTab initialFilterTab;
+  final GrassBagGlassTier? glassTier;
 
   @override
   Widget build(BuildContext context) {
@@ -160,6 +166,7 @@ class _CommandPaletteDialogFrame extends StatelessWidget {
                   isApplePlatform: isApplePlatform,
                   initialQuery: initialQuery,
                   initialFilterTab: initialFilterTab,
+                  glassTier: glassTier,
                   onClose: () => Navigator.of(context).maybePop(),
                   onSelectItem: (item) {
                     Navigator.of(context).pop(item);
@@ -195,6 +202,7 @@ class CommandPalettePanel extends StatefulWidget {
     this.initialFilterTab = CommandPaletteFilterTab.all,
     this.initialSelectedIndex = 0,
     this.autofocus = true,
+    this.glassTier,
     this.onClose,
     this.onSelectItem,
   });
@@ -206,6 +214,7 @@ class CommandPalettePanel extends StatefulWidget {
   final CommandPaletteFilterTab initialFilterTab;
   final int initialSelectedIndex;
   final bool autofocus;
+  final GrassBagGlassTier? glassTier;
   final VoidCallback? onClose;
   final ValueChanged<CommandPaletteItem>? onSelectItem;
 
@@ -400,50 +409,26 @@ class _CommandPalettePanelState extends State<CommandPalettePanel> {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final ambientTier = resolveAmbientGlassTier(context);
-    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final effectiveTier = widget.glassTier != null
+        ? resolveEffectiveGlassTier(context, widget.glassTier!)
+        : resolveAmbientGlassTier(context);
     final highContrast = MediaQuery.highContrastOf(context);
-    final reduceTransparency = isSolid || highContrast;
+    final reduceTransparency =
+        GlassAccessibilityData.of(context).reduceTransparency ||
+            effectiveTier == GrassBagGlassTier.solid;
+    final useLiveBackdrop = !highContrast && !reduceTransparency;
 
     return LayoutBuilder(
       builder: (context, constraints) {
         final isCompact = constraints.maxWidth < 480;
         const radius = 22.0;
 
-        final Color surfaceTint = reduceTransparency
-            ? t.cardSolid
-            : (t.isDark
-                ? Color.lerp(t.cardSolid, t.bgTop, 0.25)!.withValues(alpha: 0.88)
-                : Color.lerp(Colors.white, t.bgTop, 0.18)!.withValues(alpha: 0.88));
+        final Color surfaceTint = t.isDark
+            ? Color.lerp(t.cardSolid, const Color(0xFF0C1524), 0.28)!
+                .withValues(alpha: 0.62)
+            : Colors.white.withValues(alpha: 0.72);
 
-        final shadows = reduceTransparency
-            ? <BoxShadow>[
-                BoxShadow(
-                  color: t.isDark
-                      ? Colors.black.withValues(alpha: 0.28)
-                      : const Color(0x140E1E32),
-                  blurRadius: 18,
-                  offset: const Offset(0, 6),
-                ),
-              ]
-            : <BoxShadow>[
-                BoxShadow(
-                  color: t.isDark
-                      ? const Color(0x36060B15)
-                      : const Color(0x150E2238),
-                  blurRadius: 34,
-                  spreadRadius: -6,
-                  offset: const Offset(0, 14),
-                ),
-                BoxShadow(
-                  color: t.primary.withValues(alpha: t.isDark ? 0.08 : 0.055),
-                  blurRadius: 22,
-                  spreadRadius: -4,
-                  offset: const Offset(0, 4),
-                ),
-              ];
-
-        Widget content = Column(
+        final content = Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -466,20 +451,62 @@ class _CommandPalettePanelState extends State<CommandPalettePanel> {
           ],
         );
 
-        Widget glassBody = GrassBagFresnelGlassSurface(
-          borderRadius: radius,
-          tintColor: surfaceTint,
-          paintTopSheen: !reduceTransparency,
-          clipBehavior: Clip.antiAlias,
-          child: content,
-        );
-
-        if (!reduceTransparency) {
-          glassBody = ClipRSuperellipse(
-            borderRadius: BorderRadius.circular(radius),
-            child: BackdropFilter(
-              filter: ui.ImageFilter.blur(sigmaX: 26, sigmaY: 26),
-              child: glassBody,
+        final Widget glassShell;
+        if (useLiveBackdrop) {
+          glassShell = DecoratedBox(
+            decoration: ShapeDecoration(
+              shape: RoundedSuperellipseBorder(
+                borderRadius: BorderRadius.circular(radius),
+              ),
+              shadows: [
+                BoxShadow(
+                  color: t.isDark
+                      ? const Color(0x36060B15)
+                      : const Color(0x160E2238),
+                  blurRadius: 30,
+                  spreadRadius: -4,
+                  offset: const Offset(0, 12),
+                ),
+              ],
+            ),
+            child: ClipRSuperellipse(
+              borderRadius: BorderRadius.circular(radius),
+              child: BackdropFilter(
+                key: const ValueKey('command-palette-live-backdrop-filter'),
+                filter: ui.ImageFilter.blur(
+                  sigmaX: 26,
+                  sigmaY: 26,
+                  tileMode: ui.TileMode.clamp,
+                ),
+                child: GrassBagFresnelGlassSurface(
+                  key: const ValueKey('command-palette-glass-surface'),
+                  borderRadius: radius,
+                  elevated: false,
+                  innerWell: false,
+                  paintTopSheen: false,
+                  tintColor: surfaceTint,
+                  clipBehavior: Clip.antiAlias,
+                  child: content,
+                ),
+              ),
+            ),
+          );
+        } else {
+          glassShell = DecoratedBox(
+            key: const ValueKey('command-palette-solid-surface'),
+            decoration: ShapeDecoration(
+              color: t.cardSolid,
+              shape: RoundedSuperellipseBorder(
+                borderRadius: BorderRadius.circular(radius),
+                side: BorderSide(
+                  color: highContrast ? t.sepStrong : t.sep,
+                  width: highContrast ? 1.0 : 0.5,
+                ),
+              ),
+            ),
+            child: ClipRSuperellipse(
+              borderRadius: BorderRadius.circular(radius),
+              child: content,
             ),
           );
         }
@@ -488,15 +515,7 @@ class _CommandPalettePanelState extends State<CommandPalettePanel> {
           label: '命令面板',
           scopesRoute: true,
           explicitChildNodes: true,
-          child: DecoratedBox(
-            decoration: ShapeDecoration(
-              shape: RoundedSuperellipseBorder(
-                borderRadius: BorderRadius.circular(radius),
-              ),
-              shadows: shadows,
-            ),
-            child: glassBody,
-          ),
+          child: glassShell,
         );
       },
     );

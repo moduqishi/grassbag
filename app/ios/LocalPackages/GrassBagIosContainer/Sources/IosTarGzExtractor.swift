@@ -710,6 +710,7 @@ public enum IosRuntimeDownloadPolicy {
 public enum IosTarGzExtractor {
   private static let maxUncompressedBytes: Int64 = 1200 * 1024 * 1024
   private static let maxMetadataPayloadBytes: Int64 = 1024 * 1024
+  internal static let maxDeferredHardlinks: Int = 4096
 
   public static func sha256Hex(of url: URL) throws -> String {
     let handle = try FileHandle(forReadingFrom: url)
@@ -901,14 +902,56 @@ public enum IosTarGzExtractor {
           return gzread(gz, base.advanced(by: offset), UInt32(count - offset))
         }
         if got < 0 {
-          throw IosArchiveError.decompressionFailed("gzip 读取损坏")
+          var errnum: Int32 = Z_OK
+          let errMsg = gzerror(gz, &errnum).map { String(cString: $0) } ?? ""
+          throw IosArchiveError.decompressionFailed(
+            "gzip 读取损坏 (zlib=\(errnum)\(errMsg.isEmpty ? "" : ": \(errMsg)"))"
+          )
         }
         if got == 0 {
+          var errnum: Int32 = Z_OK
+          let errMsg = gzerror(gz, &errnum).map { String(cString: $0) } ?? ""
+          if errnum != Z_OK && errnum != Z_STREAM_END {
+            throw IosArchiveError.decompressionFailed(
+              "gzip 尾部校验失败 (zlib=\(errnum)\(errMsg.isEmpty ? "" : ": \(errMsg)"))"
+            )
+          }
+          if gzeof(gz) == 0 {
+            throw IosArchiveError.decompressionFailed("gzip 流异常中断（未到达合法 EOF）")
+          }
           return offset == 0 ? nil : buf.prefix(offset)
         }
         offset += Int(got)
       }
       return buf
+    }
+
+    func readExactRequired(_ count: Int, context: String = "归档数据") throws -> Data {
+      guard count >= 0 else {
+        throw IosArchiveError.decompressionFailed("\(context)长度非法：\(count)")
+      }
+      if count == 0 { return Data() }
+      guard let data = try readExact(count), data.count == count else {
+        throw IosArchiveError.decompressionFailed("\(context)截断或流提前结束（需要 \(count) 字节）")
+      }
+      return data
+    }
+
+    func skipExactRequired(_ count: Int, context: String = "归档跳过块") throws {
+      var remaining = count
+      let chunkCap = 64 * 1024
+      while remaining > 0 {
+        let want = min(remaining, chunkCap)
+        _ = try readExactRequired(want, context: context)
+        remaining -= want
+      }
+    }
+
+    struct DeferredHardlink {
+      let srcURL: URL
+      let targetURL: URL
+      let rawName: String
+      let rawLink: String
     }
 
     var totalExtracted: Int64 = 0
@@ -917,6 +960,7 @@ public enum IosTarGzExtractor {
     var nextPax: [String: String] = [:]
     var globalPax: [String: String] = [:]
     var createdDirs = Set<String>([canonicalDestDir])
+    var deferredHardlinks: [DeferredHardlink] = []
 
     func verifyParentContained(_ fileURL: URL, rawName: String, createIfNeeded: Bool) throws -> URL {
       let parentURL = fileURL.deletingLastPathComponent().standardizedFileURL
@@ -954,8 +998,70 @@ public enum IosTarGzExtractor {
       }
     }
 
+    func resolveHardlink(
+      srcURL: URL,
+      targetURL: URL,
+      rawName: String,
+      rawLink: String,
+      deferIfMissing: Bool
+    ) throws {
+      var srcStat = stat()
+      if lstat(srcURL.path, &srcStat) != 0 {
+        let srcCanon = srcURL.resolvingSymlinksInPath().standardizedFileURL.path
+        guard isWithinCanonicalDest(srcCanon) else {
+          throw IosArchiveError.unsafeArchivePath(rawLink)
+        }
+        if deferIfMissing {
+          guard deferredHardlinks.count < maxDeferredHardlinks else {
+            throw IosArchiveError.decompressionFailed(
+              "归档延迟硬链接数量超过安全上限（\(maxDeferredHardlinks)）"
+            )
+          }
+          deferredHardlinks.append(
+            DeferredHardlink(srcURL: srcURL, targetURL: targetURL, rawName: rawName, rawLink: rawLink)
+          )
+        }
+        return
+      }
+
+      guard (srcStat.st_mode & S_IFMT) == S_IFREG else {
+        throw IosArchiveError.unsafeArchivePath(rawLink)
+      }
+      let srcParentCanon = srcURL.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path
+      let srcCanon = srcURL.resolvingSymlinksInPath().standardizedFileURL.path
+      guard isWithinCanonicalDest(srcParentCanon), isWithinCanonicalDest(srcCanon) else {
+        throw IosArchiveError.unsafeArchivePath(rawLink)
+      }
+
+      let targetParentCanon = try verifyParentContained(targetURL, rawName: rawName, createIfNeeded: true)
+      guard isWithinCanonicalDest(targetParentCanon.path) else {
+        throw IosArchiveError.unsafeArchivePath(rawName)
+      }
+      let canonicalTargetPath = targetParentCanon.appendingPathComponent(targetURL.lastPathComponent).standardizedFileURL.path
+      guard isWithinCanonicalDest(canonicalTargetPath) else {
+        throw IosArchiveError.unsafeArchivePath(rawName)
+      }
+      if srcCanon == canonicalTargetPath {
+        return
+      }
+      deleteTreeNoFollow(targetURL)
+      let preTargetCanon = targetURL.resolvingSymlinksInPath().standardizedFileURL.path
+      guard isWithinCanonicalDest(preTargetCanon) else {
+        throw IosArchiveError.unsafeArchivePath(rawName)
+      }
+      do {
+        try fm.linkItem(at: srcURL, to: targetURL)
+      } catch {
+        throw IosArchiveError.decompressionFailed(
+          "无法创建硬链接 \(rawName) -> \(rawLink)：\(error.localizedDescription)"
+        )
+      }
+    }
+
     while let headerData = try readExact(512) {
-      if headerData.count < 512 { break }
+      if headerData.count < 512 {
+        throw IosArchiveError.decompressionFailed("归档 TAR 头截断（仅读取 \(headerData.count)/512 字节）")
+      }
       let bytes = [UInt8](headerData)
       if bytes.allSatisfy({ $0 == 0 }) {
         continue
@@ -979,19 +1085,18 @@ public enum IosTarGzExtractor {
           throw IosArchiveError.decompressionFailed("归档元数据头超过安全上限：\(rawSize)")
         }
         let metaPadded = Int(((rawSize + 511) / 512) * 512)
-        if let payload = try readExact(metaPadded) {
-          let trimmed = payload.prefix(Int(rawSize))
-          if typeFlag == UInt8(ascii: "L") {
-            nextLongName = readNullTerminated([UInt8](trimmed)[...])
-          } else if typeFlag == UInt8(ascii: "K") {
-            nextLongLink = readNullTerminated([UInt8](trimmed)[...])
+        let payload = try readExactRequired(metaPadded, context: "归档元数据载荷")
+        let trimmed = payload.prefix(Int(rawSize))
+        if typeFlag == UInt8(ascii: "L") {
+          nextLongName = readNullTerminated([UInt8](trimmed)[...])
+        } else if typeFlag == UInt8(ascii: "K") {
+          nextLongLink = readNullTerminated([UInt8](trimmed)[...])
+        } else {
+          let parsed = parsePaxRecords(trimmed)
+          if typeFlag == UInt8(ascii: "g") {
+            for (k, v) in parsed { globalPax[k] = v }
           } else {
-            let parsed = parsePaxRecords(trimmed)
-            if typeFlag == UInt8(ascii: "g") {
-              for (k, v) in parsed { globalPax[k] = v }
-            } else {
-              for (k, v) in parsed { nextPax[k] = v }
-            }
+            for (k, v) in parsed { nextPax[k] = v }
           }
         }
         continue
@@ -1024,7 +1129,7 @@ public enum IosTarGzExtractor {
       let effectiveLink = nextPax["linkpath"] ?? nextLongLink ?? globalPax["linkpath"] ?? rawLink
 
       guard let cleanRel = try sanitizeRelativePath(effectiveName) else {
-        if paddedSize > 0 { _ = try readExact(paddedSize) }
+        if paddedSize > 0 { try skipExactRequired(paddedSize, context: "跳过条目载荷") }
         continue
       }
 
@@ -1035,7 +1140,13 @@ public enum IosTarGzExtractor {
       let isRegular = (typeFlag == 0 || typeFlag == UInt8(ascii: "0") || typeFlag == UInt8(ascii: "7"))
 
       if isDir {
-        _ = try verifyParentContained(targetURL, rawName: effectiveName, createIfNeeded: true)
+        let parentCanonURL = try verifyParentContained(targetURL, rawName: effectiveName, createIfNeeded: true)
+        var existingStat = stat()
+        if lstat(targetURL.path, &existingStat) == 0 && (existingStat.st_mode & S_IFMT) != S_IFDIR {
+          deleteTreeNoFollow(targetURL)
+          let canonicalTargetPath = parentCanonURL.appendingPathComponent(targetURL.lastPathComponent).standardizedFileURL.path
+          invalidateCachedDirs(for: targetURL.path, canonicalSymlinkPath: canonicalTargetPath)
+        }
         let preTargetCanon = targetURL.resolvingSymlinksInPath().standardizedFileURL.path
         guard isWithinCanonicalDest(preTargetCanon) else {
           throw IosArchiveError.unsafeArchivePath(effectiveName)
@@ -1048,9 +1159,9 @@ public enum IosTarGzExtractor {
         if postTargetCanon == targetURL.path {
           createdDirs.insert(targetURL.path)
         }
-        if paddedSize > 0 { _ = try readExact(paddedSize) }
+        if paddedSize > 0 { try skipExactRequired(paddedSize, context: "目录条目载荷") }
       } else if isSymlink {
-        if paddedSize > 0 { _ = try readExact(paddedSize) }
+        if paddedSize > 0 { try skipExactRequired(paddedSize, context: "符号链接条目载荷") }
         if effectiveLink.isEmpty { continue }
         if effectiveLink.hasPrefix("/") || effectiveLink.contains("\0") || effectiveLink.contains("\\") {
           throw IosArchiveError.unsafeArchivePath(effectiveLink)
@@ -1067,21 +1178,23 @@ public enum IosTarGzExtractor {
         let canonicalSymPath = parentCanonURL.appendingPathComponent(targetURL.lastPathComponent).standardizedFileURL.path
         invalidateCachedDirs(for: targetURL.path, canonicalSymlinkPath: canonicalSymPath)
       } else if isHardlink {
-        if paddedSize > 0 { _ = try readExact(paddedSize) }
-        if let cleanTarget = try sanitizeRelativePath(effectiveLink) {
-          let srcURL = canonicalDestURL.appendingPathComponent(cleanTarget).standardizedFileURL
-          _ = try verifyParentContained(targetURL, rawName: effectiveName, createIfNeeded: true)
-          var srcStat = stat()
-          if lstat(srcURL.path, &srcStat) == 0 {
-            let srcIsSymlink = (srcStat.st_mode & S_IFMT) == S_IFLNK
-            let srcCanon = srcURL.resolvingSymlinksInPath().standardizedFileURL.path
-            guard !srcIsSymlink && isWithinCanonicalDest(srcCanon) else {
-              throw IosArchiveError.unsafeArchivePath(effectiveLink)
-            }
-            deleteTreeNoFollow(targetURL)
-            try? fm.linkItem(at: srcURL, to: targetURL)
-          }
+        if paddedSize > 0 { try skipExactRequired(paddedSize, context: "硬链接条目载荷") }
+        if effectiveLink.isEmpty { continue }
+        if effectiveLink.hasPrefix("/") || effectiveLink.contains("\0") || effectiveLink.contains("\\") {
+          throw IosArchiveError.unsafeArchivePath(effectiveLink)
         }
+        guard let cleanTarget = try sanitizeRelativePath(effectiveLink) else {
+          continue
+        }
+        let srcURL = canonicalDestURL.appendingPathComponent(cleanTarget).standardizedFileURL
+        _ = try verifyParentContained(targetURL, rawName: effectiveName, createIfNeeded: true)
+        try resolveHardlink(
+          srcURL: srcURL,
+          targetURL: targetURL,
+          rawName: effectiveName,
+          rawLink: effectiveLink,
+          deferIfMissing: true
+        )
       } else if isRegular {
         _ = try verifyParentContained(targetURL, rawName: effectiveName, createIfNeeded: true)
         deleteTreeNoFollow(targetURL)
@@ -1110,17 +1223,27 @@ public enum IosTarGzExtractor {
           try outHandle.write(contentsOf: writeBuf.prefix(Int(got)))
           remaining -= Int(got)
         }
+        let posixPerm = (mode & 0o111) != 0 ? 0o755 : 0o644
+        _ = Darwin.fchmod(fd, mode_t(posixPerm))
         try outHandle.close()
         let padBytes = paddedSize - Int(size)
         if padBytes > 0 {
-          _ = try readExact(padBytes)
+          _ = try readExactRequired(padBytes, context: "文件填充块(\(cleanRel))")
         }
-        let posixPerm = (mode & 0o111) != 0 ? 0o755 : 0o644
-        chmod(targetURL.path, mode_t(posixPerm))
         onProgress?(totalExtracted)
       } else {
-        if paddedSize > 0 { _ = try readExact(paddedSize) }
+        if paddedSize > 0 { try skipExactRequired(paddedSize, context: "未知条目载荷") }
       }
+    }
+
+    for pending in deferredHardlinks {
+      try resolveHardlink(
+        srcURL: pending.srcURL,
+        targetURL: pending.targetURL,
+        rawName: pending.rawName,
+        rawLink: pending.rawLink,
+        deferIfMissing: false
+      )
     }
   }
 

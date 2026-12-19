@@ -33,12 +33,13 @@ export const JSX_COMPONENT_WHITELIST = new Set((
   'AirPlayRoutePicker AudioUnitView LivePhotoView LiveTextView RealityView Table WidgetPreview RatingStars ' +
   'LiveActivityUI LiveActivityUIExpandedLeading LiveActivityUIExpandedTrailing LiveActivityUIExpandedCenter ' +
   'LiveActivityUIExpandedBottom LiveActivityUICompactLeading LiveActivityUICompactTrailing LiveActivityUIMinimal ' +
-  'HeroCard MetricCard MetricGrid Badge AlertBanner Sparkline Timeline Avatar CodeBlock Mermaid TtsBar Chips KvList ' +
+  'HeroCard MetricCard MetricGrid Badge AlertBanner Sparkline Timeline Avatar CodeBlock Mermaid TtsBar Chip Chips KvList ' +
+  'TimelineView ViewThatFits Popover ' +
   'Fragment ThemeProvider ErrorBoundary Skeleton AnimatedNumber FloatingActionBar AudioPlayerBar MediaCard ToastBanner BottomSheet Toast'
 ).split(' '));
 
 // Authoritative non-JSX exports from scripting_runtime.dart & mini_app_capabilities.dart
-const SCRIPTING_API_EXPORTS = new Set((
+export const SCRIPTING_API_EXPORTS = new Set((
   'useState useEffect useLayoutEffect useMemo useCallback useRef useReducer createContext useContext ' +
   'useObservable Observable useColorScheme useDismiss useWindowDimensions useNavigation useKeyboardVisible ' +
   'useEffectEvent useSelector useCancelToken useAgentResponse useId useTransition useDeferredValue ' +
@@ -47,7 +48,9 @@ const SCRIPTING_API_EXPORTS = new Set((
   'ControlGroupStyle Visibility NavigationSplitViewVisibility NavigationSplitViewColumn ChartMarkStackingMethod ' +
   'PIPStatus Font Point MapCoordinate MapRegion MapCameraPosition CancelToken CancelError AbortEvent ' +
   'AbortController AbortSignal Headers gradient ViewModifiers modifiers RotateGesture DragGesture ' +
-  'MagnifyGesture LongPressGesture TapGesture ChartGesture ChartPlotProxy ChartPlotStyle GestureInfo ' +
+  'MagnifyGesture LongPressGesture TapGesture SpatialTapGesture SimultaneousGesture SequenceGesture ExclusiveGesture ' +
+  'ChartGesture ChartPlotProxy ChartPlotStyle GestureInfo NavigationPath ' +
+  'EventSource DOMParser XMLSerializer FormData URL URLSearchParams TextEncoder TextDecoder Blob File Request Response BroadcastChannel ' +
   'AppEventListenerManager AppIntentProtocol AlarmLiveActivity CanvasGradient CanvasPattern ' +
   'CanvasRenderingContext TextMetrics IntentValue IntentTextValue IntentAttributedTextValue IntentJsonValue ' +
   'IntentURLValue IntentFileValue IntentFileURLValue IntentImageValue IntentViewValue ' +
@@ -103,18 +106,28 @@ const STYLE_KEYS = new Set(
   'padding margin width height minWidth maxWidth minHeight maxHeight flex alignSelf surfaceStyle glassBlur glassOpacity backgroundColor backgroundGradient borderRadius borderWidth borderColor borderLeftWidth opacity shadow color fontSize fontWeight lineHeight letterSpacing textAlign fontFamily'.split(' '),
 );
 const PERM_ALIASES = {
-  http: 'network', internet: 'network', fetch: 'network', websocket: 'network',
+  http: 'network', internet: 'network', fetch: 'network', websocket: 'network', eventsource: 'network',
   pasteboard: 'clipboard', notification: 'notifications', notify: 'notifications',
   file: 'files', filemanager: 'files', fs: 'files', document: 'files',
-  photo: 'media', photos: 'media', gallery: 'media', mic: 'speech', microphone: 'speech', tts: 'speech',
+  photo: 'media', photos: 'media', gallery: 'media', vision: 'media', ocr: 'media',
+  mic: 'speech', microphone: 'speech', tts: 'speech',
+  localauth: 'biometrics', local_auth: 'biometrics', biometric: 'biometrics', faceid: 'biometrics', touchid: 'biometrics',
+  calendars: 'calendar', reminder: 'calendar', reminders: 'calendar', eventkit: 'calendar',
+  contact: 'contacts', addressbook: 'contacts',
   phone: 'phone_control', phonecontrol: 'phone_control', hostrpc: 'host_rpc',
 };
 const PERM_RULES = [
   { re: /\bfetch\s*\(/g, perm: 'network', api: 'fetch' },
   { re: /\bnew\s+WebSocket\s*\(/g, perm: 'network', api: 'WebSocket' },
+  { re: /\b(?:new\s+)?EventSource\s*\(/g, perm: 'network', api: 'EventSource' },
   { re: /\bFileManager\s*\./g, perm: 'files', api: 'FileManager' },
   { re: /\bDocumentPicker\s*\./g, perm: 'files', api: 'DocumentPicker' },
   { re: /\bKeychain\s*\./g, perm: 'keychain', api: 'Keychain' },
+  { re: /\bLocalAuth\s*\./g, perm: 'biometrics', api: 'LocalAuth' },
+  { re: /\b(?:Contacts|Contact)\s*\./g, perm: 'contacts', api: 'Contacts' },
+  { re: /\bCalendar\s*\./g, perm: 'calendar', api: 'Calendar' },
+  { re: /\b(?:Reminder|Reminders)\s*\./g, perm: 'calendar', api: 'Reminder' },
+  { re: /\bVision\s*\./g, perm: 'media', api: 'Vision' },
   { re: /\b(?:GrassBag|gb)\s*\.\s*ai\b/g, perm: 'ai', api: 'GrassBag.ai' },
   { re: /\b(?:GrassBag|gb)\s*\.\s*phone\b/g, perm: 'phone_control', api: 'GrassBag.phone' },
   { re: /\b(?:GrassBag|gb)\s*\.\s*workspace\b/g, perm: 'workspace', api: 'GrassBag.workspace' },
@@ -141,31 +154,241 @@ function posAt(src, idx) {
   return { line, column: col };
 }
 
-function resolveRelative(spec, from, files) {
-  const parts = from.split('/').slice(0, -1);
-  for (const seg of spec.split('/')) {
+function normalizeVirtualPath(rawPath, baseParts = []) {
+  if (typeof rawPath !== 'string' || rawPath.startsWith('/') || UNSAFE_PATH_RE.test(rawPath)) {
+    return { traversal: true, normalized: null };
+  }
+  const parts = [...baseParts];
+  for (const seg of rawPath.split('/')) {
     if (!seg || seg === '.') continue;
     if (seg === '..') {
-      if (parts.length === 0) return { traversal: true, resolved: null };
+      if (parts.length === 0) return { traversal: true, normalized: null };
       parts.pop();
-    } else parts.push(seg);
+    } else {
+      parts.push(seg);
+    }
   }
-  const base = parts.join('/');
-  if (base && !isSafeMiniAppPath(base)) return { traversal: true, resolved: null };
-  if (Object.prototype.hasOwnProperty.call(files, base)) return { traversal: false, resolved: base };
-  if (/\.(?:jsx?)$/i.test(base)) {
+  const joined = parts.join('/');
+  if (joined && !isSafeMiniAppPath(joined)) return { traversal: true, normalized: null };
+  return { traversal: false, normalized: joined };
+}
+
+function probeVirtualFile(base, files) {
+  if (base && !isSafeMiniAppPath(base)) return null;
+  if (base && Object.prototype.hasOwnProperty.call(files, base)) return base;
+  if (/\.(?:[mc]?jsx?)$/i.test(base)) {
     const stem = base.slice(0, base.lastIndexOf('.'));
     for (const ext of ['ts', 'tsx']) {
-      if (Object.prototype.hasOwnProperty.call(files, `${stem}.${ext}`)) return { traversal: false, resolved: `${stem}.${ext}` };
+      if (Object.prototype.hasOwnProperty.call(files, `${stem}.${ext}`)) return `${stem}.${ext}`;
     }
   }
   for (const cand of [base, base ? `${base}/index` : 'index']) {
     if (!cand) continue;
     for (const ext of ['tsx', 'ts', 'jsx', 'js', 'mjs', 'cjs', 'json']) {
-      if (Object.prototype.hasOwnProperty.call(files, `${cand}.${ext}`)) return { traversal: false, resolved: `${cand}.${ext}` };
+      if (Object.prototype.hasOwnProperty.call(files, `${cand}.${ext}`)) return `${cand}.${ext}`;
     }
   }
-  return { traversal: false, resolved: null };
+  return null;
+}
+
+function resolveRelative(spec, from, files) {
+  const fromParts = from.split('/').slice(0, -1);
+  const norm = normalizeVirtualPath(spec, fromParts);
+  if (norm.traversal) return { traversal: true, resolved: null };
+  return { traversal: false, resolved: probeVirtualFile(norm.normalized, files) };
+}
+
+function stripJsonc(raw) {
+  let noComments = '';
+  let inString = false;
+  let escaped = false;
+  let i = 0;
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (inString) {
+      noComments += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      noComments += ch;
+      i++;
+      continue;
+    }
+    if (ch === '/' && raw[i + 1] === '/') {
+      i += 2;
+      while (i < raw.length && raw[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && raw[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) i++;
+      i = i + 1 < raw.length ? i + 2 : raw.length;
+      continue;
+    }
+    noComments += ch;
+    i++;
+  }
+  let out = '';
+  inString = false;
+  escaped = false;
+  for (let idx = 0; idx < noComments.length; idx++) {
+    const ch = noComments[idx];
+    if (inString) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let la = idx + 1;
+      while (la < noComments.length && /\s/.test(noComments[la])) la++;
+      if (la < noComments.length && (noComments[la] === '}' || noComments[la] === ']')) continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function parseTsconfigPaths(files) {
+  let raw = null;
+  for (const name of ['tsconfig.json', 'jsconfig.json']) {
+    for (const key of Object.keys(files)) {
+      if (key.toLowerCase() === name && typeof files[key] === 'string') {
+        raw = files[key];
+        break;
+      }
+    }
+    if (raw !== null) break;
+  }
+  if (!raw || !raw.trim()) return null;
+  let parsed = null;
+  try {
+    parsed = JSON.parse(stripJsonc(raw));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const compilerOptions = parsed.compilerOptions;
+  if (!compilerOptions || typeof compilerOptions !== 'object' || Array.isArray(compilerOptions)) return null;
+
+  let baseParts = [];
+  let hasBaseUrl = false;
+  let baseUrlTraversal = false;
+  if (typeof compilerOptions.baseUrl === 'string' && compilerOptions.baseUrl.trim()) {
+    hasBaseUrl = true;
+    const normBase = normalizeVirtualPath(compilerOptions.baseUrl.trim());
+    if (normBase.traversal) {
+      baseUrlTraversal = true;
+    } else if (normBase.normalized) {
+      baseParts = normBase.normalized.split('/');
+    }
+  }
+
+  const exact = new Map();
+  const wildcards = [];
+  const rawPaths = compilerOptions.paths;
+  if (rawPaths && typeof rawPaths === 'object' && !Array.isArray(rawPaths)) {
+    for (const [patternRaw, value] of Object.entries(rawPaths)) {
+      const pattern = patternRaw.trim();
+      const targets = typeof value === 'string'
+        ? (value.trim() ? [value.trim()] : [])
+        : Array.isArray(value)
+          ? value.filter((v) => typeof v === 'string' && v.trim()).map((v) => v.trim())
+          : [];
+      if (!pattern || targets.length === 0) continue;
+      const star = pattern.indexOf('*');
+      if (star < 0) {
+        exact.set(pattern, targets);
+      } else if (pattern.indexOf('*', star + 1) < 0) {
+        wildcards.push({
+          prefix: pattern.slice(0, star),
+          suffix: pattern.slice(star + 1),
+          targets,
+        });
+      }
+    }
+    wildcards.sort((a, b) => b.prefix.length - a.prefix.length);
+  }
+
+  return { baseParts, hasBaseUrl, baseUrlTraversal, exact, wildcards };
+}
+
+function resolveAliasImport(spec, files, tsConfig) {
+  // 1) tsconfig.json / jsconfig.json compilerOptions.paths
+  if (tsConfig) {
+    const candidates = [];
+    if (tsConfig.exact.has(spec)) {
+      candidates.push(...tsConfig.exact.get(spec));
+    }
+    for (const wc of tsConfig.wildcards) {
+      if (
+        spec.startsWith(wc.prefix) &&
+        spec.endsWith(wc.suffix) &&
+        spec.length >= wc.prefix.length + wc.suffix.length
+      ) {
+        const captured = spec.slice(wc.prefix.length, spec.length - wc.suffix.length);
+        for (const t of wc.targets) {
+          candidates.push(t.replaceAll('*', captured));
+        }
+      }
+    }
+    if (candidates.length > 0) {
+      if (tsConfig.baseUrlTraversal) {
+        return { matched: true, traversal: true, resolved: null };
+      }
+      let sawTraversal = false;
+      for (const target of candidates) {
+        const norm = normalizeVirtualPath(target, tsConfig.baseParts);
+        if (norm.traversal) {
+          sawTraversal = true;
+          continue;
+        }
+        const hit = probeVirtualFile(norm.normalized, files);
+        if (hit) return { matched: true, traversal: false, resolved: hit };
+      }
+      return { matched: true, traversal: sawTraversal, resolved: null };
+    }
+  }
+
+  // 2) Built-in `@/` and `~/` alias conventions (`src/<rest>` then `<rest>`)
+  if (spec.startsWith('@/') || spec.startsWith('~/')) {
+    const rest = spec.slice(2);
+    if (!rest) return { matched: true, traversal: false, resolved: null };
+    // Reject alias-escaping segments like `@/../outside` or `~/../../secret`
+    const restNorm = normalizeVirtualPath(rest);
+    if (restNorm.traversal) {
+      return { matched: true, traversal: true, resolved: null };
+    }
+    for (const prefix of ['src/', '']) {
+      const norm = normalizeVirtualPath(`${prefix}${restNorm.normalized}`);
+      if (norm.traversal) continue;
+      const hit = probeVirtualFile(norm.normalized, files);
+      if (hit) return { matched: true, traversal: false, resolved: hit };
+    }
+    return { matched: true, traversal: false, resolved: null };
+  }
+
+  // 3) Explicit tsconfig.json compilerOptions.baseUrl fallback
+  if (tsConfig?.hasBaseUrl && !tsConfig.baseUrlTraversal) {
+    const norm = normalizeVirtualPath(spec, tsConfig.baseParts);
+    if (!norm.traversal) {
+      const hit = probeVirtualFile(norm.normalized, files);
+      if (hit) return { matched: true, traversal: false, resolved: hit };
+    }
+  }
+
+  return { matched: false, traversal: false, resolved: null };
 }
 
 function normalizePerm(raw) {
@@ -197,7 +420,7 @@ function stripCommentsAndStrings(src) {
       let prev = i - 1;
       while (prev >= 0 && /\s/.test(out[prev])) prev--;
       const pc = prev >= 0 ? out[prev] : '';
-      if (!pc || '(=,[!&|?:;{}\n'.includes(pc)) {
+      if ((!pc || '(=,[!&|?:;{}\n'.includes(pc)) && !(pc === '}' && next === '>')) {
         let k = i + 1, inClass = false, closed = false;
         while (k < len && src[k] !== '\n') {
           if (src[k] === '\\') { k += 2; continue; }
@@ -306,10 +529,28 @@ function validateManifest(raw, file, push) {
     push('error', file, 1, 1, 'MANIFEST_INVALID', 'script.json 根节点必须是 JSON 对象', '将 script.json 改为合法对象');
     return null;
   }
-  for (const req of ['id', 'name', 'entryFile']) {
-    if (typeof manifest[req] !== 'string' || !manifest[req].trim()) {
-      push('error', file, 1, 1, 'MANIFEST_MISSING_FIELD', `script.json 缺少必填字段 "${req}"`, `在 script.json 中补充非空字符串字段 "${req}"`);
-    }
+  if (typeof manifest.id !== 'string' || !manifest.id.trim()) {
+    push('error', file, 1, 1, 'MANIFEST_MISSING_FIELD', 'script.json 缺少必填字段 "id"', '在 script.json 中补充非空字符串字段 "id"');
+  }
+  const hasValidName =
+    (typeof manifest.name === 'string' && manifest.name.trim().length > 0) ||
+    (Boolean(manifest.name) &&
+      typeof manifest.name === 'object' &&
+      !Array.isArray(manifest.name) &&
+      Object.values(manifest.name).some((v) => typeof v === 'string' && v.trim().length > 0));
+  if (!hasValidName) {
+    push(
+      'error',
+      file,
+      1,
+      1,
+      'MANIFEST_MISSING_FIELD',
+      'script.json 缺少必填字段 "name"（需为非空字符串或包含至少一个非空本地化字符串的对象）',
+      '在 script.json 中补充非空字符串 "name" 或多语言对象（如 { "en": "App", "zh": "应用" }）',
+    );
+  }
+  if (manifest.entryFile !== undefined && (typeof manifest.entryFile !== 'string' || !manifest.entryFile.trim())) {
+    push('error', file, 1, 1, 'MANIFEST_MISSING_FIELD', 'script.json 的 "entryFile" 若显式声明必须为非空字符串', '移除 "entryFile"（默认回退 index.tsx）或填写有效入口文件路径');
   }
   if (manifest.theme !== undefined) {
     const t = manifest.theme;
@@ -395,12 +636,14 @@ export function validateMiniAppProject({ files, entryFile, strictDesignAudit = f
     }
   }
 
-  const resolvedEntry = entryFile || (typeof manifest?.entryFile === 'string' && manifest.entryFile) || 'index.tsx';
+  const resolvedEntry = entryFile || (typeof manifest?.entryFile === 'string' && manifest.entryFile.trim()) || 'index.tsx';
   if (!isSafeMiniAppPath(resolvedEntry)) {
     push('error', resolvedEntry, 1, 1, 'UNSAFE_PATH', `入口路径不安全：${resolvedEntry}`, '将 entryFile 改为包内相对路径（如 index.tsx）');
   } else if (!Object.prototype.hasOwnProperty.call(files, resolvedEntry)) {
     push('error', resolvedEntry, 1, 1, 'MISSING_ENTRY_FILE', `找不到入口文件：${resolvedEntry}`, `创建 ${resolvedEntry} 或修正 entryFile`);
   }
+
+  const tsConfig = parseTsconfigPaths(files);
 
   let scriptFileCount = 0;
   for (const [file, src] of Object.entries(files)) {
@@ -472,6 +715,18 @@ export function validateMiniAppProject({ files, entryFile, strictDesignAudit = f
               push('error', file, p.line, p.column, 'SCRIPTING_UNKNOWN_IMPORT', `"scripting" 不存在导出符号 "${orig}"`, hint);
             }
           }
+        }
+        continue;
+      }
+
+      const aliasRes = resolveAliasImport(spec, files, tsConfig);
+      if (aliasRes.matched) {
+        if (aliasRes.traversal) {
+          push('error', file, p.line, p.column, 'IMPORT_PATH_TRAVERSAL', `路径别名导入越界包根目录："${spec}"`, '移除越界的 .. 或绝对路径映射，确保目标位于小程序根目录内');
+        } else if (!aliasRes.resolved) {
+          push('error', file, p.line, p.column, 'IMPORT_NOT_FOUND', `找不到别名导入模块："${spec}"`, '确认目标文件已包含在 files 中或检查 tsconfig.json 的 compilerOptions.paths 映射');
+        } else {
+          for (const im of clause.matchAll(/\b([A-Z][A-Za-z0-9_]*)\b/g)) localSymbols.add(im[1]);
         }
         continue;
       }

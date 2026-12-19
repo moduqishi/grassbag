@@ -3039,6 +3039,20 @@ function cmdHash(cmdName, args, state, stdinBuf) {
   return makeResult(0, `${lines.join('\n')}\n`);
 }
 
+const MAX_GUNZIP_OUTPUT_BYTES = 32 * 1024 * 1024; // 32 MiB
+const MAX_TAR_ENTRIES = 10000;
+const MAX_TAR_TOTAL_BYTES = 32 * 1024 * 1024; // 32 MiB
+const MAX_CURL_BODY_BYTES = 16 * 1024 * 1024; // 16 MiB
+const MAX_CURL_REDIRECTS = 5;
+
+const SENSITIVE_NODE_ENV_PREFIXES = ['IOS_NATIVE_RPC_', 'IOS_SUPERVISOR_', 'GBRIDGE_'];
+const SENSITIVE_NODE_ENV_PATTERN =
+  /(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|COOKIE|CREDENTIAL)(?:$|_)/i;
+
+function safeGunzipSync(buf, maxOutputLength = MAX_GUNZIP_OUTPUT_BYTES) {
+  return zlib.gunzipSync(buf, { maxOutputLength });
+}
+
 function cmdGzip(cmdName, args, state, stdinBuf) {
   let decompress = cmdName === 'gunzip' || cmdName === 'zcat';
   let toStdout = cmdName === 'zcat';
@@ -3056,14 +3070,14 @@ function cmdGzip(cmdName, args, state, stdinBuf) {
     }
   }
   if (files.length === 0) {
-    const out = decompress ? zlib.gunzipSync(stdinBuf) : zlib.gzipSync(stdinBuf);
+    const out = decompress ? safeGunzipSync(stdinBuf) : zlib.gzipSync(stdinBuf);
     return makeResult(0, out);
   }
   const outChunks = [];
   for (const f of files) {
     const abs = resolveSafePath(f, state);
     const data = fs.readFileSync(abs);
-    const res = decompress ? zlib.gunzipSync(data) : zlib.gzipSync(data);
+    const res = decompress ? safeGunzipSync(data) : zlib.gzipSync(data);
     if (toStdout) {
       outChunks.push(res);
     } else if (decompress) {
@@ -3134,22 +3148,45 @@ function sanitizeTarEntryName(rawName) {
 }
 
 function parseTarBuffer(buf) {
+  if (buf.length > MAX_TAR_TOTAL_BYTES) {
+    throw new Error(`tar: archive exceeds maximum allowed size (${MAX_TAR_TOTAL_BYTES} bytes)`);
+  }
   const entries = [];
   let offset = 0;
+  let totalDataBytes = 0;
   while (offset + 512 <= buf.length) {
     const header = buf.subarray(offset, offset + 512);
     if (header.every((b) => b === 0)) break;
+    if (entries.length >= MAX_TAR_ENTRIES) {
+      throw new Error(`tar: archive exceeds maximum entry count (${MAX_TAR_ENTRIES})`);
+    }
     const rawName = header.subarray(0, 100).toString('utf8').replace(/\0.*$/, '');
     const prefix = header.subarray(345, 500).toString('utf8').replace(/\0.*$/, '');
     const fullName = prefix ? `${prefix}/${rawName}` : rawName;
     const modeStr = header.subarray(100, 108).toString('ascii').replace(/\0.*$/, '').trim();
     const sizeStr = header.subarray(124, 136).toString('ascii').replace(/\0.*$/, '').trim();
     const typeFlag = String.fromCharCode(header[156] || 0x30);
-    const size = Number.parseInt(sizeStr || '0', 8) || 0;
-    const mode = Number.parseInt(modeStr || '644', 8) || 0o644;
+
+    if (sizeStr !== '' && !/^[0-7]+$/.test(sizeStr)) {
+      throw new Error(`tar: invalid octal size in header: ${JSON.stringify(sizeStr)}`);
+    }
+    const size = sizeStr === '' ? 0 : Number.parseInt(sizeStr, 8);
+    if (!Number.isSafeInteger(size) || size < 0) {
+      throw new Error(`tar: invalid entry size: ${JSON.stringify(sizeStr)}`);
+    }
+    const mode = modeStr && /^[0-7]+$/.test(modeStr) ? Number.parseInt(modeStr, 8) : 0o644;
+
     offset += 512;
+    if (size > buf.length - offset) {
+      throw new Error(`tar: entry size out of bounds (${size} bytes, remaining ${buf.length - offset} bytes)`);
+    }
+    totalDataBytes += size;
+    if (totalDataBytes > MAX_TAR_TOTAL_BYTES) {
+      throw new Error(`tar: total archive payload exceeds limit (${MAX_TAR_TOTAL_BYTES} bytes)`);
+    }
     const data = buf.subarray(offset, offset + size);
-    offset += Math.ceil(size / 512) * 512;
+    const paddedSize = Math.ceil(size / 512) * 512;
+    offset += paddedSize;
     if (fullName) {
       entries.push({ name: fullName, typeFlag, size, mode, data });
     }
@@ -3238,7 +3275,7 @@ function cmdTar(args, state, stdinBuf) {
     archiveFile && archiveFile !== '-'
       ? fs.readFileSync(resolveSafePath(archiveFile, state))
       : stdinBuf;
-  const tarBuf = useGzip ? zlib.gunzipSync(rawArchive) : rawArchive;
+  const tarBuf = useGzip ? safeGunzipSync(rawArchive) : rawArchive;
   const entries = parseTarBuffer(tarBuf);
 
   if (mode === 't') {
@@ -3265,6 +3302,168 @@ function cmdTar(args, state, stdinBuf) {
     if (verbose) out.push(entry.name);
   }
   return makeResult(0, out.length > 0 ? `${out.join('\n')}\n` : '');
+}
+
+function isBlockedIpv4Octets(a, b) {
+  // 127.0.0.0/8 (loopback), 0.0.0.0/8 (unspecified), 169.254.0.0/16 (link-local / metadata)
+  return a === 127 || a === 0 || (a === 169 && b === 254);
+}
+
+function parseIpv4Octets(host) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!m) return null;
+  const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  if (octets.some((n) => n < 0 || n > 255)) return null;
+  return octets;
+}
+
+function parseIpv6Groups(rawHost) {
+  let host = rawHost;
+  const zoneIdx = host.indexOf('%');
+  if (zoneIdx >= 0) host = host.slice(0, zoneIdx);
+
+  // Convert trailing embedded IPv4 (e.g. ::ffff:127.0.0.1) to two 16-bit hex groups
+  const lastColon = host.lastIndexOf(':');
+  if (lastColon >= 0 && host.slice(lastColon + 1).includes('.')) {
+    const v4 = parseIpv4Octets(host.slice(lastColon + 1));
+    if (!v4) return null;
+    const hi = ((v4[0] << 8) | v4[1]).toString(16);
+    const lo = ((v4[2] << 8) | v4[3]).toString(16);
+    host = `${host.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const parts = host.split('::');
+  if (parts.length > 2) return null;
+  const head = parts[0] ? parts[0].split(':') : [];
+  const tail = parts.length === 2 && parts[1] ? parts[1].split(':') : [];
+  const missing = 8 - (head.length + tail.length);
+  if (parts.length === 1 && missing !== 0) return null;
+  if (parts.length === 2 && missing < 1) return null;
+
+  const full = [...head, ...Array(Math.max(0, missing)).fill('0'), ...tail];
+  if (full.length !== 8) return null;
+  const groups = [];
+  for (const g of full) {
+    if (!/^[0-9a-f]{1,4}$/i.test(g)) return null;
+    groups.push(Number.parseInt(g, 16));
+  }
+  return groups;
+}
+
+function isBlockedCurlHostname(rawHostname) {
+  let host = String(rawHostname || '').trim().toLowerCase();
+  if (host.startsWith('[') && host.endsWith(']')) {
+    host = host.slice(1, -1);
+  }
+  while (host.endsWith('.')) {
+    host = host.slice(0, -1);
+  }
+  if (!host) return true;
+
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === 'ip6-localhost' ||
+    host === 'ip6-loopback' ||
+    host === 'metadata.google.internal'
+  ) {
+    return true;
+  }
+
+  const v4 = parseIpv4Octets(host);
+  if (v4) {
+    return isBlockedIpv4Octets(v4[0], v4[1]);
+  }
+
+  if (host.includes(':')) {
+    const g = parseIpv6Groups(host);
+    if (!g) return true; // Fail-closed on malformed IPv6 literal
+    const allZero = g.every((v) => v === 0);
+    if (allZero) return true; // ::
+    const isLoopback = g.slice(0, 7).every((v) => v === 0) && g[7] === 1;
+    if (isLoopback) return true; // ::1
+    if ((g[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+
+    // IPv4-mapped ::ffff:0:0/96, IPv4-compatible ::/96, or NAT64 64:ff9b::/96
+    const isV4Mapped = g.slice(0, 5).every((v) => v === 0) && g[5] === 0xffff;
+    const isV4Compat = g.slice(0, 6).every((v) => v === 0);
+    const isNat64 = g[0] === 0x0064 && g[1] === 0xff9b && g.slice(2, 6).every((v) => v === 0);
+    if (isV4Mapped || isV4Compat || isNat64) {
+      const a = (g[6] >> 8) & 0xff;
+      const b = g[6] & 0xff;
+      return isBlockedIpv4Octets(a, b);
+    }
+  }
+
+  return false;
+}
+
+function normalizeAndValidateCurlUrl(rawUrl, allowLoopback = false) {
+  const input = String(rawUrl || '').trim();
+  const hasExplicitScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:(?:\/\/|[^0-9])/.test(input);
+  const candidate = hasExplicitScheme ? input : `http://${input}`;
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return { ok: false, error: `curl: (3) malformed URL: ${rawUrl}` };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, error: `curl: (1) unsupported protocol "${parsed.protocol}" (only http/https allowed)` };
+  }
+  if (!allowLoopback && isBlockedCurlHostname(parsed.hostname)) {
+    return {
+      ok: false,
+      error: `curl: (7) blocked SSRF target (loopback/link-local address denied): ${parsed.hostname}`,
+    };
+  }
+  return { ok: true, url: parsed };
+}
+
+async function readResponseBodyWithLimit(resp, maxBytes) {
+  const contentLengthRaw = resp.headers?.get?.('content-length');
+  if (contentLengthRaw) {
+    const declared = Number.parseInt(contentLengthRaw, 10);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      try {
+        await resp.body?.cancel();
+      } catch {}
+      return { exceeded: true, buffer: Buffer.alloc(0) };
+    }
+  }
+  if (!resp.body || typeof resp.body.getReader !== 'function') {
+    const buf = Buffer.from(await resp.arrayBuffer());
+    if (buf.length > maxBytes) {
+      return { exceeded: true, buffer: buf.subarray(0, maxBytes) };
+    }
+    return { exceeded: false, buffer: buf };
+  }
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+      if (total + chunk.length > maxBytes) {
+        const remaining = maxBytes - total;
+        if (remaining > 0) {
+          chunks.push(chunk.subarray(0, remaining));
+          total += remaining;
+        }
+        try {
+          await reader.cancel();
+        } catch {}
+        return { exceeded: true, buffer: Buffer.concat(chunks, total) };
+      }
+      chunks.push(chunk);
+      total += chunk.length;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return { exceeded: false, buffer: Buffer.concat(chunks, total) };
 }
 
 async function cmdCurl(args, state) {
@@ -3314,21 +3513,93 @@ async function cmdCurl(args, state) {
   }
 
   if (!url) return makeResult(2, '', 'curl: no URL specified\n');
-  if (!/^https?:\/\//i.test(url)) url = `http://${url}`;
+
+  const allowLoopback = Boolean(state.allowLoopbackCurl);
+  const fetchFn = state.curlFetch || fetch;
+  const maxBytes = state.curlMaxBytes || MAX_CURL_BODY_BYTES;
+
+  const initialCheck = normalizeAndValidateCurlUrl(url, allowLoopback);
+  if (!initialCheck.ok) {
+    return makeResult(1, '', `${initialCheck.error}\n`);
+  }
 
   const signals = [AbortSignal.timeout(Math.round(maxTimeSec * 1000))];
   if (state.signal) signals.push(state.signal);
   const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
 
-  const resp = await fetch(url, {
-    method: method || 'GET',
-    headers,
-    body,
-    redirect: followRedirects ? 'follow' : 'manual',
-    signal,
-  });
+  let currentUrl = initialCheck.url;
+  let currentMethod = method || 'GET';
+  let currentHeaders = { ...headers };
+  let currentBody = body;
+  let resp = null;
+
+  for (let hop = 0; ; hop += 1) {
+    resp = await fetchFn(currentUrl.href, {
+      method: currentMethod,
+      headers: currentHeaders,
+      body: currentBody,
+      redirect: 'manual',
+      signal,
+    });
+
+    const isRedirect =
+      resp.status === 301 ||
+      resp.status === 302 ||
+      resp.status === 303 ||
+      resp.status === 307 ||
+      resp.status === 308;
+
+    if (!followRedirects || !isRedirect) {
+      break;
+    }
+
+    const location = resp.headers?.get?.('location');
+    if (!location) {
+      break;
+    }
+
+    try {
+      await resp.body?.cancel();
+    } catch {}
+
+    if (hop >= MAX_CURL_REDIRECTS) {
+      return makeResult(47, '', `curl: (47) Maximum (${MAX_CURL_REDIRECTS}) redirects followed\n`);
+    }
+
+    let resolvedNext;
+    try {
+      resolvedNext = new URL(location, currentUrl).href;
+    } catch {
+      return makeResult(3, '', `curl: (3) invalid redirect Location: ${location}\n`);
+    }
+
+    const nextCheck = normalizeAndValidateCurlUrl(resolvedNext, allowLoopback);
+    if (!nextCheck.ok) {
+      return makeResult(1, '', `${nextCheck.error}\n`);
+    }
+
+    if (nextCheck.url.origin !== currentUrl.origin) {
+      const stripped = {};
+      for (const [k, v] of Object.entries(currentHeaders)) {
+        const lower = k.toLowerCase();
+        if (lower === 'authorization' || lower === 'cookie') continue;
+        stripped[k] = v;
+      }
+      currentHeaders = stripped;
+    }
+
+    if (resp.status === 303 || ((resp.status === 301 || resp.status === 302) && currentMethod === 'POST')) {
+      currentMethod = 'GET';
+      currentBody = undefined;
+    }
+
+    currentUrl = nextCheck.url;
+  }
 
   if (failOnError && resp.status >= 400) {
+    try {
+      await resp.body?.cancel();
+    } catch {}
     return makeResult(22, '', `curl: (22) The requested URL returned error: ${resp.status}\n`);
   }
 
@@ -3336,7 +3607,24 @@ async function cmdCurl(args, state) {
   resp.headers.forEach((v, k) => headerLines.push(`${k}: ${v}`));
   const headerBlock = `${headerLines.join('\r\n')}\r\n\r\n`;
 
-  const bodyBuf = headOnly ? Buffer.alloc(0) : Buffer.from(await resp.arrayBuffer());
+  let bodyBuf;
+  if (headOnly) {
+    try {
+      await resp.body?.cancel();
+    } catch {}
+    bodyBuf = Buffer.alloc(0);
+  } else {
+    const readRes = await readResponseBodyWithLimit(resp, maxBytes);
+    if (readRes.exceeded) {
+      return makeResult(
+        63,
+        '',
+        `curl: (63) response body exceeded maximum allowed size (${maxBytes} bytes)\n`,
+      );
+    }
+    bodyBuf = readRes.buffer;
+  }
+
   let outBuf = headOnly
     ? Buffer.from(headerBlock, 'utf8')
     : includeHeaders
@@ -3356,6 +3644,17 @@ async function cmdCurl(args, state) {
     outBuf = Buffer.concat([outBuf, Buffer.from(rendered, 'utf8')]);
   }
   return makeResult(0, outBuf);
+}
+
+function sanitizeNodeSandboxEnv(rawEnv = {}) {
+  const safeEnv = Object.create(null);
+  for (const [k, v] of Object.entries(rawEnv)) {
+    const upper = k.toUpperCase();
+    if (SENSITIVE_NODE_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix))) continue;
+    if (SENSITIVE_NODE_ENV_PATTERN.test(k)) continue;
+    safeEnv[k] = String(v ?? '');
+  }
+  return Object.freeze(safeEnv);
 }
 
 function cmdNode(args, state) {
@@ -3387,34 +3686,121 @@ function cmdNode(args, state) {
 
   const outLines = [];
   const errLines = [];
-  const formatArgs = (vals) =>
-    vals.map((v) => (typeof v === 'string' ? v : JSON.stringify(v))).join(' ');
 
-  const sandbox = {
-    console: {
-      log: (...v) => outLines.push(formatArgs(v)),
-      info: (...v) => outLines.push(formatArgs(v)),
-      warn: (...v) => errLines.push(formatArgs(v)),
-      error: (...v) => errLines.push(formatArgs(v)),
-    },
-    Buffer,
-    URL,
-    URLSearchParams,
-    TextEncoder,
-    TextDecoder,
-    process: {
-      version: process.version,
-      platform: process.platform,
-      arch: process.arch,
-      cwd: () => state.cwd,
-      env: { ...state.env },
-      argv: ['node', ...args],
-    },
-  };
-  const ctx = vm.createContext(sandbox);
+  const sandbox = Object.create(null);
+  const ctx = vm.createContext(sandbox, {
+    codeGeneration: { strings: false, wasm: false },
+  });
+
+  const emitOut = Object.freeze(
+    Object.setPrototypeOf((line) => {
+      try {
+        outLines.push(String(line));
+      } catch {}
+    }, null),
+  );
+  const emitErr = Object.freeze(
+    Object.setPrototypeOf((line) => {
+      try {
+        errLines.push(String(line));
+      } catch {}
+    }, null),
+  );
+
+  const safeEnv = sanitizeNodeSandboxEnv(state.env);
+  const bootstrapData = Object.freeze(
+    Object.assign(Object.create(null), {
+      emitOut,
+      emitErr,
+      version: String(process.version),
+      platform: String(process.platform),
+      arch: String(process.arch),
+      cwd: String(state.cwd),
+      argvJson: JSON.stringify(['node', ...args.map(String)]),
+      env: safeEnv,
+    }),
+  );
+
+  const installGlobals = vm.runInContext(
+    `(function(d) {
+      'use strict';
+      const fmt = (vals) => {
+        const parts = [];
+        for (let i = 0; i < vals.length; i += 1) {
+          const v = vals[i];
+          if (typeof v === 'string') {
+            parts.push(v);
+          } else {
+            try {
+              const s = JSON.stringify(v);
+              parts.push(s === undefined ? String(v) : s);
+            } catch {
+              parts.push(String(v));
+            }
+          }
+        }
+        return parts.join(' ');
+      };
+      const emitOut = d.emitOut;
+      const emitErr = d.emitErr;
+      const cwdStr = d.cwd;
+
+      const consoleObj = Object.create(null);
+      consoleObj.log = (...v) => emitOut(fmt(v));
+      consoleObj.info = (...v) => emitOut(fmt(v));
+      consoleObj.warn = (...v) => emitErr(fmt(v));
+      consoleObj.error = (...v) => emitErr(fmt(v));
+      Object.freeze(consoleObj);
+
+      const envObj = Object.create(null);
+      const envKeys = Object.keys(d.env);
+      for (let i = 0; i < envKeys.length; i += 1) {
+        envObj[envKeys[i]] = d.env[envKeys[i]];
+      }
+      Object.freeze(envObj);
+
+      const argvArr = Object.freeze(JSON.parse(d.argvJson));
+
+      const processObj = Object.create(null);
+      processObj.version = d.version;
+      processObj.platform = d.platform;
+      processObj.arch = d.arch;
+      processObj.cwd = () => cwdStr;
+      processObj.env = envObj;
+      processObj.argv = argvArr;
+      Object.freeze(processObj);
+
+      Object.defineProperty(globalThis, 'console', {
+        value: consoleObj,
+        writable: false,
+        enumerable: true,
+        configurable: false,
+      });
+      Object.defineProperty(globalThis, 'process', {
+        value: processObj,
+        writable: false,
+        enumerable: true,
+        configurable: false,
+      });
+      Object.setPrototypeOf(globalThis, null);
+    })`,
+    ctx,
+    { timeout: 1000 },
+  );
+  installGlobals(bootstrapData);
+
   const val = vm.runInContext(code, ctx, { timeout: 5000 });
   if (printResult) {
-    outLines.push(typeof val === 'string' ? val : JSON.stringify(val));
+    if (typeof val === 'string') {
+      outLines.push(val);
+    } else {
+      try {
+        const serialized = JSON.stringify(val);
+        outLines.push(serialized === undefined ? String(val) : serialized);
+      } catch {
+        outLines.push(String(val));
+      }
+    }
   }
   return makeResult(
     0,
@@ -4151,6 +4537,12 @@ export async function executeIosShellScript(script, options = {}) {
     positionalArgs: options.positionalArgs || [],
     signal: options.signal,
     disabledNotice: options.disabledNotice,
+    allowLoopbackCurl: Boolean(options.allowLoopbackCurl),
+    curlFetch: typeof options.curlFetch === 'function' ? options.curlFetch : null,
+    curlMaxBytes:
+      typeof options.curlMaxBytes === 'number' && options.curlMaxBytes > 0
+        ? options.curlMaxBytes
+        : MAX_CURL_BODY_BYTES,
   };
   const stdinBuf = Buffer.isBuffer(options.stdin)
     ? options.stdin
@@ -4187,6 +4579,12 @@ export async function executeIosBuiltinArgv(argv, options = {}) {
     positionalArgs: [],
     signal: options.signal,
     disabledNotice: options.disabledNotice,
+    allowLoopbackCurl: Boolean(options.allowLoopbackCurl),
+    curlFetch: typeof options.curlFetch === 'function' ? options.curlFetch : null,
+    curlMaxBytes:
+      typeof options.curlMaxBytes === 'number' && options.curlMaxBytes > 0
+        ? options.curlMaxBytes
+        : MAX_CURL_BODY_BYTES,
   };
   const stdinBuf = Buffer.isBuffer(options.stdin)
     ? options.stdin

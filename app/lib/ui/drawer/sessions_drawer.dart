@@ -1590,6 +1590,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                               borderRadius:
                                   GrassBagPageTransitionsBuilder.kPadSidebarInnerRadius,
                               innerWell: true,
+                              elevated: false,
+                              paintTopSheen: false,
                               height: 38,
                               tintColor: t.isDark
                                   ? Colors.white.withValues(alpha: 0.085)
@@ -1776,6 +1778,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                     child: GrassBagFresnelGlassSurface(
                       borderRadius: 12,
                       innerWell: true,
+                      elevated: false,
+                      paintTopSheen: false,
                       interactive: true,
                       tintColor: t.warnSoft,
                       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
@@ -1842,6 +1846,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                         child: GrassBagFresnelGlassSurface(
                           isPill: true,
                           innerWell: true,
+                          elevated: false,
+                          paintTopSheen: false,
                           interactive: true,
                           tintColor: state.sidebarWorkspaceFilter != null ? t.primarySoft : null,
                           padding: EdgeInsets.fromLTRB(
@@ -1935,6 +1941,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                           child: GrassBagFresnelGlassSurface(
                             isPill: true,
                             innerWell: true,
+                            elevated: false,
+                            paintTopSheen: false,
                             interactive: true,
                             padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 5),
                             child: Row(
@@ -2025,6 +2033,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
               child: GrassBagFresnelGlassSurface(
                 borderRadius: 13,
                 innerWell: true,
+                elevated: false,
+                paintTopSheen: false,
                 tintColor: t.primarySoft,
                 padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
                 child: Row(
@@ -2057,6 +2067,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                 child: GrassBagFresnelGlassSurface(
                   borderRadius: 16,
                   innerWell: true,
+                  elevated: false,
+                  paintTopSheen: false,
                   width: double.infinity,
                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
                   child: Wrap(
@@ -2094,6 +2106,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                             child: GrassBagFresnelGlassSurface(
                               isPill: true,
                               innerWell: true,
+                              elevated: false,
+                              paintTopSheen: false,
                               interactive: false,
                               tintColor: t.primarySoft,
                               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
@@ -2122,6 +2136,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                             child: GrassBagFresnelGlassSurface(
                               isPill: true,
                               innerWell: true,
+                              elevated: false,
+                              paintTopSheen: false,
                               interactive: false,
                               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                               child: Text(
@@ -2166,6 +2182,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                             child: GrassBagFresnelGlassSurface(
                               isPill: true,
                               innerWell: true,
+                              elevated: false,
+                              paintTopSheen: false,
                               interactive: false,
                               tintColor: t.errSoft,
                               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
@@ -2181,6 +2199,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                           child: GrassBagFresnelGlassSurface(
                             isPill: true,
                             innerWell: true,
+                            elevated: false,
+                            paintTopSheen: false,
                             interactive: false,
                             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                             child: Text(
@@ -2233,6 +2253,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                 child: GrassBagFresnelGlassSurface(
                   borderRadius: 16,
                   innerWell: true,
+                  elevated: false,
+                  paintTopSheen: false,
                   interactive: true,
                   tintColor: t.warnSoft,
                   padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
@@ -2300,6 +2322,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
               child: GrassBagFresnelGlassSurface(
                 borderRadius: 16,
                 innerWell: true,
+                elevated: false,
+                paintTopSheen: false,
                 tintColor: (state.connectionPhase == ConnectionPhase.needsAuth || host.needsAuth)
                     ? t.primarySoft
                     : t.warnSoft,
@@ -3190,21 +3214,22 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
     final Widget drawerSurface;
     if (useLiveBackdropDrawer) {
       final drawerTint = t.isDark
-          ? Color.lerp(t.cardSolid, const Color(0xFF101929), 0.25)!.withValues(alpha: 0.38)
-          : Colors.white.withValues(alpha: 0.54);
+          ? t.cardSolid.withValues(alpha: 0.38)
+          : t.cardSolid.withValues(alpha: 0.54);
       drawerSurface = DecoratedBox(
         decoration: ShapeDecoration(
           shape: RoundedSuperellipseBorder(
             borderRadius: BorderRadius.circular(28),
           ),
-          shadows: [
-            BoxShadow(
-              color: t.isDark ? const Color(0x32060B15) : const Color(0x140E2238),
-              blurRadius: 28,
-              spreadRadius: -4,
-              offset: const Offset(0, 10),
-            ),
-          ],
+          shadows: t.isDark
+              ? const []
+              : const [
+                  BoxShadow(
+                    color: Color(0x0E0A1424),
+                    blurRadius: 12,
+                    offset: Offset(0, 4),
+                  ),
+                ],
         ),
         child: ClipRSuperellipse(
           borderRadius: BorderRadius.circular(28),
@@ -3227,9 +3252,9 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
       );
     } else {
       drawerSurface = GrassBagGlass(
-        tier: state.glassTier,
+        tier: effectiveTier,
         borderRadius: 28,
-        elevated: true,
+        elevated: false,
         interactiveGlow: false,
         useSheetSettings: true,
         isDialog: false,
@@ -3642,6 +3667,8 @@ class _SessionListRowState extends State<_SessionListRow>
         return GrassBagFresnelGlassSurface(
           isPill: true,
           innerWell: true,
+          elevated: false,
+          paintTopSheen: false,
           tintColor: t.warnSoft,
           padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
           child: Text(
@@ -3654,6 +3681,8 @@ class _SessionListRowState extends State<_SessionListRow>
         return GrassBagFresnelGlassSurface(
           isPill: true,
           innerWell: true,
+          elevated: false,
+          paintTopSheen: false,
           tintColor: t.primarySoft,
           padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2.5),
           child: Row(

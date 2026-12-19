@@ -366,14 +366,17 @@ internal class MiniAppSystemBridge(
                     }
                 )
             }.onFailure { err ->
-                finishOnce(
-                    mapOf(
-                        "ok" to false,
-                        "biometryType" to probe.biometryType,
-                        "reason" to "auth_exception",
-                        "error" to (err.message ?: "启动系统身份验证失败"),
-                    )
-                )
+                val isSecurityError = err is SecurityException
+                val payload = LinkedHashMap<String, Any>()
+                payload["ok"] = false
+                payload["biometryType"] = probe.biometryType
+                payload["reason"] = if (isSecurityError) "permission_denied" else "auth_exception"
+                if (isSecurityError) {
+                    payload["permissionDenied"] = true
+                    payload["code"] = "permission_denied"
+                }
+                payload["error"] = err.message ?: if (isSecurityError) "缺少生物识别权限" else "启动系统身份验证失败"
+                finishOnce(payload)
             }
         }
     }
@@ -383,7 +386,25 @@ internal class MiniAppSystemBridge(
     // -------------------------------------------------------------------------
 
     private fun hasPermission(permission: String): Boolean =
-        ContextCompat.checkSelfPermission(appContext, permission) == PackageManager.PERMISSION_GRANTED
+        runCatching {
+            ContextCompat.checkSelfPermission(appContext, permission) == PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+
+    private fun mapBridgeFailure(
+        err: Throwable,
+        fallbackMessage: String,
+        deniedMessage: String,
+    ): Map<String, Any> {
+        if (err is SecurityException) {
+            return mapOf(
+                "ok" to false,
+                "permissionDenied" to true,
+                "code" to "permission_denied",
+                "error" to deniedMessage,
+            )
+        }
+        return mapOf("ok" to false, "error" to (err.message ?: fallbackMessage))
+    }
 
     private fun parseDateMillis(raw: Any?): Long? {
         return when (raw) {
@@ -472,7 +493,7 @@ internal class MiniAppSystemBridge(
                 }
                 mapOf("ok" to true, "calendars" to calendars)
             }.getOrElse { err ->
-                mapOf("ok" to false, "error" to (err.message ?: "读取日历列表失败"))
+                mapBridgeFailure(err, "读取日历列表失败", "日历读取权限被系统拒绝")
             }
             replySafe(result) { it.success(payload) }
         }
@@ -496,9 +517,13 @@ internal class MiniAppSystemBridge(
         val startMs = parseDateMillis(call.argument<Any>("startDate")) ?: (now - 7L * 86_400_000L)
         val rawEndMs = parseDateMillis(call.argument<Any>("endDate")) ?: (now + 30L * 86_400_000L)
         val endMs = if (rawEndMs >= startMs) rawEndMs else (startMs + 86_400_000L)
-        val calendarIds = (call.argument<List<*>>("calendarIds") ?: emptyList<Any>())
-            .mapNotNull { it?.toString()?.trim()?.toLongOrNull() }
-            .toSet()
+        val rawCalendarIds = (call.argument<List<*>>("calendarIds") ?: emptyList<Any>())
+            .mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+        val calendarIds = rawCalendarIds.mapNotNull { it.toLongOrNull() }.toSet()
+        if (rawCalendarIds.isNotEmpty() && calendarIds.isEmpty()) {
+            replySafe(result) { it.success(mapOf("ok" to true, "events" to emptyList<Any>())) }
+            return
+        }
         val limit = (call.argument<Number>("limit")?.toInt() ?: 200).coerceIn(1, 1000)
 
         bgPool.execute {
@@ -557,7 +582,7 @@ internal class MiniAppSystemBridge(
                 }
                 mapOf("ok" to true, "events" to events)
             }.getOrElse { err ->
-                mapOf("ok" to false, "error" to (err.message ?: "读取日历日程失败"))
+                mapBridgeFailure(err, "读取日历日程失败", "日历读取权限被系统拒绝")
             }
             replySafe(result) { it.success(payload) }
         }
@@ -624,7 +649,7 @@ internal class MiniAppSystemBridge(
                 if (!location.isNullOrEmpty()) eventMap["location"] = location
                 mapOf("ok" to true, "id" to eventId, "event" to eventMap)
             }.getOrElse { err ->
-                mapOf("ok" to false, "error" to (err.message ?: "创建日历日程失败"))
+                mapBridgeFailure(err, "创建日历日程失败", "日历写入权限被系统拒绝")
             }
             replySafe(result) { it.success(payload) }
         }
@@ -688,7 +713,7 @@ internal class MiniAppSystemBridge(
                     mapOf("ok" to false, "error" to "未找到对应日程")
                 }
             }.getOrElse { err ->
-                mapOf("ok" to false, "error" to (err.message ?: "删除日历日程失败"))
+                mapBridgeFailure(err, "删除日历日程失败", "日历写入权限被系统拒绝")
             }
             replySafe(result) { it.success(payload) }
         }
@@ -816,7 +841,7 @@ internal class MiniAppSystemBridge(
                 }
                 mapOf("ok" to true, "contacts" to matched, "total" to matched.size)
             }.getOrElse { err ->
-                mapOf("ok" to false, "error" to (err.message ?: "搜索通讯录失败"))
+                mapBridgeFailure(err, "搜索通讯录失败", "通讯录读取权限被系统拒绝")
             }
             replySafe(result) { it.success(payload) }
         }
@@ -847,7 +872,7 @@ internal class MiniAppSystemBridge(
                 }
                 mapOf("ok" to true, "contacts" to slice, "total" to all.size)
             }.getOrElse { err ->
-                mapOf("ok" to false, "error" to (err.message ?: "读取通讯录失败"))
+                mapBridgeFailure(err, "读取通讯录失败", "通讯录读取权限被系统拒绝")
             }
             replySafe(result) { it.success(payload) }
         }
@@ -880,7 +905,7 @@ internal class MiniAppSystemBridge(
         }
 
         val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
-        val isLowPowerMode = powerManager?.isPowerSaveMode == true
+        val isLowPowerMode = runCatching { powerManager?.isPowerSaveMode == true }.getOrDefault(false)
 
         val winBrightness = runCatching { activity.window?.attributes?.screenBrightness ?: -1f }.getOrDefault(-1f)
         val brightness: Double = if (winBrightness >= 0f) {

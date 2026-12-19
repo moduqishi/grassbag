@@ -709,6 +709,23 @@ export function runTests() {
 - 注册：征得同意在 `script.json` `skills` 声明 `id`/`name`/`description`/`entry`/`handler`/`mode`/`parameters`，`skills.ts` 导出函数；默认禁用。
 - 调用：核对已启用技能与参数，仅用户要求时调 `miniapp_call_skill({ appId, skillId, args })`，缺必填先问；等本次允许，只报真实结果，`foreground` 非已完成，不明勿重放。
 - 草案：无工具或导出说明「尚未在设备检查或保存」，输出完整 `gb-miniapp-patch` JSON 块（`summary`/`entryFile`/`files`/可选 `deleteFiles`）。声明式 JSON 走原协议。工具流与草案流二选一。
+
+## 系统原生通道与 GrassBag Superpowers v4 SDK
+按最小权限原则在 `script.json` 的 `permissions` 声明所需作用域，平台不支持或未连主机时必须处理结构化降级返回（`ok: false` / `unsupported: true`）：
+- **原生系统能力**：
+  - `LocalAuth`（权限 `biometrics`）：`canEvaluate()`、`authenticate(reason, opts)`、`authenticateWithResult(opts)`。
+  - `Calendar` / `Reminder`（权限 `calendar`）：`Calendar.listCalendars()`、`listEvents()`/`fetchEvents()`、`createEvent()`、`deleteEvent()`；`Reminder.list()`/`fetchReminders()`、`create()`/`createReminder()`、`complete(id, completed)`。
+  - `Contacts`（权限 `contacts`）：`getAll()`/`fetchAll()`、`search(query, opts)`。
+  - `Vision`（权限 `media`）：`recognizeText(imageOrOpts, opts)`（返回 `{ ok, text, blocks, lines }`）、`detectBarcodes(image)`。
+  - `Device`（权限 `device`）：`getStatus()`/`refreshStatus()` 同步真实电量/低电量/亮度/方向，`setBrightness(0..1)`。
+  - `EventSource`（权限 `network`）：全局 `new EventSource(url, { headers, withCredentials, lastEventId })` 实时 SSE 流式订阅。
+- **GrassBag Superpowers v4（`GrassBag` / `gb` v4.0.0）**：
+  - `GrassBag.agent.run({ prompt, tools, systemPrompt, maxTurns, onStep, onToken })`（权限 `agent`）：多轮自主推理 Agent，支持自定义 JS 工具回调。
+  - `GrassBag.mcp.listTools()` / `GrassBag.mcp.call(server, tool, args)`（高危权限 `mcp`）：枚举与调用宿主机已接入的 MCP 外部工具。
+  - `GrassBag.phoneControl`（高危权限 `phone_control`）：`snapshotUiTree()`、`tap(target)`、`typeText(text)`、`swipe(from, to, opts)`、`screenshot()`、`waitFor(selector, timeoutMs)`。
+  - `GrassBag.workspace.writeFile(path, content)` / `applyPatch(path, patch)` / `git.status()` / `git.diff()` / `git.stage()`（写/暂存需高危权限 `workspace_write`，读状态/差异需 `workspace`）。
+  - `GrassBag.host.exec(command, opts)`（高危权限 `host_exec`）：在宿主机工作区安全执行受控命令（内置高危命令拦截）。
+  - `GrassBag.mesh`（权限 `mesh`）：`mesh.kv.get/set/delete/list` 跨设备状态同步，以及 `mesh.handoff(miniAppId, state)` / `mesh.getHandoff()` 跨端接力。
 ''';
 
   static const String compactSkillDirectives = r'''

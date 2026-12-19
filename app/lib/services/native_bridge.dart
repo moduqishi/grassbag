@@ -2668,6 +2668,502 @@ class GrassBagNativeBridge {
       resolved.formatMacCliInstallUnsupportedMessage(),
     );
   }
+
+  // ---------------------------------------------------------------------------
+  // Phase 3-A / 4-A: Scripting System Channels
+  // (LocalAuth, Calendar, Reminder, Contacts, Vision OCR, Device Status/Brightness)
+  // ---------------------------------------------------------------------------
+
+  static Object? _normalizeChannelValue(Object? value) {
+    if (value is Map) {
+      return <String, dynamic>{
+        for (final entry in value.entries)
+          entry.key.toString(): _normalizeChannelValue(entry.value),
+      };
+    }
+    if (value is List) {
+      return <dynamic>[for (final item in value) _normalizeChannelValue(item)];
+    }
+    return value;
+  }
+
+  static Map<String, dynamic>? _normalizeChannelMap(Map<Object?, Object?>? raw) {
+    if (raw == null) return null;
+    return <String, dynamic>{
+      for (final entry in raw.entries)
+        entry.key.toString(): _normalizeChannelValue(entry.value),
+    };
+  }
+
+  static Object? _serializeBridgeDate(Object? value) {
+    if (value == null) return null;
+    if (value is DateTime) return value.toUtc().toIso8601String();
+    if (value is num) return value;
+    final text = value.toString().trim();
+    return text.isEmpty ? null : text;
+  }
+
+  Future<Map<String, dynamic>> localAuthCanEvaluate({
+    bool allowDeviceCredential = true,
+  }) async {
+    if (!hasNativeChannel) {
+      return const <String, dynamic>{
+        'ok': false,
+        'canEvaluate': false,
+        'biometryType': 'none',
+        'unsupported': true,
+        'error': '当前运行环境不支持本地生物识别通道',
+      };
+    }
+    final res = _normalizeChannelMap(
+      await _safeInvoke<Map<Object?, Object?>>('localAuth.canEvaluate', {
+        'allowDeviceCredential': allowDeviceCredential,
+      }),
+    );
+    if (res == null) {
+      return const <String, dynamic>{
+        'ok': false,
+        'canEvaluate': false,
+        'biometryType': 'none',
+        'bridgeUnavailable': true,
+        'error': '原生生物识别通道暂不可用',
+      };
+    }
+    return res;
+  }
+
+  Future<Map<String, dynamic>> localAuthAuthenticate({
+    String reason = '验证身份以继续',
+    bool allowDeviceCredential = true,
+    String? cancelTitle,
+    String? fallbackTitle,
+  }) async {
+    if (!hasNativeChannel) {
+      return const <String, dynamic>{
+        'ok': false,
+        'biometryType': 'none',
+        'unsupported': true,
+        'error': '当前运行环境不支持本地生物识别通道',
+      };
+    }
+    final res = _normalizeChannelMap(
+      await _safeInvoke<Map<Object?, Object?>>('localAuth.authenticate', {
+        'reason': reason.trim().isEmpty ? '验证身份以继续' : reason.trim(),
+        'allowDeviceCredential': allowDeviceCredential,
+        if (cancelTitle != null && cancelTitle.trim().isNotEmpty)
+          'cancelTitle': cancelTitle.trim(),
+        if (fallbackTitle != null) 'fallbackTitle': fallbackTitle,
+      }),
+    );
+    if (res == null) {
+      return const <String, dynamic>{
+        'ok': false,
+        'biometryType': 'none',
+        'bridgeUnavailable': true,
+        'error': '原生生物识别通道暂不可用',
+      };
+    }
+    return res;
+  }
+
+  Future<Map<String, dynamic>> calendarListCalendars({
+    String entityType = 'event',
+  }) async {
+    if (!hasNativeChannel) {
+      return const <String, dynamic>{
+        'ok': false,
+        'calendars': <Map<String, dynamic>>[],
+        'unsupported': true,
+        'error': '当前运行环境不支持原生系统日历通道',
+      };
+    }
+    final res = _normalizeChannelMap(
+      await _safeInvoke<Map<Object?, Object?>>('calendar.listCalendars', {
+        'entityType': entityType,
+      }),
+    );
+    if (res == null) {
+      return const <String, dynamic>{
+        'ok': false,
+        'calendars': <Map<String, dynamic>>[],
+        'bridgeUnavailable': true,
+        'error': '原生系统日历通道暂不可用',
+      };
+    }
+    return res;
+  }
+
+  Future<Map<String, dynamic>> calendarListEvents({
+    Object? startDate,
+    Object? endDate,
+    List<String>? calendarIds,
+    int limit = 200,
+  }) async {
+    if (!hasNativeChannel) {
+      return const <String, dynamic>{
+        'ok': false,
+        'events': <Map<String, dynamic>>[],
+        'unsupported': true,
+        'error': '当前运行环境不支持原生系统日历通道',
+      };
+    }
+    final start = _serializeBridgeDate(startDate);
+    final end = _serializeBridgeDate(endDate);
+    final res = _normalizeChannelMap(
+      await _safeInvoke<Map<Object?, Object?>>('calendar.listEvents', {
+        if (start != null) 'startDate': start,
+        if (end != null) 'endDate': end,
+        if (calendarIds != null && calendarIds.isNotEmpty) 'calendarIds': calendarIds,
+        'limit': limit.clamp(1, 1000),
+      }),
+    );
+    if (res == null) {
+      return const <String, dynamic>{
+        'ok': false,
+        'events': <Map<String, dynamic>>[],
+        'bridgeUnavailable': true,
+        'error': '原生系统日历通道暂不可用',
+      };
+    }
+    return res;
+  }
+
+  Future<Map<String, dynamic>> calendarCreateEvent({
+    required String title,
+    Object? startDate,
+    Object? endDate,
+    String? notes,
+    String? location,
+    String? url,
+    bool isAllDay = false,
+    String? calendarId,
+  }) async {
+    final cleanTitle = title.trim();
+    if (cleanTitle.isEmpty) {
+      return const <String, dynamic>{'ok': false, 'error': '日程标题不能为空'};
+    }
+    if (!hasNativeChannel) {
+      return const <String, dynamic>{
+        'ok': false,
+        'unsupported': true,
+        'error': '当前运行环境不支持原生系统日历通道',
+      };
+    }
+    final start = _serializeBridgeDate(startDate);
+    final end = _serializeBridgeDate(endDate);
+    final res = _normalizeChannelMap(
+      await _safeInvoke<Map<Object?, Object?>>('calendar.createEvent', {
+        'title': cleanTitle,
+        if (start != null) 'startDate': start,
+        if (end != null) 'endDate': end,
+        if (notes != null) 'notes': notes,
+        if (location != null) 'location': location,
+        if (url != null && url.trim().isNotEmpty) 'url': url.trim(),
+        'isAllDay': isAllDay,
+        if (calendarId != null && calendarId.trim().isNotEmpty)
+          'calendarId': calendarId.trim(),
+      }),
+    );
+    if (res == null) {
+      return const <String, dynamic>{
+        'ok': false,
+        'bridgeUnavailable': true,
+        'error': '原生系统日历通道暂不可用',
+      };
+    }
+    return res;
+  }
+
+  Future<Map<String, dynamic>> calendarDeleteEvent(String id) async {
+    final cleanId = id.trim();
+    if (cleanId.isEmpty) {
+      return const <String, dynamic>{'ok': false, 'deleted': false, 'error': '缺少日程 id'};
+    }
+    if (!hasNativeChannel) {
+      return const <String, dynamic>{
+        'ok': false,
+        'deleted': false,
+        'unsupported': true,
+        'error': '当前运行环境不支持原生系统日历通道',
+      };
+    }
+    final res = _normalizeChannelMap(
+      await _safeInvoke<Map<Object?, Object?>>('calendar.deleteEvent', {
+        'id': cleanId,
+      }),
+    );
+    if (res == null) {
+      return const <String, dynamic>{
+        'ok': false,
+        'deleted': false,
+        'bridgeUnavailable': true,
+        'error': '原生系统日历通道暂不可用',
+      };
+    }
+    return res;
+  }
+
+  Future<Map<String, dynamic>> reminderList({
+    bool? completed,
+    List<String>? calendarIds,
+    int limit = 200,
+  }) async {
+    if (!hasNativeChannel) {
+      return const <String, dynamic>{
+        'ok': false,
+        'reminders': <Map<String, dynamic>>[],
+        'unsupported': true,
+        'error': '当前运行环境不支持原生系统提醒事项通道',
+      };
+    }
+    final res = _normalizeChannelMap(
+      await _safeInvoke<Map<Object?, Object?>>('reminder.list', {
+        if (completed != null) 'completed': completed,
+        if (calendarIds != null && calendarIds.isNotEmpty) 'calendarIds': calendarIds,
+        'limit': limit.clamp(1, 1000),
+      }),
+    );
+    if (res == null) {
+      return const <String, dynamic>{
+        'ok': false,
+        'reminders': <Map<String, dynamic>>[],
+        'bridgeUnavailable': true,
+        'error': '原生系统提醒事项通道暂不可用',
+      };
+    }
+    return res;
+  }
+
+  Future<Map<String, dynamic>> reminderCreate({
+    required String title,
+    String? notes,
+    Object? dueDate,
+    int priority = 0,
+    String? calendarId,
+  }) async {
+    final cleanTitle = title.trim();
+    if (cleanTitle.isEmpty) {
+      return const <String, dynamic>{'ok': false, 'error': '提醒标题不能为空'};
+    }
+    if (!hasNativeChannel) {
+      return const <String, dynamic>{
+        'ok': false,
+        'unsupported': true,
+        'error': '当前运行环境不支持原生系统提醒事项通道',
+      };
+    }
+    final due = _serializeBridgeDate(dueDate);
+    final res = _normalizeChannelMap(
+      await _safeInvoke<Map<Object?, Object?>>('reminder.create', {
+        'title': cleanTitle,
+        if (notes != null) 'notes': notes,
+        if (due != null) 'dueDate': due,
+        'priority': priority.clamp(0, 9),
+        if (calendarId != null && calendarId.trim().isNotEmpty)
+          'calendarId': calendarId.trim(),
+      }),
+    );
+    if (res == null) {
+      return const <String, dynamic>{
+        'ok': false,
+        'bridgeUnavailable': true,
+        'error': '原生系统提醒事项通道暂不可用',
+      };
+    }
+    return res;
+  }
+
+  Future<Map<String, dynamic>> reminderComplete(
+    String id, {
+    bool completed = true,
+  }) async {
+    final cleanId = id.trim();
+    if (cleanId.isEmpty) {
+      return const <String, dynamic>{'ok': false, 'error': '缺少提醒 id'};
+    }
+    if (!hasNativeChannel) {
+      return const <String, dynamic>{
+        'ok': false,
+        'unsupported': true,
+        'error': '当前运行环境不支持原生系统提醒事项通道',
+      };
+    }
+    final res = _normalizeChannelMap(
+      await _safeInvoke<Map<Object?, Object?>>('reminder.complete', {
+        'id': cleanId,
+        'completed': completed,
+      }),
+    );
+    if (res == null) {
+      return const <String, dynamic>{
+        'ok': false,
+        'bridgeUnavailable': true,
+        'error': '原生系统提醒事项通道暂不可用',
+      };
+    }
+    return res;
+  }
+
+  Future<Map<String, dynamic>> contactsSearch({
+    String query = '',
+    int limit = 50,
+  }) async {
+    if (!hasNativeChannel) {
+      return const <String, dynamic>{
+        'ok': false,
+        'contacts': <Map<String, dynamic>>[],
+        'total': 0,
+        'unsupported': true,
+        'error': '当前运行环境不支持原生系统通讯录通道',
+      };
+    }
+    final res = _normalizeChannelMap(
+      await _safeInvoke<Map<Object?, Object?>>('contacts.search', {
+        'query': query.trim(),
+        'limit': limit.clamp(1, 500),
+      }),
+    );
+    if (res == null) {
+      return const <String, dynamic>{
+        'ok': false,
+        'contacts': <Map<String, dynamic>>[],
+        'total': 0,
+        'bridgeUnavailable': true,
+        'error': '原生系统通讯录通道暂不可用',
+      };
+    }
+    return res;
+  }
+
+  Future<Map<String, dynamic>> contactsGetAll({
+    int limit = 200,
+    int offset = 0,
+  }) async {
+    if (!hasNativeChannel) {
+      return const <String, dynamic>{
+        'ok': false,
+        'contacts': <Map<String, dynamic>>[],
+        'total': 0,
+        'unsupported': true,
+        'error': '当前运行环境不支持原生系统通讯录通道',
+      };
+    }
+    final res = _normalizeChannelMap(
+      await _safeInvoke<Map<Object?, Object?>>('contacts.getAll', {
+        'limit': limit.clamp(1, 1000),
+        'offset': offset < 0 ? 0 : offset,
+      }),
+    );
+    if (res == null) {
+      return const <String, dynamic>{
+        'ok': false,
+        'contacts': <Map<String, dynamic>>[],
+        'total': 0,
+        'bridgeUnavailable': true,
+        'error': '原生系统通讯录通道暂不可用',
+      };
+    }
+    return res;
+  }
+
+  Future<Map<String, dynamic>> visionRecognizeText({
+    Uint8List? bytes,
+    String? base64,
+    String? path,
+    bool accurate = true,
+    bool usesLanguageCorrection = true,
+    List<String>? languages,
+  }) async {
+    if (!hasNativeChannel) {
+      return const <String, dynamic>{
+        'ok': false,
+        'supported': false,
+        'unsupported': true,
+        'text': '',
+        'blocks': <Map<String, dynamic>>[],
+        'error': '当前运行环境不支持原生 Vision OCR 通道',
+      };
+    }
+    final payload = <String, Object?>{
+      if (bytes != null && bytes.isNotEmpty) 'bytes': bytes,
+      if (base64 != null && base64.trim().isNotEmpty) 'base64': base64.trim(),
+      if (path != null && path.trim().isNotEmpty) 'path': path.trim(),
+      'accurate': accurate,
+      'usesLanguageCorrection': usesLanguageCorrection,
+      if (languages != null && languages.isNotEmpty) 'languages': languages,
+    };
+    final res = _normalizeChannelMap(
+      await _safeInvoke<Map<Object?, Object?>>('vision.recognizeText', payload),
+    );
+    if (res == null) {
+      return const <String, dynamic>{
+        'ok': false,
+        'supported': false,
+        'bridgeUnavailable': true,
+        'text': '',
+        'blocks': <Map<String, dynamic>>[],
+        'error': '原生 Vision OCR 通道暂不可用',
+      };
+    }
+    return res;
+  }
+
+  Future<Map<String, dynamic>> deviceGetStatus() async {
+    if (!hasNativeChannel) {
+      return const <String, dynamic>{
+        'ok': false,
+        'unsupported': true,
+        'batteryLevel': -1.0,
+        'batteryState': 'unknown',
+        'isLowPowerMode': false,
+        'brightness': -1.0,
+        'orientation': 'unknown',
+        'error': '当前运行环境不支持原生设备状态通道',
+      };
+    }
+    final res = _normalizeChannelMap(
+      await _safeInvoke<Map<Object?, Object?>>('device.getStatus'),
+    );
+    if (res == null) {
+      return const <String, dynamic>{
+        'ok': false,
+        'bridgeUnavailable': true,
+        'batteryLevel': -1.0,
+        'batteryState': 'unknown',
+        'isLowPowerMode': false,
+        'brightness': -1.0,
+        'orientation': 'unknown',
+        'error': '原生设备状态通道暂不可用',
+      };
+    }
+    return res;
+  }
+
+  Future<Map<String, dynamic>> deviceSetBrightness(double brightness) async {
+    final clamped = brightness.isFinite ? brightness.clamp(0.0, 1.0) : 0.5;
+    if (!hasNativeChannel) {
+      return <String, dynamic>{
+        'ok': false,
+        'unsupported': true,
+        'brightness': clamped,
+        'error': '当前运行环境不支持原生屏幕亮度调节',
+      };
+    }
+    final res = _normalizeChannelMap(
+      await _safeInvoke<Map<Object?, Object?>>('device.setBrightness', {
+        'brightness': clamped,
+      }),
+    );
+    if (res == null) {
+      return <String, dynamic>{
+        'ok': false,
+        'bridgeUnavailable': true,
+        'brightness': clamped,
+        'error': '原生屏幕亮度调节通道暂不可用',
+      };
+    }
+    return res;
+  }
 }
 
 class IncomingSharedPayload {

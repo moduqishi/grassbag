@@ -207,6 +207,18 @@ class MiniAppHostBridge {
       <String, ({Map<String, dynamic> spec, ScriptingCallable handler})>{};
   final List<MiniAppWebSocketHandle> _openWebSockets = <MiniAppWebSocketHandle>[];
   int _pendingWebSockets = 0;
+  static const int maxOpenEventSources = 16;
+  final List<MiniAppEventSourceHandle> _openEventSources = <MiniAppEventSourceHandle>[];
+  int _pendingEventSources = 0;
+  static final Map<String, Map<String, Object?>> _sharedMeshKv =
+      <String, Map<String, Object?>>{};
+  final Map<String, Map<String, Object?>> _privateMeshKv =
+      <String, Map<String, Object?>>{};
+  Map<String, Map<String, Object?>> get _meshKvStore =>
+      validationOnly || homeShortcut || ownsStorage?.call() == false || package.requiresSkillConsent
+          ? _privateMeshKv
+          : _sharedMeshKv;
+  bool _meshHydrated = false;
   final List<GbScriptingWebViewSession> _webViewSessions = <GbScriptingWebViewSession>[];
   final Map<String, Timer> _scheduledNotifications = <String, Timer>{};
   final Map<String, Map<String, Object?>> _pendingNotifications = <String, Map<String, Object?>>{};
@@ -226,6 +238,58 @@ class MiniAppHostBridge {
 
   @visibleForTesting
   int get openWebSocketCount => _openWebSockets.length;
+
+  @visibleForTesting
+  int get openEventSourceCount => _openEventSources.length;
+
+  @visibleForTesting
+  Future<Map<String, Object?>> Function()? mcpListToolsOverrideForTest;
+
+  @visibleForTesting
+  Future<Map<String, Object?>> Function(
+    String server,
+    String tool,
+    Map<String, Object?> args,
+  )? mcpCallToolOverrideForTest;
+
+  @visibleForTesting
+  Future<Map<String, Object?>> Function(
+    String action,
+    Map<String, Object?> args,
+  )? phoneControlOverrideForTest;
+
+  @visibleForTesting
+  Future<Map<String, Object?>> Function(
+    String command,
+    Map<String, Object?> opts,
+  )? hostExecOverrideForTest;
+
+  @visibleForTesting
+  Future<Map<String, Object?>> Function(String path)? workspaceReadOverrideForTest;
+
+  @visibleForTesting
+  Future<Map<String, Object?>> Function(
+    String path,
+    String content,
+    Map<String, Object?> opts,
+  )? workspaceWriteOverrideForTest;
+
+  @visibleForTesting
+  Future<Map<String, Object?>> Function(
+    String op,
+    Map<String, Object?> args,
+  )? workspaceGitOverrideForTest;
+
+  @visibleForTesting
+  Future<Map<String, Object?>> Function(
+    String op,
+    Map<String, Object?> payload,
+  )? meshTransportOverrideForTest;
+
+  @visibleForTesting
+  static void clearSharedMeshKvForTest() {
+    _sharedMeshKv.clear();
+  }
 
   @visibleForTesting
   int get scheduledNotificationCount => _scheduledNotifications.length;
@@ -481,6 +545,13 @@ class MiniAppHostBridge {
       } catch (_) {}
     }
     _openWebSockets.clear();
+    _pendingEventSources = 0;
+    for (final es in List<MiniAppEventSourceHandle>.of(_openEventSources)) {
+      try {
+        es.close();
+      } catch (_) {}
+    }
+    _openEventSources.clear();
     for (final session in List<GbScriptingWebViewSession>.of(_webViewSessions)) {
       try {
         session.dispose();
@@ -667,6 +738,7 @@ class MiniAppHostBridge {
     final customKeyboardObj = _buildCustomKeyboardApi();
     final sshClientObj = _buildSshClientApi();
     final webSocketObj = _buildWebSocketApi(engine);
+    final eventSourceObj = _buildEventSourceApi(engine);
     final uuidObj = _buildUuidApi();
     final sharedAudioSessionObj = _buildSharedAudioSessionApi();
     final videoControllerObj = _buildVideoPlaybackControllerApi(engine);
@@ -697,6 +769,7 @@ class MiniAppHostBridge {
       'FileManager': fileManagerObj,
       'fetch': fetchFn,
       'WebSocket': webSocketObj,
+      'EventSource': eventSourceObj,
       'UUID': uuidObj,
       'SharedAudioSession': sharedAudioSessionObj,
       'VideoPlaybackController': videoControllerObj,
@@ -1927,6 +2000,10 @@ class MiniAppHostBridge {
       if (!systemLocale.toLowerCase().startsWith('en')) 'en_US',
     ];
     var currentBrightness = 0.8;
+    var batteryLevel = 0.85;
+    var batteryState = 'unplugged';
+    var isLowPowerModeEnabled = false;
+    String? nativeOrientation;
     var wakeLockEnabled = false;
     var supportedOrientations = <Object?>['portrait', 'landscapeLeft', 'landscapeRight'];
     final screenObj = <String, Object?>{
@@ -1950,6 +2027,58 @@ class MiniAppHostBridge {
       },
     };
     late final Map<String, Object?> devObj;
+
+    void applyNativeDeviceStatus(Map<String, dynamic> status) {
+      final rawBat = status['batteryLevel'];
+      if (rawBat is num && rawBat.isFinite) {
+        batteryLevel = rawBat.toDouble();
+        devObj['batteryLevel'] = batteryLevel;
+      }
+      final rawState = status['batteryState']?.toString().trim();
+      if (rawState != null && rawState.isNotEmpty) {
+        batteryState = rawState;
+        devObj['batteryState'] = batteryState;
+      }
+      if (status.containsKey('isLowPowerMode')) {
+        isLowPowerModeEnabled = status['isLowPowerMode'] == true;
+        devObj['isLowPowerModeEnabled'] = isLowPowerModeEnabled;
+      }
+      final rawBright = status['brightness'];
+      if (rawBright is num && rawBright.isFinite && rawBright >= 0) {
+        currentBrightness = rawBright.toDouble().clamp(0.0, 1.0);
+        devObj['brightness'] = currentBrightness;
+      }
+      final rawOrient = status['orientation']?.toString().trim();
+      if (rawOrient != null && rawOrient.isNotEmpty && rawOrient != 'unknown') {
+        nativeOrientation = rawOrient;
+        devObj['orientation'] = rawOrient;
+        devObj['isPortrait'] = rawOrient.startsWith('portrait');
+        devObj['isLandscape'] = rawOrient.startsWith('landscape');
+      }
+    }
+
+    Future<Map<String, Object?>> refreshNativeDeviceStatus() async {
+      await _requirePermission(GbMiniAppPermission.device, reason: '读取设备电量、亮度与屏幕方向状态');
+      final res = await GrassBagNativeBridge.instance.deviceGetStatus();
+      if (res['ok'] == true) {
+        applyNativeDeviceStatus(res);
+      }
+      return <String, Object?>{
+        'ok': res['ok'] == true,
+        'batteryLevel': batteryLevel,
+        'batteryState': batteryState,
+        'isLowPowerMode': isLowPowerModeEnabled,
+        'isLowPowerModeEnabled': isLowPowerModeEnabled,
+        'brightness': currentBrightness,
+        'orientation': nativeOrientation ??
+            (currentSize().width > currentSize().height ? 'landscapeLeft' : 'portrait'),
+        'platform': res['platform']?.toString() ?? platformName.toLowerCase(),
+        if (res['unsupported'] == true) 'unsupported': true,
+        if (res['bridgeUnavailable'] == true) 'bridgeUnavailable': true,
+        if (res['error'] != null) 'error': res['error']?.toString(),
+      };
+    }
+
     devObj = <String, Object?>{
       'systemName': platformName,
       'platform': platformName.toLowerCase(),
@@ -1975,25 +2104,32 @@ class MiniAppHostBridge {
       'isPortrait': size.height >= size.width,
       'isLandscape': size.width > size.height,
       'isFlat': false,
-      'batteryState': 'unplugged',
-      'batteryLevel': 0.85,
+      'batteryState': batteryState,
+      'batteryLevel': batteryLevel,
       'proximityState': false,
       'orientation': size.width > size.height ? 'landscapeLeft' : 'portrait',
       'colorScheme': brightness == Brightness.dark ? 'dark' : 'light',
       'isDarkMode': brightness == Brightness.dark,
       '__gb_getters__': <String, ScriptingCallable>{
         'orientation': ScriptingHostFunction.sync((_) {
+          if (nativeOrientation != null) return nativeOrientation!;
           final s = currentSize();
           return s.width > s.height ? 'landscapeLeft' : 'portrait';
         }),
         'isPortrait': ScriptingHostFunction.sync((_) {
+          if (nativeOrientation != null) return nativeOrientation!.startsWith('portrait');
           final s = currentSize();
           return s.height >= s.width;
         }),
         'isLandscape': ScriptingHostFunction.sync((_) {
+          if (nativeOrientation != null) return nativeOrientation!.startsWith('landscape');
           final s = currentSize();
           return s.width > s.height;
         }),
+        'batteryLevel': ScriptingHostFunction.sync((_) => batteryLevel),
+        'batteryState': ScriptingHostFunction.sync((_) => batteryState),
+        'isLowPowerModeEnabled': ScriptingHostFunction.sync((_) => isLowPowerModeEnabled),
+        'brightness': ScriptingHostFunction.sync((_) => currentBrightness),
         'colorScheme': ScriptingHostFunction.sync(
           (_) => currentBrightnessMode() == Brightness.dark ? 'dark' : 'light',
         ),
@@ -2012,12 +2148,31 @@ class MiniAppHostBridge {
         'isWakeLockEnabled': ScriptingHostFunction.sync((_) => Future<bool>.value(wakeLockEnabled)),
       },
       'brightness': currentBrightness,
-      'setBrightness': ScriptingHostFunction.sync((args) {
-        if (args.isNotEmpty && args[0] is num) {
-          currentBrightness = (args[0] as num).toDouble().clamp(0.0, 1.0);
+      'getStatus': ScriptingHostFunction.async((_) => refreshNativeDeviceStatus()),
+      'refreshStatus': ScriptingHostFunction.async((_) => refreshNativeDeviceStatus()),
+      'setBrightness': ScriptingHostFunction.async((args) async {
+        await _requirePermission(GbMiniAppPermission.device, reason: '调节设备屏幕亮度');
+        if (args.isEmpty || args[0] is! num) {
+          return const <String, Object?>{
+            'ok': false,
+            'error': '缺少有效的 brightness 参数（0.0..1.0）',
+          };
+        }
+        final clamped = (args[0] as num).toDouble().clamp(0.0, 1.0);
+        currentBrightness = clamped;
+        devObj['brightness'] = clamped;
+        final res = await GrassBagNativeBridge.instance.deviceSetBrightness(clamped);
+        if (res['ok'] == true && res['brightness'] is num) {
+          currentBrightness = (res['brightness'] as num).toDouble().clamp(0.0, 1.0);
           devObj['brightness'] = currentBrightness;
         }
-        return true;
+        return <String, Object?>{
+          'ok': res['ok'] == true,
+          'brightness': currentBrightness,
+          if (res['unsupported'] == true) 'unsupported': true,
+          if (res['bridgeUnavailable'] == true) 'bridgeUnavailable': true,
+          if (res['error'] != null) 'error': res['error']?.toString(),
+        };
       }),
       'setWakeLockEnabled': ScriptingHostFunction.sync((args) {
         wakeLockEnabled = args.isNotEmpty && args[0] == true;
@@ -3952,7 +4107,82 @@ class MiniAppHostBridge {
     }
 
     return <String, Object?>{
+      'listCalendars': ScriptingHostFunction.async((args) async {
+        await _requirePermission(GbMiniAppPermission.calendar, reason: '读取系统日历列表');
+        final opts = args.isNotEmpty && args[0] is Map
+            ? args[0] as Map
+            : const <Object?, Object?>{};
+        final entityType = opts['entityType']?.toString().trim() ?? 'event';
+        final res = await GrassBagNativeBridge.instance.calendarListCalendars(
+          entityType: entityType.isEmpty ? 'event' : entityType,
+        );
+        return <String, Object?>{
+          'ok': res['ok'] == true,
+          'calendars': res['calendars'] is List ? res['calendars'] : const <Object?>[],
+          if (res['permissionDenied'] == true) 'permissionDenied': true,
+          if (res['unsupported'] == true) 'unsupported': true,
+          if (res['bridgeUnavailable'] == true) 'bridgeUnavailable': true,
+          if (res['error'] != null) 'error': res['error']?.toString(),
+        };
+      }),
+      'listEvents': ScriptingHostFunction.async((args) async {
+        await _requirePermission(GbMiniAppPermission.calendar, reason: '读取系统日历日程');
+        final opts = args.isNotEmpty && args[0] is Map
+            ? args[0] as Map
+            : const <Object?, Object?>{};
+        final rawIds = opts['calendarIds'];
+        final calIds = rawIds is List
+            ? rawIds.map((e) => e?.toString().trim() ?? '').where((s) => s.isNotEmpty).toList()
+            : null;
+        final res = await GrassBagNativeBridge.instance.calendarListEvents(
+          startDate: opts['startDate'],
+          endDate: opts['endDate'],
+          calendarIds: calIds,
+          limit: (opts['limit'] as num?)?.toInt() ?? 200,
+        );
+        if (res['ok'] == true) {
+          return <String, Object?>{
+            'ok': true,
+            'events': res['events'] is List ? res['events'] : const <Object?>[],
+          };
+        }
+        final localEvents = (table['all'] as ScriptingCallable).callSync(const []);
+        return <String, Object?>{
+          'ok': false,
+          'events': localEvents is List ? localEvents : const <Object?>[],
+          'fallback': true,
+          if (res['permissionDenied'] == true) 'permissionDenied': true,
+          if (res['unsupported'] == true) 'unsupported': true,
+          if (res['bridgeUnavailable'] == true) 'bridgeUnavailable': true,
+          if (res['error'] != null) 'error': res['error']?.toString(),
+        };
+      }),
       'fetchEvents': ScriptingHostFunction.async((args) async {
+        final permitted = await GbMiniAppPermissionManager.instance.ensurePermission(
+          package.id,
+          package.name,
+          GbMiniAppPermission.calendar,
+          context: _ctx,
+          reason: '读取系统日历日程',
+        );
+        if (permitted) {
+          final opts = args.isNotEmpty && args[0] is Map
+              ? args[0] as Map
+              : const <Object?, Object?>{};
+          final rawIds = opts['calendarIds'];
+          final calIds = rawIds is List
+              ? rawIds.map((e) => e?.toString().trim() ?? '').where((s) => s.isNotEmpty).toList()
+              : null;
+          final res = await GrassBagNativeBridge.instance.calendarListEvents(
+            startDate: opts['startDate'],
+            endDate: opts['endDate'],
+            calendarIds: calIds,
+            limit: (opts['limit'] as num?)?.toInt() ?? 200,
+          );
+          if (res['ok'] == true && res['events'] is List) {
+            return res['events'];
+          }
+        }
         return (table['find'] as ScriptingCallable).callSync(args);
       }),
       'createEvent': ScriptingHostFunction.async((args) async {
@@ -3960,6 +4190,36 @@ class MiniAppHostBridge {
             ? Map<String, Object?>.from(args[0] as Map)
             : <String, Object?>{'title': args.isNotEmpty ? args[0]?.toString() ?? '新日程' : '新日程'};
         raw.putIfAbsent('startDate', () => DateTime.now().toIso8601String());
+        final permitted = await GbMiniAppPermissionManager.instance.ensurePermission(
+          package.id,
+          package.name,
+          GbMiniAppPermission.calendar,
+          context: _ctx,
+          reason: '创建系统日历日程',
+        );
+        if (permitted) {
+          final res = await GrassBagNativeBridge.instance.calendarCreateEvent(
+            title: raw['title']?.toString() ?? '新日程',
+            startDate: raw['startDate'],
+            endDate: raw['endDate'],
+            notes: raw['notes']?.toString() ?? raw['description']?.toString(),
+            location: raw['location']?.toString(),
+            url: raw['url']?.toString(),
+            isAllDay: raw['isAllDay'] == true,
+            calendarId: raw['calendarId']?.toString(),
+          );
+          if (res['ok'] == true) {
+            final eventMap = res['event'] is Map
+                ? Map<String, Object?>.from(res['event'] as Map)
+                : <String, Object?>{
+                    ...raw,
+                    if (res['id'] != null) 'id': res['id']?.toString(),
+                  };
+            // Mirror into local sandbox table so `Calendar.exportICS(ev.id)` works seamlessly.
+            (table['insert'] as ScriptingCallable).callSync([Map<String, Object?>.from(eventMap)]);
+            return eventMap;
+          }
+        }
         return (table['insert'] as ScriptingCallable).callSync([raw]);
       }),
       'updateEvent': ScriptingHostFunction.async((args) async {
@@ -3967,7 +4227,22 @@ class MiniAppHostBridge {
         return ((table['update'] as ScriptingCallable).callSync([args[0], args[1]]) as num? ?? 0) > 0;
       }),
       'deleteEvent': ScriptingHostFunction.async((args) async {
-        return ((table['remove'] as ScriptingCallable).callSync(args) as num? ?? 0) > 0;
+        final id = args.isNotEmpty ? args[0]?.toString().trim() ?? '' : '';
+        if (id.isEmpty) return false;
+        final permitted = await GbMiniAppPermissionManager.instance.ensurePermission(
+          package.id,
+          package.name,
+          GbMiniAppPermission.calendar,
+          context: _ctx,
+          reason: '删除系统日历日程',
+        );
+        final localRemoved =
+            ((table['remove'] as ScriptingCallable).callSync([id]) as num? ?? 0) > 0;
+        if (permitted) {
+          final res = await GrassBagNativeBridge.instance.calendarDeleteEvent(id);
+          if (res['ok'] == true) return true;
+        }
+        return localRemoved;
       }),
       'exportICS': ScriptingHostFunction.sync((args) {
         return buildIcs(resolveEvents(args.isNotEmpty ? args[0] : null));
@@ -3986,28 +4261,172 @@ class MiniAppHostBridge {
 
   Map<String, Object?> _buildReminderApi() {
     final table = _buildDatabaseTableHandle('__reminders__');
+    Future<Object?> createReminderImpl(List<Object?> args, {required bool requireNativePerm}) async {
+      final raw = args.isNotEmpty && args[0] is Map
+          ? Map<String, Object?>.from(args[0] as Map)
+          : <String, Object?>{'title': args.isNotEmpty ? args[0]?.toString() ?? '新提醒' : '新提醒'};
+      raw.putIfAbsent('completed', () => false);
+      bool permitted;
+      if (requireNativePerm) {
+        await _requirePermission(GbMiniAppPermission.calendar, reason: '创建系统提醒事项');
+        permitted = true;
+      } else {
+        permitted = await GbMiniAppPermissionManager.instance.ensurePermission(
+          package.id,
+          package.name,
+          GbMiniAppPermission.calendar,
+          context: _ctx,
+          reason: '创建系统提醒事项',
+        );
+      }
+      if (permitted) {
+        final res = await GrassBagNativeBridge.instance.reminderCreate(
+          title: raw['title']?.toString() ?? '新提醒',
+          notes: raw['notes']?.toString(),
+          dueDate: raw['dueDate'],
+          priority: (raw['priority'] as num?)?.toInt() ?? 0,
+          calendarId: raw['calendarId']?.toString(),
+        );
+        if (res['ok'] == true) {
+          final remMap = res['reminder'] is Map
+              ? Map<String, Object?>.from(res['reminder'] as Map)
+              : <String, Object?>{
+                  ...raw,
+                  if (res['id'] != null) 'id': res['id']?.toString(),
+                };
+          (table['insert'] as ScriptingCallable).callSync([Map<String, Object?>.from(remMap)]);
+          return remMap;
+        }
+      }
+      return (table['insert'] as ScriptingCallable).callSync([raw]);
+    }
+
     return <String, Object?>{
+      'list': ScriptingHostFunction.async((args) async {
+        await _requirePermission(GbMiniAppPermission.calendar, reason: '读取系统提醒事项');
+        final opts = args.isNotEmpty && args[0] is Map
+            ? args[0] as Map
+            : const <Object?, Object?>{};
+        final rawIds = opts['calendarIds'];
+        final calIds = rawIds is List
+            ? rawIds.map((e) => e?.toString().trim() ?? '').where((s) => s.isNotEmpty).toList()
+            : null;
+        final res = await GrassBagNativeBridge.instance.reminderList(
+          completed: opts['completed'] is bool ? opts['completed'] as bool : null,
+          calendarIds: calIds,
+          limit: (opts['limit'] as num?)?.toInt() ?? 200,
+        );
+        if (res['ok'] == true) {
+          return <String, Object?>{
+            'ok': true,
+            'reminders': res['reminders'] is List ? res['reminders'] : const <Object?>[],
+          };
+        }
+        final localList = (table['all'] as ScriptingCallable).callSync(const []);
+        return <String, Object?>{
+          'ok': false,
+          'reminders': localList is List ? localList : const <Object?>[],
+          'fallback': true,
+          if (res['permissionDenied'] == true) 'permissionDenied': true,
+          if (res['unsupported'] == true) 'unsupported': true,
+          if (res['bridgeUnavailable'] == true) 'bridgeUnavailable': true,
+          if (res['error'] != null) 'error': res['error']?.toString(),
+        };
+      }),
       'fetchReminders': ScriptingHostFunction.async((args) async {
+        final permitted = await GbMiniAppPermissionManager.instance.ensurePermission(
+          package.id,
+          package.name,
+          GbMiniAppPermission.calendar,
+          context: _ctx,
+          reason: '读取系统提醒事项',
+        );
+        if (permitted) {
+          final opts = args.isNotEmpty && args[0] is Map
+              ? args[0] as Map
+              : const <Object?, Object?>{};
+          final rawIds = opts['calendarIds'];
+          final calIds = rawIds is List
+              ? rawIds.map((e) => e?.toString().trim() ?? '').where((s) => s.isNotEmpty).toList()
+              : null;
+          final res = await GrassBagNativeBridge.instance.reminderList(
+            completed: opts['completed'] is bool ? opts['completed'] as bool : null,
+            calendarIds: calIds,
+            limit: (opts['limit'] as num?)?.toInt() ?? 200,
+          );
+          if (res['ok'] == true && res['reminders'] is List) {
+            return res['reminders'];
+          }
+        }
         return (table['find'] as ScriptingCallable).callSync(args);
       }),
-      'createReminder': ScriptingHostFunction.async((args) async {
-        final raw = args.isNotEmpty && args[0] is Map
-            ? Map<String, Object?>.from(args[0] as Map)
-            : <String, Object?>{'title': args.isNotEmpty ? args[0]?.toString() ?? '新提醒' : '新提醒'};
-        raw.putIfAbsent('completed', () => false);
-        return (table['insert'] as ScriptingCallable).callSync([raw]);
-      }),
-      'toggleReminder': ScriptingHostFunction.async((args) async {
-        final id = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
-        final hit = (table['findOne'] as ScriptingCallable).callSync([id]);
-        if (hit is! Map) return false;
-        final next = !(hit['completed'] == true);
-        return ((table['update'] as ScriptingCallable).callSync([
+      'create': ScriptingHostFunction.async(
+        (args) => createReminderImpl(args, requireNativePerm: true),
+      ),
+      'createReminder': ScriptingHostFunction.async(
+        (args) => createReminderImpl(args, requireNativePerm: false),
+      ),
+      'complete': ScriptingHostFunction.async((args) async {
+        await _requirePermission(GbMiniAppPermission.calendar, reason: '更新系统提醒完成状态');
+        final id = args.isNotEmpty ? args[0]?.toString().trim() ?? '' : '';
+        if (id.isEmpty) return const <String, Object?>{'ok': false, 'error': '缺少提醒 id'};
+        final completed = args.length > 1 ? args[1] != false : true;
+        final res = await GrassBagNativeBridge.instance.reminderComplete(
+          id,
+          completed: completed,
+        );
+        if (res['ok'] == true) {
+          (table['update'] as ScriptingCallable).callSync([
+            id,
+            <String, Object?>{'completed': completed, 'isCompleted': completed},
+          ]);
+          return <String, Object?>{
+            'ok': true,
+            'id': id,
+            'isCompleted': completed,
+            'completed': completed,
+          };
+        }
+        final updated = ((table['update'] as ScriptingCallable).callSync([
                   id,
-                  <String, Object?>{'completed': next},
+                  <String, Object?>{'completed': completed, 'isCompleted': completed},
                 ]) as num? ??
                 0) >
             0;
+        return <String, Object?>{
+          'ok': updated,
+          'id': id,
+          'isCompleted': completed,
+          'fallback': true,
+          if (res['unsupported'] == true) 'unsupported': true,
+          if (res['bridgeUnavailable'] == true) 'bridgeUnavailable': true,
+          if (res['error'] != null) 'error': res['error']?.toString(),
+        };
+      }),
+      'toggleReminder': ScriptingHostFunction.async((args) async {
+        final id = args.isNotEmpty ? args[0]?.toString().trim() ?? '' : '';
+        if (id.isEmpty) return false;
+        final hit = (table['findOne'] as ScriptingCallable).callSync([id]);
+        final next = hit is Map ? !(hit['completed'] == true || hit['isCompleted'] == true) : true;
+        final permitted = await GbMiniAppPermissionManager.instance.ensurePermission(
+          package.id,
+          package.name,
+          GbMiniAppPermission.calendar,
+          context: _ctx,
+          reason: '切换提醒完成状态',
+        );
+        final localOk = hit is Map &&
+            ((table['update'] as ScriptingCallable).callSync([
+                      id,
+                      <String, Object?>{'completed': next, 'isCompleted': next},
+                    ]) as num? ??
+                    0) >
+                0;
+        if (permitted) {
+          final res = await GrassBagNativeBridge.instance.reminderComplete(id, completed: next);
+          if (res['ok'] == true) return true;
+        }
+        return localOk;
       }),
       'deleteReminder': ScriptingHostFunction.async((args) async {
         return ((table['remove'] as ScriptingCallable).callSync(args) as num? ?? 0) > 0;
@@ -4673,17 +5092,96 @@ class MiniAppHostBridge {
     }
 
     return <String, Object?>{
-      'fetchAll': ScriptingHostFunction.async((_) async {
+      'getAll': ScriptingHostFunction.async((args) async {
+        await _requirePermission(GbMiniAppPermission.contacts, reason: '读取系统通讯录联系人');
+        final opts = args.isNotEmpty && args[0] is Map
+            ? args[0] as Map
+            : const <Object?, Object?>{};
+        final res = await GrassBagNativeBridge.instance.contactsGetAll(
+          limit: (opts['limit'] as num?)?.toInt() ?? 200,
+          offset: (opts['offset'] as num?)?.toInt() ?? 0,
+        );
+        if (res['ok'] == true) {
+          final contacts = res['contacts'] is List ? res['contacts'] as List : const <Object?>[];
+          return <String, Object?>{
+            'ok': true,
+            'contacts': contacts,
+            'total': (res['total'] as num?)?.toInt() ?? contacts.length,
+          };
+        }
+        final localAll = (table['all'] as ScriptingCallable).callSync(const []) as List<Object?>;
+        return <String, Object?>{
+          'ok': false,
+          'contacts': localAll,
+          'total': localAll.length,
+          'fallback': true,
+          if (res['permissionDenied'] == true) 'permissionDenied': true,
+          if (res['unsupported'] == true) 'unsupported': true,
+          if (res['bridgeUnavailable'] == true) 'bridgeUnavailable': true,
+          if (res['error'] != null) 'error': res['error']?.toString(),
+        };
+      }),
+      'fetchAll': ScriptingHostFunction.async((args) async {
+        final permitted = await GbMiniAppPermissionManager.instance.ensurePermission(
+          package.id,
+          package.name,
+          GbMiniAppPermission.contacts,
+          context: _ctx,
+          reason: '读取系统通讯录联系人',
+        );
+        if (permitted) {
+          final opts = args.isNotEmpty && args[0] is Map
+              ? args[0] as Map
+              : const <Object?, Object?>{};
+          final res = await GrassBagNativeBridge.instance.contactsGetAll(
+            limit: (opts['limit'] as num?)?.toInt() ?? 200,
+            offset: (opts['offset'] as num?)?.toInt() ?? 0,
+          );
+          if (res['ok'] == true && res['contacts'] is List) {
+            return res['contacts'];
+          }
+        }
         return (table['all'] as ScriptingCallable).callSync(const []);
       }),
       'search': ScriptingHostFunction.async((args) async {
-        final q = (args.isNotEmpty ? args[0]?.toString() ?? '' : '').trim().toLowerCase();
+        String query = '';
+        int limit = 50;
+        if (args.isNotEmpty && args[0] is Map) {
+          final m = args[0] as Map;
+          query = m['query']?.toString().trim() ?? '';
+          limit = (m['limit'] as num?)?.toInt() ?? 50;
+        } else {
+          query = (args.isNotEmpty ? args[0]?.toString() ?? '' : '').trim();
+          if (args.length > 1 && args[1] is Map) {
+            limit = ((args[1] as Map)['limit'] as num?)?.toInt() ?? 50;
+          } else if (args.length > 1 && args[1] is num) {
+            limit = (args[1] as num).toInt();
+          }
+        }
+        final permitted = await GbMiniAppPermissionManager.instance.ensurePermission(
+          package.id,
+          package.name,
+          GbMiniAppPermission.contacts,
+          context: _ctx,
+          reason: '检索系统通讯录联系人',
+        );
+        if (permitted) {
+          final res = await GrassBagNativeBridge.instance.contactsSearch(
+            query: query,
+            limit: limit,
+          );
+          if (res['ok'] == true && res['contacts'] is List) {
+            return res['contacts'];
+          }
+        }
+        final q = query.toLowerCase();
         final all = (table['all'] as ScriptingCallable).callSync(const []) as List<Object?>;
         if (q.isEmpty) return all;
         return all.where((item) {
           if (item is! Map) return false;
-          final hay = '${item['givenName'] ?? ''} ${item['familyName'] ?? ''} ${item['name'] ?? ''} ${item['phone'] ?? ''} ${item['email'] ?? ''}'
-              .toLowerCase();
+          final hay =
+              '${item['givenName'] ?? ''} ${item['familyName'] ?? ''} ${item['name'] ?? ''} ${item['phone'] ?? ''} ${item['email'] ?? ''}'
+                  .toLowerCase();
           return hay.contains(q);
         }).toList();
       }),
@@ -5301,6 +5799,170 @@ class MiniAppHostBridge {
     };
   }
 
+  Map<String, Object?> _buildEventSourceApi(ScriptingEngine engine) {
+    return <String, Object?>{
+      '__gb_builtin_type__': 'EventSource',
+      'CONNECTING': MiniAppEventSourceHandle.connecting,
+      'OPEN': MiniAppEventSourceHandle.open,
+      'CLOSED': MiniAppEventSourceHandle.closed,
+      '__ctor__': ScriptingHostFunction.sync((args) {
+        final url = args.isNotEmpty ? args[0]?.toString().trim() ?? '' : '';
+        final opts = args.length > 1 && args[1] is Map
+            ? args[1] as Map
+            : const <Object?, Object?>{};
+        final withCredentials = opts['withCredentials'] == true;
+        final headers = <String, String>{};
+        if (opts['headers'] is Map) {
+          (opts['headers'] as Map).forEach((k, v) {
+            final key = k?.toString().trim() ?? '';
+            if (key.isNotEmpty && v != null) headers[key] = v.toString();
+          });
+        }
+        final lastEventIdOpt = opts['lastEventId']?.toString();
+        final connectTimeoutMs = (opts['timeoutMs'] as num?)?.toInt();
+
+        _openEventSources.removeWhere((h) => h.readyState == MiniAppEventSourceHandle.closed);
+        if (_openEventSources.length + _pendingEventSources >= maxOpenEventSources) {
+          throw StateError('EventSource 并发连接数已达到安全上限 ($maxOpenEventSources)');
+        }
+        _pendingEventSources++;
+        var pendingReleased = false;
+        void releasePending() {
+          if (!pendingReleased) {
+            pendingReleased = true;
+            if (_pendingEventSources > 0) _pendingEventSources--;
+          }
+        }
+
+        final listeners = <String, List<ScriptingCallable>>{};
+        MiniAppEventSourceHandle? handle;
+        var closeRequested = false;
+
+        late final Map<String, Object?> esObj;
+
+        void emit(String type, Map<String, Object?> event) {
+          if (_disposed || engine.disposed) return;
+          if (type == 'open' || type == 'message' || type == 'error') {
+            final propHandler = esObj['on$type'];
+            if (propHandler is ScriptingCallable) {
+              unawaited(engine.invokeCallback(propHandler, [event]));
+            }
+          }
+          for (final fn in List<ScriptingCallable>.of(listeners[type] ?? const [])) {
+            unawaited(engine.invokeCallback(fn, [event]));
+          }
+        }
+
+        esObj = <String, Object?>{
+          '__gb_eventsource__': true,
+          'url': url,
+          'withCredentials': withCredentials,
+          'readyState': MiniAppEventSourceHandle.connecting,
+          'lastEventId': lastEventIdOpt ?? '',
+          'CONNECTING': MiniAppEventSourceHandle.connecting,
+          'OPEN': MiniAppEventSourceHandle.open,
+          'CLOSED': MiniAppEventSourceHandle.closed,
+          'onopen': null,
+          'onmessage': null,
+          'onerror': null,
+          'close': ScriptingHostFunction.sync((_) {
+            if (esObj['readyState'] == MiniAppEventSourceHandle.closed) return null;
+            closeRequested = true;
+            esObj['readyState'] = MiniAppEventSourceHandle.closed;
+            final h = handle;
+            if (h != null) {
+              h.close();
+              _openEventSources.remove(h);
+            } else {
+              releasePending();
+            }
+            return null;
+          }),
+          'addEventListener': ScriptingHostFunction.sync((lArgs) {
+            if (lArgs.length < 2 || lArgs[1] is! ScriptingCallable) return null;
+            final type = lArgs[0]?.toString() ?? '';
+            if (type.isEmpty) return null;
+            listeners.putIfAbsent(type, () => <ScriptingCallable>[]).add(
+                  lArgs[1] as ScriptingCallable,
+                );
+            return null;
+          }),
+          'removeEventListener': ScriptingHostFunction.sync((lArgs) {
+            if (lArgs.length < 2) return null;
+            final type = lArgs[0]?.toString() ?? '';
+            listeners[type]?.remove(lArgs[1]);
+            return null;
+          }),
+        };
+
+        unawaited(() async {
+          // Defer to the next event-loop turn so the caller can attach
+          // `onopen` / `onmessage` / `onerror` / `addEventListener` right after `new EventSource(...)`.
+          await Future<void>.delayed(Duration.zero);
+          if (_disposed || engine.disposed || closeRequested) {
+            releasePending();
+            esObj['readyState'] = MiniAppEventSourceHandle.closed;
+            return;
+          }
+          try {
+            await _requirePermission(
+              GbMiniAppPermission.network,
+              reason: '建立 EventSource (SSE) 实时流连接：$url',
+            );
+          } catch (e) {
+            releasePending();
+            esObj['readyState'] = MiniAppEventSourceHandle.closed;
+            emit('error', <String, Object?>{'type': 'error', 'message': e.toString()});
+            return;
+          }
+          if (_disposed || engine.disposed || closeRequested) {
+            releasePending();
+            esObj['readyState'] = MiniAppEventSourceHandle.closed;
+            return;
+          }
+          late final MiniAppEventSourceHandle created;
+          created = MiniAppEventSourceHandle.connect(
+            url,
+            headers: headers,
+            withCredentials: withCredentials,
+            lastEventId: lastEventIdOpt,
+            connectTimeout: connectTimeoutMs != null && connectTimeoutMs > 0
+                ? Duration(milliseconds: connectTimeoutMs.clamp(500, 120000))
+                : const Duration(seconds: 20),
+            onOpen: () {
+              esObj['readyState'] = MiniAppEventSourceHandle.open;
+              emit('open', <String, Object?>{'type': 'open'});
+            },
+            onEvent: (ev) {
+              esObj['lastEventId'] = ev.lastEventId;
+              final eventType = ev.type.isEmpty ? 'message' : ev.type;
+              emit(eventType, <String, Object?>{
+                'type': eventType,
+                'data': ev.data,
+                'lastEventId': ev.lastEventId,
+                if (ev.id != null) 'id': ev.id,
+                if (ev.origin != null) 'origin': ev.origin,
+                if (ev.retryMs != null) 'retry': ev.retryMs,
+              });
+            },
+            onError: (err) {
+              emit('error', <String, Object?>{'type': 'error', 'message': err});
+            },
+            onClose: () {
+              esObj['readyState'] = MiniAppEventSourceHandle.closed;
+              _openEventSources.remove(created);
+            },
+          );
+          handle = created;
+          _openEventSources.add(created);
+          releasePending();
+        }());
+
+        return esObj;
+      }),
+    };
+  }
+
   /// Executes an isolated ephemeral AI completion for embedded Mini-App AI calls
   /// (`GrassBag.ai.ask` / `askJson` / `stream` / `Assistant.requestStructuredData`) without
   /// polluting the user's main GrassBag chat history.
@@ -5632,11 +6294,19 @@ class MiniAppHostBridge {
   // ---------------------------------------------------------------------------
   Map<String, Object?> _buildGrassBagSuperpowersApi(ScriptingEngine engine) {
     final skillsApi = _buildSkillsSdkApi();
+    final agentApi = _buildGrassBagAgentApi(engine);
+    final mcpApi = _buildGrassBagMcpApi();
+    final phoneControlApi = _buildGrassBagPhoneControlApi();
+    final meshApi = _buildGrassBagMeshApi();
     return <String, Object?>{
-      'version': '3.0.0',
+      'version': '4.0.0',
       'protocolVersion': kGbUiProtocolVersion,
       'skills': skillsApi,
       'skill': skillsApi,
+      'agent': agentApi,
+      'mcp': mcpApi,
+      'phoneControl': phoneControlApi,
+      'mesh': meshApi,
 
       // GrassBag.ai — Embedded isolated AI completions (`ask`/`askJson`/`stream`/`summarize`)
       // + main chat dispatch (`sendToChat`) + model/session discovery!
@@ -5825,6 +6495,201 @@ class MiniAppHostBridge {
               },
           ];
         }),
+        'writeFile': ScriptingHostFunction.async((args) async {
+          final rawPath = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+          final content = args.length > 1 ? args[1]?.toString() ?? '' : '';
+          final opts = args.length > 2 && args[2] is Map
+              ? Map<String, Object?>.from(args[2] as Map)
+              : const <String, Object?>{};
+          await _requirePermission(
+            GbMiniAppPermission.workspaceWrite,
+            reason: '向当前工作区写入文件：$rawPath',
+          );
+          final safePath = _sanitizeWorkspaceRelPath(rawPath);
+          if (safePath == null) {
+            return const <String, Object?>{
+              'ok': false,
+              'blocked': true,
+              'error': '非法工作区路径：禁止绝对路径或目录穿越 (..)',
+            };
+          }
+          final override = workspaceWriteOverrideForTest;
+          if (override != null) {
+            return override(safePath, content, opts);
+          }
+          final ctrl = readAppController?.call();
+          if (ctrl == null) {
+            return const <String, Object?>{
+              'ok': false,
+              'available': false,
+              'error': '尚未连接到宿主机工作区',
+            };
+          }
+          final expectedMtime = opts['expectedMtimeMs'] is num
+              ? opts['expectedMtimeMs'] as num
+              : null;
+          final res = await ctrl.writeWorkspaceFileContent(
+            safePath,
+            content,
+            expectedMtimeMs: expectedMtime,
+          );
+          return <String, Object?>{
+            'ok': res.ok,
+            'path': safePath,
+            if (res.mtimeMs != null) 'mtimeMs': res.mtimeMs,
+            if (res.error != null) 'error': res.error,
+          };
+        }),
+        'applyPatch': ScriptingHostFunction.async((args) async {
+          final rawPath = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+          final patchSpec = args.length > 1 ? args[1] : null;
+          await _requirePermission(
+            GbMiniAppPermission.workspaceWrite,
+            reason: '向工作区文件应用补丁：$rawPath',
+          );
+          final safePath = _sanitizeWorkspaceRelPath(rawPath);
+          if (safePath == null) {
+            return const <String, Object?>{
+              'ok': false,
+              'blocked': true,
+              'error': '非法工作区路径：禁止绝对路径或目录穿越 (..)',
+            };
+          }
+          final readOverride = workspaceReadOverrideForTest;
+          final ctrl = readAppController?.call();
+          final Map<String, Object?> readRes;
+          if (readOverride != null) {
+            readRes = await readOverride(safePath);
+          } else if (ctrl != null) {
+            final page = await ctrl.readWorkspaceFilePage(safePath);
+            readRes = page.map((k, v) => MapEntry(k, v));
+          } else {
+            return const <String, Object?>{
+              'ok': false,
+              'available': false,
+              'error': '尚未连接到宿主机工作区',
+            };
+          }
+          if (readRes['error'] == true) {
+            return <String, Object?>{
+              'ok': false,
+              'path': safePath,
+              'error': readRes['message']?.toString() ?? '读取目标文件失败',
+            };
+          }
+          final original = readRes['text']?.toString() ?? '';
+          final applied = _applyWorkspacePatchText(original, patchSpec);
+          if (!applied.ok) {
+            return <String, Object?>{
+              'ok': false,
+              'path': safePath,
+              'error': applied.error ?? '补丁应用失败',
+            };
+          }
+          final writeOverride = workspaceWriteOverrideForTest;
+          if (writeOverride != null) {
+            final wr = await writeOverride(safePath, applied.content, const <String, Object?>{});
+            return <String, Object?>{
+              ...wr,
+              'path': safePath,
+              'replacements': applied.replacements,
+            };
+          }
+          final res = await ctrl!.writeWorkspaceFileContent(safePath, applied.content);
+          return <String, Object?>{
+            'ok': res.ok,
+            'path': safePath,
+            'replacements': applied.replacements,
+            if (res.mtimeMs != null) 'mtimeMs': res.mtimeMs,
+            if (res.error != null) 'error': res.error,
+          };
+        }),
+        'git': <String, Object?>{
+          'status': ScriptingHostFunction.async((_) async {
+            await _requirePermission(GbMiniAppPermission.workspace, reason: '查询工作区 Git 状态');
+            final override = workspaceGitOverrideForTest;
+            if (override != null) {
+              return override('status', const <String, Object?>{});
+            }
+            final ctrl = readAppController?.call();
+            if (ctrl == null) {
+              return const <String, Object?>{
+                'ok': false,
+                'available': false,
+                'error': '尚未连接到宿主机工作区',
+              };
+            }
+            final st = await ctrl.getWorkspaceGitStatus();
+            return <String, Object?>{'ok': st['error'] == null, ...st};
+          }),
+          'diff': ScriptingHostFunction.async((args) async {
+            await _requirePermission(GbMiniAppPermission.workspace, reason: '查询工作区 Git 差异');
+            final opts = args.isNotEmpty && args[0] is Map
+                ? Map<String, Object?>.from(args[0] as Map)
+                : <String, Object?>{
+                    if (args.isNotEmpty && args[0] is String) 'path': args[0].toString(),
+                  };
+            final override = workspaceGitOverrideForTest;
+            if (override != null) {
+              return override('diff', opts);
+            }
+            final st = readAppState?.call();
+            if (st == null) {
+              return const <String, Object?>{
+                'ok': false,
+                'available': false,
+                'diffs': <Object?>[],
+                'error': '尚未连接到宿主机工作区',
+              };
+            }
+            final filterPath = opts['path']?.toString().trim() ?? '';
+            final items = <Object?>[
+              for (final d in st.workspaceDiffs)
+                if (filterPath.isEmpty || d.path == filterPath || d.path.contains(filterPath))
+                  <String, Object?>{
+                    'path': d.path,
+                    'summary': d.summary,
+                    'added': d.added,
+                    'removed': d.removed,
+                    'untracked': d.untracked,
+                  },
+            ];
+            return <String, Object?>{'ok': true, 'diffs': items};
+          }),
+          'stage': ScriptingHostFunction.async((args) async {
+            await _requirePermission(
+              GbMiniAppPermission.workspaceWrite,
+              reason: '暂存工作区 Git 变更',
+            );
+            final opts = args.isNotEmpty && args[0] is Map
+                ? Map<String, Object?>.from(args[0] as Map)
+                : const <String, Object?>{};
+            final paths = opts['paths'] is List
+                ? (opts['paths'] as List)
+                    .map((e) => e?.toString().trim() ?? '')
+                    .where((s) => s.isNotEmpty)
+                    .toList()
+                : null;
+            final all = opts['all'] == true;
+            final override = workspaceGitOverrideForTest;
+            if (override != null) {
+              return override('stage', <String, Object?>{
+                if (paths != null) 'paths': paths,
+                'all': all,
+              });
+            }
+            final ctrl = readAppController?.call();
+            if (ctrl == null) {
+              return const <String, Object?>{
+                'ok': false,
+                'available': false,
+                'error': '尚未连接到宿主机工作区',
+              };
+            }
+            final ok = await ctrl.stageWorkspaceGit(paths: paths, all: all);
+            return <String, Object?>{'ok': ok};
+          }),
+        },
       },
 
       // GrassBag.host — Live DSH host telemetry, hosts list, SDUI RPC!
@@ -5875,6 +6740,64 @@ class MiniAppHostBridge {
           final ctrl = readAppController?.call();
           if (ctrl == null || actionId.isEmpty) return null;
           return ctrl.invokeSduiAction('miniapp:${package.id}', actionId, payload);
+        }),
+        'exec': ScriptingHostFunction.async((args) async {
+          final command = args.isNotEmpty ? args[0]?.toString().trim() ?? '' : '';
+          final opts = args.length > 1 && args[1] is Map
+              ? Map<String, Object?>.from(args[1] as Map)
+              : const <String, Object?>{};
+          await _requirePermission(
+            GbMiniAppPermission.hostExec,
+            reason: '在宿主机安全执行命令：$command',
+          );
+          if (command.isEmpty) {
+            return const <String, Object?>{'ok': false, 'error': '命令不能为空'};
+          }
+          final blockReason = _checkHostExecCommandSafety(command);
+          if (blockReason != null) {
+            return <String, Object?>{
+              'ok': false,
+              'blocked': true,
+              'error': blockReason,
+            };
+          }
+          final override = hostExecOverrideForTest;
+          if (override != null) {
+            return override(command, opts);
+          }
+          final ctrl = readAppController?.call();
+          if (ctrl == null) {
+            return const <String, Object?>{
+              'ok': false,
+              'available': false,
+              'error': '当前未连接支持安全命令执行的宿主机',
+            };
+          }
+          final cwd = opts['cwd']?.toString();
+          final timeoutMs = (opts['timeoutMs'] as num?)?.toInt().clamp(500, 120000) ?? 15000;
+          final raw = await ctrl.invokeSduiAction(
+            'miniapp:${package.id}',
+            'host.exec',
+            <String, dynamic>{
+              'command': command,
+              if (cwd != null && cwd.trim().isNotEmpty) 'cwd': cwd.trim(),
+              'timeoutMs': timeoutMs,
+            },
+          );
+          if (raw == null) {
+            return const <String, Object?>{
+              'ok': false,
+              'available': false,
+              'error': '宿主机未返回命令执行结果',
+            };
+          }
+          try {
+            final decoded = jsonDecode(raw);
+            if (decoded is Map) {
+              return decoded.map((k, v) => MapEntry(k.toString(), v));
+            }
+          } catch (_) {}
+          return <String, Object?>{'ok': true, 'stdout': raw, 'exitCode': 0};
         }),
       },
 
@@ -6043,6 +6966,990 @@ class MiniAppHostBridge {
           return true;
         }),
       },
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // 11c. GrassBag Superpowers v4 SDK
+  //      (agent, mcp, phoneControl, workspace write/patch/git, host.exec, mesh)
+  // ---------------------------------------------------------------------------
+
+  static String? _sanitizeWorkspaceRelPath(String rawPath) {
+    final normalized = rawPath.trim().replaceAll('\\', '/');
+    if (normalized.isEmpty) return null;
+    if (normalized.startsWith('/') || normalized.startsWith('~')) return null;
+    if (RegExp(r'^[A-Za-z]:').hasMatch(normalized)) return null;
+    final segments = normalized.split('/');
+    final clean = <String>[];
+    for (final seg in segments) {
+      if (seg.isEmpty || seg == '.') continue;
+      if (seg == '..') return null;
+      clean.add(seg);
+    }
+    if (clean.isEmpty) return null;
+    return clean.join('/');
+  }
+
+  static String? _checkHostExecCommandSafety(String command) {
+    final lower = command.toLowerCase();
+    final blockedPatterns = <RegExp>[
+      RegExp(r'(?:^|\s|;|&|\|)rm\s+-[a-z]*r[a-z]*f[a-z]*\s+(?:/|\*|~)(?:\s|$)'),
+      RegExp(r'(?:^|\s|;|&|\|)rm\s+-[a-z]*f[a-z]*r[a-z]*\s+(?:/|\*|~)(?:\s|$)'),
+      RegExp(r'(?:^|\s|;|&|\|)(?:mkfs(?:\.[a-z0-9]+)?|fdisk|parted|wipefs)\b'),
+      RegExp(r'(?:^|\s|;|&|\|)dd\s+if=/dev/'),
+      RegExp(r':\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:'),
+      RegExp(r'(?:^|\s|;|&|\|)(?:shutdown|reboot|poweroff|halt)\b'),
+    ];
+    for (final re in blockedPatterns) {
+      if (re.hasMatch(lower)) {
+        return '命令触发高危安全策略拦截，已拒绝执行';
+      }
+    }
+    return null;
+  }
+
+  static ({bool ok, String content, int replacements, String? error})
+      _applyWorkspacePatchText(String original, Object? patchSpec) {
+    if (patchSpec == null) {
+      return (ok: false, content: original, replacements: 0, error: '缺少补丁内容');
+    }
+
+    // 1. Structured replacement object or list: { find, replace, all? }
+    List<Map<Object?, Object?>>? ops;
+    if (patchSpec is Map && (patchSpec.containsKey('find') || patchSpec.containsKey('target'))) {
+      ops = <Map<Object?, Object?>>[patchSpec];
+    } else if (patchSpec is Map && patchSpec['edits'] is List) {
+      ops = (patchSpec['edits'] as List).whereType<Map<Object?, Object?>>().toList();
+    } else if (patchSpec is List) {
+      ops = patchSpec.whereType<Map<Object?, Object?>>().toList();
+    }
+    if (ops != null) {
+      if (ops.isEmpty) {
+        return (ok: false, content: original, replacements: 0, error: '补丁操作列表为空');
+      }
+      var current = original;
+      var total = 0;
+      for (final op in ops) {
+        final find = (op['find'] ?? op['target'])?.toString() ?? '';
+        final replace = (op['replace'] ?? op['replacement'])?.toString() ?? '';
+        final replaceAll = op['all'] == true;
+        if (find.isEmpty) {
+          return (ok: false, content: original, replacements: 0, error: '补丁 find/target 不能为空');
+        }
+        if (!current.contains(find)) {
+          return (ok: false, content: original, replacements: 0, error: '未匹配到待替换内容：$find');
+        }
+        if (replaceAll) {
+          final count = find.allMatches(current).length;
+          current = current.replaceAll(find, replace);
+          total += count;
+        } else {
+          current = current.replaceFirst(find, replace);
+          total += 1;
+        }
+      }
+      return (ok: true, content: current, replacements: total, error: null);
+    }
+
+    // 2. Unified diff string (`@@ -a,b +c,d @@`)
+    if (patchSpec is String) {
+      final lines = patchSpec.split('\n');
+      final origLines = original.split('\n');
+      final out = <String>[];
+      var origIdx = 0;
+      var hunksApplied = 0;
+      var i = 0;
+      while (i < lines.length) {
+        final line = lines[i];
+        final hunkMatch = RegExp(r'^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@').firstMatch(line);
+        if (hunkMatch == null) {
+          i++;
+          continue;
+        }
+        final startOrig = (int.tryParse(hunkMatch.group(1) ?? '1') ?? 1) - 1;
+        if (startOrig < origIdx || startOrig > origLines.length) {
+          return (ok: false, content: original, replacements: 0, error: 'Unified Diff 行号越界');
+        }
+        while (origIdx < startOrig) {
+          out.add(origLines[origIdx++]);
+        }
+        i++;
+        while (i < lines.length && !lines[i].startsWith('@@')) {
+          final hLine = lines[i];
+          if (hLine.startsWith(r'\ No newline')) {
+            i++;
+            continue;
+          }
+          if (hLine.startsWith(' ')) {
+            final expected = hLine.substring(1);
+            if (origIdx >= origLines.length || origLines[origIdx] != expected) {
+              return (
+                ok: false,
+                content: original,
+                replacements: 0,
+                error: 'Unified Diff 上下文不匹配：$expected',
+              );
+            }
+            out.add(origLines[origIdx++]);
+          } else if (hLine.startsWith('-')) {
+            final expected = hLine.substring(1);
+            if (origIdx >= origLines.length || origLines[origIdx] != expected) {
+              return (
+                ok: false,
+                content: original,
+                replacements: 0,
+                error: 'Unified Diff 删除行不匹配：$expected',
+              );
+            }
+            origIdx++;
+          } else if (hLine.startsWith('+')) {
+            out.add(hLine.substring(1));
+          } else {
+            break;
+          }
+          i++;
+        }
+        hunksApplied++;
+      }
+      if (hunksApplied == 0) {
+        return (ok: false, content: original, replacements: 0, error: '未解析到有效的 Unified Diff 区块');
+      }
+      while (origIdx < origLines.length) {
+        out.add(origLines[origIdx++]);
+      }
+      return (ok: true, content: out.join('\n'), replacements: hunksApplied, error: null);
+    }
+
+    return (ok: false, content: original, replacements: 0, error: '不支持的补丁格式');
+  }
+
+  static ({String name, Map<String, Object?> arguments})? _extractAgentToolCall(String reply) {
+    final trimmed = reply.trim();
+    if (trimmed.isEmpty) return null;
+    Object? parsed;
+    try {
+      parsed = _extractJsonFromAiReply(trimmed);
+    } catch (_) {
+      return null;
+    }
+    if (parsed is! Map) return null;
+    Map<Object?, Object?>? callObj;
+    if (parsed['tool_call'] is Map) {
+      callObj = parsed['tool_call'] as Map<Object?, Object?>;
+    } else if (parsed['toolCall'] is Map) {
+      callObj = parsed['toolCall'] as Map<Object?, Object?>;
+    } else if (parsed['tool_calls'] is List && (parsed['tool_calls'] as List).isNotEmpty) {
+      final first = (parsed['tool_calls'] as List).first;
+      if (first is Map) callObj = first;
+    } else if (parsed['tool'] is String) {
+      callObj = <Object?, Object?>{
+        'name': parsed['tool'],
+        'arguments': parsed['args'] ?? parsed['arguments'] ?? const <String, Object?>{},
+      };
+    }
+    if (callObj == null) return null;
+    final name = (callObj['name'] ?? callObj['tool'])?.toString().trim() ?? '';
+    if (name.isEmpty) return null;
+    final rawArgs = callObj['arguments'] ?? callObj['args'];
+    Map<String, Object?> argsMap = const <String, Object?>{};
+    if (rawArgs is Map) {
+      argsMap = rawArgs.map((k, v) => MapEntry(k.toString(), v));
+    } else if (rawArgs is String && rawArgs.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(rawArgs);
+        if (decoded is Map) {
+          argsMap = decoded.map((k, v) => MapEntry(k.toString(), v));
+        }
+      } catch (_) {}
+    }
+    return (name: name, arguments: argsMap);
+  }
+
+  static String? _extractAgentFinalText(String reply) {
+    final trimmed = reply.trim();
+    if (!trimmed.startsWith('{') && !trimmed.contains('"final"')) return null;
+    try {
+      final parsed = _extractJsonFromAiReply(trimmed);
+      if (parsed is Map && parsed.containsKey('final')) {
+        return parsed['final']?.toString() ?? '';
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Map<String, Object?> _buildGrassBagAgentApi(ScriptingEngine engine) {
+    return <String, Object?>{
+      'run': ScriptingHostFunction.async((args) async {
+        await _requirePermission(
+          GbMiniAppPermission.agent,
+          reason: '运行 GrassBag 多轮自主 Agent',
+        );
+        final opts = args.isNotEmpty && args[0] is Map
+            ? args[0] as Map
+            : <Object?, Object?>{
+                if (args.isNotEmpty) 'prompt': args[0]?.toString() ?? '',
+              };
+        final prompt = opts['prompt']?.toString().trim() ?? '';
+        if (prompt.isEmpty) {
+          return const <String, Object?>{
+            'ok': false,
+            'output': '',
+            'turns': 0,
+            'steps': <Object?>[],
+            'error': 'prompt 不能为空',
+          };
+        }
+        final userSystem = (opts['systemPrompt'] ?? opts['system'])?.toString().trim() ?? '';
+        final maxTurns = ((opts['maxTurns'] as num?)?.toInt() ?? 6).clamp(1, 16);
+        final onStep = opts['onStep'] is ScriptingCallable
+            ? opts['onStep'] as ScriptingCallable
+            : null;
+        final onToken = opts['onToken'] is ScriptingCallable
+            ? opts['onToken'] as ScriptingCallable
+            : null;
+        final presetId = opts['presetId']?.toString();
+        final providerId = opts['provider']?.toString();
+        final modelId = opts['model']?.toString();
+
+        // Parse tool definitions (supports Array<{name, description, parameters, execute|handler}>
+        // or Record<name, Function | {description, parameters, execute|handler}>)
+        final toolSpecs = <Map<String, Object?>>[];
+        final toolHandlers = <String, ScriptingCallable>{};
+        final rawTools = opts['tools'];
+        if (rawTools is List) {
+          for (final item in rawTools) {
+            if (item is! Map) continue;
+            final name = item['name']?.toString().trim() ?? '';
+            final fn = item['execute'] ?? item['handler'] ?? item['run'];
+            if (name.isEmpty || fn is! ScriptingCallable) continue;
+            toolHandlers[name] = fn;
+            toolSpecs.add(<String, Object?>{
+              'name': name,
+              'description': item['description']?.toString() ?? '',
+              if (item['parameters'] != null) 'parameters': _cloneJsonSafe(item['parameters']),
+            });
+          }
+        } else if (rawTools is Map) {
+          rawTools.forEach((k, v) {
+            final name = k?.toString().trim() ?? '';
+            if (name.isEmpty) return;
+            if (v is ScriptingCallable) {
+              toolHandlers[name] = v;
+              toolSpecs.add(<String, Object?>{'name': name, 'description': ''});
+            } else if (v is Map) {
+              final fn = v['execute'] ?? v['handler'] ?? v['run'];
+              if (fn is ScriptingCallable) {
+                toolHandlers[name] = fn;
+                toolSpecs.add(<String, Object?>{
+                  'name': name,
+                  'description': v['description']?.toString() ?? '',
+                  if (v['parameters'] != null) 'parameters': _cloneJsonSafe(v['parameters']),
+                });
+              }
+            }
+          });
+        }
+
+        final toolGuide = toolSpecs.isEmpty
+            ? ''
+            : '\n可用工具清单（JSON）：\n${jsonEncode(toolSpecs)}\n'
+                '若需调用工具，请仅返回 JSON：{"tool_call":{"name":"工具名","arguments":{...}}}；'
+                '若任务已完成，请直接输出最终答复或 {"final":"最终答复"}。';
+        final composedSystem = '$userSystem$toolGuide'.trim();
+
+        final transcript = StringBuffer()..writeln('用户目标：$prompt');
+        final steps = <Map<String, Object?>>[];
+        var toolCallCount = 0;
+        var lastReply = '';
+
+        Future<void> emitStep(Map<String, Object?> step) async {
+          steps.add(step);
+          if (onStep != null && !_disposed && !engine.disposed) {
+            try {
+              await engine.invokeCallback(onStep, [step]);
+            } catch (_) {}
+          }
+        }
+
+        for (var turn = 1; turn <= maxTurns; turn++) {
+          if (_disposed || engine.disposed) {
+            return <String, Object?>{
+              'ok': false,
+              'output': lastReply,
+              'turns': turn - 1,
+              'steps': steps,
+              'toolCalls': toolCallCount,
+              'error': '小程序已关闭，Agent 执行已中止',
+            };
+          }
+          final reply = await _runEphemeralAiQuery(
+            transcript.toString(),
+            system: composedSystem.isEmpty ? null : composedSystem,
+            presetId: presetId,
+            providerId: providerId,
+            modelId: modelId,
+            onChunk: onToken == null
+                ? null
+                : (delta, full) {
+                    try {
+                      onToken.callSync([delta, full]);
+                    } catch (_) {}
+                  },
+          );
+          lastReply = reply;
+
+          final call = toolHandlers.isNotEmpty ? _extractAgentToolCall(reply) : null;
+          if (call != null) {
+            final handler = toolHandlers[call.name];
+            if (handler != null) {
+              toolCallCount++;
+              Object? toolResult;
+              String? toolError;
+              try {
+                toolResult = await engine.invokeCallback(handler, [call.arguments]);
+              } catch (e) {
+                toolError = e.toString();
+              }
+              final safeResult = toolError != null
+                  ? <String, Object?>{'ok': false, 'error': toolError}
+                  : _cloneJsonSafe(toolResult);
+              await emitStep(<String, Object?>{
+                'turn': turn,
+                'type': 'tool_call',
+                'tool': call.name,
+                'args': call.arguments,
+                'result': safeResult,
+                if (toolError != null) 'error': toolError,
+              });
+              transcript
+                ..writeln('\n[Turn $turn ToolCall] ${call.name}(${jsonEncode(call.arguments)})')
+                ..writeln('[Turn $turn ToolResult] ${jsonEncode(safeResult)}')
+                ..writeln('请基于以上工具结果继续推理，必要时再次调用工具或直接给出最终答复。');
+              continue;
+            }
+            // Unknown tool name: feed back error observation so the model can recover.
+            await emitStep(<String, Object?>{
+              'turn': turn,
+              'type': 'tool_error',
+              'tool': call.name,
+              'error': '未注册工具：${call.name}',
+            });
+            transcript.writeln(
+              '\n[Turn $turn ToolError] 工具 "${call.name}" 不存在，可用工具：${toolHandlers.keys.join(", ")}。',
+            );
+            continue;
+          }
+
+          final finalText = _extractAgentFinalText(reply) ?? reply;
+          await emitStep(<String, Object?>{
+            'turn': turn,
+            'type': 'final',
+            'content': finalText,
+          });
+          return <String, Object?>{
+            'ok': true,
+            'output': finalText,
+            'turns': turn,
+            'steps': steps,
+            'toolCalls': toolCallCount,
+            'maxTurnsReached': false,
+          };
+        }
+
+        return <String, Object?>{
+          'ok': true,
+          'output': lastReply,
+          'turns': maxTurns,
+          'steps': steps,
+          'toolCalls': toolCallCount,
+          'maxTurnsReached': true,
+        };
+      }),
+    };
+  }
+
+  Map<String, Object?> _buildGrassBagMcpApi() {
+    return <String, Object?>{
+      'listTools': ScriptingHostFunction.async((_) async {
+        await _requirePermission(
+          GbMiniAppPermission.mcp,
+          reason: '枚举宿主机已配置的 MCP 工具服务',
+        );
+        final override = mcpListToolsOverrideForTest;
+        if (override != null) {
+          return override();
+        }
+        final st = readAppState?.call();
+        final connected = st?.connectionPhase == ConnectionPhase.connected;
+        if (st == null || !connected) {
+          return const <String, Object?>{
+            'ok': false,
+            'available': false,
+            'servers': <Object?>[],
+            'tools': <Object?>[],
+            'message': '当前未连接到宿主机，无法枚举 MCP 工具',
+          };
+        }
+        final servers = <Map<String, Object?>>[
+          for (final s in st.mcpServers)
+            <String, Object?>{
+              'name': s.name,
+              'status': s.status,
+              'transport': s.transport,
+              'endpoint': s.endpoint,
+              'toolsCount': s.toolsCount,
+              if (s.lastLatencyMs != null) 'lastLatencyMs': s.lastLatencyMs,
+              if (s.error != null) 'error': s.error,
+            },
+        ];
+        final tools = <Map<String, Object?>>[
+          for (final s in st.mcpServers)
+            if (s.status == 'connected')
+              <String, Object?>{
+                'server': s.name,
+                'transport': s.transport,
+                'toolsCount': s.toolsCount,
+                'status': s.status,
+              },
+        ];
+        return <String, Object?>{
+          'ok': true,
+          'available': true,
+          'servers': servers,
+          'tools': tools,
+        };
+      }),
+      'call': ScriptingHostFunction.async((args) async {
+        final server = args.isNotEmpty ? args[0]?.toString().trim() ?? '' : '';
+        final tool = args.length > 1 ? args[1]?.toString().trim() ?? '' : '';
+        final toolArgs = args.length > 2 && args[2] is Map
+            ? Map<String, Object?>.from(args[2] as Map)
+            : const <String, Object?>{};
+        await _requirePermission(
+          GbMiniAppPermission.mcp,
+          reason: '调用宿主 MCP 工具：$server.$tool',
+        );
+        if (server.isEmpty || tool.isEmpty) {
+          return const <String, Object?>{
+            'ok': false,
+            'error': '调用 MCP 工具需要提供非空的 server 与 tool 名称',
+          };
+        }
+        final override = mcpCallToolOverrideForTest;
+        if (override != null) {
+          return override(server, tool, toolArgs);
+        }
+        final ctrl = readAppController?.call();
+        final st = readAppState?.call();
+        if (ctrl == null || st?.connectionPhase != ConnectionPhase.connected) {
+          return <String, Object?>{
+            'ok': false,
+            'available': false,
+            'server': server,
+            'tool': tool,
+            'error': '当前未连接支持 MCP 工具调用的宿主机',
+          };
+        }
+        final raw = await ctrl.invokeSduiAction(
+          'miniapp:${package.id}',
+          'mcp.call',
+          <String, dynamic>{
+            'server': server,
+            'tool': tool,
+            'arguments': toolArgs,
+          },
+        );
+        if (raw == null) {
+          return <String, Object?>{
+            'ok': false,
+            'available': false,
+            'server': server,
+            'tool': tool,
+            'error': '宿主机未返回 MCP 工具调用结果',
+          };
+        }
+        try {
+          final decoded = jsonDecode(raw);
+          if (decoded is Map) {
+            return decoded.map((k, v) => MapEntry(k.toString(), v));
+          }
+        } catch (_) {}
+        return <String, Object?>{
+          'ok': true,
+          'server': server,
+          'tool': tool,
+          'result': raw,
+        };
+      }),
+    };
+  }
+
+  Map<String, Object?> _buildGrassBagPhoneControlApi() {
+    Future<Map<String, Object?>> runPhoneAction(
+      String action,
+      Map<String, Object?> payload, {
+      required String reason,
+      Future<Map<String, Object?>> Function()? nativeFallback,
+    }) async {
+      await _requirePermission(GbMiniAppPermission.phoneControl, reason: reason);
+      final override = phoneControlOverrideForTest;
+      if (override != null) {
+        return override(action, payload);
+      }
+      if (nativeFallback != null) {
+        return nativeFallback();
+      }
+      return <String, Object?>{
+        'ok': false,
+        'available': false,
+        'action': action,
+        'error': '当前设备未启用手机自动化控制通道',
+      };
+    }
+
+    Future<Map<String, Object?>> snapshotTreeImpl() {
+      return runPhoneAction(
+        'snapshotUiTree',
+        const <String, Object?>{},
+        reason: '抓取当前屏幕 UI 节点树',
+        nativeFallback: () async {
+          if (!GrassBagNativeBridge.instance.isAndroidNative) {
+            return const <String, Object?>{
+              'ok': false,
+              'available': false,
+              'xml': '',
+              'nodes': <Object?>[],
+              'error': '当前平台不支持原生 UI 树抓取（需 Android 无障碍/ADB 特权通道）',
+            };
+          }
+          final res = await GrassBagNativeBridge.instance.execAdbPrivilegedShell(
+            'uiautomator dump /dev/tty',
+          );
+          final xml = res['stdout']?.toString() ?? res['output']?.toString() ?? '';
+          return <String, Object?>{
+            'ok': res['ok'] == true,
+            'available': res['ok'] == true,
+            'xml': xml,
+            if (res['error'] != null) 'error': res['error']?.toString(),
+          };
+        },
+      );
+    }
+
+    return <String, Object?>{
+      'snapshotUiTree': ScriptingHostFunction.async((_) => snapshotTreeImpl()),
+      'tap': ScriptingHostFunction.async((args) async {
+        final target = args.isNotEmpty ? args[0] : null;
+        int? x;
+        int? y;
+        String? selector;
+        if (target is Map) {
+          if (target['x'] is num) x = (target['x'] as num).round();
+          if (target['y'] is num) y = (target['y'] as num).round();
+          selector = (target['text'] ?? target['selector'] ?? target['id'])?.toString().trim();
+        } else if (target is String) {
+          selector = target.trim();
+        } else if (args.length >= 2 && args[0] is num && args[1] is num) {
+          x = (args[0] as num).round();
+          y = (args[1] as num).round();
+        }
+        return runPhoneAction(
+          'tap',
+          <String, Object?>{
+            if (x != null) 'x': x,
+            if (y != null) 'y': y,
+            if (selector != null && selector.isNotEmpty) 'selector': selector,
+          },
+          reason: x != null && y != null
+              ? '模拟点击屏幕坐标 ($x, $y)'
+              : '模拟点击界面元素：${selector ?? "unknown"}',
+          nativeFallback: () async {
+            if (x == null || y == null) {
+              return const <String, Object?>{
+                'ok': false,
+                'action': 'tap',
+                'error': '需要提供有效坐标 { x, y } 或已连接的 UI 选择器通道',
+              };
+            }
+            if (!GrassBagNativeBridge.instance.isAndroidNative) {
+              return const <String, Object?>{
+                'ok': false,
+                'available': false,
+                'action': 'tap',
+                'error': '当前平台不支持原生屏幕点击自动化',
+              };
+            }
+            final res = await GrassBagNativeBridge.instance.execAdbPrivilegedShell(
+              'input tap $x $y',
+            );
+            return <String, Object?>{
+              'ok': res['ok'] == true,
+              'action': 'tap',
+              'x': x,
+              'y': y,
+              if (res['error'] != null) 'error': res['error']?.toString(),
+            };
+          },
+        );
+      }),
+      'typeText': ScriptingHostFunction.async((args) async {
+        final text = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+        return runPhoneAction(
+          'typeText',
+          <String, Object?>{'text': text},
+          reason: '向当前焦点输入框键入文本',
+          nativeFallback: () async {
+            if (text.isEmpty) {
+              return const <String, Object?>{'ok': false, 'action': 'typeText', 'error': '输入文本为空'};
+            }
+            if (!GrassBagNativeBridge.instance.isAndroidNative) {
+              return const <String, Object?>{
+                'ok': false,
+                'available': false,
+                'action': 'typeText',
+                'error': '当前平台不支持原生文本输入自动化',
+              };
+            }
+            final sanitized = text
+                .replaceAll(RegExp(r'[\r\n]'), ' ')
+                .replaceAll("'", "'\\''")
+                .replaceAll(' ', '%s');
+            final res = await GrassBagNativeBridge.instance.execAdbPrivilegedShell(
+              "input text '$sanitized'",
+            );
+            return <String, Object?>{
+              'ok': res['ok'] == true,
+              'action': 'typeText',
+              'length': text.length,
+              if (res['error'] != null) 'error': res['error']?.toString(),
+            };
+          },
+        );
+      }),
+      'swipe': ScriptingHostFunction.async((args) async {
+        final from = args.isNotEmpty && args[0] is Map ? args[0] as Map : const <Object?, Object?>{};
+        final to = args.length > 1 && args[1] is Map ? args[1] as Map : const <Object?, Object?>{};
+        final opts = args.length > 2 && args[2] is Map ? args[2] as Map : const <Object?, Object?>{};
+        final x1 = (from['x'] as num?)?.round();
+        final y1 = (from['y'] as num?)?.round();
+        final x2 = (to['x'] as num?)?.round();
+        final y2 = (to['y'] as num?)?.round();
+        final durationMs = ((opts['durationMs'] as num?)?.toInt() ?? 300).clamp(50, 5000);
+        return runPhoneAction(
+          'swipe',
+          <String, Object?>{
+            'from': <String, Object?>{'x': x1, 'y': y1},
+            'to': <String, Object?>{'x': x2, 'y': y2},
+            'durationMs': durationMs,
+          },
+          reason: '模拟滑动屏幕手势',
+          nativeFallback: () async {
+            if (x1 == null || y1 == null || x2 == null || y2 == null) {
+              return const <String, Object?>{
+                'ok': false,
+                'action': 'swipe',
+                'error': 'swipe 需要提供 from({x,y}) 与 to({x,y}) 坐标',
+              };
+            }
+            if (!GrassBagNativeBridge.instance.isAndroidNative) {
+              return const <String, Object?>{
+                'ok': false,
+                'available': false,
+                'action': 'swipe',
+                'error': '当前平台不支持原生滑动手势自动化',
+              };
+            }
+            final res = await GrassBagNativeBridge.instance.execAdbPrivilegedShell(
+              'input swipe $x1 $y1 $x2 $y2 $durationMs',
+            );
+            return <String, Object?>{
+              'ok': res['ok'] == true,
+              'action': 'swipe',
+              'durationMs': durationMs,
+              if (res['error'] != null) 'error': res['error']?.toString(),
+            };
+          },
+        );
+      }),
+      'screenshot': ScriptingHostFunction.async((_) async {
+        return runPhoneAction(
+          'screenshot',
+          const <String, Object?>{},
+          reason: '截取当前设备屏幕图像',
+          nativeFallback: () async {
+            if (!GrassBagNativeBridge.instance.isAndroidNative) {
+              return const <String, Object?>{
+                'ok': false,
+                'available': false,
+                'mimeType': 'image/png',
+                'error': '当前平台不支持原生截屏自动化',
+              };
+            }
+            final res = await GrassBagNativeBridge.instance.execAdbPrivilegedShell(
+              'screencap -p | base64 -w 0',
+            );
+            final b64 = (res['stdout']?.toString() ?? res['output']?.toString() ?? '').trim();
+            return <String, Object?>{
+              'ok': res['ok'] == true && b64.isNotEmpty,
+              'available': res['ok'] == true,
+              'mimeType': 'image/png',
+              'base64': b64,
+              if (res['error'] != null) 'error': res['error']?.toString(),
+            };
+          },
+        );
+      }),
+      'waitFor': ScriptingHostFunction.async((args) async {
+        final selector = args.isNotEmpty ? args[0]?.toString().trim() ?? '' : '';
+        final timeoutMs = ((args.length > 1 && args[1] is num
+                    ? (args[1] as num).toInt()
+                    : 5000))
+            .clamp(50, 30000);
+        await _requirePermission(
+          GbMiniAppPermission.phoneControl,
+          reason: '等待屏幕出现目标元素：$selector',
+        );
+        if (selector.isEmpty) {
+          return const <String, Object?>{
+            'ok': false,
+            'matched': false,
+            'error': 'selector 不能为空',
+          };
+        }
+        final sw = Stopwatch()..start();
+        while (sw.elapsedMilliseconds <= timeoutMs) {
+          final snap = await snapshotTreeImpl();
+          final xml = snap['xml']?.toString() ?? '';
+          final nodes = snap['nodes'];
+          if (xml.contains(selector)) {
+            return <String, Object?>{
+              'ok': true,
+              'matched': true,
+              'selector': selector,
+              'elapsedMs': sw.elapsedMilliseconds,
+            };
+          }
+          if (nodes is List) {
+            for (final n in nodes) {
+              if (n is Map) {
+                final text = '${n['text'] ?? ''} ${n['id'] ?? ''} ${n['contentDesc'] ?? ''}';
+                if (text.contains(selector)) {
+                  return <String, Object?>{
+                    'ok': true,
+                    'matched': true,
+                    'selector': selector,
+                    'node': n,
+                    'elapsedMs': sw.elapsedMilliseconds,
+                  };
+                }
+              }
+            }
+          }
+          if (snap['available'] == false && snap['ok'] != true) {
+            return <String, Object?>{
+              'ok': false,
+              'matched': false,
+              'selector': selector,
+              'elapsedMs': sw.elapsedMilliseconds,
+              'error': snap['error']?.toString() ?? 'UI 树抓取不可用',
+            };
+          }
+          if (sw.elapsedMilliseconds >= timeoutMs) break;
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+        return <String, Object?>{
+          'ok': false,
+          'matched': false,
+          'selector': selector,
+          'elapsedMs': sw.elapsedMilliseconds,
+          'error': '等待元素超时 (${timeoutMs}ms)：$selector',
+        };
+      }),
+    };
+  }
+
+  Future<void> _ensureMeshKvHydrated() async {
+    if (_meshHydrated || !persistKv || validationOnly || homeShortcut || package.requiresSkillConsent) {
+      _meshHydrated = true;
+      return;
+    }
+    _meshHydrated = true;
+    try {
+      final loaded = await GrassBagStorage.instance.loadMiniAppKv('__gb_mesh_kv__');
+      for (final entry in loaded.entries) {
+        if (entry.value is Map) {
+          _meshKvStore[entry.key] = Map<String, Object?>.from(entry.value as Map);
+        }
+      }
+    } catch (_) {}
+  }
+
+  void _persistMeshKv() {
+    if (!persistKv || validationOnly || homeShortcut || package.requiresSkillConsent || _disposed) {
+      return;
+    }
+    unawaited(
+      GrassBagStorage.instance.saveMiniAppKv(
+        '__gb_mesh_kv__',
+        Map<String, dynamic>.from(_meshKvStore),
+      ),
+    );
+  }
+
+  Map<String, Object?> _buildGrassBagMeshApi() {
+    final kvApi = <String, Object?>{
+      'get': ScriptingHostFunction.async((args) async {
+        await _requirePermission(GbMiniAppPermission.mesh, reason: '读取跨设备 Mesh 键值状态');
+        final key = args.isNotEmpty ? args[0]?.toString().trim() ?? '' : '';
+        if (key.isEmpty) return null;
+        await _ensureMeshKvHydrated();
+        final transport = meshTransportOverrideForTest;
+        if (transport != null) {
+          final remote = await transport('kv.get', <String, Object?>{'key': key});
+          if (remote['ok'] == true && remote.containsKey('value')) {
+            return remote['value'];
+          }
+        }
+        final entry = _meshKvStore[key];
+        return entry != null ? _cloneJsonSafe(entry['value']) : null;
+      }),
+      'set': ScriptingHostFunction.async((args) async {
+        await _requirePermission(GbMiniAppPermission.mesh, reason: '写入并同步跨设备 Mesh 键值状态');
+        final key = args.isNotEmpty ? args[0]?.toString().trim() ?? '' : '';
+        if (key.isEmpty) {
+          return const <String, Object?>{'ok': false, 'error': 'Mesh KV key 不能为空'};
+        }
+        await _ensureMeshKvHydrated();
+        final safeVal = args.length > 1 ? _cloneJsonSafe(args[1]) : null;
+        final updatedAt = DateTime.now().millisecondsSinceEpoch;
+        final record = <String, Object?>{
+          'key': key,
+          'value': safeVal,
+          'updatedAt': updatedAt,
+          'sourceAppId': package.id,
+        };
+        _meshKvStore[key] = record;
+        _persistMeshKv();
+        var synced = false;
+        final transport = meshTransportOverrideForTest;
+        if (transport != null) {
+          final res = await transport('kv.set', record);
+          synced = res['ok'] == true;
+        } else {
+          final ctrl = readAppController?.call();
+          if (ctrl != null && readAppState?.call()?.connectionPhase == ConnectionPhase.connected) {
+            final res = await ctrl.invokeSduiAction(
+              'miniapp:${package.id}',
+              'mesh.kv.set',
+              Map<String, dynamic>.from(record),
+            );
+            synced = res != null;
+          }
+        }
+        return <String, Object?>{
+          'ok': true,
+          'key': key,
+          'updatedAt': updatedAt,
+          'synced': synced,
+        };
+      }),
+      'delete': ScriptingHostFunction.async((args) async {
+        await _requirePermission(GbMiniAppPermission.mesh, reason: '删除跨设备 Mesh 键值状态');
+        final key = args.isNotEmpty ? args[0]?.toString().trim() ?? '' : '';
+        if (key.isEmpty) return const <String, Object?>{'ok': false, 'deleted': false};
+        await _ensureMeshKvHydrated();
+        final existed = _meshKvStore.remove(key) != null;
+        _persistMeshKv();
+        final transport = meshTransportOverrideForTest;
+        if (transport != null) {
+          await transport('kv.delete', <String, Object?>{'key': key});
+        }
+        return <String, Object?>{'ok': true, 'key': key, 'deleted': existed};
+      }),
+      'list': ScriptingHostFunction.async((args) async {
+        await _requirePermission(GbMiniAppPermission.mesh, reason: '枚举跨设备 Mesh 键值列表');
+        final prefix = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+        await _ensureMeshKvHydrated();
+        final keys = _meshKvStore.keys
+            .where((k) => !k.startsWith('__handoff__:') && (prefix.isEmpty || k.startsWith(prefix)))
+            .toList()
+          ..sort();
+        return <Object?>[
+          for (final k in keys)
+            <String, Object?>{
+              'key': k,
+              'value': _cloneJsonSafe(_meshKvStore[k]?['value']),
+              'updatedAt': _meshKvStore[k]?['updatedAt'],
+            },
+        ];
+      }),
+    };
+
+    return <String, Object?>{
+      'kv': kvApi,
+      'handoff': ScriptingHostFunction.async((args) async {
+        final miniAppId = args.isNotEmpty ? args[0]?.toString().trim() ?? '' : '';
+        final state = args.length > 1 ? _cloneJsonSafe(args[1]) : const <String, Object?>{};
+        final opts = args.length > 2 && args[2] is Map
+            ? Map<String, Object?>.from(args[2] as Map)
+            : const <String, Object?>{};
+        await _requirePermission(
+          GbMiniAppPermission.mesh,
+          reason: '向其他设备发起小程序接力：$miniAppId',
+        );
+        if (miniAppId.isEmpty) {
+          return const <String, Object?>{'ok': false, 'error': 'handoff 需要提供目标 miniAppId'};
+        }
+        await _ensureMeshKvHydrated();
+        final createdAt = DateTime.now().millisecondsSinceEpoch;
+        final handoffId = MiniAppCrypto.randomUuidV4();
+        final envelope = <String, Object?>{
+          'handoffId': handoffId,
+          'miniAppId': miniAppId,
+          'fromAppId': package.id,
+          if (opts['targetDevice'] != null) 'targetDevice': opts['targetDevice']?.toString(),
+          'state': state,
+          'createdAt': createdAt,
+        };
+        _meshKvStore['__handoff__:$miniAppId'] = <String, Object?>{
+          'key': '__handoff__:$miniAppId',
+          'value': envelope,
+          'updatedAt': createdAt,
+          'sourceAppId': package.id,
+        };
+        _persistMeshKv();
+        var dispatched = false;
+        final transport = meshTransportOverrideForTest;
+        if (transport != null) {
+          final res = await transport('handoff', envelope);
+          dispatched = res['ok'] == true;
+        } else {
+          final ctrl = readAppController?.call();
+          if (ctrl != null && readAppState?.call()?.connectionPhase == ConnectionPhase.connected) {
+            final res = await ctrl.invokeSduiAction(
+              'miniapp:${package.id}',
+              'mesh.handoff',
+              Map<String, dynamic>.from(envelope),
+            );
+            dispatched = res != null;
+          }
+        }
+        return <String, Object?>{
+          'ok': true,
+          ...envelope,
+          'dispatched': dispatched,
+        };
+      }),
+      'getHandoff': ScriptingHostFunction.async((args) async {
+        await _requirePermission(GbMiniAppPermission.mesh, reason: '读取跨设备接力状态');
+        final miniAppId = args.isNotEmpty && args[0]?.toString().trim().isNotEmpty == true
+            ? args[0]!.toString().trim()
+            : package.id;
+        await _ensureMeshKvHydrated();
+        final record = _meshKvStore['__handoff__:$miniAppId'];
+        if (record == null) return null;
+        return _cloneJsonSafe(record['value']);
+      }),
     };
   }
 
@@ -6431,25 +8338,252 @@ class MiniAppHostBridge {
         }),
       };
 
-  Map<String, Object?> _buildLocalAuthApi() => <String, Object?>{
-        'isAvailable': true,
-        'isBiometricsAvailable': !kIsWeb && (defaultTargetPlatform == TargetPlatform.iOS || defaultTargetPlatform == TargetPlatform.macOS),
-        'biometryType': !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS
-            ? 'faceID'
-            : (!kIsWeb && defaultTargetPlatform == TargetPlatform.macOS ? 'touchID' : 'none'),
-        'authenticate': ScriptingHostFunction.async((args) async {
-          final reason = args.isNotEmpty ? args[0]?.toString() ?? '验证您的身份以继续' : '验证您的身份以继续';
-          final ctx = _ctx;
-          if (ctx == null) return true;
-          return showGrassBagConfirmDialog(
+  Map<String, Object?> _buildLocalAuthApi() {
+    var available = true;
+    var biometricsAvailable = !kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.iOS ||
+            defaultTargetPlatform == TargetPlatform.macOS ||
+            defaultTargetPlatform == TargetPlatform.android);
+    var biometryType = !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS
+        ? 'faceID'
+        : (!kIsWeb && defaultTargetPlatform == TargetPlatform.macOS ? 'touchID' : 'none');
+
+    late final Map<String, Object?> api;
+
+    Future<Map<String, Object?>> authenticateDetailed(List<Object?> args) async {
+      await _requirePermission(
+        GbMiniAppPermission.biometrics,
+        reason: '调用系统生物识别或锁屏密码验证身份',
+      );
+      String reason = '验证您的身份以继续';
+      bool allowDeviceCredential = true;
+      String? cancelTitle;
+      String? fallbackTitle;
+      if (args.isNotEmpty && args[0] is Map) {
+        final opts = args[0] as Map;
+        if (opts['reason'] != null && opts['reason'].toString().trim().isNotEmpty) {
+          reason = opts['reason'].toString().trim();
+        }
+        if (opts['allowDeviceCredential'] is bool) {
+          allowDeviceCredential = opts['allowDeviceCredential'] as bool;
+        }
+        cancelTitle = opts['cancelTitle']?.toString();
+        fallbackTitle = opts['fallbackTitle']?.toString();
+      } else {
+        if (args.isNotEmpty && args[0] != null && args[0].toString().trim().isNotEmpty) {
+          reason = args[0].toString().trim();
+        }
+        if (args.length > 1 && args[1] is Map) {
+          final opts = args[1] as Map;
+          if (opts['allowDeviceCredential'] is bool) {
+            allowDeviceCredential = opts['allowDeviceCredential'] as bool;
+          }
+          cancelTitle = opts['cancelTitle']?.toString();
+          fallbackTitle = opts['fallbackTitle']?.toString();
+        }
+      }
+
+      final res = await GrassBagNativeBridge.instance.localAuthAuthenticate(
+        reason: reason,
+        allowDeviceCredential: allowDeviceCredential,
+        cancelTitle: cancelTitle,
+        fallbackTitle: fallbackTitle,
+      );
+      if (res['biometryType'] is String) {
+        biometryType = res['biometryType'] as String;
+        api['biometryType'] = biometryType;
+      }
+      if (res['unsupported'] == true || res['bridgeUnavailable'] == true) {
+        final ctx = _ctx;
+        if (ctx != null && ctx.mounted) {
+          final confirmed = await showGrassBagConfirmDialog(
             ctx,
             title: '安全身份验证',
             message: reason,
             confirmLabel: '验证通过',
             cancelLabel: '取消',
           );
-        }),
+          return <String, Object?>{
+            'ok': confirmed,
+            'biometryType': 'fallback_dialog',
+            'fallback': true,
+            if (!confirmed) 'error': '用户取消验证',
+          };
+        }
+        return <String, Object?>{
+          'ok': false,
+          'biometryType': 'none',
+          if (res['unsupported'] == true) 'unsupported': true,
+          if (res['bridgeUnavailable'] == true) 'bridgeUnavailable': true,
+          'error': res['error']?.toString() ?? '当前设备不支持本地身份验证',
+        };
+      }
+      return <String, Object?>{
+        'ok': res['ok'] == true,
+        'biometryType': res['biometryType']?.toString() ?? biometryType,
+        if (res['error'] != null) 'error': res['error']?.toString(),
       };
+    }
+
+    api = <String, Object?>{
+      'isAvailable': available,
+      'isBiometricsAvailable': biometricsAvailable,
+      'biometryType': biometryType,
+      '__gb_getters__': <String, ScriptingCallable>{
+        'isAvailable': ScriptingHostFunction.sync((_) => available),
+        'isBiometricsAvailable': ScriptingHostFunction.sync((_) => biometricsAvailable),
+        'biometryType': ScriptingHostFunction.sync((_) => biometryType),
+      },
+      'canEvaluate': ScriptingHostFunction.async((args) async {
+        final opts = args.isNotEmpty && args[0] is Map
+            ? args[0] as Map
+            : const <Object?, Object?>{};
+        final allowDeviceCredential = opts['allowDeviceCredential'] != false;
+        final res = await GrassBagNativeBridge.instance.localAuthCanEvaluate(
+          allowDeviceCredential: allowDeviceCredential,
+        );
+        if (res['ok'] == true) {
+          available = res['canEvaluate'] == true;
+          biometryType = res['biometryType']?.toString() ?? 'none';
+          biometricsAvailable = available && biometryType != 'none';
+          api['isAvailable'] = available;
+          api['isBiometricsAvailable'] = biometricsAvailable;
+          api['biometryType'] = biometryType;
+        }
+        return <String, Object?>{
+          'ok': res['ok'] == true,
+          'canEvaluate': res['canEvaluate'] == true,
+          'biometryType': res['biometryType']?.toString() ?? biometryType,
+          if (res['unsupported'] == true) 'unsupported': true,
+          if (res['bridgeUnavailable'] == true) 'bridgeUnavailable': true,
+          if (res['error'] != null) 'error': res['error']?.toString(),
+        };
+      }),
+      'authenticate': ScriptingHostFunction.async((args) async {
+        final detailed = await authenticateDetailed(args);
+        final wantsDetailed = (args.isNotEmpty && args[0] is Map && (args[0] as Map)['detailed'] == true) ||
+            (args.length > 1 && args[1] is Map && (args[1] as Map)['detailed'] == true);
+        return wantsDetailed ? detailed : detailed['ok'] == true;
+      }),
+      'authenticateWithResult': ScriptingHostFunction.async(authenticateDetailed),
+    };
+    return api;
+  }
+
+  Map<String, Object?> _buildVisionApi() {
+    return <String, Object?>{
+      'recognizeText': ScriptingHostFunction.async((args) async {
+        await _requirePermission(GbMiniAppPermission.media, reason: '执行原生 Vision OCR 文字识别');
+        Uint8List? bytes;
+        String? base64Str;
+        String? path;
+        bool accurate = true;
+        bool usesLanguageCorrection = true;
+        List<String>? languages;
+
+        void parseOptions(Map opts) {
+          if (opts['accurate'] is bool) accurate = opts['accurate'] as bool;
+          if (opts['usesLanguageCorrection'] is bool) {
+            usesLanguageCorrection = opts['usesLanguageCorrection'] as bool;
+          }
+          if (opts['languages'] is List) {
+            languages = (opts['languages'] as List)
+                .map((e) => e?.toString().trim() ?? '')
+                .where((s) => s.isNotEmpty)
+                .toList();
+          }
+        }
+
+        if (args.isNotEmpty) {
+          final first = args[0];
+          if (first is Uint8List) {
+            bytes = first;
+          } else if (first is Map) {
+            if (first['__gb_data__'] is Uint8List ||
+                first['__gb_uint8__'] is List<int> ||
+                first['__gb_blob__'] is List<int> ||
+                first['__gb_uiimage__'] == true) {
+              final coerced = _coerceBytes(first);
+              if (coerced.isNotEmpty) bytes = coerced;
+            } else {
+              parseOptions(first);
+              final rawBytes = first['bytes'] ?? first['image'] ?? first['data'];
+              if (rawBytes is Uint8List) {
+                bytes = rawBytes;
+              } else if (rawBytes is Map) {
+                final coerced = _coerceBytes(rawBytes);
+                if (coerced.isNotEmpty) bytes = coerced;
+              }
+              if (first['base64'] is String) base64Str = first['base64'] as String;
+              if (first['path'] is String) path = first['path'] as String;
+            }
+          } else if (first is String) {
+            final trimmed = first.trim();
+            if (trimmed.startsWith('data:image/') ||
+                (!trimmed.contains('/') && !trimmed.contains('\\') && trimmed.length >= 24)) {
+              base64Str = trimmed;
+            } else if (trimmed.isNotEmpty) {
+              path = trimmed;
+            }
+          }
+        }
+        if (args.length > 1 && args[1] is Map) {
+          parseOptions(args[1] as Map);
+        }
+
+        // Resolve sandbox-relative file path cleanly before passing to native bridge.
+        if (bytes == null && (base64Str == null || base64Str.isEmpty) && path != null && path.isNotEmpty) {
+          try {
+            if (sandbox.existsSync(path)) {
+              final sandboxBytes = sandbox.readAsBytesSync(path);
+              if (sandboxBytes.isNotEmpty) {
+                bytes = sandboxBytes;
+                path = null;
+              }
+            }
+          } catch (_) {}
+        }
+
+        final res = await GrassBagNativeBridge.instance.visionRecognizeText(
+          bytes: bytes,
+          base64: base64Str,
+          path: path,
+          accurate: accurate,
+          usesLanguageCorrection: usesLanguageCorrection,
+          languages: languages,
+        );
+        final blocks = res['blocks'] is List ? res['blocks'] as List : const <Object?>[];
+        final text = res['text']?.toString() ?? '';
+        final lines = blocks
+            .whereType<Map>()
+            .map((b) => b['text']?.toString() ?? '')
+            .where((s) => s.isNotEmpty)
+            .toList(growable: false);
+        return <String, Object?>{
+          'ok': res['ok'] == true,
+          'text': text,
+          'blocks': blocks,
+          'lines': lines.isNotEmpty
+              ? lines
+              : (text.isNotEmpty ? text.split('\n') : const <String>[]),
+          if (res.containsKey('supported')) 'supported': res['supported'] == true,
+          if (res['unsupported'] == true) 'unsupported': true,
+          if (res['bridgeUnavailable'] == true) 'bridgeUnavailable': true,
+          if (res['reason'] != null) 'reason': res['reason']?.toString(),
+          if (res['error'] != null) 'error': res['error']?.toString(),
+        };
+      }),
+      'detectBarcodes': ScriptingHostFunction.async((args) async {
+        await _requirePermission(GbMiniAppPermission.media, reason: '识别图片中的二维码/条码');
+        if (args.isEmpty) return const <String>[];
+        final bytes = _coerceBytes(args[0]);
+        if (bytes.isEmpty) return const <String>[];
+        final decoded = await GrassBagNativeBridge.instance.decodeQrImageBytes(bytes);
+        if (decoded == null || decoded.isEmpty) return const <String>[];
+        return <String>[decoded];
+      }),
+    };
+  }
 
   Map<String, Object?> _buildIntentApi() => <String, Object?>{
         'isCalledFromShareSheet': false,
@@ -7626,10 +9760,7 @@ class MiniAppHostBridge {
           return s.split(RegExp(r'\s+')).where((e) => e.isNotEmpty).toList();
         }),
       },
-      'Vision': <String, Object?>{
-        'recognizeText': ScriptingHostFunction.async((_) async => const <String>[]),
-        'detectBarcodes': ScriptingHostFunction.async((_) async => const <String>[]),
-      },
+      'Vision': _buildVisionApi(),
       'PDFDocument': pdfDocumentApi,
       'SystemMusicPlayer': <String, Object?>{
         'playbackState': 'stopped',

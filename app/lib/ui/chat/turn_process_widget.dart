@@ -9265,6 +9265,112 @@ class _CachedMdBlock {
   }
 }
 
+enum _MdImageKind { http, data, workspace }
+
+final RegExp _kWorkspaceImageExtRe = RegExp(
+  r'\.(?:png|jpe?g|webp|gif|bmp)$',
+  caseSensitive: false,
+);
+final RegExp _kLinkTitleSuffixRe = RegExp(r'''\s+(?:"[^"]*"|'[^']*')\s*$''');
+final RegExp _kWindowsFileUriPathRe = RegExp(r'^/[A-Za-z]:/');
+
+/// Decodes a `file://` URI into a local filesystem path, leaving non-`file://` inputs intact.
+@visibleForTesting
+String decodeMarkdownFileUriForTest(String raw) => _decodeMarkdownFileUri(raw);
+
+String _decodeMarkdownFileUri(String raw) {
+  final lower = raw.toLowerCase();
+  if (!lower.startsWith('file://')) return raw;
+  final stripped = lower.startsWith('file://localhost/')
+      ? raw.substring('file://localhost'.length)
+      : raw.substring('file://'.length);
+  String decoded;
+  try {
+    decoded = Uri.decodeFull(stripped);
+  } catch (_) {
+    decoded = stripped;
+  }
+  if (_kWindowsFileUriPathRe.hasMatch(decoded)) {
+    decoded = decoded.substring(1);
+  }
+  return decoded;
+}
+
+/// Unwraps a CommonMark link/image destination from inside `(...)`, stripping
+/// optional `"title"` / `'title'` suffixes and surrounding `<...>` angle brackets.
+@visibleForTesting
+String normalizeMarkdownLinkDestinationForTest(String rawInner) =>
+    _normalizeMarkdownLinkDestination(rawInner);
+
+String _normalizeMarkdownLinkDestination(String rawInner) {
+  final trimmed = rawInner.trim();
+  if (trimmed.isEmpty) return '';
+  if (trimmed.startsWith('<')) {
+    var i = 1;
+    final buf = StringBuffer();
+    var closed = false;
+    while (i < trimmed.length) {
+      final c = trimmed[i];
+      if (c == r'\' && i + 1 < trimmed.length) {
+        final next = trimmed[i + 1];
+        if (next == '<' || next == '>' || next == r'\') {
+          buf.write(next);
+        } else {
+          buf.write(c);
+          buf.write(next);
+        }
+        i += 2;
+        continue;
+      }
+      if (c == '>') {
+        closed = true;
+        i++;
+        break;
+      }
+      if (c == '<' || c == '\n') return '';
+      buf.write(c);
+      i++;
+    }
+    if (!closed) return '';
+    final tail = trimmed.substring(i).trim();
+    if (tail.isNotEmpty) {
+      final isQuotedTitle =
+          (tail.length >= 2 && tail.startsWith('"') && tail.endsWith('"')) ||
+          (tail.length >= 2 && tail.startsWith("'") && tail.endsWith("'"));
+      if (!isQuotedTitle) return '';
+    }
+    return buf.toString().trim();
+  }
+  return trimmed.replaceFirst(_kLinkTitleSuffixRe, '').trim();
+}
+
+({ _MdImageKind kind, String url })? _classifyMarkdownImageDestination(String rawInner) {
+  final dest = _normalizeMarkdownLinkDestination(rawInner);
+  if (dest.isEmpty) return null;
+  final lower = dest.toLowerCase();
+  if (lower.startsWith('http://') || lower.startsWith('https://')) {
+    return (kind: _MdImageKind.http, url: dest);
+  }
+  if (lower.startsWith('data:image/')) {
+    return (kind: _MdImageKind.data, url: dest);
+  }
+  if (lower.startsWith('file://')) {
+    final filePath = _decodeMarkdownFileUri(dest);
+    if (_kWorkspaceImageExtRe.hasMatch(filePath)) {
+      return (kind: _MdImageKind.workspace, url: filePath);
+    }
+    return null;
+  }
+  if (!dest.contains('://') && _kWorkspaceImageExtRe.hasMatch(dest)) {
+    return (kind: _MdImageKind.workspace, url: dest);
+  }
+  return null;
+}
+
+@visibleForTesting
+({String alt, String url})? parseStandaloneMarkdownImageForTest(String line) =>
+    _AssistantBodyState._tryParseStandaloneMarkdownImage(line);
+
 class _AssistantBodyState extends State<_AssistantBody>
     with SingleTickerProviderStateMixin {
   static final RegExp _openFenceRe = RegExp(r'^(`{3,}|~{3,})(.*)$');
@@ -9277,10 +9383,6 @@ class _AssistantBodyState extends State<_AssistantBody>
       RegExp(r'^\|?[\s:]*-+[\s:]*(?:\|[\s:\-]*)*$');
   static final RegExp _bulletPattern = RegExp(r'^([-*+•]|\d+[.)])\s+(.+)$');
   static final RegExp _taskPrefixPattern = RegExp(r'^\[([ xX])\]\s+(.*)$');
-  static final RegExp _standaloneImageRe = RegExp(
-    r'^!\[([^\]]*)\]\(((?:https?://|data:image/)[^\s)]+|(?![a-zA-Z]+://)[^\s)]+\.(?:png|jpe?g|webp|gif|bmp))\)$',
-    caseSensitive: false,
-  );
   static final Map<String, int> _revealedProgressByTurn = <String, int>{};
 
   bool _copied = false;
@@ -10368,7 +10470,6 @@ class _AssistantBodyState extends State<_AssistantBody>
 
   static final RegExp _unicodeWordRe = RegExp(r'[\p{L}\p{N}_]', unicode: true);
   static final RegExp _htmlBrTagRe = RegExp(r'<br\s*/?>', caseSensitive: false);
-  static final RegExp _linkTitleSuffixRe = RegExp(r'''\s+(?:"[^"]*"|'[^']*')\s*$''');
 
   static bool _isWordChar(int cu) {
     if ((cu >= 0x30 && cu <= 0x39) ||
@@ -10520,10 +10621,60 @@ class _AssistantBodyState extends State<_AssistantBody>
     return -1;
   }
 
-  /// Find balanced `)` matching `(` at [startIdx], supporting optional `"title"` / `'title'`.
+  /// Find balanced `)` matching `(` at [startIdx], supporting CommonMark `<...>`
+  /// angle-bracket destinations (including spaces/parentheses) and optional `"title"` / `'title'`.
   static int _findBalancedParenClose(String input, int startIdx) {
     final len = input.length;
     var scan = startIdx;
+    while (scan < len && (input[scan] == ' ' || input[scan] == '\t')) {
+      scan++;
+    }
+    if (scan < len && input[scan] == '<') {
+      scan++;
+      var foundCloseAngle = false;
+      while (scan < len) {
+        final c = input[scan];
+        if (c == r'\' && scan + 1 < len) {
+          scan += 2;
+          continue;
+        }
+        if (c == '>') {
+          foundCloseAngle = true;
+          scan++;
+          break;
+        }
+        if (c == '<' || c == '\n') return -1;
+        scan++;
+      }
+      if (!foundCloseAngle) return -1;
+      while (scan < len && (input[scan] == ' ' || input[scan] == '\t')) {
+        scan++;
+      }
+      if (scan < len && (input[scan] == '"' || input[scan] == "'")) {
+        final quote = input[scan];
+        scan++;
+        var closedQuote = false;
+        while (scan < len) {
+          final c = input[scan];
+          if (c == r'\' && scan + 1 < len) {
+            scan += 2;
+            continue;
+          }
+          if (c == quote) {
+            closedQuote = true;
+            scan++;
+            break;
+          }
+          if (c == '\n') return -1;
+          scan++;
+        }
+        if (!closedQuote) return -1;
+        while (scan < len && (input[scan] == ' ' || input[scan] == '\t')) {
+          scan++;
+        }
+      }
+      return (scan < len && input[scan] == ')') ? scan : -1;
+    }
     var pDepth = 0;
     String? quote;
     while (scan < len) {
@@ -10870,22 +11021,21 @@ class _AssistantBodyState extends State<_AssistantBody>
         }
       }
 
-      // Inline Markdown image `![alt](https://...)` -> tappable preview link (balanced brackets & parens!)
+      // Inline Markdown image `![alt](https://...)` / `![alt](</tmp/...>)` -> tappable preview link
       if (linkRecognizer == null && ch == '!' && i + 1 < len && input[i + 1] == '[') {
         final closeBracket = _findBalancedBracketClose(input, i + 2);
         if (closeBracket > i + 1 && closeBracket + 1 < len && input[closeBracket + 1] == '(') {
           final closeParen = _findBalancedParenClose(input, closeBracket + 2);
           if (closeParen > closeBracket + 2) {
             final alt = input.substring(i + 2, closeBracket).trim();
-            final imgUrl = input
-                .substring(closeBracket + 2, closeParen)
-                .replaceFirst(_linkTitleSuffixRe, '')
-                .trim();
-            final isHttpImg = imgUrl.startsWith('http://') || imgUrl.startsWith('https://');
-            final isDataImg = imgUrl.startsWith('data:image/');
-            final isWorkspaceImg = !imgUrl.contains('://') &&
-                RegExp(r'\.(?:png|jpe?g|webp|gif|bmp)$', caseSensitive: false).hasMatch(imgUrl);
-            if (isHttpImg || isDataImg || isWorkspaceImg) {
+            final classifiedImg = _classifyMarkdownImageDestination(
+              input.substring(closeBracket + 2, closeParen),
+            );
+            if (classifiedImg != null) {
+              final imgUrl = classifiedImg.url;
+              final isHttpImg = classifiedImg.kind == _MdImageKind.http;
+              final isDataImg = classifiedImg.kind == _MdImageKind.data;
+              final isWorkspaceImg = classifiedImg.kind == _MdImageKind.workspace;
               flushBuf();
               final recognizer = TapGestureRecognizer()
                 ..onTap = () {
@@ -10939,22 +11089,27 @@ class _AssistantBodyState extends State<_AssistantBody>
         }
       }
 
-      // Link `[label](url)` — supports `https://`, `file://`, and relative workspace file paths!
+      // Link `[label](url)` — supports `https://`, `file://`, `<...>` angle-bracket paths, and workspace file paths!
       if (linkRecognizer == null && ch == '[') {
         final closeBracket = _findBalancedBracketClose(input, i + 1);
         if (closeBracket > i + 1 && closeBracket + 1 < len && input[closeBracket + 1] == '(') {
           final validEnd = _findBalancedParenClose(input, closeBracket + 2);
           if (validEnd > closeBracket + 2) {
             final linkLabel = input.substring(i + 1, closeBracket);
-            final linkUrl = input
-                .substring(closeBracket + 2, validEnd)
-                .replaceFirst(_linkTitleSuffixRe, '')
-                .trim();
-            final isWebUrl = linkUrl.startsWith('http://') || linkUrl.startsWith('https://');
-            final isFileLink = linkUrl.startsWith('file://') ||
-                (!linkUrl.contains('://') &&
+            final linkUrl = _normalizeMarkdownLinkDestination(
+              input.substring(closeBracket + 2, validEnd),
+            );
+            final lowerLinkUrl = linkUrl.toLowerCase();
+            final isWebUrl = lowerLinkUrl.startsWith('http://') || lowerLinkUrl.startsWith('https://');
+            final isFileUri = lowerLinkUrl.startsWith('file://');
+            final hasOtherUriScheme = !isFileUri &&
+                RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]{1,}:').hasMatch(linkUrl);
+            final isFileLink = isFileUri ||
+                (linkUrl.isNotEmpty &&
+                    !hasOtherUriScheme &&
+                    !linkUrl.contains('://') &&
                     !linkUrl.startsWith('#') &&
-                    !linkUrl.startsWith('mailto:') &&
+                    !lowerLinkUrl.startsWith('mailto:') &&
                     (linkUrl.contains('/') ||
                         RegExp(r'\.[a-zA-Z0-9]{1,8}(?:#L\d+(?:-L?\d+)?)?$').hasMatch(linkUrl)));
             if (isWebUrl || isFileLink) {
@@ -10963,15 +11118,7 @@ class _AssistantBodyState extends State<_AssistantBody>
               if (isWebUrl) {
                 recognizer = _makeUrlRecognizer(linkUrl, previewContext);
               } else {
-                var cleanPath = linkUrl;
-                if (linkUrl.startsWith('file://')) {
-                  final raw = linkUrl.substring(7);
-                  try {
-                    cleanPath = Uri.decodeFull(raw);
-                  } catch (_) {
-                    cleanPath = raw;
-                  }
-                }
+                final cleanPath = isFileUri ? _decodeMarkdownFileUri(linkUrl) : linkUrl;
                 final anchor = parseFilePathAnchor(cleanPath);
                 recognizer = TapGestureRecognizer()
                   ..onTap = () {
@@ -11632,16 +11779,16 @@ class _AssistantBodyState extends State<_AssistantBody>
         continue;
       }
 
-      // Standalone Markdown Image `![alt](https://...)`
-      final imgMatch = _standaloneImageRe.firstMatch(trimmed.trim());
+      // Standalone Markdown Image `![alt](https://...)` / `![alt](</tmp/...>)` / `![alt](file:///...)`
+      final imgMatch = _tryParseStandaloneMarkdownImage(trimmed);
       if (imgMatch != null) {
         flushParagraph();
         out.add(
           _RawMdBlock(
             kind: _MdBlockKind.image,
             raw: line,
-            body: imgMatch.group(1) ?? '',
-            imageUrl: imgMatch.group(2) ?? '',
+            body: imgMatch.alt,
+            imageUrl: imgMatch.url,
           ),
         );
         i++;
@@ -11763,10 +11910,52 @@ class _AssistantBodyState extends State<_AssistantBody>
     return result;
   }
 
-  static final RegExp _mdGalleryImageRe = RegExp(
-    r'!\[([^\]]*)\]\(((?:https?://|data:image/)[^)\s]+|(?![a-zA-Z]+://)[^)\s]+\.(?:png|jpe?g|webp|gif|bmp))\)',
-    caseSensitive: false,
-  );
+  static ({String alt, String url})? _tryParseStandaloneMarkdownImage(String line) {
+    final trimmed = line.trim();
+    if (!trimmed.startsWith('![')) return null;
+    final closeBracket = _findBalancedBracketClose(trimmed, 2);
+    if (closeBracket < 2 || closeBracket + 1 >= trimmed.length || trimmed[closeBracket + 1] != '(') {
+      return null;
+    }
+    final closeParen = _findBalancedParenClose(trimmed, closeBracket + 2);
+    if (closeParen != trimmed.length - 1 || closeParen <= closeBracket + 2) {
+      return null;
+    }
+    final classified = _classifyMarkdownImageDestination(
+      trimmed.substring(closeBracket + 2, closeParen),
+    );
+    if (classified == null) return null;
+    return (alt: trimmed.substring(2, closeBracket), url: classified.url);
+  }
+
+  static List<({String alt, String url})> _extractMarkdownGalleryImages(String text) {
+    final out = <({String alt, String url})>[];
+    var i = 0;
+    final len = text.length;
+    while (i < len - 3) {
+      if (text[i] == '!' && text[i + 1] == '[') {
+        final closeBracket = _findBalancedBracketClose(text, i + 2);
+        if (closeBracket >= i + 2 && closeBracket + 1 < len && text[closeBracket + 1] == '(') {
+          final closeParen = _findBalancedParenClose(text, closeBracket + 2);
+          if (closeParen > closeBracket + 2) {
+            final classified = _classifyMarkdownImageDestination(
+              text.substring(closeBracket + 2, closeParen),
+            );
+            if (classified != null) {
+              out.add((
+                alt: text.substring(i + 2, closeBracket).trim(),
+                url: classified.url,
+              ));
+              i = closeParen + 1;
+              continue;
+            }
+          }
+        }
+      }
+      i++;
+    }
+    return out;
+  }
 
   Widget _buildSingleBlockWidget(
     int idx,
@@ -11861,9 +12050,9 @@ class _AssistantBodyState extends State<_AssistantBody>
         final gallery = <GrassBagImagePreviewItem>[];
         var galleryIdx = 0;
         var matchedGallery = false;
-        for (final m in _mdGalleryImageRe.allMatches(widget.text)) {
-          final u = (m.group(2) ?? '').trim();
-          final a = (m.group(1) ?? '').trim();
+        for (final item in _extractMarkdownGalleryImages(widget.text)) {
+          final u = item.url.trim();
+          final a = item.alt.trim();
           if (u.isEmpty) continue;
           if (!matchedGallery && u == blk.imageUrl) {
             galleryIdx = gallery.length;

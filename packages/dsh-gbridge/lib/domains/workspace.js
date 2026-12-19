@@ -34,11 +34,31 @@ export function assertContainedWorkspacePath(baseDir, requestedPath) {
     throw new GbridgeError(400, 'gbridge/validation_error', 'workspace base directory could not be resolved');
   }
   const cleanRel = typeof requestedPath === 'string' && requestedPath.trim() ? requestedPath.trim() : '.';
-  const candidate = isAbsolute(cleanRel) ? resolve(cleanRel) : resolve(realBase, cleanRel);
+  const reqIsAbs = isAbsolute(cleanRel);
+  const candidate = reqIsAbs ? resolve(cleanRel) : resolve(realBase, cleanRel);
   // Check both lexical resolution and live symlink-resolved target.
   const relLex = relative(realBase, candidate);
-  if (relLex === '..' || relLex.startsWith('..' + sep) || isAbsolute(relLex)) {
-    throw new GbridgeError(403, 'gbridge/path_outside_workspace', 'requested path escapes workspace root');
+  const lexContained = relLex !== '..' && !relLex.startsWith('..' + sep) && !isAbsolute(relLex);
+  if (!lexContained) {
+    // Allow absolute paths referencing the exact same workspace through a symlinked ancestor
+    // (e.g. macOS `/tmp/...` when `realBase` is `/private/tmp/...`), provided an ancestor of
+    // `candidate` resolves live to `realBase` and the final target still stays inside `realBase`.
+    let aliasedInsideBase = false;
+    if (reqIsAbs) {
+      let cur = candidate;
+      while (true) {
+        if (resolveRealpathUncached(cur) === realBase) {
+          aliasedInsideBase = true;
+          break;
+        }
+        const parent = dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+      }
+    }
+    if (!aliasedInsideBase) {
+      throw new GbridgeError(403, 'gbridge/path_outside_workspace', 'requested path escapes workspace root');
+    }
   }
   const realTarget = resolveRealpathUncached(candidate);
   if (!realTarget || (realTarget !== realBase && !realTarget.startsWith(realBase + sep))) {
@@ -1203,6 +1223,11 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     const offset = parseIntClamped(searchParams.get('offset') ?? 1, 1, 1, 1000000);
     const limit = parseIntClamped(searchParams.get('limit') ?? 400, 400, 1, 5000);
     const { sid, dirPath } = await resolveWorkspaceScope(params.id, searchParams.get('sessionId'), peer);
+    let rpcPath = path;
+    if (dirPath && isAbsolute(path)) {
+      const contained = assertContainedWorkspacePath(dirPath, path);
+      rpcPath = relative(contained.realBase, contained.fullPath).replace(/\\/g, '/') || '.';
+    }
     const scopeId = sid || (!isFilesystemPath(params.id) && !params.id.startsWith('ws-') ? params.id : null);
     const ep = binary && gateway.has('workspaceFiles/readBytes') ? 'workspaceFiles/readBytes' : 'workspaceFiles/read';
     if (scopeId && gateway.has(ep)) {
@@ -1211,13 +1236,13 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
           ? {
               workspaceFileScopeId: scopeId,
               workspaceId: params.id,
-              path,
+              path: rpcPath,
               options: {},
             }
           : {
               workspaceFileScopeId: scopeId,
               workspaceId: params.id,
-              path,
+              path: rpcPath,
               range: { offset, limit },
             };
         const data = await gateway.call(ep, rpcArgs, { peer });

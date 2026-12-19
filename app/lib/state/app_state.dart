@@ -11836,6 +11836,85 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     } catch (_) {}
   }
 
+  static String _canonicalizePosixAliasForPrefix(String raw) {
+    var s = raw.trim();
+    if (s.length > 1) {
+      s = s.replaceFirst(RegExp(r'/+$'), '');
+    }
+    if (s == '/private/tmp') return '/tmp';
+    if (s.startsWith('/private/tmp/')) {
+      return '/tmp/${s.substring('/private/tmp/'.length)}';
+    }
+    if (s == '/private/var') return '/var';
+    if (s.startsWith('/private/var/')) {
+      return '/var/${s.substring('/private/var/'.length)}';
+    }
+    return s;
+  }
+
+  /// Normalizes a workspace file request path (e.g. from Markdown image/link targets)
+  /// into a workspace-relative path when it falls under [workspaceRoot], accounting for
+  /// macOS `/tmp` <-> `/private/tmp` and `/var` <-> `/private/var` symlink aliases.
+  /// Paths outside [workspaceRoot] are preserved verbatim (with `<...>` / `file://`
+  /// unwrapped) so backend containment checks continue enforcing strict boundaries.
+  static String normalizeWorkspaceFileRequestPath(
+    String rawPath, {
+    String? workspaceRoot,
+  }) {
+    var clean = rawPath.trim();
+    if (clean.length >= 2 && clean.startsWith('<') && clean.endsWith('>')) {
+      clean = clean.substring(1, clean.length - 1).trim();
+    }
+    if (clean.isEmpty) return '';
+    final lower = clean.toLowerCase();
+    if (lower.startsWith('file://')) {
+      final stripped = lower.startsWith('file://localhost/')
+          ? clean.substring('file://localhost'.length)
+          : clean.substring('file://'.length);
+      try {
+        clean = Uri.decodeFull(stripped);
+      } catch (_) {
+        clean = stripped;
+      }
+      if (RegExp(r'^/[A-Za-z]:/').hasMatch(clean)) {
+        clean = clean.substring(1);
+      }
+    }
+    final rootRaw = workspaceRoot?.trim() ?? '';
+    if (rootRaw.isNotEmpty) {
+      final canonRoot = _canonicalizePosixAliasForPrefix(rootRaw);
+      final canonPath = _canonicalizePosixAliasForPrefix(clean);
+      if (canonRoot.isNotEmpty && canonRoot != '/') {
+        if (canonPath == canonRoot) return '.';
+        if (canonPath.startsWith('$canonRoot/')) {
+          return canonPath.substring(canonRoot.length + 1);
+        }
+      }
+    }
+    return clean;
+  }
+
+  String? _activeWorkspaceRootPath() {
+    final activeSid = state.activeSessionId;
+    if (state.isTemporaryChat || isEphemeralSessionId(activeSid)) {
+      final tempCwd = state.temporaryChatCwd?.trim();
+      if (tempCwd != null && tempCwd.isNotEmpty) return tempCwd;
+      if (activeSid != null) {
+        final sessCwd = state.sessions.where((s) => s.id == activeSid).firstOrNull?.cwd?.trim();
+        if (sessCwd != null && sessCwd.isNotEmpty) return sessCwd;
+      }
+      return null;
+    }
+    final childWorktree = state.activeChildWorktree?.trim();
+    if (childWorktree != null && childWorktree.isNotEmpty) return childWorktree;
+    if (activeSid != null) {
+      final sessCwd = state.sessions.where((s) => s.id == activeSid).firstOrNull?.cwd?.trim();
+      if (sessCwd != null && sessCwd.isNotEmpty) return sessCwd;
+    }
+    final wsPath = state.activeWorkspaceItem?.path.trim();
+    return (wsPath != null && wsPath.isNotEmpty) ? wsPath : null;
+  }
+
   ({String scopeId, String? sessionId}) _resolveWorkspaceFileScope() {
     final activeSid = state.activeSessionId;
     if (state.isTemporaryChat || isEphemeralSessionId(activeSid)) {
@@ -11889,10 +11968,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (scope.scopeId.isEmpty) {
       return {'text': '未选择工作区', 'eof': true, 'lines': 0, 'error': true};
     }
+    final normalizedPath = normalizeWorkspaceFileRequestPath(
+      filePath,
+      workspaceRoot: _activeWorkspaceRootPath(),
+    );
     try {
       final resp = await client.readWorkspaceFile(
         scope.scopeId,
-        filePath,
+        normalizedPath,
         offset: offset,
         limit: limit,
         sessionId: scope.sessionId,
@@ -11929,10 +12012,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (client == null) return null;
     final scope = _resolveWorkspaceFileScope();
     if (scope.scopeId.isEmpty) return null;
+    final normalizedPath = normalizeWorkspaceFileRequestPath(
+      filePath,
+      workspaceRoot: _activeWorkspaceRootPath(),
+    );
     try {
       return await client.readWorkspaceFileBytes(
         scope.scopeId,
-        filePath,
+        normalizedPath,
         sessionId: scope.sessionId,
       );
     } catch (_) {
@@ -12167,10 +12254,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (client == null) return '未连接 $_kernelName 主机';
     final scope = _resolveWorkspaceFileScope();
     if (scope.scopeId.isEmpty) return '未选择工作区';
+    final normalizedPath = normalizeWorkspaceFileRequestPath(
+      filePath,
+      workspaceRoot: _activeWorkspaceRootPath(),
+    );
     try {
       final resp = await client.readWorkspaceFile(
         scope.scopeId,
-        filePath,
+        normalizedPath,
         sessionId: scope.sessionId,
       );
       final fileObj = resp['file'];

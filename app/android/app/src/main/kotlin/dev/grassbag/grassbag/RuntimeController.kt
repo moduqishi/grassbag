@@ -30,6 +30,7 @@ import java.io.InputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.Proxy
+import java.net.URI
 import java.net.URL
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -140,10 +141,13 @@ class RemoteHttpAssetSource(private val rootUrl: String) : RuntimeAssetSource {
         connectTimeoutMs: Int,
         readTimeoutMs: Int
     ): HttpURLConnection? {
-        var current = URL(initialUrl)
-        if (!current.protocol.equals("https", ignoreCase = true)) {
+        val (validatedInitial, originIsLoopback) = runCatching {
+            RuntimeController.validateInitialHttpDownloadUrl(initialUrl)
+        }.getOrNull() ?: return null
+        if (!validatedInitial.protocol.equals("https", ignoreCase = true)) {
             return null
         }
+        var current = validatedInitial
         for (hop in 0..5) {
             val conn = (current.openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
@@ -157,11 +161,17 @@ class RemoteHttpAssetSource(private val rootUrl: String) : RuntimeAssetSource {
                 throw e
             }
             if (code in 301..303 || code == 307 || code == 308) {
-                val loc = conn.getHeaderField("Location")?.trim().orEmpty()
+                val rawLoc = conn.getHeaderField("Location")
                 runCatching { conn.disconnect() }
-                if (loc.isEmpty() || hop == 5) return null
-                val next = URL(current, loc)
-                if (!next.protocol.equals("https", ignoreCase = true)) return null
+                if (rawLoc.isNullOrBlank() || hop == 5) return null
+                val next = runCatching {
+                    RuntimeController.resolveValidatedRedirectUrl(
+                        currentUrl = current,
+                        rawLocation = rawLoc,
+                        originIsLoopback = originIsLoopback,
+                        requireHttps = true,
+                    )
+                }.getOrNull() ?: return null
                 current = next
                 continue
             }
@@ -486,14 +496,16 @@ class RuntimeController private constructor(
             }
         }
         val httpOk = runCatching {
-            val conn = (URL("http://127.0.0.1:$LOCAL_DSH_PORT$path").openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 800
-                readTimeout = 2000
-                doOutput = true
-                setRequestProperty("Authorization", "Bearer $bridgeToken")
-                setRequestProperty("Content-Type", "application/json")
-            }
+            val conn = openLocalLoopbackBearerConnection(
+                port = LOCAL_DSH_PORT,
+                path = path,
+                bearerToken = bridgeToken,
+                method = "POST",
+                connectTimeoutMs = 800,
+                readTimeoutMs = 2000,
+                contentType = "application/json",
+                doOutput = true,
+            )
             try {
                 conn.outputStream.use { it.write("{}".toByteArray(Charsets.UTF_8)) }
                 conn.responseCode in 200..299
@@ -2393,60 +2405,19 @@ class RuntimeController private constructor(
     }
 
     private fun openHttpFollowingRedirects(rawUrl: String, rangeStart: Long): HttpURLConnection {
-        var current = rawUrl
-        for (hop in 0 until 8) {
-            if (bootstrapCancelRequested.get()) throw BootstrapCancelledException()
-            val url = URL(current)
-            val proto = url.protocol.lowercase()
-            if (proto != "http" && proto != "https") {
-                throw java.io.IOException("不支持的下载协议：$proto")
-            }
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = false
-                connectTimeout = 15_000
-                readTimeout = 30_000
-                requestMethod = "GET"
-                setRequestProperty("User-Agent", "GrassBag-Android/1.0")
-                setRequestProperty("Accept", "application/octet-stream, */*")
-                setRequestProperty("Accept-Encoding", "identity")
-                if (rangeStart > 0L) {
-                    setRequestProperty("Range", "bytes=$rangeStart-")
+        return openHttpFollowingRedirectsCore(
+            rawUrl = rawUrl,
+            rangeStart = rangeStart,
+            isCancelled = { bootstrapCancelRequested.get() },
+            onConnectionChanged = { conn ->
+                if (conn != null) {
+                    activeDownloadConn.set(conn)
                 }
-            }
-            activeDownloadConn.set(conn)
-            if (bootstrapCancelRequested.get()) {
-                runCatching { conn.disconnect() }
+            },
+            onConnectionClosed = { conn ->
                 activeDownloadConn.compareAndSet(conn, null)
-                throw BootstrapCancelledException()
-            }
-            val code = try {
-                conn.responseCode
-            } catch (t: Throwable) {
-                runCatching { conn.disconnect() }
-                activeDownloadConn.compareAndSet(conn, null)
-                throw t
-            }
-            if (code in listOf(301, 302, 303, 307, 308)) {
-                val loc = conn.getHeaderField("Location")?.trim()
-                runCatching { conn.disconnect() }
-                activeDownloadConn.compareAndSet(conn, null)
-                if (loc.isNullOrEmpty()) {
-                    throw java.io.IOException("重定向缺少 Location 头 (HTTP $code)")
-                }
-                val resolved = URL(url, loc)
-                val nextProto = resolved.protocol.lowercase()
-                if (nextProto != "http" && nextProto != "https") {
-                    throw java.io.IOException("重定向目标协议不受支持：$nextProto")
-                }
-                if (proto == "https" && nextProto != "https") {
-                    throw java.io.IOException("拒绝从 HTTPS 降级重定向至非加密协议：$nextProto")
-                }
-                current = resolved.toString()
-                continue
-            }
-            return conn
-        }
-        throw java.io.IOException("下载重定向次数过多")
+            },
+        )
     }
 
     private fun shortSourceLabel(rawUrl: String): String {
@@ -5147,12 +5118,14 @@ class RuntimeController private constructor(
     }
 
     private fun probeLocalPathWithStatus(path: String, readTimeoutMs: Int = 800): Pair<JSONObject?, Int> = runCatching {
-        val conn = (URL("http://127.0.0.1:$LOCAL_DSH_PORT$path").openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 350
-            readTimeout = readTimeoutMs
-            setRequestProperty("Authorization", "Bearer $bridgeToken")
-        }
+        val conn = openLocalLoopbackBearerConnection(
+            port = LOCAL_DSH_PORT,
+            path = path,
+            bearerToken = bridgeToken,
+            method = "GET",
+            connectTimeoutMs = 350,
+            readTimeoutMs = readTimeoutMs,
+        )
         try {
             val code = conn.responseCode
             if (code in 200..299) {
@@ -6708,6 +6681,413 @@ class RuntimeController private constructor(
                 isDaemon = true
                 start()
             }
+        }
+
+        internal enum class HostClassification {
+            PUBLIC_OR_OTHER,
+            LOOPBACK,
+            UNSPECIFIED,
+            LINK_LOCAL_OR_METADATA,
+            INVALID,
+        }
+
+        private val CLOUD_METADATA_HOSTS = setOf(
+            "metadata.google.internal",
+            "metadata.goog",
+            "metadata.azure.internal",
+        )
+
+        private fun containsControlChar(s: String): Boolean {
+            var i = 0
+            while (i < s.length) {
+                val cp = s.codePointAt(i)
+                if (cp < 0x20 || cp == 0x7F || Character.getType(cp) == Character.CONTROL.toInt()) {
+                    return true
+                }
+                i += Character.charCount(cp)
+            }
+            return false
+        }
+
+        private fun parseIpv4Part(part: String): Long? {
+            if (part.isEmpty()) return null
+            return when {
+                part.startsWith("0x", ignoreCase = true) -> {
+                    val hex = part.substring(2)
+                    if (hex.isEmpty() || hex.length > 8 || !hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+                        null
+                    } else {
+                        hex.toLongOrNull(16)
+                    }
+                }
+                part.length > 1 && part[0] == '0' -> {
+                    if (!part.all { it in '0'..'7' }) null else part.toLongOrNull(8)
+                }
+                else -> {
+                    if (!part.all { it in '0'..'9' }) null else part.toLongOrNull(10)
+                }
+            }
+        }
+
+        private fun parseIpv4Literal(host: String): ByteArray? {
+            if (host.isEmpty() || host.startsWith('.') || host.endsWith('.')) return null
+            val parts = host.split('.')
+            if (parts.isEmpty() || parts.size > 4) return null
+            val values = LongArray(parts.size)
+            for (i in parts.indices) {
+                val v = parseIpv4Part(parts[i]) ?: return null
+                if (v < 0L) return null
+                values[i] = v
+            }
+            val addr32: Long = when (values.size) {
+                1 -> {
+                    if (values[0] > 0xFFFFFFFFL) return null
+                    values[0]
+                }
+                2 -> {
+                    if (values[0] > 0xFFL || values[1] > 0xFFFFFFL) return null
+                    (values[0] shl 24) or values[1]
+                }
+                3 -> {
+                    if (values[0] > 0xFFL || values[1] > 0xFFL || values[2] > 0xFFFFL) return null
+                    (values[0] shl 24) or (values[1] shl 16) or values[2]
+                }
+                4 -> {
+                    if (values.any { it > 0xFFL }) return null
+                    (values[0] shl 24) or (values[1] shl 16) or (values[2] shl 8) or values[3]
+                }
+                else -> return null
+            }
+            return byteArrayOf(
+                ((addr32 ushr 24) and 0xFFL).toByte(),
+                ((addr32 ushr 16) and 0xFFL).toByte(),
+                ((addr32 ushr 8) and 0xFFL).toByte(),
+                (addr32 and 0xFFL).toByte(),
+            )
+        }
+
+        private fun parseStrictDottedIpv4(host: String): ByteArray? {
+            val parts = host.split('.')
+            if (parts.size != 4) return null
+            val out = ByteArray(4)
+            for (i in 0 until 4) {
+                val p = parts[i]
+                if (p.isEmpty() || p.length > 3 || !p.all { it in '0'..'9' }) return null
+                val v = p.toIntOrNull() ?: return null
+                if (v !in 0..255) return null
+                out[i] = v.toByte()
+            }
+            return out
+        }
+
+        private fun parseIpv6Literal(raw: String): ByteArray? {
+            val addr = raw.substringBefore('%')
+            if (addr.isEmpty()) return null
+            val doubleColonIdx = addr.indexOf("::")
+            if (doubleColonIdx >= 0 && addr.indexOf("::", doubleColonIdx + 2) >= 0) return null
+
+            val leftTokens: List<String>
+            val rightTokens: List<String>
+            if (doubleColonIdx >= 0) {
+                val leftStr = addr.substring(0, doubleColonIdx)
+                val rightStr = addr.substring(doubleColonIdx + 2)
+                leftTokens = if (leftStr.isEmpty()) emptyList() else leftStr.split(':')
+                rightTokens = if (rightStr.isEmpty()) emptyList() else rightStr.split(':')
+            } else {
+                leftTokens = addr.split(':')
+                rightTokens = emptyList()
+            }
+
+            fun parseGroupTokens(tokens: List<String>, allowEmbeddedIpv4: Boolean): List<Int>? {
+                val groups = ArrayList<Int>(tokens.size + 1)
+                for (i in tokens.indices) {
+                    val tok = tokens[i]
+                    if (tok.isEmpty()) return null
+                    if (tok.contains('.')) {
+                        if (!allowEmbeddedIpv4 || i != tokens.lastIndex) return null
+                        val v4 = parseStrictDottedIpv4(tok) ?: return null
+                        groups.add(((v4[0].toInt() and 0xFF) shl 8) or (v4[1].toInt() and 0xFF))
+                        groups.add(((v4[2].toInt() and 0xFF) shl 8) or (v4[3].toInt() and 0xFF))
+                    } else {
+                        if (tok.length > 4 || !tok.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+                            return null
+                        }
+                        groups.add(tok.toInt(16))
+                    }
+                }
+                return groups
+            }
+
+            val leftGroups = parseGroupTokens(leftTokens, allowEmbeddedIpv4 = doubleColonIdx < 0) ?: return null
+            val rightGroups = parseGroupTokens(rightTokens, allowEmbeddedIpv4 = true) ?: return null
+
+            val fullGroups = IntArray(8)
+            if (doubleColonIdx >= 0) {
+                val totalPresent = leftGroups.size + rightGroups.size
+                if (totalPresent >= 8) return null
+                for (i in leftGroups.indices) fullGroups[i] = leftGroups[i]
+                val rightStart = 8 - rightGroups.size
+                for (i in rightGroups.indices) fullGroups[rightStart + i] = rightGroups[i]
+            } else {
+                if (leftGroups.size != 8) return null
+                for (i in 0 until 8) fullGroups[i] = leftGroups[i]
+            }
+
+            val out = ByteArray(16)
+            for (i in 0 until 8) {
+                out[i * 2] = ((fullGroups[i] ushr 8) and 0xFF).toByte()
+                out[i * 2 + 1] = (fullGroups[i] and 0xFF).toByte()
+            }
+            return out
+        }
+
+        private fun classifyIpv4Bytes(v4: ByteArray): HostClassification {
+            val b0 = v4[0].toInt() and 0xFF
+            val b1 = v4[1].toInt() and 0xFF
+            return when {
+                b0 == 169 && b1 == 254 -> HostClassification.LINK_LOCAL_OR_METADATA
+                b0 == 127 -> HostClassification.LOOPBACK
+                b0 == 0 -> HostClassification.UNSPECIFIED
+                else -> HostClassification.PUBLIC_OR_OTHER
+            }
+        }
+
+        private fun classifyIpv6Bytes(v6: ByteArray): HostClassification {
+            if (v6.all { it == 0.toByte() }) return HostClassification.UNSPECIFIED
+            if ((0 until 15).all { v6[it] == 0.toByte() } && v6[15] == 1.toByte()) {
+                return HostClassification.LOOPBACK
+            }
+            val b0 = v6[0].toInt() and 0xFF
+            val b1 = v6[1].toInt() and 0xFF
+            if (b0 == 0xFE && (b1 and 0xC0) == 0x80) {
+                return HostClassification.LINK_LOCAL_OR_METADATA
+            }
+            if ((0 until 10).all { v6[it] == 0.toByte() } && v6[10] == 0xFF.toByte() && v6[11] == 0xFF.toByte()) {
+                return classifyIpv4Bytes(v6.copyOfRange(12, 16))
+            }
+            if ((0 until 8).all { v6[it] == 0.toByte() } &&
+                v6[8] == 0xFF.toByte() && v6[9] == 0xFF.toByte() &&
+                v6[10] == 0.toByte() && v6[11] == 0.toByte()
+            ) {
+                return classifyIpv4Bytes(v6.copyOfRange(12, 16))
+            }
+            if ((0 until 12).all { v6[it] == 0.toByte() }) {
+                return classifyIpv4Bytes(v6.copyOfRange(12, 16))
+            }
+            return HostClassification.PUBLIC_OR_OTHER
+        }
+
+        internal fun classifyHttpHost(rawHost: String?): HostClassification {
+            val trimmed = rawHost?.trim()
+            if (trimmed.isNullOrEmpty() || trimmed.any { it.isWhitespace() } || containsControlChar(trimmed)) {
+                return HostClassification.INVALID
+            }
+            if (trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('@')) {
+                return HostClassification.INVALID
+            }
+            val isBracketed = trimmed.startsWith('[') && trimmed.endsWith(']')
+            val unbracketed = if (isBracketed) trimmed.substring(1, trimmed.length - 1) else trimmed
+            val normalized = unbracketed.trimEnd('.').lowercase(Locale.ROOT)
+            if (normalized.isEmpty()) return HostClassification.INVALID
+
+            if (normalized in CLOUD_METADATA_HOSTS) {
+                return HostClassification.LINK_LOCAL_OR_METADATA
+            }
+            if (normalized == "localhost" || normalized.endsWith(".localhost") ||
+                normalized == "ip6-localhost" || normalized == "ip6-loopback"
+            ) {
+                return HostClassification.LOOPBACK
+            }
+            if (isBracketed || normalized.contains(':')) {
+                val v6 = parseIpv6Literal(normalized) ?: return HostClassification.INVALID
+                return classifyIpv6Bytes(v6)
+            }
+            val v4 = parseIpv4Literal(normalized)
+            if (v4 != null) {
+                return classifyIpv4Bytes(v4)
+            }
+            if (normalized.split('.').all { it.isNotEmpty() && it.all { c -> c in '0'..'9' } }) {
+                return HostClassification.INVALID
+            }
+            return HostClassification.PUBLIC_OR_OTHER
+        }
+
+        internal fun validateHttpDownloadTarget(
+            url: URL,
+            allowLoopback: Boolean,
+        ): HostClassification {
+            val proto = url.protocol.lowercase(Locale.ROOT)
+            if (proto != "http" && proto != "https") {
+                throw java.io.IOException("不支持的下载协议：$proto")
+            }
+            val authority = url.authority
+            if (authority.isNullOrBlank() || authority.contains('\\') || authority.contains('/')) {
+                throw java.io.IOException("下载地址包含非法 authority")
+            }
+            if (url.userInfo != null || authority.contains('@')) {
+                throw java.io.IOException("拒绝包含 userInfo 凭据的下载地址")
+            }
+            val uri = runCatching { URI(url.toString()) }.getOrNull()
+            if (uri != null) {
+                val rawAuth = uri.rawAuthority
+                if (rawAuth.isNullOrBlank() || rawAuth.contains('\\') || rawAuth.contains('/')) {
+                    throw java.io.IOException("下载地址包含非法 authority")
+                }
+                if (uri.rawUserInfo != null || rawAuth.contains('@')) {
+                    throw java.io.IOException("拒绝包含 userInfo 凭据的下载地址")
+                }
+                val uriHost = uri.host
+                if (uriHost != null && !uriHost.equals(url.host, ignoreCase = true)) {
+                    throw java.io.IOException("下载地址主机解析不一致，已拒绝")
+                }
+            }
+            val hostClass = classifyHttpHost(url.host)
+            when (hostClass) {
+                HostClassification.INVALID -> throw java.io.IOException("下载地址主机名无效")
+                HostClassification.LINK_LOCAL_OR_METADATA -> throw java.io.IOException("拒绝访问链路本地或云元数据地址")
+                HostClassification.UNSPECIFIED -> throw java.io.IOException("拒绝访问未指定地址")
+                HostClassification.LOOPBACK -> {
+                    if (!allowLoopback) {
+                        throw java.io.IOException("拒绝从非回环源重定向至本机回环地址")
+                    }
+                }
+                HostClassification.PUBLIC_OR_OTHER -> Unit
+            }
+            return hostClass
+        }
+
+        internal fun validateInitialHttpDownloadUrl(rawUrl: String): Pair<URL, Boolean> {
+            if (containsControlChar(rawUrl)) {
+                throw java.io.IOException("下载地址包含非法控制字符")
+            }
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty()) {
+                throw java.io.IOException("下载地址不能为空")
+            }
+            val preQuery = trimmed.substringBefore('?').substringBefore('#')
+            if (preQuery.contains('\\')) {
+                throw java.io.IOException("拒绝含反斜杠混淆的下载地址")
+            }
+            val url = URL(trimmed)
+            val hostClass = validateHttpDownloadTarget(url, allowLoopback = true)
+            return url to (hostClass == HostClassification.LOOPBACK)
+        }
+
+        internal fun resolveValidatedRedirectUrl(
+            currentUrl: URL,
+            rawLocation: String?,
+            originIsLoopback: Boolean,
+            requireHttps: Boolean = false,
+        ): URL {
+            if (rawLocation == null || containsControlChar(rawLocation)) {
+                throw java.io.IOException("重定向 Location 缺失或包含非法控制字符")
+            }
+            val trimmed = rawLocation.trim()
+            if (trimmed.isEmpty()) {
+                throw java.io.IOException("重定向缺少 Location 头")
+            }
+            val preQuery = trimmed.substringBefore('?').substringBefore('#')
+            if (preQuery.contains('\\')) {
+                throw java.io.IOException("拒绝含反斜杠混淆的重定向地址")
+            }
+            val resolved = URL(currentUrl, trimmed)
+            val currentProto = currentUrl.protocol.lowercase(Locale.ROOT)
+            val nextProto = resolved.protocol.lowercase(Locale.ROOT)
+            if (nextProto != "http" && nextProto != "https") {
+                throw java.io.IOException("重定向目标协议不受支持：$nextProto")
+            }
+            if ((requireHttps || currentProto == "https") && nextProto != "https") {
+                throw java.io.IOException("拒绝从 HTTPS 降级重定向至非加密协议：$nextProto")
+            }
+            validateHttpDownloadTarget(resolved, allowLoopback = originIsLoopback)
+            return resolved
+        }
+
+        internal fun openLocalLoopbackBearerConnection(
+            port: Int,
+            path: String,
+            bearerToken: String,
+            method: String = "GET",
+            connectTimeoutMs: Int = 350,
+            readTimeoutMs: Int = 800,
+            contentType: String? = null,
+            doOutput: Boolean = false,
+        ): HttpURLConnection {
+            val normalizedPath = if (path.startsWith("/")) path else "/$path"
+            return (URL("http://127.0.0.1:$port$normalizedPath").openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                requestMethod = method
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
+                this.doOutput = doOutput
+                setRequestProperty("Authorization", "Bearer $bearerToken")
+                if (!contentType.isNullOrEmpty()) {
+                    setRequestProperty("Content-Type", contentType)
+                }
+            }
+        }
+
+        internal fun openHttpFollowingRedirectsCore(
+            rawUrl: String,
+            rangeStart: Long = 0L,
+            isCancelled: () -> Boolean = { false },
+            onConnectionChanged: (HttpURLConnection?) -> Unit = {},
+            onConnectionClosed: (HttpURLConnection) -> Unit = {},
+            originIsLoopbackOverride: Boolean? = null,
+        ): HttpURLConnection {
+            val (initialUrl, detectedOriginIsLoopback) = validateInitialHttpDownloadUrl(rawUrl)
+            val originIsLoopback = originIsLoopbackOverride ?: detectedOriginIsLoopback
+            var currentUrl = initialUrl
+            for (hop in 0 until 8) {
+                if (isCancelled()) throw BootstrapCancelledException()
+                val currentClass = validateHttpDownloadTarget(currentUrl, allowLoopback = originIsLoopback || hop == 0)
+                val rawConn = if (currentClass == HostClassification.LOOPBACK) {
+                    currentUrl.openConnection(Proxy.NO_PROXY)
+                } else {
+                    currentUrl.openConnection()
+                }
+                val conn = (rawConn as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    connectTimeout = 15_000
+                    readTimeout = 30_000
+                    requestMethod = "GET"
+                    setRequestProperty("User-Agent", "GrassBag-Android/1.0")
+                    setRequestProperty("Accept", "application/octet-stream, */*")
+                    setRequestProperty("Accept-Encoding", "identity")
+                    if (rangeStart > 0L) {
+                        setRequestProperty("Range", "bytes=$rangeStart-")
+                    }
+                }
+                onConnectionChanged(conn)
+                if (isCancelled()) {
+                    runCatching { conn.disconnect() }
+                    onConnectionClosed(conn)
+                    throw BootstrapCancelledException()
+                }
+                val code = try {
+                    conn.responseCode
+                } catch (t: Throwable) {
+                    runCatching { conn.disconnect() }
+                    onConnectionClosed(conn)
+                    throw t
+                }
+                if (code in listOf(301, 302, 303, 307, 308)) {
+                    val rawLoc = conn.getHeaderField("Location")
+                    runCatching { conn.disconnect() }
+                    onConnectionClosed(conn)
+                    if (rawLoc == null) {
+                        throw java.io.IOException("重定向缺少 Location 头 (HTTP $code)")
+                    }
+                    currentUrl = resolveValidatedRedirectUrl(
+                        currentUrl = currentUrl,
+                        rawLocation = rawLoc,
+                        originIsLoopback = originIsLoopback,
+                    )
+                    continue
+                }
+                return conn
+            }
+            throw java.io.IOException("下载重定向次数过多")
         }
     }
 }

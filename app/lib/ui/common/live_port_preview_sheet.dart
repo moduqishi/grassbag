@@ -728,24 +728,41 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
     BuildContext context, {
     required GrassBagTokens t,
   }) {
-    final isSolid = resolveAmbientGlassTier(context) == GrassBagGlassTier.solid;
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
     final highContrast = MediaQuery.highContrastOf(context);
     final accent = t.isDark ? t.primaryHi : t.primary;
     final neutralSurfaceTint = t.isDark
         ? const Color(0xFF141518).withValues(alpha: isSolid ? 1.0 : 0.70)
         : Colors.white.withValues(alpha: isSolid ? 1.0 : 0.54);
     final inspectActive = _inspectMode && _activePort != null;
-    final borderShape = RoundedSuperellipseBorder(
-      borderRadius: BorderRadius.circular(18),
-      side: inspectActive
-          ? BorderSide(
-              color: t.ok.withValues(alpha: t.isDark ? 0.86 : 0.76),
-              width: 1.4,
-            )
-          : (highContrast
-              ? BorderSide(color: t.sepStrong, width: 1.1)
-              : BorderSide.none),
-    );
+    // Single-layer boundary expression: never stack an outer border or colored
+    // spread shadow on top of GrassBagFresnelRimPainter. Paint the active/tier
+    // hairline in foregroundPainter so an opaque WebView never occludes it.
+    final useFresnelRim = !inspectActive && !isSolid && !highContrast;
+    final BorderSide frameSide;
+    if (highContrast) {
+      frameSide = BorderSide(
+        color: inspectActive ? t.ok : t.sepStrong,
+        width: 1.1,
+      );
+    } else if (inspectActive) {
+      frameSide = BorderSide(
+        color: t.ok.withValues(
+          alpha: isSolid
+              ? (t.isDark ? 0.72 : 0.64)
+              : (t.isDark ? 0.56 : 0.46),
+        ),
+        width: isSolid ? 1.0 : 0.9,
+      );
+    } else if (isSolid) {
+      frameSide = BorderSide(
+        color: t.sep.withValues(alpha: t.isDark ? 0.18 : 0.15),
+        width: 0.55,
+      );
+    } else {
+      frameSide = BorderSide.none;
+    }
 
     final Widget content;
     if (_proxyError != null) {
@@ -832,28 +849,26 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
               right: 12,
               child: Center(
                 child: GrassBagFresnelGlassSurface(
+                  key: const ValueKey('live-port-inspect-pill'),
                   isPill: true,
                   innerWell: true,
                   paintTopSheen: false,
-                  tintColor: t.isDark
-                      ? const Color(0xD8131417)
-                      : Colors.white.withValues(alpha: 0.90),
+                  tintColor: isSolid
+                      ? t.cardSolid
+                      : (t.isDark
+                          ? const Color(0xD8131417)
+                          : Colors.white.withValues(alpha: 0.90)),
                   padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Container(
+                        key: const ValueKey('live-port-inspect-dot'),
                         width: 6.5,
                         height: 6.5,
                         decoration: BoxDecoration(
                           color: t.ok,
                           shape: BoxShape.circle,
-                          boxShadow: [
-                            BoxShadow(
-                              color: t.ok.withValues(alpha: 0.52),
-                              blurRadius: 6,
-                            ),
-                          ],
                         ),
                       ),
                       const SizedBox(width: 6),
@@ -878,30 +893,35 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
       );
     }
 
-    return AnimatedContainer(
-      duration: GrassBagMotion.duration(context, const Duration(milliseconds: 180)),
-      curve: Curves.easeOutCubic,
+    // Keep DecoratedBox/CustomPaint tree depth constant across inspect and tier
+    // switches so the underlying WebViewWidget never unmounts/remounts.
+    return DecoratedBox(
+      key: const ValueKey('live-port-preview-frame'),
       decoration: ShapeDecoration(
-        shape: RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(18)),
-        shadows: [
-          BoxShadow(
-            color: t.ok.withValues(
-              alpha: inspectActive ? (t.isDark ? 0.24 : 0.16) : 0.0,
-            ),
-            blurRadius: 12,
-            spreadRadius: 0.4,
-            blurStyle: BlurStyle.outer,
-          ),
-        ],
+        color: neutralSurfaceTint,
+        shape: RoundedSuperellipseBorder(
+          borderRadius: BorderRadius.circular(18),
+        ),
       ),
-      foregroundDecoration: ShapeDecoration(shape: borderShape),
-      child: GrassBagFresnelGlassSurface(
-        borderRadius: 18,
-        innerWell: true,
-        paintTopSheen: false,
-        tintColor: neutralSurfaceTint,
-        clipBehavior: Clip.antiAlias,
-        child: content,
+      child: CustomPaint(
+        foregroundPainter: useFresnelRim
+            ? GrassBagFresnelRimPainter(
+                isDark: t.isDark,
+                borderRadius: 18,
+                accent: t.primaryHi,
+                innerWell: true,
+                frosted: ambientTier == GrassBagGlassTier.frosted,
+                paintTopSheen: false,
+              )
+            : PreviewFrameBorderPainter(
+                borderRadius: 18,
+                side: frameSide,
+              ),
+        child: ClipRSuperellipse(
+          borderRadius: BorderRadius.circular(18),
+          clipBehavior: Clip.antiAlias,
+          child: content,
+        ),
       ),
     );
   }
@@ -988,6 +1008,35 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
       ],
     );
   }
+}
+
+/// Paints a single crisp superellipse border over the preview content without
+/// stacking with [GrassBagFresnelRimPainter] or adding outer shadows.
+@visibleForTesting
+class PreviewFrameBorderPainter extends CustomPainter {
+  const PreviewFrameBorderPainter({
+    required this.borderRadius,
+    required this.side,
+  });
+
+  final double borderRadius;
+  final BorderSide side;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (side == BorderSide.none || side.width <= 0 || side.color.a <= 0) {
+      return;
+    }
+    final shape = RoundedSuperellipseBorder(
+      borderRadius: BorderRadius.circular(borderRadius),
+      side: side,
+    );
+    shape.paint(canvas, Offset.zero & size);
+  }
+
+  @override
+  bool shouldRepaint(covariant PreviewFrameBorderPainter oldDelegate) =>
+      oldDelegate.borderRadius != borderRadius || oldDelegate.side != side;
 }
 
 class _ToolbarGlassIconButton extends StatelessWidget {

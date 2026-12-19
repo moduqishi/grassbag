@@ -611,7 +611,7 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
     final updatableCount = visiblePlugins.where((p) => p.installed && p.updateAvailable).length +
         ((!state.activeHost.isLocal &&
                 state.activeHost.helperUpdateAvailable &&
-                !visiblePlugins.any((p) => p.id == 'dsh-gbridge' && p.updateAvailable))
+                !visiblePlugins.any((p) => state.kernel.bundles.isBridgePlugin(p.id) && p.updateAvailable))
             ? 1
             : 0);
     return GrassBagCard(
@@ -1256,7 +1256,7 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
                 PluginIconAvatar(
                   iconDataUrl: item.iconDataUrl,
                   hasUi: item.labels.any((l) => l.toLowerCase().contains('ui')),
-                  official: item.name.startsWith('@deepseek-ai/'),
+                  official: state.kernel.bundles.isOfficialBundle(item.name),
                   enabled: true,
                   size: 40,
                 ),
@@ -1883,6 +1883,7 @@ class _MarketPluginDetailSheetBodyState extends ConsumerState<_MarketPluginDetai
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final tier = ref.watch(appProvider.select((s) => s.glassTier));
+    final kernel = ref.watch(appProvider.select((s) => s.kernel));
     final ctrl = ref.read(appProvider.notifier);
     final e = widget.entry;
     final specToInstall = (_selectedVersion.isNotEmpty && _selectedVersion != 'latest')
@@ -1897,7 +1898,7 @@ class _MarketPluginDetailSheetBodyState extends ConsumerState<_MarketPluginDetai
             PluginIconAvatar(
               iconDataUrl: e.iconDataUrl,
               hasUi: e.labels.any((l) => l.toLowerCase().contains('ui')),
-              official: e.name.startsWith('@deepseek-ai/'),
+              official: kernel.bundles.isOfficialBundle(e.name),
               enabled: true,
               size: 48,
             ),

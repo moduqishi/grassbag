@@ -67,7 +67,7 @@ class _MockAltKernelAdapter implements AgentKernelPort {
   KernelSettingsPort get settingsPort => const _MockAltSettingsPort();
 
   @override
-  KernelBundlePolicy get bundlePolicy => DshBundlePolicy.instance;
+  KernelBundlePolicy get bundlePolicy => const _MockAltBundlePolicy();
 
   @override
   SchemaNormalizerPort get schemaNormalizer => DshSchemaNormalizer.instance;
@@ -840,12 +840,26 @@ void main() {
       expect(port.formatMcpPluginDisabledHint(), contains('mcp-manager'));
     });
 
-    test('DshBundlePolicy centralizes hidden core bundles and restricted built-in chat check', () {
+    test('DshBundlePolicy centralizes hidden core bundles, official scope, bridge plugin and restricted built-in chat check', () {
       const policy = DshBundlePolicy.instance;
       expect(policy.hiddenCoreBundles.length, 8);
       expect(policy.isHiddenCoreBundle('@deepseek-ai/dsh-base'), isTrue);
       expect(policy.isHiddenCoreBundle('@deepseek-ai/dsh-web-app'), isTrue);
       expect(policy.isHiddenCoreBundle('third-party-plugin'), isFalse);
+
+      expect(policy.isOfficialBundle('@deepseek-ai/dsh-web-app'), isTrue);
+      expect(policy.isOfficialBundle('@deepseek-ai/dsh-mcp'), isTrue);
+      expect(policy.isOfficialBundle('@acme/alt-plugin'), isFalse);
+      expect(policy.isOfficialBundle('third-party-plugin'), isFalse);
+
+      expect(policy.formatBundleDisplayName('@deepseek-ai/dsh-web-app'), 'dsh-web-app');
+      expect(policy.formatBundleDisplayName('third-party-plugin'), 'third-party-plugin');
+
+      expect(policy.isBridgePlugin('dsh-gbridge'), isTrue);
+      expect(policy.isBridgePlugin('@grassbag/dsh-gbridge'), isTrue);
+      expect(policy.isBridgePlugin('DSH-GBRIDGE'), isTrue);
+      expect(policy.isBridgePlugin('alt-bridge'), isFalse);
+      expect(policy.isBridgePlugin(''), isFalse);
 
       expect(
         policy.isRestrictedBuiltInChatPreset(
@@ -1748,6 +1762,72 @@ void main() {
       expect(content.contains('_resolveSchemasteryRef'), isFalse);
     });
 
+    test('non-DSH AgentKernelPort routes official bundle & bridge plugin checks through KernelBundlePolicy (R16-A2)', () {
+      const AgentKernelPort altPort = _MockAltKernelAdapter();
+      expect(altPort.bundles.isOfficialBundle('@acme/alt-weather'), isTrue);
+      expect(altPort.bundles.isOfficialBundle('@deepseek-ai/dsh-weather'), isFalse);
+      expect(altPort.bundles.formatBundleDisplayName('@acme/alt-weather'), 'alt-weather');
+      expect(
+        altPort.bundles.formatBundleDisplayName('@deepseek-ai/dsh-weather'),
+        '@deepseek-ai/dsh-weather',
+      );
+      expect(altPort.bundles.isBridgePlugin('alt-bridge'), isTrue);
+      expect(altPort.bundles.isBridgePlugin('@acme/alt-bridge'), isTrue);
+      expect(altPort.bundles.isBridgePlugin('dsh-gbridge'), isFalse);
+      expect(altPort.bundles.isBridgePlugin('@grassbag/dsh-gbridge'), isFalse);
+      expect(altPort.descriptor.bridgePackageName, 'alt-bridge');
+    });
+
+    test('all files under app/lib/ui/ have zero direct kernel/dsh/ imports or exports (R16-A2)', () {
+      final uiDir = Directory('lib/ui').existsSync()
+          ? Directory('lib/ui')
+          : Directory('app/lib/ui');
+      expect(uiDir.existsSync(), isTrue);
+
+      final dartFiles = uiDir
+          .listSync(recursive: true)
+          .whereType<File>()
+          .where((f) => f.path.endsWith('.dart'))
+          .toList(growable: false);
+      expect(dartFiles.length, greaterThan(10));
+
+      final dshDirectiveRe = RegExp(
+        r'''^\s*(import|export)\s+['"][^'"]*kernel/dsh/''',
+        multiLine: true,
+      );
+      for (final file in dartFiles) {
+        final content = file.readAsStringSync();
+        expect(
+          dshDirectiveRe.hasMatch(content),
+          isFalse,
+          reason: '${file.path} MUST NOT directly import or export kernel/dsh/.',
+        );
+        expect(
+          content.contains('kernel/dsh/'),
+          isFalse,
+          reason: '${file.path} MUST NOT reference kernel/dsh/ directly.',
+        );
+      }
+
+      final schemasterySrc = resolveAppFile('lib/ui/sdui/schemastery_form.dart');
+      expect(schemasterySrc.contains('DshKernelAdapter'), isFalse);
+      expect(schemasterySrc.contains('kDefaultAgentKernel'), isTrue);
+
+      final pluginsCenterSrc = resolveAppFile('lib/ui/features/plugins_center_page.dart');
+      expect(pluginsCenterSrc.contains('@deepseek-ai/'), isFalse);
+      expect(pluginsCenterSrc.contains('dsh-gbridge'), isFalse);
+      expect(pluginsCenterSrc.contains('bundles.isOfficialBundle('), isTrue);
+      expect(pluginsCenterSrc.contains('bundles.isBridgePlugin('), isTrue);
+
+      final appStateSrc = resolveAppFile('lib/state/app_state.dart');
+      final nonCommentAppStateLines = appStateSrc
+          .split('\n')
+          .where((line) => !line.trimLeft().startsWith('//'))
+          .join('\n');
+      expect(nonCommentAppStateLines.contains('@deepseek-ai/'), isFalse);
+      expect(nonCommentAppStateLines.contains('dsh-gbridge'), isFalse);
+    });
+
     test('app_state Mini-App check & RPC channel narrow segments contain zero hardcoded DSH literals', () {
       final appStateSrc = resolveAppFile('lib/state/app_state.dart');
 
@@ -1968,6 +2048,49 @@ void main() {
       );
     });
   });
+}
+
+class _MockAltBundlePolicy implements KernelBundlePolicy {
+  const _MockAltBundlePolicy();
+
+  static const String _officialScopePrefix = '@acme/';
+  static const String _bridgePluginId = 'alt-bridge';
+
+  @override
+  Set<String> get hiddenCoreBundles => const {'@acme/alt-core'};
+
+  @override
+  bool isHiddenCoreBundle(String bundleId) =>
+      hiddenCoreBundles.contains(bundleId);
+
+  @override
+  bool isOfficialBundle(String bundleId) =>
+      bundleId.trim().startsWith(_officialScopePrefix);
+
+  @override
+  String formatBundleDisplayName(String bundleId) =>
+      bundleId.startsWith(_officialScopePrefix)
+          ? bundleId.substring(_officialScopePrefix.length)
+          : bundleId;
+
+  @override
+  bool isBridgePlugin(String pluginId) {
+    final id = pluginId.trim().toLowerCase();
+    if (id.isEmpty) return false;
+    return id == _bridgePluginId || id.endsWith('/$_bridgePluginId');
+  }
+
+  @override
+  bool isRestrictedBuiltInChatPreset({
+    required String kernelVersion,
+    required String presetId,
+    required String presetSource,
+    required String? bundleName,
+    required bool managedByApp,
+    required bool enabled,
+    required bool isBroken,
+  }) =>
+      false;
 }
 
 class _CustomCookieAuthPolicy implements KernelAuthPolicy {

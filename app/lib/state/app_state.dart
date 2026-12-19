@@ -13237,7 +13237,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return false;
     }
     if (boundClient.isVanillaDirect) {
-      showToast('完整 ZIP 导出需要连接助手插件（dsh-gbridge），直连模式可使用 Markdown 导出', tone: ToastTone.info);
+      final bridgePkg = state.kernel.descriptor.bridgePackageName.trim();
+      final bridgeLabel = bridgePkg.isNotEmpty ? '（$bridgePkg）' : '';
+      showToast('完整 ZIP 导出需要连接助手插件$bridgeLabel，直连模式可使用 Markdown 导出', tone: ToastTone.info);
       return false;
     }
     final boundSessionId = cur.id;
@@ -16802,6 +16804,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
     final rawBundles = bundlesResp['bundles'];
     final mappedPlugins = <PluginItem>[];
+    final bundlePolicy = state.kernel.bundles;
     if (rawBundles is List) {
       for (final b in rawBundles) {
         if (b is! Map) continue;
@@ -16809,7 +16812,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         if (id.isEmpty) continue;
         final meta = b['meta'] is Map ? Map<String, dynamic>.from(b['meta'] as Map) : const <String, dynamic>{};
         final readOnlyReason = b['readOnlyReason']?.toString();
-        final official = b['official'] == true || id.startsWith('@deepseek-ai/');
+        final official = b['official'] == true || bundlePolicy.isOfficialBundle(id);
         final availability = b['availability']?.toString() ??
             (b['installed'] == false ? 'missing' : (official ? 'installation' : 'profile'));
         final installed = b['installed'] != false && availability != 'missing';
@@ -16863,7 +16866,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           return raw.map((e) => e.toString().trim()).where((s) => s.isNotEmpty).toList(growable: false);
         }
 
-        final fallbackDisplayName = id.replaceFirst('@deepseek-ai/', '');
+        final fallbackDisplayName = bundlePolicy.formatBundleDisplayName(id);
         final title = _pickLocalizedText(meta['title'] ?? b['title'], fallbackDisplayName);
         final desc = _pickLocalizedText(meta['description'] ?? b['description'], '$_kernelName 插件扩展包');
         final rawVersion = b['version']?.toString().trim() ?? '';
@@ -17507,6 +17510,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     var totalUpdates = 0;
     try {
       final pluginLatestMap = <String, ({String latest, bool available})>{};
+      final bridgePkg = state.kernel.descriptor.bridgePackageName.trim();
+      final bundlePolicy = state.kernel.bundles;
       String? helperLatest;
       bool usedHostAutoUpdater = false;
 
@@ -17520,7 +17525,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           final avail = bUp['updateAvailable'] == true;
           if (lat != null && lat.isNotEmpty) {
             helperLatest = lat;
-            pluginLatestMap['dsh-gbridge'] = (latest: lat, available: avail);
+            if (bridgePkg.isNotEmpty) {
+              pluginLatestMap[bridgePkg] = (latest: lat, available: avail);
+            }
           }
         }
         final pList = status['pluginUpdates'];
@@ -17552,8 +17559,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           helperLatest = targetBridgeVer;
           final curParsed = parseAppVersion(activeHost.helperVersion ?? '');
           final latParsed = parseAppVersion(targetBridgeVer);
-          if (curParsed != null && latParsed != null) {
-            pluginLatestMap['dsh-gbridge'] = (
+          if (curParsed != null && latParsed != null && bridgePkg.isNotEmpty) {
+            pluginLatestMap[bridgePkg] = (
               latest: targetBridgeVer,
               available: compareAppVersions(latParsed, curParsed) > 0,
             );
@@ -17562,7 +17569,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         final registryCandidates = state.plugins.where(
           (p) =>
               p.installed &&
-              p.id != 'dsh-gbridge' &&
+              !bundlePolicy.isBridgePlugin(p.id) &&
               p.availability == 'profile' &&
               (p.updateKind == null || p.updateKind == 'registry'),
         );
@@ -17629,8 +17636,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             ];
 
       final helperHasUp = nextHosts.where((h) => h.id == hostId).firstOrNull?.helperUpdateAvailable == true;
-      final pluginUpCount = nextPlugins.where((p) => p.id != 'dsh-gbridge' && p.updateAvailable).length;
-      final bridgePluginMarked = nextPlugins.any((p) => p.id == 'dsh-gbridge' && p.updateAvailable);
+      final pluginUpCount = nextPlugins.where((p) => !bundlePolicy.isBridgePlugin(p.id) && p.updateAvailable).length;
+      final bridgePluginMarked = nextPlugins.any((p) => bundlePolicy.isBridgePlugin(p.id) && p.updateAvailable);
       totalUpdates = pluginUpCount + ((helperHasUp || bridgePluginMarked) ? 1 : 0);
 
       state = state.copyWith(
@@ -17704,11 +17711,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
 
       if (!handledByHostEndpoint) {
+        final bundlePolicy = state.kernel.bundles;
         final filter = (names != null && names.isNotEmpty) ? names.toSet() : null;
         final targets = state.plugins
             .where(
               (p) =>
-                  p.id != 'dsh-gbridge' &&
+                  !bundlePolicy.isBridgePlugin(p.id) &&
                   p.updateAvailable &&
                   (filter == null || filter.contains(p.id)),
             )
@@ -18770,7 +18778,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return;
     }
     if (client.isVanillaDirect) {
-      showToast('一键参数补全需要目标主机启用 dsh-gbridge 插件', tone: ToastTone.info);
+      final bridgePkg = state.kernel.descriptor.bridgePackageName.trim();
+      final bridgeHint = bridgePkg.isNotEmpty ? ' $bridgePkg ' : '连接助手';
+      showToast('一键参数补全需要目标主机启用$bridgeHint插件', tone: ToastTone.info);
       return;
     }
     try {

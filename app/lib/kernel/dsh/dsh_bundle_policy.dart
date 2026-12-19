@@ -22,6 +22,8 @@ class DshBundlePolicy implements KernelBundlePolicy {
     '@deepseek-ai/dsh-experimental-tool-worktree',
   };
 
+  static const String officialScopePrefix = '@deepseek-ai/';
+  static const String bridgePluginId = 'dsh-gbridge';
   static const String webAppBundleName = '@deepseek-ai/dsh-web-app';
 
   @override
@@ -30,6 +32,23 @@ class DshBundlePolicy implements KernelBundlePolicy {
   @override
   bool isHiddenCoreBundle(String bundleId) =>
       kHiddenCoreBundles.contains(bundleId);
+
+  @override
+  bool isOfficialBundle(String bundleId) =>
+      bundleId.trim().startsWith(officialScopePrefix);
+
+  @override
+  String formatBundleDisplayName(String bundleId) =>
+      bundleId.startsWith(officialScopePrefix)
+          ? bundleId.substring(officialScopePrefix.length)
+          : bundleId;
+
+  @override
+  bool isBridgePlugin(String pluginId) {
+    final id = pluginId.trim().toLowerCase();
+    if (id.isEmpty) return false;
+    return id == bridgePluginId || id.endsWith('/$bridgePluginId');
+  }
 
   @override
   bool isRestrictedBuiltInChatPreset({

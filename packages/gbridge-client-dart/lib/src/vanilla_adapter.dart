@@ -3108,16 +3108,119 @@ class VanillaDshAdapter {
     return {'v': 1, 'result': res};
   }
 
+  static final RegExp _asciiControlChars = RegExp(r'[\x00-\x1F\x7F]');
+
+  static String _normalizeHost(String host) {
+    var normalized = host.trim().toLowerCase();
+    if (normalized.startsWith('[') &&
+        normalized.endsWith(']') &&
+        normalized.length >= 2) {
+      normalized = normalized.substring(1, normalized.length - 1);
+    }
+    return normalized;
+  }
+
   Future<Map<String, dynamic>> completeAccountSignInCallback(String callbackUrl) async {
-    final parsed = Uri.tryParse(callbackUrl.trim());
-    if (parsed == null || (parsed.scheme != 'http' && parsed.scheme != 'https')) {
+    if (_asciiControlChars.hasMatch(callbackUrl)) {
       throw const GbridgeException(
         status: 400,
         code: 'gbridge/validation_error',
         message: 'Invalid DeepSeek sign-in callback URL',
       );
     }
+    final trimmed = callbackUrl.trim();
+    if (trimmed.isEmpty) {
+      throw const GbridgeException(
+        status: 400,
+        code: 'gbridge/validation_error',
+        message: 'Invalid DeepSeek sign-in callback URL',
+      );
+    }
+    final parsed = Uri.tryParse(trimmed);
+    if (parsed == null ||
+        (parsed.scheme != 'http' && parsed.scheme != 'https') ||
+        parsed.host.isEmpty) {
+      throw const GbridgeException(
+        status: 400,
+        code: 'gbridge/validation_error',
+        message: 'Invalid DeepSeek sign-in callback URL',
+      );
+    }
+    if (parsed.userInfo.isNotEmpty) {
+      throw const GbridgeException(
+        status: 400,
+        code: 'gbridge/validation_error',
+        message: 'DeepSeek sign-in callback URL must not include userinfo',
+      );
+    }
+    if (_asciiControlChars.hasMatch(parsed.path) ||
+        _asciiControlChars.hasMatch(parsed.query)) {
+      throw const GbridgeException(
+        status: 400,
+        code: 'gbridge/validation_error',
+        message: 'DeepSeek sign-in callback URL contains invalid control characters',
+      );
+    }
+    final normalizedHost = _normalizeHost(parsed.host);
+    final endpointHost = transport.endpoint.baseUri == null
+        ? ''
+        : _normalizeHost(transport.endpoint.baseUri!.host);
+    final isAllowedHost = normalizedHost == '127.0.0.1' ||
+        normalizedHost == 'localhost' ||
+        normalizedHost == '::1' ||
+        (endpointHost.isNotEmpty && normalizedHost == endpointHost);
+    if (!isAllowedHost) {
+      throw const GbridgeException(
+        status: 400,
+        code: 'gbridge/validation_error',
+        message: 'DeepSeek sign-in callback URL host is not allowed',
+      );
+    }
+    final pathAndAuthority = trimmed.split(RegExp(r'[?#]')).first;
+    final schemeEnd = pathAndAuthority.indexOf('://');
+    final pathStart =
+        schemeEnd >= 0 ? pathAndAuthority.indexOf('/', schemeEnd + 3) : -1;
+    final rawPath =
+        pathStart >= 0 ? pathAndAuthority.substring(pathStart) : '/';
     final targetPath = parsed.path.isEmpty ? '/' : parsed.path;
+    final String rawDecodedPath;
+    final String decodedPath;
+    try {
+      rawDecodedPath = Uri.decodeComponent(rawPath);
+      decodedPath = Uri.decodeComponent(targetPath);
+    } catch (_) {
+      throw const GbridgeException(
+        status: 400,
+        code: 'gbridge/validation_error',
+        message: 'DeepSeek sign-in callback URL path contains invalid percent-encoding',
+      );
+    }
+    final isAllowedCallbackPath =
+        !pathAndAuthority.contains('\\') &&
+        !rawDecodedPath.contains('..') &&
+        !rawDecodedPath.contains('\\') &&
+        !rawDecodedPath.contains('\u0000') &&
+        !rawDecodedPath.contains('//') &&
+        !_asciiControlChars.hasMatch(rawDecodedPath) &&
+        !decodedPath.contains('..') &&
+        !decodedPath.contains('\\') &&
+        !decodedPath.contains('\u0000') &&
+        !decodedPath.contains('//') &&
+        !_asciiControlChars.hasMatch(decodedPath) &&
+        (decodedPath == '/callback' ||
+            decodedPath.startsWith('/callback/') ||
+            decodedPath.startsWith('/oauth/') ||
+            decodedPath.startsWith('/auth/') ||
+            decodedPath.startsWith('/api/oauth/') ||
+            decodedPath.startsWith('/api/auth/') ||
+            decodedPath.startsWith('/api/account/'));
+    if (!isAllowedCallbackPath) {
+      throw GbridgeException(
+        status: 403,
+        code: 'gbridge/callback_path_forbidden',
+        message: 'Callback URL path "$targetPath" is not an allowed OAuth callback path',
+      );
+    }
     final res = await transport.requestPreview(
       'GET',
       targetPath,

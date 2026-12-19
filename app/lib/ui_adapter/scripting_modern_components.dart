@@ -2680,7 +2680,8 @@ class _ScriptingMapViewState extends State<ScriptingMapView> {
   @override
   Widget build(BuildContext context) {
     final style = GrassBagIos27Style.of(context);
-    final isDark = style.isDark;
+    final theme = resolveMiniAppShellTheme(context);
+    final isDark = theme.isDark;
     final resolvedRadius = style.scaleRadius(widget.cornerRadius);
     final selectedMarker = widget.markers
         .where((m) => m.id == _selectedMarkerId)
@@ -2758,6 +2759,7 @@ class _ScriptingMapViewState extends State<ScriptingMapView> {
                               marker,
                               viewport,
                               style,
+                              theme: theme,
                               isDark: isDark,
                               selected: marker.id == _selectedMarkerId,
                             ),
@@ -2774,7 +2776,7 @@ class _ScriptingMapViewState extends State<ScriptingMapView> {
                     child: IgnorePointer(
                       child: _AppleMapFrostedGlass(
                         key: const ValueKey('scripting-map-hud-badge'),
-                        isDark: isDark,
+                        tier: widget.tier,
                         borderRadius: 999,
                         padding: const EdgeInsets.symmetric(
                           horizontal: 10,
@@ -2812,7 +2814,7 @@ class _ScriptingMapViewState extends State<ScriptingMapView> {
                     top: 10,
                     right: 10,
                     child: _AppleMapFrostedGlass(
-                      isDark: isDark,
+                      tier: widget.tier,
                       borderRadius: 12,
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
@@ -2863,7 +2865,7 @@ class _ScriptingMapViewState extends State<ScriptingMapView> {
                     bottom: 10,
                     child: _AppleMapFrostedGlass(
                       key: const ValueKey('scripting-map-callout'),
-                      isDark: isDark,
+                      tier: widget.tier,
                       borderRadius: 16,
                       padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
                       child: Row(
@@ -2997,6 +2999,7 @@ class _ScriptingMapViewState extends State<ScriptingMapView> {
     ScriptingMapMarker marker,
     Size viewport,
     GrassBagIos27Style style, {
+    required MiniAppThemeData theme,
     required bool isDark,
     required bool selected,
   }) {
@@ -3050,25 +3053,21 @@ class _ScriptingMapViewState extends State<ScriptingMapView> {
               ),
               const SizedBox(height: 1),
               Container(
+                key: ValueKey('scripting-map-marker-label-${marker.id}'),
                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
                 decoration: BoxDecoration(
-                  color: isDark
-                      ? const Color(0xD61C1C1E)
-                      : const Color(0xE8FFFFFF),
+                  color: (theme.highContrast || theme.reduceTransparency)
+                      ? theme.colors.surfaceSolid
+                      : theme.colors.surfaceSolid.withValues(
+                          alpha: isDark ? 0.84 : 0.90,
+                        ),
                   borderRadius: BorderRadius.circular(6),
-                  border: Border.all(
-                    color: isDark
-                        ? Colors.white.withValues(alpha: 0.14)
-                        : Colors.black.withValues(alpha: 0.06),
-                    width: 0.5,
-                  ),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black.withValues(alpha: isDark ? 0.35 : 0.10),
-                      blurRadius: 6,
-                      offset: const Offset(0, 1.5),
-                    ),
-                  ],
+                  border: theme.highContrast
+                      ? Border.all(
+                          color: theme.colors.borderStrong,
+                          width: theme.surface.borderWidth,
+                        )
+                      : null,
                 ),
                 child: Text(
                   marker.title,
@@ -3079,7 +3078,7 @@ class _ScriptingMapViewState extends State<ScriptingMapView> {
                     fontSize: 9.5,
                     fontWeight: FontWeight.w600,
                     letterSpacing: -0.1,
-                    color: isDark ? Colors.white : const Color(0xFF1C1C1E),
+                    color: theme.colors.text,
                   ),
                 ),
               ),
@@ -3091,86 +3090,34 @@ class _ScriptingMapViewState extends State<ScriptingMapView> {
   }
 }
 
-/// Authentic Apple Maps frosted glass chrome for floating map controls & cards.
+/// Apple Maps Liquid Glass chrome delegating to [ScriptingIos27GlassSurface]
+/// so map controls & callout cards automatically track `liquid`/`frosted`/`solid`
+/// tiers as well as `highContrast` and `reduceTransparency` accessibility guardrails.
 class _AppleMapFrostedGlass extends StatelessWidget {
   const _AppleMapFrostedGlass({
     super.key,
-    required this.isDark,
     required this.borderRadius,
     required this.child,
+    this.tier = GrassBagGlassTier.liquid,
     this.padding,
   });
 
-  final bool isDark;
   final double borderRadius;
   final Widget child;
+  final GrassBagGlassTier tier;
   final EdgeInsetsGeometry? padding;
 
   @override
   Widget build(BuildContext context) {
-    final shape = borderRadius >= 900
-        ? StadiumBorder(
-            side: BorderSide(
-              color: isDark
-                  ? Colors.white.withValues(alpha: 0.16)
-                  : Colors.white.withValues(alpha: 0.72),
-              width: 0.5,
-            ),
-          )
-        : RoundedSuperellipseBorder(
-            borderRadius: BorderRadius.circular(borderRadius),
-            side: BorderSide(
-              color: isDark
-                  ? Colors.white.withValues(alpha: 0.16)
-                  : Colors.black.withValues(alpha: 0.07),
-              width: 0.5,
-            ),
-          );
-
-    final inner = Container(
+    final theme = resolveMiniAppShellTheme(context);
+    final isPill = borderRadius >= 900;
+    return ScriptingIos27GlassSurface(
+      theme: theme,
+      tier: tier,
+      isPill: isPill,
+      borderRadius: BorderRadius.circular(isPill ? 999 : borderRadius),
       padding: padding,
-      decoration: ShapeDecoration(
-        color: isDark
-            ? const Color(0xC22C2C2E)
-            : const Color(0xD8FFFFFF),
-        shape: shape,
-      ),
       child: child,
-    );
-
-    final clipped = borderRadius >= 900
-        ? ClipRRect(
-            borderRadius: BorderRadius.circular(999),
-            child: BackdropFilter(
-              filter: ui.ImageFilter.blur(sigmaX: 16, sigmaY: 16),
-              child: inner,
-            ),
-          )
-        : ClipRSuperellipse(
-            borderRadius: BorderRadius.circular(borderRadius),
-            child: BackdropFilter(
-              filter: ui.ImageFilter.blur(sigmaX: 16, sigmaY: 16),
-              child: inner,
-            ),
-          );
-
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(borderRadius >= 900 ? 999 : borderRadius),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: isDark ? 0.36 : 0.10),
-            blurRadius: 14,
-            offset: const Offset(0, 4),
-          ),
-          BoxShadow(
-            color: Colors.black.withValues(alpha: isDark ? 0.18 : 0.04),
-            blurRadius: 3,
-            offset: const Offset(0, 1),
-          ),
-        ],
-      ),
-      child: clipped,
     );
   }
 }
@@ -3925,6 +3872,32 @@ class _ScriptingVideoPlayerViewState extends State<ScriptingVideoPlayerView> {
   @override
   Widget build(BuildContext context) {
     final style = GrassBagIos27Style.of(context);
+    final shellTheme = resolveMiniAppShellTheme(context);
+    final effectiveTier = resolveMiniAppFloatingGlassTier(
+      shellTheme,
+      tier: widget.tier,
+    );
+    final isSolidVideoChrome = effectiveTier == GrassBagGlassTier.solid;
+    final videoGlassTheme = shellTheme.isDark
+        ? shellTheme
+        : MiniAppThemeResolver.resolve(
+            config: MiniAppThemeConfig(
+              preset: shellTheme.preset,
+              surfaceStyle: shellTheme.requestedSurfaceStyle,
+              colorScheme: MiniAppColorSchemePreference.dark,
+              radiusScale: shellTheme.radiusScale,
+              typographyScale: shellTheme.typographyScale,
+              density: shellTheme.density,
+              fontFamily: shellTheme.fontFamily,
+            ),
+            hostBrightness: Brightness.dark,
+            hostGlassTier: effectiveTier,
+            highContrast: shellTheme.highContrast,
+            reduceTransparency:
+                shellTheme.reduceTransparency || isSolidVideoChrome,
+            solidTier: isSolidVideoChrome,
+            reduceMotion: shellTheme.reduceMotion,
+          );
     final resolvedRadius = style.scaleRadius(widget.cornerRadius);
     final isPlaying = _state == ScriptingVideoPlayerState.playing;
     final isError = _state == ScriptingVideoPlayerState.error;
@@ -4086,92 +4059,52 @@ class _ScriptingVideoPlayerViewState extends State<ScriptingVideoPlayerView> {
                           child: GestureDetector(
                             key: const ValueKey('scripting-video-center-play'),
                             onTap: _togglePlayPause,
-                            child: DecoratedBox(
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: Colors.black.withValues(alpha: 0.34),
-                                    blurRadius: 18,
-                                    offset: const Offset(0, 6),
-                                  ),
-                                ],
-                              ),
-                              child: ClipOval(
-                                child: BackdropFilter(
-                                  filter: ui.ImageFilter.blur(
-                                    sigmaX: 20,
-                                    sigmaY: 20,
-                                  ),
-                                  child: Container(
-                                    width: 60,
-                                    height: 60,
-                                    decoration: BoxDecoration(
-                                      color: const Color(0x661C1C1E),
-                                      shape: BoxShape.circle,
-                                      border: Border.all(
-                                        color: Colors.white.withValues(alpha: 0.24),
-                                        width: 0.7,
-                                      ),
-                                    ),
-                                    child: Center(
-                                      child: Transform.translate(
-                                        offset: isPlaying
-                                            ? Offset.zero
-                                            : const Offset(2.0, 0),
-                                        child: Icon(
-                                          isPlaying
-                                              ? CupertinoIcons.pause_fill
-                                              : CupertinoIcons.play_fill,
-                                          size: 24,
-                                          color: Colors.white,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
+                            child: ScriptingIos27GlassSurface(
+                              theme: videoGlassTheme,
+                              tier: effectiveTier,
+                              isCircle: true,
+                              width: 60,
+                              height: 60,
+                              alignment: Alignment.center,
+                              clearGlass: true,
+                              tintColor: isSolidVideoChrome
+                                  ? null
+                                  : const Color(0x5216181D),
+                              child: Transform.translate(
+                                offset: isPlaying
+                                    ? Offset.zero
+                                    : const Offset(2.0, 0),
+                                child: Icon(
+                                  isPlaying
+                                      ? CupertinoIcons.pause_fill
+                                      : CupertinoIcons.play_fill,
+                                  size: 24,
+                                  color: Colors.white,
                                 ),
                               ),
                             ),
                           ),
                         ),
                 ),
-                // Bottom floating dark frosted AVKit control capsule (12pt inset margin)
+                // Bottom floating dark AVKit Liquid Glass control capsule (12pt inset margin)
                 if (widget.showControls)
                   Positioned(
                     left: 12,
                     right: 12,
                     bottom: 12,
-                    child: DecoratedBox(
+                    child: ScriptingIos27GlassSurface(
                       key: const ValueKey('scripting-video-controls'),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(18),
-                        boxShadow: [
-                          BoxShadow(
-                            color: Colors.black.withValues(alpha: 0.38),
-                            blurRadius: 20,
-                            offset: const Offset(0, 6),
-                          ),
-                        ],
-                      ),
-                      child: ClipRSuperellipse(
-                        borderRadius: BorderRadius.circular(18),
-                        child: BackdropFilter(
-                          filter: ui.ImageFilter.blur(sigmaX: 22, sigmaY: 22),
-                          child: Container(
-                            padding: const EdgeInsets.fromLTRB(12, 6, 12, 6),
-                            decoration: ShapeDecoration(
-                              color: const Color(0xB018181B),
-                              shape: RoundedSuperellipseBorder(
-                                borderRadius: BorderRadius.circular(18),
-                                side: BorderSide(
-                                  color: Colors.white.withValues(alpha: 0.16),
-                                  width: 0.5,
-                                ),
-                              ),
-                            ),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
+                      theme: videoGlassTheme,
+                      tier: effectiveTier,
+                      borderRadius: BorderRadius.circular(18),
+                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+                      clearGlass: true,
+                      tintColor: isSolidVideoChrome
+                          ? null
+                          : const Color(0x6B14161B),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
                                 // Slim AVKit progress scrubber row
                                 Row(
                                   children: [
@@ -4328,10 +4261,7 @@ class _ScriptingVideoPlayerViewState extends State<ScriptingVideoPlayerView> {
                                     ),
                                   ],
                                 ),
-                              ],
-                            ),
-                          ),
-                        ),
+                        ],
                       ),
                     ),
                   ),

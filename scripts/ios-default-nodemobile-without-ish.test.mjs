@@ -196,7 +196,7 @@ test('R9-A1: rebuild download estimate passes slotOk: false, engine_ready includ
   // 4. Local RPC server checks Bearer token (constant-time) before content-length parsing and body read loop
   const authIdx = httpServer.indexOf('Self.constantTimeEqual(auth, expectedAuth)');
   const contentLengthIdx = httpServer.indexOf('headers["content-length"]');
-  const bodySubdataIdx = httpServer.indexOf('var body = raw.subdata(in: bodyStart..<raw.count)');
+  const bodySubdataIdx = httpServer.indexOf('var body = raw.subdata(in: bodyStart..<initialBodyEnd)');
   const bodyLoopIdx = httpServer.indexOf('while body.count < expectedContentLength');
   assert.ok(authIdx > 0, 'IosLocalHttpServer.swift must perform constantTimeEqual auth check');
   assert.ok(contentLengthIdx > 0, 'IosLocalHttpServer.swift must parse content-length header');

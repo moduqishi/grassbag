@@ -5,17 +5,19 @@ public final class IosHttpStreamWriter {
   private let fd: Int32
   private let lock = NSLock()
   private var closed = false
-  private let onCloseFd: ((Int32) -> Void)?
+  private var fdClosed = false
+  private let onBeforeCloseFd: ((Int32) -> Void)?
 
-  init(fd: Int32, onCloseFd: ((Int32) -> Void)? = nil) {
+  init(fd: Int32, onBeforeCloseFd: ((Int32) -> Void)? = nil) {
     self.fd = fd
-    self.onCloseFd = onCloseFd
+    self.onBeforeCloseFd = onBeforeCloseFd
   }
 
   deinit {
     lock.lock()
-    let shouldClose = !closed
     closed = true
+    let shouldClose = !fdClosed
+    fdClosed = true
     lock.unlock()
     if shouldClose {
       closeSocket()
@@ -28,12 +30,16 @@ public final class IosHttpStreamWriter {
     lock.unlock()
   }
 
+  internal func disownFd() {
+    lock.lock()
+    closed = true
+    fdClosed = true
+    lock.unlock()
+  }
+
   private func closeSocket() {
-    if let onCloseFd = onCloseFd {
-      onCloseFd(fd)
-    } else {
-      Darwin.close(fd)
-    }
+    onBeforeCloseFd?(fd)
+    Darwin.close(fd)
   }
 
   public var isClosed: Bool {
@@ -58,8 +64,11 @@ public final class IosHttpStreamWriter {
       let footer = Data("\r\n".utf8)
       if !sendAll(header) || !sendAll(data) || !sendAll(footer) {
         closed = true
-        shouldClose = true
       }
+    }
+    if closed && !fdClosed {
+      fdClosed = true
+      shouldClose = true
     }
     lock.unlock()
     if shouldClose {
@@ -73,6 +82,9 @@ public final class IosHttpStreamWriter {
     if !closed {
       _ = sendAll(Data("0\r\n\r\n".utf8))
       closed = true
+    }
+    if !fdClosed {
+      fdClosed = true
       shouldClose = true
     }
     lock.unlock()
@@ -218,14 +230,16 @@ public final class IosLocalHttpServer {
     return true
   }
 
-  private func closeTrackedClientFd(_ fd: Int32) {
+  private func untrackClientFd(_ fd: Int32) {
     stateLock.lock()
     activeStreamWriters.removeValue(forKey: fd)
-    let shouldClose = activeClientFds.remove(fd) != nil
+    activeClientFds.remove(fd)
     stateLock.unlock()
-    if shouldClose {
-      Darwin.close(fd)
-    }
+  }
+
+  private func releaseClientFd(_ fd: Int32) {
+    untrackClientFd(fd)
+    Darwin.close(fd)
   }
 
   public func start() -> Bool {
@@ -292,23 +306,21 @@ public final class IosLocalHttpServer {
     let fd = listenFd
     listenFd = -1
     _port = 0
-    let clientFds = Array(activeClientFds)
-    activeClientFds.removeAll()
+    // Single-ownership POSIX FD model: only shutdown() in-flight client FDs while still tracked
+    // so blocked recv/send calls wake immediately without closing FDs owned by worker threads.
+    for cfd in activeClientFds {
+      Darwin.shutdown(cfd, SHUT_RDWR)
+    }
     let streamWriters = activeStreamWriters.values.compactMap { $0.value }
+    activeClientFds.removeAll()
     activeStreamWriters.removeAll()
     stateLock.unlock()
     if fd >= 0 {
       Darwin.shutdown(fd, SHUT_RDWR)
       Darwin.close(fd)
     }
-    for cfd in clientFds {
-      Darwin.shutdown(cfd, SHUT_RDWR)
-    }
     for writer in streamWriters {
       writer.markClosed()
-    }
-    for cfd in clientFds {
-      Darwin.close(cfd)
     }
   }
 
@@ -346,7 +358,7 @@ public final class IosLocalHttpServer {
           contentType: "application/json",
           body: Data("{\"ok\":false,\"error\":\"server_busy\"}".utf8)
         )
-        closeTrackedClientFd(clientFd)
+        releaseClientFd(clientFd)
         continue
       }
 
@@ -354,7 +366,9 @@ public final class IosLocalHttpServer {
       connQueue.async { [weak self] in
         defer { sem.signal() }
         guard let self else {
-          // If server deinitialized, deinit -> stop() already shut down & closed all tracked FDs.
+          // Single-ownership FD model: deinit -> stop() only shuts down client FDs,
+          // so this closure still owns clientFd and must close it once.
+          Darwin.close(clientFd)
           return
         }
         self.handleConnection(clientFd)
@@ -366,7 +380,7 @@ public final class IosLocalHttpServer {
     var handedOffToStream = false
     defer {
       if !handedOffToStream {
-        closeTrackedClientFd(fd)
+        releaseClientFd(fd)
       }
     }
     guard isClientFdActive(fd) else { return }
@@ -431,7 +445,8 @@ public final class IosLocalHttpServer {
       expectedContentLength = cl
     }
 
-    var body = raw.subdata(in: bodyStart..<raw.count)
+    let initialBodyEnd = min(raw.count, bodyStart + expectedContentLength)
+    var body = raw.subdata(in: bodyStart..<initialBodyEnd)
     while body.count < expectedContentLength {
       let n = Darwin.recv(fd, &buf, min(buf.count, expectedContentLength - body.count), 0)
       if n <= 0 {
@@ -485,10 +500,10 @@ public final class IosLocalHttpServer {
         return
       }
       let writer = IosHttpStreamWriter(fd: fd) { [weak self] closedFd in
-        self?.closeTrackedClientFd(closedFd)
+        self?.untrackClientFd(closedFd)
       }
       guard registerStreamWriter(writer, for: fd) else {
-        writer.markClosed()
+        writer.disownFd()
         return
       }
       handedOffToStream = true

@@ -131,6 +131,55 @@ struct IosContainerStandaloneTests {
     return out
   }
 
+  static func connectLoopback(_ port: UInt16) -> Int32 {
+    let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+    check(fd >= 0, "socket() succeeded")
+    var tv = timeval(tv_sec: 3, tv_usec: 0)
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = port.bigEndian
+    addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+    let rc = withUnsafePointer(to: &addr) { ptr in
+      ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+        Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+      }
+    }
+    check(rc == 0, "connect() to 127.0.0.1:\(port) succeeded (errno=\(errno))")
+    return fd
+  }
+
+  static func sendAllRaw(_ fd: Int32, _ data: Data) {
+    data.withUnsafeBytes { raw in
+      guard let base = raw.baseAddress else { return }
+      var sent = 0
+      while sent < data.count {
+        let n = Darwin.send(fd, base.advanced(by: sent), data.count - sent, 0)
+        if n < 0 && errno == EINTR { continue }
+        check(n > 0, "sendAllRaw wrote bytes")
+        sent += n
+      }
+    }
+  }
+
+  static func readAllRaw(_ fd: Int32) -> String {
+    var out = Data()
+    var buf = [UInt8](repeating: 0, count: 4096)
+    while true {
+      let n = Darwin.recv(fd, &buf, buf.count, 0)
+      if n > 0 {
+        out.append(buf, count: n)
+      } else if n < 0 && errno == EINTR {
+        continue
+      } else {
+        break
+      }
+    }
+    return String(decoding: out, as: UTF8.self)
+  }
+
   static func main() {
     let fm = FileManager.default
     let workDir = URL(fileURLWithPath: NSTemporaryDirectory())
@@ -387,6 +436,184 @@ struct IosContainerStandaloneTests {
 
       server.stop()
       check(server.port == 0, "stop resets port to 0")
+    }
+
+    // 8. Oversized initial recv buffer Content-Length exact truncation test
+    run("IosLocalHttpServer truncates oversized initial recv buffer strictly to Content-Length") {
+      let token = "cl-truncate-token-456"
+      let server = IosLocalHttpServer(token: token, maxConcurrentConnections: 8) { req in
+        if req.path == "/echo-json" {
+          if req.body.isEmpty {
+            return .json(200, ["ok": true, "bodyLen": 0, "raw": ""])
+          }
+          guard let obj = try? JSONSerialization.jsonObject(with: req.body, options: []) as? [String: Any] else {
+            return .json(400, ["ok": false, "error": "invalid_json", "bodyLen": req.body.count])
+          }
+          return .json(200, [
+            "ok": true,
+            "bodyLen": req.body.count,
+            "hello": obj["hello"] ?? "",
+            "raw": String(data: req.body, encoding: .utf8) ?? ""
+          ])
+        }
+        return .json(404, ["ok": false])
+      }
+      check(server.start(), "server started for Content-Length truncation test")
+      let port = server.port
+      defer { server.stop() }
+
+      // Case A: valid JSON body followed immediately by trailing garbage in the same TCP packet
+      do {
+        let jsonBody = "{\"hello\":\"world\"}"
+        let payload =
+          "POST /echo-json HTTP/1.1\r\n" +
+          "Host: 127.0.0.1:\(port)\r\n" +
+          "Authorization: Bearer \(token)\r\n" +
+          "Content-Length: \(jsonBody.utf8.count)\r\n" +
+          "\r\n" +
+          jsonBody +
+          "TRAILING_GARBAGE_MUST_NOT_POLLUTE_BODY_1234567890"
+        let fd = connectLoopback(port)
+        defer { Darwin.close(fd) }
+        sendAllRaw(fd, Data(payload.utf8))
+        let resp = readAllRaw(fd)
+        check(resp.hasPrefix("HTTP/1.1 200 OK"), "oversized initial recv returns 200, got: \(resp)")
+        check(resp.contains("\"bodyLen\":\(jsonBody.utf8.count)"), "body length matches exact Content-Length")
+        check(resp.contains("\"hello\":\"world\""), "JSON parsed cleanly without trailing bytes")
+        check(!resp.contains("TRAILING_GARBAGE"), "trailing bytes never leaked into request body")
+      }
+
+      // Case B: Content-Length: 0 with trailing bytes in the same TCP packet
+      do {
+        let payload =
+          "POST /echo-json HTTP/1.1\r\n" +
+          "Host: 127.0.0.1:\(port)\r\n" +
+          "Authorization: Bearer \(token)\r\n" +
+          "Content-Length: 0\r\n" +
+          "\r\n" +
+          "UNEXPECTED_TRAILING_AFTER_ZERO_CL"
+        let fd = connectLoopback(port)
+        defer { Darwin.close(fd) }
+        sendAllRaw(fd, Data(payload.utf8))
+        let resp = readAllRaw(fd)
+        check(resp.hasPrefix("HTTP/1.1 200 OK"), "Content-Length 0 with trailing bytes returns 200")
+        check(resp.contains("\"bodyLen\":0"), "Content-Length 0 yields empty body")
+      }
+
+      // Case C: built-in /v1/python/exec route with trailing bytes after JSON body must not fail with invalid_json_body
+      do {
+        let jsonBody = "{\"args\":[\"-c\",\"print(1)\"]}"
+        let payload =
+          "POST /v1/python/exec HTTP/1.1\r\n" +
+          "Host: 127.0.0.1:\(port)\r\n" +
+          "Authorization: Bearer \(token)\r\n" +
+          "Content-Length: \(jsonBody.utf8.count)\r\n" +
+          "\r\n" +
+          jsonBody +
+          "EXTRA_PIPELINED_GARBAGE"
+        let fd = connectLoopback(port)
+        defer { Darwin.close(fd) }
+        sendAllRaw(fd, Data(payload.utf8))
+        let resp = readAllRaw(fd)
+        check(resp.hasPrefix("HTTP/1.1 200 OK"), "/v1/python/exec with trailing bytes parses JSON cleanly, got: \(resp)")
+        check(!resp.contains("invalid_json_body"), "/v1/python/exec did not fail JSON parsing")
+      }
+    }
+
+    // 9. Concurrent streaming writes during server.stop() single-ownership FD race test
+    run("IosLocalHttpServer stop() during concurrent streaming writes avoids FD reuse race") {
+      let token = "stream-stop-race-789"
+      let rounds = 4
+      let streamsPerRound = 6
+
+      for round in 0..<rounds {
+        let startedGroup = DispatchGroup()
+        let writersDoneGroup = DispatchGroup()
+        let stateLock = NSLock()
+        var startedCount = 0
+
+        let server = IosLocalHttpServer(token: token, maxConcurrentConnections: 16) { req in
+          if req.path == "/stream-race" {
+            return .stream { writer in
+              stateLock.lock()
+              let shouldSignal = startedCount < streamsPerRound
+              startedCount += 1
+              stateLock.unlock()
+              if shouldSignal {
+                startedGroup.leave()
+              }
+              writersDoneGroup.enter()
+              DispatchQueue.global(qos: .userInitiated).async {
+                defer {
+                  writer.finish()
+                  writersDoneGroup.leave()
+                }
+                let pad = String(repeating: "x", count: 512)
+                for seq in 0..<2000 {
+                  if writer.isClosed { break }
+                  writer.writeNdjson(["round": round, "seq": seq, "pad": pad])
+                  if seq % 16 == 0 {
+                    usleep(1000)
+                  }
+                }
+              }
+            }
+          }
+          return .json(404, ["ok": false])
+        }
+
+        check(server.start(), "race round \(round) server started")
+        let port = server.port
+
+        var clientFds: [Int32] = []
+        let readersDoneGroup = DispatchGroup()
+
+        for _ in 0..<streamsPerRound {
+          startedGroup.enter()
+          let cfd = connectLoopback(port)
+          clientFds.append(cfd)
+          let reqText =
+            "GET /stream-race HTTP/1.1\r\n" +
+            "Host: 127.0.0.1:\(port)\r\n" +
+            "Authorization: Bearer \(token)\r\n" +
+            "\r\n"
+          sendAllRaw(cfd, Data(reqText.utf8))
+          readersDoneGroup.enter()
+          DispatchQueue.global(qos: .userInitiated).async {
+            _ = readAllRaw(cfd)
+            readersDoneGroup.leave()
+          }
+        }
+
+        check(startedGroup.wait(timeout: .now() + 5.0) == .success, "all streams started in round \(round)")
+        usleep(15_000) // Let streaming writers actively send chunks
+
+        // Open canary pipes concurrently with stop() to detect any cross-thread close(fd) + FD reuse write pollution
+        var canaryPipes: [(Int32, Int32)] = []
+        server.stop()
+        for _ in 0..<12 {
+          var fds: [Int32] = [-1, -1]
+          if Darwin.pipe(&fds) == 0 {
+            _ = fcntl(fds[0], F_SETFL, O_NONBLOCK)
+            canaryPipes.append((fds[0], fds[1]))
+          }
+        }
+
+        check(readersDoneGroup.wait(timeout: .now() + 5.0) == .success, "all stream clients saw EOF promptly after stop() in round \(round)")
+        check(writersDoneGroup.wait(timeout: .now() + 5.0) == .success, "all stream writers exited cleanly after stop() in round \(round)")
+
+        // Verify zero stray bytes were ever written into newly allocated canary pipes
+        var probe = [UInt8](repeating: 0, count: 64)
+        for (rfd, wfd) in canaryPipes {
+          let n = Darwin.read(rfd, &probe, probe.count)
+          check(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK), "canary pipe must never receive stray HTTP/NDJSON writes")
+          Darwin.close(rfd)
+          Darwin.close(wfd)
+        }
+        for cfd in clientFds {
+          Darwin.close(cfd)
+        }
+      }
     }
 
     print("ALL \(passed) STANDALONE SWIFT TESTS PASSED")

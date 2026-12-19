@@ -600,8 +600,8 @@ class _ScriptingCollapsibleNavBarState
             widget.trailing.length >= 2 ||
             (hasTrailing && trimmedTitle.length >= 5));
 
-    const double topRowHeight = 40.0;
-    const double largeTitleRowHeight = 40.0;
+    const double topRowHeight = 44.0;
+    const double largeTitleRowHeight = 46.0;
     final double topPad =
         widget.bounded ? (topInset + (isMac ? 10.0 : 8.0)) : 4.0;
     final double searchBlockHeight = hasSearch ? 46.0 : 0.0;
@@ -765,18 +765,19 @@ class _ScriptingCollapsibleNavBarState
         : null;
 
     final inlineTitleStyle = TextStyle(
-      fontSize: 16.5 * scale,
+      fontSize: 17.0 * scale,
       fontWeight: FontWeight.w600,
-      letterSpacing: -0.25,
+      letterSpacing: -0.41,
+      height: 22.0 / 17.0,
       fontFamily: fontFamily,
       color: theme.colors.text,
     );
 
     final largeTitleStyle = TextStyle(
-      fontSize: 28.0 * scale,
+      fontSize: 34.0 * scale,
       fontWeight: FontWeight.w700,
-      letterSpacing: -0.6,
-      height: 1.15,
+      letterSpacing: 0.37,
+      height: 41.0 / 34.0,
       fontFamily: fontFamily,
       color: theme.colors.text,
     );
@@ -818,12 +819,22 @@ class _ScriptingCollapsibleNavBarState
             )
           : titleText;
 
+      final easedInline = theme.reduceMotion
+          ? inlineOpacity
+          : Curves.easeOut.transform(inlineOpacity);
+      final inlineScale = theme.reduceMotion
+          ? 1.0
+          : ui.lerpDouble(0.95, 1.0, easedInline)!;
+
       return Opacity(
-        opacity: inlineOpacity,
-        child: GbMiniAppAvoidanceRegion(
-          weight: 3.0,
-          label: 'nav_title',
-          child: island,
+        opacity: easedInline,
+        child: Transform.scale(
+          scale: inlineScale,
+          child: GbMiniAppAvoidanceRegion(
+            weight: 3.0,
+            label: 'nav_title',
+            child: island,
+          ),
         ),
       );
     }
@@ -845,7 +856,7 @@ class _ScriptingCollapsibleNavBarState
           if (hasBarContent) ...[
             if (showTopCompactRow)
               SizedBox(
-                height: 40.0,
+                height: 44.0,
                 child: Stack(
                   alignment: Alignment.center,
                   children: [
@@ -878,38 +889,44 @@ class _ScriptingCollapsibleNavBarState
                   heightFactor: largeFactor,
                   child: Opacity(
                     opacity: largeOpacity,
-                    child: Padding(
-                      padding: EdgeInsets.only(
-                        top: showTopCompactRow ? 4.0 : 0.0,
+                    child: Transform.translate(
+                      offset: Offset(
+                        0,
+                        theme.reduceMotion ? 0.0 : -6.0 * collapse,
                       ),
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.center,
-                        children: [
-                          Expanded(
-                            child: Align(
-                              alignment: Alignment.centerLeft,
-                              child: GbMiniAppAvoidanceRegion(
-                                weight: 3.0,
-                                label: 'nav_title',
-                                child: Text(
-                                  title,
-                                  key: largeOpacity > 0.5
-                                      ? const ValueKey(
-                                          'scripting-collapsible-nav-large-title',
-                                        )
-                                      : null,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: largeTitleStyle,
+                      child: Padding(
+                        padding: EdgeInsets.only(
+                          top: showTopCompactRow ? 4.0 : 0.0,
+                        ),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            Expanded(
+                              child: Align(
+                                alignment: Alignment.centerLeft,
+                                child: GbMiniAppAvoidanceRegion(
+                                  weight: 3.0,
+                                  label: 'nav_title',
+                                  child: Text(
+                                    title,
+                                    key: largeOpacity > 0.5
+                                        ? const ValueKey(
+                                            'scripting-collapsible-nav-large-title',
+                                          )
+                                        : null,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: largeTitleStyle,
+                                  ),
                                 ),
                               ),
                             ),
-                          ),
-                          if (!showTopCompactRow && trailingRow != null) ...[
-                            const SizedBox(width: 8),
-                            trailingRow,
+                            if (!showTopCompactRow && trailingRow != null) ...[
+                              const SizedBox(width: 8),
+                              trailingRow,
+                            ],
                           ],
-                        ],
+                        ),
                       ),
                     ),
                   ),
@@ -1057,20 +1074,20 @@ class _ScriptingNestedNavHostState extends State<ScriptingNestedNavHost> {
           children: [
             Icon(
               CupertinoIcons.chevron_back,
-              size: 17,
+              size: 18,
               color: theme.colors.primary,
             ),
             const SizedBox(width: 2),
             ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 96),
+              constraints: const BoxConstraints(maxWidth: 108),
               child: Text(
                 previousTitle,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  fontSize: 14.5 * theme.typography.scale,
-                  fontWeight: FontWeight.w600,
-                  letterSpacing: -0.2,
+                  fontSize: 15.5 * theme.typography.scale,
+                  fontWeight: FontWeight.w500,
+                  letterSpacing: -0.24,
                   fontFamily: theme.typography.fontFamilyName,
                   color: theme.colors.primary,
                 ),
@@ -2081,6 +2098,7 @@ class ScriptingInteractiveSheet extends StatefulWidget {
     this.onDetentChanged,
     this.tier = GrassBagGlassTier.liquid,
     this.bounded = true,
+    this.overlayMode = false,
   });
 
   final Widget backgroundChild;
@@ -2094,6 +2112,7 @@ class ScriptingInteractiveSheet extends StatefulWidget {
   final ValueChanged<ScriptingSheetDetent>? onDetentChanged;
   final GrassBagGlassTier tier;
   final bool bounded;
+  final bool overlayMode;
 
   @override
   State<ScriptingInteractiveSheet> createState() =>
@@ -2325,7 +2344,7 @@ class _ScriptingInteractiveSheetState extends State<ScriptingInteractiveSheet> {
         return Stack(
           fit: StackFit.expand,
           children: [
-            Positioned.fill(child: stagedBackground),
+            if (!widget.overlayMode) Positioned.fill(child: stagedBackground),
             if (widget.isPresented && !widget.fullScreenCover)
               Positioned.fill(
                 child: GestureDetector(

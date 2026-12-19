@@ -27,6 +27,62 @@ import 'scripting_style_modifier.dart';
 import 'scripting_webview_bridge.dart';
 import 'ui_backend.dart';
 
+/// SwiftUI `ListStyle` variants propagated down the Scripting widget tree.
+enum ScriptingListStyle {
+  insetGrouped,
+  grouped,
+  plain,
+  inset,
+  sidebar;
+
+  static ScriptingListStyle parse(Object? raw) {
+    final key = raw
+            ?.toString()
+            .trim()
+            .toLowerCase()
+            .replaceAll('_', '')
+            .replaceAll('-', '') ??
+        '';
+    return switch (key) {
+      'plain' => ScriptingListStyle.plain,
+      'grouped' => ScriptingListStyle.grouped,
+      'inset' => ScriptingListStyle.inset,
+      'sidebar' => ScriptingListStyle.sidebar,
+      _ => ScriptingListStyle.insetGrouped,
+    };
+  }
+}
+
+/// Propagates the enclosing SwiftUI `List`/`Form` style and list membership
+/// down to descendant `Section`, `Button`, and row widgets.
+class ScriptingListStyleScope extends InheritedWidget {
+  const ScriptingListStyleScope({
+    super.key,
+    required this.style,
+    this.insideList = true,
+    required super.child,
+  });
+
+  final ScriptingListStyle style;
+  final bool insideList;
+
+  static ScriptingListStyleScope? maybeOf(BuildContext context) {
+    return context.dependOnInheritedWidgetOfExactType<ScriptingListStyleScope>();
+  }
+
+  static ScriptingListStyle styleOf(BuildContext context) {
+    return maybeOf(context)?.style ?? ScriptingListStyle.insetGrouped;
+  }
+
+  static bool isInsideList(BuildContext context) {
+    return maybeOf(context)?.insideList == true;
+  }
+
+  @override
+  bool updateShouldNotify(covariant ScriptingListStyleScope oldWidget) =>
+      oldWidget.style != style || oldWidget.insideList != insideList;
+}
+
 /// Renders a resolved [ScriptingVNode] tree produced by [ScriptingEngine] into native
 /// GrassBag UI Adapter / Impeller Liquid Glass widgets.
 ///
@@ -257,8 +313,10 @@ class _ScNodeWidget extends StatelessWidget {
         return Text(
           text,
           style: TextStyle(
-            fontSize: 14,
-            height: 1.4,
+            fontSize: 17.0,
+            fontWeight: FontWeight.w400,
+            letterSpacing: -0.41,
+            height: 22.0 / 17.0,
             color: fg ?? t.text,
           ),
         );
@@ -1382,31 +1440,14 @@ class _ScNodeWidget extends StatelessWidget {
     double? spacing,
     Color? fg,
   }) {
-    final gap = spacing ?? _asDouble(props['spacing']) ?? 10.0;
-    final frame = props['frame'];
-    final hasFixedFrame = frame is Map && (frame['width'] != null || frame['height'] != null);
+    final gap = spacing ?? _asDouble(props['spacing']) ?? 8.0;
     final validChildren = [
       for (final c in node.children)
         if (c != null && c is! bool) c,
     ];
-    final onlyInlineLeaves = validChildren.isNotEmpty &&
-        validChildren.every(
-          (c) =>
-              c is! ScriptingVNode ||
-              const <String>{
-                'Text',
-                'Image',
-                'Label',
-                'ProgressView',
-                'Circle',
-                'Capsule',
-                'TimerText',
-                'DateLabel',
-              }.contains(c.tag),
-        );
     final align = _parseCrossAlign(
       props['alignment'],
-      defaultStretch: !hasFixedFrame && !insideHorizontal && !onlyInlineLeaves,
+      fallback: CrossAxisAlignment.center,
     );
     final hasSpacer = validChildren.any((c) => c is ScriptingVNode && c.tag == 'Spacer');
 
@@ -1415,11 +1456,21 @@ class _ScNodeWidget extends StatelessWidget {
       var nonSpacerCount = 0;
       for (final c in validChildren) {
         if (c is ScriptingVNode && c.tag == 'Spacer') {
+          final minLen = _asDouble(c.props['minLength']) ?? _asDouble(c.props['size']);
           if (expandSpacers) {
-            widgets.add(const Spacer());
+            if (minLen != null && minLen > 0) {
+              widgets.add(
+                Expanded(
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(minHeight: minLen),
+                  ),
+                ),
+              );
+            } else {
+              widgets.add(const Spacer());
+            }
           } else {
-            final minLen = _asDouble(c.props['minLength']) ?? _asDouble(c.props['size']) ?? 12.0;
-            widgets.add(SizedBox(height: minLen));
+            widgets.add(SizedBox(height: minLen ?? 8.0));
           }
           continue;
         }
@@ -1448,35 +1499,69 @@ class _ScNodeWidget extends StatelessWidget {
   }) {
     final gap = _asDouble(props['spacing']) ?? 8.0;
     final align = _parseRowCrossAlign(props['alignment']);
-    final hasSpacer = !unboundedWidth && node.children.any((c) => c is ScriptingVNode && c.tag == 'Spacer');
-    final children = <Widget>[];
-    var nonSpacerCount = 0;
+    final validChildren = [
+      for (final c in node.children)
+        if (c != null && c is! bool) c,
+    ];
+    final hasSpacer = validChildren.any((c) => c is ScriptingVNode && c.tag == 'Spacer');
+    final hasFlex = validChildren.any(
+      (c) =>
+          c is ScriptingVNode &&
+          (((c.props['flex'] as num?)?.toInt() ?? 0) > 0 || _wantsFlexibleInRow(c)),
+    );
 
-    for (final c in node.children) {
-      if (c == null || c is bool) continue;
-      if (c is ScriptingVNode && c.tag == 'Spacer') {
-        children.add(unboundedWidth ? const SizedBox(width: 12) : const Spacer());
-        continue;
+    Widget buildRow(bool boundedWidth) {
+      final canExpand = boundedWidth && !unboundedWidth;
+      final children = <Widget>[];
+      var nonSpacerCount = 0;
+
+      for (final c in validChildren) {
+        if (c is ScriptingVNode && c.tag == 'Spacer') {
+          final minLen = _asDouble(c.props['minLength']) ?? _asDouble(c.props['size']);
+          if (canExpand) {
+            if (minLen != null && minLen > 0) {
+              children.add(
+                Expanded(
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(minWidth: minLen),
+                  ),
+                ),
+              );
+            } else {
+              children.add(const Spacer());
+            }
+          } else {
+            children.add(SizedBox(width: minLen ?? 8.0));
+          }
+          continue;
+        }
+        if (nonSpacerCount > 0 && gap > 0) {
+          children.add(SizedBox(width: gap));
+        }
+        nonSpacerCount++;
+        final built = _renderChild(c, fg: fg, inHorizontal: true);
+        final flexVal = c is ScriptingVNode ? (c.props['flex'] as num?)?.toInt() : null;
+        if (canExpand && flexVal != null && flexVal > 0) {
+          children.add(Expanded(flex: flexVal, child: built));
+        } else if (canExpand && c is ScriptingVNode && _wantsFlexibleInRow(c)) {
+          children.add(Flexible(child: built));
+        } else {
+          children.add(built);
+        }
       }
-      if (nonSpacerCount > 0 && gap > 0) {
-        children.add(SizedBox(width: gap));
-      }
-      nonSpacerCount++;
-      final built = _renderChild(c, fg: fg, inHorizontal: true);
-      final flexVal = c is ScriptingVNode ? (c.props['flex'] as num?)?.toInt() : null;
-      if (!unboundedWidth && flexVal != null && flexVal > 0) {
-        children.add(Expanded(flex: flexVal, child: built));
-      } else if (!unboundedWidth && c is ScriptingVNode && _wantsFlexibleInRow(c)) {
-        children.add(Flexible(child: built));
-      } else {
-        children.add(built);
-      }
+
+      return Row(
+        crossAxisAlignment: align,
+        mainAxisSize: (canExpand && hasSpacer) ? MainAxisSize.max : MainAxisSize.min,
+        children: children,
+      );
     }
 
-    return Row(
-      crossAxisAlignment: align,
-      mainAxisSize: hasSpacer ? MainAxisSize.max : MainAxisSize.min,
-      children: children,
+    if (unboundedWidth || (!hasSpacer && !hasFlex)) {
+      return buildRow(!unboundedWidth);
+    }
+    return LayoutBuilder(
+      builder: (_, box) => buildRow(box.hasBoundedWidth),
     );
   }
 
@@ -1980,155 +2065,329 @@ class _ScNodeWidget extends StatelessWidget {
     );
   }
 
+  double _rowSeparatorIndent(Object? raw) {
+    if (raw is ScriptingVNode) {
+      if (raw.tag == 'Label') return 44.0;
+      if ((raw.tag == 'NavigationLink' ||
+              raw.tag == 'Button' ||
+              raw.tag == 'Toggle' ||
+              raw.tag == 'DisclosureGroup') &&
+          (raw.props['systemImage'] != null || raw.props['icon'] != null)) {
+        return 44.0;
+      }
+      if (raw.tag == 'HStack') {
+        for (final c in raw.children) {
+          if (c == null || c is bool) continue;
+          if (c is ScriptingVNode && (c.tag == 'Image' || c.tag == 'Avatar')) {
+            return 52.0;
+          }
+          break;
+        }
+      }
+    }
+    return 16.0;
+  }
+
+  Widget _buildListRowContent(
+    Widget child, {
+    double horizontalPadding = 16.0,
+  }) {
+    return ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 44.0),
+      child: Padding(
+        padding: EdgeInsets.symmetric(
+          horizontal: horizontalPadding,
+          vertical: 10.0,
+        ),
+        child: Align(
+          alignment: Alignment.centerLeft,
+          child: child,
+        ),
+      ),
+    );
+  }
+
   Widget _buildListOrForm(BuildContext context, GrassBagTokens t, Color? fg) {
-    final listStyleRaw = (props['listStyle'] ?? 'insetGrouped').toString().trim().toLowerCase();
-    final plainStyle = listStyleRaw == 'plain';
-    final groupedEdgeStyle = listStyleRaw == 'grouped';
+    final listStyle = ScriptingListStyle.parse(props['listStyle']);
+    final isPlain = listStyle == ScriptingListStyle.plain;
+    final isGrouped = listStyle == ScriptingListStyle.grouped;
+    final isInset = listStyle == ScriptingListStyle.inset;
+    final isGroupedBg = listStyle == ScriptingListStyle.insetGrouped ||
+        isGrouped ||
+        listStyle == ScriptingListStyle.sidebar;
     final hideSep = (props['listRowSeparator'] ?? '').toString().toLowerCase() == 'hidden';
     final sepTint = GrassBagUiAdapter.resolveColor(props['listRowSeparatorTint'], t) ?? t.sep;
     final searchCfg = suppressSearchable ? null : props['searchable'];
     final refreshCb = _callbackProp(['refreshable', 'onRefresh']);
-    final widgets = <Widget>[];
-    final looseBuffer = <Widget>[];
+    final iosStyle = GrassBagIos27Style.of(context);
+    final shellTheme = resolveMiniAppShellTheme(context, tier: tier);
+    final useGlassCards = tier != GrassBagGlassTier.solid &&
+        shellTheme.surface.useBackdropBlur &&
+        !iosStyle.highContrast &&
+        !iosStyle.reduceTransparency &&
+        shellTheme.surfaceStyle != MiniAppSurfaceStyle.solid;
+    final cardRadius = iosStyle.scaleRadius(
+      listStyle == ScriptingListStyle.sidebar ? 12.0 : 14.0,
+    );
 
-    void flushLoose() {
-      if (looseBuffer.isEmpty) return;
-      if (widgets.isNotEmpty) widgets.add(const SizedBox(height: 16));
-      final col = GbGroupedCardScope(
-        insideGroupedCard: !plainStyle,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            for (var i = 0; i < looseBuffer.length; i++) ...[
-              if (i > 0 && !hideSep)
-                Divider(
-                  height: 0.5,
-                  thickness: 0.5,
-                  indent: plainStyle ? 0 : 16,
-                  color: sepTint,
-                )
-              else if (i > 0)
-                const SizedBox(height: 6),
-              Padding(
-                padding: EdgeInsets.symmetric(
-                  horizontal: plainStyle ? 0 : 16,
-                  vertical: 9,
-                ),
-                child: looseBuffer[i],
-              ),
-            ],
-          ],
+    // Flatten top-level Fragment & static ForEach children so SliverList.builder
+    // virtualizes every row lazily without eagerly building off-screen widgets.
+    final flatItems = <Object>[];
+    void collectItems(List<Object?> source) {
+      for (final c in source) {
+        if (c == null || c is bool) continue;
+        if (c is ScriptingVNode && c.isFragment) {
+          collectItems(c.children);
+        } else if (c is ScriptingVNode &&
+            c.tag == 'ForEach' &&
+            c.props['data'] == null &&
+            c.props['count'] == null) {
+          collectItems(c.children);
+        } else {
+          flatItems.add(c);
+        }
+      }
+    }
+
+    collectItems(node.children);
+
+    bool isSectionLike(Object item) =>
+        item is ScriptingVNode &&
+        (item.tag == 'Section' ||
+            item.tag == 'Card' ||
+            item.tag == 'HeroCard' ||
+            item.tag == 'GroupBox' ||
+            item.tag == 'DisclosureGroup');
+
+    // Precompute lightweight virtualized descriptors (zero widget creation yet).
+    final entries = <({
+      Object raw,
+      bool isBlock,
+      bool isFirstInGroup,
+      bool isLastInGroup,
+      bool addTopGap,
+    })>[];
+
+    for (var i = 0; i < flatItems.length; i++) {
+      final item = flatItems[i];
+      final block = isSectionLike(item);
+      if (block) {
+        entries.add((
+          raw: item,
+          isBlock: true,
+          isFirstInGroup: true,
+          isLastInGroup: true,
+          addTopGap: i > 0,
+        ));
+      } else {
+        final prevIsLoose = i > 0 && !isSectionLike(flatItems[i - 1]);
+        final nextIsLoose = i + 1 < flatItems.length && !isSectionLike(flatItems[i + 1]);
+        entries.add((
+          raw: item,
+          isBlock: false,
+          isFirstInGroup: !prevIsLoose,
+          isLastInGroup: !nextIsLoose,
+          addTopGap: i > 0 && !prevIsLoose,
+        ));
+      }
+    }
+
+    Widget buildEntry(BuildContext ctx, int index) {
+      final entry = entries[index];
+      if (entry.isBlock) {
+        final rendered = _renderChild(entry.raw, fg: fg);
+        if (!entry.addTopGap) return rendered;
+        return Padding(
+          padding: EdgeInsets.only(top: isPlain ? 8.0 : 18.0),
+          child: rendered,
+        );
+      }
+
+      final rowWidget = GbGroupedCardScope(
+        insideGroupedCard: !isPlain && !isInset,
+        child: _buildListRowContent(
+          _renderChild(entry.raw, fg: fg),
+          horizontalPadding: isInset ? 0.0 : 16.0,
         ),
       );
-      if (plainStyle) {
-        widgets.add(col);
-      } else if (groupedEdgeStyle) {
-        widgets.add(
-          Container(
-            decoration: BoxDecoration(
-              color: t.card,
-              border: Border.symmetric(
-                horizontal: BorderSide(color: t.sep, width: 0.5),
-              ),
+      final indent = _rowSeparatorIndent(entry.raw);
+      final showTopSep = !entry.isFirstInGroup && !hideSep;
+
+      Widget rowWithSep = Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (showTopSep)
+            Divider(
+              height: 0.5,
+              thickness: 0.5,
+              indent: isInset ? 0.0 : indent,
+              color: sepTint,
             ),
-            child: col,
+          rowWidget,
+        ],
+      );
+
+      if (isPlain || isInset) {
+        if (!entry.addTopGap) return rowWithSep;
+        return Padding(
+          padding: const EdgeInsets.only(top: 8.0),
+          child: rowWithSep,
+        );
+      }
+
+      if (isGrouped) {
+        rowWithSep = DecoratedBox(
+          decoration: BoxDecoration(
+            color: t.cardSolid,
+            border: Border(
+              top: entry.isFirstInGroup
+                  ? BorderSide(color: t.sep, width: 0.5)
+                  : BorderSide.none,
+              bottom: entry.isLastInGroup
+                  ? BorderSide(color: t.sep, width: 0.5)
+                  : BorderSide.none,
+            ),
           ),
+          child: rowWithSep,
         );
       } else {
-        final iosStyle = GrassBagIos27Style.of(context);
-        widgets.add(
-          GrassBagNeutralGlassCard(
-            borderRadius: iosStyle.scaleRadius(20.0),
-            padding: const EdgeInsets.symmetric(vertical: 2),
-            child: col,
+        // insetGrouped / sidebar: seamless rounded corners across virtualized rows
+        final radius = BorderRadius.vertical(
+          top: entry.isFirstInGroup ? Radius.circular(cardRadius) : Radius.zero,
+          bottom: entry.isLastInGroup ? Radius.circular(cardRadius) : Radius.zero,
+        );
+        final cardColor = useGlassCards
+            ? t.card.withValues(alpha: t.isDark ? 0.82 : 0.90)
+            : t.cardSolid;
+        rowWithSep = DecoratedBox(
+          decoration: ShapeDecoration(
+            color: cardColor,
+            shape: RoundedSuperellipseBorder(borderRadius: radius),
+          ),
+          child: ClipRSuperellipse(
+            borderRadius: radius,
+            child: rowWithSep,
           ),
         );
       }
-      looseBuffer.clear();
+
+      if (!entry.addTopGap) return rowWithSep;
+      return Padding(
+        padding: const EdgeInsets.only(top: 18.0),
+        child: rowWithSep,
+      );
     }
 
-    for (final c in node.children) {
-      if (c == null || c is bool) continue;
-      if (c is ScriptingVNode &&
-          (c.tag == 'Section' ||
-              c.tag == 'Card' ||
-              c.tag == 'HeroCard' ||
-              c.tag == 'GroupBox' ||
-              c.tag == 'DisclosureGroup')) {
-        flushLoose();
-        if (widgets.isNotEmpty) widgets.add(const SizedBox(height: 16));
-        widgets.add(_renderChild(c, fg: fg));
-      } else {
-        looseBuffer.add(_renderChild(c, fg: fg));
-      }
-    }
-    flushLoose();
-
-    Widget buildListColumn({required bool showInlineRefreshButton}) => Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (searchCfg is Map)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 12),
-                child: GbMiniAppAvoidanceRegion(
-                  weight: 2.4,
-                  label: 'list_search',
-                  child: _buildSearchBarFromConfig(context, searchCfg),
-                ),
-              ),
-            if (showInlineRefreshButton && refreshCb != null)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 8),
-                child: Align(
-                  alignment: Alignment.centerRight,
-                  child: GrassBagSecondaryGlassButton(
-                    label: '刷新',
-                    icon: CupertinoIcons.refresh,
-                    height: 30,
-                    tier: tier,
-                    onTap: () => _fire(refreshCb),
-                  ),
-                ),
-              ),
-            ...widgets,
-          ],
+    Widget wrapScope(Widget child) => ScriptingListStyleScope(
+          style: listStyle,
+          insideList: true,
+          child: child,
         );
 
-    return LayoutBuilder(
-      builder: (ctx, box) {
-        if (!box.hasBoundedHeight) {
-          return buildListColumn(showInlineRefreshButton: true);
-        }
-        final botPad = MediaQuery.paddingOf(ctx).bottom;
-        final isWide = box.maxWidth >= 760.0;
-        final hPad = groupedEdgeStyle ? 0.0 : 16.0;
-        return CustomScrollView(
-          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-          physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
-          slivers: [
-            if (refreshCb != null)
-              CupertinoSliverRefreshControl(
-                onRefresh: () async {
-                  HapticFeedback.lightImpact();
-                  await engine.invokeCallback(refreshCb);
-                },
-              ),
-            SliverPadding(
-              padding: EdgeInsets.fromLTRB(hPad, 10, hPad, 56 + botPad),
-              sliver: SliverToBoxAdapter(
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(maxWidth: isWide ? 740.0 : double.infinity),
-                    child: buildListColumn(showInlineRefreshButton: false),
+    return wrapScope(
+      LayoutBuilder(
+        builder: (ctx, box) {
+          if (!box.hasBoundedHeight) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (searchCfg is Map)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 12),
+                    child: GbMiniAppAvoidanceRegion(
+                      weight: 2.4,
+                      label: 'list_search',
+                      child: _buildSearchBarFromConfig(ctx, searchCfg),
+                    ),
                   ),
-                ),
+                if (refreshCb != null)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Align(
+                      alignment: Alignment.centerRight,
+                      child: GrassBagSecondaryGlassButton(
+                        label: '刷新',
+                        icon: CupertinoIcons.refresh,
+                        height: 30,
+                        tier: tier,
+                        onTap: () => _fire(refreshCb),
+                      ),
+                    ),
+                  ),
+                for (var i = 0; i < entries.length; i++) buildEntry(ctx, i),
+              ],
+            );
+          }
+
+          final botPad = MediaQuery.paddingOf(ctx).bottom;
+          final isWide = box.maxWidth >= 760.0;
+          final hPad = (isGrouped || isPlain)
+              ? 0.0
+              : (listStyle == ScriptingListStyle.sidebar ? 12.0 : 16.0);
+
+          Widget constrainWide(Widget w) {
+            if (!isWide) return w;
+            return Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 740.0),
+                child: w,
               ),
+            );
+          }
+
+          final scrollView = CustomScrollView(
+            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+            physics: const BouncingScrollPhysics(
+              parent: AlwaysScrollableScrollPhysics(),
             ),
-          ],
-        );
-      },
+            slivers: [
+              if (refreshCb != null)
+                CupertinoSliverRefreshControl(
+                  onRefresh: () async {
+                    HapticFeedback.lightImpact();
+                    await engine.invokeCallback(refreshCb);
+                  },
+                ),
+              if (searchCfg is Map)
+                SliverPadding(
+                  padding: EdgeInsets.fromLTRB(
+                    hPad == 0.0 ? 16.0 : hPad,
+                    10,
+                    hPad == 0.0 ? 16.0 : hPad,
+                    8,
+                  ),
+                  sliver: SliverToBoxAdapter(
+                    child: constrainWide(
+                      GbMiniAppAvoidanceRegion(
+                        weight: 2.4,
+                        label: 'list_search',
+                        child: _buildSearchBarFromConfig(ctx, searchCfg),
+                      ),
+                    ),
+                  ),
+                ),
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(
+                  hPad,
+                  searchCfg is Map ? 4 : 10,
+                  hPad,
+                  56 + botPad,
+                ),
+                sliver: SliverList.builder(
+                  itemCount: entries.length,
+                  itemBuilder: (itemCtx, idx) =>
+                      constrainWide(buildEntry(itemCtx, idx)),
+                ),
+              ),
+            ],
+          );
+
+          if (!isGroupedBg) return scrollView;
+          return ColoredBox(color: t.bgGrouped, child: scrollView);
+        },
+      ),
     );
   }
 
@@ -2139,6 +2398,15 @@ class _ScNodeWidget extends StatelessWidget {
     Color? fg,
   ) {
     final iosStyle = GrassBagIos27Style.of(context);
+    final listScope = ScriptingListStyleScope.maybeOf(context);
+    final isSectionInList = node.tag == 'Section' && listScope != null;
+    final activeListStyle = listScope?.style ?? ScriptingListStyle.insetGrouped;
+    final isPlainSection = isSectionInList &&
+        (activeListStyle == ScriptingListStyle.plain ||
+            activeListStyle == ScriptingListStyle.inset);
+    final isGroupedEdgeSection =
+        isSectionInList && activeListStyle == ScriptingListStyle.grouped;
+
     final header = props['header'] ?? props['title'];
     final footer = props['footer'] ?? props['subtitle'];
     final hideSep = (props['listRowSeparator'] ?? '').toString().toLowerCase() == 'hidden';
@@ -2158,10 +2426,21 @@ class _ScNodeWidget extends StatelessWidget {
     final shellTheme = resolveMiniAppShellTheme(context, tier: tier);
     final useRealGlassCard = explicitSurface == MiniAppSurfaceStyle.liquidGlass ||
         explicitSurface == MiniAppSurfaceStyle.frosted;
+    final allowNaturalGlass = tier != GrassBagGlassTier.solid &&
+        shellTheme.surface.useBackdropBlur &&
+        !iosStyle.highContrast &&
+        !iosStyle.reduceTransparency &&
+        shellTheme.surfaceStyle != MiniAppSurfaceStyle.solid;
     final cardRadius = iosStyle.scaleRadius(
-      _asDouble(props['cornerRadius']) ?? 20.0,
+      _asDouble(props['cornerRadius']) ??
+          (node.tag == 'Section' ? 14.0 : 20.0),
     );
+
+    final rowHPad =
+        (isSectionInList && activeListStyle == ScriptingListStyle.inset) ? 0.0 : 16.0;
+
     final cardInner = GbGroupedCardScope(
+      insideGroupedCard: !isPlainSection,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,
@@ -2171,17 +2450,75 @@ class _ScNodeWidget extends StatelessWidget {
               Divider(
                 height: iosStyle.borderWidth,
                 thickness: iosStyle.borderWidth,
-                indent: 16,
+                indent: rowHPad == 0.0 ? 0.0 : _rowSeparatorIndent(validRaw[i]),
                 color: sepTint,
               ),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
-              child: children[i],
+            _buildListRowContent(
+              children[i],
+              horizontalPadding: rowHPad,
             ),
           ],
         ],
       ),
     );
+
+    Widget buildBody() {
+      if (singleDisclosure) return children.first;
+      if (useRealGlassCard) {
+        return GrassBagGlass(
+          tier: resolveMiniAppFloatingGlassTier(shellTheme, tier: tier),
+          borderRadius: cardRadius,
+          useCardQuality: true,
+          clearGlass: explicitSurface == MiniAppSurfaceStyle.liquidGlass,
+          clipBehavior: Clip.antiAlias,
+          child: cardInner,
+        );
+      }
+      // SwiftUI `List(listStyle="plain")` / `inset`: NO card border/frame!
+      if (isPlainSection) {
+        return cardInner;
+      }
+      if (isGroupedEdgeSection) {
+        return DecoratedBox(
+          decoration: BoxDecoration(
+            color: t.cardSolid,
+            border: Border.symmetric(
+              horizontal: BorderSide(color: t.sep, width: 0.5),
+            ),
+          ),
+          child: cardInner,
+        );
+      }
+      if (allowNaturalGlass) {
+        return GrassBagNeutralGlassCard(
+          borderRadius: cardRadius,
+          padding: EdgeInsets.zero,
+          child: cardInner,
+        );
+      }
+      // Authentic Apple `secondarySystemGroupedBackground` grouped card
+      return DecoratedBox(
+        decoration: ShapeDecoration(
+          color: t.cardSolid,
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(cardRadius),
+          ),
+        ),
+        child: ClipRSuperellipse(
+          borderRadius: BorderRadius.circular(cardRadius),
+          child: cardInner,
+        ),
+      );
+    }
+
+    // Apple HIG Section Header: 13pt Regular UPPERCASE inside insetGrouped/grouped List/Form
+    final headerText = header is ScriptingVNode ? null : header?.toString();
+    final shouldUppercaseHeader = isSectionInList &&
+        (activeListStyle == ScriptingListStyle.insetGrouped ||
+            activeListStyle == ScriptingListStyle.grouped);
+    final formattedHeader = headerText != null && shouldUppercaseHeader
+        ? headerText.toUpperCase()
+        : headerText;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -2189,48 +2526,44 @@ class _ScNodeWidget extends StatelessWidget {
       children: [
         if (header != null)
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+            padding: EdgeInsets.fromLTRB(
+              rowHPad == 0.0 ? 0.0 : 16.0,
+              isPlainSection ? 10.0 : 4.0,
+              rowHPad == 0.0 ? 0.0 : 16.0,
+              7.0,
+            ),
             child: header is ScriptingVNode
-                ? _renderChild(header, fg: iosStyle.textSecondary)
+                ? _renderChild(header, fg: t.text2)
                 : Text(
-                    header.toString(),
-                    style: iosStyle.textStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
-                      letterSpacing: 0.1,
-                      color: iosStyle.textMuted,
+                    formattedHeader ?? '',
+                    style: TextStyle(
+                      fontSize: 13.0,
+                      fontWeight: FontWeight.w400,
+                      letterSpacing: -0.08,
+                      height: 18.0 / 13.0,
+                      color: t.text2,
                     ),
                   ),
           ),
-        if (singleDisclosure)
-          children.first
-        else if (useRealGlassCard)
-          GrassBagGlass(
-            tier: resolveMiniAppFloatingGlassTier(shellTheme, tier: tier),
-            borderRadius: cardRadius,
-            useCardQuality: true,
-            clearGlass: explicitSurface == MiniAppSurfaceStyle.liquidGlass,
-            padding: const EdgeInsets.symmetric(vertical: 2),
-            clipBehavior: Clip.antiAlias,
-            child: cardInner,
-          )
-        else
-          GrassBagNeutralGlassCard(
-            borderRadius: cardRadius,
-            padding: const EdgeInsets.symmetric(vertical: 2),
-            child: cardInner,
-          ),
+        buildBody(),
         if (footer != null)
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+            padding: EdgeInsets.fromLTRB(
+              rowHPad == 0.0 ? 0.0 : 16.0,
+              7.0,
+              rowHPad == 0.0 ? 0.0 : 16.0,
+              isPlainSection ? 8.0 : 0.0,
+            ),
             child: footer is ScriptingVNode
-                ? _renderChild(footer, fg: iosStyle.textMuted)
+                ? _renderChild(footer, fg: t.text2)
                 : Text(
                     footer.toString(),
-                    style: iosStyle.textStyle(
-                      fontSize: 12,
-                      height: 1.4,
-                      color: iosStyle.textMuted,
+                    style: TextStyle(
+                      fontSize: 13.0,
+                      fontWeight: FontWeight.w400,
+                      letterSpacing: -0.08,
+                      height: 18.0 / 13.0,
+                      color: t.text2,
                     ),
                   ),
           ),
@@ -2342,94 +2675,171 @@ class _ScNodeWidget extends StatelessWidget {
     );
   }
 
+  static ({double size, FontWeight weight, double lineHeight, double tracking})?
+      _resolveDynamicTypeSpec(String rawName) {
+    return switch (rawName.trim().toLowerCase()) {
+      'largetitle' => (
+          size: 34.0,
+          weight: FontWeight.w400,
+          lineHeight: 41.0,
+          tracking: 0.37,
+        ),
+      'title' => (
+          size: 28.0,
+          weight: FontWeight.w400,
+          lineHeight: 34.0,
+          tracking: 0.36,
+        ),
+      'title2' => (
+          size: 22.0,
+          weight: FontWeight.w400,
+          lineHeight: 28.0,
+          tracking: 0.35,
+        ),
+      'title3' => (
+          size: 20.0,
+          weight: FontWeight.w400,
+          lineHeight: 25.0,
+          tracking: 0.38,
+        ),
+      'headline' => (
+          size: 17.0,
+          weight: FontWeight.w600,
+          lineHeight: 22.0,
+          tracking: -0.41,
+        ),
+      'body' => (
+          size: 17.0,
+          weight: FontWeight.w400,
+          lineHeight: 22.0,
+          tracking: -0.41,
+        ),
+      'callout' => (
+          size: 16.0,
+          weight: FontWeight.w400,
+          lineHeight: 21.0,
+          tracking: -0.32,
+        ),
+      'subheadline' => (
+          size: 15.0,
+          weight: FontWeight.w400,
+          lineHeight: 20.0,
+          tracking: -0.24,
+        ),
+      'footnote' => (
+          size: 13.0,
+          weight: FontWeight.w400,
+          lineHeight: 18.0,
+          tracking: -0.08,
+        ),
+      'caption' => (
+          size: 12.0,
+          weight: FontWeight.w400,
+          lineHeight: 16.0,
+          tracking: 0.0,
+        ),
+      'caption2' => (
+          size: 11.0,
+          weight: FontWeight.w400,
+          lineHeight: 13.0,
+          tracking: 0.07,
+        ),
+      _ => null,
+    };
+  }
+
   TextStyle _resolveTextStyle(GrassBagTokens t, Color? fg) {
-    double size = 15.0;
+    // Apple HIG Dynamic Type default: `body` = 17pt Regular, 22pt lineHeight, -0.41 tracking.
+    double size = 17.0;
     FontWeight weight = FontWeight.w400;
-    double? tracking;
+    double? lineHeight = 22.0;
+    double? tracking = -0.41;
     String? fontFamily;
     List<String>? fallbackFamilies;
+
+    void applyDesign(String? rawDesign) {
+      final d = rawDesign?.trim().toLowerCase();
+      switch (d) {
+        case 'monospaced' || 'mono':
+          fontFamily = 'SF Mono';
+          fallbackFamilies = const ['Menlo', 'monospace'];
+        case 'rounded':
+          fontFamily = 'SF Pro Rounded';
+          fallbackFamilies = const ['UI-Rounded', 'SFPro', 'HiraginoSansGB', 'sans-serif'];
+        case 'serif':
+          fontFamily = 'New York';
+          fallbackFamilies = const ['Georgia', 'Times New Roman', 'serif'];
+      }
+    }
 
     final rawFont = props['font'];
     if (rawFont is num) {
       size = rawFont.toDouble();
+      lineHeight = null;
+      tracking = null;
     } else if (rawFont is String) {
-      switch (rawFont.trim().toLowerCase()) {
-        case 'largetitle':
-          size = 30;
-          weight = FontWeight.w700;
-          tracking = -0.6;
-        case 'title':
-          size = 24;
-          weight = FontWeight.w700;
-          tracking = -0.45;
-        case 'title2':
-          size = 20;
-          weight = FontWeight.w700;
-          tracking = -0.3;
-        case 'title3':
-          size = 18;
-          weight = FontWeight.w600;
-          tracking = -0.25;
-        case 'headline':
-          size = 16;
-          weight = FontWeight.w600;
-          tracking = -0.2;
-        case 'body':
-          size = 15.5;
-          tracking = -0.15;
-        case 'callout':
-          size = 15;
-          tracking = -0.15;
-        case 'subheadline':
-          size = 14;
-          weight = FontWeight.w400;
-          tracking = -0.1;
-        case 'footnote':
-          size = 12.5;
-        case 'caption':
-          size = 11.5;
-        case 'caption2':
-          size = 10.5;
-        case 'monospaced' || 'mono':
-          fontFamily = 'SF Mono';
-          fallbackFamilies = const ['Menlo', 'monospace'];
+      final spec = _resolveDynamicTypeSpec(rawFont);
+      if (spec != null) {
+        size = spec.size;
+        weight = spec.weight;
+        lineHeight = spec.lineHeight;
+        tracking = spec.tracking;
+      } else {
+        final lower = rawFont.trim().toLowerCase();
+        if (lower == 'monospaced' || lower == 'mono' || lower == 'rounded' || lower == 'serif') {
+          applyDesign(lower);
+        } else {
+          final parsedSize = double.tryParse(lower);
+          if (parsedSize != null && parsedSize > 0) {
+            size = parsedSize;
+            lineHeight = null;
+            tracking = null;
+          }
+        }
       }
     } else if (rawFont is Map) {
-      size = _asDouble(rawFont['size']) ?? size;
+      final styleName = (rawFont['style'] ?? rawFont['textStyle'] ?? rawFont['name'])?.toString();
+      if (styleName != null) {
+        final spec = _resolveDynamicTypeSpec(styleName);
+        if (spec != null) {
+          size = spec.size;
+          weight = spec.weight;
+          lineHeight = spec.lineHeight;
+          tracking = spec.tracking;
+        }
+      }
+      final mapSize = _asDouble(rawFont['size']);
+      if (mapSize != null && mapSize > 0) {
+        size = mapSize;
+        lineHeight = null;
+        tracking = null;
+      }
       if (rawFont['weight'] != null) {
         weight = _parseFontWeight(rawFont['weight'].toString(), weight);
       }
-      final design = rawFont['design']?.toString().trim().toLowerCase();
-      if (design == 'monospaced') {
-        fontFamily = 'SF Mono';
-        fallbackFamilies = const ['Menlo', 'monospace'];
-      } else if (design == 'serif') {
-        fontFamily = 'Georgia';
-        fallbackFamilies = const ['Times New Roman', 'serif'];
+      applyDesign(rawFont['design']?.toString());
+      final customFamily = rawFont['family']?.toString() ?? rawFont['fontFamily']?.toString();
+      if (customFamily != null && customFamily.trim().isNotEmpty && fontFamily == null) {
+        fontFamily = customFamily.trim();
       }
     }
 
-    final designProp = props['fontDesign']?.toString().trim().toLowerCase();
-    if (designProp == 'monospaced') {
-      fontFamily = 'SF Mono';
-      fallbackFamilies = const ['Menlo', 'monospace'];
-    } else if (designProp == 'serif') {
-      fontFamily = 'Georgia';
-      fallbackFamilies = const ['Times New Roman', 'serif'];
-    }
+    applyDesign(props['fontDesign']?.toString());
 
     if (props['fontWeight'] != null) {
       weight = _parseFontWeight(props['fontWeight'].toString(), weight);
     }
     if (_asBool(props['bold'])) weight = FontWeight.w700;
     if (_asBool(props['monospaced'])) {
-      fontFamily = 'SF Mono';
-      fallbackFamilies = const ['Menlo', 'monospace'];
+      applyDesign('monospaced');
     }
 
     final customTracking = _asDouble(props['tracking'] ?? props['kerning']);
     final lineSpacing = _asDouble(props['lineSpacing']);
     final tabular = _asBool(props['monospacedDigit']);
+    final effectiveHeight = lineSpacing != null
+        ? (1.0 + lineSpacing / math.max(10.0, size))
+        : (lineHeight != null ? (lineHeight / math.max(1.0, size)) : (22.0 / 17.0));
 
     return TextStyle(
       fontSize: size,
@@ -2442,20 +2852,22 @@ class _ScNodeWidget extends StatelessWidget {
       fontFamily: fontFamily,
       fontFamilyFallback: fallbackFamilies,
       fontFeatures: tabular ? const [FontFeature.tabularFigures()] : null,
-      height: lineSpacing != null ? (1.0 + lineSpacing / math.max(10.0, size)) : 1.38,
+      height: effectiveHeight,
       color: fg ?? t.text,
     );
   }
 
   FontWeight _parseFontWeight(String raw, FontWeight fallback) {
     return switch (raw.trim().toLowerCase()) {
-      'ultralight' || 'thin' => FontWeight.w200,
-      'light' => FontWeight.w300,
-      'regular' || 'normal' => FontWeight.w400,
-      'medium' => FontWeight.w500,
-      'semibold' => FontWeight.w600,
-      'bold' => FontWeight.w700,
-      'heavy' || 'black' => FontWeight.w800,
+      'ultralight' || '100' => FontWeight.w100,
+      'thin' || '200' => FontWeight.w200,
+      'light' || '300' => FontWeight.w300,
+      'regular' || 'normal' || '400' => FontWeight.w400,
+      'medium' || '500' => FontWeight.w500,
+      'semibold' || '600' => FontWeight.w600,
+      'bold' || '700' => FontWeight.w700,
+      'heavy' || '800' => FontWeight.w800,
+      'black' || '900' => FontWeight.w900,
       _ => fallback,
     };
   }
@@ -2740,7 +3152,8 @@ class _ScNodeWidget extends StatelessWidget {
   ) {
     final cb = _callbackProp(['action', 'onPress', 'onTap', 'onClick']);
     final role = (props['role'] ?? '').toString().trim().toLowerCase();
-    final style = (props['buttonStyle'] ?? props['variant'] ?? '').toString().trim().toLowerCase();
+    final rawStyle = (props['buttonStyle'] ?? props['variant'] ?? '').toString().trim().toLowerCase();
+    final style = rawStyle == 'automatic' ? '' : rawStyle;
     final title = props['title']?.toString() ?? props['label']?.toString();
     final sysImg = (props['systemImage'] ?? props['icon'])?.toString();
     final disabled = _asBool(props['disabled']);
@@ -2752,33 +3165,25 @@ class _ScNodeWidget extends StatelessWidget {
     final controlSize = (props['controlSize'] ?? '').toString().trim().toLowerCase();
     final double resolvedHeight = _asDouble(props['height']) ??
         switch (controlSize) {
-          'mini' => 30.0,
-          'small' => 36.0,
-          'large' => 44.0,
-          'extralarge' => 44.0,
-          _ => 40.0,
+          'mini' => 28.0,
+          'small' => 34.0,
+          'large' || 'extralarge' => 50.0,
+          _ => 38.0,
         };
     final double fontSize = switch (controlSize) {
-      'mini' => 12.2,
-      'small' => 13.2,
-      'large' || 'extralarge' => 15.0,
-      _ => 14.0,
+      'mini' => 12.0,
+      'small' => 15.0,
+      'large' || 'extralarge' => 17.0,
+      _ => 17.0,
     };
 
     final borderShapeRaw = (props['buttonBorderShape'] ?? '').toString().trim().toLowerCase();
-    final defaultCtrlRad = iosStyle.controlRadius();
     final ShapeBorder btnShape = switch (borderShapeRaw) {
-      'roundedrectangle' || 'rounded' =>
-        RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(11)),
+      'capsule' || 'pill' => const StadiumBorder(),
       'circle' => const CircleBorder(),
-      _ => defaultCtrlRad >= 900.0
-          ? const StadiumBorder()
-          : RoundedSuperellipseBorder(
-              borderRadius: BorderRadius.circular(defaultCtrlRad),
-            ),
+      _ => RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(10)),
     };
 
-    // Custom child layout button (e.g. <Button action={...}><HStack>...</HStack></Button>)
     final validChildren = [
       for (final c in node.children)
         if (c != null && c is! bool) c,
@@ -2792,34 +3197,27 @@ class _ScNodeWidget extends StatelessWidget {
               c.props['frame'] != null ||
               c.props['padding'] != null);
     });
-    if (title == null && hasCustomVNodeChild) {
-      final inner = validChildren.length == 1
-          ? _renderChild(validChildren.first, fg: fg)
-          : _buildHStack(context, t, fg: fg);
-      if (disabled) return Opacity(opacity: 0.45, child: inner);
-      return GbMiniAppAvoidanceRegion(
-        weight: 2.2,
-        label: 'button',
-        child: MouseRegion(
-          cursor: SystemMouseCursors.click,
-          child: GrassBagSpringTap(
-            haptic: true,
-            onTap: () => _fire(cb),
-            child: inner,
-          ),
-        ),
-      );
-    }
+    final isCustomChildBtn = title == null && hasCustomVNodeChild;
 
-    final labelText = (title ?? _collectText(node.children)).trim();
-    final fallbackLabel = node.tag == 'EditButton' ? '编辑' : '操作';
-    final displayLabel = labelText.isNotEmpty ? labelText : fallbackLabel;
-    final resolvedIcon = sysImg != null && sysImg.isNotEmpty ? GrassBagUiAdapter.resolveIcon(sysImg) : null;
+    final inList = ScriptingListStyleScope.isInsideList(context) ||
+        GbGroupedCardScope.isInside(context);
     final expanded = _asBool(props['expanded']);
-    final inCard = GbGroupedCardScope.isInside(context);
 
-    Widget wrapInteractive(Widget visual) {
-      final core = expanded ? SizedBox(width: double.infinity, child: visual) : visual;
+    final isBordered = style == 'bordered';
+    final isProminent = style == 'borderedprominent' ||
+        style == 'primary' ||
+        style == 'prominent';
+    final isGlass = style == 'glass' || style == 'glassprominent';
+    final hasExplicitChrome = isBordered || isProminent || isGlass;
+
+    Widget wrapInteractive(Widget visual, {bool fullRowHitArea = false}) {
+      Widget core = expanded ? SizedBox(width: double.infinity, child: visual) : visual;
+      if (fullRowHitArea) {
+        core = SizedBox(
+          width: double.infinity,
+          child: core,
+        );
+      }
       if (disabled) return Opacity(opacity: 0.44, child: core);
       return GbMiniAppAvoidanceRegion(
         weight: 2.2,
@@ -2835,53 +3233,103 @@ class _ScNodeWidget extends StatelessWidget {
       );
     }
 
-    // Authentic iOS SwiftUI `borderless` / `plain` / `automatic` (inside Settings List/Section row!)
-    final isBorderless = style == 'borderless' ||
-        style == 'plain' ||
-        (style == 'ghost' && inCard) ||
-        (style.isEmpty && inCard && !expanded);
-    if (isBorderless) {
-      final textColor = style == 'plain' ? (isDestructive ? t.err : (fg ?? t.text)) : accentColor;
-      return wrapInteractive(
-        Padding(
-          padding: EdgeInsets.symmetric(
-            horizontal: inCard ? 2 : 6,
-            vertical: inCard ? 5 : 7,
-          ),
-          child: Row(
-            mainAxisSize: expanded ? MainAxisSize.max : MainAxisSize.min,
-            mainAxisAlignment: inCard ? MainAxisAlignment.start : MainAxisAlignment.center,
-            children: [
-              if (resolvedIcon != null) ...[
-                Icon(resolvedIcon, size: fontSize + 1.5, color: textColor),
-                const SizedBox(width: 6),
-              ],
-              Flexible(
-                child: Text(
-                  displayLabel,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: fontSize,
-                    fontWeight: role == 'cancel' ? FontWeight.w600 : FontWeight.w500,
-                    letterSpacing: -0.15,
-                    color: textColor,
-                  ),
-                ),
-              ),
-            ],
-          ),
+    Widget buildCustomChild(Color contentColor, {FontWeight? weight}) {
+      final raw = validChildren.length == 1
+          ? _renderChild(validChildren.first, fg: contentColor)
+          : _buildHStack(context, t, fg: contentColor);
+      return DefaultTextStyle.merge(
+        style: TextStyle(
+          color: contentColor,
+          fontWeight: weight,
+        ),
+        child: IconTheme.merge(
+          data: IconThemeData(color: contentColor),
+          child: raw,
         ),
       );
     }
 
+    // Custom child layout button WITHOUT explicit bordered/prominent/glass style
+    if (isCustomChildBtn && !hasExplicitChrome) {
+      final childColor = style == 'plain'
+          ? (isDestructive ? t.err : (fg ?? t.text))
+          : (isDestructive ? t.err : (fg ?? accentColor));
+      final inner = buildCustomChild(childColor);
+      return wrapInteractive(
+        inList
+            ? Align(alignment: Alignment.centerLeft, child: inner)
+            : inner,
+        fullRowHitArea: inList,
+      );
+    }
+
+    final labelText = (title ?? _collectText(node.children)).trim();
+    final fallbackLabel = node.tag == 'EditButton' ? '编辑' : '操作';
+    final displayLabel = labelText.isNotEmpty ? labelText : fallbackLabel;
+    final resolvedIcon = sysImg != null && sysImg.isNotEmpty
+        ? GrassBagUiAdapter.resolveIcon(sysImg)
+        : null;
     final isCircleShape = borderShapeRaw == 'circle';
     final labelStyleRaw = props['labelStyle']?.toString().trim().toLowerCase() ?? '';
-    final isIconOnlyBtn = resolvedIcon != null &&
-        (displayLabel.trim().isEmpty || labelStyleRaw == 'icononly');
+    final isIconOnlyBtn = !isCustomChildBtn &&
+        resolvedIcon != null &&
+        (labelText.isEmpty || labelStyleRaw == 'icononly');
     final btnHorizPad = isCircleShape ? 0.0 : (isIconOnlyBtn ? 10.0 : 14.0);
 
+    // Authentic SwiftUI default (`automatic`) / `borderless` / `plain` / `ghost`:
+    // - Outside List/Form: borderless tinted text (17pt accentColor, NO 40pt solid pill)
+    // - Inside List/Form: full-row tappable borderless label (17pt accentColor)
+    if (!hasExplicitChrome) {
+      final textColor = style == 'plain'
+          ? (isDestructive ? t.err : (fg ?? t.text))
+          : accentColor;
+      if (isIconOnlyBtn) {
+        return wrapInteractive(
+          Padding(
+            padding: const EdgeInsets.all(4),
+            child: Icon(resolvedIcon, size: fontSize + 2.0, color: textColor),
+          ),
+        );
+      }
+      final content = Row(
+        mainAxisSize: (expanded || inList) ? MainAxisSize.max : MainAxisSize.min,
+        mainAxisAlignment: inList ? MainAxisAlignment.start : MainAxisAlignment.center,
+        children: [
+          if (resolvedIcon != null) ...[
+            Icon(resolvedIcon, size: fontSize + 1.0, color: textColor),
+            const SizedBox(width: 6),
+          ],
+          Flexible(
+            child: Text(
+              displayLabel,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: fontSize,
+                fontWeight: role == 'cancel' ? FontWeight.w600 : FontWeight.w400,
+                letterSpacing: -0.41,
+                height: 22.0 / 17.0,
+                color: textColor,
+              ),
+            ),
+          ),
+        ],
+      );
+      return wrapInteractive(
+        inList
+            ? content
+            : Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+                child: content,
+              ),
+        fullRowHitArea: inList,
+      );
+    }
+
     Widget buildStyledBtnContent(Color contentColor) {
+      if (isCustomChildBtn) {
+        return buildCustomChild(contentColor, weight: FontWeight.w600);
+      }
       if (isIconOnlyBtn) {
         return Center(
           child: Icon(resolvedIcon, size: fontSize + 1.0, color: contentColor),
@@ -2897,7 +3345,7 @@ class _ScNodeWidget extends StatelessWidget {
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
               if (showIcon) ...[
-                Icon(resolvedIcon, size: fontSize + 0.5, color: contentColor),
+                Icon(resolvedIcon, size: fontSize, color: contentColor),
                 if (showGap) const SizedBox(width: 6),
               ],
               if (displayLabel.trim().isNotEmpty)
@@ -2908,8 +3356,8 @@ class _ScNodeWidget extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       fontSize: fontSize,
-                      fontWeight: FontWeight.w600,
-                      letterSpacing: -0.15,
+                      fontWeight: FontWeight.w500,
+                      letterSpacing: -0.41,
                       color: contentColor,
                     ),
                   ),
@@ -2920,45 +3368,31 @@ class _ScNodeWidget extends StatelessWidget {
       );
     }
 
-    // Authentic iOS 27 SwiftUI `bordered` (`UIButton.Configuration.tinted()` soft tinted capsule)
-    if (style == 'bordered') {
-      final rimSide = BorderSide(
-        color: accentColor.withValues(alpha: iosStyle.isDark ? 0.30 : 0.22),
-        width: iosStyle.borderWidth,
-      );
-      final ShapeBorder borderedShape = switch (borderShapeRaw) {
-        'roundedrectangle' || 'rounded' => RoundedSuperellipseBorder(
-            borderRadius: BorderRadius.circular(11),
-            side: rimSide,
-          ),
-        'circle' => CircleBorder(side: rimSide),
-        _ => defaultCtrlRad >= 900.0
-            ? StadiumBorder(side: rimSide)
-            : RoundedSuperellipseBorder(
-                borderRadius: BorderRadius.circular(defaultCtrlRad),
-                side: rimSide,
-              ),
-      };
+    // Authentic iOS SwiftUI `bordered` (`UIButton.Configuration.tinted()` light tinted rounded button)
+    if (isBordered) {
+      final fgCol = iosStyle.isDark
+          ? Color.lerp(accentColor, Colors.white, 0.18)!
+          : accentColor;
       return wrapInteractive(
         Container(
-          height: resolvedHeight,
+          constraints: BoxConstraints(minHeight: resolvedHeight),
           width: isCircleShape ? resolvedHeight : null,
-          padding: EdgeInsets.symmetric(horizontal: btnHorizPad),
+          padding: EdgeInsets.symmetric(
+            horizontal: btnHorizPad,
+            vertical: isCircleShape ? 0.0 : 7.0,
+          ),
+          alignment: isCircleShape ? Alignment.center : null,
           decoration: ShapeDecoration(
-            color: accentColor.withValues(alpha: iosStyle.isDark ? 0.20 : 0.12),
-            shape: borderedShape,
+            color: accentColor.withValues(alpha: iosStyle.isDark ? 0.22 : 0.14),
+            shape: btnShape,
           ),
-          child: buildStyledBtnContent(
-            iosStyle.isDark
-                ? Color.lerp(accentColor, Colors.white, 0.18)!
-                : accentColor,
-          ),
+          child: buildStyledBtnContent(fgCol),
         ),
       );
     }
 
     // Authentic iOS 27 SwiftUI `glass` / `glassProminent` optical crystal Liquid Glass capsule
-    if (style == 'glass' || style == 'glassprominent') {
+    if (isGlass) {
       final prominent = style == 'glassprominent';
       final shellTheme = resolveMiniAppShellTheme(context, tier: tier);
       final effectiveTier = resolveMiniAppFloatingGlassTier(shellTheme, tier: tier);
@@ -3011,67 +3445,25 @@ class _ScNodeWidget extends StatelessWidget {
       );
     }
 
-    // Authentic iOS SwiftUI `borderedProminent` / `primary` (with custom tint & WCAG contrast!)
-    final isProminent = style == 'borderedprominent' || style == 'primary' || style == 'prominent';
-    if (isProminent && (tint != null || isDestructive || borderShapeRaw.isNotEmpty)) {
-      final fgCol = accentColor == t.primary
-          ? t.onPrimary
-          : MiniAppThemeColorUtils.accessibleOnColor(accentColor);
-      return wrapInteractive(
-        Container(
-          height: resolvedHeight,
-          width: isCircleShape ? resolvedHeight : null,
-          padding: EdgeInsets.symmetric(horizontal: btnHorizPad),
-          decoration: ShapeDecoration(
-            color: accentColor,
-            shape: btnShape,
-          ),
-          child: buildStyledBtnContent(fgCol),
+    // Authentic iOS SwiftUI `borderedProminent` / `primary` (solid accentColor rounded button,
+    // including custom VNode children such as `<HStack>...</HStack>`!)
+    final fgCol = accentColor == t.primary
+        ? t.onPrimary
+        : MiniAppThemeColorUtils.accessibleOnColor(accentColor);
+    return wrapInteractive(
+      Container(
+        constraints: BoxConstraints(minHeight: resolvedHeight),
+        width: isCircleShape ? resolvedHeight : null,
+        padding: EdgeInsets.symmetric(
+          horizontal: btnHorizPad,
+          vertical: isCircleShape ? 0.0 : 7.0,
         ),
-      );
-    }
-
-    final variant = switch (isDestructive ? 'danger' : style) {
-      'borderedprominent' || 'primary' || 'prominent' => GbButtonVariant.primary,
-      'danger' || 'destructive' => GbButtonVariant.danger,
-      'ghost' => GbButtonVariant.ghost,
-      _ => GbButtonVariant.secondary,
-    };
-
-    if (isIconOnlyBtn) {
-      return GbMiniAppAvoidanceRegion(
-        weight: 2.2,
-        label: 'button',
-        child: Opacity(
-          opacity: disabled ? 0.45 : 1.0,
-          child: IgnorePointer(
-            ignoring: disabled,
-            child: ScriptingIos27GlassCircleButton(
-              icon: resolvedIcon,
-              size: resolvedHeight.clamp(34.0, 42.0),
-              iconSize: 16.5,
-              tooltip: displayLabel,
-              iconColor: accentColor,
-              tier: tier,
-              onTap: () => _fire(cb),
-            ),
-          ),
+        alignment: isCircleShape ? Alignment.center : null,
+        decoration: ShapeDecoration(
+          color: accentColor,
+          shape: btnShape,
         ),
-      );
-    }
-
-    return GbMiniAppAvoidanceRegion(
-      weight: 2.2,
-      label: 'button',
-      child: backend.buildButton(
-        context,
-        label: displayLabel,
-        icon: resolvedIcon,
-        variant: variant,
-        height: resolvedHeight,
-        expanded: expanded,
-        tier: tier,
-        onTap: disabled ? null : () => _fire(cb),
+        child: buildStyledBtnContent(fgCol),
       ),
     );
   }
@@ -5713,6 +6105,8 @@ class _ScNodeWidget extends StatelessWidget {
     }
 
     // 14. alert (authentic iOS UIAlertControllerStyle.alert) & confirmationDialog (iOS ActionSheet)
+    // Presented via OverlayPortal at Overlay/Navigator level so unbounded parents never
+    // fall back to a vertical Column and ancestor ClipRRects never clip the modal.
     final isActionSheet = props['confirmationDialog'] is Map &&
         _unwrapBoolProp((props['confirmationDialog'] as Map)['isPresented']);
     final alertCfg = isActionSheet ? props['confirmationDialog'] : props['alert'];
@@ -5721,67 +6115,62 @@ class _ScNodeWidget extends StatelessWidget {
       final onDismiss = alertCfg['onDismiss'] ?? alertCfg['onChanged'];
       final aTitle = alertCfg['title']?.toString() ?? '提示';
       final aMessage = (alertCfg['message'] ?? '').toString();
-      final modalCard = isActionSheet
-          ? _buildIosActionSheetModal(
-              context,
-              t,
-              title: aTitle,
-              message: aMessage,
-              items: alertItems,
-              onDismiss: () => _dismissPresentedFlag(alertCfg['isPresented'], onDismiss),
-            )
-          : _buildIosAlertDialogModal(
-              context,
-              t,
-              title: aTitle,
-              message: aMessage,
-              items: alertItems,
-              onDismiss: () => _dismissPresentedFlag(alertCfg['isPresented'], onDismiss),
-            );
       final baseW = w;
-      w = LayoutBuilder(
-        builder: (_, box) {
-          if (!box.hasBoundedHeight) {
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                baseW,
-                const SizedBox(height: 12),
-                Center(child: modalCard),
-              ],
-            );
-          }
-          return Stack(
-            fit: StackFit.passthrough,
-            children: [
-              baseW,
-              Positioned.fill(
+      w = _ScriptingOverlayPresenter(
+        key: ValueKey('scripting-overlay-${isActionSheet ? 'action-sheet' : 'alert'}-$aTitle'),
+        isPresented: true,
+        overlayBuilder: (overlayCtx) {
+          final overlayTokens = GrassBagTokens.of(overlayCtx);
+          final modalCard = isActionSheet
+              ? _buildIosActionSheetModal(
+                  overlayCtx,
+                  overlayTokens,
+                  title: aTitle,
+                  message: aMessage,
+                  items: alertItems,
+                  onDismiss: () => _dismissPresentedFlag(alertCfg['isPresented'], onDismiss),
+                )
+              : _buildIosAlertDialogModal(
+                  overlayCtx,
+                  overlayTokens,
+                  title: aTitle,
+                  message: aMessage,
+                  items: alertItems,
+                  onDismiss: () => _dismissPresentedFlag(alertCfg['isPresented'], onDismiss),
+                );
+          return SizedBox.expand(
+            child: GestureDetector(
+              key: ValueKey(
+                isActionSheet
+                    ? 'scripting-overlay-confirmation-dialog-backdrop'
+                    : 'scripting-overlay-alert-backdrop',
+              ),
+              behavior: HitTestBehavior.opaque,
+              onTap: () => _dismissPresentedFlag(alertCfg['isPresented'], onDismiss),
+              child: Container(
+                color: Colors.black.withValues(alpha: overlayTokens.isDark ? 0.52 : 0.34),
+                padding: EdgeInsets.fromLTRB(
+                  16,
+                  MediaQuery.paddingOf(overlayCtx).top + 16,
+                  16,
+                  math.max(16.0, MediaQuery.paddingOf(overlayCtx).bottom + 12.0),
+                ),
+                alignment: isActionSheet ? Alignment.bottomCenter : Alignment.center,
                 child: GestureDetector(
-                  onTap: () => _dismissPresentedFlag(alertCfg['isPresented'], onDismiss),
-                  child: Container(
-                    color: Colors.black.withValues(alpha: t.isDark ? 0.52 : 0.34),
-                    padding: EdgeInsets.fromLTRB(
-                      16,
-                      MediaQuery.paddingOf(context).top + 16,
-                      16,
-                      math.max(16.0, MediaQuery.paddingOf(context).bottom + 12.0),
-                    ),
-                    alignment: isActionSheet ? Alignment.bottomCenter : Alignment.center,
-                    child: GestureDetector(
-                      onTap: () {}, // Prevent backdrop dismiss when tapping modal content
-                      child: modalCard,
-                    ),
-                  ),
+                  onTap: () {}, // Prevent backdrop dismiss when tapping modal content
+                  child: modalCard,
                 ),
               ),
-            ],
+            ),
           );
         },
+        child: baseW,
       );
     }
 
     // 15. Declarative `sheet` & `fullScreenCover` presentation overlays (multi-detent Liquid Glass sheet)
+    // Presented via OverlayPortal at Overlay/Navigator level so sheets always receive
+    // full bounded viewport height and are never clipped by ancestor containers.
     final isFullCover = props['fullScreenCover'] is Map &&
         _unwrapBoolProp((props['fullScreenCover'] as Map)['isPresented']);
     final sheetCfg = isFullCover ? props['fullScreenCover'] : props['sheet'];
@@ -5795,10 +6184,12 @@ class _ScNodeWidget extends StatelessWidget {
           sheetNode.props['detents'];
       final detents = ScriptingSheetDetent.parseList(detentsRaw);
       final baseW = w;
-      w = LayoutBuilder(
-        builder: (ctx, box) {
-          return ScriptingInteractiveSheet(
-            backgroundChild: baseW,
+      w = _ScriptingOverlayPresenter(
+        key: ValueKey('scripting-overlay-${isFullCover ? 'fullscreen' : 'sheet'}-$sheetTitle'),
+        isPresented: true,
+        overlayBuilder: (_) => SizedBox.expand(
+          child: ScriptingInteractiveSheet(
+            backgroundChild: const SizedBox.shrink(),
             sheetChild: _renderChild(sheetNode),
             isPresented: true,
             title: sheetTitle,
@@ -5806,9 +6197,11 @@ class _ScNodeWidget extends StatelessWidget {
             fullScreenCover: isFullCover,
             onDismiss: () => _dismissPresentedFlag(sheetCfg['isPresented'], onDismiss),
             tier: tier,
-            bounded: box.hasBoundedHeight,
-          );
-        },
+            bounded: true,
+            overlayMode: true,
+          ),
+        ),
+        child: baseW,
       );
     }
 
@@ -6781,13 +7174,17 @@ class _ScNodeWidget extends StatelessWidget {
     return null;
   }
 
-  CrossAxisAlignment _parseCrossAlign(Object? raw, {bool defaultStretch = true}) {
+  CrossAxisAlignment _parseCrossAlign(
+    Object? raw, {
+    CrossAxisAlignment fallback = CrossAxisAlignment.center,
+  }) {
     final s = raw?.toString().toLowerCase() ?? '';
     return switch (s) {
       'leading' || 'start' || 'left' => CrossAxisAlignment.start,
       'center' => CrossAxisAlignment.center,
       'trailing' || 'end' || 'right' => CrossAxisAlignment.end,
-      _ => defaultStretch ? CrossAxisAlignment.stretch : CrossAxisAlignment.start,
+      'stretch' => CrossAxisAlignment.stretch,
+      _ => fallback,
     };
   }
 
@@ -7731,4 +8128,74 @@ class _ScPath2dPainter extends CustomPainter {
       oldDelegate.fillColor != fillColor ||
       oldDelegate.strokeColor != strokeColor ||
       oldDelegate.strokeWidth != strokeWidth;
+}
+
+/// Presents Scripting modal surfaces (`alert`, `confirmationDialog`, `sheet`,
+/// `fullScreenCover`) in the nearest ancestor [Overlay] via [OverlayPortal],
+/// preventing unbounded-parent `Column` fallback and ancestor `ClipRRect`
+/// clipping while preserving full inherited theme/token context.
+class _ScriptingOverlayPresenter extends StatefulWidget {
+  const _ScriptingOverlayPresenter({
+    super.key,
+    required this.isPresented,
+    required this.overlayBuilder,
+    required this.child,
+  });
+
+  final bool isPresented;
+  final WidgetBuilder overlayBuilder;
+  final Widget child;
+
+  @override
+  State<_ScriptingOverlayPresenter> createState() => _ScriptingOverlayPresenterState();
+}
+
+class _ScriptingOverlayPresenterState extends State<_ScriptingOverlayPresenter> {
+  final OverlayPortalController _controller = OverlayPortalController();
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.isPresented) {
+      _controller.show();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _ScriptingOverlayPresenter oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.isPresented != widget.isPresented) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (widget.isPresented) {
+          if (!_controller.isShowing) _controller.show();
+        } else {
+          if (_controller.isShowing) _controller.hide();
+        }
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final hasOverlay = Overlay.maybeOf(context) != null;
+    if (!hasOverlay) {
+      if (!widget.isPresented) return widget.child;
+      return Stack(
+        fit: StackFit.passthrough,
+        children: [
+          widget.child,
+          Positioned.fill(child: widget.overlayBuilder(context)),
+        ],
+      );
+    }
+    return OverlayPortal(
+      controller: _controller,
+      overlayChildBuilder: (overlayCtx) => Material(
+        type: MaterialType.transparency,
+        child: widget.overlayBuilder(overlayCtx),
+      ),
+      child: widget.child,
+    );
+  }
 }

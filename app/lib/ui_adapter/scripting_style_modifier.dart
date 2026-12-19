@@ -259,7 +259,7 @@ abstract final class ScriptingStyleModifier {
       rejectNonPositive: true,
     );
     final fontWeight = _parseFontWeight(rawStyle['fontWeight']);
-    final fontFamily = _parseFontFamily(rawStyle['fontFamily']);
+    final fontFamily = _parseFontFamily(rawStyle['fontFamily'] ?? rawStyle['fontDesign']);
 
     final spec = ScriptingStyleSpec(
       padding: padding,
@@ -989,6 +989,10 @@ abstract final class ScriptingStyleModifier {
     if (raw is! String) return null;
     final trimmed = raw.trim();
     if (trimmed.isEmpty || trimmed.length > 64) return null;
+    final lower = trimmed.toLowerCase();
+    if (lower == 'rounded') return 'SF Pro Rounded';
+    if (lower == 'monospaced' || lower == 'mono') return 'SF Mono';
+    if (lower == 'serif') return 'New York';
     final parsed = MiniAppFontFamily.parseOrNull(trimmed);
     if (parsed != null) return parsed.platformFontFamily;
     return trimmed;

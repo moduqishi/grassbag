@@ -1666,7 +1666,7 @@ class MiniAppHostBridge {
             headers.putIfAbsent('content-type', () => 'application/json');
           }
         }
-        final timeoutMs = (init['timeout'] as num?)?.toInt() ?? 20000;
+        final timeoutMs = _toSafeInt(init['timeout'], fallback: 20000);
         final resp = await miniAppHttpFetch(
           url,
           method: method,
@@ -1900,13 +1900,19 @@ class MiniAppHostBridge {
       if (raw == null) return null;
       if (raw is DateTime) return raw;
       if (raw is num) {
-        final ms = raw.toInt();
+        if (!raw.isFinite) return null;
+        final ms = _toSafeInt(raw);
         // Treat small values (< 1e11) as epoch seconds, otherwise epoch ms
-        return DateTime.fromMillisecondsSinceEpoch(ms < 100000000000 ? ms * 1000 : ms);
+        final epochMs = (ms < 100000000000 ? ms * 1000 : ms).clamp(-8640000000000000, 8640000000000000);
+        return DateTime.fromMillisecondsSinceEpoch(epochMs);
       }
       if (raw is Map && raw['getTime'] is ScriptingCallable) {
         final ts = (raw['getTime'] as ScriptingCallable).callSync(const []);
-        if (ts is num) return DateTime.fromMillisecondsSinceEpoch(ts.toInt());
+        if (ts is num && ts.isFinite) {
+          return DateTime.fromMillisecondsSinceEpoch(
+            _toSafeInt(ts, min: -8640000000000000, max: 8640000000000000),
+          );
+        }
       }
       if (raw is String && raw.trim().isNotEmpty) {
         return DateTime.tryParse(raw.trim());
@@ -2021,7 +2027,7 @@ class MiniAppHostBridge {
               ...entry,
               'remainingSeconds': math.max(
                 0.0,
-                (((entry['triggerAt'] as num?)?.toInt() ?? nowMs) - nowMs) / 1000.0,
+                (_toSafeInt(entry['triggerAt'], fallback: nowMs) - nowMs) / 1000.0,
               ),
             },
         ];
@@ -2034,7 +2040,7 @@ class MiniAppHostBridge {
               ...entry,
               'remainingSeconds': math.max(
                 0.0,
-                (((entry['triggerAt'] as num?)?.toInt() ?? nowMs) - nowMs) / 1000.0,
+                (_toSafeInt(entry['triggerAt'], fallback: nowMs) - nowMs) / 1000.0,
               ),
             },
         ];
@@ -2642,8 +2648,10 @@ class MiniAppHostBridge {
             ? Map<String, Object?>.from(rawAlg)
             : <String, Object?>{'name': rawAlg?.toString() ?? 'AES-GCM'};
         final name = algoName(algMap);
-        final bitLen = (algMap['length'] as num?)?.toInt() ??
-            (name == 'HMAC' ? 256 : 256);
+        final bitLen = _toSafeInt(
+          algMap['length'],
+          fallback: name == 'HMAC' ? 256 : 256,
+        );
         final byteLen = (bitLen ~/ 8).clamp(16, 64);
         final extractable = args.length > 1 ? args[1] == true : true;
         final usages = args.length > 2 && args[2] is List
@@ -2659,9 +2667,9 @@ class MiniAppHostBridge {
       'deriveBits': ScriptingHostFunction.async((args) async {
         final alg = args.isNotEmpty && args[0] is Map ? args[0] as Map : const <Object?, Object?>{};
         final baseKey = extractKeyBytes(args.length > 1 ? args[1] : null);
-        final bitLen = args.length > 2 && args[2] is num ? (args[2] as num).toInt() : 256;
+        final bitLen = args.length > 2 ? _toSafeInt(args[2], fallback: 256) : 256;
         final salt = _coerceBytes(alg['salt']);
-        final iterations = (alg['iterations'] as num?)?.toInt() ?? 100000;
+        final iterations = _toSafeInt(alg['iterations'], fallback: 100000, min: 1);
         final hash = hashNameFromAlg(alg);
         final derived = MiniAppCrypto.pbkdf2(
           baseKey,
@@ -2678,9 +2686,9 @@ class MiniAppHostBridge {
         final derivedAlg = args.length > 2 && args[2] is Map
             ? Map<String, Object?>.from(args[2] as Map)
             : <String, Object?>{'name': 'AES-GCM', 'length': 256};
-        final bitLen = (derivedAlg['length'] as num?)?.toInt() ?? 256;
+        final bitLen = _toSafeInt(derivedAlg['length'], fallback: 256);
         final salt = _coerceBytes(alg['salt']);
-        final iterations = (alg['iterations'] as num?)?.toInt() ?? 100000;
+        final iterations = _toSafeInt(alg['iterations'], fallback: 100000, min: 1);
         final hash = hashNameFromAlg(alg);
         final derived = MiniAppCrypto.pbkdf2(
           baseKey,
@@ -2730,7 +2738,7 @@ class MiniAppHostBridge {
         }
         if (name == 'AES-GCM') {
           final aad = alg['additionalData'] != null ? _coerceBytes(alg['additionalData']) : null;
-          final tagBits = (alg['tagLength'] as num?)?.toInt() ?? 128;
+          final tagBits = _toSafeInt(alg['tagLength'], fallback: 128);
           return ScriptingEngine.createJsUint8Array(
             MiniAppCrypto.aesGcmEncrypt(data, keyBytes, iv, aad: aad, tagLength: tagBits ~/ 8),
           );
@@ -2748,7 +2756,7 @@ class MiniAppHostBridge {
         }
         if (name == 'AES-GCM') {
           final aad = alg['additionalData'] != null ? _coerceBytes(alg['additionalData']) : null;
-          final tagBits = (alg['tagLength'] as num?)?.toInt() ?? 128;
+          final tagBits = _toSafeInt(alg['tagLength'], fallback: 128);
           return ScriptingEngine.createJsUint8Array(
             MiniAppCrypto.aesGcmDecrypt(data, keyBytes, iv, aad: aad, tagLength: tagBits ~/ 8),
           );
@@ -2799,7 +2807,7 @@ class MiniAppHostBridge {
       }),
       'randomUUID': ScriptingHostFunction.sync((_) => MiniAppCrypto.randomUuidV4()),
       'randomBytes': ScriptingHostFunction.sync((args) {
-        final len = ((args.isNotEmpty ? args[0] as num? : 16)?.toInt() ?? 16).clamp(1, 4096);
+        final len = _toSafeInt(args.isNotEmpty ? args[0] : null, fallback: 16, min: 1, max: 4096);
         return MiniAppCrypto.randomBytes(len).toList();
       }),
       'getRandomValues': ScriptingHostFunction.sync((args) {
@@ -2825,8 +2833,8 @@ class MiniAppHostBridge {
       'pbkdf2': ScriptingHostFunction.sync((args) {
         final password = _coerceBytes(args.isNotEmpty ? args[0] : '');
         final salt = _coerceBytes(args.length > 1 ? args[1] : '');
-        final iterations = (args.length > 2 && args[2] is num) ? (args[2] as num).toInt() : 100000;
-        final keyLength = (args.length > 3 && args[3] is num) ? (args[3] as num).toInt() : 32;
+        final iterations = args.length > 2 ? _toSafeInt(args[2], fallback: 100000, min: 1) : 100000;
+        final keyLength = args.length > 3 ? _toSafeInt(args[3], fallback: 32, min: 1, max: 256) : 32;
         final hash = (args.length > 4 && args[4] is String) ? args[4] as String : 'SHA-256';
         return _bytesToHex(
           MiniAppCrypto.pbkdf2(password, salt, iterations: iterations, keyLength: keyLength, hash: hash),
@@ -2835,8 +2843,8 @@ class MiniAppHostBridge {
       'pbkdf2Bytes': ScriptingHostFunction.sync((args) {
         final password = _coerceBytes(args.isNotEmpty ? args[0] : '');
         final salt = _coerceBytes(args.length > 1 ? args[1] : '');
-        final iterations = (args.length > 2 && args[2] is num) ? (args[2] as num).toInt() : 100000;
-        final keyLength = (args.length > 3 && args[3] is num) ? (args[3] as num).toInt() : 32;
+        final iterations = args.length > 2 ? _toSafeInt(args[2], fallback: 100000, min: 1) : 100000;
+        final keyLength = args.length > 3 ? _toSafeInt(args[3], fallback: 32, min: 1, max: 256) : 32;
         final hash = (args.length > 4 && args[4] is String) ? args[4] as String : 'SHA-256';
         return MiniAppCrypto.pbkdf2(password, salt, iterations: iterations, keyLength: keyLength, hash: hash).toList();
       }),
@@ -2966,8 +2974,8 @@ class MiniAppHostBridge {
       'byteLength': bytes.length,
       'slice': ScriptingHostFunction.sync((args) {
         final len = bytes.length;
-        var s = args.isNotEmpty && args[0] is num ? (args[0] as num).toInt() : 0;
-        var e = args.length > 1 && args[1] is num ? (args[1] as num).toInt() : len;
+        var s = args.isNotEmpty ? _toSafeInt(args[0], fallback: 0) : 0;
+        var e = args.length > 1 ? _toSafeInt(args[1], fallback: len) : len;
         if (s < 0) s = (len + s).clamp(0, len);
         if (e < 0) e = (len + e).clamp(0, len);
         s = s.clamp(0, len);
@@ -3000,8 +3008,8 @@ class MiniAppHostBridge {
       'slice': ScriptingHostFunction.sync((args) {
         final bytes = _coerceBytes(args.isNotEmpty ? args[0] : null);
         final len = bytes.length;
-        var s = args.length > 1 && args[1] is num ? (args[1] as num).toInt() : 0;
-        var e = args.length > 2 && args[2] is num ? (args[2] as num).toInt() : len;
+        var s = args.length > 1 ? _toSafeInt(args[1], fallback: 0) : 0;
+        var e = args.length > 2 ? _toSafeInt(args[2], fallback: len) : len;
         if (s < 0) s = (len + s).clamp(0, len);
         if (e < 0) e = (len + e).clamp(0, len);
         s = s.clamp(0, len);
@@ -3641,12 +3649,11 @@ class MiniAppHostBridge {
         final rawMap = args.isNotEmpty && args[0] is Map ? args[0] as Map : const <Object?, Object?>{};
         final files = <String, Uint8List>{};
         rawMap.forEach((k, v) {
-          final name = k.toString().trim();
-          if (name.isEmpty) return;
+          final safeName = _validateSafeArchiveEntryPath(k?.toString() ?? '');
           if (v is Map && v['toBytes'] is ScriptingCallable) {
-            files[name] = _coerceBytes((v['toBytes'] as ScriptingCallable).callSync(const []));
+            files[safeName] = _coerceBytes((v['toBytes'] as ScriptingCallable).callSync(const []));
           } else {
-            files[name] = _coerceBytes(v);
+            files[safeName] = _coerceBytes(v);
           }
         });
         final zipBytes = ScriptingPackageImporter.buildStoredZip(files);
@@ -3669,14 +3676,37 @@ class MiniAppHostBridge {
       'extract': ScriptingHostFunction.sync((args) {
         final bytes = _coerceZipInput(args.isNotEmpty ? args[0] : null);
         if (bytes.isEmpty) return <String, Object?>{};
+        final opts = args.length > 1 && args[1] is Map ? args[1] as Map : const <Object?, Object?>{};
+        final maxTotalBytes = _toSafeInt(
+          opts['maxTotalBytes'],
+          fallback: _maxZipExtractTotalBytes,
+          min: 1,
+          max: _maxZipExtractTotalBytes,
+        );
         final listing = parseArchiveBytes(bytes, filename: 'archive.zip');
         final out = <String, Object?>{};
+        var totalExtractedBytes = 0;
         for (final entry in listing.entries) {
           if (entry.isDir) continue;
-          final content = extractArchiveEntryBytes(bytes, entry.path, filename: 'archive.zip');
-          if (content != null) {
-            out[entry.path] = utf8.decode(content, allowMalformed: true);
+          final safeEntryPath = _validateSafeArchiveEntryPath(entry.path);
+          final remaining = maxTotalBytes - totalExtractedBytes;
+          if (entry.size > remaining) {
+            throw StateError('ZIP 解压累计字节超过安全上限 ($maxTotalBytes bytes)');
           }
+          final content = extractArchiveEntryBytes(
+            bytes,
+            safeEntryPath,
+            filename: 'archive.zip',
+            maxBytes: remaining,
+          );
+          if (content == null) {
+            throw StateError('ZIP 条目解压失败或超过安全字节上限: $safeEntryPath');
+          }
+          totalExtractedBytes += content.length;
+          if (totalExtractedBytes > maxTotalBytes) {
+            throw StateError('ZIP 解压累计字节超过安全上限 ($maxTotalBytes bytes)');
+          }
+          out[safeEntryPath] = utf8.decode(content, allowMalformed: true);
         }
         return out;
       }),
@@ -4388,7 +4418,7 @@ class MiniAppHostBridge {
           startDate: opts['startDate'],
           endDate: opts['endDate'],
           calendarIds: calIds,
-          limit: (opts['limit'] as num?)?.toInt() ?? 200,
+          limit: _toSafeInt(opts['limit'], fallback: 200, min: 0),
         );
         if (res['ok'] == true) {
           return <String, Object?>{
@@ -4427,7 +4457,7 @@ class MiniAppHostBridge {
             startDate: opts['startDate'],
             endDate: opts['endDate'],
             calendarIds: calIds,
-            limit: (opts['limit'] as num?)?.toInt() ?? 200,
+            limit: _toSafeInt(opts['limit'], fallback: 200, min: 0),
           );
           if (res['ok'] == true && res['events'] is List) {
             return res['events'];
@@ -4534,7 +4564,7 @@ class MiniAppHostBridge {
           title: raw['title']?.toString() ?? '新提醒',
           notes: raw['notes']?.toString(),
           dueDate: raw['dueDate'],
-          priority: (raw['priority'] as num?)?.toInt() ?? 0,
+          priority: _toSafeInt(raw['priority'], fallback: 0),
           calendarId: raw['calendarId']?.toString(),
         );
         if (res['ok'] == true) {
@@ -4564,7 +4594,7 @@ class MiniAppHostBridge {
         final res = await GrassBagNativeBridge.instance.reminderList(
           completed: opts['completed'] is bool ? opts['completed'] as bool : null,
           calendarIds: calIds,
-          limit: (opts['limit'] as num?)?.toInt() ?? 200,
+          limit: _toSafeInt(opts['limit'], fallback: 200, min: 0),
         );
         if (res['ok'] == true) {
           return <String, Object?>{
@@ -4602,7 +4632,7 @@ class MiniAppHostBridge {
           final res = await GrassBagNativeBridge.instance.reminderList(
             completed: opts['completed'] is bool ? opts['completed'] as bool : null,
             calendarIds: calIds,
-            limit: (opts['limit'] as num?)?.toInt() ?? 200,
+            limit: _toSafeInt(opts['limit'], fallback: 200, min: 0),
           );
           if (res['ok'] == true && res['reminders'] is List) {
             return res['reminders'];
@@ -5378,15 +5408,15 @@ class MiniAppHostBridge {
             ? args[0] as Map
             : const <Object?, Object?>{};
         final res = await GrassBagNativeBridge.instance.contactsGetAll(
-          limit: (opts['limit'] as num?)?.toInt() ?? 200,
-          offset: (opts['offset'] as num?)?.toInt() ?? 0,
+          limit: _toSafeInt(opts['limit'], fallback: 200, min: 0),
+          offset: _toSafeInt(opts['offset'], fallback: 0, min: 0),
         );
         if (res['ok'] == true) {
           final contacts = res['contacts'] is List ? res['contacts'] as List : const <Object?>[];
           return <String, Object?>{
             'ok': true,
             'contacts': contacts,
-            'total': (res['total'] as num?)?.toInt() ?? contacts.length,
+            'total': _toSafeInt(res['total'], fallback: contacts.length, min: 0),
           };
         }
         final localAll = (table['all'] as ScriptingCallable).callSync(const []) as List<Object?>;
@@ -5414,8 +5444,8 @@ class MiniAppHostBridge {
               ? args[0] as Map
               : const <Object?, Object?>{};
           final res = await GrassBagNativeBridge.instance.contactsGetAll(
-            limit: (opts['limit'] as num?)?.toInt() ?? 200,
-            offset: (opts['offset'] as num?)?.toInt() ?? 0,
+            limit: _toSafeInt(opts['limit'], fallback: 200, min: 0),
+            offset: _toSafeInt(opts['offset'], fallback: 0, min: 0),
           );
           if (res['ok'] == true && res['contacts'] is List) {
             return res['contacts'];
@@ -5429,13 +5459,13 @@ class MiniAppHostBridge {
         if (args.isNotEmpty && args[0] is Map) {
           final m = args[0] as Map;
           query = m['query']?.toString().trim() ?? '';
-          limit = (m['limit'] as num?)?.toInt() ?? 50;
+          limit = _toSafeInt(m['limit'], fallback: 50, min: 0);
         } else {
           query = (args.isNotEmpty ? args[0]?.toString() ?? '' : '').trim();
           if (args.length > 1 && args[1] is Map) {
-            limit = ((args[1] as Map)['limit'] as num?)?.toInt() ?? 50;
+            limit = _toSafeInt((args[1] as Map)['limit'], fallback: 50, min: 0);
           } else if (args.length > 1 && args[1] is num) {
-            limit = (args[1] as num).toInt();
+            limit = _toSafeInt(args[1], fallback: 50, min: 0);
           }
         }
         final permitted = await GbMiniAppPermissionManager.instance.ensurePermission(
@@ -5624,7 +5654,7 @@ class MiniAppHostBridge {
             ? Map<String, Object?>.from(ctorArgs[0] as Map)
             : <String, Object?>{};
         String host = initCfg['host']?.toString() ?? '';
-        int port = (initCfg['port'] as num?)?.toInt() ?? 22;
+        int port = _toSafeInt(initCfg['port'], fallback: 22);
         String username = initCfg['username']?.toString() ?? '';
         String? identityFile = initCfg['identityFile']?.toString();
         bool connected = false;
@@ -5636,7 +5666,7 @@ class MiniAppHostBridge {
             if (args.isNotEmpty && args[0] is Map) {
               final cfg = args[0] as Map;
               host = cfg['host']?.toString() ?? host;
-              port = (cfg['port'] as num?)?.toInt() ?? port;
+              port = _toSafeInt(cfg['port'], fallback: port);
               username = cfg['username']?.toString() ?? username;
               identityFile = cfg['identityFile']?.toString() ?? identityFile;
             }
@@ -5986,7 +6016,7 @@ class MiniAppHostBridge {
           'close': ScriptingHostFunction.sync((cArgs) {
             if (wsObj['readyState'] == 3) return null;
             closeRequested = true;
-            closeCode = cArgs.isNotEmpty && cArgs[0] is num ? (cArgs[0] as num).toInt() : 1000;
+            closeCode = cArgs.isNotEmpty ? _toSafeInt(cArgs[0], fallback: 1000) : 1000;
             closeReason = cArgs.length > 1 ? cArgs[1]?.toString() ?? '' : '';
             wsObj['readyState'] = 2;
             final h = handle;
@@ -6117,7 +6147,7 @@ class MiniAppHostBridge {
           });
         }
         final lastEventIdOpt = opts['lastEventId']?.toString();
-        final connectTimeoutMs = (opts['timeoutMs'] as num?)?.toInt();
+        final connectTimeoutMs = _tryToSafeInt(opts['timeoutMs']);
 
         _openEventSources.removeWhere((h) => h.readyState == MiniAppEventSourceHandle.closed);
         if (_openEventSources.length + _pendingEventSources >= maxOpenEventSources) {
@@ -7072,7 +7102,7 @@ class MiniAppHostBridge {
             };
           }
           final cwd = opts['cwd']?.toString();
-          final timeoutMs = (opts['timeoutMs'] as num?)?.toInt().clamp(500, 120000) ?? 15000;
+          final timeoutMs = _toSafeInt(opts['timeoutMs'], fallback: 15000, min: 500, max: 120000);
           final raw = await ctrl.invokeSduiAction(
             'miniapp:${package.id}',
             'host.exec',
@@ -7498,7 +7528,7 @@ class MiniAppHostBridge {
           };
         }
         final userSystem = (opts['systemPrompt'] ?? opts['system'])?.toString().trim() ?? '';
-        final maxTurns = ((opts['maxTurns'] as num?)?.toInt() ?? 6).clamp(1, 16);
+        final maxTurns = _toSafeInt(opts['maxTurns'], fallback: 6, min: 1, max: 16);
         final onStep = opts['onStep'] is ScriptingCallable
             ? opts['onStep'] as ScriptingCallable
             : null;
@@ -7932,7 +7962,7 @@ class MiniAppHostBridge {
         final y1 = (from['y'] as num?)?.round();
         final x2 = (to['x'] as num?)?.round();
         final y2 = (to['y'] as num?)?.round();
-        final durationMs = ((opts['durationMs'] as num?)?.toInt() ?? 300).clamp(50, 5000);
+        final durationMs = _toSafeInt(opts['durationMs'], fallback: 300, min: 50, max: 5000);
         return runPhoneAction(
           'swipe',
           <String, Object?>{
@@ -7999,10 +8029,12 @@ class MiniAppHostBridge {
       }),
       'waitFor': ScriptingHostFunction.async((args) async {
         final selector = args.isNotEmpty ? args[0]?.toString().trim() ?? '' : '';
-        final timeoutMs = ((args.length > 1 && args[1] is num
-                    ? (args[1] as num).toInt()
-                    : 5000))
-            .clamp(50, 30000);
+        final timeoutMs = _toSafeInt(
+          args.length > 1 ? args[1] : null,
+          fallback: 5000,
+          min: 50,
+          max: 30000,
+        );
         await _requirePermission(
           GbMiniAppPermission.phoneControl,
           reason: '等待屏幕出现目标元素：$selector',
@@ -8261,8 +8293,10 @@ class MiniAppHostBridge {
   Map<String, Object?> _buildArchiveApi(Map<String, Object?> zipObj) {
     Map<String, Object?> openArchiveInstance(String path, String mode) {
       Uint8List readArchiveBytes() {
+        if (path.trim().isEmpty) return Uint8List(0);
+        final safePath = _resolveMiniAppSandboxLocalPath(path);
         try {
-          return sandbox.readAsBytesSync(path);
+          return sandbox.readAsBytesSync(safePath);
         } catch (_) {
           return Uint8List(0);
         }
@@ -8304,8 +8338,15 @@ class MiniAppHostBridge {
         'extract': ScriptingHostFunction.async((args) async {
           final entryPath = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
           final consumer = args.length > 1 && args[1] is ScriptingCallable ? args[1] as ScriptingCallable : null;
+          if (entryPath.trim().isEmpty) return null;
           final bytes = readArchiveBytes();
-          final data = extractArchiveEntryBytes(bytes, entryPath, filename: 'archive.zip');
+          if (bytes.isEmpty) return null;
+          final data = extractArchiveEntryBytes(
+            bytes,
+            entryPath,
+            filename: 'archive.zip',
+            maxBytes: _maxZipExtractTotalBytes,
+          );
           if (data != null && consumer != null) {
             consumer.callSync([_makeDataObject(data)]);
           }
@@ -8314,14 +8355,35 @@ class MiniAppHostBridge {
         'extractTo': ScriptingHostFunction.async((args) async {
           final entryPath = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
           final dest = args.length > 1 ? args[1]?.toString() ?? '' : '';
-          final bytes = readArchiveBytes();
-          final data = extractArchiveEntryBytes(bytes, entryPath, filename: 'archive.zip');
-          if (data != null && dest.isNotEmpty) {
-            await sandbox.writeAsBytes(dest, data);
+          if (entryPath.trim().isEmpty || dest.trim().isEmpty) {
+            return false;
           }
+          final safeDest = _resolveMiniAppSandboxLocalPath(dest);
+          final bytes = readArchiveBytes();
+          if (bytes.isEmpty) return false;
+          final data = extractArchiveEntryBytes(
+            bytes,
+            entryPath,
+            filename: 'archive.zip',
+            maxBytes: _maxZipExtractTotalBytes,
+          );
+          if (data == null) return false;
+          await sandbox.writeAsBytes(safeDest, data);
           return true;
         }),
       };
+    }
+
+    (String src, String dest) parseArchiveSrcDest(List<Object?> args) {
+      if (args.isNotEmpty && args[0] is Map) {
+        final opts = args[0] as Map;
+        final src = opts['source']?.toString() ?? opts['sourcePath']?.toString() ?? '';
+        final dest = opts['destination']?.toString() ?? opts['destPath']?.toString() ?? '';
+        return (src, dest);
+      }
+      final src = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+      final dest = args.length > 1 ? args[1]?.toString() ?? '' : '';
+      return (src, dest);
     }
 
     return <String, Object?>{
@@ -8332,24 +8394,110 @@ class MiniAppHostBridge {
         return openArchiveInstance(p, mode);
       }),
       'createZip': ScriptingHostFunction.async((args) async {
-        final opts = args.isNotEmpty && args[0] is Map ? args[0] as Map : const <Object?, Object?>{};
-        final src = opts['source']?.toString() ?? opts['sourcePath']?.toString() ?? '';
-        final dest = opts['destination']?.toString() ?? opts['destPath']?.toString() ?? '';
-        final zipFn = zipObj['zip'] as ScriptingCallable?;
-        if (zipFn != null && src.isNotEmpty && dest.isNotEmpty) {
-          await zipFn.callAsync([src, dest]);
+        final (src, dest) = parseArchiveSrcDest(args);
+        final safeSrc = _resolveMiniAppSandboxLocalPath(src);
+        final safeDest = _resolveMiniAppSandboxLocalPath(dest);
+        if (!await sandbox.exists(safeSrc)) {
+          throw StateError('Archive.createZip 源路径不存在: $src');
         }
-        return <String, Object?>{'ok': true, 'destination': dest};
+        final files = <String, Uint8List>{};
+        var totalPackedBytes = 0;
+
+        Future<void> collectDir(String dirPath, String relPrefix) async {
+          final entries = await sandbox.listContents(dirPath);
+          for (final name in entries) {
+            final childPath = '$dirPath/$name';
+            final safeChild = _resolveMiniAppSandboxLocalPath(childPath);
+            if (safeChild == safeDest) continue;
+            final rel = relPrefix.isEmpty ? name : '$relPrefix/$name';
+            if (await sandbox.isDirectory(safeChild)) {
+              await collectDir(safeChild, rel);
+            } else {
+              final safeEntry = _validateSafeArchiveEntryPath(rel);
+              final bytes = await sandbox.readAsBytes(safeChild);
+              totalPackedBytes += bytes.length;
+              if (totalPackedBytes > _maxZipExtractTotalBytes) {
+                throw StateError('Archive.createZip 打包总字节超过安全上限 ($_maxZipExtractTotalBytes bytes)');
+              }
+              files[safeEntry] = bytes;
+            }
+          }
+        }
+
+        if (await sandbox.isDirectory(safeSrc)) {
+          await collectDir(safeSrc, '');
+        } else {
+          final baseName = _validateSafeArchiveEntryPath(safeSrc.split('/').last);
+          final bytes = await sandbox.readAsBytes(safeSrc);
+          if (bytes.length > _maxZipExtractTotalBytes) {
+            throw StateError('Archive.createZip 打包总字节超过安全上限 ($_maxZipExtractTotalBytes bytes)');
+          }
+          files[baseName] = bytes;
+        }
+
+        final zipBytes = ScriptingPackageImporter.buildStoredZip(files);
+        await sandbox.writeAsBytes(safeDest, zipBytes);
+        return <String, Object?>{
+          'ok': true,
+          'destination': safeDest,
+          'entryCount': files.length,
+          'bytes': zipBytes.length,
+        };
       }),
       'extractZip': ScriptingHostFunction.async((args) async {
-        final opts = args.isNotEmpty && args[0] is Map ? args[0] as Map : const <Object?, Object?>{};
-        final src = opts['source']?.toString() ?? opts['sourcePath']?.toString() ?? '';
-        final dest = opts['destination']?.toString() ?? opts['destPath']?.toString() ?? '';
-        final unzipFn = zipObj['unzip'] as ScriptingCallable?;
-        if (unzipFn != null && src.isNotEmpty && dest.isNotEmpty) {
-          await unzipFn.callAsync([src, dest]);
+        final (src, dest) = parseArchiveSrcDest(args);
+        final safeSrc = _resolveMiniAppSandboxLocalPath(src);
+        final safeDest = _resolveMiniAppSandboxLocalPath(dest);
+        if (!await sandbox.exists(safeSrc) || await sandbox.isDirectory(safeSrc)) {
+          throw StateError('Archive.extractZip 源压缩包不存在: $src');
         }
-        return <String, Object?>{'ok': true, 'destination': dest};
+        final archiveBytes = await sandbox.readAsBytes(safeSrc);
+        if (archiveBytes.length < 22 ||
+            archiveBytes[0] != 0x50 ||
+            archiveBytes[1] != 0x4B) {
+          throw const FormatException('Archive.extractZip 源文件不是有效的 ZIP 归档');
+        }
+        final listing = parseArchiveBytes(archiveBytes, filename: 'archive.zip');
+        await sandbox.createDirectory(safeDest);
+        var totalExtractedBytes = 0;
+        final extractedEntries = <String>[];
+        for (final entry in listing.entries) {
+          final safeEntryPath = _validateSafeArchiveEntryPath(entry.path);
+          final safeTarget = _resolveMiniAppSandboxLocalPath('$safeDest/$safeEntryPath');
+          if (safeTarget != safeDest && !safeTarget.startsWith('$safeDest/')) {
+            throw ArgumentError('ZIP 条目路径越界，禁止解压到目标目录之外: ${entry.path}');
+          }
+          if (entry.isDir) {
+            await sandbox.createDirectory(safeTarget);
+            continue;
+          }
+          final remaining = _maxZipExtractTotalBytes - totalExtractedBytes;
+          if (entry.size > remaining) {
+            throw StateError('Archive.extractZip 累计解压字节超过安全上限 ($_maxZipExtractTotalBytes bytes)');
+          }
+          final content = extractArchiveEntryBytes(
+            archiveBytes,
+            safeEntryPath,
+            filename: 'archive.zip',
+            maxBytes: remaining,
+          );
+          if (content == null) {
+            throw StateError('Archive.extractZip 条目解压失败或超过安全字节上限: $safeEntryPath');
+          }
+          totalExtractedBytes += content.length;
+          if (totalExtractedBytes > _maxZipExtractTotalBytes) {
+            throw StateError('Archive.extractZip 累计解压字节超过安全上限 ($_maxZipExtractTotalBytes bytes)');
+          }
+          await sandbox.writeAsBytes(safeTarget, content);
+          extractedEntries.add(safeEntryPath);
+        }
+        return <String, Object?>{
+          'ok': true,
+          'destination': safeDest,
+          'extractedCount': extractedEntries.length,
+          'entries': extractedEntries,
+          'bytes': totalExtractedBytes,
+        };
       }),
     };
   }
@@ -8366,16 +8514,35 @@ class MiniAppHostBridge {
       return base64Decode(s);
     }
 
+    String requireHs256Algorithm(Object? rawAlg, {bool throwStateError = false}) {
+      final alg = rawAlg is String ? rawAlg.trim().toUpperCase() : '';
+      if (alg.isEmpty || alg == 'NONE' || alg != 'HS256') {
+        final display = alg.isEmpty ? '(empty)' : alg;
+        final msg = 'Unsupported JWT algorithm: $display (only HS256 is allowed)';
+        if (throwStateError) {
+          throw StateError(msg);
+        }
+        throw ArgumentError(msg);
+      }
+      return 'HS256';
+    }
+
     Map<String, Object?> decodeParts(String token) {
       final parts = token.split('.');
-      if (parts.length < 2) {
-        throw FormatException('Invalid JWT format');
+      if (parts.length < 2 || parts.length > 3 || parts[0].isEmpty || parts[1].isEmpty) {
+        throw const FormatException('Invalid JWT format');
       }
-      final header = jsonDecode(utf8.decode(b64UrlDecode(parts[0]))) as Map;
-      final payload = jsonDecode(utf8.decode(b64UrlDecode(parts[1]))) as Map;
+      final headerRaw = jsonDecode(utf8.decode(b64UrlDecode(parts[0])));
+      if (headerRaw is! Map) {
+        throw const FormatException('Invalid JWT header: expected JSON object');
+      }
+      final payloadRaw = jsonDecode(utf8.decode(b64UrlDecode(parts[1])));
+      if (payloadRaw is! Map) {
+        throw const FormatException('Invalid JWT payload: expected JSON object');
+      }
       return <String, Object?>{
-        'header': Map<String, Object?>.from(header),
-        'payload': Map<String, Object?>.from(payload),
+        'header': Map<String, Object?>.from(headerRaw),
+        'payload': Map<String, Object?>.from(payloadRaw),
         'signature': parts.length > 2 ? parts[2] : '',
       };
     }
@@ -8384,7 +8551,9 @@ class MiniAppHostBridge {
       final cfg = ctorArgs.isNotEmpty && ctorArgs[0] is Map
           ? Map<String, Object?>.from(ctorArgs[0] as Map)
           : <String, Object?>{};
-      final defaultAlg = (cfg['algorithm']?.toString() ?? 'HS256').toUpperCase();
+      final defaultAlg = cfg.containsKey('algorithm')
+          ? requireHs256Algorithm(cfg['algorithm'])
+          : 'HS256';
       final defaultSecret = _coerceBytes(cfg['secret'] ?? cfg['privateKey'] ?? '');
       final defaultKid = cfg['kid']?.toString();
 
@@ -8396,8 +8565,13 @@ class MiniAppHostBridge {
           final opts = args.length > 1 && args[1] is Map
               ? Map<String, Object?>.from(args[1] as Map)
               : const <String, Object?>{};
-          final alg = (opts['algorithm']?.toString() ?? defaultAlg).toUpperCase();
+          final alg = opts.containsKey('algorithm')
+              ? requireHs256Algorithm(opts['algorithm'])
+              : defaultAlg;
           final secret = opts.containsKey('secret') ? _coerceBytes(opts['secret']) : defaultSecret;
+          if (secret.isEmpty) {
+            throw ArgumentError('JWT secret must not be empty');
+          }
           final header = <String, Object?>{
             'alg': alg,
             'typ': 'JWT',
@@ -8407,8 +8581,24 @@ class MiniAppHostBridge {
           if (!payload.containsKey('iat') && opts['noTimestamp'] != true) {
             payload['iat'] = nowSec;
           }
-          if (opts['expiresIn'] is num) {
-            payload['exp'] = nowSec + (opts['expiresIn'] as num).toInt();
+          if (opts.containsKey('expiresIn') && opts['expiresIn'] != null) {
+            final expiresIn = opts['expiresIn'];
+            if (expiresIn is! num || !expiresIn.isFinite) {
+              throw ArgumentError('JWT expiresIn must be a finite number');
+            }
+            payload['exp'] = nowSec + _toSafeInt(expiresIn);
+          }
+          if (payload.containsKey('exp') && payload['exp'] != null) {
+            final exp = payload['exp'];
+            if (exp is num && !exp.isFinite) {
+              throw ArgumentError('JWT exp claim must be a finite number');
+            }
+          }
+          if (payload.containsKey('nbf') && payload['nbf'] != null) {
+            final nbf = payload['nbf'];
+            if (nbf is num && !nbf.isFinite) {
+              throw ArgumentError('JWT nbf claim must be a finite number');
+            }
           }
           final hSeg = b64UrlEncode(Uint8List.fromList(utf8.encode(jsonEncode(header))));
           final pSeg = b64UrlEncode(Uint8List.fromList(utf8.encode(jsonEncode(_cloneJsonSafe(payload)))));
@@ -8421,20 +8611,58 @@ class MiniAppHostBridge {
           final opts = args.length > 1 && args[1] is Map
               ? Map<String, Object?>.from(args[1] as Map)
               : const <String, Object?>{};
+          if (opts.containsKey('algorithm')) {
+            requireHs256Algorithm(opts['algorithm'], throwStateError: true);
+          }
           final secret = opts.containsKey('secret') ? _coerceBytes(opts['secret']) : defaultSecret;
+          if (secret.isEmpty) {
+            throw ArgumentError('JWT secret must not be empty');
+          }
           final parts = token.split('.');
-          if (parts.length != 3) throw StateError('Invalid JWT');
-          final expected = b64UrlEncode(
-            MiniAppCrypto.hmacSha256(secret, Uint8List.fromList(utf8.encode('${parts[0]}.${parts[1]}'))),
-          );
-          if (expected != parts[2]) {
-            throw StateError('JWT signature verification failed');
+          if (parts.length != 3 || parts[0].isEmpty || parts[1].isEmpty || parts[2].isEmpty) {
+            throw StateError('Invalid JWT');
           }
           final decoded = decodeParts(token);
+          final header = decoded['header'] as Map<String, Object?>;
+          requireHs256Algorithm(header['alg'], throwStateError: true);
+
+          final expectedSigBytes = MiniAppCrypto.hmacSha256(
+            secret,
+            Uint8List.fromList(utf8.encode('${parts[0]}.${parts[1]}')),
+          );
+          final Uint8List providedSigBytes;
+          try {
+            providedSigBytes = b64UrlDecode(parts[2]);
+          } on FormatException {
+            throw StateError('JWT signature verification failed');
+          }
+          final expectedEncodedBytes = Uint8List.fromList(utf8.encode(b64UrlEncode(expectedSigBytes)));
+          final providedEncodedBytes = Uint8List.fromList(utf8.encode(parts[2]));
+          final sigValid = MiniAppCrypto.constantTimeEquals(expectedSigBytes, providedSigBytes) &&
+              MiniAppCrypto.constantTimeEquals(expectedEncodedBytes, providedEncodedBytes);
+          if (!sigValid) {
+            throw StateError('JWT signature verification failed');
+          }
+
           final payload = decoded['payload'] as Map<String, Object?>;
-          final exp = payload['exp'];
-          if (exp is num && DateTime.now().millisecondsSinceEpoch ~/ 1000 > exp.toInt()) {
-            throw StateError('JWT expired');
+          final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+          if (payload.containsKey('nbf') && payload['nbf'] != null) {
+            final nbf = payload['nbf'];
+            if (nbf is! num || !nbf.isFinite) {
+              throw StateError('Invalid JWT nbf claim');
+            }
+            if (nowSec < _toSafeInt(nbf)) {
+              throw StateError('JWT not yet valid');
+            }
+          }
+          if (payload.containsKey('exp') && payload['exp'] != null) {
+            final exp = payload['exp'];
+            if (exp is! num || !exp.isFinite) {
+              throw StateError('Invalid JWT exp claim');
+            }
+            if (nowSec > _toSafeInt(exp)) {
+              throw StateError('JWT expired');
+            }
           }
           return payload;
         }),
@@ -8503,7 +8731,10 @@ class MiniAppHostBridge {
         return raw['__gb_date__'] as DateTime;
       }
       if (raw is num) {
-        return DateTime.fromMillisecondsSinceEpoch(raw.toInt());
+        if (!raw.isFinite) return DateTime.now();
+        return DateTime.fromMillisecondsSinceEpoch(
+          _toSafeInt(raw, min: -8640000000000000, max: 8640000000000000),
+        );
       }
       if (raw is String) {
         return DateTime.tryParse(raw) ?? DateTime.now();
@@ -8581,12 +8812,12 @@ class MiniAppHostBridge {
               : <String, Object?>{};
           final now = DateTime.now();
           final dt = DateTime(
-            (m['year'] as num?)?.toInt() ?? now.year,
-            (m['month'] as num?)?.toInt() ?? now.month,
-            (m['day'] as num?)?.toInt() ?? now.day,
-            (m['hour'] as num?)?.toInt() ?? 0,
-            (m['minute'] as num?)?.toInt() ?? 0,
-            (m['second'] as num?)?.toInt() ?? 0,
+            _toSafeInt(m['year'], fallback: now.year),
+            _toSafeInt(m['month'], fallback: now.month),
+            _toSafeInt(m['day'], fallback: now.day),
+            _toSafeInt(m['hour'], fallback: 0),
+            _toSafeInt(m['minute'], fallback: 0),
+            _toSafeInt(m['second'], fallback: 0),
           );
           return <String, Object?>{
             ...m,
@@ -8996,8 +9227,8 @@ class MiniAppHostBridge {
           ctrl['replaceSelection'] = ScriptingHostFunction.sync((a) {
             final text = a.firstOrNull?.toString() ?? '';
             final content = ctrl['content']?.toString() ?? '';
-            final s = ((ctrl['selectionStart'] as num?)?.toInt() ?? content.length).clamp(0, content.length);
-            final e = ((ctrl['selectionEnd'] as num?)?.toInt() ?? content.length).clamp(s, content.length);
+            final s = _toSafeInt(ctrl['selectionStart'], fallback: content.length, min: 0, max: content.length);
+            final e = _toSafeInt(ctrl['selectionEnd'], fallback: content.length, min: s, max: content.length);
             ctrl['content'] = content.replaceRange(s, e, text);
             ctrl['selectionStart'] = s + text.length;
             ctrl['selectionEnd'] = s + text.length;
@@ -9006,13 +9237,15 @@ class MiniAppHostBridge {
           });
           ctrl['getSelectedText'] = ScriptingHostFunction.async((_) async {
             final content = ctrl['content']?.toString() ?? '';
-            final s = ((ctrl['selectionStart'] as num?)?.toInt() ?? 0).clamp(0, content.length);
-            final e = ((ctrl['selectionEnd'] as num?)?.toInt() ?? 0).clamp(s, content.length);
+            final s = _toSafeInt(ctrl['selectionStart'], fallback: 0, min: 0, max: content.length);
+            final e = _toSafeInt(ctrl['selectionEnd'], fallback: 0, min: s, max: content.length);
             return content.substring(s, e);
           });
           ctrl['setSelection'] = ScriptingHostFunction.sync((a) {
-            ctrl['selectionStart'] = (a.isNotEmpty && a[0] is num) ? (a[0] as num).toInt() : 0;
-            ctrl['selectionEnd'] = (a.length > 1 && a[1] is num) ? (a[1] as num).toInt() : ctrl['selectionStart'];
+            ctrl['selectionStart'] = a.isNotEmpty ? _toSafeInt(a[0], fallback: 0) : 0;
+            ctrl['selectionEnd'] = a.length > 1
+                ? _toSafeInt(a[1], fallback: _toSafeInt(ctrl['selectionStart']))
+                : ctrl['selectionStart'];
             return null;
           });
           ctrl['selectAll'] = ScriptingHostFunction.sync((_) {
@@ -9365,38 +9598,38 @@ class MiniAppHostBridge {
           return pageCount;
         }),
         'renderPage': ScriptingHostFunction.async((args) async {
-          final pageIndex = args.isNotEmpty && args[0] is num ? (args[0] as num).toInt() : 0;
+          final pageIndex = args.isNotEmpty ? _toSafeInt(args[0], fallback: 0) : 0;
           var widthPx = 1080;
           if (args.length > 1) {
             if (args[1] is num) {
-              widthPx = (args[1] as num).toInt();
+              widthPx = _toSafeInt(args[1], fallback: 1080);
             } else if (args[1] is Map) {
               final opts = args[1] as Map;
-              widthPx = (opts['widthPx'] as num?)?.toInt() ??
-                  (opts['width'] as num?)?.toInt() ??
+              widthPx = _tryToSafeInt(opts['widthPx']) ??
+                  _tryToSafeInt(opts['width']) ??
                   1080;
             }
           }
           return renderPageImpl(pageIndex, widthPx: widthPx);
         }),
         'renderPageAsBase64': ScriptingHostFunction.async((args) async {
-          final pageIndex = args.isNotEmpty && args[0] is num ? (args[0] as num).toInt() : 0;
-          final widthPx = args.length > 1 && args[1] is num ? (args[1] as num).toInt() : 1080;
+          final pageIndex = args.isNotEmpty ? _toSafeInt(args[0], fallback: 0) : 0;
+          final widthPx = args.length > 1 ? _toSafeInt(args[1], fallback: 1080) : 1080;
           final rendered = await renderPageImpl(pageIndex, widthPx: widthPx);
           return rendered?['base64'];
         }),
         'getPage': ScriptingHostFunction.async((args) async {
           if (!await ensureOpened()) return null;
-          final idx = args.isNotEmpty && args[0] is num ? (args[0] as num).toInt() : 0;
+          final idx = args.isNotEmpty ? _toSafeInt(args[0], fallback: 0) : 0;
           if (idx < 0 || (pageCount > 0 && idx >= pageCount)) return null;
           final meta = idx < pages.length
               ? Map<String, Object?>.from(pages[idx])
               : <String, Object?>{'index': idx, 'width': 595, 'height': 842};
           meta['render'] = ScriptingHostFunction.async((rArgs) async {
             final w = rArgs.isNotEmpty && rArgs[0] is num
-                ? (rArgs[0] as num).toInt()
+                ? _toSafeInt(rArgs[0], fallback: 1080)
                 : (rArgs.isNotEmpty && rArgs[0] is Map
-                    ? ((rArgs[0] as Map)['widthPx'] as num?)?.toInt() ?? 1080
+                    ? _toSafeInt((rArgs[0] as Map)['widthPx'], fallback: 1080)
                     : 1080);
             return renderPageImpl(idx, widthPx: w);
           });
@@ -9653,7 +9886,7 @@ class MiniAppHostBridge {
       }),
       'recognize': ScriptingHostFunction.async((args) async {
         final opts = args.isNotEmpty && args[0] is Map ? args[0] as Map : const <Object?, Object?>{};
-        final timeoutMs = ((opts['timeoutMs'] as num?)?.toInt() ?? 10000).clamp(200, 60000);
+        final timeoutMs = _toSafeInt(opts['timeoutMs'], fallback: 10000, min: 200, max: 60000);
         pendingFinalCompleter = Completer<String>();
         final started = await (api['start'] as ScriptingCallable).callAsync(args);
         if (started != true) {
@@ -10305,7 +10538,7 @@ class MiniAppHostBridge {
       },
       'Thread': <String, Object?>{
         'sleep': ScriptingHostFunction.async((a) async {
-          final ms = a.isNotEmpty && a[0] is num ? (a[0] as num).toInt().clamp(0, 10000) : 0;
+          final ms = a.isNotEmpty ? _toSafeInt(a[0], fallback: 0, min: 0, max: 10000) : 0;
           await Future<void>.delayed(Duration(milliseconds: ms));
           return null;
         }),
@@ -10456,10 +10689,74 @@ Uint8List _coerceBytes(Object? raw) {
   }
   if (raw is List) {
     return Uint8List.fromList(
-      [for (final e in raw) ((e is num ? e.toInt() : 0) & 0xFF)],
+      [for (final e in raw) (_toSafeInt(e) & 0xFF)],
     );
   }
   return Uint8List.fromList(utf8.encode(raw.toString()));
+}
+
+const int _maxZipExtractTotalBytes = 32 * 1024 * 1024;
+
+String _validateSafeArchiveEntryPath(String rawPath) {
+  if (rawPath.contains('\u0000')) {
+    throw ArgumentError('归档条目路径包含非法空字节');
+  }
+  for (var i = 0; i < rawPath.length; i++) {
+    final code = rawPath.codeUnitAt(i);
+    if (code <= 0x1F || code == 0x7F) {
+      throw ArgumentError('归档条目路径包含非法控制字符');
+    }
+  }
+  final trimmed = rawPath.trim();
+  if (trimmed.isEmpty) {
+    throw ArgumentError('归档条目路径不能为空');
+  }
+  if (trimmed.startsWith('/') ||
+      trimmed.startsWith(r'\') ||
+      RegExp(r'^[a-zA-Z]:').hasMatch(trimmed)) {
+    throw ArgumentError('归档条目路径禁止使用绝对路径: $rawPath');
+  }
+  final segments = trimmed.split(RegExp(r'[/\\]'));
+  final safeParts = <String>[];
+  for (final seg in segments) {
+    if (seg == '..') {
+      throw ArgumentError('归档条目路径禁止包含上级目录跳转 (..): $rawPath');
+    }
+    if (seg.isEmpty || seg == '.') continue;
+    safeParts.add(seg);
+  }
+  if (safeParts.isEmpty) {
+    throw ArgumentError('归档条目路径无效: $rawPath');
+  }
+  return safeParts.join('/');
+}
+
+int _toSafeInt(Object? raw, {int fallback = 0, int? min, int? max}) {
+  int clampResult(int v) {
+    var out = v;
+    if (min != null && out < min) out = min;
+    if (max != null && out > max) out = max;
+    return out;
+  }
+
+  if (raw is int) return clampResult(raw);
+  if (raw is double) {
+    if (!raw.isFinite) return clampResult(fallback);
+    final trunc = raw.truncateToDouble();
+    if (trunc >= 9007199254740991.0) {
+      return clampResult(max ?? 9007199254740991);
+    }
+    if (trunc <= -9007199254740991.0) {
+      return clampResult(min ?? -9007199254740991);
+    }
+    return clampResult(trunc.toInt());
+  }
+  return clampResult(fallback);
+}
+
+int? _tryToSafeInt(Object? raw, {int? min, int? max}) {
+  if (raw is! num || !raw.isFinite) return null;
+  return _toSafeInt(raw, min: min, max: max);
 }
 
 String _bytesToHex(Uint8List bytes) {
@@ -11460,7 +11757,7 @@ class _SqlTable {
             for (final r in m['rows'] as List)
               if (r is Map) Map<String, dynamic>.from(r),
         ],
-        nextRowId: (m['nextRowId'] as num?)?.toInt() ?? 1,
+        nextRowId: _toSafeInt(m['nextRowId'], fallback: 1, min: 1),
       );
 
   final String name;
@@ -11796,11 +12093,11 @@ class _MiniAppSqlEngine {
 
     int? limitVal;
     if (limitToken != null) {
-      limitVal = limitToken == '?' ? (paramCursor.next() as num?)?.toInt() : int.tryParse(limitToken);
+      limitVal = limitToken == '?' ? _tryToSafeInt(paramCursor.next()) : int.tryParse(limitToken);
     }
     int offsetVal = 0;
     if (offsetToken != null) {
-      offsetVal = (offsetToken == '?' ? (paramCursor.next() as num?)?.toInt() : int.tryParse(offsetToken)) ?? 0;
+      offsetVal = (offsetToken == '?' ? _tryToSafeInt(paramCursor.next()) : int.tryParse(offsetToken)) ?? 0;
     }
 
     // Check for aggregate functions (COUNT, SUM, AVG, MIN, MAX)

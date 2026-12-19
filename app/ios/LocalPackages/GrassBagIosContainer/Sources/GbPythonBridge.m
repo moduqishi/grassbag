@@ -1,6 +1,7 @@
 #import "include/GbPythonBridge.h"
 #include <dlfcn.h>
 #include <limits.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -14,6 +15,7 @@ typedef int (*gb_py_is_initialized_fn)(void);
 typedef const char *(*gb_py_get_version_fn)(void);
 typedef gb_py_gil_state (*gb_py_gil_ensure_fn)(void);
 typedef void (*gb_py_gil_release_fn)(gb_py_gil_state state);
+typedef void *(*gb_py_eval_save_thread_fn)(void);
 typedef int (*gb_py_run_simple_string_fn)(const char *command);
 typedef gb_py_obj (*gb_py_import_module_fn)(const char *name);
 typedef gb_py_obj (*gb_py_getattr_string_fn)(gb_py_obj o, const char *attr_name);
@@ -23,6 +25,7 @@ typedef gb_py_obj (*gb_py_object_call_object_fn)(gb_py_obj callable, gb_py_obj a
 typedef gb_py_obj (*gb_py_unicode_from_str_size_fn)(const char *u, ssize_t size);
 typedef const char *(*gb_py_unicode_as_utf8_fn)(gb_py_obj unicode);
 typedef void (*gb_py_err_set_interrupt_fn)(void);
+typedef int (*gb_py_err_check_signals_fn)(void);
 typedef void (*gb_py_err_clear_fn)(void);
 typedef void (*gb_py_decref_fn)(gb_py_obj o);
 
@@ -32,6 +35,7 @@ typedef struct {
   gb_py_get_version_fn get_version;
   gb_py_gil_ensure_fn gil_ensure;
   gb_py_gil_release_fn gil_release;
+  gb_py_eval_save_thread_fn eval_save_thread;
   gb_py_run_simple_string_fn run_simple_string;
   gb_py_import_module_fn import_module;
   gb_py_getattr_string_fn getattr_string;
@@ -41,9 +45,37 @@ typedef struct {
   gb_py_unicode_from_str_size_fn unicode_from_str_size;
   gb_py_unicode_as_utf8_fn unicode_as_utf8;
   gb_py_err_set_interrupt_fn err_set_interrupt;
+  gb_py_err_check_signals_fn err_check_signals;
   gb_py_err_clear_fn err_clear;
   gb_py_decref_fn decref;
 } GbPythonApi;
+
+static void gb_clear_pending_python_interrupt(const GbPythonApi *api) {
+  if (api == NULL) return;
+  if (api->err_check_signals != NULL) {
+    (void)api->err_check_signals();
+  }
+  if (api->err_clear != NULL) {
+    api->err_clear();
+  }
+}
+
+@interface _GbPythonTimeoutGuard : NSObject {
+ @public
+  _Atomic BOOL didTimeout;
+  _Atomic BOOL finished;
+}
+@end
+
+@implementation _GbPythonTimeoutGuard
+- (instancetype)init {
+  if (self = [super init]) {
+    atomic_init(&didTimeout, NO);
+    atomic_init(&finished, NO);
+  }
+  return self;
+}
+@end
 
 static NSTimeInterval const kGbPythonDefaultTimeoutMs = 30000.0;
 static NSTimeInterval const kGbPythonMinTimeoutMs = 100.0;
@@ -61,22 +93,85 @@ static const char *const kGbPythonHarnessSource =
     "    def __init__(self, initial_bytes=b''):\n"
     "        super().__init__(initial_bytes.decode('utf-8', errors='replace'))\n"
     "        self.buffer = io.BytesIO(initial_bytes)\n"
-    "        self.encoding = 'utf-8'\n"
-    "        self.errors = 'replace'\n"
-    "class _GbOutStream(io.StringIO):\n"
-    "    def __init__(self):\n"
+    "    @property\n"
+    "    def encoding(self):\n"
+    "        return 'utf-8'\n"
+    "    @property\n"
+    "    def errors(self):\n"
+    "        return 'replace'\n"
+    "_GB_MAX_OUTPUT_BYTES = 2 * 1024 * 1024\n"
+    "_GB_TRUNCATED_NOTICE = '\\n[输出已截断：超过 2 MiB 上限]\\n'\n"
+    "class _GbLimitedBuffer(io.BytesIO):\n"
+    "    def __init__(self, parent):\n"
     "        super().__init__()\n"
-    "        self._raw = io.BytesIO()\n"
-    "        self.encoding = 'utf-8'\n"
-    "        self.errors = 'replace'\n"
+    "        self._parent = parent\n"
+    "    def write(self, b):\n"
+    "        mv = memoryview(b)\n"
+    "        orig_len = mv.nbytes\n"
+    "        if orig_len == 0 or self._parent._truncated:\n"
+    "            return orig_len\n"
+    "        remaining = self._parent._max_bytes - self._parent._used_bytes\n"
+    "        if remaining <= 0:\n"
+    "            self._parent._truncated = True\n"
+    "            return orig_len\n"
+    "        if orig_len <= remaining:\n"
+    "            self._parent._used_bytes += orig_len\n"
+    "            super().write(mv)\n"
+    "        else:\n"
+    "            super().write(mv[:remaining])\n"
+    "            self._parent._used_bytes = self._parent._max_bytes\n"
+    "            self._parent._truncated = True\n"
+    "        return orig_len\n"
+    "    def writelines(self, lines):\n"
+    "        for line in lines:\n"
+    "            self.write(line)\n"
+    "class _GbOutStream(io.StringIO):\n"
+    "    def __init__(self, max_bytes=_GB_MAX_OUTPUT_BYTES):\n"
+    "        super().__init__()\n"
+    "        self._max_bytes = max_bytes\n"
+    "        self._used_bytes = 0\n"
+    "        self._truncated = False\n"
+    "        self._raw = _GbLimitedBuffer(self)\n"
+    "    @property\n"
+    "    def encoding(self):\n"
+    "        return 'utf-8'\n"
+    "    @property\n"
+    "    def errors(self):\n"
+    "        return 'replace'\n"
     "    @property\n"
     "    def buffer(self):\n"
     "        return self._raw\n"
+    "    def write(self, s):\n"
+    "        if not isinstance(s, str):\n"
+    "            raise TypeError(f'write() argument must be str, not {type(s).__name__}')\n"
+    "        orig_len = len(s)\n"
+    "        if orig_len == 0 or self._truncated:\n"
+    "            return orig_len\n"
+    "        remaining = self._max_bytes - self._used_bytes\n"
+    "        if remaining <= 0:\n"
+    "            self._truncated = True\n"
+    "            return orig_len\n"
+    "        candidate = s if orig_len <= remaining else s[:remaining]\n"
+    "        encoded = candidate.encode('utf-8', errors='replace')\n"
+    "        if orig_len > remaining or len(encoded) > remaining:\n"
+    "            prefix = encoded[:remaining].decode('utf-8', errors='ignore')\n"
+    "            super().write(prefix)\n"
+    "            self._used_bytes = self._max_bytes\n"
+    "            self._truncated = True\n"
+    "        else:\n"
+    "            self._used_bytes += len(encoded)\n"
+    "            super().write(s)\n"
+    "        return orig_len\n"
+    "    def writelines(self, lines):\n"
+    "        for line in lines:\n"
+    "            self.write(line)\n"
     "    def collect_text(self):\n"
     "        raw_bytes = self._raw.getvalue()\n"
     "        text = self.getvalue()\n"
     "        if raw_bytes:\n"
-    "            return text + raw_bytes.decode('utf-8', errors='replace')\n"
+    "            text = text + raw_bytes.decode('utf-8', errors='replace')\n"
+    "        if self._truncated:\n"
+    "            text = text + _GB_TRUNCATED_NOTICE\n"
     "        return text\n"
     "def _gb_is_within(target, roots):\n"
     "    real_t = os.path.realpath(target)\n"
@@ -257,6 +352,8 @@ static BOOL gb_path_within_roots(NSString *canonicalPath, NSArray<NSString *> *r
   GbPythonApi _api;
   BOOL _symbolsLoaded;
   BOOL _initialized;
+  BOOL _mainGilReleased;
+  void *_mainThreadState;
   BOOL _harnessLoaded;
   NSString *_lastLoadError;
   NSString *_pythonVersion;
@@ -462,6 +559,7 @@ static BOOL gb_path_within_roots(NSString *canonicalPath, NSArray<NSString *> *r
   GB_LOAD_PY_SYM(get_version, "Py_GetVersion", gb_py_get_version_fn);
   GB_LOAD_PY_SYM(gil_ensure, "PyGILState_Ensure", gb_py_gil_ensure_fn);
   GB_LOAD_PY_SYM(gil_release, "PyGILState_Release", gb_py_gil_release_fn);
+  GB_LOAD_PY_SYM(eval_save_thread, "PyEval_SaveThread", gb_py_eval_save_thread_fn);
   GB_LOAD_PY_SYM(run_simple_string, "PyRun_SimpleString", gb_py_run_simple_string_fn);
   GB_LOAD_PY_SYM(import_module, "PyImport_ImportModule", gb_py_import_module_fn);
   GB_LOAD_PY_SYM(getattr_string, "PyObject_GetAttrString", gb_py_getattr_string_fn);
@@ -475,6 +573,8 @@ static BOOL gb_path_within_roots(NSString *canonicalPath, NSArray<NSString *> *r
   GB_LOAD_PY_SYM(decref, "Py_DecRef", gb_py_decref_fn);
 
 #undef GB_LOAD_PY_SYM
+
+  _api.err_check_signals = (gb_py_err_check_signals_fn)dlsym(handle, "PyErr_CheckSignals");
 
   _lastLoadError = nil;
   _symbolsLoaded = YES;
@@ -490,6 +590,7 @@ static BOOL gb_path_within_roots(NSString *canonicalPath, NSArray<NSString *> *r
     return NO;
   }
 
+  BOOL didInitializeHere = NO;
   if (!_initialized) {
     NSString *stdlib = self.stdlibPath;
     if (stdlib.length > 0) {
@@ -509,6 +610,7 @@ static BOOL gb_path_within_roots(NSString *canonicalPath, NSArray<NSString *> *r
     if (!_api.is_initialized()) {
       // Pass 0 so CPython never installs signal handlers that conflict with iOS / NodeMobile.
       _api.initialize_ex(0);
+      didInitializeHere = YES;
     }
 
     const char *ver = _api.get_version ? _api.get_version() : NULL;
@@ -521,7 +623,35 @@ static BOOL gb_path_within_roots(NSString *canonicalPath, NSArray<NSString *> *r
   }
 
   BOOL needHarness = !_harnessLoaded;
+  BOOL shouldReleaseMainGil = didInitializeHere && !_mainGilReleased;
   [_stateLock unlock];
+
+  if (didInitializeHere) {
+    // Py_InitializeEx(0) leaves the main GIL held on the initializing OS thread.
+    // Load _gb_py_harness while holding it, then release the main GIL once via PyEval_SaveThread()
+    // so subsequent GCD worker threads on _execQueue can acquire it via PyGILState_Ensure().
+    int rc = 0;
+    if (needHarness) {
+      rc = _api.run_simple_string(kGbPythonHarnessSource);
+    }
+    if (shouldReleaseMainGil && _api.eval_save_thread != NULL) {
+      void *savedState = _api.eval_save_thread();
+      [_stateLock lock];
+      _mainThreadState = savedState;
+      _mainGilReleased = YES;
+      [_stateLock unlock];
+    }
+    if (needHarness) {
+      if (rc != 0) {
+        if (outError) *outError = @"无法初始化内置 Python 执行桥接模块 (_gb_py_harness)";
+        return NO;
+      }
+      [_stateLock lock];
+      _harnessLoaded = YES;
+      [_stateLock unlock];
+    }
+    return YES;
+  }
 
   if (needHarness) {
     gb_py_gil_state gil = _api.gil_ensure();
@@ -634,12 +764,15 @@ static BOOL gb_path_within_roots(NSString *canonicalPath, NSArray<NSString *> *r
       return;
     }
 
-    __block BOOL didTimeout = NO;
+    _GbPythonTimeoutGuard *timeoutGuard = [[_GbPythonTimeoutGuard alloc] init];
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self->_timerQueue);
     uint64_t delayNs = (uint64_t)(timeoutMs * (double)NSEC_PER_MSEC);
     dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)delayNs), DISPATCH_TIME_FOREVER, 20 * NSEC_PER_MSEC);
     dispatch_source_set_event_handler(timer, ^{
-      didTimeout = YES;
+      if (atomic_load_explicit(&timeoutGuard->finished, memory_order_acquire)) {
+        return;
+      }
+      atomic_store_explicit(&timeoutGuard->didTimeout, YES, memory_order_release);
       if (self->_api.err_set_interrupt) {
         self->_api.err_set_interrupt();
       }
@@ -648,6 +781,9 @@ static BOOL gb_path_within_roots(NSString *canonicalPath, NSArray<NSString *> *r
 
     NSString *rawResultJson = nil;
     gb_py_gil_state gil = self->_api.gil_ensure();
+    // Clear any residual SIGINT / exception state before starting this request.
+    gb_clear_pending_python_interrupt(&self->_api);
+
     gb_py_obj harnessMod = self->_api.import_module("_gb_py_harness");
     gb_py_obj execFn = harnessMod ? self->_api.getattr_string(harnessMod, "exec_request") : NULL;
     gb_py_obj pyArg = self->_api.unicode_from_str_size((const char *)payloadData.bytes, (ssize_t)payloadData.length);
@@ -662,14 +798,20 @@ static BOOL gb_path_within_roots(NSString *canonicalPath, NSArray<NSString *> *r
       }
     }
 
+    // Mark finished and drain any in-flight timer handler before clearing residual SIGINT.
+    atomic_store_explicit(&timeoutGuard->finished, YES, memory_order_release);
+    dispatch_source_cancel(timer);
+    dispatch_sync(self->_timerQueue, ^{});
+
     if (pyRes) {
       const char *utf8 = self->_api.unicode_as_utf8(pyRes);
       if (utf8) {
         rawResultJson = [NSString stringWithUTF8String:utf8];
       }
-    } else {
-      self->_api.err_clear();
     }
+
+    // Clear any late SIGINT injected right before timer cancellation so it cannot kill the next request.
+    gb_clear_pending_python_interrupt(&self->_api);
 
     if (pyRes) self->_api.decref(pyRes);
     if (tuple) self->_api.decref(tuple);
@@ -678,7 +820,7 @@ static BOOL gb_path_within_roots(NSString *canonicalPath, NSArray<NSString *> *r
     if (harnessMod) self->_api.decref(harnessMod);
     self->_api.gil_release(gil);
 
-    dispatch_source_cancel(timer);
+    BOOL didTimeout = atomic_load_explicit(&timeoutGuard->didTimeout, memory_order_acquire);
 
     if (rawResultJson.length > 0) {
       NSData *resData = [rawResultJson dataUsingEncoding:NSUTF8StringEncoding];

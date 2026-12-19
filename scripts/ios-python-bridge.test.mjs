@@ -118,6 +118,102 @@ test('GbPythonBridge.{h,m} enforces lazy dlopen, GIL serialization, timeout inte
   assert.match(impl, /当前安装包未内嵌原生 Python 3 运行时/);
 });
 
+test('GbPythonBridge.m releases main GIL via PyEval_SaveThread, guards timeout with _Atomic BOOL, clears residual SIGINT, and caps output at 2 MiB', () => {
+  const impl = fs.readFileSync(PYTHON_BRIDGE_M, 'utf8');
+
+  // 1. PyEval_SaveThread symbol loading and one-time main GIL release after initialize_ex(0)
+  assert.match(impl, /typedef\s+void\s*\*\(\*gb_py_eval_save_thread_fn\)\(void\);/);
+  assert.match(impl, /GB_LOAD_PY_SYM\(\s*eval_save_thread\s*,\s*"PyEval_SaveThread"\s*,\s*gb_py_eval_save_thread_fn\s*\)/);
+  assert.match(impl, /BOOL\s+_mainGilReleased;/);
+  assert.match(impl, /_api\.eval_save_thread\(\)/);
+  const initIdx = impl.indexOf('_api.initialize_ex(0);');
+  const saveThreadIdx = impl.indexOf('_api.eval_save_thread()');
+  assert.ok(initIdx > 0 && saveThreadIdx > initIdx, 'PyEval_SaveThread must be called after Py_InitializeEx(0)');
+
+  // 2. Atomic timeout & completion flags with no unsynchronized __block BOOL didTimeout
+  assert.match(impl, /#include\s*<stdatomic\.h>/);
+  assert.match(impl, /_Atomic\s+BOOL\s+didTimeout;/);
+  assert.match(impl, /_Atomic\s+BOOL\s+finished;/);
+  assert.equal(/__block\s+BOOL\s+didTimeout/.test(impl), false, 'didTimeout must not be an unsynchronized __block BOOL');
+  assert.match(impl, /dispatch_sync\(self->_timerQueue,\s*\^\{\}\);/);
+  assert.match(impl, /"PyErr_CheckSignals"/);
+  const clearCalls = impl.match(/gb_clear_pending_python_interrupt\(&self->_api\);/g) || [];
+  assert.ok(
+    clearCalls.length >= 2,
+    'residual SIGINT must be cleared both before and after execution while holding the GIL',
+  );
+
+  // 3. Hard 2 MiB stdout/stderr cap with Chinese truncation notice
+  assert.match(impl, /_GB_MAX_OUTPUT_BYTES\s*=\s*2\s*\*\s*1024\s*\*\s*1024/);
+  assert.match(impl, /\[输出已截断：超过 2 MiB 上限\]/);
+  assert.match(impl, /class _GbLimitedBuffer\(io\.BytesIO\):/);
+});
+
+test('embedded _gb_py_harness enforces 2 MiB cap on stdout, stderr, and buffer writes with UTF-8 safety', (t) => {
+  let hasPython3 = false;
+  try {
+    execFileSync('python3', ['--version'], { stdio: 'ignore' });
+    hasPython3 = true;
+  } catch {
+    hasPython3 = false;
+  }
+  if (!hasPython3) {
+    t.skip('python3 not available on this host');
+    return;
+  }
+
+  const impl = fs.readFileSync(PYTHON_BRIDGE_M, 'utf8');
+  const startMarker = 'static const char *const kGbPythonHarnessSource =\n';
+  const startIdx = impl.indexOf(startMarker);
+  assert.ok(startIdx > 0, 'kGbPythonHarnessSource marker must exist');
+  const endIdx = impl.indexOf(';\n', startIdx + startMarker.length);
+  assert.ok(endIdx > startIdx, 'kGbPythonHarnessSource terminator must exist');
+
+  // Reconstruct the C string literal lines into Python source.
+  const rawBlock = impl.slice(startIdx + startMarker.length, endIdx);
+  const pyHarness = rawBlock
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith('"') && line.endsWith('"'))
+    .map((line) => JSON.parse(line))
+    .join('');
+
+  const driver = [
+    pyHarness,
+    'import json, sys',
+    'harness = sys.modules["_gb_py_harness"]',
+    'LIMIT = 2 * 1024 * 1024',
+    // 1) Normal small output is not truncated
+    'r_ok = json.loads(harness.exec_request(json.dumps({"args": ["-c", "print(\'hello\')"]})))',
+    'assert r_ok["exitCode"] == 0 and r_ok["stdout"] == "hello\\n" and r_ok["stderr"] == ""',
+    // 2) Oversized stdout (3 MiB) is truncated to <= 2 MiB + notice
+    'r_out = json.loads(harness.exec_request(json.dumps({"args": ["-c", "print(\'A\' * (3 * 1024 * 1024))"]})))',
+    'assert r_out["exitCode"] == 0',
+    'assert "[输出已截断：超过 2 MiB 上限]" in r_out["stdout"]',
+    'assert len(r_out["stdout"].encode("utf-8")) <= LIMIT + 128',
+    'assert r_out["stderr"] == ""',
+    // 3) Oversized stderr (3 MiB) is independently capped
+    'r_err = json.loads(harness.exec_request(json.dumps({"args": ["-c", "import sys; sys.stderr.write(\'E\' * (3 * 1024 * 1024))"]})))',
+    'assert r_err["exitCode"] == 0',
+    'assert "[输出已截断：超过 2 MiB 上限]" in r_err["stderr"]',
+    'assert len(r_err["stderr"].encode("utf-8")) <= LIMIT + 128',
+    // 4) Oversized raw buffer write is capped
+    'r_buf = json.loads(harness.exec_request(json.dumps({"args": ["-c", "import sys; sys.stdout.buffer.write(b\'B\' * (3 * 1024 * 1024))"]})))',
+    'assert r_buf["exitCode"] == 0',
+    'assert "[输出已截断：超过 2 MiB 上限]" in r_buf["stdout"]',
+    'assert len(r_buf["stdout"].encode("utf-8")) <= LIMIT + 128',
+    // 5) Multi-byte UTF-8 boundary does not error or exceed cap
+    'r_utf8 = json.loads(harness.exec_request(json.dumps({"args": ["-c", "import sys; sys.stdout.write(\'汉\' * (1024 * 1024))"]})))',
+    'assert r_utf8["exitCode"] == 0',
+    'assert "[输出已截断：超过 2 MiB 上限]" in r_utf8["stdout"]',
+    'assert len(r_utf8["stdout"].encode("utf-8")) <= LIMIT + 128',
+    'print("PY_HARNESS_CAP_OK")',
+  ].join('\n');
+
+  const out = execFileSync('python3', ['-c', driver], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  assert.match(out, /PY_HARNESS_CAP_OK/);
+});
+
 test('IosLocalHttpServer.swift exposes /v1/python/status and /v1/python/exec strictly behind Bearer authentication', () => {
   const src = fs.readFileSync(HTTP_SERVER_SWIFT, 'utf8');
   const authIdx = src.indexOf('Self.constantTimeEqual(auth, expectedAuth)');

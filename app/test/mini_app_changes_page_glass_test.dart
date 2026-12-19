@@ -171,7 +171,12 @@ void main() {
       find.byWidgetPredicate(
         (w) =>
             w is BackdropFilter &&
-            w.filter == ImageFilter.blur(sigmaX: 20, sigmaY: 20),
+            w.filter ==
+                ImageFilter.blur(
+                  sigmaX: 20,
+                  sigmaY: 20,
+                  tileMode: TileMode.clamp,
+                ),
       ),
       findsOneWidget,
     );
@@ -270,6 +275,24 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byType(GrassBagUnifiedHeader), findsOneWidget);
         expect(find.text('第 1 / 2 处'), findsOneWidget);
+        if (tier == GrassBagGlassTier.solid) {
+          expect(find.byType(BackdropFilter), findsNothing);
+        } else {
+          final expectedSigma = tier == GrassBagGlassTier.liquid ? 20.0 : 14.0;
+          expect(
+            find.byWidgetPredicate(
+              (w) =>
+                  w is BackdropFilter &&
+                  w.filter ==
+                      ImageFilter.blur(
+                        sigmaX: expectedSigma,
+                        sigmaY: expectedSigma,
+                        tileMode: TileMode.clamp,
+                      ),
+            ),
+            findsOneWidget,
+          );
+        }
         expect(tester.takeException(), isNull);
       }
     }

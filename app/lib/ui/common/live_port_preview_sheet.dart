@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/cupertino.dart';
-import 'package:flutter/material.dart' show Colors;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:webview_flutter/webview_flutter.dart';
@@ -35,8 +34,7 @@ void releaseLivePortWebViewSafely(WebViewController? ctrl) {
   stopWebViewSafely(ctrl);
 }
 
-Color _livePortPreviewCanvasColor(bool isDark) =>
-    isDark ? const Color(0xFF121215) : const Color(0xFFF6F7F9);
+Color _livePortPreviewCanvasColor(GrassBagTokens t) => t.bgSolid;
 
 final RegExp _livePortNavControlChars = RegExp(r'[\x00-\x1F\x7F]');
 
@@ -212,6 +210,7 @@ class LivePortPreviewBody extends ConsumerStatefulWidget {
     this.debugInitialActivePort,
     this.debugInitialPorts,
     this.debugInitialInspectMode = false,
+    this.debugInitialLoading = false,
     this.debugInitialCapturedErrors,
     this.debugInitialProxyError,
     this.debugWebViewController,
@@ -224,6 +223,7 @@ class LivePortPreviewBody extends ConsumerStatefulWidget {
   final int? debugInitialActivePort;
   final List<Map<String, dynamic>>? debugInitialPorts;
   final bool debugInitialInspectMode;
+  final bool debugInitialLoading;
   final List<String>? debugInitialCapturedErrors;
   final String? debugInitialProxyError;
   final WebViewController? debugWebViewController;
@@ -265,6 +265,7 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
       _portCtrl.text = '${widget.initialPort}';
     }
     _inspectMode = widget.debugInitialInspectMode;
+    _loadingPage = widget.debugInitialLoading;
     if (widget.debugInitialCapturedErrors != null) {
       _capturedErrors.addAll(widget.debugInitialCapturedErrors!);
     }
@@ -421,10 +422,10 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
       });
       return;
     }
-    final isDark = ref.read(appProvider).isDark;
+    final tokens = GrassBagTokens.of(context);
     final wCtrl = _webCtrl ??
         (WebViewController()
-          ..setBackgroundColor(_livePortPreviewCanvasColor(isDark))
+          ..setBackgroundColor(_livePortPreviewCanvasColor(tokens))
           ..setJavaScriptMode(JavaScriptMode.unrestricted)
           ..addJavaScriptChannel(
             livePortInspectorChannelName,
@@ -518,10 +519,13 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
     required GrassBagTokens t,
     required GrassBagGlassTier tier,
   }) {
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
+    final isOpaqueTier = isSolid || highContrast;
+    final effectiveTier = isOpaqueTier ? GrassBagGlassTier.solid : tier;
     final showRefresh = _webCtrl != null && _activePort != null;
-    final toolbarTint = t.isDark
-        ? Colors.white.withValues(alpha: 0.055)
-        : const Color(0x0B122436);
+    final toolbarTint = isOpaqueTier ? t.cardSolid : t.fill1;
 
     return LayoutBuilder(
       builder: (ctx, constraints) {
@@ -566,7 +570,7 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
           icon: CupertinoIcons.arrow_right_circle,
           height: controlHeight,
           padding: EdgeInsets.symmetric(horizontal: compact ? 9 : 12),
-          tier: tier,
+          tier: effectiveTier,
           insideGlass: true,
           accentForeground: true,
           onTap: () {
@@ -596,7 +600,7 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
                 icon: CupertinoIcons.antenna_radiowaves_left_right,
                 height: controlHeight,
                 padding: EdgeInsets.symmetric(horizontal: compact ? 9 : 12),
-                tier: tier,
+                tier: effectiveTier,
                 insideGlass: true,
                 onTap: _scanningPorts ? null : () => unawaited(_scanAndConnect()),
               );
@@ -621,7 +625,7 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
                     icon: CupertinoIcons.refresh,
                     height: controlHeight,
                     padding: const EdgeInsets.symmetric(horizontal: 12),
-                    tier: tier,
+                    tier: effectiveTier,
                     insideGlass: true,
                     onTap: () {
                       setState(() => _loadingPage = true);
@@ -631,6 +635,7 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
             : null;
 
         return GrassBagFresnelGlassSurface(
+          key: const ValueKey('live-port-toolbar'),
           isPill: true,
           innerWell: true,
           paintTopSheen: false,
@@ -673,10 +678,13 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
     String? subtitle,
     Color? titleColor,
   }) {
-    final isSolid = resolveAmbientGlassTier(context) == GrassBagGlassTier.solid;
-    final cardTint = t.isDark
-        ? Colors.white.withValues(alpha: isSolid ? 0.08 : 0.055)
-        : Colors.white.withValues(alpha: isSolid ? 0.96 : 0.78);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
+    final isOpaqueTier = isSolid || highContrast;
+    final cardTint = isOpaqueTier
+        ? t.cardSolid
+        : t.cardSolid.withValues(alpha: t.isDark ? 0.78 : 0.82);
 
     return Center(
       child: Padding(
@@ -731,15 +739,16 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
     final ambientTier = resolveAmbientGlassTier(context);
     final isSolid = ambientTier == GrassBagGlassTier.solid;
     final highContrast = MediaQuery.highContrastOf(context);
+    final isOpaqueTier = isSolid || highContrast;
     final accent = t.isDark ? t.primaryHi : t.primary;
-    final neutralSurfaceTint = t.isDark
-        ? const Color(0xFF141518).withValues(alpha: isSolid ? 1.0 : 0.70)
-        : Colors.white.withValues(alpha: isSolid ? 1.0 : 0.54);
+    final neutralSurfaceTint = isOpaqueTier
+        ? t.bgSolid
+        : t.bgSolid.withValues(alpha: t.isDark ? 0.74 : 0.68);
     final inspectActive = _inspectMode && _activePort != null;
     // Single-layer boundary expression: never stack an outer border or colored
     // spread shadow on top of GrassBagFresnelRimPainter. Paint the active/tier
     // hairline in foregroundPainter so an opaque WebView never occludes it.
-    final useFresnelRim = !inspectActive && !isSolid && !highContrast;
+    final useFresnelRim = !inspectActive && !isOpaqueTier;
     final BorderSide frameSide;
     if (highContrast) {
       frameSide = BorderSide(
@@ -749,13 +758,13 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
     } else if (inspectActive) {
       frameSide = BorderSide(
         color: t.ok.withValues(
-          alpha: isSolid
+          alpha: isOpaqueTier
               ? (t.isDark ? 0.72 : 0.64)
               : (t.isDark ? 0.56 : 0.46),
         ),
-        width: isSolid ? 1.0 : 0.9,
+        width: isOpaqueTier ? 1.0 : 0.9,
       );
-    } else if (isSolid) {
+    } else if (isOpaqueTier) {
       frameSide = BorderSide(
         color: t.sep.withValues(alpha: t.isDark ? 0.18 : 0.15),
         width: 0.55,
@@ -814,7 +823,7 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
             WebViewWidget(controller: _webCtrl!)
           else if (_webCtrl != null && widget.debugShowWebViewPlaceholder)
             ColoredBox(
-              color: _livePortPreviewCanvasColor(t.isDark),
+              color: _livePortPreviewCanvasColor(t),
               child: _buildStatusCard(
                 context,
                 t: t,
@@ -832,12 +841,13 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
           if (_loadingPage)
             Center(
               child: GrassBagFresnelGlassSurface(
+                key: const ValueKey('live-port-loading-pill'),
                 borderRadius: 16,
                 innerWell: true,
                 paintTopSheen: false,
-                tintColor: t.isDark
-                    ? const Color(0xCC131417)
-                    : Colors.white.withValues(alpha: 0.86),
+                tintColor: isOpaqueTier
+                    ? t.cardSolid
+                    : t.cardSolid.withValues(alpha: t.isDark ? 0.84 : 0.88),
                 padding: const EdgeInsets.all(14),
                 child: GrassBagActivityIndicator(radius: 10, color: accent),
               ),
@@ -853,11 +863,9 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
                   isPill: true,
                   innerWell: true,
                   paintTopSheen: false,
-                  tintColor: isSolid
+                  tintColor: isOpaqueTier
                       ? t.cardSolid
-                      : (t.isDark
-                          ? const Color(0xD8131417)
-                          : Colors.white.withValues(alpha: 0.90)),
+                      : t.cardSolid.withValues(alpha: t.isDark ? 0.88 : 0.92),
                   padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
@@ -1055,10 +1063,14 @@ class _ToolbarGlassIconButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
+    final isOpaqueTier = isSolid || highContrast;
     final active = onTap != null;
-    final tint = t.isDark
-        ? Colors.white.withValues(alpha: active ? 0.11 : 0.055)
-        : Colors.black.withValues(alpha: active ? 0.065 : 0.032);
+    final tint = isOpaqueTier
+        ? (active ? Color.alphaBlend(t.fill1, t.cardSolid) : t.cardSolid)
+        : (active ? t.fill2 : t.fill1);
     final badge = GrassBagFresnelGlassSurface(
       isCircle: true,
       innerWell: true,

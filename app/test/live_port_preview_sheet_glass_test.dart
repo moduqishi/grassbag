@@ -1,5 +1,6 @@
 import 'dart:typed_data';
 
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -40,11 +41,16 @@ Widget _wrapHarness({
   required GrassBagGlassTier tier,
   required bool reduceTransparency,
   required bool highContrast,
+  bool disableAnimations = false,
   required Widget child,
   double width = 375,
   double height = 660,
 }) {
-  final tokens = GrassBagTokens.resolve(GrassBagAccent.teal, brightness);
+  final tokens = GrassBagTokens.resolve(
+    GrassBagAccent.teal,
+    brightness,
+    highContrast: highContrast,
+  );
   return ProviderScope(
     child: GrassBagUiAdapterScope(
       backend: FlutterImpellerUiBackend.instance,
@@ -54,11 +60,15 @@ Widget _wrapHarness({
         builder: (context, inner) {
           final media = MediaQuery.of(context);
           return MediaQuery(
-            data: media.copyWith(highContrast: highContrast),
+            data: media.copyWith(
+              highContrast: highContrast,
+              disableAnimations: disableAnimations,
+            ),
             child: GrassBagGlassTierScope(
               tier: tier,
               child: GlassAccessibilityScope(
                 reduceTransparency: reduceTransparency,
+                reduceMotion: disableAnimations,
                 child: inner ?? const SizedBox.shrink(),
               ),
             ),
@@ -151,6 +161,7 @@ void main() {
     GrassBagGlassTier tier,
     bool reduceTransparency,
     bool highContrast,
+    bool disableAnimations,
     bool expectSolid,
   })>[
     (
@@ -158,6 +169,7 @@ void main() {
       tier: GrassBagGlassTier.liquid,
       reduceTransparency: false,
       highContrast: false,
+      disableAnimations: false,
       expectSolid: false,
     ),
     (
@@ -165,6 +177,7 @@ void main() {
       tier: GrassBagGlassTier.frosted,
       reduceTransparency: false,
       highContrast: false,
+      disableAnimations: false,
       expectSolid: false,
     ),
     (
@@ -172,6 +185,7 @@ void main() {
       tier: GrassBagGlassTier.solid,
       reduceTransparency: false,
       highContrast: false,
+      disableAnimations: false,
       expectSolid: true,
     ),
     (
@@ -179,6 +193,7 @@ void main() {
       tier: GrassBagGlassTier.liquid,
       reduceTransparency: true,
       highContrast: false,
+      disableAnimations: false,
       expectSolid: true,
     ),
     (
@@ -186,9 +201,66 @@ void main() {
       tier: GrassBagGlassTier.liquid,
       reduceTransparency: false,
       highContrast: true,
+      disableAnimations: false,
       expectSolid: true,
     ),
+    (
+      label: 'highContrast+disableAnimations',
+      tier: GrassBagGlassTier.liquid,
+      reduceTransparency: false,
+      highContrast: true,
+      disableAnimations: true,
+      expectSolid: true,
+    ),
+    (
+      label: 'liquid+disableAnimations',
+      tier: GrassBagGlassTier.liquid,
+      reduceTransparency: false,
+      highContrast: false,
+      disableAnimations: true,
+      expectSolid: false,
+    ),
   ];
+
+  void expectGlassSurfaceTier(
+    WidgetTester tester,
+    Finder finder, {
+    required GrassBagTokens tokens,
+    required bool expectOpaque,
+    required bool highContrast,
+    required Color expectedTint,
+  }) {
+    expect(finder, findsOneWidget);
+    final surface = tester.widget<GrassBagFresnelGlassSurface>(finder);
+    expect(surface.tintColor, expectedTint);
+    if (expectOpaque) {
+      expect(surface.tintColor?.a, closeTo(1.0, 0.001));
+    }
+
+    final decoFinder =
+        find.descendant(of: finder, matching: find.byType(DecoratedBox)).first;
+    final decoBox = tester.widget<DecoratedBox>(decoFinder);
+    final shapeDeco = decoBox.decoration as ShapeDecoration;
+    if (highContrast) {
+      final shape = shapeDeco.shape;
+      final BorderSide side = shape is RoundedSuperellipseBorder
+          ? shape.side
+          : shape is StadiumBorder
+              ? shape.side
+              : (shape as CircleBorder).side;
+      expect(side.color, tokens.sepStrong);
+      expect(side.width, closeTo(1.1, 0.001));
+    }
+
+    final paint = tester.widget<CustomPaint>(
+      find.descendant(of: decoFinder, matching: find.byType(CustomPaint)).first,
+    );
+    if (expectOpaque) {
+      expect(paint.foregroundPainter, isNull);
+    } else {
+      expect(paint.foregroundPainter, isA<GrassBagFresnelRimPainter>());
+    }
+  }
 
   group('LivePortPreviewSheet R19-B2 single-layer liquid glass invariants', () {
     for (final brightness in Brightness.values) {
@@ -200,6 +272,7 @@ void main() {
               final tokens = GrassBagTokens.resolve(
                 GrassBagAccent.teal,
                 brightness,
+                highContrast: mode.highContrast,
               );
               final fakeCtrl = _FakeLivePortWebViewController();
 
@@ -209,6 +282,7 @@ void main() {
                   tier: mode.tier,
                   reduceTransparency: mode.reduceTransparency,
                   highContrast: mode.highContrast,
+                  disableAnimations: mode.disableAnimations,
                   child: LivePortPreviewBody(
                     debugSkipInitialScan: true,
                     debugInitialScanning: false,
@@ -218,6 +292,7 @@ void main() {
                       {'port': 3000, 'frameworkHint': 'Next.js'},
                     ],
                     debugInitialInspectMode: inspectActive,
+                    debugInitialLoading: true,
                     debugInitialCapturedErrors: const [
                       'TypeError: Cannot read properties of undefined',
                     ],
@@ -260,10 +335,89 @@ void main() {
               // foregroundPainter so an opaque WebView never occludes it).
               final frameDeco = frameBox.decoration as ShapeDecoration;
               expect(frameDeco.shadows, anyOf(isNull, isEmpty));
+              expect(
+                frameDeco.color,
+                mode.expectSolid
+                    ? tokens.bgSolid
+                    : tokens.bgSolid.withValues(
+                        alpha: tokens.isDark ? 0.74 : 0.68,
+                      ),
+              );
+              if (mode.expectSolid) {
+                expect(frameDeco.color?.a, closeTo(1.0, 0.001));
+              }
               expect(frameDeco.shape, isA<RoundedSuperellipseBorder>());
               final rse = frameDeco.shape as RoundedSuperellipseBorder;
               expect(rse.borderRadius, BorderRadius.circular(18));
               expect(rse.side, BorderSide.none);
+
+              // Placeholder canvas inside the preview frame uses tokens.bgSolid.
+              final placeholderBoxes = tester.widgetList<ColoredBox>(
+                find.descendant(
+                  of: frameFinder,
+                  matching: find.byType(ColoredBox),
+                ),
+              );
+              expect(
+                placeholderBoxes.any((b) => b.color == tokens.bgSolid),
+                isTrue,
+              );
+
+              // Outer toolbar capsule obeys semantic tint & opaque-tier contract.
+              final toolbarFinder =
+                  find.byKey(const ValueKey('live-port-toolbar'));
+              expectGlassSurfaceTier(
+                tester,
+                toolbarFinder,
+                tokens: tokens,
+                expectOpaque: mode.expectSolid,
+                highContrast: mode.highContrast,
+                expectedTint: mode.expectSolid ? tokens.cardSolid : tokens.fill1,
+              );
+
+              // Compact toolbar icon buttons obey semantic tint & opaque-tier contract.
+              final iconButtonSurfaces = find.descendant(
+                of: toolbarFinder,
+                matching: find.byWidgetPredicate(
+                  (w) => w is GrassBagFresnelGlassSurface && w.isCircle,
+                ),
+              );
+              expect(iconButtonSurfaces, findsNWidgets(2));
+              for (var i = 0; i < 2; i++) {
+                expectGlassSurfaceTier(
+                  tester,
+                  iconButtonSurfaces.at(i),
+                  tokens: tokens,
+                  expectOpaque: mode.expectSolid,
+                  highContrast: mode.highContrast,
+                  expectedTint: mode.expectSolid
+                      ? Color.alphaBlend(tokens.fill1, tokens.cardSolid)
+                      : tokens.fill2,
+                );
+              }
+
+              // Loading floating capsule obeys semantic tint, opaque-tier & disableAnimations.
+              final loadingFinder =
+                  find.byKey(const ValueKey('live-port-loading-pill'));
+              expectGlassSurfaceTier(
+                tester,
+                loadingFinder,
+                tokens: tokens,
+                expectOpaque: mode.expectSolid,
+                highContrast: mode.highContrast,
+                expectedTint: mode.expectSolid
+                    ? tokens.cardSolid
+                    : tokens.cardSolid.withValues(
+                        alpha: tokens.isDark ? 0.84 : 0.88,
+                      ),
+              );
+              final spinner = tester.widget<CupertinoActivityIndicator>(
+                find.descendant(
+                  of: loadingFinder,
+                  matching: find.byType(CupertinoActivityIndicator),
+                ),
+              );
+              expect(spinner.animating, isNot(mode.disableAnimations));
 
               // Constant-depth CustomPaint directly inside the frame.
               final framePaint = tester.widget<CustomPaint>(
@@ -335,15 +489,23 @@ void main() {
                 // Status pill uses single-layer GrassBagFresnelGlassSurface.
                 final pillFinder =
                     find.byKey(const ValueKey('live-port-inspect-pill'));
-                expect(pillFinder, findsOneWidget);
+                expectGlassSurfaceTier(
+                  tester,
+                  pillFinder,
+                  tokens: tokens,
+                  expectOpaque: mode.expectSolid,
+                  highContrast: mode.highContrast,
+                  expectedTint: mode.expectSolid
+                      ? tokens.cardSolid
+                      : tokens.cardSolid.withValues(
+                          alpha: tokens.isDark ? 0.88 : 0.92,
+                        ),
+                );
                 final pill =
                     tester.widget<GrassBagFresnelGlassSurface>(pillFinder);
                 expect(pill.isPill, isTrue);
                 expect(pill.innerWell, isTrue);
                 expect(pill.paintTopSheen, isFalse);
-                if (mode.expectSolid) {
-                  expect(pill.tintColor, tokens.cardSolid);
-                }
 
                 // Indicator dot is crisp solid circle with zero neon BoxShadow glow.
                 final dotFinder =

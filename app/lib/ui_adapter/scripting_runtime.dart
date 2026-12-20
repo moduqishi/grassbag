@@ -3782,7 +3782,7 @@ class ScriptingEngine extends ChangeNotifier {
       'fromCodePoint': ScriptingHostFunction.sync((a) {
         final codePoints = <int>[];
         for (final c in a) {
-          final n = _toNum(c);
+          final n = _jsToNumber(c);
           if (!n.isFinite || n != n.truncateToDouble() || n < 0 || n > 0x10FFFF) {
             throw _JsThrown(<String, Object?>{
               '__gb_error__': true,
@@ -9604,7 +9604,11 @@ class ScriptingEngine extends ChangeNotifier {
         if (err is _ReturnSignal || err is _BreakSignal || err is _ContinueSignal) rethrow;
         if (stmt.catchBlock != null) {
           final cEnv = _JsEnv(env);
-          final errObj = <String, Object?>{'message': err.toString()};
+          final errObj = <String, Object?>{
+            '__gb_error__': true,
+            'name': 'Error',
+            'message': err.toString(),
+          };
           try {
             if (stmt.catchPattern != null) {
               _bindPatternSync(stmt.catchPattern!, errObj, cEnv, isConst: false);
@@ -10335,7 +10339,11 @@ class ScriptingEngine extends ChangeNotifier {
         if (err is _ReturnSignal || err is _BreakSignal || err is _ContinueSignal) rethrow;
         if (stmt.catchBlock != null) {
           final cEnv = _JsEnv(env);
-          final errObj = <String, Object?>{'message': err.toString()};
+          final errObj = <String, Object?>{
+            '__gb_error__': true,
+            'name': 'Error',
+            'message': err.toString(),
+          };
           try {
             if (stmt.catchPattern != null) {
               await _bindPatternAsync(stmt.catchPattern!, errObj, cEnv, isConst: false);
@@ -11444,7 +11452,7 @@ class ScriptingEngine extends ChangeNotifier {
           const maxFlatDepth = 1024;
           var depth = 1;
           if (a.isNotEmpty && a[0] != null) {
-            final raw = _toNum(a[0]);
+            final raw = _jsToNumber(a[0]);
             if (raw.isNaN || raw <= 0) {
               depth = 0;
             } else if (raw.isInfinite || raw >= maxFlatDepth) {
@@ -11740,9 +11748,11 @@ class ScriptingEngine extends ChangeNotifier {
           final len = s.length;
           int resolveSliceIdx(Object? arg, int defaultVal) {
             if (arg == null) return defaultVal;
-            final n = _toNum(arg);
+            final n = _jsToNumber(arg);
             if (n.isNaN) return 0;
             if (n.isInfinite) return n.isNegative ? 0 : len;
+            if (n >= len) return len;
+            if (n <= -len) return 0;
             final truncated = n.truncate();
             if (truncated < 0) return (len + truncated).clamp(0, len);
             return truncated.clamp(0, len);
@@ -11757,10 +11767,10 @@ class ScriptingEngine extends ChangeNotifier {
         return ScriptingHostFunction.sync((a) {
           final len = s.length;
           var start = a.isNotEmpty && a[0] != null
-              ? _clampJsStringIndex(_toNum(a[0]), len)
+              ? _clampJsStringIndex(_jsToNumber(a[0]), len)
               : 0;
           var end = a.length > 1 && a[1] != null
-              ? _clampJsStringIndex(_toNum(a[1]), len)
+              ? _clampJsStringIndex(_jsToNumber(a[1]), len)
               : len;
           if (start > end) {
             final tmp = start;
@@ -12165,13 +12175,13 @@ class ScriptingEngine extends ChangeNotifier {
       case '!':
         return !_isTruthy(v);
       case '-':
-        final n = _toNum(v);
+        final n = _jsToNumber(v);
         if (n == 0) return n.isNegative ? 0.0 : -0.0;
         return -n;
       case '+':
-        return _toNum(v);
+        return _jsToNumber(v);
       case '~':
-        return ~_toInt32(_toNum(v));
+        return ~_toInt32(_jsToNumber(v));
       case 'void':
         return null;
       case 'typeof':
@@ -12200,17 +12210,25 @@ class ScriptingEngine extends ChangeNotifier {
   static Object? _applyBinary(String op, Object? l, Object? r) {
     switch (op) {
       case '+':
-        if (l is String || r is String) return '${_toJsString(l)}${_toJsString(r)}';
-        return _toNum(l) + _toNum(r);
+        final lp = (l is List || l is Map)
+            ? _toPrimitive(l, preferString: l is Map && l.containsKey('__gb_date__'))
+            : l;
+        final rp = (r is List || r is Map)
+            ? _toPrimitive(r, preferString: r is Map && r.containsKey('__gb_date__'))
+            : r;
+        if (lp is String || rp is String) {
+          return '${_toJsString(lp)}${_toJsString(rp)}';
+        }
+        return _jsToNumber(lp) + _jsToNumber(rp);
       case '-':
-        return _toNum(l) - _toNum(r);
+        return _jsToNumber(l) - _jsToNumber(r);
       case '*':
-        return _toNum(l) * _toNum(r);
+        return _jsToNumber(l) * _jsToNumber(r);
       case '/':
-        return _toNum(l) / _toNum(r);
+        return _jsToNumber(l) / _jsToNumber(r);
       case '%':
-        final lv = _toNum(l);
-        final rv = _toNum(r);
+        final lv = _jsToNumber(l);
+        final rv = _jsToNumber(r);
         if (lv.isNaN || rv.isNaN || lv.isInfinite || rv == 0) return double.nan;
         if (rv.isInfinite) return lv;
         return lv.remainder(rv);
@@ -12226,28 +12244,28 @@ class ScriptingEngine extends ChangeNotifier {
         return !_looseEq(l, r);
       case '<':
         if (l is String && r is String) return l.compareTo(r) < 0;
-        return _toNum(l) < _toNum(r);
+        return _jsToNumber(l) < _jsToNumber(r);
       case '<=':
         if (l is String && r is String) return l.compareTo(r) <= 0;
-        return _toNum(l) <= _toNum(r);
+        return _jsToNumber(l) <= _jsToNumber(r);
       case '>':
         if (l is String && r is String) return l.compareTo(r) > 0;
-        return _toNum(l) > _toNum(r);
+        return _jsToNumber(l) > _jsToNumber(r);
       case '>=':
         if (l is String && r is String) return l.compareTo(r) >= 0;
-        return _toNum(l) >= _toNum(r);
+        return _jsToNumber(l) >= _jsToNumber(r);
       case '|':
-        return _toInt32(_toNum(l)) | _toInt32(_toNum(r));
+        return _toInt32(_jsToNumber(l)) | _toInt32(_jsToNumber(r));
       case '^':
-        return _toInt32(_toNum(l)) ^ _toInt32(_toNum(r));
+        return _toInt32(_jsToNumber(l)) ^ _toInt32(_jsToNumber(r));
       case '&':
-        return _toInt32(_toNum(l)) & _toInt32(_toNum(r));
+        return _toInt32(_jsToNumber(l)) & _toInt32(_jsToNumber(r));
       case '<<':
-        return (_toInt32(_toNum(l)) << (_toUint32(_toNum(r)) & 0x1F)).toSigned(32);
+        return (_toInt32(_jsToNumber(l)) << (_toUint32(_jsToNumber(r)) & 0x1F)).toSigned(32);
       case '>>':
-        return _toInt32(_toNum(l)) >> (_toUint32(_toNum(r)) & 0x1F);
+        return _toInt32(_jsToNumber(l)) >> (_toUint32(_jsToNumber(r)) & 0x1F);
       case '>>>':
-        return _toUint32(_toNum(l)) >>> (_toUint32(_toNum(r)) & 0x1F);
+        return _toUint32(_jsToNumber(l)) >>> (_toUint32(_jsToNumber(r)) & 0x1F);
       case 'in':
         return _evalInOperator(l, r);
       case 'instanceof':
@@ -12625,7 +12643,8 @@ class ScriptingEngine extends ChangeNotifier {
   }
 
   static double _jsParseFloat(Object? raw) {
-    final s = raw?.toString().trimLeft() ?? '';
+    if (raw == null) return double.nan;
+    final s = _toJsString(raw).trimLeft();
     if (s.startsWith('Infinity') || s.startsWith('+Infinity')) {
       return double.infinity;
     }
@@ -12661,19 +12680,53 @@ class ScriptingEngine extends ChangeNotifier {
     return fn;
   }
 
-  static num _jsToNumber(Object? v) {
-    if (v == null) return double.nan;
-    if (v is num) return v;
-    if (v is bool) return v ? 1 : 0;
-    final String raw;
-    if (v is String) {
-      raw = v;
-    } else if (v is List) {
-      raw = v.map((e) => e == null ? '' : _toJsString(e)).join(',');
-    } else {
-      return double.nan;
+  static Object? _toPrimitive(Object? v, {bool preferString = false}) {
+    if (v == null || v is bool || v is num || v is String) return v;
+    if (v is List) {
+      return _joinJsArray(v, ',');
     }
-    final s = raw.trim();
+    if (v is Map) {
+      ScriptingCallable? lookupMethod(String name) {
+        final own = _asCallable(v[name]);
+        if (own != null) return own;
+        if (v.containsKey('__gb_instance_of__')) {
+          final clsDef = v['__gb_instance_of__'] as _ScClassDef;
+          return clsDef.lookupMethod(name);
+        }
+        return null;
+      }
+
+      final firstMethod = preferString ? 'toString' : 'valueOf';
+      final secondMethod = preferString ? 'valueOf' : 'toString';
+      for (final name in <String>[firstMethod, secondMethod]) {
+        final fn = lookupMethod(name);
+        if (fn != null) {
+          final res = fn.callSync(const <Object?>[], thisObj: v);
+          if (res == null || res is bool || res is num || res is String) {
+            return res;
+          }
+        }
+      }
+      if (v['__gb_error__'] == true ||
+          (v['name'] is String &&
+              v['message'] is String &&
+              (v['name'] as String).endsWith('Error'))) {
+        final name = v['name']?.toString() ?? 'Error';
+        final msg = v['message']?.toString() ?? '';
+        return msg.isEmpty ? name : '$name: $msg';
+      }
+      return '[object Object]';
+    }
+    return v.toString();
+  }
+
+  static num _jsToNumber(Object? v) {
+    final prim = (v is List || v is Map) ? _toPrimitive(v) : v;
+    if (prim == null) return double.nan;
+    if (prim is num) return prim;
+    if (prim is bool) return prim ? 1 : 0;
+    if (prim is! String) return double.nan;
+    final s = prim.trim();
     if (s.isEmpty) return 0;
     if (s == 'Infinity' || s == '+Infinity') return double.infinity;
     if (s == '-Infinity') return double.negativeInfinity;
@@ -13250,10 +13303,44 @@ class ScriptingEngine extends ChangeNotifier {
 
   static String _toJsString(Object? v) {
     if (v == null) return '';
+    if (v is String) return v;
     if (v is double && v == v.roundToDouble() && v.isFinite) {
       if (v.abs() <= 9007199254740991) return v.toInt().toString();
       final s = v.toString();
       return s.endsWith('.0') ? s.substring(0, s.length - 2) : s;
+    }
+    if (v is List) {
+      return _joinJsArray(v, ',');
+    }
+    if (v is Map) {
+      final customToString = _asCallable(v['toString']);
+      if (customToString != null) {
+        final res = customToString.callSync(const <Object?>[], thisObj: v);
+        if (res == null) return '';
+        if (res is String) return res;
+        if (res is num || res is bool) return _toJsString(res);
+        return '[object Object]';
+      }
+      if (v.containsKey('__gb_instance_of__')) {
+        final clsDef = v['__gb_instance_of__'] as _ScClassDef;
+        final method = clsDef.lookupMethod('toString');
+        if (method != null) {
+          final res = method.callSync(const <Object?>[], thisObj: v);
+          if (res == null) return '';
+          if (res is String) return res;
+          if (res is num || res is bool) return _toJsString(res);
+          return '[object Object]';
+        }
+      }
+      if (v['__gb_error__'] == true ||
+          (v['name'] is String &&
+              v['message'] is String &&
+              (v['name'] as String).endsWith('Error'))) {
+        final name = v['name']?.toString() ?? 'Error';
+        final msg = v['message']?.toString() ?? '';
+        return msg.isEmpty ? name : '$name: $msg';
+      }
+      return '[object Object]';
     }
     return v.toString();
   }
@@ -13271,7 +13358,7 @@ class ScriptingEngine extends ChangeNotifier {
         if (i > 0) sb.write(sep);
         final el = list[i];
         if (el == null) continue;
-        if (el is List<Object?>) {
+        if (el is List) {
           sb.write(_joinJsArray(el, ',', seen));
         } else {
           sb.write(_toJsString(el));
@@ -13374,7 +13461,7 @@ class ScriptingEngine extends ChangeNotifier {
 
   static String _jsPadString(String s, List<Object?> a, {required bool start}) {
     if (a.isEmpty || a[0] == null) return s;
-    final rawLen = _toNum(a[0]);
+    final rawLen = _jsToNumber(a[0]);
     if (rawLen.isNaN || rawLen <= s.length) return s;
     const maxTargetLen = 1 << 20;
     final targetLen = (rawLen.isInfinite || rawLen >= maxTargetLen)

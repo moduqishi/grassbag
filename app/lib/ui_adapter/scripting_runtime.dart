@@ -3054,8 +3054,9 @@ class ScriptingEngine extends ChangeNotifier {
           if (identical(prepared, _jsonOmitSentinel)) return null;
           return enc.convert(prepared);
         }
-        if (_isJsFunction(value)) return null;
-        return enc.convert(_toJsonSafe(value));
+        final prepared = _toJsonSafe(value);
+        if (identical(prepared, _jsonOmitSentinel)) return null;
+        return enc.convert(prepared);
       }),
     });
 
@@ -4484,7 +4485,8 @@ class ScriptingEngine extends ChangeNotifier {
     env.define('Response', <String, Object?>{
       '__gb_builtin_type__': 'Response',
       'json': ScriptingHostFunction.sync((a) {
-        final payload = a.isNotEmpty ? jsonEncode(_toJsonSafe(a[0])) : 'null';
+        final safe = a.isNotEmpty ? _toJsonSafe(a[0]) : null;
+        final payload = identical(safe, _jsonOmitSentinel) ? 'null' : jsonEncode(safe);
         final init = a.length > 1 && a[1] is Map
             ? Map<String, Object?>.from(a[1] as Map)
             : <String, Object?>{};
@@ -11808,6 +11810,50 @@ class ScriptingEngine extends ChangeNotifier {
           }
 
           if (target is _ScRegExp) {
+            if (target.global && target.sticky) {
+              target.lastIndex = 0;
+              final unicode = target.unicode || target.unicodeSets;
+              final matches = <RegExpMatch>[];
+              var pos = 0;
+              while (pos <= s.length) {
+                final m = target.regex.matchAsPrefix(s, pos) as RegExpMatch?;
+                if (m == null) break;
+                matches.add(m);
+                if (m.end == m.start) {
+                  pos = _advanceRegExpIndex(s, pos, unicode);
+                } else {
+                  pos = m.end;
+                }
+              }
+              target.lastIndex = 0;
+              if (matches.isEmpty) return s;
+              final sb = StringBuffer();
+              var nextSourcePos = 0;
+              for (final m in matches) {
+                if (m.start >= nextSourcePos) {
+                  sb.write(s.substring(nextSourcePos, m.start));
+                  sb.write(evalRep(m));
+                  nextSourcePos = m.end;
+                }
+              }
+              sb.write(s.substring(nextSourcePos));
+              return sb.toString();
+            }
+            if (target.sticky) {
+              final startIndex = target.lastIndex < 0 ? 0 : target.lastIndex;
+              if (startIndex > s.length) {
+                target.lastIndex = 0;
+                return s;
+              }
+              final m = target.regex.matchAsPrefix(s, startIndex) as RegExpMatch?;
+              if (m == null) {
+                target.lastIndex = 0;
+                return s;
+              }
+              target.lastIndex = m.end;
+              final replacement = evalRep(m);
+              return '${s.substring(0, m.start)}$replacement${s.substring(m.end)}';
+            }
             if (target.global) {
               target.lastIndex = 0;
               return s.replaceAllMapped(target.regex, evalRep);
@@ -11929,17 +11975,42 @@ class ScriptingEngine extends ChangeNotifier {
       case 'matchAll':
         return ScriptingHostFunction.sync((a) {
           final arg = a.firstOrNull;
-          if (arg is _ScRegExp && !arg.global) {
-            throw _JsThrown(const <String, Object?>{
-              '__gb_error__': true,
-              'name': 'TypeError',
-              'message': 'String.prototype.matchAll called with a non-global RegExp argument',
-            });
+          if (arg is _ScRegExp) {
+            if (!arg.global) {
+              throw _JsThrown(const <String, Object?>{
+                '__gb_error__': true,
+                'name': 'TypeError',
+                'message': 'String.prototype.matchAll called with a non-global RegExp argument',
+              });
+            }
+            final rawLastIndex = arg.lastIndex;
+            if (rawLastIndex > s.length) {
+              return <Object?>[];
+            }
+            final startIndex = rawLastIndex < 0 ? 0 : rawLastIndex;
+            if (arg.sticky) {
+              final matches = <Object?>[];
+              final unicode = arg.unicode || arg.unicodeSets;
+              var pos = startIndex;
+              while (pos <= s.length) {
+                final m = arg.regex.matchAsPrefix(s, pos) as RegExpMatch?;
+                if (m == null) break;
+                matches.add(_ScRegExpMatch.fromDartMatch(m, s));
+                if (m.end == m.start) {
+                  pos = _advanceRegExpIndex(s, pos, unicode);
+                } else {
+                  pos = m.end;
+                }
+              }
+              return matches;
+            }
+            return [
+              for (final m in arg.regex.allMatches(s, startIndex))
+                _ScRegExpMatch.fromDartMatch(m, s),
+            ];
           }
           final RegExp re;
-          if (arg is _ScRegExp) {
-            re = arg.regex;
-          } else if (arg is RegExp) {
+          if (arg is RegExp) {
             re = arg;
           } else {
             final pattern = arg == null ? '' : _toJsString(arg);
@@ -13211,6 +13282,28 @@ class ScriptingEngine extends ChangeNotifier {
     return result;
   }
 
+  static int _advanceRegExpIndex(String s, int index, bool unicode) {
+    if (!unicode || index + 1 >= s.length) return index + 1;
+    final first = s.codeUnitAt(index);
+    if (first >= 0xD800 && first <= 0xDBFF) {
+      final second = s.codeUnitAt(index + 1);
+      if (second >= 0xDC00 && second <= 0xDFFF) {
+        return index + 2;
+      }
+    }
+    return index + 1;
+  }
+
+  static ScriptingCallable? _lookupToJsonCallable(Map<dynamic, dynamic> map) {
+    final own = _asCallable(map['toJSON']);
+    if (own != null) return own;
+    final clsDef = map['__gb_instance_of__'];
+    if (clsDef is _ScClassDef) {
+      return clsDef.lookupMethod('toJSON');
+    }
+    return null;
+  }
+
   static Object? _prepareJsonValue(
     Object holder,
     String key,
@@ -13223,8 +13316,8 @@ class ScriptingEngine extends ChangeNotifier {
     if (depth > 64) return null;
     var val = rawVal;
     if (val is Map) {
-      final toJsonFn = val['toJSON'];
-      if (toJsonFn is ScriptingCallable) {
+      final toJsonFn = _lookupToJsonCallable(val);
+      if (toJsonFn != null) {
         final converted = toJsonFn.callSync([key], thisObj: val);
         if (!identical(converted, val)) {
           val = converted;
@@ -13283,7 +13376,6 @@ class ScriptingEngine extends ChangeNotifier {
             : mapVal.keys.map((k) => k.toString()).where((k) => !k.startsWith('__gb_'));
         for (final k in keys) {
           final propVal = mapVal[k];
-          if (replacerFn == null && _isJsFunction(propVal)) continue;
           final prepared = _prepareJsonValue(
             mapVal,
             k,
@@ -13495,6 +13587,16 @@ class ScriptingEngine extends ChangeNotifier {
     Set<Object>? activeAncestors,
   }) {
     if (depth > 64) return null;
+    if (v is Map) {
+      final toJsonFn = _lookupToJsonCallable(v);
+      if (toJsonFn != null) {
+        final converted = toJsonFn.callSync([key], thisObj: v);
+        if (!identical(converted, v)) {
+          v = converted;
+        }
+      }
+    }
+    if (_isJsFunction(v)) return _jsonOmitSentinel;
     if (v == null || v is bool || v is String) return v;
     if (v is num) {
       if (v is double && (v.isNaN || v.isInfinite)) return null;
@@ -13509,48 +13611,41 @@ class ScriptingEngine extends ChangeNotifier {
         _throwJsTypeError('Converting circular structure to JSON');
       }
       try {
-        return [
-          for (var i = 0; i < v.length; i++)
-            _isJsFunction(v[i])
-                ? null
-                : _toJsonSafe(
-                    v[i],
-                    key: '$i',
-                    depth: depth + 1,
-                    activeAncestors: ancestors,
-                  ),
-        ];
+        final out = <Object?>[];
+        for (var i = 0; i < v.length; i++) {
+          final el = _toJsonSafe(
+            v[i],
+            key: '$i',
+            depth: depth + 1,
+            activeAncestors: ancestors,
+          );
+          out.add(identical(el, _jsonOmitSentinel) ? null : el);
+        }
+        return out;
       } finally {
         ancestors.remove(v);
       }
     }
     if (v is Map) {
-      final toJsonFn = _asCallable(v['toJSON']);
-      if (toJsonFn != null) {
-        final converted = toJsonFn.callSync([key], thisObj: v);
-        if (!identical(converted, v)) {
-          return _toJsonSafe(
-            converted,
-            key: key,
-            depth: depth + 1,
-            activeAncestors: ancestors,
-          );
-        }
-      }
       if (!ancestors.add(v)) {
         _throwJsTypeError('Converting circular structure to JSON');
       }
       try {
-        return <String, Object?>{
-          for (final e in v.entries)
-            if (!e.key.toString().startsWith('__gb_') && !_isJsFunction(e.value))
-              e.key.toString(): _toJsonSafe(
-                e.value,
-                key: e.key.toString(),
-                depth: depth + 1,
-                activeAncestors: ancestors,
-              ),
-        };
+        final out = <String, Object?>{};
+        for (final e in v.entries) {
+          final propKey = e.key.toString();
+          if (propKey.startsWith('__gb_')) continue;
+          final prepared = _toJsonSafe(
+            e.value,
+            key: propKey,
+            depth: depth + 1,
+            activeAncestors: ancestors,
+          );
+          if (!identical(prepared, _jsonOmitSentinel)) {
+            out[propKey] = prepared;
+          }
+        }
+        return out;
       } finally {
         ancestors.remove(v);
       }
@@ -13563,7 +13658,9 @@ class ScriptingEngine extends ChangeNotifier {
     if (v is String) return v;
     if (v is num || v is bool) return v.toString();
     try {
-      return jsonEncode(_toJsonSafe(v));
+      final safe = _toJsonSafe(v);
+      if (identical(safe, _jsonOmitSentinel)) return v.toString();
+      return jsonEncode(safe);
     } catch (_) {
       return v.toString();
     }

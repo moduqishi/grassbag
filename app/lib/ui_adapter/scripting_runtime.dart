@@ -288,15 +288,16 @@ class _ScRegExpMatch extends ListBase<Object?> {
   }
 }
 
-/// JS-compatible RegExp wrapper preserving flags (`g`, `i`, `m`, `s`, `u`, `y`) alongside Dart's [RegExp].
+/// JS-compatible RegExp wrapper preserving flags (`d`, `g`, `i`, `m`, `s`, `u`, `v`, `y`) alongside Dart's [RegExp].
 class _ScRegExp {
-  _ScRegExp(this.source, this.flags)
-      : regex = RegExp(
-          source,
+  _ScRegExp(String source, this.flags)
+      : source = source.isEmpty ? '(?:)' : source,
+        regex = RegExp(
+          source.isEmpty ? '(?:)' : source,
           caseSensitive: !flags.contains('i'),
           multiLine: flags.contains('m'),
           dotAll: flags.contains('s'),
-          unicode: flags.contains('u'),
+          unicode: flags.contains('u') || flags.contains('v'),
         );
 
   final String source;
@@ -304,23 +305,26 @@ class _ScRegExp {
   final RegExp regex;
   int lastIndex = 0;
 
+  bool get hasIndices => flags.contains('d');
   bool get global => flags.contains('g');
   bool get ignoreCase => flags.contains('i');
   bool get multiline => flags.contains('m');
   bool get dotAll => flags.contains('s');
   bool get unicode => flags.contains('u');
+  bool get unicodeSets => flags.contains('v');
   bool get sticky => flags.contains('y');
 
   RegExpMatch? execMatch(String input) {
     if (!global && !sticky) {
       return regex.firstMatch(input);
     }
-    if (lastIndex < 0 || lastIndex > input.length) {
+    final startIndex = lastIndex < 0 ? 0 : lastIndex;
+    if (startIndex > input.length) {
       lastIndex = 0;
       return null;
     }
     if (sticky) {
-      final m = regex.matchAsPrefix(input, lastIndex) as RegExpMatch?;
+      final m = regex.matchAsPrefix(input, startIndex) as RegExpMatch?;
       if (m == null) {
         lastIndex = 0;
         return null;
@@ -328,7 +332,7 @@ class _ScRegExp {
       lastIndex = m.end;
       return m;
     }
-    final m = regex.allMatches(input, lastIndex).firstOrNull;
+    final m = regex.allMatches(input, startIndex).firstOrNull;
     if (m == null) {
       lastIndex = 0;
       return null;
@@ -3939,12 +3943,32 @@ class ScriptingEngine extends ChangeNotifier {
       '__gb_builtin_type__': 'RegExp',
       '__call__': ScriptingHostFunction.sync((a) => _createScRegExp(a, isConstructor: false)),
       '__ctor__': ScriptingHostFunction.sync((a) => _createScRegExp(a, isConstructor: true)),
+      'escape': ScriptingHostFunction.sync((a) => _regExpEscape(a)),
     });
 
     env.define('Map', <String, Object?>{
       '__gb_builtin_type__': 'Map',
       '__gb_jsx_tag__': 'Map',
       '__ctor__': ScriptingHostFunction.sync((a) => _createJsMap(a.firstOrNull)),
+      'groupBy': ScriptingHostFunction.sync((a) {
+        final src = a.isNotEmpty ? a[0] : null;
+        final items = _extractIterable(src) ?? (src is String ? src.split('') : null);
+        if (items == null) {
+          _throwJsTypeError('Map.groupBy requires an iterable first argument');
+        }
+        final cb = a.length > 1 ? _asCallable(a[1]) : null;
+        if (cb == null) {
+          _throwJsTypeError('Map.groupBy callback must be a function');
+        }
+        final out = _createJsMap(null);
+        final store = out['__gb_map__'] as Map<Object?, Object?>;
+        for (var i = 0; i < items.length; i++) {
+          final item = items[i];
+          final key = _normalizeMapKey(cb.callSync([item, i]));
+          (store.putIfAbsent(key, () => <Object?>[]) as List<Object?>).add(item);
+        }
+        return out;
+      }),
     });
 
     env.define('Set', <String, Object?>{
@@ -6537,12 +6561,25 @@ class ScriptingEngine extends ChangeNotifier {
 
   Map<String, Object?> _createJsMap(Object? init) {
     final store = <Object?, Object?>{};
-    final items = _extractIterable(init);
-    if (items != null) {
-      for (final pair in items) {
-        if (pair is List && pair.isNotEmpty) {
-          store[_normalizeMapKey(pair[0])] = pair.length > 1 ? pair[1] : null;
+    if (init != null) {
+      final items = _extractIterable(init) ?? (init is String ? init.split('') : null);
+      if (items == null) {
+        _throwJsTypeError('Map constructor argument is not iterable');
+      }
+      for (final entry in items) {
+        if (entry == null || entry is num || entry is bool || entry is String) {
+          _throwJsTypeError('Iterator value is not an entry object');
         }
+        final Object? rawKey;
+        final Object? rawVal;
+        if (entry is List) {
+          rawKey = entry.isNotEmpty ? entry[0] : null;
+          rawVal = entry.length > 1 ? entry[1] : null;
+        } else {
+          rawKey = _getProperty(entry, '0');
+          rawVal = _getProperty(entry, '1');
+        }
+        store[_normalizeMapKey(rawKey)] = rawVal;
       }
     }
     late final Map<String, Object?> obj;
@@ -6576,16 +6613,65 @@ class ScriptingEngine extends ChangeNotifier {
         ],
       ),
       'forEach': ScriptingHostFunction.sync((a) {
-        final fn = _asCallable(a.firstOrNull);
-        if (fn != null) {
-          for (final e in List<MapEntry<Object?, Object?>>.of(store.entries)) {
-            fn.callSync([e.value, _denormalizeMapKey(e.key), obj]);
-          }
+        final fn = _requireCallable(a.firstOrNull, 'Map.prototype.forEach');
+        final thisArg = a.length > 1 ? a[1] : null;
+        for (final e in List<MapEntry<Object?, Object?>>.of(store.entries)) {
+          fn.callSync([e.value, _denormalizeMapKey(e.key), obj], thisObj: thisArg);
         }
         return null;
       }),
     };
     return obj;
+  }
+
+  ({Object other, double size, ScriptingCallable hasFn, ScriptingCallable keysFn}) _getSetRecord(
+    Object? other,
+  ) {
+    if (other == null || other is num || other is bool || other is String) {
+      _throwJsTypeError('Set operation argument must be a set-like object');
+    }
+    final rawSize = _getProperty(other, 'size');
+    final numSize = _jsToNumber(rawSize);
+    if (numSize.isNaN) {
+      _throwJsTypeError('Set-like size is not a valid number');
+    }
+    final intSize = numSize.isInfinite ? numSize.toDouble() : numSize.truncateToDouble();
+    if (intSize < 0) {
+      throw _JsThrown(const <String, Object?>{
+        '__gb_error__': true,
+        'name': 'RangeError',
+        'message': 'Set-like size must be non-negative',
+      });
+    }
+    final hasFn = _asCallable(_getProperty(other, 'has'));
+    if (hasFn == null) {
+      _throwJsTypeError('Set-like object must have a callable has method');
+    }
+    final keysFn = _asCallable(_getProperty(other, 'keys'));
+    if (keysFn == null) {
+      _throwJsTypeError('Set-like object must have a callable keys method');
+    }
+    return (other: other, size: intSize, hasFn: hasFn, keysFn: keysFn);
+  }
+
+  static List<Object?> _extractSetLikeKeys(Object other, ScriptingCallable keysFn) {
+    final iter = keysFn.callSync(const [], thisObj: other);
+    if (iter is Map) {
+      final nextFn = _asCallable(iter['next']);
+      if (nextFn != null) {
+        final out = <Object?>[];
+        var guard = 0;
+        while (guard++ < 100000) {
+          final step = nextFn.callSync(const [], thisObj: iter);
+          if (step is! Map || _isTruthy(step['done'])) break;
+          out.add(step['value']);
+        }
+        return out;
+      }
+    }
+    final extracted = _extractIterable(iter) ?? (iter is String ? iter.split('') : null);
+    if (extracted != null) return extracted;
+    _throwJsTypeError('Set-like keys() did not return an iterator');
   }
 
   Map<String, Object?> _createJsSet(Object? init) {
@@ -6595,14 +6681,13 @@ class ScriptingEngine extends ChangeNotifier {
       if (!items.any((e) => _sameValueZero(e, normalized))) items.add(normalized);
     }
 
-    final initial = _extractIterable(init);
-    if (initial != null) {
+    if (init != null) {
+      final initial = _extractIterable(init) ?? (init is String ? init.split('') : null);
+      if (initial == null) {
+        _throwJsTypeError('Set constructor argument is not iterable');
+      }
       for (final v in initial) {
         addItem(v);
-      }
-    } else if (init is String) {
-      for (final ch in init.split('')) {
-        addItem(ch);
       }
     }
     late final Map<String, Object?> obj;
@@ -6629,13 +6714,117 @@ class ScriptingEngine extends ChangeNotifier {
       'values': ScriptingHostFunction.sync((_) => List<Object?>.from(items)),
       'entries': ScriptingHostFunction.sync((_) => [for (final v in items) <Object?>[v, v]]),
       'forEach': ScriptingHostFunction.sync((a) {
-        final fn = _asCallable(a.firstOrNull);
-        if (fn != null) {
-          for (final v in List<Object?>.of(items)) {
-            fn.callSync([v, v, obj]);
-          }
+        final fn = _requireCallable(a.firstOrNull, 'Set.prototype.forEach');
+        final thisArg = a.length > 1 ? a[1] : null;
+        for (final v in List<Object?>.of(items)) {
+          fn.callSync([v, v, obj], thisObj: thisArg);
         }
         return null;
+      }),
+      'union': ScriptingHostFunction.sync((a) {
+        final rec = _getSetRecord(a.firstOrNull);
+        final result = _createJsSet(List<Object?>.of(items));
+        final resultItems = result['__gb_set__'] as List<Object?>;
+        for (final v in _extractSetLikeKeys(rec.other, rec.keysFn)) {
+          final normalized = _normalizeSameValueZeroValue(v);
+          if (!resultItems.any((e) => _sameValueZero(e, normalized))) {
+            resultItems.add(normalized);
+          }
+        }
+        return result;
+      }),
+      'intersection': ScriptingHostFunction.sync((a) {
+        final rec = _getSetRecord(a.firstOrNull);
+        final result = _createJsSet(null);
+        final resultItems = result['__gb_set__'] as List<Object?>;
+        if (items.length <= rec.size) {
+          for (final v in List<Object?>.of(items)) {
+            if (_isTruthy(rec.hasFn.callSync([v], thisObj: rec.other))) {
+              if (!resultItems.any((e) => _sameValueZero(e, v))) {
+                resultItems.add(v);
+              }
+            }
+          }
+        } else {
+          for (final v in _extractSetLikeKeys(rec.other, rec.keysFn)) {
+            final normalized = _normalizeSameValueZeroValue(v);
+            if (items.any((e) => _sameValueZero(e, normalized)) &&
+                !resultItems.any((e) => _sameValueZero(e, normalized))) {
+              resultItems.add(normalized);
+            }
+          }
+        }
+        return result;
+      }),
+      'difference': ScriptingHostFunction.sync((a) {
+        final rec = _getSetRecord(a.firstOrNull);
+        final result = _createJsSet(List<Object?>.of(items));
+        final resultItems = result['__gb_set__'] as List<Object?>;
+        if (items.length <= rec.size) {
+          for (final v in List<Object?>.of(items)) {
+            if (_isTruthy(rec.hasFn.callSync([v], thisObj: rec.other))) {
+              resultItems.removeWhere((e) => _sameValueZero(e, v));
+            }
+          }
+        } else {
+          for (final v in _extractSetLikeKeys(rec.other, rec.keysFn)) {
+            resultItems.removeWhere((e) => _sameValueZero(e, v));
+          }
+        }
+        return result;
+      }),
+      'symmetricDifference': ScriptingHostFunction.sync((a) {
+        final rec = _getSetRecord(a.firstOrNull);
+        final result = _createJsSet(List<Object?>.of(items));
+        final resultItems = result['__gb_set__'] as List<Object?>;
+        for (final v in _extractSetLikeKeys(rec.other, rec.keysFn)) {
+          final normalized = _normalizeSameValueZeroValue(v);
+          final inThis = items.any((e) => _sameValueZero(e, normalized));
+          final idx = resultItems.indexWhere((e) => _sameValueZero(e, normalized));
+          if (inThis) {
+            if (idx >= 0) resultItems.removeAt(idx);
+          } else {
+            if (idx < 0) resultItems.add(normalized);
+          }
+        }
+        return result;
+      }),
+      'isSubsetOf': ScriptingHostFunction.sync((a) {
+        final rec = _getSetRecord(a.firstOrNull);
+        if (items.length > rec.size) return false;
+        for (final v in List<Object?>.of(items)) {
+          if (!_isTruthy(rec.hasFn.callSync([v], thisObj: rec.other))) {
+            return false;
+          }
+        }
+        return true;
+      }),
+      'isSupersetOf': ScriptingHostFunction.sync((a) {
+        final rec = _getSetRecord(a.firstOrNull);
+        if (items.length < rec.size) return false;
+        for (final v in _extractSetLikeKeys(rec.other, rec.keysFn)) {
+          if (!items.any((e) => _sameValueZero(e, v))) {
+            return false;
+          }
+        }
+        return true;
+      }),
+      'isDisjointFrom': ScriptingHostFunction.sync((a) {
+        final rec = _getSetRecord(a.firstOrNull);
+        if (items.length <= rec.size) {
+          for (final v in List<Object?>.of(items)) {
+            if (_isTruthy(rec.hasFn.callSync([v], thisObj: rec.other))) {
+              return false;
+            }
+          }
+        } else {
+          for (final v in _extractSetLikeKeys(rec.other, rec.keysFn)) {
+            if (items.any((e) => _sameValueZero(e, v))) {
+              return false;
+            }
+          }
+        }
+        return true;
       }),
     };
     return obj;
@@ -10759,22 +10948,27 @@ class ScriptingEngine extends ChangeNotifier {
     if (obj is _ScRegExp) {
       if (key == 'source') return obj.source;
       if (key == 'flags') return obj.flags;
+      if (key == 'hasIndices') return obj.hasIndices;
       if (key == 'global') return obj.global;
       if (key == 'ignoreCase') return obj.ignoreCase;
       if (key == 'multiline') return obj.multiline;
       if (key == 'dotAll') return obj.dotAll;
       if (key == 'unicode') return obj.unicode;
+      if (key == 'unicodeSets') return obj.unicodeSets;
       if (key == 'sticky') return obj.sticky;
       if (key == 'lastIndex') return obj.lastIndex;
+      if (key == 'toString') {
+        return ScriptingHostFunction.sync((_) => obj.toString());
+      }
       if (key == 'test') {
         return ScriptingHostFunction.sync((a) {
-          final input = a.firstOrNull?.toString() ?? '';
+          final input = a.isEmpty || a[0] == null ? 'undefined' : _toJsString(a[0]);
           return obj.execMatch(input) != null;
         });
       }
       if (key == 'exec') {
         return ScriptingHostFunction.sync((a) {
-          final input = a.firstOrNull?.toString() ?? '';
+          final input = a.isEmpty || a[0] == null ? 'undefined' : _toJsString(a[0]);
           final m = obj.execMatch(input);
           if (m == null) return null;
           return _ScRegExpMatch.fromDartMatch(m, input);
@@ -12445,6 +12639,79 @@ class ScriptingEngine extends ChangeNotifier {
     }
   }
 
+  static String _regExpEscape(List<Object?> args) {
+    if (args.isEmpty || args.first is! String) {
+      _throwJsTypeError('RegExp.escape requires a string argument');
+    }
+    final s = args.first as String;
+    if (s.isEmpty) return '';
+    const syntaxAndSolidus = r'^$\.*+?()[]{}|/';
+    const otherPunctuators = ',-=<>#&!%:;@~\'`"';
+    final sb = StringBuffer();
+    for (var i = 0; i < s.length; i++) {
+      final cu = s.codeUnitAt(i);
+      if (cu >= 0xD800 && cu <= 0xDBFF && i + 1 < s.length) {
+        final next = s.codeUnitAt(i + 1);
+        if (next >= 0xDC00 && next <= 0xDFFF) {
+          sb.writeCharCode(cu);
+          sb.writeCharCode(next);
+          i++;
+          continue;
+        }
+      }
+      if (sb.isEmpty &&
+          ((cu >= 0x30 && cu <= 0x39) ||
+              (cu >= 0x41 && cu <= 0x5A) ||
+              (cu >= 0x61 && cu <= 0x7A))) {
+        sb.write('\\x${cu.toRadixString(16).padLeft(2, '0')}');
+        continue;
+      }
+      final ch = s[i];
+      if (syntaxAndSolidus.contains(ch)) {
+        sb.write('\\$ch');
+        continue;
+      }
+      switch (cu) {
+        case 0x09:
+          sb.write(r'\t');
+          continue;
+        case 0x0A:
+          sb.write(r'\n');
+          continue;
+        case 0x0B:
+          sb.write(r'\v');
+          continue;
+        case 0x0C:
+          sb.write(r'\f');
+          continue;
+        case 0x0D:
+          sb.write(r'\r');
+          continue;
+      }
+      final isSpaceOrLineSep = cu == 0x20 ||
+          cu == 0xA0 ||
+          cu == 0x1680 ||
+          (cu >= 0x2000 && cu <= 0x200A) ||
+          cu == 0x2028 ||
+          cu == 0x2029 ||
+          cu == 0x202F ||
+          cu == 0x205F ||
+          cu == 0x3000 ||
+          cu == 0xFEFF;
+      final isLoneSurrogate = cu >= 0xD800 && cu <= 0xDFFF;
+      if (otherPunctuators.contains(ch) || isSpaceOrLineSep || isLoneSurrogate) {
+        if (cu <= 0xFF) {
+          sb.write('\\x${cu.toRadixString(16).padLeft(2, '0')}');
+        } else {
+          sb.write('\\u${cu.toRadixString(16).padLeft(4, '0')}');
+        }
+        continue;
+      }
+      sb.writeCharCode(cu);
+    }
+    return sb.toString();
+  }
+
   static _ScRegExp _createScRegExp(List<Object?> args, {required bool isConstructor}) {
     final patternArg = args.isNotEmpty ? args[0] : null;
     final hasFlagsArg = args.length > 1 && args[1] != null;
@@ -12484,8 +12751,22 @@ class ScriptingEngine extends ChangeNotifier {
         });
       }
     }
+    if (seen.contains(0x75) && seen.contains(0x76)) {
+      throw _JsThrown(<String, Object?>{
+        '__gb_error__': true,
+        'name': 'SyntaxError',
+        'message': 'Invalid flags supplied to RegExp constructor \'$flags\'',
+      });
+    }
+    final normalizedFlags = StringBuffer();
+    for (var i = 0; i < validFlags.length; i++) {
+      if (seen.contains(validFlags.codeUnitAt(i))) {
+        normalizedFlags.write(validFlags[i]);
+      }
+    }
+    final normalizedPattern = pattern.isEmpty ? '(?:)' : pattern;
     try {
-      return _ScRegExp(pattern, flags);
+      return _ScRegExp(normalizedPattern, normalizedFlags.toString());
     } on FormatException catch (e) {
       throw _JsThrown(<String, Object?>{
         '__gb_error__': true,
@@ -12622,6 +12903,9 @@ class ScriptingEngine extends ChangeNotifier {
     if (val is num) {
       if (val is double && (val.isNaN || val.isInfinite)) return null;
       return val;
+    }
+    if (val is _ScRegExp || val is RegExp) {
+      return <String, Object?>{};
     }
     final ancestors = activeAncestors ?? Set<Object>.identity();
     if (val is List) {
@@ -12832,6 +13116,7 @@ class ScriptingEngine extends ChangeNotifier {
 
   static Object? _toJsonSafe(
     Object? v, {
+    String key = '',
     int depth = 0,
     Set<Object>? activeAncestors,
   }) {
@@ -12841,6 +13126,9 @@ class ScriptingEngine extends ChangeNotifier {
       if (v is double && (v.isNaN || v.isInfinite)) return null;
       return v;
     }
+    if (v is _ScRegExp || v is RegExp) {
+      return <String, Object?>{};
+    }
     final ancestors = activeAncestors ?? Set<Object>.identity();
     if (v is List) {
       if (!ancestors.add(v)) {
@@ -12848,22 +13136,28 @@ class ScriptingEngine extends ChangeNotifier {
       }
       try {
         return [
-          for (final e in v)
-            _isJsFunction(e)
+          for (var i = 0; i < v.length; i++)
+            _isJsFunction(v[i])
                 ? null
-                : _toJsonSafe(e, depth: depth + 1, activeAncestors: ancestors),
+                : _toJsonSafe(
+                    v[i],
+                    key: '$i',
+                    depth: depth + 1,
+                    activeAncestors: ancestors,
+                  ),
         ];
       } finally {
         ancestors.remove(v);
       }
     }
     if (v is Map) {
-      final toJsonFn = v['toJSON'];
-      if (toJsonFn is ScriptingCallable) {
-        final converted = toJsonFn.callSync(const [], thisObj: v);
+      final toJsonFn = _asCallable(v['toJSON']);
+      if (toJsonFn != null) {
+        final converted = toJsonFn.callSync([key], thisObj: v);
         if (!identical(converted, v)) {
           return _toJsonSafe(
             converted,
+            key: key,
             depth: depth + 1,
             activeAncestors: ancestors,
           );
@@ -12878,6 +13172,7 @@ class ScriptingEngine extends ChangeNotifier {
             if (!e.key.toString().startsWith('__gb_') && !_isJsFunction(e.value))
               e.key.toString(): _toJsonSafe(
                 e.value,
+                key: e.key.toString(),
                 depth: depth + 1,
                 activeAncestors: ancestors,
               ),

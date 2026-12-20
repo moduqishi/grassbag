@@ -1595,7 +1595,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                               height: 38,
                               tintColor: t.isDark
                                   ? Colors.white.withValues(alpha: 0.085)
-                                  : const Color(0x110E1E32),
+                                  : Colors.black.withValues(alpha: 0.06),
                               padding: const EdgeInsets.symmetric(horizontal: 12),
                               child: Row(
                                 children: [
@@ -2792,7 +2792,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                                           ? t.primary.withValues(alpha: t.isDark ? 0.18 : 0.11)
                                           : (t.isDark
                                               ? Colors.white.withValues(alpha: 0.07)
-                                              : const Color(0xFF0F2236).withValues(alpha: 0.05)),
+                                              : Colors.black.withValues(alpha: 0.05)),
                                       shape: const StadiumBorder(),
                                     ),
                                     child: Text(
@@ -3174,7 +3174,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
       final Color flushBg = reduceTransparency
           ? t.sidebarDocked
           : (t.isDark
-              ? const Color(0xFF0E1624).withValues(alpha: 0.56)
+              ? t.sidebarDocked.withValues(alpha: 0.56)
               : Colors.white.withValues(alpha: 0.54));
       final dividerColor = GrassBagPageTransitionsBuilder.flushSidebarDividerColor(
         t.isDark,
@@ -3206,9 +3206,14 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
     // - Android Kyant Liquid / Solid / High Contrast: native GrassBagGlass sheet platter.
     final effectiveTier = resolveEffectiveGlassTier(context, state.glassTier);
     final highContrast = MediaQuery.highContrastOf(context);
+    final reduceTransparency =
+        GlassAccessibilityData.of(context).reduceTransparency;
+    final useSolidDrawer =
+        effectiveTier == GrassBagGlassTier.solid ||
+        highContrast ||
+        reduceTransparency;
     final useLiveBackdropDrawer =
-        effectiveTier != GrassBagGlassTier.solid &&
-        !highContrast &&
+        !useSolidDrawer &&
         !GrassBagGlassConfig.useKyantLiquidEngine &&
         !GrassBagGlassConfig.supportsNativeShaderBackdrop;
     final Widget drawerSurface;
@@ -3223,11 +3228,11 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
           ),
           shadows: t.isDark
               ? const []
-              : const [
+              : [
                   BoxShadow(
-                    color: Color(0x0E0A1424),
+                    color: Colors.black.withValues(alpha: 0.06),
                     blurRadius: 12,
-                    offset: Offset(0, 4),
+                    offset: const Offset(0, 4),
                   ),
                 ],
         ),
@@ -3248,6 +3253,31 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
               child: RepaintBoundary(child: content),
             ),
           ),
+        ),
+      );
+    } else if (useSolidDrawer) {
+      drawerSurface = DecoratedBox(
+        key: const ValueKey('sessions-phone-solid-drawer'),
+        position: DecorationPosition.foreground,
+        decoration: ShapeDecoration(
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(28),
+            side: highContrast
+                ? BorderSide(color: t.sepStrong, width: 1.0)
+                : BorderSide.none,
+          ),
+        ),
+        child: GrassBagGlass(
+          tier: GrassBagGlassTier.solid,
+          borderRadius: 28,
+          elevated: false,
+          interactiveGlow: false,
+          useSheetSettings: true,
+          isDialog: false,
+          tintColor: t.cardSolid,
+          clipBehavior: Clip.antiAlias,
+          // Isolate drawer scroll repaints from the outer RenderLiquidGlassLayer!
+          child: RepaintBoundary(child: content),
         ),
       );
     } else {
@@ -4086,7 +4116,9 @@ class _SessionListRowState extends State<_SessionListRow>
 
     final canSwipe = !widget.multiSelectMode;
     final swipeBackingColor = Color.lerp(t.cardSolid, Colors.black, t.isDark ? 0.12 : 0.0)!;
-    final archivePillColor = t.isDark ? const Color(0xFF3D4B66) : const Color(0xFF5A6B86);
+    final archivePillColor = t.isDark
+        ? Color.lerp(t.cardSolid, Colors.white, 0.16)!
+        : t.text2;
 
     Widget buildActionCapsuleContent({
       required IconData icon,

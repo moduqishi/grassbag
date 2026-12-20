@@ -3407,36 +3407,34 @@ class ScriptingEngine extends ChangeNotifier {
       }),
       'UTC': ScriptingHostFunction.sync((args) {
         if (args.isEmpty) return double.nan;
-        final yRaw = _toNum(args[0]);
-        if (yRaw.isNaN || yRaw.isInfinite) return double.nan;
-        final y = yRaw.truncate();
-        final fullYear = (y >= 0 && y <= 99) ? 1900 + y : y;
-        final mRaw = args.length > 1 ? _toNum(args[1]) : 0;
-        final dRaw = args.length > 2 ? _toNum(args[2]) : 1;
-        final hRaw = args.length > 3 ? _toNum(args[3]) : 0;
-        final minRaw = args.length > 4 ? _toNum(args[4]) : 0;
-        final sRaw = args.length > 5 ? _toNum(args[5]) : 0;
-        final msRaw = args.length > 6 ? _toNum(args[6]) : 0;
-        if (mRaw.isNaN || mRaw.isInfinite ||
-            dRaw.isNaN || dRaw.isInfinite ||
-            hRaw.isNaN || hRaw.isInfinite ||
-            minRaw.isNaN || minRaw.isInfinite ||
-            sRaw.isNaN || sRaw.isInfinite ||
-            msRaw.isNaN || msRaw.isInfinite) {
+        final y = _toSafeDateInt(args[0]);
+        final m = args.length > 1 ? _toSafeDateInt(args[1]) : 0;
+        final d = args.length > 2 ? _toSafeDateInt(args[2]) : 1;
+        final h = args.length > 3 ? _toSafeDateInt(args[3]) : 0;
+        final min = args.length > 4 ? _toSafeDateInt(args[4]) : 0;
+        final s = args.length > 5 ? _toSafeDateInt(args[5]) : 0;
+        final ms = args.length > 6 ? _toSafeDateInt(args[6]) : 0;
+        if (y == null ||
+            m == null ||
+            d == null ||
+            h == null ||
+            min == null ||
+            s == null ||
+            ms == null) {
           return double.nan;
         }
-        final dt = DateTime.utc(
-          fullYear,
-          mRaw.truncate() + 1,
-          dRaw.truncate(),
-          hRaw.truncate(),
-          minRaw.truncate(),
-          sRaw.truncate(),
-          msRaw.truncate(),
+        final fullYear = (y >= 0 && y <= 99) ? 1900 + y : y;
+        final dt = _tryBuildJsDateTime(
+          year: fullYear,
+          month0: m,
+          day: d,
+          hour: h,
+          minute: min,
+          second: s,
+          millisecond: ms,
+          isUtc: true,
         );
-        final ms = dt.millisecondsSinceEpoch;
-        if (ms < _kJsDateMinMs || ms > _kJsDateMaxMs) return double.nan;
-        return ms;
+        return dt == null ? double.nan : dt.millisecondsSinceEpoch;
       }),
       '__call__': ScriptingHostFunction.sync((_) => _formatDateToString(DateTime.now())),
       '__ctor__': ScriptingHostFunction.sync((args) {
@@ -3444,64 +3442,46 @@ class ScriptingEngine extends ChangeNotifier {
         if (args.isEmpty) {
           dt = DateTime.now();
         } else if (args.length >= 2) {
-          final yRaw = _toNum(args[0]);
-          final mRaw = _toNum(args[1]);
-          final dRaw = args.length > 2 ? _toNum(args[2]) : 1;
-          final hRaw = args.length > 3 ? _toNum(args[3]) : 0;
-          final minRaw = args.length > 4 ? _toNum(args[4]) : 0;
-          final sRaw = args.length > 5 ? _toNum(args[5]) : 0;
-          final msRaw = args.length > 6 ? _toNum(args[6]) : 0;
-          if (yRaw.isNaN || yRaw.isInfinite ||
-              mRaw.isNaN || mRaw.isInfinite ||
-              dRaw.isNaN || dRaw.isInfinite ||
-              hRaw.isNaN || hRaw.isInfinite ||
-              minRaw.isNaN || minRaw.isInfinite ||
-              sRaw.isNaN || sRaw.isInfinite ||
-              msRaw.isNaN || msRaw.isInfinite) {
+          final y = _toSafeDateInt(args[0]);
+          final m = _toSafeDateInt(args[1]);
+          final d = args.length > 2 ? _toSafeDateInt(args[2]) : 1;
+          final h = args.length > 3 ? _toSafeDateInt(args[3]) : 0;
+          final min = args.length > 4 ? _toSafeDateInt(args[4]) : 0;
+          final s = args.length > 5 ? _toSafeDateInt(args[5]) : 0;
+          final ms = args.length > 6 ? _toSafeDateInt(args[6]) : 0;
+          if (y == null ||
+              m == null ||
+              d == null ||
+              h == null ||
+              min == null ||
+              s == null ||
+              ms == null) {
             dt = null;
           } else {
-            final y = yRaw.truncate();
             final fullYear = (y >= 0 && y <= 99) ? 1900 + y : y;
-            final candidate = DateTime(
-              fullYear,
-              mRaw.truncate() + 1,
-              dRaw.truncate(),
-              hRaw.truncate(),
-              minRaw.truncate(),
-              sRaw.truncate(),
-              msRaw.truncate(),
+            dt = _tryBuildJsDateTime(
+              year: fullYear,
+              month0: m,
+              day: d,
+              hour: h,
+              minute: min,
+              second: s,
+              millisecond: ms,
+              isUtc: false,
             );
-            final ms = candidate.millisecondsSinceEpoch;
-            dt = (ms >= _kJsDateMinMs && ms <= _kJsDateMaxMs) ? candidate : null;
           }
         } else {
           final first = args.first;
           if (first is Map && first.containsKey('__gb_date__')) {
             final rawDt = first['__gb_date__'];
             dt = rawDt is DateTime
-                ? DateTime.fromMillisecondsSinceEpoch(rawDt.millisecondsSinceEpoch)
+                ? _tryFromJsMilliseconds(rawDt.millisecondsSinceEpoch)
                 : null;
-          } else if (first is num) {
-            if (first.isNaN || first.isInfinite) {
-              dt = null;
-            } else {
-              final ms = first.truncate();
-              dt = (ms >= _kJsDateMinMs && ms <= _kJsDateMaxMs)
-                  ? DateTime.fromMillisecondsSinceEpoch(ms)
-                  : null;
-            }
           } else if (first is String) {
             dt = _parseJsDateString(first);
           } else {
-            final n = _toNum(first);
-            if (n.isNaN || n.isInfinite) {
-              dt = null;
-            } else {
-              final ms = n.truncate();
-              dt = (ms >= _kJsDateMinMs && ms <= _kJsDateMaxMs)
-                  ? DateTime.fromMillisecondsSinceEpoch(ms)
-                  : null;
-            }
+            final ms = _toSafeDateInt(first);
+            dt = ms == null ? null : _tryFromJsMilliseconds(ms);
           }
         }
         return _wrapDate(dt);
@@ -3843,47 +3823,21 @@ class ScriptingEngine extends ChangeNotifier {
       return v is double && v.isNaN;
     }));
     env.define('isFinite', ScriptingHostFunction.sync((a) => _jsToNumber(a.firstOrNull).isFinite));
-    env.define('encodeURIComponent', ScriptingHostFunction.sync(
-      (a) => Uri.encodeComponent(a.firstOrNull?.toString() ?? ''),
-    ));
-    env.define('decodeURIComponent', ScriptingHostFunction.sync((a) {
-      final input = a.firstOrNull?.toString() ?? '';
-      try {
-        return Uri.decodeComponent(input);
-      } on ArgumentError catch (e) {
-        throw _JsThrown(<String, Object?>{
-          '__gb_error__': true,
-          'name': 'URIError',
-          'message': 'URI malformed: ${e.message ?? input}',
-        });
-      } on FormatException catch (e) {
-        throw _JsThrown(<String, Object?>{
-          '__gb_error__': true,
-          'name': 'URIError',
-          'message': 'URI malformed: ${e.message}',
-        });
-      }
+    env.define('encodeURIComponent', ScriptingHostFunction.sync((a) {
+      final input = a.isEmpty || a[0] == null ? 'undefined' : _toJsString(a[0]);
+      return _jsEncodeUri(input, preserveReserved: false);
     }));
-    env.define('encodeURI', ScriptingHostFunction.sync(
-      (a) => Uri.encodeFull(a.firstOrNull?.toString() ?? ''),
-    ));
+    env.define('decodeURIComponent', ScriptingHostFunction.sync((a) {
+      final input = a.isEmpty || a[0] == null ? 'undefined' : _toJsString(a[0]);
+      return _jsDecodeUri(input, preserveReserved: false);
+    }));
+    env.define('encodeURI', ScriptingHostFunction.sync((a) {
+      final input = a.isEmpty || a[0] == null ? 'undefined' : _toJsString(a[0]);
+      return _jsEncodeUri(input, preserveReserved: true);
+    }));
     env.define('decodeURI', ScriptingHostFunction.sync((a) {
-      final input = a.firstOrNull?.toString() ?? '';
-      try {
-        return Uri.decodeFull(input);
-      } on ArgumentError catch (e) {
-        throw _JsThrown(<String, Object?>{
-          '__gb_error__': true,
-          'name': 'URIError',
-          'message': 'URI malformed: ${e.message ?? input}',
-        });
-      } on FormatException catch (e) {
-        throw _JsThrown(<String, Object?>{
-          '__gb_error__': true,
-          'name': 'URIError',
-          'message': 'URI malformed: ${e.message}',
-        });
-      }
+      final input = a.isEmpty || a[0] == null ? 'undefined' : _toJsString(a[0]);
+      return _jsDecodeUri(input, preserveReserved: true);
     }));
     env.define('btoa', ScriptingHostFunction.sync((a) {
       final input = a.firstOrNull?.toString() ?? '';
@@ -5467,6 +5421,115 @@ class ScriptingEngine extends ChangeNotifier {
 
   static const int _kJsDateMinMs = -8640000000000000;
   static const int _kJsDateMaxMs = 8640000000000000;
+  static const double _kJsDateMaxSafeIntDouble = 9007199254740991.0;
+
+  static int? _toSafeDateInt(Object? raw) {
+    final n = _toNum(raw);
+    if (!n.isFinite) return null;
+    final truncated = n.truncateToDouble();
+    if (truncated.abs() > _kJsDateMaxSafeIntDouble) return null;
+    return truncated.toInt();
+  }
+
+  static DateTime? _tryFromJsMilliseconds(int ms, {bool isUtc = false}) {
+    if (ms < _kJsDateMinMs || ms > _kJsDateMaxMs) return null;
+    try {
+      return DateTime.fromMillisecondsSinceEpoch(ms, isUtc: isUtc);
+    } on ArgumentError {
+      return null;
+    } on UnsupportedError {
+      return null;
+    }
+  }
+
+  static BigInt _daysFromCivil(BigInt y, int m, BigInt d) {
+    final yr = m <= 2 ? y - BigInt.one : y;
+    final era = (yr >= BigInt.zero ? yr : yr - BigInt.from(399)) ~/ BigInt.from(400);
+    final yoe = (yr - era * BigInt.from(400)).toInt();
+    final mp = m > 2 ? m - 3 : m + 9;
+    final doy = (153 * mp + 2) ~/ 5;
+    final doe = yoe * 365 + yoe ~/ 4 - yoe ~/ 100 + doy;
+    return era * BigInt.from(146097) +
+        BigInt.from(doe) -
+        BigInt.from(719468) +
+        (d - BigInt.one);
+  }
+
+  static ({int year, int month, int day}) _civilFromDays(int z) {
+    final shifted = z + 719468;
+    final era = (shifted >= 0 ? shifted : shifted - 146096) ~/ 146097;
+    final doe = shifted - era * 146097;
+    final yoe = (doe - doe ~/ 1460 + doe ~/ 36524 - doe ~/ 146096) ~/ 365;
+    final y = yoe + era * 400;
+    final doy = doe - (365 * yoe + yoe ~/ 4 - yoe ~/ 100);
+    final mp = (5 * doy + 2) ~/ 153;
+    final d = doy - (153 * mp + 2) ~/ 5 + 1;
+    final m = mp < 10 ? mp + 3 : mp - 9;
+    return (year: m <= 2 ? y + 1 : y, month: m, day: d);
+  }
+
+  static DateTime? _tryBuildJsDateTime({
+    required int year,
+    required int month0,
+    required int day,
+    int hour = 0,
+    int minute = 0,
+    int second = 0,
+    int millisecond = 0,
+    required bool isUtc,
+  }) {
+    final totalMonths = BigInt.from(month0);
+    final monthRem = totalMonths.remainder(BigInt.from(12)).toInt();
+    final m0Norm = monthRem < 0 ? monthRem + 12 : monthRem;
+    final yearCarry = (totalMonths - BigInt.from(m0Norm)) ~/ BigInt.from(12);
+    final normYear = BigInt.from(year) + yearCarry;
+    final days = _daysFromCivil(normYear, m0Norm + 1, BigInt.from(day));
+    final dayMs = BigInt.from(86400000);
+    final totalMs = days * dayMs +
+        BigInt.from(hour) * BigInt.from(3600000) +
+        BigInt.from(minute) * BigInt.from(60000) +
+        BigInt.from(second) * BigInt.from(1000) +
+        BigInt.from(millisecond);
+    if (isUtc) {
+      if (totalMs < BigInt.from(_kJsDateMinMs) ||
+          totalMs > BigInt.from(_kJsDateMaxMs)) {
+        return null;
+      }
+      return _tryFromJsMilliseconds(totalMs.toInt(), isUtc: true);
+    }
+    if (totalMs < BigInt.from(_kJsDateMinMs - 86400000) ||
+        totalMs > BigInt.from(_kJsDateMaxMs + 86400000)) {
+      return null;
+    }
+    var remMs = totalMs.remainder(dayMs).toInt();
+    if (remMs < 0) remMs += 86400000;
+    final exactDays = ((totalMs - BigInt.from(remMs)) ~/ dayMs).toInt();
+    final civil = _civilFromDays(exactDays);
+    final h = remMs ~/ 3600000;
+    final min = (remMs % 3600000) ~/ 60000;
+    final s = (remMs % 60000) ~/ 1000;
+    final ms = remMs % 1000;
+    try {
+      final candidate = DateTime(
+        civil.year,
+        civil.month,
+        civil.day,
+        h,
+        min,
+        s,
+        ms,
+      );
+      final msSinceEpoch = candidate.millisecondsSinceEpoch;
+      if (msSinceEpoch < _kJsDateMinMs || msSinceEpoch > _kJsDateMaxMs) {
+        return null;
+      }
+      return candidate;
+    } on ArgumentError {
+      return null;
+    } on UnsupportedError {
+      return null;
+    }
+  }
   static const List<String> _kJsWeekdays = <String>[
     'Sun',
     'Mon',
@@ -5531,7 +5594,15 @@ class ScriptingEngine extends ChangeNotifier {
           hour != null &&
           min != null &&
           sec != null) {
-        return DateTime.utc(year, mon, day, hour, min, sec);
+        return _tryBuildJsDateTime(
+          year: year,
+          month0: mon - 1,
+          day: day,
+          hour: hour,
+          minute: min,
+          second: sec,
+          isUtc: true,
+        );
       }
     }
     return null;
@@ -5592,11 +5663,7 @@ class ScriptingEngine extends ChangeNotifier {
 
     late final Map<String, Object?> obj;
 
-    int? finiteInt(Object? raw) {
-      final n = _toNum(raw);
-      if (n.isNaN || n.isInfinite) return null;
-      return n.truncate();
-    }
+    int? finiteInt(Object? raw) => _toSafeDateInt(raw);
 
     Object setCurrent(DateTime? next) {
       if (next == null) {
@@ -5618,7 +5685,7 @@ class ScriptingEngine extends ChangeNotifier {
     Object setLocalComponents({
       required List<Object?> args,
       required bool allowFromInvalid,
-      required DateTime Function(DateTime base, List<int> vals) builder,
+      required DateTime? Function(DateTime base, List<int> vals) builder,
       required int maxArgs,
     }) {
       if (args.isEmpty) return setCurrent(null);
@@ -5637,7 +5704,7 @@ class ScriptingEngine extends ChangeNotifier {
     Object setUtcComponents({
       required List<Object?> args,
       required bool allowFromInvalid,
-      required DateTime Function(DateTime baseUtc, List<int> vals) builder,
+      required DateTime? Function(DateTime baseUtc, List<int> vals) builder,
       required int maxArgs,
     }) {
       if (args.isEmpty) return setCurrent(null);
@@ -5683,24 +5750,23 @@ class ScriptingEngine extends ChangeNotifier {
       'setTime': ScriptingHostFunction.sync((args) {
         if (args.isEmpty) return setCurrent(null);
         final ms = finiteInt(args[0]);
-        if (ms == null || ms < _kJsDateMinMs || ms > _kJsDateMaxMs) {
-          return setCurrent(null);
-        }
-        return setCurrent(DateTime.fromMillisecondsSinceEpoch(ms));
+        if (ms == null) return setCurrent(null);
+        return setCurrent(_tryFromJsMilliseconds(ms));
       }),
       'setFullYear': ScriptingHostFunction.sync(
         (args) => setLocalComponents(
           args: args,
           allowFromInvalid: true,
           maxArgs: 3,
-          builder: (b, v) => DateTime(
-            v[0],
-            v.length > 1 ? v[1] + 1 : b.month,
-            v.length > 2 ? v[2] : b.day,
-            b.hour,
-            b.minute,
-            b.second,
-            b.millisecond,
+          builder: (b, v) => _tryBuildJsDateTime(
+            year: v[0],
+            month0: v.length > 1 ? v[1] : b.month - 1,
+            day: v.length > 2 ? v[2] : b.day,
+            hour: b.hour,
+            minute: b.minute,
+            second: b.second,
+            millisecond: b.millisecond,
+            isUtc: false,
           ),
         ),
       ),
@@ -5709,14 +5775,15 @@ class ScriptingEngine extends ChangeNotifier {
           args: args,
           allowFromInvalid: false,
           maxArgs: 2,
-          builder: (b, v) => DateTime(
-            b.year,
-            v[0] + 1,
-            v.length > 1 ? v[1] : b.day,
-            b.hour,
-            b.minute,
-            b.second,
-            b.millisecond,
+          builder: (b, v) => _tryBuildJsDateTime(
+            year: b.year,
+            month0: v[0],
+            day: v.length > 1 ? v[1] : b.day,
+            hour: b.hour,
+            minute: b.minute,
+            second: b.second,
+            millisecond: b.millisecond,
+            isUtc: false,
           ),
         ),
       ),
@@ -5725,14 +5792,15 @@ class ScriptingEngine extends ChangeNotifier {
           args: args,
           allowFromInvalid: false,
           maxArgs: 1,
-          builder: (b, v) => DateTime(
-            b.year,
-            b.month,
-            v[0],
-            b.hour,
-            b.minute,
-            b.second,
-            b.millisecond,
+          builder: (b, v) => _tryBuildJsDateTime(
+            year: b.year,
+            month0: b.month - 1,
+            day: v[0],
+            hour: b.hour,
+            minute: b.minute,
+            second: b.second,
+            millisecond: b.millisecond,
+            isUtc: false,
           ),
         ),
       ),
@@ -5741,14 +5809,15 @@ class ScriptingEngine extends ChangeNotifier {
           args: args,
           allowFromInvalid: false,
           maxArgs: 4,
-          builder: (b, v) => DateTime(
-            b.year,
-            b.month,
-            b.day,
-            v[0],
-            v.length > 1 ? v[1] : b.minute,
-            v.length > 2 ? v[2] : b.second,
-            v.length > 3 ? v[3] : b.millisecond,
+          builder: (b, v) => _tryBuildJsDateTime(
+            year: b.year,
+            month0: b.month - 1,
+            day: b.day,
+            hour: v[0],
+            minute: v.length > 1 ? v[1] : b.minute,
+            second: v.length > 2 ? v[2] : b.second,
+            millisecond: v.length > 3 ? v[3] : b.millisecond,
+            isUtc: false,
           ),
         ),
       ),
@@ -5757,14 +5826,15 @@ class ScriptingEngine extends ChangeNotifier {
           args: args,
           allowFromInvalid: false,
           maxArgs: 3,
-          builder: (b, v) => DateTime(
-            b.year,
-            b.month,
-            b.day,
-            b.hour,
-            v[0],
-            v.length > 1 ? v[1] : b.second,
-            v.length > 2 ? v[2] : b.millisecond,
+          builder: (b, v) => _tryBuildJsDateTime(
+            year: b.year,
+            month0: b.month - 1,
+            day: b.day,
+            hour: b.hour,
+            minute: v[0],
+            second: v.length > 1 ? v[1] : b.second,
+            millisecond: v.length > 2 ? v[2] : b.millisecond,
+            isUtc: false,
           ),
         ),
       ),
@@ -5773,14 +5843,15 @@ class ScriptingEngine extends ChangeNotifier {
           args: args,
           allowFromInvalid: false,
           maxArgs: 2,
-          builder: (b, v) => DateTime(
-            b.year,
-            b.month,
-            b.day,
-            b.hour,
-            b.minute,
-            v[0],
-            v.length > 1 ? v[1] : b.millisecond,
+          builder: (b, v) => _tryBuildJsDateTime(
+            year: b.year,
+            month0: b.month - 1,
+            day: b.day,
+            hour: b.hour,
+            minute: b.minute,
+            second: v[0],
+            millisecond: v.length > 1 ? v[1] : b.millisecond,
+            isUtc: false,
           ),
         ),
       ),
@@ -5789,14 +5860,15 @@ class ScriptingEngine extends ChangeNotifier {
           args: args,
           allowFromInvalid: false,
           maxArgs: 1,
-          builder: (b, v) => DateTime(
-            b.year,
-            b.month,
-            b.day,
-            b.hour,
-            b.minute,
-            b.second,
-            v[0],
+          builder: (b, v) => _tryBuildJsDateTime(
+            year: b.year,
+            month0: b.month - 1,
+            day: b.day,
+            hour: b.hour,
+            minute: b.minute,
+            second: b.second,
+            millisecond: v[0],
+            isUtc: false,
           ),
         ),
       ),
@@ -5806,14 +5878,15 @@ class ScriptingEngine extends ChangeNotifier {
           args: args,
           allowFromInvalid: true,
           maxArgs: 3,
-          builder: (b, v) => DateTime.utc(
-            v[0],
-            v.length > 1 ? v[1] + 1 : b.month,
-            v.length > 2 ? v[2] : b.day,
-            b.hour,
-            b.minute,
-            b.second,
-            b.millisecond,
+          builder: (b, v) => _tryBuildJsDateTime(
+            year: v[0],
+            month0: v.length > 1 ? v[1] : b.month - 1,
+            day: v.length > 2 ? v[2] : b.day,
+            hour: b.hour,
+            minute: b.minute,
+            second: b.second,
+            millisecond: b.millisecond,
+            isUtc: true,
           ),
         ),
       ),
@@ -5822,14 +5895,15 @@ class ScriptingEngine extends ChangeNotifier {
           args: args,
           allowFromInvalid: false,
           maxArgs: 2,
-          builder: (b, v) => DateTime.utc(
-            b.year,
-            v[0] + 1,
-            v.length > 1 ? v[1] : b.day,
-            b.hour,
-            b.minute,
-            b.second,
-            b.millisecond,
+          builder: (b, v) => _tryBuildJsDateTime(
+            year: b.year,
+            month0: v[0],
+            day: v.length > 1 ? v[1] : b.day,
+            hour: b.hour,
+            minute: b.minute,
+            second: b.second,
+            millisecond: b.millisecond,
+            isUtc: true,
           ),
         ),
       ),
@@ -5838,14 +5912,15 @@ class ScriptingEngine extends ChangeNotifier {
           args: args,
           allowFromInvalid: false,
           maxArgs: 1,
-          builder: (b, v) => DateTime.utc(
-            b.year,
-            b.month,
-            v[0],
-            b.hour,
-            b.minute,
-            b.second,
-            b.millisecond,
+          builder: (b, v) => _tryBuildJsDateTime(
+            year: b.year,
+            month0: b.month - 1,
+            day: v[0],
+            hour: b.hour,
+            minute: b.minute,
+            second: b.second,
+            millisecond: b.millisecond,
+            isUtc: true,
           ),
         ),
       ),
@@ -5854,14 +5929,15 @@ class ScriptingEngine extends ChangeNotifier {
           args: args,
           allowFromInvalid: false,
           maxArgs: 4,
-          builder: (b, v) => DateTime.utc(
-            b.year,
-            b.month,
-            b.day,
-            v[0],
-            v.length > 1 ? v[1] : b.minute,
-            v.length > 2 ? v[2] : b.second,
-            v.length > 3 ? v[3] : b.millisecond,
+          builder: (b, v) => _tryBuildJsDateTime(
+            year: b.year,
+            month0: b.month - 1,
+            day: b.day,
+            hour: v[0],
+            minute: v.length > 1 ? v[1] : b.minute,
+            second: v.length > 2 ? v[2] : b.second,
+            millisecond: v.length > 3 ? v[3] : b.millisecond,
+            isUtc: true,
           ),
         ),
       ),
@@ -5870,14 +5946,15 @@ class ScriptingEngine extends ChangeNotifier {
           args: args,
           allowFromInvalid: false,
           maxArgs: 3,
-          builder: (b, v) => DateTime.utc(
-            b.year,
-            b.month,
-            b.day,
-            b.hour,
-            v[0],
-            v.length > 1 ? v[1] : b.second,
-            v.length > 2 ? v[2] : b.millisecond,
+          builder: (b, v) => _tryBuildJsDateTime(
+            year: b.year,
+            month0: b.month - 1,
+            day: b.day,
+            hour: b.hour,
+            minute: v[0],
+            second: v.length > 1 ? v[1] : b.second,
+            millisecond: v.length > 2 ? v[2] : b.millisecond,
+            isUtc: true,
           ),
         ),
       ),
@@ -5886,14 +5963,15 @@ class ScriptingEngine extends ChangeNotifier {
           args: args,
           allowFromInvalid: false,
           maxArgs: 2,
-          builder: (b, v) => DateTime.utc(
-            b.year,
-            b.month,
-            b.day,
-            b.hour,
-            b.minute,
-            v[0],
-            v.length > 1 ? v[1] : b.millisecond,
+          builder: (b, v) => _tryBuildJsDateTime(
+            year: b.year,
+            month0: b.month - 1,
+            day: b.day,
+            hour: b.hour,
+            minute: b.minute,
+            second: v[0],
+            millisecond: v.length > 1 ? v[1] : b.millisecond,
+            isUtc: true,
           ),
         ),
       ),
@@ -5902,14 +5980,15 @@ class ScriptingEngine extends ChangeNotifier {
           args: args,
           allowFromInvalid: false,
           maxArgs: 1,
-          builder: (b, v) => DateTime.utc(
-            b.year,
-            b.month,
-            b.day,
-            b.hour,
-            b.minute,
-            b.second,
-            v[0],
+          builder: (b, v) => _tryBuildJsDateTime(
+            year: b.year,
+            month0: b.month - 1,
+            day: b.day,
+            hour: b.hour,
+            minute: b.minute,
+            second: b.second,
+            millisecond: v[0],
+            isUtc: true,
           ),
         ),
       ),
@@ -12337,8 +12416,212 @@ class ScriptingEngine extends ChangeNotifier {
       end++;
     }
     if (end == 0) return double.nan;
-    final parsed = int.tryParse(lower.substring(0, end), radix: radix);
-    return parsed == null ? double.nan : sign * parsed;
+    final slice = lower.substring(0, end);
+    final parsed = int.tryParse(slice, radix: radix);
+    if (parsed != null) {
+      if (parsed == 0) return sign < 0 ? -0.0 : 0;
+      return sign * parsed;
+    }
+    var firstNonZero = 0;
+    while (firstNonZero < slice.length && slice.codeUnitAt(firstNonZero) == 0x30) {
+      firstNonZero++;
+    }
+    if (firstNonZero == slice.length) {
+      return sign < 0 ? -0.0 : 0;
+    }
+    final sig = slice.substring(firstNonZero);
+    if (sig.length > 1025) {
+      return sign < 0 ? double.negativeInfinity : double.infinity;
+    }
+    final big = BigInt.tryParse(sig, radix: radix);
+    double value;
+    if (big != null) {
+      value = big.toDouble();
+    } else {
+      value = 0.0;
+      final r = radix.toDouble();
+      for (var i = 0; i < sig.length; i++) {
+        final cu = sig.codeUnitAt(i);
+        final digit = cu <= 0x39 ? cu - 0x30 : cu - 0x61 + 10;
+        value = value * r + digit;
+        if (value.isInfinite) break;
+      }
+    }
+    return sign < 0 ? -value : value;
+  }
+
+  static const String _kJsUriHexUpper = '0123456789ABCDEF';
+
+  static Never _throwJsUriError(String message) {
+    throw _JsThrown(<String, Object?>{
+      '__gb_error__': true,
+      'name': 'URIError',
+      'message': message,
+    });
+  }
+
+  static bool _isJsUriAlwaysUnescaped(int cu) {
+    return (cu >= 0x41 && cu <= 0x5A) || // A-Z
+        (cu >= 0x61 && cu <= 0x7A) || // a-z
+        (cu >= 0x30 && cu <= 0x39) || // 0-9
+        cu == 0x2D || // -
+        cu == 0x5F || // _
+        cu == 0x2E || // .
+        cu == 0x21 || // !
+        cu == 0x7E || // ~
+        cu == 0x2A || // *
+        cu == 0x27 || // '
+        cu == 0x28 || // (
+        cu == 0x29; // )
+  }
+
+  static bool _isJsUriReservedOrHash(int cu) {
+    return cu == 0x3B || // ;
+        cu == 0x2F || // /
+        cu == 0x3F || // ?
+        cu == 0x3A || // :
+        cu == 0x40 || // @
+        cu == 0x26 || // &
+        cu == 0x3D || // =
+        cu == 0x2B || // +
+        cu == 0x24 || // $
+        cu == 0x2C || // ,
+        cu == 0x23; // #
+  }
+
+  static int _jsUriHexDigit(int cu) {
+    if (cu >= 0x30 && cu <= 0x39) return cu - 0x30;
+    if (cu >= 0x41 && cu <= 0x46) return cu - 0x41 + 10;
+    if (cu >= 0x61 && cu <= 0x66) return cu - 0x61 + 10;
+    return -1;
+  }
+
+  static void _writePercentByte(StringBuffer sb, int byte) {
+    sb
+      ..writeCharCode(0x25) // %
+      ..write(_kJsUriHexUpper[(byte >> 4) & 0x0F])
+      ..write(_kJsUriHexUpper[byte & 0x0F]);
+  }
+
+  static String _jsEncodeUri(String input, {required bool preserveReserved}) {
+    final len = input.length;
+    final sb = StringBuffer();
+    for (var i = 0; i < len; i++) {
+      final cu = input.codeUnitAt(i);
+      if (cu < 0x80 &&
+          (_isJsUriAlwaysUnescaped(cu) ||
+              (preserveReserved && _isJsUriReservedOrHash(cu)))) {
+        sb.writeCharCode(cu);
+        continue;
+      }
+      if (cu >= 0xDC00 && cu <= 0xDFFF) {
+        _throwJsUriError('URI malformed: lone trailing surrogate');
+      }
+      int cp;
+      if (cu >= 0xD800 && cu <= 0xDBFF) {
+        if (i + 1 >= len) {
+          _throwJsUriError('URI malformed: lone leading surrogate');
+        }
+        final next = input.codeUnitAt(i + 1);
+        if (next < 0xDC00 || next > 0xDFFF) {
+          _throwJsUriError('URI malformed: lone leading surrogate');
+        }
+        cp = 0x10000 + ((cu - 0xD800) << 10) + (next - 0xDC00);
+        i++;
+      } else {
+        cp = cu;
+      }
+      if (cp <= 0x7F) {
+        _writePercentByte(sb, cp);
+      } else if (cp <= 0x7FF) {
+        _writePercentByte(sb, 0xC0 | (cp >> 6));
+        _writePercentByte(sb, 0x80 | (cp & 0x3F));
+      } else if (cp <= 0xFFFF) {
+        _writePercentByte(sb, 0xE0 | (cp >> 12));
+        _writePercentByte(sb, 0x80 | ((cp >> 6) & 0x3F));
+        _writePercentByte(sb, 0x80 | (cp & 0x3F));
+      } else {
+        _writePercentByte(sb, 0xF0 | (cp >> 18));
+        _writePercentByte(sb, 0x80 | ((cp >> 12) & 0x3F));
+        _writePercentByte(sb, 0x80 | ((cp >> 6) & 0x3F));
+        _writePercentByte(sb, 0x80 | (cp & 0x3F));
+      }
+    }
+    return sb.toString();
+  }
+
+  static String _jsDecodeUri(String input, {required bool preserveReserved}) {
+    final len = input.length;
+    final sb = StringBuffer();
+    for (var i = 0; i < len; i++) {
+      final cu = input.codeUnitAt(i);
+      if (cu != 0x25) {
+        sb.writeCharCode(cu);
+        continue;
+      }
+      final start = i;
+      if (i + 2 >= len) {
+        _throwJsUriError('URI malformed');
+      }
+      final hi = _jsUriHexDigit(input.codeUnitAt(i + 1));
+      final lo = _jsUriHexDigit(input.codeUnitAt(i + 2));
+      if (hi < 0 || lo < 0) {
+        _throwJsUriError('URI malformed');
+      }
+      final b = (hi << 4) | lo;
+      i += 2;
+      if ((b & 0x80) == 0) {
+        if (preserveReserved && _isJsUriReservedOrHash(b)) {
+          sb.write(input.substring(start, start + 3));
+        } else {
+          sb.writeCharCode(b);
+        }
+        continue;
+      }
+      int n;
+      int cp;
+      int minCp;
+      if ((b & 0xE0) == 0xC0) {
+        n = 2;
+        cp = b & 0x1F;
+        minCp = 0x80;
+      } else if ((b & 0xF0) == 0xE0) {
+        n = 3;
+        cp = b & 0x0F;
+        minCp = 0x800;
+      } else if ((b & 0xF8) == 0xF0) {
+        n = 4;
+        cp = b & 0x07;
+        minCp = 0x10000;
+      } else {
+        _throwJsUriError('URI malformed');
+      }
+      if (i + 3 * (n - 1) >= len) {
+        _throwJsUriError('URI malformed');
+      }
+      for (var j = 1; j < n; j++) {
+        i++;
+        if (input.codeUnitAt(i) != 0x25) {
+          _throwJsUriError('URI malformed');
+        }
+        final cHi = _jsUriHexDigit(input.codeUnitAt(i + 1));
+        final cLo = _jsUriHexDigit(input.codeUnitAt(i + 2));
+        if (cHi < 0 || cLo < 0) {
+          _throwJsUriError('URI malformed');
+        }
+        final nextByte = (cHi << 4) | cLo;
+        if ((nextByte & 0xC0) != 0x80) {
+          _throwJsUriError('URI malformed');
+        }
+        cp = (cp << 6) | (nextByte & 0x3F);
+        i += 2;
+      }
+      if (cp < minCp || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+        _throwJsUriError('URI malformed');
+      }
+      sb.writeCharCode(cp);
+    }
+    return sb.toString();
   }
 
   static double _jsParseFloat(Object? raw) {

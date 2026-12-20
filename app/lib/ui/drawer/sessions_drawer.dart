@@ -2903,7 +2903,12 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                         } else {
                           if (ref.read(appProvider).activeHostId != state.activeHostId) return;
                           _drawerActionGen++;
-                          ctrl.selectSession(s.id);
+                          final activeSearchQuery = state.searchQuery.trim();
+                          if (activeSearchQuery.isNotEmpty) {
+                            ctrl.selectSessionWithSearchHighlight(s.id, activeSearchQuery);
+                          } else {
+                            ctrl.selectSession(s.id);
+                          }
                           widget.onCloseDrawer?.call();
                         }
                       },

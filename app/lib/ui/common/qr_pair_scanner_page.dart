@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
@@ -7,6 +8,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:gbridge_client/gbridge_client.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart'
+    show GlassAccessibilityData;
 import 'package:mobile_scanner/mobile_scanner.dart';
 
 import '../../services/native_bridge.dart';
@@ -176,6 +179,7 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
   bool _cameraHasError = false;
   bool _reduceMotion = false;
   GrassBagAccent? _cachedAccent;
+  bool? _cachedHighContrast;
   GrassBagTokens? _cachedDarkTokens;
   ThemeData? _cachedDarkTheme;
   String? _hintMessage;
@@ -440,13 +444,33 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
       appProvider.select((s) => (tier: s.glassTier, accent: s.accent)),
     );
     final tier = slice.tier;
-    if (_cachedAccent != slice.accent || _cachedDarkTheme == null) {
+    final effectiveTier = resolveEffectiveGlassTier(context, tier);
+    final highContrast = MediaQuery.highContrastOf(context);
+    final reduceTransparency =
+        GlassAccessibilityData.of(context).reduceTransparency ||
+            effectiveTier == GrassBagGlassTier.solid ||
+            highContrast;
+    final opticalStrength = GrassBagGlassTierScope.opticalStrengthOf(context);
+    if (_cachedAccent != slice.accent ||
+        _cachedHighContrast != highContrast ||
+        _cachedDarkTheme == null) {
       _cachedAccent = slice.accent;
-      _cachedDarkTokens = GrassBagTokens.resolve(slice.accent, Brightness.dark);
+      _cachedHighContrast = highContrast;
+      _cachedDarkTokens = GrassBagTokens.resolve(
+        slice.accent,
+        Brightness.dark,
+        highContrast: highContrast,
+      );
       _cachedDarkTheme = _cachedDarkTokens!.toMaterialTheme();
     }
     final darkTokens = _cachedDarkTokens!;
     final darkTheme = _cachedDarkTheme!;
+    final hudMaterial = _ScannerHudMaterial(
+      effectiveTier: effectiveTier,
+      highContrast: highContrast,
+      reduceTransparency: reduceTransparency,
+      darkTokens: darkTokens,
+    );
     final screenSize = MediaQuery.sizeOf(context);
     final pad = MediaQuery.paddingOf(context);
     final availH = (screenSize.height - pad.vertical - 260.0).clamp(160.0, 290.0);
@@ -465,7 +489,10 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
       ),
       child: Theme(
         data: darkTheme,
-        child: Scaffold(
+        child: GrassBagGlassTierScope(
+          tier: effectiveTier,
+          opticalStrength: opticalStrength,
+          child: Scaffold(
           backgroundColor: Colors.black,
           body: ValueListenableBuilder<MobileScannerState>(
             valueListenable: _scannerCtrl,
@@ -491,10 +518,13 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
                             24,
                             pad.bottom + 150,
                           ),
-                          child: GrassBagFresnelGlassSurface(
+                          child: _ScannerHudSurface(
+                            surfaceKey: const ValueKey('qr-scanner-error-card'),
+                            backdropKey: const ValueKey('qr-scanner-error-backdrop'),
+                            material: hudMaterial,
+                            darkTokens: darkTokens,
                             borderRadius: 24,
-                            paintTopSheen: false,
-                            tintColor: Colors.white.withValues(alpha: 0.09),
+                            tintColor: hudMaterial.errorCardTint,
                             padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 22),
                             child: Column(
                               mainAxisSize: MainAxisSize.min,
@@ -543,7 +573,7 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
                                           label: '去开启相机权限',
                                           icon: CupertinoIcons.settings,
                                           height: 38,
-                                          tier: tier,
+                                          tier: effectiveTier,
                                           insideGlass: true,
                                           onTap: () => GrassBagNativeBridge.instance
                                               .openPermissionSettings('camera'),
@@ -555,7 +585,7 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
                                         label: '重试启动相机',
                                         icon: CupertinoIcons.refresh,
                                         height: 38,
-                                        tier: tier,
+                                        tier: effectiveTier,
                                         insideGlass: true,
                                         onTap: () => unawaited(() async {
                                           try {
@@ -588,7 +618,7 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
                                         label: '改用粘贴连接链接',
                                         icon: CupertinoIcons.doc_on_clipboard,
                                         height: 38,
-                                        tier: tier,
+                                        tier: effectiveTier,
                                         insideGlass: true,
                                         accentForeground: true,
                                         onTap: _useClipboardFallback,
@@ -669,31 +699,36 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
                       right: 0,
                       child: GbMacTitlebarStrip(height: 28),
                     ),
-                  // Top floating Liquid Glass bar (harmonized dark translucent glass across all 3 HUD pills)
+                  // Top floating Liquid Glass bar (harmonized 3-tier dark optical glass across all 3 HUD pills)
                   Positioned(
                     top: GbViewportMetrics.of(context).headerTopOffset,
                     left: 16,
                     right: 16,
                     child: Row(
                       children: [
-                        GrassBagGlassCircleButton(
+                        _ScannerHudCircleButton(
+                          surfaceKey: const ValueKey('qr-scanner-back-btn'),
+                          backdropKey: const ValueKey('qr-scanner-back-backdrop'),
+                          material: hudMaterial,
+                          darkTokens: darkTokens,
                           icon: CupertinoIcons.chevron_left,
                           tooltip: '返回',
-                          tier: tier,
                           size: 44,
                           iconSize: 19,
                           iconColor: Colors.white,
-                          tintColor: Colors.black.withValues(alpha: 0.46),
-                          platformViewBackdrop: true,
+                          tintColor: hudMaterial.topPillTint,
                           onTap: () => Navigator.of(context).pop(),
                         ),
                         const Spacer(),
-                        GrassBagGlass(
-                          tier: tier,
+                        _ScannerHudSurface(
+                          surfaceKey: const ValueKey('qr-scanner-title-pill'),
+                          backdropKey: const ValueKey('qr-scanner-title-backdrop'),
+                          material: hudMaterial,
+                          darkTokens: darkTokens,
                           borderRadius: 999,
+                          isPill: true,
                           height: 44,
-                          tintColor: Colors.black.withValues(alpha: 0.46),
-                          platformViewBackdrop: true,
+                          tintColor: hudMaterial.topPillTint,
                           padding: const EdgeInsets.symmetric(horizontal: 15),
                           alignment: Alignment.center,
                           child: const Text(
@@ -707,17 +742,19 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
                         ),
                         const Spacer(),
                         if (torchAvailable && !hasCameraError)
-                          GrassBagGlassCircleButton(
+                          _ScannerHudCircleButton(
+                            surfaceKey: const ValueKey('qr-scanner-torch-btn'),
+                            backdropKey: const ValueKey('qr-scanner-torch-backdrop'),
+                            material: hudMaterial,
+                            darkTokens: darkTokens,
                             icon: torchOn ? CupertinoIcons.bolt_fill : CupertinoIcons.bolt,
                             tooltip: torchOn ? '关闭闪光灯' : '开启闪光灯',
-                            tier: tier,
                             size: 44,
                             iconSize: 18,
                             iconColor: torchOn ? darkTokens.warn : Colors.white,
                             tintColor: torchOn
-                                ? darkTokens.warn.withValues(alpha: 0.22)
-                                : Colors.black.withValues(alpha: 0.46),
-                            platformViewBackdrop: true,
+                                ? hudMaterial.torchActiveTint(darkTokens)
+                                : hudMaterial.topPillTint,
                             onTap: _toggleTorch,
                           )
                         else
@@ -747,10 +784,13 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
                                   key: ValueKey(_hintMessage),
                                   padding: const EdgeInsets.only(bottom: 10),
                                   child: Center(
-                                    child: GrassBagFresnelGlassSurface(
+                                    child: _ScannerHudSurface(
+                                      surfaceKey: const ValueKey('qr-scanner-hint-pill'),
+                                      backdropKey: const ValueKey('qr-scanner-hint-backdrop'),
+                                      material: hudMaterial,
+                                      darkTokens: darkTokens,
                                       borderRadius: 14,
-                                      paintTopSheen: false,
-                                      tintColor: Colors.black.withValues(alpha: 0.72),
+                                      tintColor: hudMaterial.toastTint,
                                       padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
                                       child: Row(
                                         mainAxisSize: MainAxisSize.min,
@@ -779,12 +819,14 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
                                 )
                               : const SizedBox.shrink(),
                         ),
-                        GrassBagGlass(
-                          tier: tier,
+                        _ScannerHudSurface(
+                          surfaceKey: const ValueKey('qr-scanner-action-dock'),
+                          backdropKey: const ValueKey('qr-scanner-dock-backdrop'),
+                          material: hudMaterial,
+                          darkTokens: darkTokens,
                           borderRadius: 24,
                           padding: const EdgeInsets.all(14),
-                          tintColor: Colors.black.withValues(alpha: 0.48),
-                          platformViewBackdrop: true,
+                          tintColor: hudMaterial.dockTint,
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
                             children: [
@@ -811,7 +853,7 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
                                         label: _analyzingImage ? '识别中…' : '相册选图',
                                         icon: CupertinoIcons.photo,
                                         height: 44,
-                                        tier: tier,
+                                        tier: effectiveTier,
                                         insideGlass: true,
                                         onTap: _analyzingImage ? null : _scanFromGallery,
                                       ),
@@ -823,7 +865,7 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
                                       label: '粘贴配对链接',
                                       icon: CupertinoIcons.doc_on_clipboard,
                                       height: 44,
-                                      tier: tier,
+                                      tier: effectiveTier,
                                       insideGlass: true,
                                       onTap: _useClipboardFallback,
                                     ),
@@ -839,6 +881,253 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
                 ],
               );
             },
+          ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+@immutable
+class _ScannerHudMaterial {
+  const _ScannerHudMaterial({
+    required this.effectiveTier,
+    required this.highContrast,
+    required this.reduceTransparency,
+    required this.darkTokens,
+  });
+
+  final GrassBagGlassTier effectiveTier;
+  final bool highContrast;
+  final bool reduceTransparency;
+  final GrassBagTokens darkTokens;
+
+  bool get useLiveBackdrop => !reduceTransparency;
+
+  bool get isFrosted =>
+      useLiveBackdrop && effectiveTier == GrassBagGlassTier.frosted;
+
+  double get blurSigma => isFrosted ? 22.0 : 18.0;
+
+  Color get _baseObsidian =>
+      Color.lerp(darkTokens.cardSolid, Colors.black, 0.35)!;
+
+  Color get _solidBase =>
+      Color.lerp(darkTokens.cardSolid, Colors.black, 0.22)!;
+
+  double get _solidAlpha => highContrast ? 0.96 : 0.92;
+
+  BorderSide get solidBorderSide => BorderSide(
+        color: Colors.white.withValues(alpha: highContrast ? 0.62 : 0.42),
+        width: 1.0,
+      );
+
+  Color get topPillTint => !useLiveBackdrop
+      ? _solidBase.withValues(alpha: _solidAlpha)
+      : _baseObsidian.withValues(alpha: isFrosted ? 0.56 : 0.30);
+
+  Color torchActiveTint(GrassBagTokens tokens) => !useLiveBackdrop
+      ? Color.lerp(_solidBase, tokens.warn, 0.28)!
+          .withValues(alpha: _solidAlpha)
+      : darkTokens.warn.withValues(alpha: 0.22);
+
+  Color get dockTint => !useLiveBackdrop
+      ? _solidBase.withValues(alpha: _solidAlpha)
+      : _baseObsidian.withValues(alpha: isFrosted ? 0.60 : 0.34);
+
+  Color get toastTint => !useLiveBackdrop
+      ? _solidBase.withValues(alpha: highContrast ? 0.96 : 0.94)
+      : _baseObsidian.withValues(alpha: isFrosted ? 0.68 : 0.44);
+
+  Color get errorCardTint => !useLiveBackdrop
+      ? _solidBase.withValues(alpha: _solidAlpha)
+      : (isFrosted
+          ? _baseObsidian.withValues(alpha: 0.64)
+          : Color.lerp(darkTokens.cardSolid, Colors.white, 0.05)!
+              .withValues(alpha: 0.36));
+}
+
+class _ScannerHudSurface extends StatelessWidget {
+  const _ScannerHudSurface({
+    this.surfaceKey,
+    this.backdropKey,
+    required this.material,
+    required this.darkTokens,
+    required this.borderRadius,
+    required this.tintColor,
+    required this.child,
+    this.isPill = false,
+    this.height,
+    this.padding,
+    this.alignment,
+  });
+
+  final Key? surfaceKey;
+  final Key? backdropKey;
+  final _ScannerHudMaterial material;
+  final GrassBagTokens darkTokens;
+  final double borderRadius;
+  final Color tintColor;
+  final Widget child;
+  final bool isPill;
+  final double? height;
+  final EdgeInsetsGeometry? padding;
+  final AlignmentGeometry? alignment;
+
+  @override
+  Widget build(BuildContext context) {
+    final scopedChild = KyantGlassAncestorScope(child: child);
+    if (!material.useLiveBackdrop) {
+      final shape = isPill
+          ? StadiumBorder(side: material.solidBorderSide)
+          : RoundedSuperellipseBorder(
+              borderRadius: BorderRadius.circular(borderRadius),
+              side: material.solidBorderSide,
+            );
+      final inner = Container(
+        height: height,
+        padding: padding,
+        alignment: alignment,
+        child: scopedChild,
+      );
+      return DecoratedBox(
+        key: surfaceKey,
+        decoration: ShapeDecoration(
+          color: tintColor,
+          shape: shape,
+        ),
+        child: isPill
+            ? ClipRRect(
+                borderRadius: BorderRadius.circular(999),
+                child: inner,
+              )
+            : ClipRSuperellipse(
+                borderRadius: BorderRadius.circular(borderRadius),
+                child: inner,
+              ),
+      );
+    }
+
+    final glassBody = BackdropFilter(
+      key: backdropKey,
+      filter: ui.ImageFilter.blur(
+        sigmaX: material.blurSigma,
+        sigmaY: material.blurSigma,
+        tileMode: ui.TileMode.clamp,
+      ),
+      child: GrassBagFresnelGlassSurface(
+        key: surfaceKey,
+        borderRadius: borderRadius,
+        isPill: isPill,
+        elevated: false,
+        paintTopSheen: false,
+        tintColor: tintColor,
+        height: height,
+        padding: padding,
+        alignment: alignment,
+        child: scopedChild,
+      ),
+    );
+    return isPill
+        ? ClipRRect(
+            borderRadius: BorderRadius.circular(999),
+            child: glassBody,
+          )
+        : ClipRSuperellipse(
+            borderRadius: BorderRadius.circular(borderRadius),
+            child: glassBody,
+          );
+  }
+}
+
+class _ScannerHudCircleButton extends StatelessWidget {
+  const _ScannerHudCircleButton({
+    this.surfaceKey,
+    this.backdropKey,
+    required this.material,
+    required this.darkTokens,
+    required this.icon,
+    required this.tooltip,
+    required this.iconColor,
+    required this.tintColor,
+    required this.onTap,
+    this.size = 44,
+    this.iconSize = 19,
+  });
+
+  final Key? surfaceKey;
+  final Key? backdropKey;
+  final _ScannerHudMaterial material;
+  final GrassBagTokens darkTokens;
+  final IconData icon;
+  final String tooltip;
+  final Color iconColor;
+  final Color tintColor;
+  final VoidCallback onTap;
+  final double size;
+  final double iconSize;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!material.useLiveBackdrop) {
+      final btn = Semantics(
+        button: true,
+        label: tooltip,
+        child: GrassBagSpringTap(
+          onTap: () {
+            GrassBagHaptics.selection();
+            onTap();
+          },
+          pressedScale: 0.94,
+          isCircle: true,
+          child: Container(
+            key: surfaceKey,
+            width: size,
+            height: size,
+            decoration: ShapeDecoration(
+              color: tintColor,
+              shape: CircleBorder(side: material.solidBorderSide),
+            ),
+            child: Center(
+              child: Icon(icon, size: iconSize, color: iconColor),
+            ),
+          ),
+        ),
+      );
+      return Tooltip(message: tooltip, excludeFromSemantics: true, child: btn);
+    }
+
+    return ClipOval(
+      child: BackdropFilter(
+        key: backdropKey,
+        filter: ui.ImageFilter.blur(
+          sigmaX: material.blurSigma,
+          sigmaY: material.blurSigma,
+          tileMode: ui.TileMode.clamp,
+        ),
+        child: CustomPaint(
+          foregroundPainter: GrassBagFresnelRimPainter(
+            isDark: true,
+            isCircle: true,
+            accent: darkTokens.primaryHi,
+            tinted: true,
+            frosted: material.isFrosted,
+            paintTopSheen: false,
+          ),
+          child: KyantGlassAncestorScope(
+            child: GrassBagGlassCircleButton(
+              key: surfaceKey,
+              icon: icon,
+              tooltip: tooltip,
+              tier: material.effectiveTier,
+              size: size,
+              iconSize: iconSize,
+              iconColor: iconColor,
+              tintColor: tintColor,
+              platformViewBackdrop: true,
+              onTap: onTap,
+            ),
           ),
         ),
       ),

@@ -1199,6 +1199,266 @@ struct IosContainerStandaloneTests {
       check(try Data(contentsOf: sentinel) == Data("keep-me".utf8), "outsideDir contents must remain untouched")
     }
 
+    // 20. Hop-0 & redirect DNS SSRF validation (validateDownloadTarget with injectable dnsResolver)
+    run("IosRuntimeDownloadPolicy.validateDownloadTarget enforces fail-closed DNS SSRF across loopback, private, metadata, NAT64, 6to4, Teredo and redirects") {
+      let publicOrigin = URL(string: "https://github.com/moduqishi/grassbag/releases/download/r2/a.gbag")!
+      let publicTarget = URL(string: "https://release-assets.githubusercontent.com/file.gbag")!
+      let lanOrigin = URL(string: "http://192.168.1.10:8080/a.gbag")!
+      let lanLocalDomain = URL(string: "http://nas.local:8080/a.gbag")!
+      let loopbackOrigin = URL(string: "http://127.0.0.1:8080/a.gbag")!
+      let loopbackDomain = URL(string: "http://localhost:8080/a.gbag")!
+
+      func expectAllowed(
+        _ url: URL,
+        initialURL: URL? = nil,
+        isRedirect: Bool = false,
+        ips: [String],
+        label: String
+      ) {
+        let res = IosRuntimeDownloadPolicy.validateDownloadTarget(
+          url: url,
+          initialURL: initialURL,
+          isRedirect: isRedirect,
+          dnsResolver: { _ in ips }
+        )
+        switch res {
+        case .success(let resolved):
+          check(!resolved.isEmpty, "\(label): expected non-empty resolved IPs")
+        case .failure(let err):
+          check(false, "\(label): expected success, got failure: \(err.localizedDescription)")
+        }
+      }
+
+      func expectBlocked(
+        _ url: URL,
+        initialURL: URL? = nil,
+        isRedirect: Bool = false,
+        dnsResolver: IosRuntimeDownloadPolicy.DnsResolver,
+        label: String
+      ) {
+        let res = IosRuntimeDownloadPolicy.validateDownloadTarget(
+          url: url,
+          initialURL: initialURL,
+          isRedirect: isRedirect,
+          dnsResolver: dnsResolver
+        )
+        if case .success(let resolved) = res {
+          check(false, "\(label): expected failure, but allowed with resolved=\(resolved)")
+        }
+      }
+
+      // Fail-closed: empty DNS result, thrown DNS error, or unparseable IP string
+      expectBlocked(publicOrigin, dnsResolver: { _ in [] }, label: "empty DNS result")
+      expectBlocked(
+        publicOrigin,
+        dnsResolver: { _ in throw NSError(domain: "DNS", code: -1, userInfo: [NSLocalizedDescriptionKey: "NXDOMAIN"]) },
+        label: "DNS resolution failure"
+      )
+      expectBlocked(publicOrigin, dnsResolver: { _ in ["not-an-ip"] }, label: "invalid IP returned by DNS")
+
+      // Hop-0 policy checks: scheme, userinfo, public HTTP, metadata/unspecified literals
+      for badHop0 in [
+        "http://github.com/a.gbag",
+        "ftp://github.com/a.gbag",
+        "file:///etc/passwd",
+        "https://user:pass@github.com/a.gbag",
+        "https://169.254.169.254/latest/meta-data/",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://100.100.100.200/latest/meta-data/",
+        "https://[fd00:ec2::254]/latest/meta-data/",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "https://0.0.0.0/a.gbag",
+        "https://[::]/a.gbag",
+      ] {
+        expectBlocked(
+          URL(string: badHop0)!,
+          dnsResolver: { _ in ["93.184.216.34"] },
+          label: "Hop-0 bad URL \(badHop0)"
+        )
+      }
+
+      // Public domain resolving to loopback, private LAN, ULA, CGNAT, cloud metadata, link-local,
+      // reserved, unspecified, NAT64, 6to4, Teredo must all be blocked (both Hop-0 and redirect)
+      let forbiddenResolvedIps = [
+        "127.0.0.1", "127.0.1.1", "::1", "::ffff:127.0.0.1", "::ffff:0:127.0.0.1",
+        "0.0.0.0", "::", "::ffff:0.0.0.0",
+        "10.0.0.1", "172.16.0.1", "192.168.1.1", "100.64.0.1", "fc00::1", "fd12:3456:789a::1",
+        "169.254.169.254", "100.100.100.200", "fd00:ec2::254",
+        "fe80::1", "fe80::1%en0", "fec0::1", "ff02::1", "224.0.0.1", "240.0.0.1",
+        "192.0.2.1", "198.18.0.1", "198.51.100.1", "203.0.113.1", "2001:db8::1",
+        "64:ff9b::127.0.0.1", "64:ff9b::10.0.0.1", "64:ff9b::169.254.169.254", "64:ff9b::100.100.100.200",
+        "64:ff9b:1::192.168.1.1", "64:ff9b:1::169.254.169.254",
+        "2002:7f00:0001::1", "2002:0a00:0001::1", "2002:a9fe:a9fe::1", "2002:6464:64c8::1",
+        "2001:0000:4136:e378:8000:63bf:80ff:fffe",
+        "2001:0000:4136:e378:8000:63bf:f5ff:fffe",
+        "2001:0000:4136:e378:8000:63bf:5601:5601",
+        "2001:0000:4136:e378:8000:63bf:9b9b:9b37",
+      ]
+      for badIp in forbiddenResolvedIps {
+        expectBlocked(
+          publicOrigin,
+          isRedirect: false,
+          dnsResolver: { _ in [badIp] },
+          label: "Hop-0 public domain -> \(badIp)"
+        )
+        expectBlocked(
+          publicTarget,
+          initialURL: publicOrigin,
+          isRedirect: true,
+          dnsResolver: { _ in [badIp] },
+          label: "Redirect public domain -> \(badIp)"
+        )
+        // Mixed dual-record (one public + one forbidden) must fail-closed
+        expectBlocked(
+          publicTarget,
+          initialURL: publicOrigin,
+          isRedirect: true,
+          dnsResolver: { _ in ["93.184.216.34", badIp] },
+          label: "Mixed dual-record public + \(badIp)"
+        )
+      }
+
+      // Legitimate public HTTPS (including IPv4, IPv6, and NAT64-wrapped public IPv4 on IPv6-only cellular)
+      expectAllowed(
+        publicOrigin,
+        isRedirect: false,
+        ips: ["140.82.112.4", "2606:2800:220:1:248:1893:25c8:1946"],
+        label: "Hop-0 public HTTPS"
+      )
+      expectAllowed(
+        publicTarget,
+        initialURL: publicOrigin,
+        isRedirect: true,
+        ips: ["64:ff9b::185.199.108.133"],
+        label: "Redirect public HTTPS over NAT64 public IPv4"
+      )
+
+      // Legitimate custom private LAN mirror & loopback mirror
+      expectAllowed(lanOrigin, isRedirect: false, ips: [], label: "Hop-0 custom private LAN IP literal")
+      expectAllowed(
+        URL(string: "https://10.0.0.5/a.gbag")!,
+        isRedirect: false,
+        ips: [],
+        label: "Hop-0 custom private HTTPS IP literal"
+      )
+      expectAllowed(
+        lanLocalDomain,
+        isRedirect: false,
+        ips: ["192.168.1.20"],
+        label: "Hop-0 custom .local mirror resolving to private LAN IP"
+      )
+      expectAllowed(
+        loopbackOrigin,
+        isRedirect: false,
+        ips: [],
+        label: "Hop-0 custom loopback IP literal"
+      )
+      expectAllowed(
+        loopbackDomain,
+        isRedirect: false,
+        ips: ["127.0.0.1", "::1"],
+        label: "Hop-0 custom localhost mirror resolving to loopback"
+      )
+      expectAllowed(
+        URL(string: "http://192.168.1.10:8080/files/a.gbag")!,
+        initialURL: lanOrigin,
+        isRedirect: true,
+        ips: [],
+        label: "Redirect private LAN -> private LAN"
+      )
+      expectAllowed(
+        publicTarget,
+        initialURL: lanOrigin,
+        isRedirect: true,
+        ips: ["185.199.108.133"],
+        label: "Redirect private LAN -> public HTTPS"
+      )
+
+      // Custom private mirror MUST still reject cloud metadata, unspecified, and cross-domain loopback/rebind
+      for forbiddenForLan in ["169.254.169.254", "100.100.100.200", "fd00:ec2::254", "fe80::1", "0.0.0.0", "127.0.0.1", "::1"] {
+        expectBlocked(
+          lanLocalDomain,
+          isRedirect: false,
+          dnsResolver: { _ in [forbiddenForLan] },
+          label: "Private .local mirror -> \(forbiddenForLan)"
+        )
+      }
+      // Cross-security-domain redirects blocked
+      expectBlocked(
+        lanOrigin,
+        initialURL: publicOrigin,
+        isRedirect: true,
+        dnsResolver: { _ in [] },
+        label: "Public HTTPS -> private LAN HTTP redirect"
+      )
+      expectBlocked(
+        URL(string: "https://192.168.1.10/a.gbag")!,
+        initialURL: publicOrigin,
+        isRedirect: true,
+        dnsResolver: { _ in [] },
+        label: "Public HTTPS -> private LAN HTTPS redirect"
+      )
+      expectBlocked(
+        loopbackOrigin,
+        initialURL: lanOrigin,
+        isRedirect: true,
+        dnsResolver: { _ in [] },
+        label: "Private LAN -> loopback redirect"
+      )
+      expectBlocked(
+        URL(string: "https://rebind.attacker.example/a.gbag")!,
+        initialURL: lanOrigin,
+        isRedirect: true,
+        dnsResolver: { _ in ["10.0.0.5"] },
+        label: "Private LAN -> public-looking domain resolving to private IP"
+      )
+
+      // Default POSIX getaddrinfo resolver works on localhost
+      let defaultLocalRes = IosRuntimeDownloadPolicy.validateDownloadTarget(
+        url: loopbackDomain,
+        initialURL: loopbackDomain,
+        isRedirect: false
+      )
+      if case .failure(let err) = defaultLocalRes {
+        check(false, "default getaddrinfo on localhost should succeed, got: \(err.localizedDescription)")
+      }
+    }
+
+    // 21. Post-connect remoteAddress secondary verification (URLSessionTaskMetrics DNS rebinding defense)
+    run("IosRuntimeDownloadPolicy.validateRemoteAddress blocks DNS rebinding and cloud metadata peers") {
+      let publicOrigin = URL(string: "https://github.com/moduqishi/grassbag/releases/download/r2/a.gbag")!
+      let publicCdn = URL(string: "https://release-assets.githubusercontent.com/file.gbag")!
+      let lanOrigin = URL(string: "http://192.168.1.10:8080/a.gbag")!
+
+      // Direct public connection to public IP allowed
+      if case .failure(let err) = IosRuntimeDownloadPolicy.validateRemoteAddress("185.199.108.133", for: publicCdn, initialURL: publicOrigin) {
+        check(false, "expected public remoteAddress allowed, got: \(err.localizedDescription)")
+      }
+      // Direct private LAN connection to private IP allowed
+      if case .failure(let err) = IosRuntimeDownloadPolicy.validateRemoteAddress("192.168.1.10", for: lanOrigin, initialURL: lanOrigin) {
+        check(false, "expected private LAN remoteAddress allowed, got: \(err.localizedDescription)")
+      }
+      // DNS rebinding: public URL actually connected to loopback / private / metadata / NAT64-private -> blocked
+      for badPeer in [
+        "127.0.0.1", "::1", "10.0.0.1", "192.168.1.1", "169.254.169.254",
+        "100.100.100.200", "fd00:ec2::254", "64:ff9b::127.0.0.1",
+        "2002:a9fe:a9fe::1", "2001:0000:4136:e378:8000:63bf:5601:5601", "0.0.0.0", "invalid-ip",
+      ] {
+        if case .success = IosRuntimeDownloadPolicy.validateRemoteAddress(badPeer, for: publicCdn, initialURL: publicOrigin) {
+          check(false, "direct public connection to \(badPeer) must be rejected")
+        }
+      }
+      // Proxy connection: local proxy (127.0.0.1) allowed, but cloud metadata / unspecified still blocked
+      if case .failure(let err) = IosRuntimeDownloadPolicy.validateRemoteAddress("127.0.0.1", for: publicCdn, initialURL: publicOrigin, isProxyConnection: true) {
+        check(false, "local system proxy connection should be allowed, got: \(err.localizedDescription)")
+      }
+      for badProxyPeer in ["169.254.169.254", "100.100.100.200", "fd00:ec2::254", "0.0.0.0", "::"] {
+        if case .success = IosRuntimeDownloadPolicy.validateRemoteAddress(badProxyPeer, for: publicCdn, initialURL: publicOrigin, isProxyConnection: true) {
+          check(false, "proxy connection to metadata/unspecified \(badProxyPeer) must still be rejected")
+        }
+      }
+    }
+
     print("ALL \(passed) STANDALONE SWIFT TESTS PASSED")
   }
 }

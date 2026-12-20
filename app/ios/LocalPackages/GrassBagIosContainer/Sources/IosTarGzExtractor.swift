@@ -547,6 +547,225 @@ public enum IosRuntimeDownloadPolicy {
     return lPort == rPort
   }
 
+  public typealias DnsResolver = (_ host: String) throws -> [String]
+
+  public static func resolveHostAddresses(_ rawHost: String) throws -> [String] {
+    let host = normalizeHostForPolicy(rawHost)
+    guard !host.isEmpty else {
+      throw IosDownloadError.networkUnreachable(host: rawHost, reason: "域名为空，无法解析")
+    }
+    var hints = addrinfo()
+    hints.ai_family = AF_UNSPEC
+    hints.ai_socktype = SOCK_STREAM
+    var res: UnsafeMutablePointer<addrinfo>?
+    let rc = host.withCString { cHost in
+      getaddrinfo(cHost, nil, &hints, &res)
+    }
+    guard rc == 0, let first = res else {
+      let msg = rc != 0 ? String(cString: gai_strerror(rc)) : "DNS 解析返回空结果"
+      throw IosDownloadError.networkUnreachable(host: host, reason: "域名解析失败（\(msg)）")
+    }
+    defer { freeaddrinfo(first) }
+    var addresses: [String] = []
+    var seen = Set<String>()
+    var cur: UnsafeMutablePointer<addrinfo>? = first
+    while let ptr = cur {
+      let info = ptr.pointee
+      if let sa = info.ai_addr {
+        var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        let nameRc = getnameinfo(
+          sa,
+          info.ai_addrlen,
+          &hostBuf,
+          socklen_t(hostBuf.count),
+          nil,
+          0,
+          NI_NUMERICHOST
+        )
+        if nameRc == 0 {
+          let ip = String(cString: hostBuf)
+          if !ip.isEmpty && seen.insert(ip).inserted {
+            addresses.append(ip)
+          }
+        }
+      }
+      cur = info.ai_next
+    }
+    if addresses.isEmpty {
+      throw IosDownloadError.networkUnreachable(host: host, reason: "域名未解析到有效 IP 地址")
+    }
+    return addresses
+  }
+
+  private static func validateResolvedIp(
+    _ rawIp: String,
+    targetHost: String,
+    initialHost: String,
+    hostForError: String,
+    fromDns: Bool
+  ) -> IosDownloadError? {
+    let normIp = normalizeHostForPolicy(rawIp)
+    guard !normIp.isEmpty, parseIpLiteral(normIp) != nil else {
+      return .invalidResponse(
+        host: hostForError,
+        reason: fromDns ? "域名解析返回无效 IP 地址（\(rawIp)）" : "实际连接远端地址无效（\(rawIp)）"
+      )
+    }
+    if isUnspecifiedHost(normIp) {
+      return .invalidResponse(
+        host: hostForError,
+        reason: fromDns ? "拒绝访问解析到未指定地址（0.0.0.0 / ::）的域名" : "检测到异常连接指向未指定地址（\(normIp)）"
+      )
+    }
+    if isLinkLocalOrMetadataHost(normIp) {
+      return .invalidResponse(
+        host: hostForError,
+        reason: fromDns ? "拒绝访问解析到链路本地、云元数据或保留网段的域名" : "检测到异常连接指向链路本地、云元数据或保留网段（\(normIp)）"
+      )
+    }
+    let originIsLoopback = isLoopbackHost(initialHost)
+    let originIsPrivate = isPrivateLanHost(initialHost)
+    let targetIsLoopback = isLoopbackHost(targetHost)
+    let targetIsPrivate = isPrivateLanHost(targetHost)
+
+    if isLoopbackHost(normIp) {
+      guard originIsLoopback && targetIsLoopback else {
+        return .invalidResponse(
+          host: hostForError,
+          reason: fromDns ? "拒绝访问解析到本机回环地址的域名" : "检测到异常连接指向本机回环地址（\(normIp)）"
+        )
+      }
+      return nil
+    }
+    if isPrivateLanHost(normIp) {
+      guard originIsPrivate && targetIsPrivate else {
+        return .invalidResponse(
+          host: hostForError,
+          reason: fromDns ? "拒绝访问解析到私网地址的域名（禁止公网跳私网或未授权私网解析）" : "检测到异常连接指向未授权私网地址（\(normIp)）"
+        )
+      }
+      return nil
+    }
+    return nil
+  }
+
+  public static func validateDownloadTarget(
+    url: URL,
+    initialURL: URL? = nil,
+    isRedirect: Bool = false,
+    dnsResolver: DnsResolver = resolveHostAddresses
+  ) -> Result<[String], IosDownloadError> {
+    guard let scheme = url.scheme?.lowercased(),
+          let rawHost = url.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !rawHost.isEmpty else {
+      return .failure(.invalidResponse(host: url.host ?? "", reason: "下载地址缺少有效协议或主机名"))
+    }
+    if scheme != "https" && scheme != "http" {
+      return .failure(.invalidResponse(host: rawHost, reason: "拒绝不受支持的下载协议（仅允许 https / 局域网与本机 http）"))
+    }
+    if hasEmbeddedUserInfo(url) {
+      return .failure(.invalidResponse(host: rawHost, reason: "拒绝包含内嵌账号密码的下载地址"))
+    }
+    let originURL = initialURL ?? url
+    guard let originScheme = originURL.scheme?.lowercased(),
+          let originHost = originURL.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !originHost.isEmpty,
+          !hasEmbeddedUserInfo(originURL) else {
+      return .failure(.invalidResponse(host: rawHost, reason: "初始下载源地址无效"))
+    }
+    if isRedirect && originScheme == "https" && scheme != "https" {
+      return .failure(.invalidResponse(host: rawHost, reason: "拒绝从 HTTPS 降级到非加密协议的重定向"))
+    }
+    if isLinkLocalOrMetadataHost(rawHost) || isUnspecifiedHost(rawHost)
+        || isLinkLocalOrMetadataHost(originHost) || isUnspecifiedHost(originHost) {
+      return .failure(.invalidResponse(host: rawHost, reason: "拒绝访问链路本地、云元数据、保留网段或未指定地址"))
+    }
+
+    let originIsLoopback = isLoopbackHost(originHost)
+    let originIsPrivate = isPrivateLanHost(originHost)
+    let targetIsLoopback = isLoopbackHost(rawHost)
+    let targetIsPrivate = isPrivateLanHost(rawHost)
+    let targetIsLocalOrPrivate = targetIsLoopback || targetIsPrivate
+
+    if scheme == "http" && !targetIsLocalOrPrivate {
+      return .failure(.invalidResponse(host: rawHost, reason: "公网下载源必须使用 https:// 加密协议"))
+    }
+    if isRedirect {
+      if targetIsLoopback && !originIsLoopback {
+        return .failure(.invalidResponse(host: rawHost, reason: "拒绝跨安全域重定向到本机回环地址"))
+      }
+      if targetIsPrivate && !originIsPrivate {
+        return .failure(.invalidResponse(host: rawHost, reason: "拒绝跨安全域重定向到私网地址（禁止公网跳私网）"))
+      }
+    }
+
+    let normHost = normalizeHostForPolicy(rawHost)
+    let resolvedAddresses: [String]
+    if parseIpLiteral(normHost) != nil {
+      resolvedAddresses = [normHost]
+    } else {
+      do {
+        resolvedAddresses = try dnsResolver(normHost)
+      } catch let dlErr as IosDownloadError {
+        return .failure(dlErr)
+      } catch {
+        return .failure(.networkUnreachable(host: rawHost, reason: "域名解析失败（\(error.localizedDescription)）"))
+      }
+    }
+
+    guard !resolvedAddresses.isEmpty else {
+      return .failure(.networkUnreachable(host: rawHost, reason: "域名解析返回空结果（fail-closed）"))
+    }
+
+    for ip in resolvedAddresses {
+      if let err = validateResolvedIp(
+        ip,
+        targetHost: rawHost,
+        initialHost: originHost,
+        hostForError: rawHost,
+        fromDns: true
+      ) {
+        return .failure(err)
+      }
+    }
+    return .success(resolvedAddresses)
+  }
+
+  public static func validateRemoteAddress(
+    _ remoteAddress: String,
+    for requestURL: URL,
+    initialURL: URL? = nil,
+    isProxyConnection: Bool = false
+  ) -> Result<Void, IosDownloadError> {
+    let targetHost = requestURL.host?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let originURL = initialURL ?? requestURL
+    let originHost = originURL.host?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let hostForError = targetHost.isEmpty ? originHost : targetHost
+    let normIp = normalizeHostForPolicy(remoteAddress)
+    guard !normIp.isEmpty, parseIpLiteral(normIp) != nil else {
+      return .failure(.invalidResponse(host: hostForError, reason: "实际连接远端地址无效（\(remoteAddress)）"))
+    }
+    if isUnspecifiedHost(normIp) {
+      return .failure(.invalidResponse(host: hostForError, reason: "检测到异常连接指向未指定地址（\(normIp)）"))
+    }
+    if isLinkLocalOrMetadataHost(normIp) {
+      return .failure(.invalidResponse(host: hostForError, reason: "检测到异常连接指向链路本地、云元数据或保留网段（\(normIp)）"))
+    }
+    if isProxyConnection {
+      return .success(())
+    }
+    if let err = validateResolvedIp(
+      remoteAddress,
+      targetHost: targetHost,
+      initialHost: originHost,
+      hostForError: hostForError,
+      fromDns: false
+    ) {
+      return .failure(err)
+    }
+    return .success(())
+  }
+
   public static func isSafeRedirect(
     from currentURL: URL,
     to nextURL: URL,

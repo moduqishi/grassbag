@@ -2810,14 +2810,14 @@ class ScriptingEngine extends ChangeNotifier {
       },
       'Point': <String, Object?>{
         '__ctor__': ScriptingHostFunction.sync((a) => <String, Object?>{
-              'x': a.isNotEmpty ? _toNum(a[0]) : 0.0,
-              'y': a.length > 1 ? _toNum(a[1]) : 0.0,
+              'x': a.isNotEmpty ? _jsToNumber(a[0]) : 0.0,
+              'y': a.length > 1 ? _jsToNumber(a[1]) : 0.0,
             }),
       },
       'MapCoordinate': <String, Object?>{
         '__ctor__': ScriptingHostFunction.sync((a) => <String, Object?>{
-              'latitude': a.isNotEmpty ? _toNum(a[0]) : 0.0,
-              'longitude': a.length > 1 ? _toNum(a[1]) : 0.0,
+              'latitude': a.isNotEmpty ? _jsToNumber(a[0]) : 0.0,
+              'longitude': a.length > 1 ? _jsToNumber(a[1]) : 0.0,
             }),
       },
       'MapRegion': <String, Object?>{
@@ -3777,7 +3777,7 @@ class ScriptingEngine extends ChangeNotifier {
       '__call__': ScriptingHostFunction.sync((a) => _toJsString(a.firstOrNull)),
       '__ctor__': ScriptingHostFunction.sync((a) => _toJsString(a.firstOrNull)),
       'fromCharCode': ScriptingHostFunction.sync(
-        (a) => String.fromCharCodes([for (final c in a) _toUint32(_toNum(c)) & 0xFFFF]),
+        (a) => String.fromCharCodes([for (final c in a) _toUint32(_jsToNumber(c)) & 0xFFFF]),
       ),
       'fromCodePoint': ScriptingHostFunction.sync((a) {
         final codePoints = <int>[];
@@ -4364,20 +4364,20 @@ class ScriptingEngine extends ChangeNotifier {
     });
     env.define('Float32Array', <String, Object?>{
       '__gb_builtin_type__': 'Float32Array',
-      'from': ScriptingHostFunction.sync((a) => _extractIterable(a.firstOrNull)?.map((e) => _toNum(e).toDouble()).toList() ?? <double>[]),
+      'from': ScriptingHostFunction.sync((a) => _extractIterable(a.firstOrNull)?.map((e) => _jsToNumber(e).toDouble()).toList() ?? <double>[]),
       '__ctor__': ScriptingHostFunction.sync((a) {
         final raw = a.firstOrNull;
         if (raw is num) return List<double>.filled(_toSafeInt(raw, min: 0, max: 1 << 18), 0.0);
-        return _extractIterable(raw)?.map((e) => _toNum(e).toDouble()).toList() ?? <double>[];
+        return _extractIterable(raw)?.map((e) => _jsToNumber(e).toDouble()).toList() ?? <double>[];
       }),
     });
     env.define('Float64Array', <String, Object?>{
       '__gb_builtin_type__': 'Float64Array',
-      'from': ScriptingHostFunction.sync((a) => _extractIterable(a.firstOrNull)?.map((e) => _toNum(e).toDouble()).toList() ?? <double>[]),
+      'from': ScriptingHostFunction.sync((a) => _extractIterable(a.firstOrNull)?.map((e) => _jsToNumber(e).toDouble()).toList() ?? <double>[]),
       '__ctor__': ScriptingHostFunction.sync((a) {
         final raw = a.firstOrNull;
         if (raw is num) return List<double>.filled(_toSafeInt(raw, min: 0, max: 1 << 18), 0.0);
-        return _extractIterable(raw)?.map((e) => _toNum(e).toDouble()).toList() ?? <double>[];
+        return _extractIterable(raw)?.map((e) => _jsToNumber(e).toDouble()).toList() ?? <double>[];
       }),
     });
     env.define('Int32Array', <String, Object?>{
@@ -4515,7 +4515,7 @@ class ScriptingEngine extends ChangeNotifier {
         }
         final int status;
         if (a.length > 1 && a[1] != null) {
-          final n = _toNum(a[1]);
+          final n = _jsToNumber(a[1]);
           if (n.isNaN || n.isInfinite) {
             throw _JsThrown(const <String, Object?>{
               '__gb_error__': true,
@@ -4778,11 +4778,11 @@ class ScriptingEngine extends ChangeNotifier {
     Map<String, Object?> makeAnim(String kind, [Map<String, Object?>? params]) {
       final spec = <String, Object?>{'kind': kind, ...?params};
       spec['delay'] = ScriptingHostFunction.sync((a) {
-        spec['delay'] = a.isNotEmpty ? _toNum(a[0]).toDouble() : 0.0;
+        spec['delay'] = a.isNotEmpty ? _jsToNumber(a[0]).toDouble() : 0.0;
         return spec;
       });
       spec['speed'] = ScriptingHostFunction.sync((a) {
-        spec['speed'] = a.isNotEmpty ? _toNum(a[0]).toDouble() : 1.0;
+        spec['speed'] = a.isNotEmpty ? _jsToNumber(a[0]).toDouble() : 1.0;
         return spec;
       });
       spec['repeatCount'] = ScriptingHostFunction.sync((a) {
@@ -4798,10 +4798,10 @@ class ScriptingEngine extends ChangeNotifier {
 
     return <String, Object?>{
       'default': makeAnim('default'),
-      'easeIn': ScriptingHostFunction.sync((a) => makeAnim('easeIn', {'duration': a.isNotEmpty ? _toNum(a[0]).toDouble() : 0.3})),
-      'easeOut': ScriptingHostFunction.sync((a) => makeAnim('easeOut', {'duration': a.isNotEmpty ? _toNum(a[0]).toDouble() : 0.3})),
-      'easeInOut': ScriptingHostFunction.sync((a) => makeAnim('easeInOut', {'duration': a.isNotEmpty ? _toNum(a[0]).toDouble() : 0.3})),
-      'linear': ScriptingHostFunction.sync((a) => makeAnim('linear', {'duration': a.isNotEmpty ? _toNum(a[0]).toDouble() : 0.3})),
+      'easeIn': ScriptingHostFunction.sync((a) => makeAnim('easeIn', {'duration': a.isNotEmpty ? _jsToNumber(a[0]).toDouble() : 0.3})),
+      'easeOut': ScriptingHostFunction.sync((a) => makeAnim('easeOut', {'duration': a.isNotEmpty ? _jsToNumber(a[0]).toDouble() : 0.3})),
+      'easeInOut': ScriptingHostFunction.sync((a) => makeAnim('easeInOut', {'duration': a.isNotEmpty ? _jsToNumber(a[0]).toDouble() : 0.3})),
+      'linear': ScriptingHostFunction.sync((a) => makeAnim('linear', {'duration': a.isNotEmpty ? _jsToNumber(a[0]).toDouble() : 0.3})),
       'spring': ScriptingHostFunction.sync((a) => makeAnim('spring', a.isNotEmpty && a[0] is Map ? Map<String, Object?>.from(a[0] as Map) : null)),
       'bouncy': ScriptingHostFunction.sync((a) => makeAnim('bouncy')),
       'smooth': ScriptingHostFunction.sync((a) => makeAnim('smooth')),
@@ -4814,7 +4814,7 @@ class ScriptingEngine extends ChangeNotifier {
 
   Map<String, Object?> _buildTransitionNamespace() => <String, Object?>{
         'opacity': const <String, Object?>{'kind': 'opacity'},
-        'scale': ScriptingHostFunction.sync((a) => <String, Object?>{'kind': 'scale', 'scale': a.isNotEmpty ? _toNum(a[0]).toDouble() : 0.9}),
+        'scale': ScriptingHostFunction.sync((a) => <String, Object?>{'kind': 'scale', 'scale': a.isNotEmpty ? _jsToNumber(a[0]).toDouble() : 0.9}),
         'slide': const <String, Object?>{'kind': 'slide'},
         'identity': const <String, Object?>{'kind': 'identity'},
         'move': ScriptingHostFunction.sync((a) => <String, Object?>{'kind': 'move', 'edge': a.firstOrNull?.toString() ?? 'bottom'}),
@@ -5424,7 +5424,7 @@ class ScriptingEngine extends ChangeNotifier {
   static const double _kJsDateMaxSafeIntDouble = 9007199254740991.0;
 
   static int? _toSafeDateInt(Object? raw) {
-    final n = _toNum(raw);
+    final n = _jsToNumber(raw);
     if (!n.isFinite) return null;
     final truncated = n.truncateToDouble();
     if (truncated.abs() > _kJsDateMaxSafeIntDouble) return null;
@@ -6353,7 +6353,7 @@ class ScriptingEngine extends ChangeNotifier {
         final len = bytes.length;
         int clampOffset(Object? raw, int fallback) {
           if (raw == null) return fallback;
-          final n = _toNum(raw);
+          final n = _jsToNumber(raw);
           if (n.isNaN) return 0;
           if (n == double.infinity) return len;
           if (n == double.negativeInfinity) return 0;
@@ -7853,7 +7853,10 @@ class ScriptingEngine extends ChangeNotifier {
 
     return <String, Object?>{
       'format': ScriptingHostFunction.sync((a) {
-        var n = _toNum(a.firstOrNull).toDouble();
+        var n = _jsToNumber(a.firstOrNull).toDouble();
+        if (!n.isFinite) {
+          return n.isNaN ? 'NaN' : (n.isNegative ? '-Infinity' : 'Infinity');
+        }
         if (style == 'percent') n *= 100;
         final fixed = n.toStringAsFixed(maxFrac.clamp(0, 8));
         final parts = fixed.split('.');
@@ -9861,7 +9864,7 @@ class ScriptingEngine extends ChangeNotifier {
       return _applyUnary(expr.op, v);
     }
     if (expr is ScUpdateExpr) {
-      final oldNum = _toNum(_evalSync(expr.argument, env));
+      final oldNum = _jsToNumber(_evalSync(expr.argument, env));
       final nextNum = expr.op == '++' ? oldNum + 1 : oldNum - 1;
       _assignTargetSync(expr.argument, nextNum, env);
       return expr.prefix ? nextNum : oldNum;
@@ -10684,7 +10687,7 @@ class ScriptingEngine extends ChangeNotifier {
       return _applyUnary(expr.op, await _evalAsync(expr.argument, env));
     }
     if (expr is ScUpdateExpr) {
-      final oldNum = _toNum(await _evalAsync(expr.argument, env));
+      final oldNum = _jsToNumber(await _evalAsync(expr.argument, env));
       final nextNum = expr.op == '++' ? oldNum + 1 : oldNum - 1;
       await _assignTargetAsync(expr.argument, nextNum, env);
       return expr.prefix ? nextNum : oldNum;
@@ -11442,7 +11445,7 @@ class ScriptingEngine extends ChangeNotifier {
             if (x == null && y == null) return 0;
             if (x == null) return 1;
             if (y == null) return -1;
-            if (cmp != null) return _compareResultToSign(_toNum(cmp.callSync([x, y])));
+            if (cmp != null) return _compareResultToSign(_jsToNumber(cmp.callSync([x, y])));
             return _toJsString(x).compareTo(_toJsString(y));
           });
           return list;
@@ -11540,7 +11543,7 @@ class ScriptingEngine extends ChangeNotifier {
             if (x == null && y == null) return 0;
             if (x == null) return 1;
             if (y == null) return -1;
-            if (cmp != null) return _compareResultToSign(_toNum(cmp.callSync([x, y])));
+            if (cmp != null) return _compareResultToSign(_jsToNumber(cmp.callSync([x, y])));
             return _toJsString(x).compareTo(_toJsString(y));
           });
           return copy;
@@ -11641,7 +11644,7 @@ class ScriptingEngine extends ChangeNotifier {
           }
           final search = first == null ? 'undefined' : _toJsString(first);
           final pos = a.length > 1 && a[1] != null
-              ? _clampJsStringIndex(_toNum(a[1]), s.length)
+              ? _clampJsStringIndex(_jsToNumber(a[1]), s.length)
               : 0;
           if (pos + search.length > s.length) return false;
           return s.startsWith(search, pos);
@@ -11654,7 +11657,7 @@ class ScriptingEngine extends ChangeNotifier {
           }
           final search = first == null ? 'undefined' : _toJsString(first);
           final endPos = a.length > 1 && a[1] != null
-              ? _clampJsStringIndex(_toNum(a[1]), s.length)
+              ? _clampJsStringIndex(_jsToNumber(a[1]), s.length)
               : s.length;
           final start = endPos - search.length;
           if (start < 0) return false;
@@ -11665,7 +11668,7 @@ class ScriptingEngine extends ChangeNotifier {
           final first = a.firstOrNull;
           final search = first == null ? 'undefined' : _toJsString(first);
           final pos = a.length > 1 && a[1] != null
-              ? _clampJsStringIndex(_toNum(a[1]), s.length)
+              ? _clampJsStringIndex(_jsToNumber(a[1]), s.length)
               : 0;
           return s.indexOf(search, pos);
         });
@@ -11675,7 +11678,7 @@ class ScriptingEngine extends ChangeNotifier {
           final search = first == null ? 'undefined' : _toJsString(first);
           var pos = s.length;
           if (a.length > 1 && a[1] != null) {
-            final raw = _toNum(a[1]);
+            final raw = _jsToNumber(a[1]);
             pos = raw.isNaN ? s.length : _clampJsStringIndex(raw, s.length);
           }
           return s.lastIndexOf(search, pos);
@@ -11684,7 +11687,7 @@ class ScriptingEngine extends ChangeNotifier {
         return ScriptingHostFunction.sync((a) {
           int? limit;
           if (a.length > 1 && a[1] != null) {
-            final n = _toNum(a[1]);
+            final n = _jsToNumber(a[1]);
             if (n.isNaN || n.isInfinite || n == 0) {
               limit = 0;
             } else {
@@ -11805,9 +11808,11 @@ class ScriptingEngine extends ChangeNotifier {
           }
 
           if (target is _ScRegExp) {
-            return target.global
-                ? s.replaceAllMapped(target.regex, evalRep)
-                : s.replaceFirstMapped(target.regex, evalRep);
+            if (target.global) {
+              target.lastIndex = 0;
+              return s.replaceAllMapped(target.regex, evalRep);
+            }
+            return s.replaceFirstMapped(target.regex, evalRep);
           }
           if (target is RegExp) {
             return s.replaceFirstMapped(target, evalRep);
@@ -11846,7 +11851,10 @@ class ScriptingEngine extends ChangeNotifier {
             return _expandReplacePattern(repStr, m, s);
           }
 
-          if (target is _ScRegExp) return s.replaceAllMapped(target.regex, evalRep);
+          if (target is _ScRegExp) {
+            target.lastIndex = 0;
+            return s.replaceAllMapped(target.regex, evalRep);
+          }
           if (target is RegExp) return s.replaceAllMapped(target, evalRep);
           return s.replaceAllMapped(_toJsString(target), evalRep);
         });
@@ -12022,8 +12030,11 @@ class ScriptingEngine extends ChangeNotifier {
           }
           if (!n.isFinite) return _numToBase10String(n);
           final normalized = n == 0 ? 0 : n;
+          if (normalized.abs() >= 1e21) return _numToBase10String(normalized);
           if (digits <= 20) return normalized.toStringAsFixed(digits);
-          return '${normalized.toStringAsFixed(20)}${'0' * (digits - 20)}';
+          final base = normalized.toStringAsFixed(20);
+          if (base.contains('e') || base.contains('E')) return base;
+          return '$base${'0' * (digits - 20)}';
         });
       case 'toString':
         return ScriptingHostFunction.sync((a) {
@@ -12414,7 +12425,7 @@ class ScriptingEngine extends ChangeNotifier {
     } else if (s.startsWith('+')) {
       s = s.substring(1);
     }
-    var radix = radixArg != null ? _toInt32(_toNum(radixArg)) : 0;
+    var radix = radixArg != null ? _toInt32(_jsToNumber(radixArg)) : 0;
     if (radix == 0) {
       if (s.startsWith('0x') || s.startsWith('0X')) {
         radix = 16;
@@ -12755,13 +12766,6 @@ class ScriptingEngine extends ChangeNotifier {
       }
     }
     return double.nan;
-  }
-
-  static num _toNum(Object? v) {
-    if (v is num) return v;
-    if (v is bool) return v ? 1 : 0;
-    if (v == null) return 0;
-    return num.tryParse(v.toString().trim()) ?? 0;
   }
 
   static int _toSafeInt(Object? raw, {int fallback = 0, int? min, int? max}) {

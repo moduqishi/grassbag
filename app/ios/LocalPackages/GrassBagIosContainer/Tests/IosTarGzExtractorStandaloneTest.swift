@@ -620,21 +620,30 @@ struct IosContainerStandaloneTests {
       }
     }
 
-    // 10. Host classification: loopback, unspecified, link-local/metadata, private LAN/ULA/CGNAT, IPv4-mapped IPv6
-    run("IosRuntimeDownloadPolicy classifies loopback, unspecified, link-local/metadata, private LAN, ULA, CGNAT and IPv4-mapped IPv6") {
+    // 10. Host classification: loopback, unspecified, link-local/metadata, private LAN/ULA/CGNAT, IPv4-mapped/RFC2765/NAT64/6to4/Teredo IPv6
+    run("IosRuntimeDownloadPolicy classifies loopback, unspecified, link-local/metadata, private LAN, ULA, CGNAT and embedded-IPv4 IPv6") {
       for h in [
         "127.0.0.1", "127.0.1.1", "127.255.255.254", "127.1",
         "0177.0.0.1", "0x7f.0.0.1", "2130706433",
         "localhost", "LOCALHOST.", "sub.localhost", "a.b.localhost.",
         "::1", "[::1]", "::ffff:127.0.0.1", "[::ffff:127.0.0.1]", "::ffff:7f00:1",
+        "::ffff:0:127.0.0.1", "[::ffff:0:7f00:1]",
+        "64:ff9b::127.0.0.1", "[64:ff9b::7f00:1]",
+        "64:ff9b:1::127.0.0.1", "[64:ff9b:1::7f00:1]",
+        "2002:7f00:0001::1", "[2002:7f00:1::1]",
+        "2001:0000:4136:e378:8000:63bf:80ff:fffe", "[2001:0:4136:e378:8000:63bf:80ff:fffe]",
       ] {
         check(IosRuntimeDownloadPolicy.isLoopbackHost(h), "expected loopback host: \(h)")
       }
-      for h in ["192.168.1.1", "10.0.0.1", "169.254.169.254", "0.0.0.0", "::", "github.com", "notlocalhost"] {
+      for h in ["192.168.1.1", "10.0.0.1", "169.254.169.254", "100.100.100.200", "0.0.0.0", "::", "github.com", "notlocalhost"] {
         check(!IosRuntimeDownloadPolicy.isLoopbackHost(h), "expected non-loopback host: \(h)")
       }
 
-      for h in ["0.0.0.0", "0.1.2.3", "0", "::", "[::]", "::ffff:0.0.0.0", "[::ffff:0.0.0.0]"] {
+      for h in [
+        "0.0.0.0", "0.1.2.3", "0", "::", "[::]", "::ffff:0.0.0.0", "[::ffff:0.0.0.0]",
+        "::ffff:0:0.0.0.0", "64:ff9b::0.0.0.0", "64:ff9b:1::0.0.0.0",
+        "2002:0000:0000::1", "2001:0000:4136:e378:8000:63bf:ffff:ffff",
+      ] {
         check(IosRuntimeDownloadPolicy.isUnspecifiedHost(h), "expected unspecified host: \(h)")
       }
       for h in ["127.0.0.1", "::1", "8.8.8.8", "github.com"] {
@@ -643,13 +652,30 @@ struct IosContainerStandaloneTests {
 
       for h in [
         "169.254.169.254", "169.254.0.1", "169.254.255.254",
+        "100.100.100.200", "0x64.0x64.0x64.0xc8", "1684301000",
         "fe80::1", "[fe80::1]", "[fe80::1%en0]", "[fe80::1%25en0]", "febf::1",
+        "fec0::1", "[fec0::1]", "feff::1",
+        "fd00:ec2::254", "[fd00:ec2::254]", "FD00:0EC2::0254", "[fd00:ec2:0:0:0:0:0:254%en0]",
+        "ff02::1", "[ff00::1]", "100::1", "2001:db8::1", "2001:2::1", "2001:10::1", "2001:20::1",
+        "224.0.0.1", "239.255.255.250", "240.0.0.1", "255.255.255.255",
+        "192.0.2.1", "198.18.0.1", "198.51.100.1", "203.0.113.1",
         "::ffff:169.254.169.254", "[::ffff:169.254.169.254]", "::ffff:a9fe:a9fe",
+        "::ffff:100.100.100.200", "::ffff:0:169.254.169.254", "::ffff:0:100.100.100.200",
+        "64:ff9b::169.254.169.254", "[64:ff9b::a9fe:a9fe]", "64:ff9b::100.100.100.200",
+        "64:ff9b:1::169.254.169.254", "64:ff9b:1::100.100.100.200",
+        "2002:a9fe:a9fe::1", "[2002:6464:64c8::1]",
+        "2001:0000:4136:e378:8000:63bf:5601:5601",
+        "2001:0000:4136:e378:8000:63bf:9b9b:9b37",
         "metadata.google.internal", "metadata.google.internal.", "metadata.goog", "metadata.azure.internal",
       ] {
-        check(IosRuntimeDownloadPolicy.isLinkLocalOrMetadataHost(h), "expected link-local/metadata host: \(h)")
+        check(IosRuntimeDownloadPolicy.isLinkLocalOrMetadataHost(h), "expected link-local/metadata/reserved host: \(h)")
       }
-      for h in ["169.253.0.1", "169.255.0.1", "fe00::1", "fec0::1", "127.0.0.1", "github.com"] {
+      for h in [
+        "169.253.0.1", "169.255.0.1", "fe00::1", "127.0.0.1", "github.com",
+        "10.0.0.1", "172.16.0.1", "192.168.1.1", "100.64.0.1", "100.100.100.201",
+        "fd00::1", "fd00:ec2::253",
+        "64:ff9b::8.8.8.8", "2002:0808:0808::1", "2001:0000:4136:e378:8000:63bf:f7f7:f7f7",
+      ] {
         check(!IosRuntimeDownloadPolicy.isLinkLocalOrMetadataHost(h), "expected non-link-local/metadata host: \(h)")
       }
 
@@ -658,17 +684,22 @@ struct IosContainerStandaloneTests {
         "100.64.0.1", "100.127.255.254",
         "fc00::1", "[fc00::1]", "fd12:3456:789a::1",
         "::ffff:10.0.0.8", "[::ffff:192.168.1.50]", "::ffff:100.64.0.1",
+        "::ffff:0:10.0.0.8", "64:ff9b::10.0.0.8", "64:ff9b:1::192.168.1.50",
+        "2002:0a00:0001::1", "2001:0000:4136:e378:8000:63bf:f5ff:fffe",
         "macbook.local", "dev.local.",
       ] {
         check(IosRuntimeDownloadPolicy.isPrivateLanHost(h), "expected private/ULA/CGNAT host: \(h)")
       }
-      for h in ["8.8.8.8", "1.1.1.1", "172.15.0.1", "172.32.0.1", "100.63.255.255", "100.128.0.1", "2606:4700::1111", "github.com"] {
+      for h in [
+        "8.8.8.8", "1.1.1.1", "172.15.0.1", "172.32.0.1", "100.63.255.255", "100.128.0.1",
+        "2606:4700::1111", "64:ff9b::8.8.8.8", "2002:0808:0808::1", "github.com",
+      ] {
         check(!IosRuntimeDownloadPolicy.isPrivateLanHost(h), "expected public host: \(h)")
       }
     }
 
     // 11. Redirect SSRF, userinfo, protocol downgrade, metadata, and multi-hop initialURL boundary checks
-    run("IosRuntimeDownloadPolicy.isSafeRedirect blocks SSRF, userinfo, downgrade, metadata and IPv4-mapped IPv6") {
+    run("IosRuntimeDownloadPolicy.isSafeRedirect blocks SSRF, userinfo, downgrade, metadata and embedded-IPv4 IPv6") {
       let publicHttps = URL(string: "https://github.com/moduqishi/grassbag/releases/download/r2/a.gbag")!
       let publicHttpsCdn = URL(string: "https://release-assets.githubusercontent.com/file.gbag")!
       let publicHttp = URL(string: "http://release-assets.githubusercontent.com/file.gbag")!
@@ -709,17 +740,35 @@ struct IosContainerStandaloneTests {
         )
       }
 
-      // Blocked: link-local / cloud metadata and unspecified in ALL scenarios (even from loopback/LAN)
+      // Blocked: link-local / cloud metadata / site-local / multicast / reserved and unspecified in ALL scenarios (even from loopback/LAN)
       for forbiddenTarget in [
         "https://169.254.169.254/latest/meta-data/",
         "http://169.254.169.254/latest/meta-data/",
+        "https://100.100.100.200/latest/meta-data/",
+        "http://100.100.100.200/latest/meta-data/",
+        "https://[fd00:ec2::254]/latest/meta-data/",
+        "http://[fd00:ec2::254]/latest/meta-data/",
         "https://[fe80::1]/meta",
+        "https://[fec0::1]/site-local",
+        "https://[ff02::1]/multicast",
+        "https://224.0.0.1/multicast",
         "https://[::ffff:169.254.169.254]/latest/meta-data/",
+        "https://[::ffff:100.100.100.200]/latest/meta-data/",
+        "https://[::ffff:0:169.254.169.254]/latest/meta-data/",
+        "https://[::ffff:0:100.100.100.200]/latest/meta-data/",
+        "https://[64:ff9b::169.254.169.254]/latest/meta-data/",
+        "https://[64:ff9b:1::169.254.169.254]/latest/meta-data/",
+        "https://[64:ff9b::100.100.100.200]/latest/meta-data/",
+        "https://[2002:a9fe:a9fe::1]/latest/meta-data/",
+        "https://[2002:6464:64c8::1]/latest/meta-data/",
+        "https://[2001:0:4136:e378:8000:63bf:5601:5601]/latest/meta-data/",
+        "https://[2001:0:4136:e378:8000:63bf:9b9b:9b37]/latest/meta-data/",
         "https://metadata.google.internal/computeMetadata/v1/",
         "https://0.0.0.0/a.gbag",
         "http://0.0.0.0:8080/a.gbag",
         "https://[::]/a.gbag",
         "https://[::ffff:0.0.0.0]/a.gbag",
+        "https://[64:ff9b::0.0.0.0]/a.gbag",
       ] {
         let target = URL(string: forbiddenTarget)!
         check(!IosRuntimeDownloadPolicy.isSafeRedirect(from: publicHttps, to: target, initialURL: publicHttps), "public -> metadata/unspecified blocked: \(forbiddenTarget)")
@@ -727,7 +776,7 @@ struct IosContainerStandaloneTests {
         check(!IosRuntimeDownloadPolicy.isSafeRedirect(from: loopbackHttp, to: target, initialURL: loopbackHttp), "loopback -> metadata/unspecified blocked: \(forbiddenTarget)")
       }
 
-      // Blocked: public origin -> loopback / private LAN / ULA / CGNAT / IPv4-mapped IPv6 SSRF
+      // Blocked: public origin -> loopback / private LAN / ULA / CGNAT / embedded-IPv4 IPv6 SSRF
       for ssrfTarget in [
         "https://127.0.0.1/secret",
         "https://127.0.1.1/secret",
@@ -736,6 +785,11 @@ struct IosContainerStandaloneTests {
         "https://[::1]/secret",
         "https://[::ffff:127.0.0.1]/secret",
         "https://[::ffff:7f00:1]/secret",
+        "https://[::ffff:0:127.0.0.1]/secret",
+        "https://[64:ff9b::127.0.0.1]/secret",
+        "https://[64:ff9b:1::127.0.0.1]/secret",
+        "https://[2002:7f00:1::1]/secret",
+        "https://[2001:0:4136:e378:8000:63bf:80ff:fffe]/secret",
         "https://0177.0.0.1/secret",
         "https://192.168.1.1/router",
         "https://10.0.0.1/internal",
@@ -744,6 +798,11 @@ struct IosContainerStandaloneTests {
         "https://[fc00::1]/ula",
         "https://[fd12:3456:789a::1]/ula",
         "https://[::ffff:10.0.0.1]/mapped-private",
+        "https://[::ffff:0:10.0.0.1]/siit-private",
+        "https://[64:ff9b::10.0.0.1]/nat64-private",
+        "https://[64:ff9b:1::192.168.1.1]/nat64-local-private",
+        "https://[2002:0a00:1::1]/6to4-private",
+        "https://[2001:0:4136:e378:8000:63bf:f5ff:fffe]/teredo-private",
         "https://macbook.local/internal",
       ] {
         let target = URL(string: ssrfTarget)!
@@ -773,14 +832,34 @@ struct IosContainerStandaloneTests {
       )
     }
 
-    // 12. Custom mirror URL validation blocks link-local/metadata, unspecified and userinfo
-    run("Custom mirror URL validation blocks link-local/metadata, unspecified and userinfo") {
+    // 12. Custom mirror URL validation blocks link-local/metadata, IMDS, site-local, multicast/reserved, embedded-IPv4 metadata, unspecified and userinfo
+    run("Custom mirror URL validation blocks link-local/metadata, IMDS, site-local, multicast/reserved, unspecified and userinfo") {
       for badMirror in [
         "http://169.254.169.254/latest",
         "https://169.254.169.254/latest",
+        "http://100.100.100.200/latest",
+        "https://100.100.100.200/latest",
+        "http://[fd00:ec2::254]/latest",
+        "https://[fd00:ec2::254]/latest",
         "http://[fe80::1]:8080",
         "https://[fe80::1]/mirror",
+        "http://[fec0::1]:8080",
+        "https://[fec0::1]/mirror",
+        "https://[ff02::1]/mirror",
+        "https://224.0.0.1/mirror",
+        "https://240.0.0.1/mirror",
+        "https://[2001:db8::1]/mirror",
         "https://[::ffff:169.254.169.254]/mirror",
+        "https://[::ffff:100.100.100.200]/mirror",
+        "https://[::ffff:0:169.254.169.254]/mirror",
+        "https://[::ffff:0:100.100.100.200]/mirror",
+        "https://[64:ff9b::169.254.169.254]/mirror",
+        "https://[64:ff9b:1::169.254.169.254]/mirror",
+        "https://[64:ff9b::100.100.100.200]/mirror",
+        "https://[2002:a9fe:a9fe::1]/mirror",
+        "https://[2002:6464:64c8::1]/mirror",
+        "https://[2001:0:4136:e378:8000:63bf:5601:5601]/mirror",
+        "https://[2001:0:4136:e378:8000:63bf:9b9b:9b37]/mirror",
         "https://metadata.google.internal",
         "http://0.0.0.0:8080",
         "https://[::]/mirror",
@@ -799,6 +878,8 @@ struct IosContainerStandaloneTests {
         "http://127.0.1.1:8080/rt",
         "http://dev.localhost:8080/rt",
         "http://[::1]:8080/rt",
+        "http://10.0.0.2:8080/rt",
+        "http://172.16.0.5:8080/rt",
         "http://192.168.1.20:8080/rt",
         "http://100.64.1.2:8080/rt",
         "http://[fd00::1]:8080/rt",

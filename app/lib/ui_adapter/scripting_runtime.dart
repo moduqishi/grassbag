@@ -10846,16 +10846,14 @@ class ScriptingEngine extends ChangeNotifier {
     switch (name) {
       case 'map':
         return ScriptingHostFunction.sync((a) {
-          final fn = _asCallable(a.firstOrNull);
-          if (fn == null) return <Object?>[];
+          final fn = _requireCallable(a.firstOrNull, 'Array.prototype.map');
           return <Object?>[
             for (var i = 0; i < list.length; i++) fn.callSync([list[i], i, list]),
           ];
         });
       case 'filter':
         return ScriptingHostFunction.sync((a) {
-          final fn = _asCallable(a.firstOrNull);
-          if (fn == null) return List<Object?>.from(list);
+          final fn = _requireCallable(a.firstOrNull, 'Array.prototype.filter');
           return <Object?>[
             for (var i = 0; i < list.length; i++)
               if (_isTruthy(fn.callSync([list[i], i, list]))) list[i],
@@ -10863,10 +10861,11 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'reduce':
         return ScriptingHostFunction.sync((a) {
-          final fn = _asCallable(a.firstOrNull);
-          if (fn == null) return null;
-          var hasInit = a.length > 1;
-          if (!hasInit && list.isEmpty) return null;
+          final fn = _requireCallable(a.firstOrNull, 'Array.prototype.reduce');
+          final hasInit = a.length > 1;
+          if (!hasInit && list.isEmpty) {
+            _throwJsTypeError('Reduce of empty array with no initial value');
+          }
           var acc = hasInit ? a[1] : list.first;
           for (var i = hasInit ? 0 : 1; i < list.length; i++) {
             acc = fn.callSync([acc, list[i], i, list]);
@@ -10875,18 +10874,15 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'forEach':
         return ScriptingHostFunction.sync((a) {
-          final fn = _asCallable(a.firstOrNull);
-          if (fn != null) {
-            for (var i = 0; i < list.length; i++) {
-              fn.callSync([list[i], i, list]);
-            }
+          final fn = _requireCallable(a.firstOrNull, 'Array.prototype.forEach');
+          for (var i = 0; i < list.length; i++) {
+            fn.callSync([list[i], i, list]);
           }
           return null;
         });
       case 'find':
         return ScriptingHostFunction.sync((a) {
-          final fn = _asCallable(a.firstOrNull);
-          if (fn == null) return null;
+          final fn = _requireCallable(a.firstOrNull, 'Array.prototype.find');
           for (var i = 0; i < list.length; i++) {
             if (_isTruthy(fn.callSync([list[i], i, list]))) return list[i];
           }
@@ -10894,8 +10890,7 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'findIndex':
         return ScriptingHostFunction.sync((a) {
-          final fn = _asCallable(a.firstOrNull);
-          if (fn == null) return -1;
+          final fn = _requireCallable(a.firstOrNull, 'Array.prototype.findIndex');
           for (var i = 0; i < list.length; i++) {
             if (_isTruthy(fn.callSync([list[i], i, list]))) return i;
           }
@@ -10903,8 +10898,7 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'some':
         return ScriptingHostFunction.sync((a) {
-          final fn = _asCallable(a.firstOrNull);
-          if (fn == null) return false;
+          final fn = _requireCallable(a.firstOrNull, 'Array.prototype.some');
           for (var i = 0; i < list.length; i++) {
             if (_isTruthy(fn.callSync([list[i], i, list]))) return true;
           }
@@ -10912,8 +10906,7 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'every':
         return ScriptingHostFunction.sync((a) {
-          final fn = _asCallable(a.firstOrNull);
-          if (fn == null) return true;
+          final fn = _requireCallable(a.firstOrNull, 'Array.prototype.every');
           for (var i = 0; i < list.length; i++) {
             if (!_isTruthy(fn.callSync([list[i], i, list]))) return false;
           }
@@ -10941,8 +10934,47 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'join':
         return ScriptingHostFunction.sync((a) {
-          final sep = a.isNotEmpty && a.first != null ? a.first.toString() : ',';
-          return list.map(_toJsString).join(sep);
+          final sep = a.isNotEmpty && a[0] != null ? _toJsString(a[0]) : ',';
+          return _joinJsArray(list, sep);
+        });
+      case 'copyWithin':
+        return ScriptingHostFunction.sync((a) {
+          final len = list.length;
+          if (len == 0) return list;
+          final relTarget = _toSafeInt(a.firstOrNull, min: -len, max: len);
+          final to = relTarget < 0
+              ? (len + relTarget).clamp(0, len)
+              : relTarget.clamp(0, len);
+          final relStart = a.length > 1
+              ? _toSafeInt(a[1], min: -len, max: len)
+              : 0;
+          final from = relStart < 0
+              ? (len + relStart).clamp(0, len)
+              : relStart.clamp(0, len);
+          final relEnd = a.length > 2 && a[2] != null
+              ? _toSafeInt(a[2], min: -len, max: len)
+              : len;
+          final finalEnd = relEnd < 0
+              ? (len + relEnd).clamp(0, len)
+              : relEnd.clamp(0, len);
+          var count = math.min(finalEnd - from, len - to);
+          if (count > 0) {
+            var direction = 1;
+            var fromIdx = from;
+            var toIdx = to;
+            if (from < to && to < from + count) {
+              direction = -1;
+              fromIdx = from + count - 1;
+              toIdx = to + count - 1;
+            }
+            while (count > 0) {
+              list[toIdx] = list[fromIdx];
+              fromIdx += direction;
+              toIdx += direction;
+              count--;
+            }
+          }
+          return list;
         });
       case 'fill':
         return ScriptingHostFunction.sync((a) {
@@ -11066,8 +11098,7 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'flatMap':
         return ScriptingHostFunction.sync((a) {
-          final fn = _asCallable(a.firstOrNull);
-          if (fn == null) return <Object?>[];
+          final fn = _requireCallable(a.firstOrNull, 'Array.prototype.flatMap');
           final out = <Object?>[];
           for (var i = 0; i < list.length; i++) {
             final res = fn.callSync([list[i], i, list]);
@@ -11081,8 +11112,7 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'findLast':
         return ScriptingHostFunction.sync((a) {
-          final fn = _asCallable(a.firstOrNull);
-          if (fn == null) return null;
+          final fn = _requireCallable(a.firstOrNull, 'Array.prototype.findLast');
           for (var i = list.length - 1; i >= 0; i--) {
             if (_isTruthy(fn.callSync([list[i], i, list]))) return list[i];
           }
@@ -11090,8 +11120,7 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'findLastIndex':
         return ScriptingHostFunction.sync((a) {
-          final fn = _asCallable(a.firstOrNull);
-          if (fn == null) return -1;
+          final fn = _requireCallable(a.firstOrNull, 'Array.prototype.findLastIndex');
           for (var i = list.length - 1; i >= 0; i--) {
             if (_isTruthy(fn.callSync([list[i], i, list]))) return i;
           }
@@ -11109,10 +11138,11 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'reduceRight':
         return ScriptingHostFunction.sync((a) {
-          final fn = _asCallable(a.firstOrNull);
-          if (fn == null) return null;
+          final fn = _requireCallable(a.firstOrNull, 'Array.prototype.reduceRight');
           final hasInit = a.length > 1;
-          if (!hasInit && list.isEmpty) return null;
+          if (!hasInit && list.isEmpty) {
+            _throwJsTypeError('Reduce of empty array with no initial value');
+          }
           var acc = hasInit ? a[1] : list.last;
           for (var i = hasInit ? list.length - 1 : list.length - 2; i >= 0; i--) {
             acc = fn.callSync([acc, list[i], i, list]);
@@ -11177,7 +11207,7 @@ class ScriptingEngine extends ChangeNotifier {
           return copy;
         });
       case 'toString':
-        return ScriptingHostFunction.sync((_) => list.map(_toJsString).join(','));
+        return ScriptingHostFunction.sync((_) => _joinJsArray(list, ','));
       default:
         return null;
     }
@@ -11207,17 +11237,18 @@ class ScriptingEngine extends ChangeNotifier {
         return ScriptingHostFunction.sync((a) => s + a.map(_toJsString).join());
       case 'toString':
       case 'valueOf':
-      case 'toWellFormed':
         return ScriptingHostFunction.sync((_) => s);
+      case 'toWellFormed':
+        return ScriptingHostFunction.sync((_) => _toWellFormedUtf16(s));
       case 'isWellFormed':
-        return ScriptingHostFunction.sync((_) => true);
+        return ScriptingHostFunction.sync((_) => _isWellFormedUtf16(s));
       case 'includes':
         return ScriptingHostFunction.sync((a) {
           final first = a.firstOrNull;
           if (first is _ScRegExp || first is RegExp) {
             _throwJsTypeError('First argument to String.prototype.includes must not be a regular expression');
           }
-          final search = first?.toString() ?? '';
+          final search = first == null ? 'undefined' : _toJsString(first);
           final pos = a.length > 1 && a[1] != null
               ? _clampJsStringIndex(_jsToNumber(a[1]), s.length)
               : 0;
@@ -11229,7 +11260,7 @@ class ScriptingEngine extends ChangeNotifier {
           if (first is _ScRegExp || first is RegExp) {
             _throwJsTypeError('First argument to String.prototype.startsWith must not be a regular expression');
           }
-          final search = first?.toString() ?? '';
+          final search = first == null ? 'undefined' : _toJsString(first);
           final pos = a.length > 1 && a[1] != null
               ? _clampJsStringIndex(_toNum(a[1]), s.length)
               : 0;
@@ -11242,7 +11273,7 @@ class ScriptingEngine extends ChangeNotifier {
           if (first is _ScRegExp || first is RegExp) {
             _throwJsTypeError('First argument to String.prototype.endsWith must not be a regular expression');
           }
-          final search = first?.toString() ?? '';
+          final search = first == null ? 'undefined' : _toJsString(first);
           final endPos = a.length > 1 && a[1] != null
               ? _clampJsStringIndex(_toNum(a[1]), s.length)
               : s.length;
@@ -11252,7 +11283,8 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'indexOf':
         return ScriptingHostFunction.sync((a) {
-          final search = a.firstOrNull?.toString() ?? '';
+          final first = a.firstOrNull;
+          final search = first == null ? 'undefined' : _toJsString(first);
           final pos = a.length > 1 && a[1] != null
               ? _clampJsStringIndex(_toNum(a[1]), s.length)
               : 0;
@@ -11260,7 +11292,8 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'lastIndexOf':
         return ScriptingHostFunction.sync((a) {
-          final search = a.firstOrNull?.toString() ?? '';
+          final first = a.firstOrNull;
+          final search = first == null ? 'undefined' : _toJsString(first);
           var pos = s.length;
           if (a.length > 1 && a[1] != null) {
             final raw = _toNum(a[1]);
@@ -12045,6 +12078,14 @@ class ScriptingEngine extends ChangeNotifier {
     return null;
   }
 
+  static ScriptingCallable _requireCallable(Object? v, String methodName) {
+    final fn = _asCallable(v);
+    if (fn == null) {
+      _throwJsTypeError('$methodName callback is not a function');
+    }
+    return fn;
+  }
+
   static num _jsToNumber(Object? v) {
     if (v == null) return double.nan;
     if (v is num) return v;
@@ -12550,6 +12591,78 @@ class ScriptingEngine extends ChangeNotifier {
       return s.endsWith('.0') ? s.substring(0, s.length - 2) : s;
     }
     return v.toString();
+  }
+
+  static String _joinJsArray(
+    List<Object?> list,
+    String sep, [
+    Set<Object>? active,
+  ]) {
+    final seen = active ?? Set<Object>.identity();
+    if (!seen.add(list)) return '';
+    try {
+      final sb = StringBuffer();
+      for (var i = 0; i < list.length; i++) {
+        if (i > 0) sb.write(sep);
+        final el = list[i];
+        if (el == null) continue;
+        if (el is List<Object?>) {
+          sb.write(_joinJsArray(el, ',', seen));
+        } else {
+          sb.write(_toJsString(el));
+        }
+      }
+      return sb.toString();
+    } finally {
+      seen.remove(list);
+    }
+  }
+
+  static bool _isWellFormedUtf16(String s) {
+    final len = s.length;
+    for (var i = 0; i < len; i++) {
+      final cu = s.codeUnitAt(i);
+      if (cu >= 0xD800 && cu <= 0xDBFF) {
+        if (i + 1 < len) {
+          final next = s.codeUnitAt(i + 1);
+          if (next >= 0xDC00 && next <= 0xDFFF) {
+            i++;
+            continue;
+          }
+        }
+        return false;
+      }
+      if (cu >= 0xDC00 && cu <= 0xDFFF) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static String _toWellFormedUtf16(String s) {
+    if (_isWellFormedUtf16(s)) return s;
+    final len = s.length;
+    final sb = StringBuffer();
+    for (var i = 0; i < len; i++) {
+      final cu = s.codeUnitAt(i);
+      if (cu >= 0xD800 && cu <= 0xDBFF) {
+        if (i + 1 < len) {
+          final next = s.codeUnitAt(i + 1);
+          if (next >= 0xDC00 && next <= 0xDFFF) {
+            sb.writeCharCode(cu);
+            sb.writeCharCode(next);
+            i++;
+            continue;
+          }
+        }
+        sb.writeCharCode(0xFFFD);
+      } else if (cu >= 0xDC00 && cu <= 0xDFFF) {
+        sb.writeCharCode(0xFFFD);
+      } else {
+        sb.writeCharCode(cu);
+      }
+    }
+    return sb.toString();
   }
 
   static bool _strictEq(Object? a, Object? b) {

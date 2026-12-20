@@ -194,21 +194,78 @@ public enum IosRuntimeDownloadPolicy {
     return nil
   }
 
+  private static let awsIpv6ImdsBytes: [UInt8] = [
+    0xfd, 0x00, 0x0e, 0xc2,
+    0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x02, 0x54,
+  ]
+
   private static func extractEmbeddedIpv4FromIpv6(_ raw: [UInt8]) -> [UInt8]? {
     guard raw.count == 16 else { return nil }
-    for i in 0..<10 {
-      if raw[i] != 0 { return nil }
+    let first8Zero = raw[0..<8].allSatisfy { $0 == 0 }
+    if first8Zero {
+      // RFC 2765 SIIT IPv4-translated IPv6 (::ffff:0:a.b.c.d)
+      if raw[8] == 0xff && raw[9] == 0xff && raw[10] == 0x00 && raw[11] == 0x00 {
+        return Array(raw[12..<16])
+      }
+      if raw[8] == 0x00 && raw[9] == 0x00 {
+        // IPv4-mapped IPv6 (::ffff:a.b.c.d)
+        if raw[10] == 0xff && raw[11] == 0xff {
+          return Array(raw[12..<16])
+        }
+        // IPv4-compatible IPv6 (::a.b.c.d), excluding :: and ::1
+        if raw[10] == 0x00 && raw[11] == 0x00
+            && (raw[12] != 0 || raw[13] != 0 || raw[14] != 0 || raw[15] > 1) {
+          return Array(raw[12..<16])
+        }
+      }
     }
-    // IPv4-mapped IPv6 (::ffff:a.b.c.d)
-    if raw[10] == 0xff && raw[11] == 0xff {
+    // NAT64 Well-Known Prefix (64:ff9b::/96, RFC 6052)
+    if raw[0] == 0x00 && raw[1] == 0x64 && raw[2] == 0xff && raw[3] == 0x9b
+        && raw[4..<12].allSatisfy({ $0 == 0 }) {
       return Array(raw[12..<16])
     }
-    // IPv4-compatible IPv6 (::a.b.c.d), excluding :: and ::1
-    if raw[10] == 0 && raw[11] == 0
-        && (raw[12] != 0 || raw[13] != 0 || raw[14] != 0 || raw[15] > 1) {
+    // NAT64 Local-Use Prefix (64:ff9b:1::/96, RFC 8215)
+    if raw[0] == 0x00 && raw[1] == 0x64 && raw[2] == 0xff && raw[3] == 0x9b
+        && raw[4] == 0x00 && raw[5] == 0x01 && raw[6..<12].allSatisfy({ $0 == 0 }) {
       return Array(raw[12..<16])
+    }
+    // 6to4 (2002::/16, RFC 3056): embedded IPv4 occupies bytes 2..<6
+    if raw[0] == 0x20 && raw[1] == 0x02 {
+      return Array(raw[2..<6])
+    }
+    // Teredo (2001:0000::/32, RFC 4380): client IPv4 is bitwise-inverted in the last 4 bytes
+    if raw[0] == 0x20 && raw[1] == 0x01 && raw[2] == 0x00 && raw[3] == 0x00 {
+      return [
+        raw[12] ^ 0xff,
+        raw[13] ^ 0xff,
+        raw[14] ^ 0xff,
+        raw[15] ^ 0xff,
+      ]
     }
     return nil
+  }
+
+  private static func isLinkLocalOrMetadataOrReservedIpv4(_ v4: [UInt8]) -> Bool {
+    guard v4.count == 4 else { return false }
+    // Link-local / AWS / GCP / Azure IPv4 IMDS: 169.254.0.0/16
+    if v4[0] == 169 && v4[1] == 254 { return true }
+    // Alibaba Cloud IMDS: 100.100.100.200
+    if v4[0] == 100 && v4[1] == 100 && v4[2] == 100 && v4[3] == 200 { return true }
+    // RFC 6890 IETF Protocol Assignments (192.0.0.0/24) & RFC 5737 TEST-NET-1 (192.0.2.0/24)
+    if v4[0] == 192 && v4[1] == 0 && (v4[2] == 0 || v4[2] == 2) { return true }
+    // RFC 7526 6to4 Relay Anycast (192.88.99.0/24)
+    if v4[0] == 192 && v4[1] == 88 && v4[2] == 99 { return true }
+    // RFC 2544 Benchmarking (198.18.0.0/15)
+    if v4[0] == 198 && (v4[1] == 18 || v4[1] == 19) { return true }
+    // RFC 5737 TEST-NET-2 (198.51.100.0/24)
+    if v4[0] == 198 && v4[1] == 51 && v4[2] == 100 { return true }
+    // RFC 5737 TEST-NET-3 (203.0.113.0/24)
+    if v4[0] == 203 && v4[1] == 0 && v4[2] == 113 { return true }
+    // Multicast (224.0.0.0/4) & Reserved / Broadcast (240.0.0.0/4)
+    if v4[0] >= 224 { return true }
+    return false
   }
 
   private static func isPrivateIpv4(_ v4: [UInt8]) -> Bool {
@@ -277,14 +334,44 @@ public enum IosRuntimeDownloadPolicy {
     }
     guard let ip = parseIpLiteral(host) else { return false }
     if !ip.isIpv6 {
-      return ip.bytes[0] == 169 && ip.bytes[1] == 254
+      return isLinkLocalOrMetadataOrReservedIpv4(ip.bytes)
+    }
+    // AWS IPv6 IMDS: fd00:ec2::254
+    if ip.bytes == awsIpv6ImdsBytes {
+      return true
     }
     // IPv6 link-local: fe80::/10
     if ip.bytes[0] == 0xfe && (ip.bytes[1] & 0xc0) == 0x80 {
       return true
     }
+    // IPv6 site-local (deprecated, RFC 3879): fec0::/10
+    if ip.bytes[0] == 0xfe && (ip.bytes[1] & 0xc0) == 0xc0 {
+      return true
+    }
+    // IPv6 multicast: ff00::/8
+    if ip.bytes[0] == 0xff {
+      return true
+    }
+    // IPv6 Discard-Only (100::/64, RFC 6666)
+    if ip.bytes[0] == 0x01 && ip.bytes[1] == 0x00 && ip.bytes[2..<8].allSatisfy({ $0 == 0 }) {
+      return true
+    }
+    // IPv6 Documentation (2001:db8::/32, RFC 3849)
+    if ip.bytes[0] == 0x20 && ip.bytes[1] == 0x01 && ip.bytes[2] == 0x0d && ip.bytes[3] == 0xb8 {
+      return true
+    }
+    // IPv6 Benchmarking (2001:2::/48, RFC 5180)
+    if ip.bytes[0] == 0x20 && ip.bytes[1] == 0x01 && ip.bytes[2] == 0x00 && ip.bytes[3] == 0x02
+        && ip.bytes[4] == 0x00 && ip.bytes[5] == 0x00 {
+      return true
+    }
+    // IPv6 ORCHID / ORCHIDv2 (2001:10::/28, 2001:20::/28)
+    if ip.bytes[0] == 0x20 && ip.bytes[1] == 0x01 && ip.bytes[2] == 0x00
+        && ((ip.bytes[3] & 0xf0) == 0x10 || (ip.bytes[3] & 0xf0) == 0x20) {
+      return true
+    }
     if let v4 = extractEmbeddedIpv4FromIpv6(ip.bytes) {
-      return v4[0] == 169 && v4[1] == 254
+      return isLinkLocalOrMetadataOrReservedIpv4(v4)
     }
     return false
   }

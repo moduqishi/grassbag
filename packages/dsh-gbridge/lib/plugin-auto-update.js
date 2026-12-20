@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { lookup as dnsLookup } from 'node:dns/promises';
 import {
   existsSync,
   mkdirSync,
@@ -52,6 +53,7 @@ function isBlockedIpv4Octets(a, b, c, d) {
   if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / cloud metadata)
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (private)
   if (a === 192 && b === 168) return true; // 192.168.0.0/16 (private)
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 (benchmarking / RFC 2544)
   if (a >= 224) return true; // multicast / reserved / broadcast
   return false;
 }
@@ -91,7 +93,7 @@ function parseIpv6Hextets(rawAddr) {
   return hextets;
 }
 
-function isBlockedIpOrLocalHost(hostname) {
+export function isBlockedIpOrLocalHost(hostname) {
   const normalized = String(hostname || '').trim().toLowerCase().replace(/\.+$/, '');
   if (!normalized) return true;
   if (normalized === 'localhost' || normalized.endsWith('.localhost')) return true;
@@ -119,9 +121,15 @@ function isBlockedIpOrLocalHost(hostname) {
     if ((g0 & 0xffc0) === 0xfe80) return true; // fe80::/10 (link-local)
     if ((g0 & 0xfe00) === 0xfc00) return true; // fc00::/7 (ULA / private)
     if ((g0 & 0xff00) === 0xff00) return true; // ff00::/8 (multicast)
-    // IPv4-mapped IPv6 (::ffff:0:0/96) or IPv4-compatible IPv6 (::/96)
+    // IPv6 NAT64 (64:ff9b::/96, 64:ff9b:1::/48), 6to4 (2002::/16), Teredo (2001:0000::/32)
+    if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return true; // 64:ff9b::/96 (NAT64 well-known)
+    if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0x0001) return true; // 64:ff9b:1::/48 (NAT64 local-use)
+    if (g0 === 0x2002) return true; // 2002::/16 (6to4)
+    if (g0 === 0x2001 && g1 === 0x0000) return true; // 2001:0000::/32 (Teredo)
+    // IPv4-mapped IPv6 (::ffff:0:0/96), IPv4-translated (::ffff:0:0:0/96), or IPv4-compatible IPv6 (::/96)
     const isIpv4Mapped = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff;
-    if (isIpv4Mapped || allZeroPrefix6) {
+    const isIpv4Translated = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0;
+    if (isIpv4Mapped || isIpv4Translated || allZeroPrefix6) {
       const a = (g6 >> 8) & 0xff;
       const b = g6 & 0xff;
       const c = (g7 >> 8) & 0xff;
@@ -132,34 +140,103 @@ function isBlockedIpOrLocalHost(hostname) {
   return false;
 }
 
-export function validateRedirectTargetUrl(rawLocation, baseUrl) {
-  const raw = String(rawLocation || '').trim();
+function normalizeGithubRepo(expectedRepo) {
+  return String(expectedRepo || DEFAULT_GITHUB_REPO)
+    .trim()
+    .replace(/^\/+|\/+$/g, '')
+    .toLowerCase();
+}
+
+function isProxyUrl(rawUrl) {
+  try {
+    return new URL(String(rawUrl || '')).hostname.toLowerCase() === 'gh-proxy.com';
+  } catch {
+    return false;
+  }
+}
+
+function validateTrustedTargetUrl(rawUrl, baseUrl, expectedRepo = DEFAULT_GITHUB_REPO, { allowProxyHost = true, allowCustomHost = false, kind = 'redirect' } = {}) {
+  const raw = String(rawUrl || '').trim();
   if (!raw) {
-    return { ok: false, reason: 'missing redirect Location header' };
+    return { ok: false, reason: kind === 'redirect' ? 'missing redirect Location header' : 'empty request URL' };
   }
   let parsed;
   try {
-    parsed = new URL(raw, baseUrl);
+    parsed = baseUrl ? new URL(raw, baseUrl) : new URL(raw);
   } catch {
-    return { ok: false, reason: 'malformed redirect URL' };
+    return { ok: false, reason: `malformed ${kind} URL` };
   }
   if (parsed.protocol !== 'https:') {
-    return { ok: false, reason: `non-HTTPS redirect protocol (${parsed.protocol})` };
+    return { ok: false, reason: `non-HTTPS ${kind} protocol (${parsed.protocol})` };
   }
   if (parsed.username || parsed.password) {
-    return { ok: false, reason: 'redirect URL must not contain credentials' };
+    return { ok: false, reason: `${kind} URL must not contain credentials` };
   }
   if (parsed.port && parsed.port !== '443') {
-    return { ok: false, reason: `non-default port in redirect URL (${parsed.port})` };
+    return { ok: false, reason: `non-default port in ${kind} URL (${parsed.port})` };
   }
   const host = parsed.hostname.toLowerCase();
   if (isBlockedIpOrLocalHost(host)) {
-    return { ok: false, reason: `blocked loopback/private/link-local redirect host (${host})` };
+    return { ok: false, reason: `blocked loopback/private/link-local ${kind} host (${host})` };
   }
   if (!ALLOWED_REDIRECT_HOSTS.has(host)) {
-    return { ok: false, reason: `untrusted redirect host (${host})` };
+    if (allowCustomHost) {
+      return { ok: true, url: parsed.href };
+    }
+    return { ok: false, reason: `untrusted ${kind} host (${host})` };
+  }
+  const normalizedRepo = normalizeGithubRepo(expectedRepo);
+  if (host === 'gh-proxy.com') {
+    if (!allowProxyHost) {
+      return { ok: false, reason: `nested gh-proxy.com ${kind} URL is not allowed` };
+    }
+    const embeddedPath = parsed.pathname.startsWith('/') ? parsed.pathname.slice(1) : parsed.pathname;
+    if (!embeddedPath.startsWith('https://')) {
+      return { ok: false, reason: `gh-proxy.com ${kind} must embed an explicit https:// URL` };
+    }
+    const embeddedRaw = `${embeddedPath}${parsed.search}`;
+    const inner = validateTrustedTargetUrl(embeddedRaw, undefined, expectedRepo, {
+      allowProxyHost: false,
+      allowCustomHost: false,
+      kind: `gh-proxy embedded ${kind}`,
+    });
+    if (!inner.ok) {
+      return { ok: false, reason: `blocked gh-proxy.com target: ${inner.reason}` };
+    }
+    return { ok: true, url: parsed.href };
+  }
+  if (host === 'github.com') {
+    const expectedPrefix = `/${normalizedRepo}/releases/download/`;
+    const normalizedPath = parsed.pathname.toLowerCase();
+    if (
+      !normalizedPath.startsWith(expectedPrefix) ||
+      parsed.pathname.length <= expectedPrefix.length ||
+      /(?:^|\/)(?:%2e){2}(?:\/|$)|%2f|%5c/i.test(parsed.pathname)
+    ) {
+      return { ok: false, reason: `GitHub ${kind} path outside expected repository (${expectedRepo})` };
+    }
+  } else if (host === 'api.github.com') {
+    const expectedApiPrefix = `/repos/${normalizedRepo}/`;
+    const normalizedPath = parsed.pathname.toLowerCase();
+    if (
+      !normalizedPath.startsWith(expectedApiPrefix) ||
+      parsed.pathname.length <= expectedApiPrefix.length ||
+      /(?:^|\/)(?:%2e){2}(?:\/|$)|%2f|%5c/i.test(parsed.pathname)
+    ) {
+      return { ok: false, reason: `GitHub API ${kind} path outside expected repository (${expectedRepo})` };
+    }
+  } else if (!parsed.pathname || parsed.pathname === '/') {
+    return { ok: false, reason: `missing asset path for ${kind} host (${host})` };
   }
   return { ok: true, url: parsed.href };
+}
+
+export function validateRedirectTargetUrl(rawLocation, baseUrl, expectedRepo = DEFAULT_GITHUB_REPO) {
+  return validateTrustedTargetUrl(rawLocation, baseUrl, expectedRepo, {
+    allowProxyHost: true,
+    allowCustomHost: false,
+    kind: 'redirect',
+  });
 }
 
 export function validateReleaseAssetUrl(rawUrl, expectedRepo = DEFAULT_GITHUB_REPO) {
@@ -332,6 +409,7 @@ export function createPluginAutoUpdater({
   githubRepo = undefined,
   releaseApiUrls = undefined,
   fetchImpl = globalThis.fetch,
+  dnsLookupImpl = undefined,
   enableTimers = undefined,
   startupDelayMs = DEFAULT_STARTUP_DELAY_MS,
   checkIntervalMs = DEFAULT_CHECK_INTERVAL_MS,
@@ -353,6 +431,10 @@ export function createPluginAutoUpdater({
   const stateFilePath = join(dshHome, 'gbridge-auto-update.json');
   const cacheDirPath = join(dshHome, 'cache', 'gbridge-updates');
   const repo = (githubRepo || process.env.GRASSBAG_GITHUB_REPO || DEFAULT_GITHUB_REPO).trim();
+  const isDefaultFetch = fetchImpl === globalThis.fetch;
+  const effectiveDnsLookup = typeof dnsLookupImpl === 'function'
+    ? dnsLookupImpl
+    : (isDefaultFetch ? dnsLookup : null);
 
   const loadPersistedState = () => {
     const defaults = {
@@ -509,8 +591,16 @@ export function createPluginAutoUpdater({
     return null;
   };
 
-  const fetchWithTimeout = async (url, { timeoutMs = textTimeoutMs, headers = {}, maxBytes = textMaxBytes, requireNonEmpty = false, maxRedirects = DEFAULT_MAX_REDIRECTS } = {}) => {
+  const fetchWithTimeout = async (url, { timeoutMs = textTimeoutMs, headers = {}, maxBytes = textMaxBytes, requireNonEmpty = false, maxRedirects = DEFAULT_MAX_REDIRECTS, allowCustomHost = false } = {}) => {
     if (typeof fetchImpl !== 'function') throw new Error('fetch implementation unavailable');
+    const initialCheck = validateTrustedTargetUrl(url, undefined, repo, {
+      allowProxyHost: true,
+      allowCustomHost,
+      kind: 'initial request',
+    });
+    if (!initialCheck.ok) {
+      throw new Error(`blocked request URL ${url}: ${initialCheck.reason}`);
+    }
     const redirectLimit = Number.isInteger(maxRedirects) && maxRedirects >= 0 ? maxRedirects : DEFAULT_MAX_REDIRECTS;
     const controller = new AbortController();
     const timeoutErr = Object.assign(new Error(`request timed out after ${timeoutMs}ms: ${url}`), { name: 'AbortError' });
@@ -525,12 +615,40 @@ export function createPluginAutoUpdater({
       rejectAbort(err);
       if (activeReader) { const r = activeReader; activeReader = null; cancelStream(r, err); }
     };
+    const assertDnsSafe = async (targetUrl) => {
+      if (!effectiveDnsLookup) return;
+      const hostname = new URL(targetUrl).hostname.toLowerCase();
+      if (isBlockedIpOrLocalHost(hostname)) {
+        throw new Error(`blocked loopback/private/link-local host (${hostname})`);
+      }
+      let records;
+      try {
+        records = await race(effectiveDnsLookup(hostname, { all: true, verbatim: true }));
+      } catch (err) {
+        if (timedOut || controller.signal.aborted) throw err;
+        throw new Error(`DNS lookup failed for ${hostname}: ${err?.message || err}`);
+      }
+      const list = Array.isArray(records) ? records : (records ? [records] : []);
+      if (list.length === 0) {
+        throw new Error(`DNS lookup returned no addresses for ${hostname}`);
+      }
+      for (const rec of list) {
+        const addr = typeof rec === 'string' ? rec : rec?.address;
+        if (!addr || isBlockedIpOrLocalHost(addr)) {
+          throw new Error(`DNS resolution for ${hostname} returned blocked IP (${addr || 'empty'})`);
+        }
+      }
+    };
     const timer = setTimeout(() => { timedOut = true; abortNow(timeoutErr); }, timeoutMs);
     timer.unref?.();
     try {
-      let currentUrl = String(url);
+      let currentUrl = initialCheck.url;
       let resp = null;
       for (let redirectCount = 0; ; redirectCount += 1) {
+        if (timedOut || controller.signal.aborted) {
+          throw timedOut ? timeoutErr : (controller.signal.reason || new Error('aborted'));
+        }
+        await assertDnsSafe(currentUrl);
         if (timedOut || controller.signal.aborted) {
           throw timedOut ? timeoutErr : (controller.signal.reason || new Error('aborted'));
         }
@@ -550,7 +668,7 @@ export function createPluginAutoUpdater({
             throw new Error(`too many redirects (max ${redirectLimit}) from ${url}`);
           }
           const location = getHeaderValue(resp?.headers, 'location');
-          const check = validateRedirectTargetUrl(location, currentUrl);
+          const check = validateRedirectTargetUrl(location, currentUrl, repo);
           if (!check.ok) {
             throw new Error(`blocked redirect from ${currentUrl}: ${check.reason}`);
           }
@@ -627,22 +745,31 @@ export function createPluginAutoUpdater({
     }
   };
 
-  const fetchFirstOk = async (urls, opts, fallbackMsg) => {
+  const fetchFirstOkWithSource = async (urls, opts, fallbackMsg) => {
     let lastErr = null;
     for (const u of urls) {
-      try { return await fetchWithTimeout(u, opts); } catch (err) { lastErr = err; }
+      try {
+        const buf = await fetchWithTimeout(u, opts);
+        return { buf, url: u };
+      } catch (err) {
+        lastErr = err;
+      }
     }
     throw lastErr || new Error(fallbackMsg);
   };
 
-  const fetchFirstOkText = async (urls, { timeoutMs = textTimeoutMs, accept = 'text/plain, */*', maxBytes = textMaxBytes } = {}) =>
-    (await fetchFirstOk(urls, { timeoutMs, headers: { accept }, maxBytes }, 'all download endpoints failed')).toString('utf8');
+  const fetchFirstOkTextWithSource = async (urls, { timeoutMs = textTimeoutMs, accept = 'text/plain, */*', maxBytes = textMaxBytes, allowCustomHost = false } = {}) => {
+    const res = await fetchFirstOkWithSource(urls, { timeoutMs, headers: { accept }, maxBytes, allowCustomHost }, 'all download endpoints failed');
+    return { text: res.buf.toString('utf8'), url: res.url };
+  };
 
-  const fetchFirstOkJson = async (urls, { timeoutMs = jsonTimeoutMs, maxBytes = textMaxBytes } = {}) =>
-    JSON.parse((await fetchFirstOk(urls, { timeoutMs, headers: { accept: 'application/vnd.github+json, application/json' }, maxBytes }, 'failed to fetch release metadata')).toString('utf8'));
+  const fetchFirstOkJsonWithSource = async (urls, { timeoutMs = jsonTimeoutMs, maxBytes = textMaxBytes, allowCustomHost = false } = {}) => {
+    const res = await fetchFirstOkWithSource(urls, { timeoutMs, headers: { accept: 'application/vnd.github+json, application/json' }, maxBytes, allowCustomHost }, 'failed to fetch release metadata');
+    return { data: JSON.parse(res.buf.toString('utf8')), url: res.url };
+  };
 
-  const fetchFirstOkBytes = (urls, { timeoutMs = dlTimeoutMs, maxBytes = tarballMaxBytes } = {}) =>
-    fetchFirstOk(urls, { timeoutMs, headers: { accept: 'application/octet-stream, */*' }, maxBytes, requireNonEmpty: true }, 'failed to download plugin tarball');
+  const fetchFirstOkBytes = async (urls, { timeoutMs = dlTimeoutMs, maxBytes = tarballMaxBytes } = {}) =>
+    (await fetchFirstOkWithSource(urls, { timeoutMs, headers: { accept: 'application/octet-stream, */*' }, maxBytes, requireNonEmpty: true }, 'failed to download plugin tarball')).buf;
 
   const sortByMtimeDesc = (paths) => paths
     .map((full) => { let m = 0; try { m = statSync(full).mtimeMs; } catch (e) { ignoreCleanupError(e); } return { full, m }; })
@@ -661,10 +788,13 @@ export function createPluginAutoUpdater({
   };
 
   const checkBridgeRelease = async () => {
-    const apiUrls = Array.isArray(releaseApiUrls) && releaseApiUrls.length > 0
+    const hasCustomReleaseApiUrls = Array.isArray(releaseApiUrls) && releaseApiUrls.length > 0;
+    const apiUrls = hasCustomReleaseApiUrls
       ? releaseApiUrls
-      : buildMirrorCandidates(`https://api.github.com/repos/${repo}/releases/latest`, { directFirst: false });
-    const release = await fetchFirstOkJson(apiUrls);
+      : buildMirrorCandidates(`https://api.github.com/repos/${repo}/releases/latest`, { directFirst: true });
+    const releaseRes = await fetchFirstOkJsonWithSource(apiUrls, { allowCustomHost: hasCustomReleaseApiUrls });
+    const release = releaseRes.data;
+    const releaseFromProxy = isProxyUrl(releaseRes.url);
     const releaseTag = String(release?.tag_name || '').trim();
     const assets = Array.isArray(release?.assets) ? release.assets : [];
     const tgzAsset = assets.find((a) => String(a?.name || '').trim() === 'dsh-gbridge.tgz');
@@ -676,6 +806,7 @@ export function createPluginAutoUpdater({
         releaseTag: releaseTag || null,
         sha256: null,
         downloadUrl: null,
+        digestDirectAnchored: false,
         updateAvailable: false,
       };
     }
@@ -689,10 +820,12 @@ export function createPluginAutoUpdater({
     }
     const sumsDownloadUrl = assertTrustedReleaseAssetUrl(sumsAsset.browser_download_url, 'SHA256SUMS.txt');
     // Always query direct GitHub FIRST for SHA256SUMS.txt so mirrors cannot spoof expected digests.
-    const sumsText = await fetchFirstOkText(
+    const sumsRes = await fetchFirstOkTextWithSource(
       buildMirrorCandidates(sumsDownloadUrl, { directFirst: true }),
       { timeoutMs: jsonTimeoutMs },
     );
+    const sumsText = sumsRes.text;
+    const sumsFromProxy = isProxyUrl(sumsRes.url);
     const expectedSha256 = parseSha256SumsForAsset(sumsText, 'dsh-gbridge.tgz');
     if (!expectedSha256 || !HEX64_RE.test(expectedSha256)) {
       throw new GbridgeError(
@@ -709,6 +842,9 @@ export function createPluginAutoUpdater({
         `Release metadata sha256 (${meta.sha256}) disagrees with SHA256SUMS.txt (${expectedSha256})`,
       );
     }
+    // Digest is direct-anchored if SHA256SUMS.txt was fetched directly from GitHub,
+    // or if direct release metadata explicitly anchored the same SHA-256 digest.
+    const digestDirectAnchored = !sumsFromProxy || (!releaseFromProxy && Boolean(meta.sha256) && meta.sha256 === expectedSha256);
 
     const remoteVersion = meta.version || null;
     let updateAvailable = false;
@@ -729,6 +865,7 @@ export function createPluginAutoUpdater({
       releaseTag: releaseTag || null,
       sha256: expectedSha256,
       downloadUrl: tgzDownloadUrl,
+      digestDirectAnchored,
       updateAvailable,
     };
   };
@@ -753,9 +890,12 @@ export function createPluginAutoUpdater({
       }
     }
 
-    const buf = await fetchFirstOkBytes(
-      buildMirrorCandidates(trustedDownloadUrl, { directFirst: false }),
-    );
+    // Never allow .tgz to fall back to the third-party proxy unless the expected SHA-256
+    // was anchored by a direct (non-proxy) GitHub fetch; prevents single-point proxy forgery.
+    const tarballUrls = bridgeUpdate.digestDirectAnchored === true
+      ? buildMirrorCandidates(trustedDownloadUrl, { directFirst: false })
+      : [trustedDownloadUrl];
+    const buf = await fetchFirstOkBytes(tarballUrls);
     if (buf.length < 3 || buf[0] !== 0x1f || buf[1] !== 0x8b) {
       throw new GbridgeError(502, 'gbridge/invalid_tarball', 'downloaded dsh-gbridge.tgz is not a valid gzip archive');
     }

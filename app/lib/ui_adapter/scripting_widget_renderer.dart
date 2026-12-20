@@ -5265,6 +5265,32 @@ class _ScNodeWidget extends StatelessWidget {
         node.children.any((c) => c is ScriptingVNode);
 
     if (hasCustomJsx) {
+      final shellTheme = resolveMiniAppShellTheme(context, tier: tier);
+      final effectiveTier = resolveMiniAppFloatingGlassTier(
+        shellTheme,
+        tier: tier,
+      );
+      final isSolidIsland = effectiveTier == GrassBagGlassTier.solid;
+      final islandGlassTheme = shellTheme.isDark
+          ? shellTheme
+          : MiniAppThemeResolver.resolve(
+              config: MiniAppThemeConfig(
+                preset: shellTheme.preset,
+                surfaceStyle: shellTheme.requestedSurfaceStyle,
+                colorScheme: MiniAppColorSchemePreference.dark,
+                radiusScale: shellTheme.radiusScale,
+                typographyScale: shellTheme.typographyScale,
+                density: shellTheme.density,
+                fontFamily: shellTheme.fontFamily,
+              ),
+              hostBrightness: Brightness.dark,
+              hostGlassTier: effectiveTier,
+              highContrast: shellTheme.highContrast,
+              reduceTransparency:
+                  shellTheme.reduceTransparency || isSolidIsland,
+              solidTier: isSolidIsland,
+              reduceMotion: shellTheme.reduceMotion,
+            );
       final lockScreenChildren = <Widget>[
         if (contentNode != null) _renderChild(contentNode, fg: fg),
         for (final c in node.children)
@@ -5281,13 +5307,17 @@ class _ScNodeWidget extends StatelessWidget {
               expCenter != null ||
               expTrailing != null ||
               expBottom != null)
-            Container(
+            ScriptingIos27GlassSurface(
+              key: const ValueKey('scripting-live-activity-island'),
+              theme: islandGlassTheme,
+              tier: effectiveTier,
+              borderRadius: BorderRadius.circular(24),
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-              decoration: BoxDecoration(
-                color: t.isDark ? t.bgSolid : t.text,
-                borderRadius: BorderRadius.circular(24),
-                border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
-              ),
+              clearGlass: true,
+              elevatedShadow: false,
+              tintColor: isSolidIsland
+                  ? null
+                  : Color(t.isDark ? 0xA814161B : 0xB8181A20),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -6293,22 +6323,33 @@ class _ScNodeWidget extends StatelessWidget {
     final shadowRaw = props['shadow'];
     List<BoxShadow>? shadows;
     if (shadowRaw is Map) {
-      shadows = [
-        BoxShadow(
-          color: GrassBagUiAdapter.resolveColor(shadowRaw['color'], t) ??
-              Colors.black.withValues(alpha: 0.16),
-          blurRadius: _asDouble(shadowRaw['radius']) ?? 10.0,
-          offset: Offset(_asDouble(shadowRaw['x']) ?? 0, _asDouble(shadowRaw['y']) ?? 4),
-        ),
-      ];
+      final explicitCol = GrassBagUiAdapter.resolveColor(shadowRaw['color'], t);
+      final shadowCol = explicitCol ?? _resolveDefaultShadowColor(context, t);
+      if (shadowCol != null) {
+        shadows = [
+          BoxShadow(
+            color: shadowCol,
+            blurRadius: _asDouble(shadowRaw['radius']) ?? 10.0,
+            offset: Offset(_asDouble(shadowRaw['x']) ?? 0, _asDouble(shadowRaw['y']) ?? 4),
+          ),
+        ];
+      }
     } else if (shadowRaw == true) {
-      shadows = [
-        BoxShadow(
-          color: Colors.black.withValues(alpha: 0.14),
-          blurRadius: 12,
-          offset: const Offset(0, 4),
-        ),
-      ];
+      final shadowCol = _resolveDefaultShadowColor(
+        context,
+        t,
+        lightAlpha: 0.06,
+        darkAlpha: 0.09,
+      );
+      if (shadowCol != null) {
+        shadows = [
+          BoxShadow(
+            color: shadowCol,
+            blurRadius: 12,
+            offset: const Offset(0, 4),
+          ),
+        ];
+      }
     }
 
     final bool deferBoxToImplicitAnim = useImplicitAnim &&
@@ -6796,14 +6837,21 @@ class _ScNodeWidget extends StatelessWidget {
     final toastCfg = props['toast'];
     if (toastCfg is Map && _unwrapBoolProp(toastCfg['isPresented'])) {
       final shellTheme = resolveMiniAppShellTheme(context, tier: tier);
+      final effectiveToastTier = resolveMiniAppFloatingGlassTier(
+        shellTheme,
+        tier: tier,
+      );
+      final isSolidToast = effectiveToastTier == GrassBagGlassTier.solid;
       final pos = (toastCfg['position']?.toString() ?? 'bottom').toLowerCase();
-      final bgCol = GrassBagUiAdapter.resolveColor(toastCfg['backgroundColor'], t) ??
-          (shellTheme.isDark
-              ? shellTheme.colors.surfaceSolid.withValues(alpha: 0.94)
-              : shellTheme.colors.text.withValues(alpha: 0.90));
+      final customBg = GrassBagUiAdapter.resolveColor(toastCfg['backgroundColor'], t);
       final txtCol = GrassBagUiAdapter.resolveColor(toastCfg['textColor'], t) ??
-          MiniAppThemeColorUtils.accessibleOnColor(bgCol);
-      final rad = _asDouble(toastCfg['cornerRadius']) ?? 14.0;
+          (customBg != null
+              ? MiniAppThemeColorUtils.accessibleOnColor(customBg)
+              : shellTheme.colors.text);
+      final toastRadius = _asDouble(toastCfg['cornerRadius']);
+      final toastTint = customBg?.withValues(
+        alpha: isSolidToast ? 1.0 : 0.68,
+      );
       final toastContent = toastCfg['content'] is ScriptingVNode
           ? _renderChild(toastCfg['content'], fg: txtCol)
           : Text(
@@ -6812,19 +6860,16 @@ class _ScNodeWidget extends StatelessWidget {
             );
       final toastPill = GestureDetector(
         onTap: () => _dismissPresentedFlag(toastCfg['isPresented'], toastCfg['onChanged']),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
-          decoration: BoxDecoration(
-            color: bgCol,
-            borderRadius: BorderRadius.circular(rad),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: 0.22),
-                blurRadius: 16,
-                offset: const Offset(0, 6),
-              ),
-            ],
-          ),
+        child: ScriptingIos27GlassSurface(
+          key: const ValueKey('scripting-toast-pill'),
+          theme: shellTheme,
+          tier: effectiveToastTier,
+          isPill: toastRadius == null,
+          borderRadius: BorderRadius.circular(toastRadius ?? 999.0),
+          clearGlass: false,
+          elevatedShadow: false,
+          tintColor: toastTint,
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
           child: toastContent,
         ),
       );
@@ -7245,12 +7290,18 @@ class _ScNodeWidget extends StatelessWidget {
           }
         case 'shadow':
           final r = val is Map ? (_asDouble(val['radius']) ?? 10.0) : (_asDouble(val) ?? 8.0);
-          w = DecoratedBox(
-            decoration: BoxDecoration(
-              boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.16), blurRadius: r, offset: const Offset(0, 4))],
-            ),
-            child: w,
-          );
+          final explicitCol = val is Map ? GrassBagUiAdapter.resolveColor(val['color'], t) : null;
+          final shadowCol = explicitCol ?? _resolveDefaultShadowColor(context, t);
+          if (shadowCol != null) {
+            final dx = val is Map ? (_asDouble(val['x']) ?? 0.0) : 0.0;
+            final dy = val is Map ? (_asDouble(val['y']) ?? 4.0) : 4.0;
+            w = DecoratedBox(
+              decoration: BoxDecoration(
+                boxShadow: [BoxShadow(color: shadowCol, blurRadius: r, offset: Offset(dx, dy))],
+              ),
+              child: w,
+            );
+          }
         case 'border':
           final col = val is Map
               ? (GrassBagUiAdapter.resolveColor(val['color'] ?? val['style'], t) ?? t.sep)
@@ -7848,13 +7899,19 @@ class _ScNodeWidget extends StatelessWidget {
   }
 
   Widget _buildControlGroup(BuildContext context, GrassBagTokens t, Color? fg) {
-    return Container(
+    final shellTheme = resolveMiniAppShellTheme(context, tier: tier);
+    final effectiveTier = resolveMiniAppFloatingGlassTier(
+      shellTheme,
+      tier: tier,
+    );
+    return ScriptingIos27GlassSurface(
+      key: const ValueKey('scripting-control-group'),
+      theme: shellTheme,
+      tier: effectiveTier,
+      borderRadius: BorderRadius.circular(14),
       padding: const EdgeInsets.all(4),
-      decoration: BoxDecoration(
-        color: t.card,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: t.sep),
-      ),
+      clearGlass: false,
+      elevatedShadow: false,
       child: _buildHStack(context, t, fg: fg),
     );
   }
@@ -8091,43 +8148,64 @@ class _ScNodeWidget extends StatelessWidget {
     final overlays = node.children.whereType<ScriptingVNode>().toList();
     return LayoutBuilder(
       builder: (ctx, box) {
+        final shellTheme = resolveMiniAppShellTheme(ctx, tier: tier);
+        final effectiveTier = resolveMiniAppFloatingGlassTier(
+          shellTheme,
+          tier: tier,
+        );
         final fullBleed = explicitH == null && box.hasBoundedHeight && box.maxHeight > 260;
         final topSafe = fullBleed ? MediaQuery.paddingOf(ctx).top : 0.0;
+        final mapBaseColor = t.isDark
+            ? const Color(0xFF16181C)
+            : const Color(0xFFF2F3F6);
         return Container(
+          key: const ValueKey('scripting-legacy-map-view'),
           height: fullBleed ? box.maxHeight : (explicitH ?? 200.0),
           decoration: BoxDecoration(
             borderRadius: fullBleed ? BorderRadius.zero : BorderRadius.circular(18),
-            gradient: LinearGradient(
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-              colors: [
-                Color.lerp(t.bgTop, t.primary, t.isDark ? 0.14 : 0.12)!,
-                Color.lerp(t.bgBottom, t.primary, t.isDark ? 0.22 : 0.20)!,
-              ],
-            ),
-            border: fullBleed ? null : Border.all(color: t.sep),
+            color: mapBaseColor,
+            border: !fullBleed && shellTheme.highContrast
+                ? Border.all(
+                    color: shellTheme.colors.borderStrong,
+                    width: shellTheme.surface.borderWidth,
+                  )
+                : null,
           ),
           clipBehavior: Clip.antiAlias,
           child: Stack(
             children: [
               Positioned.fill(
-                child: CustomPaint(painter: _ScMapGridPainter(color: t.primary.withValues(alpha: 0.14))),
+                child: CustomPaint(
+                  painter: _ScMapGridPainter(
+                    color: t.text.withValues(alpha: t.isDark ? 0.08 : 0.06),
+                  ),
+                ),
               ),
               Positioned(
                 top: topSafe + 10,
                 left: 12,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-                  decoration: BoxDecoration(
-                    color: t.card.withValues(alpha: 0.85),
-                    borderRadius: BorderRadius.circular(10),
-                  ),
+                child: ScriptingIos27GlassSurface(
+                  key: const ValueKey('scripting-legacy-map-badge'),
+                  theme: shellTheme,
+                  tier: effectiveTier,
+                  isPill: true,
+                  borderRadius: BorderRadius.circular(999),
+                  clearGlass: true,
+                  elevatedShadow: false,
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Icon(CupertinoIcons.map_pin_ellipse, size: 13, color: t.primary),
                       const SizedBox(width: 5),
-                      Text('MapKit 视图 (${overlays.length} 标注)', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: t.text)),
+                      Text(
+                        'MapKit 视图 (${overlays.length} 标注)',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: shellTheme.colors.text,
+                        ),
+                      ),
                     ],
                   ),
                 ),
@@ -8272,6 +8350,22 @@ class _ScNodeWidget extends StatelessWidget {
       }
     }
     return out;
+  }
+
+  Color? _resolveDefaultShadowColor(
+    BuildContext context,
+    GrassBagTokens t, {
+    double lightAlpha = 0.07,
+    double darkAlpha = 0.10,
+  }) {
+    final shellTheme = resolveMiniAppShellTheme(context, tier: tier);
+    if (shellTheme.highContrast) return null;
+    final reduced = shellTheme.reduceTransparency ||
+        shellTheme.glassTier == GrassBagGlassTier.solid;
+    final alpha = t.isDark
+        ? (reduced ? darkAlpha * 0.7 : darkAlpha)
+        : (reduced ? lightAlpha * 0.6 : lightAlpha);
+    return Colors.black.withValues(alpha: alpha);
   }
 
   double? _resolveCornerRadius() {

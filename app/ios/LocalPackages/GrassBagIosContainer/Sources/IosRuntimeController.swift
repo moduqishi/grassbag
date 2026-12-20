@@ -1463,6 +1463,14 @@ public final class IosRuntimeController {
     var forceFreshAttempt = false
 
     for attempt in 0..<2 {
+      if case let .failure(err) = IosRuntimeDownloadPolicy.validateDownloadTarget(
+        url: url,
+        initialURL: url,
+        isRedirect: false
+      ) {
+        throw err
+      }
+
       let existingOffset: Int64
       if !forceFreshAttempt,
          fm.fileExists(atPath: partFile.path),
@@ -1574,6 +1582,15 @@ public final class IosRuntimeController {
               host: host,
               reason: "拒绝不安全的重定向目标（禁止协议降级、凭据注入、云元数据或公网跳私网）"
             )
+            completionHandler(nil)
+            return
+          }
+          if case let .failure(err) = IosRuntimeDownloadPolicy.validateDownloadTarget(
+            url: nextURL,
+            initialURL: initialURL,
+            isRedirect: true
+          ) {
+            failed = err
             completionHandler(nil)
             return
           }
@@ -1717,15 +1734,49 @@ public final class IosRuntimeController {
           }
         }
 
+        func urlSession(
+          _ session: URLSession,
+          task: URLSessionTask,
+          didFinishCollecting metrics: URLSessionTaskMetrics
+        ) {
+          for tx in metrics.transactionMetrics {
+            if tx.resourceFetchType == .localCache {
+              continue
+            }
+            guard let remoteAddr = tx.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !remoteAddr.isEmpty else {
+              continue
+            }
+            let txURL = tx.request.url ?? task.currentRequest?.url ?? initialURL
+            if case let .failure(err) = IosRuntimeDownloadPolicy.validateRemoteAddress(
+              remoteAddr,
+              for: txURL,
+              initialURL: initialURL,
+              isProxyConnection: tx.isProxyConnection
+            ) {
+              try? handle?.close()
+              handle = nil
+              if let wf = activeWriteFile {
+                try? FileManager.default.removeItem(at: wf)
+              }
+              try? FileManager.default.removeItem(at: partFile)
+              try? FileManager.default.removeItem(at: restartFile)
+              failed = err
+              task.cancel()
+              return
+            }
+          }
+        }
+
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
           try? handle?.close()
           handle = nil
-          if received416 {
-            onFinish(nil, true, false)
-            return
-          }
           if let f = failed {
             onFinish(f, false, wroteToRestart)
+            return
+          }
+          if received416 {
+            onFinish(nil, true, false)
             return
           }
           if let err = error {

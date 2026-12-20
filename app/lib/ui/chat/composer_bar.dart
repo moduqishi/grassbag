@@ -3545,8 +3545,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
         (host.needsAuth || snap.connectionPhase == ConnectionPhase.needsAuth);
     final isHostConnected = snap.isDshConnected &&
         snap.connectionPhase == ConnectionPhase.connected;
-    final hasCachedModelWhileReconnecting =
-        snap.connectionPhase == ConnectionPhase.reconnecting && snap.hasAvailableModels;
+    final hasCachedModelWhileReconnecting = !isHostNeedsAuth &&
+        (snap.hasAvailableModels || snap.activeModelId.isNotEmpty);
 
     if (isHostNeedsAuth) {
       return GrassBagLongPressMenuSpec(
@@ -6032,8 +6032,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
         state.connectionPhase == ConnectionPhase.bootstrapping;
     final isHostConnected = state.isDshConnected &&
         state.connectionPhase == ConnectionPhase.connected;
-    final hasCachedModelWhileReconnecting =
-        state.connectionPhase == ConnectionPhase.reconnecting && state.hasAvailableModels;
+    final hasCachedModelWhileReconnecting = !isHostNeedsAuth &&
+        (state.hasAvailableModels || state.activeModelId.isNotEmpty);
     final isHydratingModels =
         isHostConnected && state.hydratingDomains && !state.hasAvailableModels;
     final needsModelConfig = isHostConnected &&

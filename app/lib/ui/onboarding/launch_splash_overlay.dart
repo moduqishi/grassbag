@@ -717,6 +717,7 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
   Timer? _skipUnlockTimer;
   Timer? _maxHoldTimer;
   Timer? _dismissTimer;
+  Timer? _deferredExitWatchdogTimer;
 
   static bool _hasWarmSnapshot(GrassBagAppState s) =>
       s.sessions.isNotEmpty || s.modelGroups.isNotEmpty;
@@ -796,7 +797,7 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
       curve: Curves.easeOutCubic,
     );
 
-    if (widget.skipLaunchAnimation) {
+    if (widget.skipLaunchAnimation || ref.read(appProvider.notifier).launchSplashCompleted) {
       _shellMounted = true;
       _shellPrewarmedFrame = true;
       _stage = isReturning ? _GateStage.ready : _GateStage.onboarding;
@@ -890,6 +891,7 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
     _skipUnlockTimer?.cancel();
     _maxHoldTimer?.cancel();
     _dismissTimer?.cancel();
+    _deferredExitWatchdogTimer?.cancel();
     _exitCurve.dispose();
     _exitCtrl.dispose();
     super.dispose();
@@ -955,6 +957,8 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
 
   void _startExitAnimation(_GateStage targetStage) {
     if (!mounted || _stage != _GateStage.splash || _exitingSplash) return;
+    _deferredExitWatchdogTimer?.cancel();
+    _deferredExitWatchdogTimer = null;
     _pendingExitStage = targetStage;
     setState(() {
       if (targetStage == _GateStage.onboarding) {
@@ -997,7 +1001,18 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
           _pendingDeferredExit = false;
           _startExitAnimation(targetStage);
         });
+        WidgetsBinding.instance.ensureVisualUpdate();
       }
+      // Bounded safety net: if the app was backgrounded or frames were paused while
+      // awaiting warmup, force-complete deferred exit so the opaque splash can never wedge.
+      _deferredExitWatchdogTimer?.cancel();
+      _deferredExitWatchdogTimer = Timer(const Duration(milliseconds: 250), () {
+        _deferredExitWatchdogTimer = null;
+        if (!mounted || !_pendingDeferredExit || _exitingSplash) return;
+        _shellPrewarmedFrame = true;
+        _pendingDeferredExit = false;
+        _startExitAnimation(targetStage);
+      });
       return;
     }
     _startExitAnimation(targetStage);

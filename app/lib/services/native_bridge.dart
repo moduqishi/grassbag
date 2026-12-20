@@ -1640,6 +1640,14 @@ class GrassBagNativeBridge {
         true;
   }
 
+  /// Moves the Android task cleanly to the background without destroying
+  /// `MainActivity` or tearing down `FlutterEngine`, avoiding cold-recreate
+  /// BLAST SurfaceView stalls on subsequent launcher icon taps.
+  Future<bool> moveTaskToBack() async {
+    if (!isAndroidNative) return false;
+    return (await _safeInvoke<bool>('app.moveTaskToBack')) == true;
+  }
+
   Future<void> syncThemeMode(
     bool isDark, {
     int? accentPrimary,

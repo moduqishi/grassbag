@@ -100,14 +100,7 @@ public final class IosRuntimeController {
   private let gbridgeReadyCondition = NSCondition()
   private var gbridgeReadySignalSeq: Int = 0
   private let loopbackSessionDelegate = LoopbackNoRedirectDelegate()
-  private lazy var loopbackSession: URLSession = {
-    let cfg = URLSessionConfiguration.ephemeral
-    cfg.timeoutIntervalForRequest = 12.0
-    cfg.timeoutIntervalForResource = 15.0
-    cfg.httpMaximumConnectionsPerHost = 6
-    cfg.connectionProxyDictionary = [:]
-    return URLSession(configuration: cfg, delegate: loopbackSessionDelegate, delegateQueue: nil)
-  }()
+  private let loopbackSession: URLSession
   private static let homeSizeCacheTtlSeconds: TimeInterval = 30.0
   private static let semverStrictRegex = try! NSRegularExpression(
     pattern: "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*))?$"
@@ -221,6 +214,17 @@ public final class IosRuntimeController {
     self.nativeRpcToken = Self.randomHexToken()
     self.supervisorToken = Self.randomHexToken()
     self.bridgeToken = Self.randomHexToken()
+
+    let loopbackCfg = URLSessionConfiguration.ephemeral
+    loopbackCfg.timeoutIntervalForRequest = 12.0
+    loopbackCfg.timeoutIntervalForResource = 15.0
+    loopbackCfg.httpMaximumConnectionsPerHost = 6
+    loopbackCfg.connectionProxyDictionary = [:]
+    self.loopbackSession = URLSession(
+      configuration: loopbackCfg,
+      delegate: loopbackSessionDelegate,
+      delegateQueue: nil
+    )
 
     for dir in [runtimeRoot, cacheRoot, backupsDir, homeDir, workspaceDir, dshHomeDir, sharedDocumentsDir, sharedTmpDir, slotsDir] {
       try? fm.createDirectory(at: dir, withIntermediateDirectories: true)

@@ -607,16 +607,21 @@ class GrassBagStorage {
     Map<String, dynamic>? startupSnapshot,
   })> preloadStartupBundle({
     Duration snapshotTimeout = const Duration(milliseconds: 180),
+    Duration overallTimeout = const Duration(milliseconds: 350),
   }) async {
     final snapshotFuture = loadStartupSnapshot()
         .timeout(snapshotTimeout, onTimeout: () => const <String, dynamic>{})
         .catchError((_) => const <String, dynamic>{});
-    final results = await Future.wait<Object?>([
-      loadPrefs(),
-      loadSavedHosts(),
-      tryLoadHostContexts(),
+    final allFuture = Future.wait<Object?>([
+      loadPrefs().catchError((_) => null),
+      loadSavedHosts().catchError((_) => null),
+      tryLoadHostContexts().catchError((_) => null),
       snapshotFuture,
     ]);
+    final results = await allFuture.timeout(
+      overallTimeout,
+      onTimeout: () => const <Object?>[null, null, null, <String, dynamic>{}],
+    );
     final snap = results[3];
     return (
       prefs: results[0] as Map<String, dynamic>?,

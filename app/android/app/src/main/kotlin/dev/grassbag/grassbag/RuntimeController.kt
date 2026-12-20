@@ -430,8 +430,7 @@ class RuntimeController private constructor(
     private var etcPrepared: Boolean = false
     @Volatile
     private var verifiedContainerExtracted: Boolean = false
-    @Volatile
-    private var verifiedExtractedSlots: Set<String> = emptySet()
+    private val verifiedExtractedSlots: MutableSet<String> = ConcurrentHashMap.newKeySet()
     @Volatile
     private var cachedSharedDir: File? = null
     @Volatile
@@ -1471,7 +1470,7 @@ class RuntimeController private constructor(
 
     private fun invalidateExtractionCaches() {
         verifiedContainerExtracted = false
-        verifiedExtractedSlots = emptySet()
+        verifiedExtractedSlots.clear()
     }
 
     private fun adaptiveProbeBackoffMs(attempt: Int): Long = when {
@@ -1531,7 +1530,7 @@ class RuntimeController private constructor(
             return true
         }
         if (File(dir, ".extracting").exists()) {
-            verifiedExtractedSlots = verifiedExtractedSlots - canonicalSlot
+            verifiedExtractedSlots.remove(canonicalSlot)
             return false
         }
         val hasDsh = File(dir, "node_modules/@deepseek-ai/dsh/lib/bin.js").exists()
@@ -1540,7 +1539,7 @@ class RuntimeController private constructor(
         val marker = File(dir, ".extract-complete")
         val ok = hasDsh && hasBoot && hasBridge && (marker.exists() || readMeta().optBoolean("initialized", false))
         if (ok) {
-            verifiedExtractedSlots = verifiedExtractedSlots + canonicalSlot
+            verifiedExtractedSlots.add(canonicalSlot)
         }
         return ok
     }

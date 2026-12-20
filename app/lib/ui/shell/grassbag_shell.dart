@@ -5702,7 +5702,19 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                 ctrl.showToast('再按一次返回退出 GrassBag', tone: ToastTone.info);
               } else {
                 _lastBackPressedAt = null;
-                SystemNavigator.pop();
+                final isLiveAndroidBinding = GrassBagNativeBridge.instance.isAndroidNative &&
+                    WidgetsBinding.instance is WidgetsFlutterBinding &&
+                    !WidgetsBinding.instance.runtimeType.toString().contains('Test');
+                if (isLiveAndroidBinding) {
+                  unawaited(() async {
+                    final moved = await GrassBagNativeBridge.instance.moveTaskToBack();
+                    if (!moved) {
+                      await SystemNavigator.pop();
+                    }
+                  }());
+                } else {
+                  SystemNavigator.pop();
+                }
               }
             }
           },

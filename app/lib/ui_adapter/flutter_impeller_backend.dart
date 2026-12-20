@@ -3188,18 +3188,88 @@ class _GbAppleHigSwitchState extends State<GbAppleHigSwitch> {
 
   @override
   Widget build(BuildContext context) {
+    final style = GrassBagIos27Style.of(context);
+    final isDark = style.isDark;
+    final highContrast = style.highContrast;
+    final reduceTransparency = style.reduceTransparency;
+    final reduceMotion =
+        style.reduceMotion || MediaQuery.disableAnimationsOf(context);
     final enabled = widget.onChanged != null;
     final trackW = widget.compactDesktop ? 40.0 : 51.0;
     final trackH = widget.compactDesktop ? 22.0 : 31.0;
     const pad = 2.0;
     final baseThumbH = trackH - pad * 2;
     final thumbW = _pressed ? baseThumbH + (widget.compactDesktop ? 4.0 : 6.0) : baseThumbH;
+    final baseTrackColor = widget.value ? widget.activeColor : widget.inactiveColor;
+    final opaqueTrackFallback = widget.value
+        ? baseTrackColor.withValues(alpha: 1.0)
+        : (isDark
+            ? Color.lerp(style.surfaceSolid, Colors.white, highContrast ? 0.22 : 0.14)!
+            : Color.lerp(Colors.white, Colors.black, highContrast ? 0.28 : 0.18)!);
+    final resolvedTrackColor = (highContrast || reduceTransparency) && baseTrackColor.a < 0.99
+        ? opaqueTrackFallback
+        : baseTrackColor;
     final bg = Color.lerp(
-      widget.value ? widget.activeColor : widget.inactiveColor,
+      resolvedTrackColor,
       Colors.white,
       _hovered && enabled ? 0.06 : 0.0,
     )!;
     final effectiveBg = enabled ? bg : bg.withValues(alpha: bg.a * 0.48);
+    final trackSide = highContrast
+        ? BorderSide(
+            color: widget.value
+                ? (isDark
+                    ? Colors.white.withValues(alpha: 0.72)
+                    : Colors.black.withValues(alpha: 0.55))
+                : style.borderStrong,
+            width: 1.0,
+          )
+        : reduceTransparency
+            ? BorderSide(
+                color: style.borderStrong.withValues(alpha: isDark ? 0.55 : 0.45),
+                width: 0.75,
+              )
+            : BorderSide(
+                color: isDark
+                    ? Colors.white.withValues(alpha: widget.value ? 0.14 : 0.10)
+                    : Colors.black.withValues(alpha: widget.value ? 0.06 : 0.08),
+                width: 0.5,
+              );
+    final thumbSide = highContrast
+        ? BorderSide(
+            color: isDark
+                ? Colors.white.withValues(alpha: 0.90)
+                : Colors.black.withValues(alpha: 0.60),
+            width: 1.0,
+          )
+        : reduceTransparency
+            ? BorderSide(
+                color: isDark
+                    ? Colors.white.withValues(alpha: 0.24)
+                    : Colors.black.withValues(alpha: 0.16),
+                width: 0.6,
+              )
+            : BorderSide(
+                color: isDark
+                    ? Colors.white.withValues(alpha: 0.20)
+                    : Colors.black.withValues(alpha: 0.06),
+                width: 0.5,
+              );
+    final thumbShadows = (isDark || highContrast)
+        ? null
+        : const [
+            BoxShadow(
+              color: Color(0x0E000000),
+              blurRadius: 2.0,
+              offset: Offset(0, 1.0),
+            ),
+          ];
+    final trackDuration =
+        reduceMotion ? Duration.zero : const Duration(milliseconds: 190);
+    final alignDuration =
+        reduceMotion ? Duration.zero : const Duration(milliseconds: 210);
+    final thumbDuration =
+        reduceMotion ? Duration.zero : const Duration(milliseconds: 130);
 
     return Semantics(
       toggled: widget.value,
@@ -3253,39 +3323,28 @@ class _GbAppleHigSwitchState extends State<GbAppleHigSwitch> {
           child: Padding(
             padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 2),
             child: AnimatedContainer(
-              duration: const Duration(milliseconds: 190),
+              duration: trackDuration,
               curve: Curves.easeOutCubic,
               width: trackW,
               height: trackH,
               padding: EdgeInsets.all(pad),
               decoration: ShapeDecoration(
                 color: effectiveBg,
-                shape: const StadiumBorder(),
+                shape: StadiumBorder(side: trackSide),
               ),
               child: AnimatedAlign(
-                duration: const Duration(milliseconds: 210),
-                curve: Curves.easeOutBack,
+                duration: alignDuration,
+                curve: reduceMotion ? Curves.linear : Curves.easeOutBack,
                 alignment: widget.value ? Alignment.centerRight : Alignment.centerLeft,
                 child: AnimatedContainer(
-                  duration: const Duration(milliseconds: 130),
+                  duration: thumbDuration,
                   curve: Curves.easeOutCubic,
                   width: thumbW,
                   height: baseThumbH,
                   decoration: ShapeDecoration(
                     color: enabled ? Colors.white : Colors.white.withValues(alpha: 0.78),
-                    shape: const StadiumBorder(),
-                    shadows: const [
-                      BoxShadow(
-                        color: Color(0x14000000),
-                        blurRadius: 1.5,
-                        offset: Offset(0, 0.5),
-                      ),
-                      BoxShadow(
-                        color: Color(0x28000000),
-                        blurRadius: 7,
-                        offset: Offset(0, 3),
-                      ),
-                    ],
+                    shape: StadiumBorder(side: thumbSide),
+                    shadows: thumbShadows,
                   ),
                 ),
               ),
@@ -3355,7 +3414,12 @@ class _GbAppleHigSliderState extends State<GbAppleHigSlider> {
   @override
   Widget build(BuildContext context) {
     final enabled = widget.onChanged != null;
-    final t = GrassBagTokens.of(context);
+    final style = GrassBagIos27Style.of(context);
+    final isDark = style.isDark;
+    final highContrast = style.highContrast;
+    final reduceTransparency = style.reduceTransparency;
+    final reduceMotion =
+        style.reduceMotion || MediaQuery.disableAnimationsOf(context);
     final norm = ((widget.value.clamp(widget.min, _safeMax) - widget.min) /
             (_safeMax - widget.min))
         .clamp(0.0, 1.0);
@@ -3365,6 +3429,59 @@ class _GbAppleHigSliderState extends State<GbAppleHigSlider> {
         ? (_dragging ? 20.0 : (_hovered ? 18.5 : 17.5))
         : (_dragging ? 29.0 : 26.5);
     final thumbR = widget.compactDesktop ? 10.0 : 14.0;
+    final effectiveInactive = (highContrast || reduceTransparency) &&
+            widget.inactiveColor.a < 0.99
+        ? (isDark
+            ? Color.lerp(style.surfaceSolid, Colors.white, highContrast ? 0.22 : 0.14)!
+            : Color.lerp(Colors.white, Colors.black, highContrast ? 0.24 : 0.15)!)
+        : widget.inactiveColor;
+    final trackSide = highContrast
+        ? BorderSide(color: style.borderStrong, width: 1.0)
+        : reduceTransparency
+            ? BorderSide(
+                color: style.borderStrong.withValues(alpha: isDark ? 0.50 : 0.40),
+                width: 0.6,
+              )
+            : BorderSide.none;
+    final activeTrackSide = highContrast
+        ? BorderSide(
+            color: isDark
+                ? Colors.white.withValues(alpha: 0.55)
+                : Colors.black.withValues(alpha: 0.40),
+            width: 0.75,
+          )
+        : BorderSide.none;
+    final thumbSide = highContrast
+        ? BorderSide(
+            color: isDark
+                ? Colors.white.withValues(alpha: 0.92)
+                : Colors.black.withValues(alpha: 0.65),
+            width: 1.0,
+          )
+        : reduceTransparency
+            ? BorderSide(
+                color: isDark
+                    ? Colors.white.withValues(alpha: 0.26)
+                    : Colors.black.withValues(alpha: 0.18),
+                width: 0.6,
+              )
+            : BorderSide(
+                color: isDark
+                    ? Colors.white.withValues(alpha: 0.18)
+                    : Colors.black.withValues(alpha: 0.08),
+                width: 0.5,
+              );
+    final thumbShadows = (isDark || highContrast)
+        ? null
+        : [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: _dragging ? 0.10 : 0.06),
+              blurRadius: _dragging ? 3.5 : 2.0,
+              offset: const Offset(0, 1.0),
+            ),
+          ];
+    final thumbDuration =
+        reduceMotion ? Duration.zero : const Duration(milliseconds: 120);
 
     return Semantics(
       slider: true,
@@ -3430,8 +3547,8 @@ class _GbAppleHigSliderState extends State<GbAppleHigSlider> {
                         child: Container(
                           height: trackH,
                           decoration: ShapeDecoration(
-                            color: widget.inactiveColor,
-                            shape: const StadiumBorder(),
+                            color: effectiveInactive,
+                            shape: StadiumBorder(side: trackSide),
                           ),
                         ),
                       ),
@@ -3444,7 +3561,7 @@ class _GbAppleHigSliderState extends State<GbAppleHigSlider> {
                           height: trackH,
                           decoration: ShapeDecoration(
                             color: widget.activeColor,
-                            shape: const StadiumBorder(),
+                            shape: StadiumBorder(side: activeTrackSide),
                           ),
                         ),
                       ),
@@ -3459,9 +3576,9 @@ class _GbAppleHigSliderState extends State<GbAppleHigSlider> {
                               width: 3,
                               height: 3,
                               decoration: BoxDecoration(
-                                color: t.isDark
-                                    ? Colors.white.withValues(alpha: 0.24)
-                                    : Colors.black.withValues(alpha: 0.16),
+                                color: isDark
+                                    ? Colors.white.withValues(alpha: highContrast ? 0.56 : 0.24)
+                                    : Colors.black.withValues(alpha: highContrast ? 0.44 : 0.16),
                                 shape: BoxShape.circle,
                               ),
                             ),
@@ -3470,32 +3587,14 @@ class _GbAppleHigSliderState extends State<GbAppleHigSlider> {
                       Positioned(
                         left: thumbCenterX - thumbD * 0.5,
                         child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 120),
+                          duration: thumbDuration,
                           curve: Curves.easeOutCubic,
                           width: thumbD,
                           height: thumbD,
                           decoration: ShapeDecoration(
                             color: Colors.white,
-                            shape: CircleBorder(
-                              side: BorderSide(
-                                color: t.isDark
-                                    ? Colors.white.withValues(alpha: 0.18)
-                                    : Colors.black.withValues(alpha: 0.08),
-                                width: 0.5,
-                              ),
-                            ),
-                            shadows: [
-                              const BoxShadow(
-                                color: Color(0x14000000),
-                                blurRadius: 1.5,
-                                offset: Offset(0, 0.5),
-                              ),
-                              BoxShadow(
-                                color: Colors.black.withValues(alpha: _dragging ? 0.28 : 0.20),
-                                blurRadius: _dragging ? 10 : 7,
-                                offset: const Offset(0, 2.5),
-                              ),
-                            ],
+                            shape: CircleBorder(side: thumbSide),
+                            shadows: thumbShadows,
                           ),
                         ),
                       ),
@@ -3542,12 +3641,50 @@ class GbAppleHigSegmentedControl extends StatelessWidget {
     final resolvedH =
         compactDesktop ? height.clamp(30.0, 38.0) : height.clamp(34.0, 44.0);
     final isOutlined = style.surfaceStyle == MiniAppSurfaceStyle.outlined;
-    final bg = style.miniTheme != null
-        ? style.surfaceSecondary
-        : (style.isDark ? const Color(0x30787880) : const Color(0x16767680));
-    final thumbBg = style.miniTheme != null
-        ? style.surfaceSolid
-        : (style.isDark ? const Color(0xFF343E4E) : Colors.white);
+    final reduceMotion =
+        style.reduceMotion || MediaQuery.disableAnimationsOf(context);
+    final useSolid = style.highContrast ||
+        style.reduceTransparency ||
+        style.glassTier == GrassBagGlassTier.solid ||
+        style.surfaceStyle == MiniAppSurfaceStyle.solid ||
+        isOutlined;
+    final isFrosted = !useSolid && style.glassTier == GrassBagGlassTier.frosted;
+    final Color bg;
+    if (useSolid) {
+      bg = style.isDark
+          ? Color.lerp(
+              style.surfaceSolid,
+              Colors.black,
+              style.highContrast ? 0.42 : 0.28,
+            )!
+          : Color.lerp(
+              style.surfaceSolid,
+              Colors.black,
+              style.highContrast ? 0.14 : 0.08,
+            )!;
+    } else if (style.miniTheme != null) {
+      bg = style.surfaceSecondary;
+    } else if (style.isDark) {
+      bg = Colors.white.withValues(alpha: isFrosted ? 0.11 : 0.08);
+    } else {
+      bg = Colors.black.withValues(alpha: isFrosted ? 0.08 : 0.06);
+    }
+    final Color thumbBg;
+    if (useSolid) {
+      thumbBg = style.isDark
+          ? Color.lerp(
+              style.surfaceSolid,
+              Colors.white,
+              style.highContrast ? 0.16 : 0.10,
+            )!
+          : style.surfaceSolid;
+    } else if (style.miniTheme != null) {
+      thumbBg = style.surfaceSolid;
+    } else if (style.isDark) {
+      thumbBg = Colors.white.withValues(alpha: isFrosted ? 0.24 : 0.19);
+    } else {
+      thumbBg = Colors.white.withValues(alpha: isFrosted ? 0.94 : 0.88);
+    }
     final fontSize = resolvedH <= 34 ? 12.2 : 13.0;
     final selectedStyle = style.textStyle(
       fontSize: fontSize,
@@ -3568,10 +3705,47 @@ class GbAppleHigSegmentedControl extends StatelessWidget {
         style.preset == MiniAppThemePreset.editorial;
     final outerRadius = style.scaleRadius(9.5);
     final thumbRadius = style.scaleRadius(7.5);
-    final thumbSide = BorderSide(
-      color: style.border,
-      width: style.borderWidth,
-    );
+    final outerSide = style.highContrast
+        ? BorderSide(color: style.borderStrong, width: 1.0)
+        : useSolid
+            ? BorderSide(
+                color: isOutlined
+                    ? style.border
+                    : style.borderStrong
+                        .withValues(alpha: style.isDark ? 0.65 : 0.55),
+                width: isOutlined ? style.borderWidth : 1.0,
+              )
+            : BorderSide(
+                color: style.isDark
+                    ? Colors.white.withValues(alpha: 0.08)
+                    : Colors.black.withValues(alpha: 0.06),
+                width: 0.5,
+              );
+    final thumbSide = style.highContrast
+        ? BorderSide(
+            color: style.isDark
+                ? Colors.white.withValues(alpha: 0.78)
+                : style.borderStrong,
+            width: 1.0,
+          )
+        : useSolid
+            ? BorderSide(
+                color: style.borderStrong
+                    .withValues(alpha: style.isDark ? 0.58 : 0.48),
+                width: isOutlined ? style.borderWidth : 1.0,
+              )
+            : BorderSide(
+                color: style.isDark
+                    ? Colors.white.withValues(alpha: 0.22)
+                    : Colors.black.withValues(alpha: 0.07),
+                width: 0.5,
+              );
+    final scrollThumbDuration =
+        reduceMotion ? Duration.zero : const Duration(milliseconds: 180);
+    final dividerDuration =
+        reduceMotion ? Duration.zero : const Duration(milliseconds: 160);
+    final thumbDuration =
+        reduceMotion ? Duration.zero : const Duration(milliseconds: 210);
 
     return LayoutBuilder(
       builder: (ctx, box) {
@@ -3594,15 +3768,9 @@ class GbAppleHigSegmentedControl extends StatelessWidget {
           final ShapeBorder scrollOuterShape = useRoundedRect
               ? RoundedSuperellipseBorder(
                   borderRadius: BorderRadius.circular(outerRadius),
-                  side: isOutlined
-                      ? BorderSide(color: style.border, width: style.borderWidth)
-                      : BorderSide.none,
+                  side: outerSide,
                 )
-              : StadiumBorder(
-                  side: isOutlined
-                      ? BorderSide(color: style.border, width: style.borderWidth)
-                      : BorderSide.none,
-                );
+              : StadiumBorder(side: outerSide);
           final ShapeBorder scrollThumbShape = useRoundedRect
               ? RoundedSuperellipseBorder(
                   borderRadius: BorderRadius.circular(thumbRadius),
@@ -3639,7 +3807,7 @@ class GbAppleHigSegmentedControl extends StatelessWidget {
                               }
                             },
                             child: AnimatedContainer(
-                              duration: const Duration(milliseconds: 180),
+                              duration: scrollThumbDuration,
                               curve: Curves.easeOutCubic,
                               alignment: Alignment.center,
                               padding: const EdgeInsets.symmetric(horizontal: 13),
@@ -3672,11 +3840,9 @@ class GbAppleHigSegmentedControl extends StatelessWidget {
         final ShapeBorder outerShape = useRoundedRect
             ? RoundedSuperellipseBorder(
                 borderRadius: BorderRadius.circular(outerRadius),
-                side: isOutlined
-                    ? BorderSide(color: style.border, width: style.borderWidth)
-                    : BorderSide.none,
+                side: outerSide,
               )
-            : const StadiumBorder();
+            : StadiumBorder(side: outerSide);
         final ShapeBorder thumbShape = useRoundedRect
             ? RoundedSuperellipseBorder(
                 borderRadius: BorderRadius.circular(thumbRadius),
@@ -3700,13 +3866,15 @@ class GbAppleHigSegmentedControl extends StatelessWidget {
                       const Expanded(child: SizedBox.shrink()),
                       if (i < labels.length - 1)
                         AnimatedOpacity(
-                          duration: const Duration(milliseconds: 160),
+                          duration: dividerDuration,
                           opacity:
                               (i == safeIdx || i + 1 == safeIdx) ? 0.0 : 1.0,
                           child: Container(
                             width: 0.6,
                             height: resolvedH * 0.44,
-                            color: style.borderStrong.withValues(alpha: 0.55),
+                            color: style.borderStrong.withValues(
+                              alpha: style.highContrast ? 0.80 : 0.50,
+                            ),
                           ),
                         ),
                     ],
@@ -3714,7 +3882,7 @@ class GbAppleHigSegmentedControl extends StatelessWidget {
                 ),
               // Sliding active pill thumb (clean hairline border, zero dirty drop shadows)
               AnimatedAlign(
-                duration: const Duration(milliseconds: 210),
+                duration: thumbDuration,
                 curve: Curves.easeOutCubic,
                 alignment: Alignment(alignX, 0.0),
                 child: FractionallySizedBox(

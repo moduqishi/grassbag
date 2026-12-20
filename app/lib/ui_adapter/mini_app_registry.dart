@@ -3,6 +3,7 @@ import 'dart:async';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../data/grassbag_storage.dart';
 import '../services/native_bridge.dart';
@@ -23,13 +24,23 @@ class GbMiniAppRegistry extends ChangeNotifier {
 
   static final GbMiniAppRegistry instance = GbMiniAppRegistry._();
 
+  static const String _kPinnedMiniAppIdsKey = 'gb_miniapp_pinned_ids_v1';
+  static const String _kLastOpenedAtMsKey = 'gb_miniapp_last_opened_ms_v1';
+
   bool _loaded = false;
   List<GbMiniAppPackage> _customApps = const [];
+  final Set<String> _pinnedMiniAppIds = <String>{};
+  final Map<String, int> _lastOpenedAtMs = <String, int>{};
 
   bool get loaded => _loaded;
   List<GbMiniAppPackage> get customApps => List<GbMiniAppPackage>.unmodifiable(_customApps);
   List<GbMiniAppPackage> get builtInApps => kBuiltInMiniApps;
   List<GbMiniAppPackage> get flagshipApps => kFlagshipMiniApps;
+  Set<String> get pinnedMiniAppIds => Set<String>.unmodifiable(_pinnedMiniAppIds);
+  Map<String, int> get lastOpenedAtMs => Map<String, int>.unmodifiable(_lastOpenedAtMs);
+
+  bool isPinned(String appId) => _pinnedMiniAppIds.contains(appId);
+  int lastOpenedAt(String appId) => _lastOpenedAtMs[appId] ?? 0;
 
   /// All installed apps: user custom apps first, followed by built-in apps not overridden by id.
   List<GbMiniAppPackage> get allApps {
@@ -51,7 +62,43 @@ class GbMiniAppRegistry extends ChangeNotifier {
     return null;
   }
 
-  void _applyLoadedApps(List<Map<String, dynamic>> rawList) {
+  Future<({Set<String> pinned, Map<String, int> lastOpened})> _readUsagePrefs() async {
+    final pinned = <String>{};
+    final lastOpened = <String, int>{};
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final rawPinned = prefs.getStringList(_kPinnedMiniAppIdsKey);
+      if (rawPinned != null) {
+        for (final id in rawPinned) {
+          final trimmed = id.trim();
+          if (trimmed.isNotEmpty) pinned.add(trimmed);
+        }
+      }
+      final rawOpened = prefs.getString(_kLastOpenedAtMsKey);
+      if (rawOpened != null && rawOpened.isNotEmpty) {
+        final decoded = jsonDecode(rawOpened);
+        if (decoded is Map) {
+          for (final entry in decoded.entries) {
+            final key = entry.key.toString().trim();
+            final val = entry.value;
+            if (key.isEmpty) continue;
+            if (val is int && val > 0) {
+              lastOpened[key] = val;
+            } else if (val is num && val > 0) {
+              lastOpened[key] = val.toInt();
+            }
+          }
+        }
+      }
+    } catch (_) {}
+    return (pinned: pinned, lastOpened: lastOpened);
+  }
+
+  void _applyLoadedApps(
+    List<Map<String, dynamic>> rawList, {
+    Set<String>? pinnedIds,
+    Map<String, int>? lastOpenedMap,
+  }) {
     final parsed = <GbMiniAppPackage>[];
     for (final map in rawList) {
       try {
@@ -62,6 +109,16 @@ class GbMiniAppRegistry extends ChangeNotifier {
       } catch (_) {}
     }
     _customApps = parsed;
+    if (pinnedIds != null) {
+      _pinnedMiniAppIds
+        ..clear()
+        ..addAll(pinnedIds);
+    }
+    if (lastOpenedMap != null) {
+      _lastOpenedAtMs
+        ..clear()
+        ..addAll(lastOpenedMap);
+    }
     _loaded = true;
     notifyListeners();
   }
@@ -72,27 +129,215 @@ class GbMiniAppRegistry extends ChangeNotifier {
       // Wait for all pending/in-flight writes so a forced reload never reads
       // stale storage and clobbers a newly saved custom mini-app.
       while (true) {
-        while (_writes != null) {
-          await _writes;
+        while (_writes != null || _prefsWrites != null) {
+          if (_writes != null) await _writes;
+          if (_prefsWrites != null) await _prefsWrites;
         }
         final writeEpoch = _writeSeq;
         final rawList = await GrassBagStorage.instance.loadCustomMiniApps();
-        if (_writes == null && _writeSeq == writeEpoch) {
-          _applyLoadedApps(rawList);
+        final usage = await _readUsagePrefs();
+        if (_writes == null && _prefsWrites == null && _writeSeq == writeEpoch) {
+          _applyLoadedApps(
+            rawList,
+            pinnedIds: usage.pinned,
+            lastOpenedMap: usage.lastOpened,
+          );
           return;
         }
       }
     }
     final rawList = await GrassBagStorage.instance.loadCustomMiniApps();
+    final usage = await _readUsagePrefs();
     if (_loaded) return;
-    _applyLoadedApps(rawList);
+    _applyLoadedApps(
+      rawList,
+      pinnedIds: usage.pinned,
+      lastOpenedMap: usage.lastOpened,
+    );
   }
 
   // Serialize read-modify-write across incoming files, the IDE and AI RPCs.
   // Do not mutate the in-memory catalog until storage acknowledged the batch.
   Future<void>? _writes;
+  Future<void>? _prefsWrites;
   int _writeSeq = 0;
   final _previous = <String, ({GbMiniAppPackage package, int units})>{};
+
+  Future<T> _serializePrefsWrite<T>(Future<T> Function() body) async {
+    final pending = _prefsWrites;
+    final done = Completer<void>();
+    _prefsWrites = done.future;
+    _writeSeq++;
+    try {
+      if (pending != null) await pending;
+      await ensureLoaded();
+      return await body();
+    } finally {
+      _writeSeq++;
+      if (identical(_prefsWrites, done.future)) _prefsWrites = null;
+      done.complete();
+    }
+  }
+
+  Future<void> _persistUsagePrefs() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(
+        _kPinnedMiniAppIdsKey,
+        _pinnedMiniAppIds.toList(growable: false),
+      );
+      await prefs.setString(
+        _kLastOpenedAtMsKey,
+        jsonEncode(_lastOpenedAtMs),
+      );
+    } catch (_) {}
+  }
+
+  /// Toggles in-app pinned state for [appId] and persists it across restarts.
+  /// Returns `true` if [appId] is now pinned, `false` otherwise.
+  Future<bool> togglePin(String appId) => _serializePrefsWrite<bool>(() async {
+        final id = appId.trim();
+        if (id.isEmpty) return false;
+        final bool nowPinned;
+        if (_pinnedMiniAppIds.contains(id)) {
+          _pinnedMiniAppIds.remove(id);
+          nowPinned = false;
+        } else {
+          _pinnedMiniAppIds.add(id);
+          nowPinned = true;
+        }
+        await _persistUsagePrefs();
+        notifyListeners();
+        return nowPinned;
+      });
+
+  /// Records that [appId] was opened at [timestampMs] (defaults to current time)
+  /// and persists the updated `lastOpenedAtMs` map.
+  Future<int> recordOpened(String appId, {int? timestampMs}) =>
+      _serializePrefsWrite<int>(() async {
+        final id = appId.trim();
+        if (id.isEmpty) return 0;
+        final prev = _lastOpenedAtMs[id] ?? 0;
+        final ts = timestampMs ?? max(DateTime.now().millisecondsSinceEpoch, prev + 1);
+        _lastOpenedAtMs[id] = ts;
+        await _persistUsagePrefs();
+        notifyListeners();
+        return ts;
+      });
+
+  /// Stable sort helper: pinned apps first, then by `lastOpenedAtMs` descending,
+  /// preserving original relative order on ties.
+  List<GbMiniAppPackage> sortByPinAndRecent(Iterable<GbMiniAppPackage> apps) {
+    final indexed = <({GbMiniAppPackage pkg, int index})>[];
+    var i = 0;
+    for (final pkg in apps) {
+      indexed.add((pkg: pkg, index: i++));
+    }
+    indexed.sort((a, b) {
+      final aPinned = _pinnedMiniAppIds.contains(a.pkg.id);
+      final bPinned = _pinnedMiniAppIds.contains(b.pkg.id);
+      if (aPinned != bPinned) return aPinned ? -1 : 1;
+      final aOpened = _lastOpenedAtMs[a.pkg.id] ?? 0;
+      final bOpened = _lastOpenedAtMs[b.pkg.id] ?? 0;
+      if (aOpened != bOpened) return bOpened.compareTo(aOpened);
+      return a.index.compareTo(b.index);
+    });
+    return <GbMiniAppPackage>[for (final entry in indexed) entry.pkg];
+  }
+
+  /// Returns pinned or recently opened apps from [candidates] in stable
+  /// pinned-first / most-recently-opened order (capped at [limit]).
+  List<GbMiniAppPackage> quickLaunchApps(
+    Iterable<GbMiniAppPackage> candidates, {
+    int limit = 10,
+  }) {
+    final eligible = <GbMiniAppPackage>[];
+    final seen = <String>{};
+    for (final pkg in candidates) {
+      if (!seen.add(pkg.id)) continue;
+      if (_pinnedMiniAppIds.contains(pkg.id) || (_lastOpenedAtMs[pkg.id] ?? 0) > 0) {
+        eligible.add(pkg);
+      }
+    }
+    final sorted = sortByPinAndRecent(eligible);
+    if (limit > 0 && sorted.length > limit) {
+      return sorted.sublist(0, limit);
+    }
+    return sorted;
+  }
+
+  /// Extracts normalized searchable tags/keywords for [pkg].
+  static List<String> extractSearchTags(GbMiniAppPackage pkg) {
+    final tags = <String>[];
+    void addRaw(Object? raw) {
+      if (raw is String) {
+        final trimmed = raw.trim();
+        if (trimmed.isNotEmpty) tags.add(trimmed);
+      } else if (raw is Iterable) {
+        for (final item in raw) {
+          addRaw(item);
+        }
+      } else if (raw is Map) {
+        for (final value in raw.values) {
+          addRaw(value);
+        }
+      }
+    }
+
+    addRaw(pkg.scriptingMeta['tags']);
+    addRaw(pkg.scriptingMeta['keywords']);
+    addRaw(pkg.scriptingMeta['category']);
+    addRaw(pkg.scriptingMeta['localizedNames']);
+    addRaw(pkg.permissions);
+    final flagshipMeta = flagshipMiniAppMetaForId(pkg.id);
+    if (flagshipMeta != null) {
+      tags.add(flagshipMeta.presetLabel);
+    }
+    tags.add(pkg.isScripting ? 'Scripting TSX' : '声明式 JSON');
+    return tags;
+  }
+
+  /// Returns `true` if [pkg] matches [query] across name, subtitle, ID,
+  /// author, and tags using multi-token substring + fuzzy subsequence matching.
+  static bool matchesSearchQuery(GbMiniAppPackage pkg, String query) {
+    final normalized = query.trim().toLowerCase();
+    if (normalized.isEmpty) return true;
+    final tokens = normalized
+        .split(RegExp(r'\s+'))
+        .where((token) => token.isNotEmpty)
+        .toList(growable: false);
+    if (tokens.isEmpty) return true;
+
+    final fields = <String>[
+      pkg.name.toLowerCase(),
+      pkg.subtitle.toLowerCase(),
+      pkg.id.toLowerCase(),
+      pkg.author.toLowerCase(),
+      for (final tag in extractSearchTags(pkg)) tag.toLowerCase(),
+    ];
+
+    for (final token in tokens) {
+      final matched = fields.any(
+        (field) =>
+            field.contains(token) ||
+            (token.length >= 2 && _isSubsequence(token, field)),
+      );
+      if (!matched) return false;
+    }
+    return true;
+  }
+
+  static bool _isSubsequence(String needle, String haystack) {
+    if (needle.isEmpty) return true;
+    if (needle.length > haystack.length) return false;
+    var ni = 0;
+    for (var hi = 0; hi < haystack.length && ni < needle.length; hi++) {
+      if (haystack.codeUnitAt(hi) == needle.codeUnitAt(ni)) {
+        ni++;
+      }
+    }
+    return ni == needle.length;
+  }
 
   Future<T> _write<T>(Future<T> Function() body) async {
     final pending = _writes;
@@ -293,6 +538,13 @@ class GbMiniAppRegistry extends ChangeNotifier {
         if (next.length == _customApps.length) return;
         await _persistDelete(id, next);
         _previous.remove(id);
+        if (findById(id) == null) {
+          final removedPin = _pinnedMiniAppIds.remove(id);
+          final removedOpen = _lastOpenedAtMs.remove(id) != null;
+          if (removedPin || removedOpen) {
+            await _safeCleanup(_persistUsagePrefs);
+          }
+        }
         await _safeCleanup(
           () => GrassBagNativeBridge.instance.retireMiniAppHome(MiniAppHome.prefix(id)),
         );
@@ -474,9 +726,12 @@ class GbMiniAppRegistry extends ChangeNotifier {
   void resetForTest() {
     _loaded = false;
     _writes = null;
+    _prefsWrites = null;
     _writeSeq = 0;
     _previous.clear();
     _customApps = const [];
+    _pinnedMiniAppIds.clear();
+    _lastOpenedAtMs.clear();
   }
 
   /// Generates a concise, protocol-accurate prompt so users can ask GrassBag AI

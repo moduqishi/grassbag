@@ -42,27 +42,16 @@ const ALLOWED_REDIRECT_HOSTS = new Set([
 ]);
 
 function isBlockedIpv4Octets(a, b, c, d) {
-  if (
-    !Number.isInteger(a) || !Number.isInteger(b) || !Number.isInteger(c) || !Number.isInteger(d) ||
-    a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255
-  ) {
-    return false;
-  }
-  if (a === 0) return true; // 0.0.0.0/8 (unspecified)
-  if (a === 10) return true; // 10.0.0.0/8 (private)
-  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
-  if (a === 127) return true; // 127.0.0.0/8 (loopback)
-  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / cloud metadata)
-  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (private)
-  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 (IETF Protocol Assignments / RFC 6890)
-  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 (TEST-NET-1 / RFC 5737)
-  if (a === 192 && b === 88 && c === 99) return true; // 192.88.99.0/24 (6to4 Relay Anycast / RFC 7526)
-  if (a === 192 && b === 168) return true; // 192.168.0.0/16 (private)
-  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 (benchmarking / RFC 2544)
-  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 (TEST-NET-2 / RFC 5737)
-  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 (TEST-NET-3 / RFC 5737)
-  if (a >= 224) return true; // multicast / reserved / broadcast
-  return false;
+  if ([a, b, c, d].some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  return (
+    a === 0 || a === 10 || a === 127 || a >= 224 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && ((b === 0 && (c === 0 || c === 2)) || (b === 88 && c === 99) || b === 168)) ||
+    (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
+    (a === 203 && b === 0 && c === 113)
+  );
 }
 
 function parseIpv6Hextets(rawAddr) {
@@ -107,50 +96,28 @@ export function isBlockedIpOrLocalHost(hostname) {
 
   const v4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(normalized);
   if (v4Match) {
-    const octets = [
-      Number(v4Match[1]),
-      Number(v4Match[2]),
-      Number(v4Match[3]),
-      Number(v4Match[4]),
-    ];
-    if (octets.some((n) => n < 0 || n > 255)) return true; // Malformed IPv4 literal -> fail closed
-    return isBlockedIpv4Octets(octets[0], octets[1], octets[2], octets[3]);
+    const o = v4Match.slice(1).map(Number);
+    return o.some((n) => n > 255) || isBlockedIpv4Octets(o[0], o[1], o[2], o[3]);
   }
 
   const unbracketed = normalized.startsWith('[') && normalized.endsWith(']')
     ? normalized.slice(1, -1)
     : normalized;
   if (unbracketed.includes(':')) {
-    const zoneStripped = unbracketed.split('%')[0];
-    const hextets = parseIpv6Hextets(zoneStripped);
-    if (!hextets) return true; // Malformed IPv6 literal -> fail closed
+    const hextets = parseIpv6Hextets(unbracketed.split('%')[0]);
+    if (!hextets) return true;
     const [g0, g1, g2, g3, g4, g5, g6, g7] = hextets;
-    const allZeroPrefix6 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0;
-    if (allZeroPrefix6 && g6 === 0 && (g7 === 0 || g7 === 1)) return true; // :: or ::1
-    if ((g0 & 0xffc0) === 0xfe80) return true; // fe80::/10 (link-local)
-    if ((g0 & 0xffc0) === 0xfec0) return true; // fec0::/10 (deprecated site-local / RFC 3879)
-    if ((g0 & 0xfe00) === 0xfc00) return true; // fc00::/7 (ULA / private)
-    if ((g0 & 0xff00) === 0xff00) return true; // ff00::/8 (multicast)
-    if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true; // 100::/64 (discard-only / RFC 6666)
-    // IPv6 NAT64 (64:ff9b::/96, 64:ff9b:1::/48), 6to4 (2002::/16), Teredo (2001:0000::/32),
-    // Benchmarking (2001:2::/48), ORCHID (2001:10::/28), ORCHIDv2 (2001:20::/28), Documentation (2001:db8::/32)
-    if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return true; // 64:ff9b::/96 (NAT64 well-known)
-    if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0x0001) return true; // 64:ff9b:1::/48 (NAT64 local-use)
-    if (g0 === 0x2002) return true; // 2002::/16 (6to4)
-    if (g0 === 0x2001 && g1 === 0x0000) return true; // 2001:0000::/32 (Teredo)
-    if (g0 === 0x2001 && g1 === 0x0002 && g2 === 0x0000) return true; // 2001:2::/48 (benchmarking / RFC 5180)
-    if (g0 === 0x2001 && (g1 & 0xfff0) === 0x0010) return true; // 2001:10::/28 (ORCHID / RFC 4843)
-    if (g0 === 0x2001 && (g1 & 0xfff0) === 0x0020) return true; // 2001:20::/28 (ORCHIDv2 / RFC 7343)
-    if (g0 === 0x2001 && g1 === 0x0db8) return true; // 2001:db8::/32 (documentation / RFC 3849)
-    // IPv4-mapped IPv6 (::ffff:0:0/96), IPv4-translated (::ffff:0:0:0/96), or IPv4-compatible IPv6 (::/96)
-    const isIpv4Mapped = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff;
-    const isIpv4Translated = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0;
+    const allZeroPrefix6 = !g0 && !g1 && !g2 && !g3 && !g4 && !g5;
+    if (allZeroPrefix6 && !g6 && (g7 === 0 || g7 === 1)) return true;
+    if ((g0 & 0xffc0) === 0xfe80 || (g0 & 0xffc0) === 0xfec0 || (g0 & 0xfe00) === 0xfc00 || (g0 & 0xff00) === 0xff00) return true;
+    if (g0 === 0x0100 && !g1 && !g2 && !g3) return true;
+    if (g0 === 0x0064 && g1 === 0xff9b && ((!g2 && !g3 && !g4 && !g5) || g2 === 0x0001)) return true;
+    if (g0 === 0x2002) return true;
+    if (g0 === 0x2001 && (!g1 || (g1 === 2 && !g2) || (g1 & 0xfff0) === 0x0010 || (g1 & 0xfff0) === 0x0020 || g1 === 0x0db8)) return true;
+    const isIpv4Mapped = !g0 && !g1 && !g2 && !g3 && !g4 && g5 === 0xffff;
+    const isIpv4Translated = !g0 && !g1 && !g2 && !g3 && g4 === 0xffff && !g5;
     if (isIpv4Mapped || isIpv4Translated || allZeroPrefix6) {
-      const a = (g6 >> 8) & 0xff;
-      const b = g6 & 0xff;
-      const c = (g7 >> 8) & 0xff;
-      const d = g7 & 0xff;
-      if (isBlockedIpv4Octets(a, b, c, d)) return true;
+      if (isBlockedIpv4Octets((g6 >> 8) & 0xff, g6 & 0xff, (g7 >> 8) & 0xff, g7 & 0xff)) return true;
     }
   }
   return false;
@@ -280,13 +247,8 @@ export function validateReleaseAssetUrl(rawUrl, expectedRepo = DEFAULT_GITHUB_RE
     return { ok: false, reason: `untrusted download host (${host})` };
   }
   if (host === 'github.com') {
-    const normalizedRepo = String(expectedRepo || DEFAULT_GITHUB_REPO)
-      .trim()
-      .replace(/^\/+|\/+$/g, '')
-      .toLowerCase();
-    const expectedPrefix = `/${normalizedRepo}/releases/download/`;
-    const normalizedPath = parsed.pathname.toLowerCase();
-    if (!normalizedPath.startsWith(expectedPrefix) || parsed.pathname.length <= expectedPrefix.length) {
+    const expectedPrefix = `/${normalizeGithubRepo(expectedRepo)}/releases/download/`;
+    if (!parsed.pathname.toLowerCase().startsWith(expectedPrefix) || parsed.pathname.length <= expectedPrefix.length) {
       return { ok: false, reason: `GitHub download path outside expected repository (${expectedRepo})` };
     }
   } else if (!parsed.pathname || parsed.pathname === '/') {
@@ -413,56 +375,6 @@ function pickNewestSafeRegistryVersion(versionsRaw, installedVersion = '') {
   return best;
 }
 
-function incomingMessageToWebStream(res, req) {
-  let closed = false;
-  return new ReadableStream({
-    start(controller) {
-      res.on('data', (chunk) => {
-        if (closed) return;
-        const buf = chunk instanceof Uint8Array ? chunk : Buffer.from(chunk);
-        controller.enqueue(buf);
-        if (controller.desiredSize !== null && controller.desiredSize <= 0) {
-          res.pause?.();
-        }
-      });
-      res.on('end', () => {
-        if (closed) return;
-        closed = true;
-        controller.close();
-      });
-      res.on('error', (err) => {
-        if (closed) return;
-        closed = true;
-        controller.error(err);
-      });
-      res.on('aborted', () => {
-        if (closed) return;
-        closed = true;
-        controller.error(new Error('response aborted'));
-      });
-      res.on('close', () => {
-        if (closed) return;
-        closed = true;
-        if (res.complete === false) {
-          controller.error(new Error('response closed prematurely'));
-        } else {
-          controller.close();
-        }
-      });
-    },
-    pull() {
-      if (!closed) {
-        res.resume?.();
-      }
-    },
-    cancel() {
-      closed = true;
-      try { res.destroy?.(); } catch (err) { ignoreCleanupError(err); }
-      try { req?.destroy?.(); } catch (err) { ignoreCleanupError(err); }
-    },
-  });
-}
-
 export function createPluginAutoUpdater({
   ctx,
   gateway,
@@ -551,10 +463,10 @@ export function createPluginAutoUpdater({
   let inFlightApply = null;
 
   let runtimeStatus = {
-    phase: 'idle', // 'idle' | 'checking' | 'staged-waiting-idle' | 'updating' | 'reloading' | 'restart-required' | 'error'
-    bridgeUpdate: null, // { currentVersion, latestVersion, releaseTag, sha256, downloadUrl, updateAvailable }
+    phase: 'idle',
+    bridgeUpdate: null,
     stagedBridgeTgzPath: null,
-    pluginUpdates: [], // [{ name, title, currentVersion, latestVersion, updateAvailable, enabled }]
+    pluginUpdates: [],
   };
 
   const savePersistedState = (patch = {}) => {
@@ -658,151 +570,74 @@ export function createPluginAutoUpdater({
     return null;
   };
 
-  const pinnedHttpsRequestOnce = (parsed, { hostname, pinned, headers: reqHeaders, signal }) => new Promise((resolve, reject) => {
-    let settled = false;
-    let req = null;
-    let activeRes = null;
-
-    const makeAbortErr = () => {
-      if (signal?.reason instanceof Error) return signal.reason;
-      const err = new Error('The operation was aborted');
-      err.name = 'AbortError';
-      return err;
-    };
-
-    const onAbort = () => {
-      const abortErr = makeAbortErr();
-      try { activeRes?.destroy?.(abortErr); } catch (err) { ignoreCleanupError(err); }
-      try { req?.destroy?.(abortErr); } catch (err) { ignoreCleanupError(err); }
-      if (!settled) {
-        settled = true;
-        reject(abortErr);
-      }
-    };
-
-    const cleanupAbort = () => {
-      if (signal && typeof signal.removeEventListener === 'function') {
-        signal.removeEventListener('abort', onAbort);
-      }
-    };
-
-    if (signal && typeof signal.addEventListener === 'function') {
-      if (signal.aborted) {
-        onAbort();
-        return;
-      }
-      signal.addEventListener('abort', onAbort, { once: true });
-    }
-
-    const isIpHost = isIP(hostname) !== 0;
-    const finalHeaders = {};
-    for (const [k, v] of Object.entries(reqHeaders || {})) {
-      if (k.toLowerCase() === 'host') continue;
-      finalHeaders[k] = v;
-    }
-    finalHeaders.host = parsed.host;
-
-    const reqOptions = {
-      protocol: 'https:',
-      hostname: pinned.address,
-      port: parsed.port ? Number(parsed.port) : 443,
-      family: pinned.family,
-      path: `${parsed.pathname}${parsed.search}`,
-      method: 'GET',
-      headers: finalHeaders,
-      ...(isIpHost ? {} : { servername: hostname }),
-      lookup: (_lookupHost, lookupOpts, cb) => {
-        const callback = typeof lookupOpts === 'function' ? lookupOpts : cb;
-        if (typeof lookupOpts === 'object' && lookupOpts?.all) {
-          callback(null, [{ address: pinned.address, family: pinned.family }]);
-        } else {
-          callback(null, pinned.address, pinned.family);
-        }
-      },
-    };
-
-    try {
-      req = httpsRequestImpl(reqOptions);
-    } catch (err) {
-      cleanupAbort();
-      settled = true;
-      reject(err);
-      return;
-    }
-
-    req.on('response', (res) => {
-      if (settled || signal?.aborted) {
-        cleanupAbort();
-        try { res.destroy?.(); } catch (err) { ignoreCleanupError(err); }
-        return;
-      }
-      settled = true;
-      activeRes = res;
-      res.once('close', cleanupAbort);
-      res.once('end', cleanupAbort);
-      res.once('error', cleanupAbort);
-      const status = Number(res.statusCode || 0);
-      const responseHeaders = new Headers();
-      if (res.headers && typeof res.headers === 'object') {
-        for (const [k, v] of Object.entries(res.headers)) {
-          if (v === undefined) continue;
-          if (Array.isArray(v)) {
-            for (const item of v) responseHeaders.append(k, String(item));
-          } else {
-            responseHeaders.set(k, String(v));
-          }
-        }
-      }
-      resolve({
-        ok: status >= 200 && status < 300,
-        status,
-        headers: responseHeaders,
-        body: incomingMessageToWebStream(res, req),
-      });
-    });
-
-    req.on('error', (err) => {
-      cleanupAbort();
-      if (!settled) {
-        settled = true;
-        reject(err);
-      }
-    });
-
-    req.end();
-  });
-
   const pinnedHttpsFetch = async (targetUrl, { headers: reqHeaders, signal, dnsInfo }) => {
-    const parsed = new URL(targetUrl);
-    if (parsed.protocol !== 'https:') {
-      throw new Error(`non-HTTPS request protocol (${parsed.protocol})`);
-    }
-    const hostname = dnsInfo?.hostname || parsed.hostname.toLowerCase().replace(/\.+$/, '').replace(/^\[|\]$/g, '');
-    const addresses = Array.isArray(dnsInfo?.addresses) ? dnsInfo.addresses : [];
-    if (addresses.length === 0) {
-      throw new Error(`DNS lookup returned no addresses for ${hostname}`);
-    }
+    const u = new URL(targetUrl);
+    const host = dnsInfo?.hostname || u.hostname.toLowerCase().replace(/\.+$|^\[|\]$/g, '');
+    const addrs = dnsInfo?.addresses || [];
+    if (!addrs.length) throw new Error(`DNS lookup returned no addresses for ${host}`);
+    const abortErr = () => (signal?.reason instanceof Error ? signal.reason : Object.assign(new Error('aborted'), { name: 'AbortError' }));
+    const hdrs = { ...Object.fromEntries(Object.entries(reqHeaders || {}).filter(([k]) => k.toLowerCase() !== 'host')), host: u.host };
     let lastErr = null;
-    for (let i = 0; i < addresses.length; i += 1) {
-      if (signal?.aborted) {
-        if (signal.reason instanceof Error) throw signal.reason;
-        const abortErr = new Error('The operation was aborted');
-        abortErr.name = 'AbortError';
-        throw abortErr;
-      }
+    for (const { address, family } of addrs) {
+      if (signal?.aborted) throw abortErr();
       try {
-        return await pinnedHttpsRequestOnce(parsed, {
-          hostname,
-          pinned: addresses[i],
-          headers: reqHeaders,
-          signal,
+        return await new Promise((resolve, reject) => {
+          let done = false;
+          let req;
+          let res;
+          const off = () => signal?.removeEventListener?.('abort', onAbort);
+          const onAbort = () => {
+            const e = abortErr();
+            try { res?.destroy?.(e); req?.destroy?.(e); } catch (ce) { ignoreCleanupError(ce); }
+            if (!done) { done = true; reject(e); }
+          };
+          if (signal?.aborted) return onAbort();
+          signal?.addEventListener?.('abort', onAbort, { once: true });
+          try {
+            req = httpsRequestImpl({
+              protocol: 'https:',
+              hostname: address,
+              port: u.port ? Number(u.port) : 443,
+              family,
+              path: `${u.pathname}${u.search}`,
+              method: 'GET',
+              headers: hdrs,
+              ...(isIP(host) ? {} : { servername: host }),
+              lookup: (_h, o, cb) => (typeof o === 'function' ? o : cb)(null, o?.all ? [{ address, family }] : address, o?.all ? undefined : family),
+            });
+          } catch (e) { off(); done = true; reject(e); return; }
+          req.on('response', (r) => {
+            if (done || signal?.aborted) { off(); try { r.destroy?.(); } catch (ce) { ignoreCleanupError(ce); } return; }
+            done = true;
+            res = r;
+            r.once('close', off);
+            r.once('end', off);
+            r.once('error', off);
+            const status = Number(r.statusCode || 0);
+            const body = new ReadableStream({
+              start(c) {
+                let cDone = false;
+                const fin = (e) => { if (!cDone) { cDone = true; e ? c.error(e) : c.close(); } };
+                r.on('data', (d) => { if (!cDone) { c.enqueue(d instanceof Uint8Array ? d : Buffer.from(d)); if (c.desiredSize <= 0) r.pause?.(); } });
+                r.on('end', () => fin());
+                r.on('error', fin);
+                r.on('aborted', () => fin(new Error('aborted')));
+                r.on('close', () => fin(r.complete === false ? new Error('aborted') : null));
+              },
+              pull() { r.resume?.(); },
+              cancel() { try { r.destroy?.(); req.destroy?.(); } catch (ce) { ignoreCleanupError(ce); } },
+            });
+            resolve({ ok: status >= 200 && status < 300, status, headers: r.headers || {}, body });
+          });
+          req.on('error', (e) => { off(); if (!done) { done = true; reject(e); } });
+          req.end();
         });
-      } catch (err) {
-        lastErr = err;
-        if (signal?.aborted) throw err;
+      } catch (e) {
+        lastErr = e;
+        if (signal?.aborted) throw e;
       }
     }
-    throw lastErr || new Error(`HTTPS request failed for ${hostname}`);
+    throw lastErr || new Error(`HTTPS request failed for ${host}`);
   };
 
   const fetchWithTimeout = async (url, { timeoutMs = textTimeoutMs, headers = {}, maxBytes = textMaxBytes, requireNonEmpty = false, maxRedirects = DEFAULT_MAX_REDIRECTS, allowCustomHost = false } = {}) => {
@@ -835,18 +670,10 @@ export function createPluginAutoUpdater({
     };
     const assertDnsSafe = async (targetUrl) => {
       if (!effectiveDnsLookup) return null;
-      const rawHost = new URL(targetUrl).hostname.toLowerCase().replace(/\.+$/, '');
-      const hostname = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
-      if (!hostname || isBlockedIpOrLocalHost(hostname)) {
-        throw new Error(`blocked loopback/private/link-local host (${hostname || 'empty'})`);
-      }
-      const literalIpVersion = isIP(hostname);
-      if (literalIpVersion !== 0) {
-        return {
-          hostname,
-          addresses: [{ address: hostname, family: literalIpVersion }],
-        };
-      }
+      const hostname = new URL(targetUrl).hostname.toLowerCase().replace(/\.+$|^\[|\]$/g, '');
+      if (!hostname || isBlockedIpOrLocalHost(hostname)) throw new Error(`blocked loopback/private/link-local host (${hostname || 'empty'})`);
+      const lit = isIP(hostname);
+      if (lit) return { hostname, addresses: [{ address: hostname, family: lit }] };
       let records;
       try {
         records = await race(effectiveDnsLookup(hostname, { all: true, verbatim: true }));
@@ -855,26 +682,22 @@ export function createPluginAutoUpdater({
         throw new Error(`DNS lookup failed for ${hostname}: ${err?.message || err}`);
       }
       const list = Array.isArray(records) ? records : (records ? [records] : []);
-      if (list.length === 0) {
-        throw new Error(`DNS lookup returned no addresses for ${hostname}`);
-      }
-      const validated = [];
+      if (!list.length) throw new Error(`DNS lookup returned no addresses for ${hostname}`);
+      const addresses = [];
       const seen = new Set();
       for (const rec of list) {
-        const rawAddr = typeof rec === 'string' ? rec : rec?.address;
-        const addr = typeof rawAddr === 'string' ? rawAddr.trim() : '';
-        const ipVersion = isIP(addr);
-        if (!addr || ipVersion === 0 || isBlockedIpOrLocalHost(addr)) {
-          throw new Error(`DNS resolution for ${hostname} returned blocked IP (${addr || 'empty'})`);
-        }
-        const family = rec?.family === 6 || ipVersion === 6 ? 6 : 4;
-        const key = `${family}:${addr}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          validated.push({ address: addr, family });
-        }
+        const addr = String((typeof rec === 'string' ? rec : rec?.address) || '').trim();
+        const v = isIP(addr);
+        if (!addr || !v || isBlockedIpOrLocalHost(addr)) throw new Error(`DNS resolution for ${hostname} returned blocked IP (${addr || 'empty'})`);
+        const family = rec?.family === 6 || v === 6 ? 6 : 4;
+        if (!seen.has(addr)) { seen.add(addr); addresses.push({ address: addr, family }); }
       }
-      return { hostname, addresses: validated };
+      return { hostname, addresses };
+    };
+    const checkAborted = () => {
+      if (timedOut || controller.signal.aborted) {
+        throw timedOut ? timeoutErr : (controller.signal.reason || new Error('aborted'));
+      }
     };
     const timer = setTimeout(() => { timedOut = true; abortNow(timeoutErr); }, timeoutMs);
     timer.unref?.();
@@ -882,13 +705,9 @@ export function createPluginAutoUpdater({
       let currentUrl = initialCheck.url;
       let resp = null;
       for (let redirectCount = 0; ; redirectCount += 1) {
-        if (timedOut || controller.signal.aborted) {
-          throw timedOut ? timeoutErr : (controller.signal.reason || new Error('aborted'));
-        }
+        checkAborted();
         const dnsInfo = await assertDnsSafe(currentUrl);
-        if (timedOut || controller.signal.aborted) {
-          throw timedOut ? timeoutErr : (controller.signal.reason || new Error('aborted'));
-        }
+        checkAborted();
         const reqHeaders = { 'user-agent': `GrassBag-Gbridge/${bridgeVersion}`, ...headers };
         const fp = Promise.resolve().then(() => (
           isDefaultFetch
@@ -943,9 +762,9 @@ export function createPluginAutoUpdater({
         let total = 0;
         try {
           while (true) {
-            if (timedOut || controller.signal.aborted) throw timedOut ? timeoutErr : (controller.signal.reason || new Error('aborted'));
+            checkAborted();
             const { done, value } = await race(reader.read());
-            if (timedOut || controller.signal.aborted) throw timedOut ? timeoutErr : (controller.signal.reason || new Error('aborted'));
+            checkAborted();
             if (done) break;
             if (value == null) continue;
             const c = value instanceof Uint8Array ? value : Buffer.from(value);
@@ -954,14 +773,7 @@ export function createPluginAutoUpdater({
               const err = new Error(`response body exceeded limit (${maxBytes} bytes)`);
               activeReader = null;
               if (!controller.signal.aborted) controller.abort(err);
-              try {
-                await Promise.race([
-                  Promise.resolve(reader.cancel?.(err)),
-                  new Promise((r) => setTimeout(r, 50).unref?.()),
-                ]);
-              } catch (e) {
-                ignoreCleanupError(e);
-              }
+              await cancelStreamAndWait(reader, err);
               throw err;
             }
             chunks.push(c);
@@ -982,7 +794,7 @@ export function createPluginAutoUpdater({
           throw err;
         }
       }
-      if (timedOut || controller.signal.aborted) throw timedOut ? timeoutErr : (controller.signal.reason || new Error('aborted'));
+      checkAborted();
       if (requireNonEmpty && buf.length === 0) throw new Error('invalid tarball size (0 bytes)');
       return buf;
     } finally {
@@ -1065,7 +877,6 @@ export function createPluginAutoUpdater({
       );
     }
     const sumsDownloadUrl = assertTrustedReleaseAssetUrl(sumsAsset.browser_download_url, 'SHA256SUMS.txt');
-    // Always query direct GitHub FIRST for SHA256SUMS.txt so mirrors cannot spoof expected digests.
     const sumsRes = await fetchFirstOkTextWithSource(
       buildMirrorCandidates(sumsDownloadUrl, { directFirst: true }),
       { timeoutMs: jsonTimeoutMs },
@@ -1074,22 +885,12 @@ export function createPluginAutoUpdater({
     const sumsFromProxy = isProxyUrl(sumsRes.url);
     const expectedSha256 = parseSha256SumsForAsset(sumsText, 'dsh-gbridge.tgz');
     if (!expectedSha256 || !HEX64_RE.test(expectedSha256)) {
-      throw new GbridgeError(
-        502,
-        'gbridge/missing_asset_digest',
-        `SHA256SUMS.txt in ${releaseTag || 'latest'} does not contain a valid SHA-256 for dsh-gbridge.tgz`,
-      );
+      throw new GbridgeError(502, 'gbridge/missing_asset_digest', `SHA256SUMS.txt in ${releaseTag || 'latest'} does not contain a valid SHA-256 for dsh-gbridge.tgz`);
     }
     const meta = parseReleaseBridgeMetadata(release?.body || '');
     if (meta.sha256 && meta.sha256 !== expectedSha256) {
-      throw new GbridgeError(
-        502,
-        'gbridge/release_digest_mismatch',
-        `Release metadata sha256 (${meta.sha256}) disagrees with SHA256SUMS.txt (${expectedSha256})`,
-      );
+      throw new GbridgeError(502, 'gbridge/release_digest_mismatch', `Release metadata sha256 (${meta.sha256}) disagrees with SHA256SUMS.txt (${expectedSha256})`);
     }
-    // Digest is direct-anchored if SHA256SUMS.txt was fetched directly from GitHub,
-    // or if direct release metadata explicitly anchored the same SHA-256 digest.
     const digestDirectAnchored = !sumsFromProxy || (!releaseFromProxy && Boolean(meta.sha256) && meta.sha256 === expectedSha256);
 
     const remoteVersion = meta.version || null;
@@ -1136,8 +937,6 @@ export function createPluginAutoUpdater({
       }
     }
 
-    // Never allow .tgz to fall back to the third-party proxy unless the expected SHA-256
-    // was anchored by a direct (non-proxy) GitHub fetch; prevents single-point proxy forgery.
     const tarballUrls = bridgeUpdate.digestDirectAnchored === true
       ? buildMirrorCandidates(trustedDownloadUrl, { directFirst: false })
       : [trustedDownloadUrl];
@@ -1163,7 +962,6 @@ export function createPluginAutoUpdater({
       throw err;
     }
 
-    // Prune older staged tarballs by mtimeMs descending (keep finalPath + newest prior file).
     try {
       const prior = sortByMtimeDesc(
         readdirSync(cacheDirPath)
@@ -1339,19 +1137,8 @@ export function createPluginAutoUpdater({
     return inFlightCheck;
   };
 
-  const clearIdleRetryTimer = () => {
-    if (idleRetryTimer) {
-      clearTimeout(idleRetryTimer);
-      idleRetryTimer = null;
-    }
-  };
-
-  const clearDetachSwapTimer = () => {
-    if (detachSwapTimer) {
-      clearTimeout(detachSwapTimer);
-      detachSwapTimer = null;
-    }
-  };
+  const clearIdleRetryTimer = () => { if (idleRetryTimer) { clearTimeout(idleRetryTimer); idleRetryTimer = null; } };
+  const clearDetachSwapTimer = () => { if (detachSwapTimer) { clearTimeout(detachSwapTimer); detachSwapTimer = null; } };
 
   const scheduleIdleRetry = () => {
     if (disposed || idleRetryTimer) return;
@@ -1406,35 +1193,24 @@ export function createPluginAutoUpdater({
         lastError: null,
       });
       try {
-        if (hasHmr) {
-          const rmRes = await pm.removeBundle('dsh-gbridge');
-          if (rmRes?.application === 'failed' || rmRes?.application === 'cancelled') {
-            throw new Error(String(rmRes?.error || rmRes?.reason || `removeBundle returned ${rmRes.application}`));
+        const assertApplied = (res, op) => {
+          if (res?.application === 'failed' || res?.application === 'cancelled') {
+            throw new Error(String(res?.error || res?.reason || `${op} returned ${res.application}`));
           }
-          const insRes = await pm.installBundle(stagedTgzPath, { enabled: true });
-          if (insRes?.application === 'failed' || insRes?.application === 'cancelled') {
-            throw new Error(String(insRes?.error || insRes?.reason || `installBundle returned ${insRes.application}`));
-          }
-          runtimeStatus.phase = insRes?.application === 'restart-required' ? 'restart-required' : 'idle';
-          runtimeStatus.bridgeUpdate = {
-            ...bridgeUpdate,
-            currentVersion: bridgeUpdate.latestVersion || bridgeVersion,
-            updateAvailable: false,
-          };
-          onPluginMutated?.();
-          return { ok: true, application: insRes?.application || 'applied', reloading: true };
-        }
+        };
+        if (hasHmr) assertApplied(await pm.removeBundle('dsh-gbridge'), 'removeBundle');
         const insRes = await pm.installBundle(stagedTgzPath, { enabled: true });
-        if (insRes?.application === 'failed' || insRes?.application === 'cancelled') {
-          throw new Error(String(insRes?.error || insRes?.reason || `installBundle returned ${insRes.application}`));
-        }
-        runtimeStatus.phase = 'restart-required';
+        assertApplied(insRes, 'installBundle');
+        runtimeStatus.phase = !hasHmr || insRes?.application === 'restart-required' ? 'restart-required' : 'idle';
         runtimeStatus.bridgeUpdate = {
           ...bridgeUpdate,
+          ...(hasHmr ? { currentVersion: bridgeUpdate.latestVersion || bridgeVersion } : {}),
           updateAvailable: false,
         };
         onPluginMutated?.();
-        return { ok: true, application: insRes?.application || 'restart-required', restartRequired: true };
+        return hasHmr
+          ? { ok: true, application: insRes?.application || 'applied', reloading: true }
+          : { ok: true, application: insRes?.application || 'restart-required', restartRequired: true };
       } catch (err) {
         const errMsg = String(err?.message || err);
         if (hasHmr && rollbackSpec) {
@@ -1444,13 +1220,7 @@ export function createPluginAutoUpdater({
             logger?.error?.('[gbridge] auto-update rollback failed:', rbErr?.message || rbErr);
           }
         }
-        savePersistedState({
-          installedVersion: prevPersisted.installedVersion,
-          installedSha256: prevPersisted.installedSha256,
-          installedReleaseTag: prevPersisted.installedReleaseTag,
-          lastUpdatedAt: prevPersisted.lastUpdatedAt,
-          lastError: errMsg,
-        });
+        savePersistedState({ ...prevPersisted, lastError: errMsg });
         runtimeStatus.phase = 'error';
         throw err;
       }
@@ -1523,38 +1293,19 @@ export function createPluginAutoUpdater({
             (p) => p.updateAvailable && (!nameFilter || nameFilter.has(p.name)),
           );
           for (const item of toUpdate) {
+            const base = { name: item.name, fromVersion: item.currentVersion, toVersion: item.latestVersion };
             try {
               const res = await updateRegistryBundleSafe(item.name, item.latestVersion, peer);
               const app = String(res?.application || 'applied');
               if (app === 'failed' || app === 'cancelled') {
-                updatedPlugins.push({
-                  name: item.name,
-                  fromVersion: item.currentVersion,
-                  toVersion: item.latestVersion,
-                  ok: false,
-                  application: app,
-                  error: String(res?.error || res?.reason || app),
-                });
+                updatedPlugins.push({ ...base, ok: false, application: app, error: String(res?.error || res?.reason || app) });
               } else {
-                const prevVer = item.currentVersion;
                 item.currentVersion = item.latestVersion;
                 item.updateAvailable = false;
-                updatedPlugins.push({
-                  name: item.name,
-                  fromVersion: prevVer,
-                  toVersion: item.latestVersion,
-                  ok: true,
-                  application: app,
-                });
+                updatedPlugins.push({ ...base, ok: true, application: app });
               }
             } catch (err) {
-              updatedPlugins.push({
-                name: item.name,
-                fromVersion: item.currentVersion,
-                toVersion: item.latestVersion,
-                ok: false,
-                error: String(err?.message || err),
-              });
+              updatedPlugins.push({ ...base, ok: false, error: String(err?.message || err) });
             }
           }
           if (updatedPlugins.some((u) => u.ok)) {
@@ -1684,29 +1435,14 @@ export function createPluginAutoUpdater({
 
   const dispose = () => {
     disposed = true;
-    if (startupTimer) {
-      clearTimeout(startupTimer);
-      startupTimer = null;
-    }
-    if (periodicTimer) {
-      clearInterval(periodicTimer);
-      periodicTimer = null;
-    }
+    if (startupTimer) { clearTimeout(startupTimer); startupTimer = null; }
+    if (periodicTimer) { clearInterval(periodicTimer); periodicTimer = null; }
     clearIdleRetryTimer();
     clearDetachSwapTimer();
   };
 
   return {
-    getConfig: () => ({
-      autoUpdateBridge: persisted.autoUpdateBridge,
-      autoUpdatePlugins: persisted.autoUpdatePlugins,
-      installedVersion: persisted.installedVersion,
-      installedSha256: persisted.installedSha256,
-      installedReleaseTag: persisted.installedReleaseTag,
-      lastCheckedAt: persisted.lastCheckedAt,
-      lastUpdatedAt: persisted.lastUpdatedAt,
-      lastError: persisted.lastError,
-    }),
+    getConfig: () => { const { v: _v, ...rest } = persisted; return rest; },
     getSummarySnapshot: () => ({
       autoUpdateBridge: persisted.autoUpdateBridge,
       autoUpdatePlugins: persisted.autoUpdatePlugins,

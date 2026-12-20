@@ -29,9 +29,22 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.Proxy
+import java.net.ProxySelector
+import java.net.Socket
+import java.net.SocketAddress
 import java.net.URI
 import java.net.URL
+import javax.net.SocketFactory
+import javax.net.ssl.HandshakeCompletedListener
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLParameters
+import javax.net.ssl.SSLSession
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
@@ -149,11 +162,20 @@ class RemoteHttpAssetSource(private val rootUrl: String) : RuntimeAssetSource {
         }
         var current = validatedInitial
         for (hop in 0..5) {
-            val conn = (current.openConnection() as HttpURLConnection).apply {
+            val validated = runCatching {
+                RuntimeController.resolveValidatedHttpDownloadTarget(
+                    url = current,
+                    allowLoopback = originIsLoopback,
+                    allowPrivate = false,
+                )
+            }.getOrNull() ?: return null
+            val conn = runCatching {
+                RuntimeController.openPinnedHttpConnection(current, validated)
+            }.getOrNull()?.apply {
                 instanceFollowRedirects = false
                 connectTimeout = connectTimeoutMs
                 readTimeout = readTimeoutMs
-            }
+            } ?: return null
             val code = try {
                 conn.responseCode
             } catch (e: Throwable) {
@@ -6744,8 +6766,14 @@ class RuntimeController private constructor(
             LOOPBACK,
             UNSPECIFIED,
             LINK_LOCAL_OR_METADATA,
+            PRIVATE_OR_RESERVED,
             INVALID,
         }
+
+        internal data class ValidatedHttpTarget(
+            val hostClass: HostClassification,
+            val resolvedAddresses: List<InetAddress>,
+        )
 
         private val CLOUD_METADATA_HOSTS = setOf(
             "metadata.google.internal",
@@ -6900,10 +6928,32 @@ class RuntimeController private constructor(
         private fun classifyIpv4Bytes(v4: ByteArray): HostClassification {
             val b0 = v4[0].toInt() and 0xFF
             val b1 = v4[1].toInt() and 0xFF
+            val b2 = v4[2].toInt() and 0xFF
+            val b3 = v4[3].toInt() and 0xFF
             return when {
                 b0 == 169 && b1 == 254 -> HostClassification.LINK_LOCAL_OR_METADATA
+                // Alibaba Cloud IMDS (100.100.100.200, inside CGNAT 100.64.0.0/10)
+                b0 == 100 && b1 == 100 && b2 == 100 && b3 == 200 -> HostClassification.LINK_LOCAL_OR_METADATA
                 b0 == 127 -> HostClassification.LOOPBACK
                 b0 == 0 -> HostClassification.UNSPECIFIED
+                // RFC 1918 Private-Use: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
+                b0 == 10 -> HostClassification.PRIVATE_OR_RESERVED
+                b0 == 172 && b1 in 16..31 -> HostClassification.PRIVATE_OR_RESERVED
+                b0 == 192 && b1 == 168 -> HostClassification.PRIVATE_OR_RESERVED
+                // RFC 6598 Shared Address Space (CGNAT): 100.64.0.0/10
+                b0 == 100 && b1 in 64..127 -> HostClassification.PRIVATE_OR_RESERVED
+                // IETF Protocol Assignments: 192.0.0.0/24
+                b0 == 192 && b1 == 0 && b2 == 0 -> HostClassification.PRIVATE_OR_RESERVED
+                // Documentation (TEST-NET-1/2/3): 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24
+                b0 == 192 && b1 == 0 && b2 == 2 -> HostClassification.PRIVATE_OR_RESERVED
+                b0 == 198 && b1 == 51 && b2 == 100 -> HostClassification.PRIVATE_OR_RESERVED
+                b0 == 203 && b1 == 0 && b2 == 113 -> HostClassification.PRIVATE_OR_RESERVED
+                // 6to4 Relay Anycast (deprecated): 192.88.99.0/24
+                b0 == 192 && b1 == 88 && b2 == 99 -> HostClassification.PRIVATE_OR_RESERVED
+                // Benchmarking: 198.18.0.0/15
+                b0 == 198 && (b1 == 18 || b1 == 19) -> HostClassification.PRIVATE_OR_RESERVED
+                // Multicast (224.0.0.0/4) & Reserved / Limited Broadcast (240.0.0.0/4)
+                b0 >= 224 -> HostClassification.PRIVATE_OR_RESERVED
                 else -> HostClassification.PUBLIC_OR_OTHER
             }
         }
@@ -6915,22 +6965,137 @@ class RuntimeController private constructor(
             }
             val b0 = v6[0].toInt() and 0xFF
             val b1 = v6[1].toInt() and 0xFF
+            val b2 = v6[2].toInt() and 0xFF
+            val b3 = v6[3].toInt() and 0xFF
+            val b4 = v6[4].toInt() and 0xFF
+            val b5 = v6[5].toInt() and 0xFF
+
+            // Link-Local fe80::/10
             if (b0 == 0xFE && (b1 and 0xC0) == 0x80) {
                 return HostClassification.LINK_LOCAL_OR_METADATA
             }
+            // AWS IPv6 IMDS fd00:ec2::254 (inside ULA fc00::/7)
+            if (b0 == 0xFD && b1 == 0x00 && b2 == 0x0E && b3 == 0xC2 &&
+                (4 until 14).all { v6[it] == 0.toByte() } &&
+                (v6[14].toInt() and 0xFF) == 0x02 &&
+                (v6[15].toInt() and 0xFF) == 0x54
+            ) {
+                return HostClassification.LINK_LOCAL_OR_METADATA
+            }
+            // IPv4-mapped ::ffff:0:0/96
             if ((0 until 10).all { v6[it] == 0.toByte() } && v6[10] == 0xFF.toByte() && v6[11] == 0xFF.toByte()) {
                 return classifyIpv4Bytes(v6.copyOfRange(12, 16))
             }
+            // IPv4-translated (SIIT) ::ffff:0:0:0/96
             if ((0 until 8).all { v6[it] == 0.toByte() } &&
                 v6[8] == 0xFF.toByte() && v6[9] == 0xFF.toByte() &&
                 v6[10] == 0.toByte() && v6[11] == 0.toByte()
             ) {
                 return classifyIpv4Bytes(v6.copyOfRange(12, 16))
             }
+            // IPv4-compatible ::/96 (deprecated)
             if ((0 until 12).all { v6[it] == 0.toByte() }) {
                 return classifyIpv4Bytes(v6.copyOfRange(12, 16))
             }
+            // NAT64 Well-Known Prefix 64:ff9b::/96
+            if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B &&
+                (4 until 12).all { v6[it] == 0.toByte() }
+            ) {
+                val embedded = classifyIpv4Bytes(v6.copyOfRange(12, 16))
+                return if (embedded == HostClassification.LINK_LOCAL_OR_METADATA) {
+                    HostClassification.LINK_LOCAL_OR_METADATA
+                } else {
+                    HostClassification.PRIVATE_OR_RESERVED
+                }
+            }
+            // NAT64 Local-Use Prefix 64:ff9b:1::/48 (covers 64:ff9b:1::/96)
+            if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B && b4 == 0x00 && b5 == 0x01) {
+                if ((6 until 12).all { v6[it] == 0.toByte() } &&
+                    classifyIpv4Bytes(v6.copyOfRange(12, 16)) == HostClassification.LINK_LOCAL_OR_METADATA
+                ) {
+                    return HostClassification.LINK_LOCAL_OR_METADATA
+                }
+                return HostClassification.PRIVATE_OR_RESERVED
+            }
+            // 6to4 2002::/16 (embeds IPv4 in bytes 2..5)
+            if (b0 == 0x20 && b1 == 0x02) {
+                val embedded = classifyIpv4Bytes(v6.copyOfRange(2, 6))
+                return if (embedded == HostClassification.LINK_LOCAL_OR_METADATA) {
+                    HostClassification.LINK_LOCAL_OR_METADATA
+                } else {
+                    HostClassification.PRIVATE_OR_RESERVED
+                }
+            }
+            // Teredo 2001:0000::/32 (embeds bitwise-inverted IPv4 in bytes 12..15)
+            if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00) {
+                val invertedV4 = byteArrayOf(
+                    (v6[12].toInt() xor 0xFF).toByte(),
+                    (v6[13].toInt() xor 0xFF).toByte(),
+                    (v6[14].toInt() xor 0xFF).toByte(),
+                    (v6[15].toInt() xor 0xFF).toByte(),
+                )
+                val embedded = classifyIpv4Bytes(invertedV4)
+                return if (embedded == HostClassification.LINK_LOCAL_OR_METADATA) {
+                    HostClassification.LINK_LOCAL_OR_METADATA
+                } else {
+                    HostClassification.PRIVATE_OR_RESERVED
+                }
+            }
+            // Unique Local Address (ULA) fc00::/7
+            if ((b0 and 0xFE) == 0xFC) {
+                return HostClassification.PRIVATE_OR_RESERVED
+            }
+            // Site-Local (deprecated) fec0::/10
+            if (b0 == 0xFE && (b1 and 0xC0) == 0xC0) {
+                return HostClassification.PRIVATE_OR_RESERVED
+            }
+            // Multicast ff00::/8
+            if (b0 == 0xFF) {
+                return HostClassification.PRIVATE_OR_RESERVED
+            }
+            // Discard-Only 100::/64 (RFC 6666)
+            if (b0 == 0x01 && b1 == 0x00 && (2 until 8).all { v6[it] == 0.toByte() }) {
+                return HostClassification.PRIVATE_OR_RESERVED
+            }
+            // Documentation 2001:db8::/32 (RFC 3849)
+            if (b0 == 0x20 && b1 == 0x01 && b2 == 0x0D && b3 == 0xB8) {
+                return HostClassification.PRIVATE_OR_RESERVED
+            }
+            // Benchmarking 2001:2::/48 (RFC 5180)
+            if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x02 && b4 == 0x00 && b5 == 0x00) {
+                return HostClassification.PRIVATE_OR_RESERVED
+            }
+            // ORCHID / ORCHIDv2 2001:10::/28, 2001:20::/28
+            if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && ((b3 and 0xF0) == 0x10 || (b3 and 0xF0) == 0x20)) {
+                return HostClassification.PRIVATE_OR_RESERVED
+            }
+            // IANA Reserved ::/8 (excluding already-handled prefixes) & fe00::/9
+            if (b0 == 0x00 || (b0 == 0xFE && b1 < 0x80)) {
+                return HostClassification.PRIVATE_OR_RESERVED
+            }
             return HostClassification.PUBLIC_OR_OTHER
+        }
+
+        internal fun classifyInetAddress(address: InetAddress): HostClassification {
+            val bytes = address.address
+            return when (bytes.size) {
+                4 -> classifyIpv4Bytes(bytes)
+                16 -> classifyIpv6Bytes(bytes)
+                else -> HostClassification.INVALID
+            }
+        }
+
+        private fun parseIpLiteralBytes(rawHost: String?): ByteArray? {
+            val trimmed = rawHost?.trim() ?: return null
+            if (trimmed.isEmpty()) return null
+            val isBracketed = trimmed.startsWith('[') && trimmed.endsWith(']')
+            val unbracketed = if (isBracketed) trimmed.substring(1, trimmed.length - 1) else trimmed
+            val normalized = unbracketed.trimEnd('.').lowercase(Locale.ROOT)
+            if (normalized.isEmpty()) return null
+            if (isBracketed || normalized.contains(':')) {
+                return parseIpv6Literal(normalized)
+            }
+            return parseIpv4Literal(normalized)
         }
 
         internal fun classifyHttpHost(rawHost: String?): HostClassification {
@@ -6968,10 +7133,47 @@ class RuntimeController private constructor(
             return HostClassification.PUBLIC_OR_OTHER
         }
 
-        internal fun validateHttpDownloadTarget(
+        private fun enforceHostClassificationPolicy(
+            hostClass: HostClassification,
+            allowLoopback: Boolean,
+            allowPrivate: Boolean,
+            fromDns: Boolean = false,
+        ) {
+            when (hostClass) {
+                HostClassification.INVALID -> throw java.io.IOException(
+                    if (fromDns) "下载地址解析出无效 IP" else "下载地址主机名无效"
+                )
+                HostClassification.LINK_LOCAL_OR_METADATA -> throw java.io.IOException(
+                    if (fromDns) "拒绝访问解析到链路本地或云元数据地址的域名" else "拒绝访问链路本地或云元数据地址"
+                )
+                HostClassification.UNSPECIFIED -> throw java.io.IOException(
+                    if (fromDns) "拒绝访问解析到未指定地址的域名" else "拒绝访问未指定地址"
+                )
+                HostClassification.PRIVATE_OR_RESERVED -> {
+                    if (!allowPrivate) {
+                        throw java.io.IOException(
+                            if (fromDns) "拒绝访问解析到私网或保留地址的域名" else "拒绝访问私网或保留地址"
+                        )
+                    }
+                }
+                HostClassification.LOOPBACK -> {
+                    if (!allowLoopback) {
+                        throw java.io.IOException(
+                            if (fromDns) "拒绝访问解析到本机回环地址的域名" else "拒绝从非回环源访问本机回环地址"
+                        )
+                    }
+                }
+                HostClassification.PUBLIC_OR_OTHER -> Unit
+            }
+        }
+
+        internal fun resolveValidatedHttpDownloadTarget(
             url: URL,
             allowLoopback: Boolean,
-        ): HostClassification {
+            allowPrivate: Boolean = false,
+            dnsLookup: (String) -> Array<InetAddress> = { InetAddress.getAllByName(it) },
+            resolveDns: Boolean = true,
+        ): ValidatedHttpTarget {
             val proto = url.protocol.lowercase(Locale.ROOT)
             if (proto != "http" && proto != "https") {
                 throw java.io.IOException("不支持的下载协议：$proto")
@@ -6998,18 +7200,68 @@ class RuntimeController private constructor(
                 }
             }
             val hostClass = classifyHttpHost(url.host)
-            when (hostClass) {
-                HostClassification.INVALID -> throw java.io.IOException("下载地址主机名无效")
-                HostClassification.LINK_LOCAL_OR_METADATA -> throw java.io.IOException("拒绝访问链路本地或云元数据地址")
-                HostClassification.UNSPECIFIED -> throw java.io.IOException("拒绝访问未指定地址")
-                HostClassification.LOOPBACK -> {
-                    if (!allowLoopback) {
-                        throw java.io.IOException("拒绝从非回环源重定向至本机回环地址")
-                    }
-                }
-                HostClassification.PUBLIC_OR_OTHER -> Unit
+            enforceHostClassificationPolicy(
+                hostClass = hostClass,
+                allowLoopback = allowLoopback,
+                allowPrivate = allowPrivate,
+                fromDns = false,
+            )
+            if (!resolveDns) {
+                return ValidatedHttpTarget(hostClass, emptyList())
             }
-            return hostClass
+            val literalBytes = parseIpLiteralBytes(url.host)
+            if (literalBytes != null) {
+                return ValidatedHttpTarget(hostClass, listOf(InetAddress.getByAddress(literalBytes)))
+            }
+            val trimmedHost = url.host.trim()
+            val unbracketed = if (trimmedHost.startsWith('[') && trimmedHost.endsWith(']')) {
+                trimmedHost.substring(1, trimmedHost.length - 1)
+            } else {
+                trimmedHost
+            }
+            val lookupHost = unbracketed.trimEnd('.')
+            val resolved = try {
+                dnsLookup(lookupHost)
+            } catch (t: Throwable) {
+                throw java.io.IOException("下载地址 DNS 解析失败：$lookupHost", t)
+            }
+            if (resolved.isEmpty()) {
+                throw java.io.IOException("下载地址 DNS 未返回有效 IP：$lookupHost")
+            }
+            var effectiveClass = hostClass
+            for (addr in resolved) {
+                val addrClass = classifyInetAddress(addr)
+                enforceHostClassificationPolicy(
+                    hostClass = addrClass,
+                    allowLoopback = allowLoopback,
+                    allowPrivate = allowPrivate,
+                    fromDns = true,
+                )
+                if (addrClass == HostClassification.LOOPBACK) {
+                    effectiveClass = HostClassification.LOOPBACK
+                } else if (addrClass == HostClassification.PRIVATE_OR_RESERVED &&
+                    effectiveClass != HostClassification.LOOPBACK
+                ) {
+                    effectiveClass = HostClassification.PRIVATE_OR_RESERVED
+                }
+            }
+            return ValidatedHttpTarget(effectiveClass, resolved.toList())
+        }
+
+        internal fun validateHttpDownloadTarget(
+            url: URL,
+            allowLoopback: Boolean,
+            allowPrivate: Boolean = false,
+            dnsLookup: (String) -> Array<InetAddress> = { InetAddress.getAllByName(it) },
+            resolveDns: Boolean = true,
+        ): HostClassification {
+            return resolveValidatedHttpDownloadTarget(
+                url = url,
+                allowLoopback = allowLoopback,
+                allowPrivate = allowPrivate,
+                dnsLookup = dnsLookup,
+                resolveDns = resolveDns,
+            ).hostClass
         }
 
         internal fun validateRestoredRuntimeMirrorUrl(rawUrl: String): String? {
@@ -7023,13 +7275,18 @@ class RuntimeController private constructor(
             val uri = runCatching { URI(clean) }.getOrNull() ?: return null
             if (uri.host.isNullOrBlank()) return null
             val hostClass = runCatching {
-                validateHttpDownloadTarget(parsed, allowLoopback = false)
+                validateHttpDownloadTarget(
+                    url = parsed,
+                    allowLoopback = false,
+                    allowPrivate = false,
+                    resolveDns = false,
+                )
             }.getOrNull() ?: return null
             if (hostClass != HostClassification.PUBLIC_OR_OTHER) return null
             return clean
         }
 
-        internal fun validateInitialHttpDownloadUrl(rawUrl: String): Pair<URL, Boolean> {
+        private fun parseRawInitialDownloadUrl(rawUrl: String): URL {
             if (containsControlChar(rawUrl)) {
                 throw java.io.IOException("下载地址包含非法控制字符")
             }
@@ -7041,15 +7298,30 @@ class RuntimeController private constructor(
             if (preQuery.contains('\\')) {
                 throw java.io.IOException("拒绝含反斜杠混淆的下载地址")
             }
-            val url = URL(trimmed)
-            val hostClass = validateHttpDownloadTarget(url, allowLoopback = true)
+            return URL(trimmed)
+        }
+
+        internal fun validateInitialHttpDownloadUrl(
+            rawUrl: String,
+            allowLoopback: Boolean? = null,
+            allowPrivate: Boolean = false,
+            dnsLookup: (String) -> Array<InetAddress> = { InetAddress.getAllByName(it) },
+        ): Pair<URL, Boolean> {
+            val url = parseRawInitialDownloadUrl(rawUrl)
+            val literalClass = classifyHttpHost(url.host)
+            val effectiveAllowLoopback = allowLoopback ?: (literalClass == HostClassification.LOOPBACK)
+            val hostClass = validateHttpDownloadTarget(
+                url = url,
+                allowLoopback = effectiveAllowLoopback,
+                allowPrivate = allowPrivate,
+                dnsLookup = dnsLookup,
+            )
             return url to (hostClass == HostClassification.LOOPBACK)
         }
 
-        internal fun resolveValidatedRedirectUrl(
+        private fun resolveRedirectUrlSyntaxAndScheme(
             currentUrl: URL,
             rawLocation: String?,
-            originIsLoopback: Boolean,
             requireHttps: Boolean = false,
         ): URL {
             if (rawLocation == null || containsControlChar(rawLocation)) {
@@ -7072,8 +7344,399 @@ class RuntimeController private constructor(
             if ((requireHttps || currentProto == "https") && nextProto != "https") {
                 throw java.io.IOException("拒绝从 HTTPS 降级重定向至非加密协议：$nextProto")
             }
-            validateHttpDownloadTarget(resolved, allowLoopback = originIsLoopback)
             return resolved
+        }
+
+        internal fun resolveValidatedRedirectUrl(
+            currentUrl: URL,
+            rawLocation: String?,
+            originIsLoopback: Boolean,
+            requireHttps: Boolean = false,
+            allowPrivate: Boolean = false,
+            dnsLookup: (String) -> Array<InetAddress> = { InetAddress.getAllByName(it) },
+        ): URL {
+            val resolved = resolveRedirectUrlSyntaxAndScheme(
+                currentUrl = currentUrl,
+                rawLocation = rawLocation,
+                requireHttps = requireHttps,
+            )
+            validateHttpDownloadTarget(
+                url = resolved,
+                allowLoopback = originIsLoopback,
+                allowPrivate = allowPrivate,
+                dnsLookup = dnsLookup,
+            )
+            return resolved
+        }
+
+        internal class PinnedSocketFactory(
+            private val pinnedAddresses: List<InetAddress>,
+            private val delegate: SocketFactory = SocketFactory.getDefault(),
+        ) : SocketFactory() {
+            init {
+                require(pinnedAddresses.isNotEmpty()) { "pinnedAddresses must not be empty" }
+            }
+
+            internal fun connectPinned(port: Int, timeoutMs: Int = 0): Socket {
+                var lastError: java.io.IOException? = null
+                for (addr in pinnedAddresses) {
+                    val sock = delegate.createSocket()
+                    try {
+                        sock.connect(InetSocketAddress(addr, port), timeoutMs)
+                        return sock
+                    } catch (e: java.io.IOException) {
+                        runCatching { sock.close() }
+                        lastError = e
+                    }
+                }
+                throw lastError ?: java.io.IOException("无法连接到已校验的固定 IP")
+            }
+
+            override fun createSocket(): Socket = object : Socket() {
+                override fun connect(endpoint: SocketAddress) {
+                    connect(endpoint, 0)
+                }
+
+                override fun connect(endpoint: SocketAddress, timeout: Int) {
+                    val port = (endpoint as? InetSocketAddress)?.port
+                        ?: throw java.io.IOException("不支持的连接地址类型")
+                    super.connect(InetSocketAddress(pinnedAddresses.first(), port), timeout)
+                }
+            }
+
+            override fun createSocket(host: String, port: Int): Socket =
+                connectPinned(port)
+
+            override fun createSocket(
+                host: String,
+                port: Int,
+                localHost: InetAddress,
+                localPort: Int,
+            ): Socket {
+                var lastError: java.io.IOException? = null
+                for (addr in pinnedAddresses) {
+                    val sock = delegate.createSocket()
+                    try {
+                        sock.bind(InetSocketAddress(localHost, localPort))
+                        sock.connect(InetSocketAddress(addr, port))
+                        return sock
+                    } catch (e: java.io.IOException) {
+                        runCatching { sock.close() }
+                        lastError = e
+                    }
+                }
+                throw lastError ?: java.io.IOException("无法连接到已校验的固定 IP")
+            }
+
+            override fun createSocket(host: InetAddress, port: Int): Socket =
+                connectPinned(port)
+
+            override fun createSocket(
+                address: InetAddress,
+                port: Int,
+                localAddress: InetAddress,
+                localPort: Int,
+            ): Socket = createSocket(address.hostAddress ?: "", port, localAddress, localPort)
+        }
+
+        internal class PinnedSSLSocketFactory(
+            private val delegate: SSLSocketFactory,
+            private val expectedHost: String,
+            private val pinnedAddresses: List<InetAddress>,
+            private val tcpFactory: PinnedSocketFactory = PinnedSocketFactory(pinnedAddresses),
+        ) : SSLSocketFactory() {
+            init {
+                require(pinnedAddresses.isNotEmpty()) { "pinnedAddresses must not be empty" }
+            }
+
+            private fun isPinnedPeer(addr: InetAddress?): Boolean {
+                val peerBytes = addr?.address ?: return false
+                return pinnedAddresses.any { it.address.contentEquals(peerBytes) }
+            }
+
+            internal fun configureSni(sslSocket: SSLSocket): SSLSocket {
+                val params = sslSocket.sslParameters
+                val unbracketed = if (expectedHost.startsWith('[') && expectedHost.endsWith(']')) {
+                    expectedHost.substring(1, expectedHost.length - 1)
+                } else {
+                    expectedHost
+                }
+                val isIpLiteral = parseIpLiteralBytes(unbracketed) != null
+                if (!isIpLiteral && unbracketed.isNotEmpty()) {
+                    runCatching {
+                        params.serverNames = listOf(SNIHostName(unbracketed))
+                    }
+                }
+                params.endpointIdentificationAlgorithm = "HTTPS"
+                sslSocket.sslParameters = params
+                return sslSocket
+            }
+
+            private fun wrapConnectedSocket(rawSocket: Socket, port: Int, autoClose: Boolean): SSLSocket {
+                val ssl = delegate.createSocket(rawSocket, expectedHost, port, autoClose) as SSLSocket
+                return configureSni(ssl)
+            }
+
+            override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
+
+            override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
+
+            override fun createSocket(): Socket = PinnedDeferredSSLSocket(this, tcpFactory)
+
+            override fun createSocket(s: Socket, host: String, port: Int, autoClose: Boolean): Socket {
+                if (isPinnedPeer(s.inetAddress)) {
+                    return wrapConnectedSocket(s, port, autoClose)
+                }
+                if (autoClose) {
+                    runCatching { s.close() }
+                }
+                val pinnedRaw = tcpFactory.connectPinned(port)
+                return wrapConnectedSocket(pinnedRaw, port, true)
+            }
+
+            override fun createSocket(host: String, port: Int): Socket {
+                val raw = tcpFactory.connectPinned(port)
+                return wrapConnectedSocket(raw, port, true)
+            }
+
+            override fun createSocket(
+                host: String,
+                port: Int,
+                localHost: InetAddress,
+                localPort: Int,
+            ): Socket {
+                val raw = tcpFactory.createSocket(host, port, localHost, localPort)
+                return wrapConnectedSocket(raw, port, true)
+            }
+
+            override fun createSocket(host: InetAddress, port: Int): Socket {
+                val raw = tcpFactory.connectPinned(port)
+                return wrapConnectedSocket(raw, port, true)
+            }
+
+            override fun createSocket(
+                address: InetAddress,
+                port: Int,
+                localAddress: InetAddress,
+                localPort: Int,
+            ): Socket {
+                val raw = tcpFactory.createSocket(address, port, localAddress, localPort)
+                return wrapConnectedSocket(raw, port, true)
+            }
+
+            private class PinnedDeferredSSLSocket(
+                private val owner: PinnedSSLSocketFactory,
+                private val tcpFactory: PinnedSocketFactory,
+            ) : SSLSocket() {
+                @Volatile
+                private var active: SSLSocket? = null
+                private var pendingSoTimeout: Int? = null
+                private var pendingTcpNoDelay: Boolean? = null
+                private var pendingKeepAlive: Boolean? = null
+                private var pendingCipherSuites: Array<String>? = null
+                private var pendingProtocols: Array<String>? = null
+                private var pendingUseClientMode: Boolean? = null
+                private var pendingNeedClientAuth: Boolean? = null
+                private var pendingWantClientAuth: Boolean? = null
+                private var pendingEnableSessionCreation: Boolean? = null
+                private var pendingSslParameters: SSLParameters? = null
+                private val pendingListeners = ArrayList<HandshakeCompletedListener>()
+                @Volatile
+                private var closedBeforeConnect = false
+
+                private fun requireActive(): SSLSocket =
+                    active ?: throw java.io.IOException("Pinned SSLSocket 尚未连接")
+
+                override fun connect(endpoint: SocketAddress) {
+                    connect(endpoint, 0)
+                }
+
+                override fun connect(endpoint: SocketAddress, timeout: Int) {
+                    if (closedBeforeConnect) throw java.io.IOException("Socket 已关闭")
+                    val port = (endpoint as? InetSocketAddress)?.port
+                        ?: throw java.io.IOException("不支持的连接地址类型")
+                    val raw = tcpFactory.connectPinned(port, timeout)
+                    val ssl = owner.wrapConnectedSocket(raw, port, true)
+                    pendingSoTimeout?.let { ssl.soTimeout = it }
+                    pendingTcpNoDelay?.let { ssl.tcpNoDelay = it }
+                    pendingKeepAlive?.let { ssl.keepAlive = it }
+                    pendingCipherSuites?.let { ssl.enabledCipherSuites = it }
+                    pendingProtocols?.let { ssl.enabledProtocols = it }
+                    pendingUseClientMode?.let { ssl.useClientMode = it }
+                    pendingNeedClientAuth?.let { ssl.needClientAuth = it }
+                    pendingWantClientAuth?.let { ssl.wantClientAuth = it }
+                    pendingEnableSessionCreation?.let { ssl.enableSessionCreation = it }
+                    pendingSslParameters?.let {
+                        ssl.sslParameters = it
+                        owner.configureSni(ssl)
+                    }
+                    for (l in pendingListeners) {
+                        ssl.addHandshakeCompletedListener(l)
+                    }
+                    active = ssl
+                }
+
+                override fun close() {
+                    closedBeforeConnect = true
+                    active?.close()
+                }
+
+                override fun isConnected(): Boolean = active?.isConnected == true
+                override fun isClosed(): Boolean = active?.isClosed ?: closedBeforeConnect
+                override fun getInputStream(): InputStream = requireActive().inputStream
+                override fun getOutputStream(): java.io.OutputStream = requireActive().outputStream
+                override fun getInetAddress(): InetAddress? = active?.inetAddress
+                override fun getLocalAddress(): InetAddress = active?.localAddress ?: InetAddress.getLoopbackAddress()
+                override fun getPort(): Int = active?.port ?: 0
+                override fun getLocalPort(): Int = active?.localPort ?: -1
+                override fun getRemoteSocketAddress(): SocketAddress? = active?.remoteSocketAddress
+                override fun getLocalSocketAddress(): SocketAddress? = active?.localSocketAddress
+                override fun shutdownInput() = requireActive().shutdownInput()
+                override fun shutdownOutput() = requireActive().shutdownOutput()
+
+                override fun setSoTimeout(timeout: Int) {
+                    pendingSoTimeout = timeout
+                    active?.soTimeout = timeout
+                }
+
+                override fun getSoTimeout(): Int = active?.soTimeout ?: (pendingSoTimeout ?: 0)
+
+                override fun setTcpNoDelay(on: Boolean) {
+                    pendingTcpNoDelay = on
+                    active?.tcpNoDelay = on
+                }
+
+                override fun getTcpNoDelay(): Boolean = active?.tcpNoDelay ?: (pendingTcpNoDelay ?: false)
+
+                override fun setKeepAlive(on: Boolean) {
+                    pendingKeepAlive = on
+                    active?.keepAlive = on
+                }
+
+                override fun getKeepAlive(): Boolean = active?.keepAlive ?: (pendingKeepAlive ?: false)
+
+                override fun getSupportedCipherSuites(): Array<String> =
+                    active?.supportedCipherSuites ?: owner.supportedCipherSuites
+
+                override fun getEnabledCipherSuites(): Array<String> =
+                    active?.enabledCipherSuites ?: (pendingCipherSuites ?: owner.defaultCipherSuites)
+
+                override fun setEnabledCipherSuites(suites: Array<String>) {
+                    pendingCipherSuites = suites
+                    active?.enabledCipherSuites = suites
+                }
+
+                override fun getSupportedProtocols(): Array<String> =
+                    active?.supportedProtocols ?: arrayOf("TLSv1.2", "TLSv1.3")
+
+                override fun getEnabledProtocols(): Array<String> =
+                    active?.enabledProtocols ?: (pendingProtocols ?: arrayOf("TLSv1.2", "TLSv1.3"))
+
+                override fun setEnabledProtocols(protocols: Array<String>) {
+                    pendingProtocols = protocols
+                    active?.enabledProtocols = protocols
+                }
+
+                override fun getSession(): SSLSession = requireActive().session
+
+                override fun addHandshakeCompletedListener(listener: HandshakeCompletedListener) {
+                    val cur = active
+                    if (cur != null) cur.addHandshakeCompletedListener(listener) else pendingListeners.add(listener)
+                }
+
+                override fun removeHandshakeCompletedListener(listener: HandshakeCompletedListener) {
+                    active?.removeHandshakeCompletedListener(listener)
+                    pendingListeners.remove(listener)
+                }
+
+                override fun startHandshake() = requireActive().startHandshake()
+
+                override fun setUseClientMode(mode: Boolean) {
+                    pendingUseClientMode = mode
+                    active?.useClientMode = mode
+                }
+
+                override fun getUseClientMode(): Boolean = active?.useClientMode ?: (pendingUseClientMode ?: true)
+
+                override fun setNeedClientAuth(need: Boolean) {
+                    pendingNeedClientAuth = need
+                    active?.needClientAuth = need
+                }
+
+                override fun getNeedClientAuth(): Boolean = active?.needClientAuth ?: (pendingNeedClientAuth ?: false)
+
+                override fun setWantClientAuth(want: Boolean) {
+                    pendingWantClientAuth = want
+                    active?.wantClientAuth = want
+                }
+
+                override fun getWantClientAuth(): Boolean = active?.wantClientAuth ?: (pendingWantClientAuth ?: false)
+
+                override fun setEnableSessionCreation(flag: Boolean) {
+                    pendingEnableSessionCreation = flag
+                    active?.enableSessionCreation = flag
+                }
+
+                override fun getEnableSessionCreation(): Boolean =
+                    active?.enableSessionCreation ?: (pendingEnableSessionCreation ?: true)
+
+                override fun getSSLParameters(): SSLParameters =
+                    active?.sslParameters ?: (pendingSslParameters ?: SSLParameters())
+
+                override fun setSSLParameters(params: SSLParameters) {
+                    pendingSslParameters = params
+                    active?.let {
+                        it.sslParameters = params
+                        owner.configureSni(it)
+                    }
+                }
+            }
+        }
+
+        private fun selectProxyForDownload(url: URL, hostClass: HostClassification): Proxy {
+            if (hostClass == HostClassification.LOOPBACK) return Proxy.NO_PROXY
+            val uri = runCatching { url.toURI() }.getOrNull() ?: return Proxy.NO_PROXY
+            return runCatching {
+                ProxySelector.getDefault()?.select(uri)?.firstOrNull()
+            }.getOrNull() ?: Proxy.NO_PROXY
+        }
+
+        internal fun openPinnedHttpConnection(
+            url: URL,
+            validated: ValidatedHttpTarget,
+        ): HttpURLConnection {
+            val proxy = selectProxyForDownload(url, validated.hostClass)
+            if (proxy.type() != Proxy.Type.DIRECT) {
+                return url.openConnection(proxy) as HttpURLConnection
+            }
+            val pinned = validated.resolvedAddresses
+            if (url.protocol.equals("https", ignoreCase = true)) {
+                val conn = url.openConnection(Proxy.NO_PROXY) as HttpsURLConnection
+                if (pinned.isNotEmpty()) {
+                    conn.sslSocketFactory = PinnedSSLSocketFactory(
+                        delegate = conn.sslSocketFactory,
+                        expectedHost = url.host,
+                        pinnedAddresses = pinned,
+                    )
+                }
+                return conn
+            }
+            // Direct HTTP: pin to validated IP literal while preserving original Host header.
+            val isIpLiteral = parseIpLiteralBytes(url.host) != null
+            if (isIpLiteral || pinned.isEmpty()) {
+                return url.openConnection(Proxy.NO_PROXY) as HttpURLConnection
+            }
+            val pinnedAddr = pinned.first()
+            val literalHost = if (pinnedAddr.address.size == 16) {
+                "[${pinnedAddr.hostAddress}]"
+            } else {
+                pinnedAddr.hostAddress ?: url.host
+            }
+            val pinnedUrl = URL(url.protocol, literalHost, url.port, url.file)
+            val hostHeader = if (url.port != -1) "${url.host}:${url.port}" else url.host
+            return (pinnedUrl.openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
+                setRequestProperty("Host", hostHeader)
+            }
         }
 
         internal fun openLocalLoopbackBearerConnection(
@@ -7107,19 +7770,22 @@ class RuntimeController private constructor(
             onConnectionChanged: (HttpURLConnection?) -> Unit = {},
             onConnectionClosed: (HttpURLConnection) -> Unit = {},
             originIsLoopbackOverride: Boolean? = null,
+            allowPrivate: Boolean = false,
+            dnsLookup: (String) -> Array<InetAddress> = { InetAddress.getAllByName(it) },
         ): HttpURLConnection {
-            val (initialUrl, detectedOriginIsLoopback) = validateInitialHttpDownloadUrl(rawUrl)
-            val originIsLoopback = originIsLoopbackOverride ?: detectedOriginIsLoopback
+            val initialUrl = parseRawInitialDownloadUrl(rawUrl)
+            val originIsLoopback = originIsLoopbackOverride
+                ?: (classifyHttpHost(initialUrl.host) == HostClassification.LOOPBACK)
             var currentUrl = initialUrl
             for (hop in 0 until 8) {
                 if (isCancelled()) throw BootstrapCancelledException()
-                val currentClass = validateHttpDownloadTarget(currentUrl, allowLoopback = originIsLoopback || hop == 0)
-                val rawConn = if (currentClass == HostClassification.LOOPBACK) {
-                    currentUrl.openConnection(Proxy.NO_PROXY)
-                } else {
-                    currentUrl.openConnection()
-                }
-                val conn = (rawConn as HttpURLConnection).apply {
+                val validated = resolveValidatedHttpDownloadTarget(
+                    url = currentUrl,
+                    allowLoopback = originIsLoopback,
+                    allowPrivate = allowPrivate,
+                    dnsLookup = dnsLookup,
+                )
+                val conn = openPinnedHttpConnection(currentUrl, validated).apply {
                     instanceFollowRedirects = false
                     connectTimeout = 15_000
                     readTimeout = 30_000
@@ -7151,10 +7817,9 @@ class RuntimeController private constructor(
                     if (rawLoc == null) {
                         throw java.io.IOException("重定向缺少 Location 头 (HTTP $code)")
                     }
-                    currentUrl = resolveValidatedRedirectUrl(
+                    currentUrl = resolveRedirectUrlSyntaxAndScheme(
                         currentUrl = currentUrl,
                         rawLocation = rawLoc,
-                        originIsLoopback = originIsLoopback,
                     )
                     continue
                 }

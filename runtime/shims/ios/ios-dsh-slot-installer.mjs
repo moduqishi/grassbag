@@ -18,7 +18,10 @@
  *      and `lib/bin.js`, with automatic cleanup of `stageDir` on any failure.
  */
 import crypto from 'node:crypto';
+import dns from 'node:dns';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import path from 'node:path';
 import zlib from 'node:zlib';
 
@@ -496,18 +499,24 @@ export function shouldSkipIosPackage(packageName, meta = null, { isOptional = fa
 }
 
 function isLoopbackHostname(hostname) {
-  const h = String(hostname || '').toLowerCase();
-  return h === '127.0.0.1' || h === 'localhost' || h === '[::1]';
+  const h = String(hostname || '').trim().toLowerCase().replace(/\.+$/, '');
+  return h === '127.0.0.1' || h === 'localhost' || h === '[::1]' || h === '::1';
 }
 
 function isPrivateOrLoopbackIpv4(octets) {
-  const [a, b] = octets;
-  if (a === 0 || a === 10 || a === 127) return true;
+  const [a, b, c] = octets;
+  if (a === 0 || a === 10 || a === 127) return true; // Unspecified, RFC 1918, Loopback
   if (a === 100 && b >= 64 && b <= 127) return true; // RFC 6598 CGNAT
   if (a === 169 && b === 254) return true; // Link-local / cloud metadata
   if (a === 172 && b >= 16 && b <= 31) return true; // RFC 1918
+  if (a === 192 && b === 0 && c === 0) return true; // RFC 6890 IETF Protocol Assignments (192.0.0.0/24)
+  if (a === 192 && b === 0 && c === 2) return true; // RFC 5737 TEST-NET-1 (192.0.2.0/24)
+  if (a === 192 && b === 88 && c === 99) return true; // RFC 7526 6to4 Relay Anycast (192.88.99.0/24)
   if (a === 192 && b === 168) return true; // RFC 1918
-  if (a >= 224) return true; // Multicast & reserved
+  if (a === 198 && (b === 18 || b === 19)) return true; // RFC 2544 Benchmarking (198.18.0.0/15)
+  if (a === 198 && b === 51 && c === 100) return true; // RFC 5737 TEST-NET-2 (198.51.100.0/24)
+  if (a === 203 && b === 0 && c === 113) return true; // RFC 5737 TEST-NET-3 (203.0.113.0/24)
+  if (a >= 224) return true; // Multicast & reserved (224.0.0.0/4, 240.0.0.0/4)
   return false;
 }
 
@@ -524,42 +533,138 @@ function parseIpv4Octets(host) {
   return octets;
 }
 
-function isPrivateOrLoopbackHostname(hostname) {
-  const raw = String(hostname || '').trim().toLowerCase().replace(/\.$/, '');
+export function parseIpv6Hextets(rawHost) {
+  if (typeof rawHost !== 'string') return null;
+  let addr = rawHost.trim().toLowerCase();
+  if (addr.startsWith('[') && addr.endsWith(']')) {
+    addr = addr.slice(1, -1);
+  }
+  const zoneIdx = addr.indexOf('%');
+  if (zoneIdx >= 0) {
+    addr = addr.slice(0, zoneIdx);
+  }
+  if (!addr || !addr.includes(':')) return null;
+
+  // Expand embedded IPv4 tail (e.g. ::ffff:127.0.0.1, ::127.0.0.1, 64:ff9b::10.0.0.1)
+  const lastColon = addr.lastIndexOf(':');
+  const tail = addr.slice(lastColon + 1);
+  if (tail.includes('.')) {
+    const v4 = parseIpv4Octets(tail);
+    if (!v4) return null;
+    const hi = ((v4[0] << 8) | v4[1]).toString(16);
+    const lo = ((v4[2] << 8) | v4[3]).toString(16);
+    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const halves = addr.split('::');
+  if (halves.length > 2) return null;
+
+  let groups;
+  if (halves.length === 2) {
+    const left = halves[0] ? halves[0].split(':') : [];
+    const right = halves[1] ? halves[1].split(':') : [];
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    groups = [...left, ...Array(missing).fill('0'), ...right];
+  } else {
+    groups = addr.split(':');
+    if (groups.length !== 8) return null;
+  }
+
+  const hextets = [];
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    hextets.push(parseInt(g, 16));
+  }
+  return hextets;
+}
+
+function isPrivateOrLoopbackIpv6(hextets) {
+  const [h0, h1, h2, h3, h4, h5, h6, h7] = hextets;
+  // Unspecified (::/128), Loopback (::1/128), and deprecated IPv4-compatible (::/96, e.g. ::127.0.0.1)
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) {
+    return true;
+  }
+  // IPv4-mapped IPv6 (::ffff:0:0/96)
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff) {
+    return isPrivateOrLoopbackIpv4([(h6 >> 8) & 0xff, h6 & 0xff, (h7 >> 8) & 0xff, h7 & 0xff]);
+  }
+  // IPv4-translated IPv6 (::ffff:0:0:0/96, RFC 2765)
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0xffff && h5 === 0) {
+    return true;
+  }
+  // Discard-Only Address Block (100::/64, RFC 6666)
+  if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) {
+    return true;
+  }
+  // NAT64 Well-Known Prefix (64:ff9b::/96, RFC 6052)
+  if (h0 === 0x0064 && h1 === 0xff9b && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) {
+    return true;
+  }
+  // NAT64 Local-Use Prefix (64:ff9b:1::/48, RFC 8215)
+  if (h0 === 0x0064 && h1 === 0xff9b && h2 === 0x0001) {
+    return true;
+  }
+  // Teredo (2001:0000::/32, RFC 4380)
+  if (h0 === 0x2001 && h1 === 0x0000) {
+    return true;
+  }
+  // Benchmarking (2001:2::/48, RFC 5180)
+  if (h0 === 0x2001 && h1 === 0x0002 && h2 === 0x0000) {
+    return true;
+  }
+  // ORCHID / ORCHIDv2 (2001:10::/28, 2001:20::/28)
+  if (h0 === 0x2001 && ((h1 & 0xfff0) === 0x0010 || (h1 & 0xfff0) === 0x0020)) {
+    return true;
+  }
+  // Documentation (2001:db8::/32, RFC 3849)
+  if (h0 === 0x2001 && h1 === 0x0db8) {
+    return true;
+  }
+  // 6to4 (2002::/16, RFC 3056)
+  if (h0 === 0x2002) {
+    return true;
+  }
+  // Unique Local (fc00::/7), Link-Local (fe80::/10), Site-Local deprecated (fec0::/10), Multicast (ff00::/8)
+  if (
+    (h0 & 0xfe00) === 0xfc00 ||
+    (h0 & 0xffc0) === 0xfe80 ||
+    (h0 & 0xffc0) === 0xfec0 ||
+    (h0 & 0xff00) === 0xff00
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function isPrivateOrLoopbackHostname(hostname) {
+  const raw = String(hostname || '').trim().toLowerCase().replace(/\.+$/, '');
   if (!raw) return true;
-  if (raw === 'localhost' || raw.endsWith('.localhost')) return true;
+  if (
+    raw === 'localhost' ||
+    raw.endsWith('.localhost') ||
+    raw === 'local' ||
+    raw.endsWith('.local') ||
+    raw === 'internal' ||
+    raw.endsWith('.internal') ||
+    raw === 'metadata.google.internal' ||
+    raw === 'home.arpa' ||
+    raw.endsWith('.home.arpa') ||
+    raw === 'ip6-localhost' ||
+    raw === 'ip6-loopback'
+  ) {
+    return true;
+  }
 
   const ipv4 = parseIpv4Octets(raw);
   if (ipv4) {
     return isPrivateOrLoopbackIpv4(ipv4);
   }
 
-  if (raw.startsWith('[') && raw.endsWith(']')) {
-    const inner = raw.slice(1, -1);
-    if (inner === '::' || inner === '::1' || inner === '0:0:0:0:0:0:0:0' || inner === '0:0:0:0:0:0:0:1') {
-      return true;
-    }
-    // IPv4-mapped IPv6: ::ffff:a.b.c.d or ::ffff:xxxx:yyyy
-    if (inner.startsWith('::ffff:')) {
-      const tail = inner.slice('::ffff:'.length);
-      const mappedV4 = parseIpv4Octets(tail);
-      if (mappedV4) return isPrivateOrLoopbackIpv4(mappedV4);
-      const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
-      if (hexMatch) {
-        const hi = parseInt(hexMatch[1], 16);
-        const lo = parseInt(hexMatch[2], 16);
-        return isPrivateOrLoopbackIpv4([(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff]);
-      }
-      return true;
-    }
-    // Unique local (fc00::/7), link-local (fe80::/10), multicast (ff00::/8)
-    const firstHextetMatch = /^([0-9a-f]{1,4}):/.exec(inner);
-    if (firstHextetMatch) {
-      const h0 = parseInt(firstHextetMatch[1], 16);
-      if ((h0 & 0xfe00) === 0xfc00 || (h0 & 0xffc0) === 0xfe80 || (h0 & 0xff00) === 0xff00) {
-        return true;
-      }
-    }
+  if ((raw.startsWith('[') && raw.endsWith(']')) || raw.includes(':')) {
+    const hextets = parseIpv6Hextets(raw);
+    if (!hextets) return true; // Fail-closed on malformed bracketed/colon IPv6
+    return isPrivateOrLoopbackIpv6(hextets);
   }
   return false;
 }
@@ -569,6 +674,9 @@ export function isAllowedTarballUrl(rawUrl, allowedLoopbackOrigins = new Set()) 
   try {
     parsed = new URL(rawUrl);
   } catch {
+    return null;
+  }
+  if (parsed.username || parsed.password) {
     return null;
   }
   if (parsed.protocol === 'https:') {
@@ -603,9 +711,11 @@ export function normalizeRegistries(registries) {
     } catch {
       continue;
     }
-    const isHttps = parsed.protocol === 'https:';
-    const isLoopbackHttp = parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname);
-    if (!isHttps && !isLoopbackHttp) continue;
+    if (parsed.username || parsed.password) continue;
+    const isExplicitLoopback = isLoopbackHostname(parsed.hostname);
+    const isPublicHttps = parsed.protocol === 'https:' && !isPrivateOrLoopbackHostname(parsed.hostname);
+    const isLoopbackRegistry = (parsed.protocol === 'http:' || parsed.protocol === 'https:') && isExplicitLoopback;
+    if (!isPublicHttps && !isLoopbackRegistry) continue;
     if (!out.includes(trimmed)) out.push(trimmed);
   }
   if (out.length === 0) {
@@ -658,6 +768,284 @@ function getResponseHeaderCaseInsensitive(res, name) {
   return null;
 }
 
+function isLoopbackIpAddress(addr) {
+  const raw = String(addr || '').trim().toLowerCase();
+  const ipv4 = parseIpv4Octets(raw);
+  if (ipv4) {
+    return ipv4[0] === 127;
+  }
+  const hextets = parseIpv6Hextets(raw);
+  if (hextets) {
+    return (
+      hextets[0] === 0 &&
+      hextets[1] === 0 &&
+      hextets[2] === 0 &&
+      hextets[3] === 0 &&
+      hextets[4] === 0 &&
+      hextets[5] === 0 &&
+      hextets[6] === 0 &&
+      hextets[7] === 1
+    );
+  }
+  return false;
+}
+
+function raceWithAbort(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(signal.reason || makeAbortError('安装已取消'));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason || makeAbortError('安装已取消'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+export async function resolveAndValidateHost(
+  parsedUrl,
+  { allowedLoopbackOrigins = new Set(), dnsLookup = dns.promises.lookup } = {},
+) {
+  const rawHostname = parsedUrl.hostname;
+  const host =
+    rawHostname.startsWith('[') && rawHostname.endsWith(']')
+      ? rawHostname.slice(1, -1)
+      : rawHostname;
+  const isAllowlistedLoopback =
+    isLoopbackHostname(rawHostname) && allowedLoopbackOrigins.has(parsedUrl.origin);
+
+  const ipv4 = parseIpv4Octets(host);
+  const ipv6 = !ipv4 && host.includes(':') ? parseIpv6Hextets(host) : null;
+  if (ipv4 || ipv6) {
+    if (!isAllowlistedLoopback && isPrivateOrLoopbackHostname(host)) {
+      throw new Error(`拒绝不安全的目标 IP 地址: ${host}`);
+    }
+    return {
+      address: host,
+      family: ipv4 ? 4 : 6,
+      servername: undefined,
+      isIpLiteral: true,
+    };
+  }
+
+  const records = await dnsLookup(host, { all: true, verbatim: true });
+  if (!Array.isArray(records) || records.length === 0) {
+    throw new Error(`DNS 解析失败，未返回有效地址: ${host}`);
+  }
+
+  for (const rec of records) {
+    const addr = typeof rec === 'string' ? rec : rec?.address;
+    if (!addr || typeof addr !== 'string') {
+      throw new Error(`DNS 解析返回无效地址记录: ${host}`);
+    }
+    if (isAllowlistedLoopback) {
+      if (!isLoopbackIpAddress(addr)) {
+        throw new Error(`拒绝回环白名单主机解析到非回环地址 (${host} -> ${addr})`);
+      }
+    } else if (isPrivateOrLoopbackHostname(addr)) {
+      throw new Error(`拒绝 DNS 解析到内网或保留地址 (${host} -> ${addr})`);
+    }
+  }
+
+  const first = records[0];
+  const firstAddr = typeof first === 'string' ? first : first.address;
+  const firstFamily =
+    typeof first === 'object' && (first.family === 4 || first.family === 6)
+      ? first.family
+      : firstAddr.includes(':')
+        ? 6
+        : 4;
+
+  return {
+    address: firstAddr,
+    family: firstFamily,
+    servername: host,
+    isIpLiteral: false,
+  };
+}
+
+function buildNodeHeadersMap(rawHeaders) {
+  const map = new Map();
+  for (const [k, v] of Object.entries(rawHeaders || {})) {
+    if (v === undefined) continue;
+    map.set(k.toLowerCase(), Array.isArray(v) ? v.join(', ') : String(v));
+  }
+  return {
+    get(name) {
+      const key = String(name || '').toLowerCase();
+      return map.has(key) ? map.get(key) : null;
+    },
+    entries() {
+      return map.entries();
+    },
+    [Symbol.iterator]() {
+      return map.entries();
+    },
+  };
+}
+
+function performPinnedRequest(
+  parsedUrl,
+  {
+    headers = {},
+    signal,
+    outerSignal,
+    resolved,
+    httpRequest = http.request,
+    httpsRequest = https.request,
+  },
+) {
+  const isHttps = parsedUrl.protocol === 'https:';
+  const transport = isHttps ? httpsRequest : httpRequest;
+
+  const reqHeaders = {};
+  let hasHostHeader = false;
+  for (const [k, v] of Object.entries(headers || {})) {
+    if (v === undefined) continue;
+    if (k.toLowerCase() === 'host') hasHostHeader = true;
+    reqHeaders[k] = v;
+  }
+  if (!hasHostHeader) {
+    reqHeaders.Host = parsedUrl.host;
+  }
+
+  const reqOptions = {
+    protocol: parsedUrl.protocol,
+    hostname: resolved.address,
+    host: resolved.address,
+    port: parsedUrl.port ? Number(parsedUrl.port) : (isHttps ? 443 : 80),
+    family: resolved.family,
+    path: `${parsedUrl.pathname}${parsedUrl.search}`,
+    method: 'GET',
+    headers: reqHeaders,
+    lookup: (_hostname, opts, cb) => {
+      if (typeof opts === 'function') {
+        opts(null, resolved.address, resolved.family);
+        return;
+      }
+      if (opts && opts.all) {
+        cb(null, [{ address: resolved.address, family: resolved.family }]);
+        return;
+      }
+      cb(null, resolved.address, resolved.family);
+    },
+  };
+  if (isHttps && resolved.servername) {
+    reqOptions.servername = resolved.servername;
+  }
+
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason || makeAbortError('安装已取消'));
+      return;
+    }
+
+    let settled = false;
+    let req;
+    const onAbort = () => {
+      const err = signal.reason || makeAbortError('安装已取消');
+      if (req && !req.destroyed) {
+        req.destroy(err);
+      }
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const cleanup = () => {
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    try {
+      req = transport(reqOptions, (incoming) => {
+        cleanup();
+        if (settled) {
+          incoming.destroy();
+          return;
+        }
+        settled = true;
+
+        if (outerSignal) {
+          const onOuterBodyAbort = () => {
+            incoming.destroy(outerSignal.reason || makeAbortError('安装已取消'));
+          };
+          if (outerSignal.aborted) {
+            onOuterBodyAbort();
+          } else {
+            outerSignal.addEventListener('abort', onOuterBodyAbort, { once: true });
+            const clearOuter = () => {
+              outerSignal.removeEventListener('abort', onOuterBodyAbort);
+            };
+            incoming.once('end', clearOuter);
+            incoming.once('close', clearOuter);
+          }
+        }
+
+        const status = Number(incoming.statusCode || 0);
+        const responseHeaders = buildNodeHeadersMap(incoming.headers);
+        resolve({
+          ok: status >= 200 && status < 300,
+          status,
+          headers: responseHeaders,
+          body: {
+            async cancel() {
+              incoming.destroy();
+            },
+            [Symbol.asyncIterator]() {
+              return incoming[Symbol.asyncIterator]();
+            },
+          },
+          async arrayBuffer() {
+            const chunks = [];
+            let total = 0;
+            for await (const chunk of incoming) {
+              const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+              chunks.push(b);
+              total += b.length;
+            }
+            const full = Buffer.concat(chunks, total);
+            return full.buffer.slice(full.byteOffset, full.byteOffset + full.byteLength);
+          },
+        });
+      });
+    } catch (err) {
+      cleanup();
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+      return;
+    }
+
+    req.on('error', (err) => {
+      cleanup();
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+    req.end();
+  });
+}
+
 export async function fetchWithTimeout(
   fetcher,
   url,
@@ -667,6 +1055,9 @@ export async function fetchWithTimeout(
     timeoutMs,
     allowedLoopbackOrigins = new Set(),
     maxRedirects = DEFAULT_MAX_REDIRECTS,
+    dnsLookup = dns.promises.lookup,
+    httpRequest = http.request,
+    httpsRequest = https.request,
   },
 ) {
   throwIfAborted(signal);
@@ -676,6 +1067,7 @@ export async function fetchWithTimeout(
   }
   let currentUrl = currentParsed.href;
   let currentHeaders = { ...headers };
+  const useCustomFetcher = typeof fetcher === 'function';
 
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
     throwIfAborted(signal);
@@ -695,12 +1087,27 @@ export async function fetchWithTimeout(
 
     let res;
     try {
-      res = await fetcher(currentUrl, {
-        method: 'GET',
-        headers: currentHeaders,
-        signal: controller.signal,
-        redirect: 'manual',
-      });
+      if (useCustomFetcher) {
+        res = await fetcher(currentUrl, {
+          method: 'GET',
+          headers: currentHeaders,
+          signal: controller.signal,
+          redirect: 'manual',
+        });
+      } else {
+        const resolved = await raceWithAbort(
+          resolveAndValidateHost(currentParsed, { allowedLoopbackOrigins, dnsLookup }),
+          controller.signal,
+        );
+        res = await performPinnedRequest(currentParsed, {
+          headers: currentHeaders,
+          signal: controller.signal,
+          outerSignal: signal,
+          resolved,
+          httpRequest,
+          httpsRequest,
+        });
+      }
     } catch (err) {
       if (signal?.aborted) {
         throw makeAbortError(signal.reason?.message || '安装已取消');
@@ -802,7 +1209,9 @@ export function verifyIntegrity(buffer, dist, pkgLabel = 'package') {
       const idx = token.indexOf('-');
       if (idx <= 0) continue;
       const algo = token.slice(0, idx).toLowerCase();
-      const expectedB64 = token.slice(idx + 1);
+      const rawDigest = token.slice(idx + 1);
+      const qIdx = rawDigest.indexOf('?');
+      const expectedB64 = qIdx >= 0 ? rawDigest.slice(0, qIdx) : rawDigest;
       if (!['sha512', 'sha384', 'sha256', 'sha1'].includes(algo) || !expectedB64) {
         continue;
       }
@@ -811,18 +1220,25 @@ export function verifyIntegrity(buffer, dist, pkgLabel = 'package') {
     if (supported.length === 0) {
       throw new Error(`包 ${pkgLabel} 的 dist.integrity 算法不受支持: ${integrity}`);
     }
-    // Prefer strongest available algorithm
+    // W3C SRI: retain only the strongest supported algorithm group; never downgrade on mismatch.
     const order = { sha512: 0, sha384: 1, sha256: 2, sha1: 3 };
-    supported.sort((a, b) => order[a.algo] - order[b.algo]);
-    for (const { algo, expectedB64 } of supported) {
-      const actualB64 = crypto.createHash(algo).update(buffer).digest('base64');
-      const aBuf = Buffer.from(actualB64, 'utf8');
-      const eBuf = Buffer.from(expectedB64, 'utf8');
-      if (aBuf.length === eBuf.length && crypto.timingSafeEqual(aBuf, eBuf)) {
-        return { algorithm: algo, verified: true };
+    let bestRank = Infinity;
+    for (const item of supported) {
+      if (order[item.algo] < bestRank) {
+        bestRank = order[item.algo];
       }
     }
-    throw new Error(`包 ${pkgLabel} 完整性校验失败（dist.integrity 不匹配）`);
+    const strongestGroup = supported.filter((item) => order[item.algo] === bestRank);
+    const strongestAlgo = strongestGroup[0].algo;
+    const actualB64 = crypto.createHash(strongestAlgo).update(buffer).digest('base64');
+    const aBuf = Buffer.from(actualB64, 'utf8');
+    for (const { expectedB64 } of strongestGroup) {
+      const eBuf = Buffer.from(expectedB64, 'utf8');
+      if (aBuf.length === eBuf.length && crypto.timingSafeEqual(aBuf, eBuf)) {
+        return { algorithm: strongestAlgo, verified: true };
+      }
+    }
+    throw new Error(`包 ${pkgLabel} 完整性校验失败（dist.integrity 最强算法 ${strongestAlgo} 不匹配）`);
   }
 
   if (shasum) {
@@ -1403,7 +1819,10 @@ export async function installDshIntoSlot({
   registries = DEFAULT_REGISTRIES,
   signal,
   onProgress,
-  fetcher = globalThis.fetch,
+  fetcher,
+  dnsLookup = dns.promises.lookup,
+  httpRequest = http.request,
+  httpsRequest = https.request,
   concurrency = DEFAULT_CONCURRENCY,
   metadataTimeoutMs = DEFAULT_METADATA_TIMEOUT_MS,
   tarballTimeoutMs = DEFAULT_TARBALL_TIMEOUT_MS,
@@ -1426,8 +1845,8 @@ export async function installDshIntoSlot({
     err.statusCode = 400;
     throw err;
   }
-  if (typeof fetcher !== 'function') {
-    throw new Error('当前 Node 运行时缺少 fetch 实现');
+  if (fetcher !== undefined && fetcher !== null && typeof fetcher !== 'function') {
+    throw new Error('非法的 fetcher 实现');
   }
 
   const normalizedRegistries = normalizeRegistries(registries);
@@ -1482,6 +1901,9 @@ export async function installDshIntoSlot({
             timeoutMs: metadataTimeoutMs,
             allowedLoopbackOrigins,
             maxRedirects,
+            dnsLookup,
+            httpRequest,
+            httpsRequest,
           });
           if (!res.ok) {
             throw new Error(`HTTP ${res.status}`);
@@ -1750,6 +2172,9 @@ export async function installDshIntoSlot({
             timeoutMs: tarballTimeoutMs,
             allowedLoopbackOrigins,
             maxRedirects,
+            dnsLookup,
+            httpRequest,
+            httpsRequest,
           });
           if (!res.ok) {
             throw new Error(`HTTP ${res.status}`);
@@ -1761,9 +2186,9 @@ export async function installDshIntoSlot({
           if (signal?.aborted || err?.name === 'AbortError') {
             throw makeAbortError(err?.message);
           }
-          // Integrity mismatch or redirect SSRF/downgrade rejection must fail immediately!
+          // Integrity mismatch or SSRF/DNS/redirect rejection must fail immediately!
           if (
-            /完整性校验失败|缺少 dist\.integrity|dist\.integrity 算法不受支持|dist\.shasum 格式非法|拒绝不安全的重定向|拒绝非法的重定向|重定向次数超出安全上限/.test(
+            /完整性校验失败|缺少 dist\.integrity|dist\.integrity 算法不受支持|dist\.shasum 格式非法|拒绝不安全的重定向|拒绝非法的重定向|重定向次数超出安全上限|拒绝 DNS 解析到内网或保留地址|拒绝回环白名单主机解析到非回环地址|拒绝不安全的目标 IP 地址|拒绝不安全的请求地址/.test(
               err?.message || '',
             )
           ) {

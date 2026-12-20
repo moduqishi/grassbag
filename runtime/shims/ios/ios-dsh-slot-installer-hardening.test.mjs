@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import test from 'node:test';
 import zlib from 'node:zlib';
 
@@ -14,8 +17,13 @@ import {
   fetchWithTimeout,
   installDshIntoSlot,
   isAllowedTarballUrl,
+  isPrivateOrLoopbackHostname,
   isValidNpmPackageName,
+  normalizeRegistries,
+  parseIpv6Hextets,
   parseNpmDependencySpec,
+  resolveAndValidateHost,
+  verifyIntegrity,
 } from './ios-dsh-slot-installer.mjs';
 
 function buildTarHeader({
@@ -593,6 +601,439 @@ test('hardening-5: BFS dependency resolution enforces maxPackages and maxDepende
       /依赖嵌套深度超出安全上限 \(16\)/,
     );
     assert.equal(fs.existsSync(stageDepthCap), false, 'stageDir must be cleaned up on maxDependencyDepth exceeded');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('hardening-6: complete IPv4/IPv6 parser, reserved/transition ranges, internal suffixes, credential URLs, and normalizeRegistries', () => {
+  // IPv6 full 8-group expansion & zone-id stripping
+  assert.deepEqual(parseIpv6Hextets('[0000:0000:0000:0000:0000:0000:0000:0001]'), [0, 0, 0, 0, 0, 0, 0, 1]);
+  assert.deepEqual(parseIpv6Hextets('fe80::1%en0'), [0xfe80, 0, 0, 0, 0, 0, 0, 1]);
+  assert.deepEqual(parseIpv6Hextets('[fe80::1%25en0]'), [0xfe80, 0, 0, 0, 0, 0, 0, 1]);
+  assert.deepEqual(parseIpv6Hextets('::ffff:127.0.0.1'), [0, 0, 0, 0, 0, 0xffff, 0x7f00, 0x0001]);
+  assert.deepEqual(parseIpv6Hextets('::127.0.0.1'), [0, 0, 0, 0, 0, 0, 0x7f00, 0x0001]);
+  assert.deepEqual(parseIpv6Hextets('64:ff9b::10.0.0.1'), [0x0064, 0xff9b, 0, 0, 0, 0, 0x0a00, 0x0001]);
+  assert.deepEqual(parseIpv6Hextets('2606:4700:4700::1111'), [0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111]);
+  assert.equal(parseIpv6Hextets('1:2:3::4:5:6:7:8'), null);
+  assert.equal(parseIpv6Hextets('not-an-ipv6'), null);
+
+  // Private / reserved / transition hostnames that MUST be blocked
+  const blockedHosts = [
+    // Expanded IPv6 & IPv4-mapped / IPv4-compatible
+    '0000:0000:0000:0000:0000:0000:0000:0001',
+    '[0:0:0:0:0:0:0:0]',
+    '[0:0:0:0:0:ffff:127.0.0.1]',
+    '[0:0:0:0:0:ffff:7f00:1]',
+    '[::127.0.0.1]',
+    '[0:0:0:0:0:0:127.0.0.1]',
+    '[::10.0.0.1]',
+    '[::ffff:198.18.0.1]',
+    // Zone-ID stripped link-local
+    'fe80::1%en0',
+    'fe80::1%25en0',
+    '[fe80::1%en0]',
+    // NAT64 well-known & local-use
+    '[64:ff9b::127.0.0.1]',
+    '[64:ff9b::169.254.169.254]',
+    '[64:ff9b:0:0:0:0:7f00:1]',
+    '[64:ff9b:1::1]',
+    '[64:ff9b:1:abcd::1]',
+    // 6to4 & Teredo & IPv6 doc/benchmark
+    '[2002:7f00:0001::1]',
+    '[2002:a9fe:a9fe::1]',
+    '[2001:0::1]',
+    '[2001:0000:4136:e378:8000:63bf:3fff:fdd2]',
+    '[2001:db8::1]',
+    '[2001:2::1]',
+    // IPv4 benchmark / documentation / IETF reserved ranges
+    '192.0.0.1',
+    '192.0.2.1',
+    '198.18.0.1',
+    '198.19.255.254',
+    '198.51.100.42',
+    '203.0.113.9',
+    '192.88.99.1',
+    // Internal domain suffixes
+    'printer.local',
+    'my-device.local.',
+    'service.internal',
+    'metadata.google.internal',
+    'router.home.arpa',
+    'sub.localhost',
+  ];
+  for (const h of blockedHosts) {
+    assert.equal(isPrivateOrLoopbackHostname(h), true, `must classify as private/reserved: ${h}`);
+  }
+
+  // Public hosts & IPs MUST remain allowed
+  const publicHosts = [
+    'registry.npmjs.org',
+    'registry.npmmirror.com',
+    '1.1.1.1',
+    '8.8.8.8',
+    '198.51.101.1',
+    '203.0.114.1',
+    '[2606:4700:4700::1111]',
+    '2606:4700:4700::1111',
+    '[::ffff:1.1.1.1]',
+  ];
+  for (const h of publicHosts) {
+    assert.equal(isPrivateOrLoopbackHostname(h), false, `must allow public host: ${h}`);
+  }
+
+  // isAllowedTarballUrl blocks credentials & reserved/transition/internal URLs
+  const blockedUrls = [
+    'https://user:pass@registry.npmjs.org/pkg.tgz',
+    'https://token@registry.npmjs.org/pkg.tgz',
+    'https://:secret@registry.npmjs.org/pkg.tgz',
+    'https://[0000:0000:0000:0000:0000:0000:0000:0001]/a.tgz',
+    'https://[0:0:0:0:0:ffff:127.0.0.1]/a.tgz',
+    'https://[::127.0.0.1]/a.tgz',
+    'https://[64:ff9b::127.0.0.1]/a.tgz',
+    'https://[64:ff9b:1::1]/a.tgz',
+    'https://[2002:7f00:1::1]/a.tgz',
+    'https://[2001:0::1]/a.tgz',
+    'https://192.0.0.1/a.tgz',
+    'https://192.0.2.10/a.tgz',
+    'https://198.18.0.1/a.tgz',
+    'https://198.51.100.1/a.tgz',
+    'https://203.0.113.1/a.tgz',
+    'https://nas.local/a.tgz',
+    'https://api.internal/a.tgz',
+    'https://metadata.google.internal/computeMetadata/v1/',
+    'https://box.home.arpa/a.tgz',
+  ];
+  for (const u of blockedUrls) {
+    assert.equal(isAllowedTarballUrl(u, new Set()), null, `isAllowedTarballUrl must reject: ${u}`);
+  }
+
+  // normalizeRegistries rejects credential URLs and private/reserved HTTPS mirrors
+  const filtered = normalizeRegistries([
+    'https://user:pass@registry.npmjs.org',
+    'https://169.254.169.254',
+    'https://10.0.0.1',
+    'https://198.18.0.1',
+    'https://[fc00::1]',
+    'https://[64:ff9b::127.0.0.1]',
+    'https://[2002:7f00:1::1]',
+    'https://[2001:0::1]',
+    'https://[::127.0.0.1]',
+    'https://metadata.google.internal',
+    'https://mirror.local',
+    'https://mirror.home.arpa',
+    'http://user:pass@127.0.0.1:18080',
+    'https://registry.npmjs.org/',
+    'http://127.0.0.1:18080/',
+  ]);
+  assert.deepEqual(filtered, ['https://registry.npmjs.org', 'http://127.0.0.1:18080']);
+
+  assert.throws(
+    () =>
+      normalizeRegistries([
+        'https://user:pass@registry.npmjs.org',
+        'https://169.254.169.254',
+        'https://metadata.google.internal',
+      ]),
+    /未配置有效的 HTTPS npm 镜像源/,
+  );
+});
+
+test('hardening-7: default transport enforces DNS validation, pins IP + TLS SNI against DNS rebinding, and guards redirects', async () => {
+  const makeMockNodeRequest = (handler) => {
+    const calls = [];
+    const reqFn = (options, cb) => {
+      calls.push(options);
+      const req = new EventEmitter();
+      req.destroyed = false;
+      req.destroy = (err) => {
+        req.destroyed = true;
+        if (err) queueMicrotask(() => req.emit('error', err));
+      };
+      req.end = () => {
+        queueMicrotask(() => {
+          if (req.destroyed) return;
+          const reply = handler(options);
+          const stream = Readable.from(reply.body ? [Buffer.from(reply.body)] : []);
+          stream.statusCode = reply.status;
+          stream.headers = reply.headers || {};
+          cb(stream);
+        });
+      };
+      return req;
+    };
+    return { reqFn, calls };
+  };
+
+  // 1. Reject DNS resolving to private / metadata / IPv6 reserved / zone-id / NAT64 / mixed public+private
+  const badDnsCases = [
+    { host: 'rebind-meta.example', records: [{ address: '169.254.169.254', family: 4 }] },
+    { host: 'rebind-rfc1918.example', records: [{ address: '10.0.0.5', family: 4 }] },
+    { host: 'rebind-bench.example', records: [{ address: '198.18.0.1', family: 4 }] },
+    { host: 'rebind-v6-linklocal.example', records: [{ address: 'fe80::1%en0', family: 6 }] },
+    { host: 'rebind-nat64.example', records: [{ address: '64:ff9b::127.0.0.1', family: 6 }] },
+    { host: 'rebind-teredo.example', records: [{ address: '2001:0::1', family: 6 }] },
+    { host: 'rebind-6to4.example', records: [{ address: '2002:7f00:1::1', family: 6 }] },
+    {
+      host: 'mixed-public-and-private.example',
+      records: [
+        { address: '1.1.1.1', family: 4 },
+        { address: '127.0.0.1', family: 4 },
+      ],
+    },
+  ];
+  for (const sc of badDnsCases) {
+    let connectAttempted = false;
+    await assert.rejects(
+      () =>
+        fetchWithTimeout(null, `https://${sc.host}/pkg.tgz`, {
+          timeoutMs: 5_000,
+          dnsLookup: async () => sc.records,
+          httpsRequest: () => {
+            connectAttempted = true;
+            throw new Error('must never open socket to private IP');
+          },
+        }),
+      /拒绝 DNS 解析到内网或保留地址/,
+      `must reject DNS SSRF for ${sc.host}`,
+    );
+    assert.equal(connectAttempted, false, `must never call https.request for ${sc.host}`);
+  }
+
+  // 2. Pin validated IP + TLS SNI servername + Host header + pinned custom lookup (prevents DNS rebinding)
+  let lookupCallCount = 0;
+  const rebindingDns = async (host) => {
+    lookupCallCount += 1;
+    // First lookup returns public IP; a second lookup (if Node re-resolved!) would return 127.0.0.1
+    if (lookupCallCount === 1) {
+      return [{ address: '104.16.18.35', family: 4 }];
+    }
+    return [{ address: '127.0.0.1', family: 4 }];
+  };
+  const { reqFn: okHttpsReq, calls: okCalls } = makeMockNodeRequest(() => ({
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+    body: '{"ok":true}',
+  }));
+  const pinnedRes = await fetchWithTimeout(null, 'https://registry.example.test/pkg.tgz', {
+    headers: { 'User-Agent': 'GrassBag-Test/1.0' },
+    timeoutMs: 5_000,
+    dnsLookup: rebindingDns,
+    httpsRequest: okHttpsReq,
+  });
+  assert.equal(pinnedRes.status, 200);
+  assert.equal(lookupCallCount, 1, 'DNS lookup must run once per hop');
+  assert.equal(okCalls.length, 1);
+  assert.equal(okCalls[0].hostname, '104.16.18.35', 'socket must connect to pinned IP');
+  assert.equal(okCalls[0].host, '104.16.18.35');
+  assert.equal(okCalls[0].servername, 'registry.example.test', 'TLS SNI servername must match original host');
+  assert.equal(okCalls[0].headers.Host, 'registry.example.test', 'Host header must match original host');
+  // Verify custom lookup passed to https.request always returns the pinned IP without re-resolving
+  await new Promise((resolve, reject) => {
+    okCalls[0].lookup('registry.example.test', {}, (err, addr, fam) => {
+      if (err) return reject(err);
+      assert.equal(addr, '104.16.18.35');
+      assert.equal(fam, 4);
+      resolve();
+    });
+  });
+  assert.equal(lookupCallCount, 1, 'custom socket lookup must never invoke DNS again');
+
+  // 3. 3xx redirect to a domain resolving to private IP must be blocked before connecting
+  const { reqFn: redirectHttpsReq, calls: redirectCalls } = makeMockNodeRequest((opts) => {
+    if (opts.servername === 'start.example.test') {
+      return {
+        status: 302,
+        headers: { location: 'https://evil-internal-alias.example.test/secret.tgz' },
+        body: '',
+      };
+    }
+    throw new Error('must never connect to redirected private-IP host');
+  });
+  await assert.rejects(
+    () =>
+      fetchWithTimeout(null, 'https://start.example.test/pkg.tgz', {
+        timeoutMs: 5_000,
+        dnsLookup: async (host) => {
+          if (host === 'start.example.test') return [{ address: '1.1.1.1', family: 4 }];
+          if (host === 'evil-internal-alias.example.test') return [{ address: '169.254.169.254', family: 4 }];
+          throw new Error(`unexpected host: ${host}`);
+        },
+        httpsRequest: redirectHttpsReq,
+      }),
+    /拒绝 DNS 解析到内网或保留地址/,
+  );
+  assert.equal(redirectCalls.length, 1, 'must stop before connecting to redirected private-IP host');
+
+  // 4. End-to-end installDshIntoSlot using real local HTTP server (no custom fetcher!)
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gb-ios-h7-'));
+  const validTgz = buildTestTarGz([
+    { name: 'package/package.json', data: JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.4.5' }) },
+    { name: 'package/lib/bin.js', data: 'export {};\n' },
+  ]);
+  const integrity = sriSha512(validTgz);
+
+  let server;
+  try {
+    server = http.createServer((req, res) => {
+      if (req.url === '/dsh-0.4.5.tgz') {
+        res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(validTgz.length) });
+        res.end(validTgz);
+        return;
+      }
+      if (req.url === '/redirect-ssrf.tgz') {
+        res.writeHead(302, { location: 'https://rebind-target.example.test/dsh.tgz' });
+        res.end();
+        return;
+      }
+      const origin = `http://127.0.0.1:${server.address().port}`;
+      const tarballPath = req.url?.includes('0.4.6') ? '/redirect-ssrf.tgz' : '/dsh-0.4.5.tgz';
+      const body = JSON.stringify({
+        versions: {
+          '0.4.5': {
+            name: '@deepseek-ai/dsh',
+            version: '0.4.5',
+            dist: { tarball: `${origin}${tarballPath}`, integrity },
+          },
+          '0.4.6': {
+            name: '@deepseek-ai/dsh',
+            version: '0.4.6',
+            dist: { tarball: `${origin}/redirect-ssrf.tgz`, integrity },
+          },
+        },
+      });
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(body)) });
+      res.end(body);
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const origin = `http://127.0.0.1:${server.address().port}`;
+
+    // 4a. Succeeds end-to-end with default http.request transport on allowlisted loopback
+    const stageOk = path.join(tmp, 'stage-loopback-ok');
+    const result = await installDshIntoSlot({
+      version: '0.4.5',
+      stageDir: stageOk,
+      registries: [origin],
+    });
+    assert.equal(result.ok, true);
+    assert.equal(fs.existsSync(path.join(stageOk, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')), true);
+
+    // 4b. Rejects redirect to DNS-poisoned HTTPS host and cleans up stageDir
+    const stageSsrf = path.join(tmp, 'stage-redirect-ssrf');
+    await assert.rejects(
+      () =>
+        installDshIntoSlot({
+          version: '0.4.6',
+          stageDir: stageSsrf,
+          registries: [origin],
+          dnsLookup: async (host) => {
+            if (host === 'rebind-target.example.test') return [{ address: '10.0.0.1', family: 4 }];
+            throw new Error(`unexpected lookup: ${host}`);
+          },
+        }),
+      /拒绝 DNS 解析到内网或保留地址/,
+    );
+    assert.equal(fs.existsSync(stageSsrf), false, 'stageDir must be cleaned up on DNS SSRF redirect failure');
+
+    // 4c. resolveAndValidateHost blocks non-loopback resolution for allowlisted localhost
+    await assert.rejects(
+      () =>
+        resolveAndValidateHost(new URL('http://localhost:18080/pkg.tgz'), {
+          allowedLoopbackOrigins: new Set(['http://localhost:18080']),
+          dnsLookup: async () => [{ address: '169.254.169.254', family: 4 }],
+        }),
+      /拒绝回环白名单主机解析到非回环地址/,
+    );
+  } finally {
+    if (server) {
+      await new Promise((resolve) => server.close(resolve));
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('hardening-8: verifyIntegrity enforces W3C SRI strongest-algorithm-group without downgrading to weaker hashes', async () => {
+  const payload = Buffer.from('grassbag-ios-dsh-tarball-payload', 'utf8');
+  const goodSha512 = `sha512-${crypto.createHash('sha512').update(payload).digest('base64')}`;
+  const goodSha384 = `sha384-${crypto.createHash('sha384').update(payload).digest('base64')}`;
+  const goodSha256 = `sha256-${crypto.createHash('sha256').update(payload).digest('base64')}`;
+  const goodSha1 = `sha1-${crypto.createHash('sha1').update(payload).digest('base64')}`;
+  const goodShasum = crypto.createHash('sha1').update(payload).digest('hex');
+
+  const badSha512 = `sha512-${Buffer.alloc(64, 0xaa).toString('base64')}`;
+  const badSha384 = `sha384-${Buffer.alloc(48, 0xbb).toString('base64')}`;
+  const badSha256 = `sha256-${Buffer.alloc(32, 0xcc).toString('base64')}`;
+
+  // Downgrade attacks MUST fail immediately
+  assert.throws(
+    () => verifyIntegrity(payload, { integrity: `${badSha512} ${goodSha256}` }, 'downgrade-512-256'),
+    /完整性校验失败（dist\.integrity 最强算法 sha512 不匹配）/,
+  );
+  assert.throws(
+    () => verifyIntegrity(payload, { integrity: `${goodSha256} ${badSha512}` }, 'downgrade-256-512-order'),
+    /完整性校验失败（dist\.integrity 最强算法 sha512 不匹配）/,
+  );
+  assert.throws(
+    () => verifyIntegrity(payload, { integrity: `${badSha512} ${goodSha1}`, shasum: goodShasum }, 'downgrade-512-1'),
+    /完整性校验失败（dist\.integrity 最强算法 sha512 不匹配）/,
+  );
+  assert.throws(
+    () => verifyIntegrity(payload, { integrity: `${badSha384} ${goodSha256}` }, 'downgrade-384-256'),
+    /完整性校验失败（dist\.integrity 最强算法 sha384 不匹配）/,
+  );
+  assert.throws(
+    () => verifyIntegrity(payload, { integrity: `${badSha256} ${goodSha1}` }, 'downgrade-256-1'),
+    /完整性校验失败（dist\.integrity 最强算法 sha256 不匹配）/,
+  );
+
+  // Valid strongest-group cases MUST succeed
+  assert.deepEqual(
+    verifyIntegrity(payload, { integrity: `${badSha512} ${goodSha512}` }, 'multi-same-strongest'),
+    { algorithm: 'sha512', verified: true },
+  );
+  assert.deepEqual(
+    verifyIntegrity(payload, { integrity: `${badSha256} ${goodSha512}` }, 'strongest-wins-over-bad-weak'),
+    { algorithm: 'sha512', verified: true },
+  );
+  assert.deepEqual(
+    verifyIntegrity(payload, { integrity: `${goodSha384}?ct=application/gzip ${badSha256}` }, 'sri-options'),
+    { algorithm: 'sha384', verified: true },
+  );
+
+  // End-to-end installDshIntoSlot rejects SRI downgrade and cleans up stageDir
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gb-ios-h8-'));
+  try {
+    const stageDir = path.join(tmp, 'stage-sri-downgrade');
+    const tgz = buildTestTarGz([
+      { name: 'package/package.json', data: JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.4.7' }) },
+      { name: 'package/lib/bin.js', data: 'export {};\n' },
+    ]);
+    const tgzSha256 = `sha256-${crypto.createHash('sha256').update(tgz).digest('base64')}`;
+    await assert.rejects(
+      () =>
+        installDshIntoSlot({
+          version: '0.4.7',
+          stageDir,
+          registries: ['https://reg.example.test'],
+          fetcher: async (url) => {
+            if (url.endsWith('.tgz')) return makeFakeResponse(200, tgz);
+            return makeFakeResponse(200, {
+              versions: {
+                '0.4.7': {
+                  name: '@deepseek-ai/dsh',
+                  version: '0.4.7',
+                  dist: {
+                    tarball: 'https://reg.example.test/dsh-0.4.7.tgz',
+                    integrity: `${badSha512} ${tgzSha256}`,
+                  },
+                },
+              },
+            });
+          },
+        }),
+      /完整性校验失败（dist\.integrity 最强算法 sha512 不匹配）/,
+    );
+    assert.equal(fs.existsSync(stageDir), false, 'stageDir must be cleaned up on SRI downgrade rejection');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

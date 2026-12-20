@@ -70,6 +70,10 @@ class GrassBagShell extends ConsumerStatefulWidget {
     this.isSplashCovered = false,
   });
 
+  /// Injectable clock for deterministic widget testing of long-reply completion haptics.
+  @visibleForTesting
+  static DateTime Function() debugStreamClock = DateTime.now;
+
   final bool isSplashCovered;
 
   @override
@@ -80,6 +84,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     with TickerProviderStateMixin, WidgetsBindingObserver {
   static const double _phoneDrawerWidth = 304.0;
   static const double _phoneDrawerFocusThreshold = 0.06;
+  static const Duration _longReplyHapticThreshold = Duration(seconds: 2);
+  DateTime? _streamStartedAt;
+  String? _streamStartedSessionKey;
 
   final _composerCtrl = GrassBagComposerTextController();
   final _composerFocus = FocusNode();
@@ -298,13 +305,43 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     if (initialDraft.isNotEmpty) {
       _composerCtrl.setTextHydratingTokens(initialDraft);
     }
+    final initialStreamSnap = ref.read(appProvider);
+    if (initialStreamSnap.isStreaming) {
+      _streamStartedAt = GrassBagShell.debugStreamClock();
+      _streamStartedSessionKey =
+          '${initialStreamSnap.activeHostId}::${initialStreamSnap.activeSessionId}';
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final initialSnap = ref.read(appProvider);
       if (initialSnap.activeSessionId != null && initialSnap.turns.isNotEmpty) {
         _lastAnchoredSessionKey =
             '${initialSnap.activeHostId}::${initialSnap.activeSessionId}';
-        _performScrollToBottom(animated: false);
+        final initialCtrl = ref.read(appProvider.notifier);
+        final branchIdx = initialCtrl.consumePendingBranchAnchorTurnIndex();
+        if (branchIdx != null) {
+          initialCtrl.consumePendingSearchHighlightQuery();
+          final clamped = branchIdx.clamp(0, initialSnap.turns.length - 1);
+          _jumpToTurnById(initialSnap.turns[clamped].turnId, highlight: false);
+        } else {
+          final pendingSearch = initialCtrl.consumePendingSearchHighlightQuery();
+          if (pendingSearch != null) {
+            _openInChatSearchWithQuery(pendingSearch);
+          } else {
+            final savedAnchor = initialCtrl.savedScrollAnchorFor(
+              initialSnap.activeHostId,
+              initialSnap.activeSessionId!,
+            );
+            if (savedAnchor != null) {
+              _userScrolledAway = true;
+              _scrollCtrl.allowImeAnchor = false;
+              _disarmStreamBottomPin();
+              _restoreSavedScrollAnchor(savedAnchor);
+            } else {
+              _performScrollToBottom(animated: false);
+            }
+          }
+        }
       }
       if (!widget.isSplashCovered) {
         _schedulePhoneDrawerPrewarm();
@@ -1344,6 +1381,66 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     });
   }
 
+  void _openInChatSearchWithQuery(String rawQuery) {
+    final query = rawQuery.trim();
+    if (query.isEmpty || ref.read(appProvider).isEmptyChat) return;
+    _inChatSearchDebounceTimer?.cancel();
+    _inChatSearchDebounceTimer = null;
+    _inChatSearchThrottleTimer?.cancel();
+    _inChatSearchThrottleTimer = null;
+    _inChatSearchCtrl.value = TextEditingValue(
+      text: query,
+      selection: TextSelection.collapsed(offset: query.length),
+    );
+    if (!_inChatSearchOpen) {
+      setState(() {
+        _inChatSearchOpen = true;
+      });
+    }
+    final matches = _commitInChatSearchQuery(query, jumpToLatest: true);
+    if (matches.isEmpty) {
+      _scheduleScrollToBottom(animated: false, settle: false);
+    }
+  }
+
+  void _restoreSavedScrollAnchor(SessionScrollAnchor anchor, {int retry = 1}) {
+    if (!mounted) return;
+    if (!_scrollCtrl.hasClients || _scrollCtrl.positions.length != 1) {
+      if (retry > 0) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && !_userDraggingList) {
+            _restoreSavedScrollAnchor(anchor, retry: retry - 1);
+          }
+        });
+      }
+      return;
+    }
+    final pos = _scrollCtrl.position;
+    final target = anchor.pixels.clamp(pos.minScrollExtent, pos.maxScrollExtent);
+    _isProgrammaticScroll = true;
+    try {
+      _scrollCtrl.jumpTo(target);
+    } finally {
+      _isProgrammaticScroll = false;
+    }
+    final remainingFromBottom = (pos.maxScrollExtent - pos.pixels).clamp(0.0, double.infinity);
+    if (remainingFromBottom <= 48.0 && retry == 0) {
+      _userScrolledAway = false;
+      _scrollCtrl.allowImeAnchor = true;
+    } else {
+      _userScrolledAway = true;
+      _scrollCtrl.allowImeAnchor = false;
+    }
+    _refreshScrollToBottomVisibility();
+    if (retry > 0 && (pos.pixels - anchor.pixels).abs() > 8.0) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !_userDraggingList && _userScrolledAway) {
+          _restoreSavedScrollAnchor(anchor, retry: retry - 1);
+        }
+      });
+    }
+  }
+
   void _closeInChatSearch() {
     _inChatSearchDebounceTimer?.cancel();
     _inChatSearchDebounceTimer = null;
@@ -1713,13 +1810,21 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         _jumpToTurnById(turns[resolvedIdx].turnId);
         return;
       }
-      final prevIdx = (resolvedIdx - 1).clamp(0, turns.length - 1);
+      var prevIdx = resolvedIdx - 1;
+      while (prevIdx > 0 && turns[prevIdx].userMessage == null) {
+        prevIdx--;
+      }
+      prevIdx = prevIdx.clamp(0, turns.length - 1);
       GrassBagHaptics.selection();
       _jumpToTurnById(turns[prevIdx].turnId);
     } else if (delta > 0) {
-      if (resolvedIdx + 1 < turns.length) {
+      var nextIdx = resolvedIdx + 1;
+      while (nextIdx < turns.length && turns[nextIdx].userMessage == null) {
+        nextIdx++;
+      }
+      if (nextIdx < turns.length) {
         GrassBagHaptics.selection();
-        _jumpToTurnById(turns[resolvedIdx + 1].turnId);
+        _jumpToTurnById(turns[nextIdx].turnId);
       } else {
         GrassBagHaptics.selection();
         _jumpBackToBottom();
@@ -2266,6 +2371,13 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     _scrollCtrl.cancelMomentumAndHold();
     _userScrolledAway = false;
     _upwardScrollAccum = 0.0;
+    final snap = ref.read(appProvider);
+    if (snap.activeSessionId != null) {
+      ref.read(appProvider.notifier).clearSessionScrollAnchor(
+            snap.activeHostId,
+            snap.activeSessionId!,
+          );
+    }
     if (_showScrollToBottomNotifier.value) {
       _showScrollToBottomNotifier.value = false;
     }
@@ -3005,7 +3117,35 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                       prev.$2!.startsWith('pending-session-') &&
                       next.$2 != null &&
                       !next.$2!.startsWith('pending-session-')));
-          if (!isPendingPromotion) {
+          if (isPendingPromotion) {
+            if (_streamStartedAt != null) {
+              _streamStartedSessionKey = '${next.$1}::${next.$2}';
+            }
+          } else {
+            if (prev.$2 != null && prev.$2!.isNotEmpty) {
+              final ctrl = ref.read(appProvider.notifier);
+              if (_userScrolledAway &&
+                  _scrollCtrl.hasClients &&
+                  _scrollCtrl.positions.length == 1) {
+                final pos = _scrollCtrl.position;
+                final distFromBottom =
+                    (pos.maxScrollExtent - pos.pixels).clamp(0.0, double.infinity);
+                if (distFromBottom > 48.0) {
+                  ctrl.saveSessionScrollAnchor(
+                    prev.$1,
+                    prev.$2!,
+                    pixels: pos.pixels,
+                    turnId: _findCurrentlyVisibleTurnId(ref.read(appProvider).turns),
+                  );
+                } else {
+                  ctrl.clearSessionScrollAnchor(prev.$1, prev.$2!);
+                }
+              } else {
+                ctrl.clearSessionScrollAnchor(prev.$1, prev.$2!);
+              }
+            }
+            _streamStartedAt = null;
+            _streamStartedSessionKey = null;
             _lastAnchoredSessionKey = null;
             _activeTypingCount = 0;
             _disarmStreamBottomPin();
@@ -3087,14 +3227,17 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       }
     });
 
-    // Entering or returning to any conversation always lands at the very bottom (latest messages)
-    // unless `branchAnchorIdx` explicitly pins a newly switched branch variant turn.
+    // Landing priority on entering/returning to any conversation:
+    //   branchAnchor > pendingSearchHighlightQuery > savedScrollAnchor > bottom
     ref.listen<int>(appProvider.select((s) => s.sessionJumpSignal), (prev, next) {
       if (prev != null && next != prev) {
         final s = ref.read(appProvider);
+        final ctrl = ref.read(appProvider.notifier);
         final key = s.activeSessionId == null ? null : '${s.activeHostId}::${s.activeSessionId}';
         final isNewSessionOpen = key != _lastAnchoredSessionKey;
-        if (!isNewSessionOpen && (_userScrolledAway || _userDraggingList)) {
+        final hasExplicitPendingJump = s.pendingBranchAnchorTurnIndex != null ||
+            (s.pendingSearchHighlightQuery?.trim().isNotEmpty ?? false);
+        if (!isNewSessionOpen && !hasExplicitPendingJump && (_userScrolledAway || _userDraggingList)) {
           // User already began manually scrolling while authoritative turns hydrated in background.
           return;
         }
@@ -3102,10 +3245,12 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
           resetScrollAnchoring();
           _lastAnchoredSessionKey = key;
         }
+        // Priority 1: branchAnchor
         final branchAnchorIdx = s.turns.isNotEmpty
-            ? ref.read(appProvider.notifier).consumePendingBranchAnchorTurnIndex()
+            ? ctrl.consumePendingBranchAnchorTurnIndex()
             : null;
         if (branchAnchorIdx != null && s.turns.isNotEmpty) {
+          ctrl.consumePendingSearchHighlightQuery();
           final clampedIdx = branchAnchorIdx.clamp(0, s.turns.length - 1);
           final targetTurnId = s.turns[clampedIdx].turnId;
           WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -3114,6 +3259,33 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
           });
           return;
         }
+        // Priority 2: pendingSearchHighlightQuery
+        final pendingSearch = s.turns.isNotEmpty
+            ? ctrl.consumePendingSearchHighlightQuery()
+            : null;
+        if (pendingSearch != null && s.turns.isNotEmpty) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            _openInChatSearchWithQuery(pendingSearch);
+          });
+          return;
+        }
+        // Priority 3: savedScrollAnchor (only when returning to a session scrolled away from bottom)
+        final savedAnchor =
+            (isNewSessionOpen && s.activeSessionId != null && s.turns.isNotEmpty)
+                ? ctrl.savedScrollAnchorFor(s.activeHostId, s.activeSessionId!)
+                : null;
+        if (savedAnchor != null) {
+          _userScrolledAway = true;
+          _scrollCtrl.allowImeAnchor = false;
+          _disarmStreamBottomPin();
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            _restoreSavedScrollAnchor(savedAnchor);
+          });
+          return;
+        }
+        // Priority 4: bottom
         _scheduleScrollToBottom(animated: false, settle: false);
       }
     });
@@ -3125,6 +3297,13 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         _scrollCtrl.cancelMomentumAndHold();
         _userScrolledAway = false;
         _upwardScrollAccum = 0.0;
+        final snap = ref.read(appProvider);
+        if (snap.activeSessionId != null) {
+          ref.read(appProvider.notifier).clearSessionScrollAnchor(
+                snap.activeHostId,
+                snap.activeSessionId!,
+              );
+        }
         if (_showScrollToBottomNotifier.value) {
           _showScrollToBottomNotifier.value = false;
         }
@@ -3159,11 +3338,31 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     // settle window after completion (extended further while typewriter catch-up finishes)
     // so final lines & `_ReplyActionStripReveal` never get clipped behind the composer!
     ref.listen<bool>(appProvider.select((s) => s.isStreaming), (prev, next) {
-      if (next == true && !_userScrolledAway) {
-        _armStreamBottomPin(settleWindowMs: 360);
-      } else if (next == true && _userScrolledAway) {
-        _refreshScrollToBottomVisibility();
+      if (next == true) {
+        if (prev != true) {
+          final snap = ref.read(appProvider);
+          _streamStartedAt = GrassBagShell.debugStreamClock();
+          _streamStartedSessionKey = '${snap.activeHostId}::${snap.activeSessionId}';
+        }
+        if (!_userScrolledAway) {
+          _armStreamBottomPin(settleWindowMs: 360);
+        } else {
+          _refreshScrollToBottomVisibility();
+        }
       } else if (prev == true && next == false) {
+        final snap = ref.read(appProvider);
+        final curSessionKey = '${snap.activeHostId}::${snap.activeSessionId}';
+        final startedAt = _streamStartedAt;
+        final startedKey = _streamStartedSessionKey;
+        _streamStartedAt = null;
+        _streamStartedSessionKey = null;
+        if (startedAt != null &&
+            startedKey == curSessionKey &&
+            snap.turns.isNotEmpty &&
+            GrassBagShell.debugStreamClock().difference(startedAt) >
+                _longReplyHapticThreshold) {
+          GrassBagHaptics.confirm();
+        }
         if (_inChatSearchOpen &&
             _inChatSearchQuery.trim().isNotEmpty &&
             !(_inChatSearchDebounceTimer?.isActive ?? false) &&
@@ -4971,29 +5170,43 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                     baseBottom: baseComposerBottom,
                     topClearance: topPad + 66.0,
                     topBannerHeightNotifier: _topBannerStackHeight,
-                    child: ChatComposerDock(
-                      controller: _composerCtrl,
-                      immersiveBackdrop: immersiveChrome,
-                      focusNode: _composerFocus,
-                      onOpenTerminal: _openTerminal,
-                      onOpenModelSettings: () => _openSettings(initialSection: SettingsSection.model),
-                      onOpenHostSettings: () => _openSettings(
-                        initialSection: SettingsSection.hosts,
-                        hostDetailId: shellSlice.hostId,
-                      ),
-                      plusOpenNotifier: _plusOpenNotifier,
-                      suggestionsOpenNotifier: _suggestionsOpenNotifier,
-                      editingContextNotifier: _editingContextNotifier,
-                      showScrollToBottomListenable: _showScrollToBottomNotifier,
-                      hasNewBelowListenable: _hasNewBelowNotifier,
-                      composerHeightNotifier: _composerHeightNotifier,
-                      onScrollToBottom: _jumpBackToBottom,
-                      onJumpPreviousTurn: () => _stepToAdjacentTurn(-1),
-                      onOpenTurnOutline: _showTurnOutlineSheet,
-                      onJumpToTurn: (turnId) => _jumpToTurnById(turnId),
-                      // Scroll-to-bottom on send is driven deterministically by `scrollSignal`
-                      // right when the optimistic bubble mounts, so post-network `onMessageSent`
-                      // never yanks a user who deliberately scrolled up while waiting.
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _FloatingTurnStepperPill(
+                          showScrollToBottomListenable: _showScrollToBottomNotifier,
+                          onPreviousTurn: () => _stepToAdjacentTurn(-1),
+                          onNextTurn: () => _stepToAdjacentTurn(1),
+                        ),
+                        Flexible(
+                          fit: FlexFit.loose,
+                          child: ChatComposerDock(
+                            controller: _composerCtrl,
+                            immersiveBackdrop: immersiveChrome,
+                            focusNode: _composerFocus,
+                            onOpenTerminal: _openTerminal,
+                            onOpenModelSettings: () =>
+                                _openSettings(initialSection: SettingsSection.model),
+                            onOpenHostSettings: () => _openSettings(
+                              initialSection: SettingsSection.hosts,
+                              hostDetailId: shellSlice.hostId,
+                            ),
+                            plusOpenNotifier: _plusOpenNotifier,
+                            suggestionsOpenNotifier: _suggestionsOpenNotifier,
+                            editingContextNotifier: _editingContextNotifier,
+                            showScrollToBottomListenable: _showScrollToBottomNotifier,
+                            hasNewBelowListenable: _hasNewBelowNotifier,
+                            composerHeightNotifier: _composerHeightNotifier,
+                            onScrollToBottom: _jumpBackToBottom,
+                            onJumpPreviousTurn: () => _stepToAdjacentTurn(-1),
+                            onOpenTurnOutline: _showTurnOutlineSheet,
+                            onJumpToTurn: (turnId) => _jumpToTurnById(turnId),
+                            // Scroll-to-bottom on send is driven deterministically by `scrollSignal`
+                            // right when the optimistic bubble mounts, so post-network `onMessageSent`
+                            // never yanks a user who deliberately scrolled up while waiting.
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
@@ -10587,6 +10800,177 @@ class _ChatMiniAppProject extends ConsumerWidget {
               ),
             ),
           ),
+        );
+      },
+    );
+  }
+}
+
+/// Lightweight floating Liquid Glass 「上一问 / 下一问」 stepper pill shown right above the
+/// scroll-to-bottom area when the user scrolls up in a long conversation (>= 3 turns).
+class _FloatingTurnStepperPill extends ConsumerWidget {
+  const _FloatingTurnStepperPill({
+    required this.showScrollToBottomListenable,
+    required this.onPreviousTurn,
+    required this.onNextTurn,
+  });
+
+  final ValueListenable<bool> showScrollToBottomListenable;
+  final VoidCallback onPreviousTurn;
+  final VoidCallback onNextTurn;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final slice = ref.watch(
+      appProvider.select(
+        (s) => (
+          isLongConversation: s.turns.length >= 3,
+          glassTier: s.glassTier,
+        ),
+      ),
+    );
+    if (!slice.isLongConversation) return const SizedBox.shrink();
+
+    final t = GrassBagTokens.of(context);
+    return ValueListenableBuilder<bool>(
+      valueListenable: showScrollToBottomListenable,
+      builder: (context, showScrollToBottom, _) {
+        return LayoutBuilder(
+          builder: (context, outerBox) {
+            final availW = outerBox.maxWidth.isFinite
+                ? outerBox.maxWidth
+                : MediaQuery.sizeOf(context).width;
+            final maxW = GbViewportMetrics.readableColumnWidth(availW, wide: false);
+            return Center(
+              heightFactor: 1.0,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: maxW),
+                child: Align(
+                  alignment: Alignment.centerRight,
+                  child: AnimatedSwitcher(
+                    duration: GrassBagMotion.duration(
+                      context,
+                      const Duration(milliseconds: 200),
+                    ),
+                    reverseDuration: GrassBagMotion.duration(
+                      context,
+                      const Duration(milliseconds: 150),
+                    ),
+                    switchInCurve: Curves.easeOutCubic,
+                    switchOutCurve: Curves.easeInCubic,
+                    transitionBuilder: (child, anim) {
+                      return SlideTransition(
+                        position: Tween<Offset>(
+                          begin: const Offset(0, 0.2),
+                          end: Offset.zero,
+                        ).animate(anim),
+                        child: GrassBagMaterializeTransition(
+                          animation: anim,
+                          tier: slice.glassTier,
+                          scaleFrom: 0.88,
+                          alignment: Alignment.bottomRight,
+                          child: child,
+                        ),
+                      );
+                    },
+                    child: showScrollToBottom
+                        ? Padding(
+                            key: const ValueKey('floating-turn-stepper-pill'),
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: GrassBagGlass(
+                              tier: slice.glassTier,
+                              borderRadius: 999,
+                              elevated: true,
+                              interactiveGlow: false,
+                              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Tooltip(
+                                    message: '跳到上一条提问',
+                                    child: GrassBagSpringTap(
+                                      key: const ValueKey('floating-turn-stepper-prev'),
+                                      pressedScale: 0.94,
+                                      enablePointerGlow: false,
+                                      haptic: false,
+                                      onTap: onPreviousTurn,
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 6,
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Icon(
+                                              CupertinoIcons.chevron_up,
+                                              size: 12.5,
+                                              color: t.text,
+                                            ),
+                                            const SizedBox(width: 4),
+                                            Text(
+                                              '上一问',
+                                              style: TextStyle(
+                                                fontSize: 12,
+                                                fontWeight: FontWeight.w600,
+                                                color: t.text,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  Container(
+                                    width: 0.8,
+                                    height: 14,
+                                    color: t.sep,
+                                  ),
+                                  Tooltip(
+                                    message: '跳到下一条提问',
+                                    child: GrassBagSpringTap(
+                                      key: const ValueKey('floating-turn-stepper-next'),
+                                      pressedScale: 0.94,
+                                      enablePointerGlow: false,
+                                      haptic: false,
+                                      onTap: onNextTurn,
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 6,
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Text(
+                                              '下一问',
+                                              style: TextStyle(
+                                                fontSize: 12,
+                                                fontWeight: FontWeight.w600,
+                                                color: t.text,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 4),
+                                            Icon(
+                                              CupertinoIcons.chevron_down,
+                                              size: 12.5,
+                                              color: t.text,
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          )
+                        : const SizedBox.shrink(key: ValueKey('floating-turn-stepper-empty')),
+                  ),
+                ),
+              ),
+            );
+          },
         );
       },
     );

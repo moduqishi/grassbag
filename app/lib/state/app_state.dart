@@ -1454,6 +1454,7 @@ class GrassBagAppState {
     this.pendingComposerInsert,
     this.isDragOverActive = false,
     this.pendingBranchAnchorTurnIndex,
+    this.pendingSearchHighlightQuery,
     this.isTemporaryChat = false,
     this.temporaryChatCwd,
   });
@@ -1755,6 +1756,7 @@ class GrassBagAppState {
   final ComposerExternalInsert? pendingComposerInsert;
   final bool isDragOverActive;
   final int? pendingBranchAnchorTurnIndex;
+  final String? pendingSearchHighlightQuery;
   final bool isTemporaryChat;
   final String? temporaryChatCwd;
 
@@ -2572,6 +2574,8 @@ class GrassBagAppState {
     bool? isDragOverActive,
     int? pendingBranchAnchorTurnIndex,
     bool clearPendingBranchAnchorTurnIndex = false,
+    String? pendingSearchHighlightQuery,
+    bool clearPendingSearchHighlightQuery = false,
     bool? isTemporaryChat,
     String? temporaryChatCwd,
     bool clearTemporaryChatCwd = false,
@@ -2861,12 +2865,30 @@ class GrassBagAppState {
       pendingBranchAnchorTurnIndex: clearPendingBranchAnchorTurnIndex
           ? null
           : (pendingBranchAnchorTurnIndex ?? this.pendingBranchAnchorTurnIndex),
+      pendingSearchHighlightQuery: clearPendingSearchHighlightQuery
+          ? null
+          : (pendingSearchHighlightQuery ?? this.pendingSearchHighlightQuery),
       isTemporaryChat: isTemporaryChat ?? this.isTemporaryChat,
       temporaryChatCwd: clearTemporaryChatCwd
           ? null
           : (temporaryChatCwd ?? this.temporaryChatCwd),
     );
   }
+}
+
+@immutable
+class SessionScrollAnchor {
+  const SessionScrollAnchor({
+    required this.pixels,
+    this.turnId,
+    this.turnIndex,
+    this.savedAtMs = 0,
+  });
+
+  final double pixels;
+  final String? turnId;
+  final int? turnIndex;
+  final int savedAtMs;
 }
 
 class GrassBagController extends StateNotifier<GrassBagAppState> {
@@ -3126,6 +3148,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   final Set<String> _skillsSyncedSessionIds = <String>{};
   final Map<String, Map<String, dynamic>> _offlineHistoryByHost = {};
   final Map<String, Map<String, dynamic>> _startupSnapshotByHost = {};
+  static const int _maxSavedScrollAnchors = 24;
+  final Map<String, SessionScrollAnchor> _sessionScrollAnchorMemory = {};
+  String? _pendingNextSelectSearchQuery;
   final _outbox = ChatOutbox();
   int _outboxSaveEpoch = 0;
   final Set<String> _ephemeralSessionIds = <String>{};
@@ -3869,6 +3894,69 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       state = state.copyWith(clearPendingBranchAnchorTurnIndex: true);
     }
     return idx;
+  }
+
+  String? consumePendingSearchHighlightQuery() {
+    final q = state.pendingSearchHighlightQuery?.trim();
+    if (state.pendingSearchHighlightQuery != null) {
+      state = state.copyWith(clearPendingSearchHighlightQuery: true);
+    }
+    return (q != null && q.isNotEmpty) ? q : null;
+  }
+
+  String _scrollAnchorScopeKey(String hostId, String sessionId) => '$hostId::$sessionId';
+
+  void saveSessionScrollAnchor(
+    String hostId,
+    String sessionId, {
+    required double pixels,
+    String? turnId,
+    int? turnIndex,
+  }) {
+    if (hostId.isEmpty ||
+        sessionId.isEmpty ||
+        isEphemeralSessionId(sessionId) ||
+        pixels.isNaN ||
+        pixels.isInfinite ||
+        pixels < 0) {
+      return;
+    }
+    final key = _scrollAnchorScopeKey(hostId, sessionId);
+    _sessionScrollAnchorMemory.remove(key);
+    _sessionScrollAnchorMemory[key] = SessionScrollAnchor(
+      pixels: pixels,
+      turnId: turnId,
+      turnIndex: turnIndex,
+      savedAtMs: DateTime.now().millisecondsSinceEpoch,
+    );
+    while (_sessionScrollAnchorMemory.length > _maxSavedScrollAnchors) {
+      _sessionScrollAnchorMemory.remove(_sessionScrollAnchorMemory.keys.first);
+    }
+  }
+
+  void clearSessionScrollAnchor(String hostId, String sessionId) {
+    if (hostId.isEmpty || sessionId.isEmpty) return;
+    _sessionScrollAnchorMemory.remove(_scrollAnchorScopeKey(hostId, sessionId));
+  }
+
+  SessionScrollAnchor? savedScrollAnchorFor(String hostId, String sessionId) {
+    if (hostId.isEmpty || sessionId.isEmpty) return null;
+    final key = _scrollAnchorScopeKey(hostId, sessionId);
+    final existing = _sessionScrollAnchorMemory.remove(key);
+    if (existing == null) return null;
+    _sessionScrollAnchorMemory[key] = existing;
+    return existing;
+  }
+
+  int get savedScrollAnchorCount => _sessionScrollAnchorMemory.length;
+
+  @visibleForTesting
+  void debugRecordOfflineSessionForTest(
+    String hostId,
+    String sessionId,
+    List<NormalizedTurn> turns,
+  ) {
+    _recordOfflineSessionSnapshot(hostId, sessionId, turns);
   }
 
   void _registerSessionBranch({
@@ -10058,15 +10146,134 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
   }
 
+  static String _buildOfflineSearchSnippet(String rawText, int matchStart, int queryLen) {
+    final normalized = rawText.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (normalized.isEmpty) return '';
+    final lower = normalized.toLowerCase();
+    final safeStart = matchStart.clamp(0, normalized.length);
+    final idx = safeStart < normalized.length ? safeStart : 0;
+    const contextBefore = 24;
+    const contextAfter = 56;
+    final start = (idx - contextBefore).clamp(0, normalized.length);
+    final end = (idx + queryLen + contextAfter).clamp(start, normalized.length);
+    final prefix = start > 0 ? '…' : '';
+    final suffix = end < normalized.length ? '…' : '';
+    final slice = normalized.substring(start, end).trim();
+    if (slice.isEmpty) return lower;
+    return '$prefix$slice$suffix';
+  }
+
+  static String? _findOfflineSnippetInText(String? raw, String qLower) {
+    if (raw == null || raw.isEmpty) return null;
+    final normalized = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (normalized.isEmpty) return null;
+    final idx = normalized.toLowerCase().indexOf(qLower);
+    if (idx < 0) return null;
+    return _buildOfflineSearchSnippet(normalized, idx, qLower.length);
+  }
+
+  String? _matchOfflineTurnMapSnippet(Map<dynamic, dynamic> turnMap, String qLower) {
+    final userHit = _findOfflineSnippetInText(turnMap['userText']?.toString(), qLower);
+    if (userHit != null) return userHit;
+    final assistantHit = _findOfflineSnippetInText(turnMap['assistantText']?.toString(), qLower);
+    if (assistantHit != null) return assistantHit;
+    final errHit = _findOfflineSnippetInText(turnMap['errorMessage']?.toString(), qLower);
+    if (errHit != null) return errHit;
+    final rawThinking = turnMap['thinking'];
+    if (rawThinking is Map) {
+      final thinkHit = _findOfflineSnippetInText(rawThinking['text']?.toString(), qLower);
+      if (thinkHit != null) return thinkHit;
+    }
+    final rawTools = turnMap['tools'];
+    if (rawTools is List) {
+      for (final rt in rawTools) {
+        if (rt is! Map) continue;
+        final titleHit = _findOfflineSnippetInText(rt['title']?.toString(), qLower);
+        if (titleHit != null) return titleHit;
+        final summaryHit = _findOfflineSnippetInText(rt['summary']?.toString(), qLower);
+        if (summaryHit != null) return summaryHit;
+        final nameHit = _findOfflineSnippetInText(rt['name']?.toString(), qLower);
+        if (nameHit != null) return nameHit;
+      }
+    }
+    return null;
+  }
+
+  String? _matchNormalizedTurnSnippet(NormalizedTurn turn, String qLower) {
+    final userHit = _findOfflineSnippetInText(turn.userMessage?.text, qLower);
+    if (userHit != null) return userHit;
+    final assistantHit = _findOfflineSnippetInText(turn.combinedAssistantProse, qLower);
+    if (assistantHit != null) return assistantHit;
+    final errHit = _findOfflineSnippetInText(turn.errorMessage, qLower);
+    if (errHit != null) return errHit;
+    for (final step in turn.steps) {
+      if (step is ReasoningStep) {
+        final hit = _findOfflineSnippetInText(step.text, qLower);
+        if (hit != null) return hit;
+      } else if (step is ToolStep) {
+        final hit = _findOfflineSnippetInText(step.title, qLower) ??
+            _findOfflineSnippetInText(step.summary, qLower) ??
+            _findOfflineSnippetInText(step.name, qLower);
+        if (hit != null) return hit;
+      }
+    }
+    return null;
+  }
+
+  Map<String, String> _searchOfflineHistorySnippets(String query) {
+    final qLower = query.trim().toLowerCase();
+    if (qLower.isEmpty) return const {};
+    final snippets = <String, String>{};
+    final bucket = _offlineHistoryByHost[state.activeHostId];
+    final rawSessions = bucket?['sessions'];
+    if (rawSessions is Map && rawSessions.isNotEmpty) {
+      for (final entry in rawSessions.entries) {
+        if (entry.value is! Map) continue;
+        final sessionMap = entry.value as Map;
+        final sid = sessionMap['id']?.toString() ?? entry.key.toString();
+        if (sid.isEmpty) continue;
+        final rawTurns = sessionMap['turns'];
+        if (rawTurns is! List || rawTurns.isEmpty) continue;
+        // Scan newest turns first so the snippet reflects the most recent matching context.
+        for (var i = rawTurns.length - 1; i >= 0; i--) {
+          final rt = rawTurns[i];
+          if (rt is! Map) continue;
+          final hit = _matchOfflineTurnMapSnippet(rt, qLower);
+          if (hit != null) {
+            snippets[sid] = hit;
+            break;
+          }
+        }
+      }
+    }
+    // Also cover sessions currently cached in memory for the active host.
+    for (final s in state.sessions) {
+      if (snippets.containsKey(s.id)) continue;
+      final memTurns = _sessionTurnsMemory[s.id];
+      if (memTurns == null || memTurns.isEmpty) continue;
+      for (var i = memTurns.length - 1; i >= 0; i--) {
+        final hit = _matchNormalizedTurnSnippet(memTurns[i], qLower);
+        if (hit != null) {
+          snippets[s.id] = hit;
+          break;
+        }
+      }
+    }
+    return snippets;
+  }
+
   void setSearchQuery(String query) {
     final trimmed = query.trim();
     final hasCjk = RegExp(r'[\u3400-\u4DBF\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]').hasMatch(trimmed);
-    final willSearchBackend =
-        trimmed.isNotEmpty && (hasCjk || trimmed.length >= 2) && _liveClient != null;
+    final meetsMinLen = trimmed.isNotEmpty && (hasCjk || trimmed.length >= 2);
+    final willSearchBackend = meetsMinLen && _liveClient != null;
+    final offlineSnippets = (!willSearchBackend && meetsMinLen)
+        ? _searchOfflineHistorySnippets(trimmed)
+        : const <String, String>{};
     state = state.copyWith(
       searchQuery: query,
       // Always clear stale snippets on query change so previous matches never flash during 280ms debounce.
-      searchSnippets: const {},
+      searchSnippets: offlineSnippets,
       searchingSessions: willSearchBackend,
     );
     _drawerSearchTimer?.cancel();
@@ -10081,7 +10288,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final client = _liveClient;
     if (client == null) {
       if (mounted && state.searchingSessions) {
-        state = state.copyWith(searchingSessions: false);
+        state = state.copyWith(
+          searchSnippets: _searchOfflineHistorySnippets(query),
+          searchingSessions: false,
+        );
       }
       return;
     }
@@ -10097,7 +10307,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       state = state.copyWith(searchSnippets: snippets, searchingSessions: false);
     } catch (_) {
       if (mounted && state.searchQuery.trim() == query && state.searchingSessions) {
-        state = state.copyWith(searchingSessions: false);
+        state = state.copyWith(
+          searchSnippets: _searchOfflineHistorySnippets(query),
+          searchingSessions: false,
+        );
       }
     }
   }
@@ -10614,6 +10827,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return '更早';
   }
 
+  void selectSessionWithSearchHighlight(String sessionId, String searchHighlightQuery) {
+    final trimmed = searchHighlightQuery.trim();
+    _pendingNextSelectSearchQuery = trimmed.isNotEmpty ? trimmed : null;
+    try {
+      selectSession(sessionId);
+    } finally {
+      _pendingNextSelectSearchQuery = null;
+    }
+  }
+
   void selectSession(
     String sessionId, {
     bool preserveParentStack = false,
@@ -10625,6 +10848,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     bool includeWorkbench = true,
     int? branchAnchorTurnIndex,
   }) {
+    final trimmedSearchHighlight = _pendingNextSelectSearchQuery?.trim();
+    _pendingNextSelectSearchQuery = null;
+    final effectiveSearchHighlight =
+        (trimmedSearchHighlight != null && trimmedSearchHighlight.isNotEmpty)
+            ? trimmedSearchHighlight
+            : null;
     _pendingTurnZeroBranchParentId = null;
     _userNavigatedSinceHostBind = true;
     _unreadSessionIdsByHost[state.activeHostId]?.remove(sessionId);
@@ -10640,6 +10869,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               s.id == sessionId ? s.copyWith(unread: false) : s,
           ],
         );
+      }
+      if (effectiveSearchHighlight != null) {
+        state = state.copyWith(
+          pendingSearchHighlightQuery: effectiveSearchHighlight,
+          sessionJumpSignal: state.sessionJumpSignal + 1,
+        );
+        return;
       }
       if (_liveClient != null && state.turns.isEmpty && !state.loadingSession) {
         _liveClient!.stream.subscribe('session:$sessionId');
@@ -10836,6 +11072,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       sessionJumpSignal: cachedTurns.isNotEmpty ? state.sessionJumpSignal + 1 : state.sessionJumpSignal,
       pendingBranchAnchorTurnIndex: branchAnchorTurnIndex,
       clearPendingBranchAnchorTurnIndex: branchAnchorTurnIndex == null,
+      pendingSearchHighlightQuery: effectiveSearchHighlight,
+      clearPendingSearchHighlightQuery: effectiveSearchHighlight == null,
     );
     if (target?.running == true) {
       _armStreamWatchdog();
@@ -11675,7 +11913,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         activePermissionId: syncedPerm ?? state.activePermissionId,
         activeWorkspace: _resolveCanonicalWorkspace(targetSession, state.activeWorkspace),
         streamTick: turnsGrewOnSync ? state.streamTick + 1 : state.streamTick,
-        sessionJumpSignal: jumpToBottomOnLoad ? state.sessionJumpSignal + 1 : state.sessionJumpSignal,
+        sessionJumpSignal: (jumpToBottomOnLoad ||
+                state.pendingBranchAnchorTurnIndex != null ||
+                (state.pendingSearchHighlightQuery?.trim().isNotEmpty ?? false))
+            ? state.sessionJumpSignal + 1
+            : state.sessionJumpSignal,
       );
       if (syncedPerm != null && syncedPerm.isNotEmpty) {
         _syncNativeChatPermissionPreset(syncedPerm);

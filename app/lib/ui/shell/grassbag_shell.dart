@@ -5176,43 +5176,30 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                     baseBottom: baseComposerBottom,
                     topClearance: topPad + 66.0,
                     topBannerHeightNotifier: _topBannerStackHeight,
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        _FloatingTurnStepperPill(
-                          showScrollToBottomListenable: _showScrollToBottomNotifier,
-                          onPreviousTurn: () => _stepToAdjacentTurn(-1),
-                          onNextTurn: () => _stepToAdjacentTurn(1),
-                        ),
-                        Flexible(
-                          fit: FlexFit.loose,
-                          child: ChatComposerDock(
-                            controller: _composerCtrl,
-                            immersiveBackdrop: immersiveChrome,
-                            focusNode: _composerFocus,
-                            onOpenTerminal: _openTerminal,
-                            onOpenModelSettings: () =>
-                                _openSettings(initialSection: SettingsSection.model),
-                            onOpenHostSettings: () => _openSettings(
-                              initialSection: SettingsSection.hosts,
-                              hostDetailId: shellSlice.hostId,
-                            ),
-                            plusOpenNotifier: _plusOpenNotifier,
-                            suggestionsOpenNotifier: _suggestionsOpenNotifier,
-                            editingContextNotifier: _editingContextNotifier,
-                            showScrollToBottomListenable: _showScrollToBottomNotifier,
-                            hasNewBelowListenable: _hasNewBelowNotifier,
-                            composerHeightNotifier: _composerHeightNotifier,
-                            onScrollToBottom: _jumpBackToBottom,
-                            onJumpPreviousTurn: () => _stepToAdjacentTurn(-1),
-                            onOpenTurnOutline: _showTurnOutlineSheet,
-                            onJumpToTurn: (turnId) => _jumpToTurnById(turnId),
-                            // Scroll-to-bottom on send is driven deterministically by `scrollSignal`
-                            // right when the optimistic bubble mounts, so post-network `onMessageSent`
-                            // never yanks a user who deliberately scrolled up while waiting.
-                          ),
-                        ),
-                      ],
+                    child: ChatComposerDock(
+                      controller: _composerCtrl,
+                      immersiveBackdrop: immersiveChrome,
+                      focusNode: _composerFocus,
+                      onOpenTerminal: _openTerminal,
+                      onOpenModelSettings: () =>
+                          _openSettings(initialSection: SettingsSection.model),
+                      onOpenHostSettings: () => _openSettings(
+                        initialSection: SettingsSection.hosts,
+                        hostDetailId: shellSlice.hostId,
+                      ),
+                      plusOpenNotifier: _plusOpenNotifier,
+                      suggestionsOpenNotifier: _suggestionsOpenNotifier,
+                      editingContextNotifier: _editingContextNotifier,
+                      showScrollToBottomListenable: _showScrollToBottomNotifier,
+                      hasNewBelowListenable: _hasNewBelowNotifier,
+                      composerHeightNotifier: _composerHeightNotifier,
+                      onScrollToBottom: _jumpBackToBottom,
+                      onJumpPreviousTurn: () => _stepToAdjacentTurn(-1),
+                      onOpenTurnOutline: _showTurnOutlineSheet,
+                      onJumpToTurn: (turnId) => _jumpToTurnById(turnId),
+                      // Scroll-to-bottom on send is driven deterministically by `scrollSignal`
+                      // right when the optimistic bubble mounts, so post-network `onMessageSent`
+                      // never yanks a user who deliberately scrolled up while waiting.
                     ),
                   ),
                 ),
@@ -10822,177 +10809,6 @@ class _ChatMiniAppProject extends ConsumerWidget {
               ),
             ),
           ),
-        );
-      },
-    );
-  }
-}
-
-/// Lightweight floating Liquid Glass 「上一问 / 下一问」 stepper pill shown right above the
-/// scroll-to-bottom area when the user scrolls up in a long conversation (>= 3 turns).
-class _FloatingTurnStepperPill extends ConsumerWidget {
-  const _FloatingTurnStepperPill({
-    required this.showScrollToBottomListenable,
-    required this.onPreviousTurn,
-    required this.onNextTurn,
-  });
-
-  final ValueListenable<bool> showScrollToBottomListenable;
-  final VoidCallback onPreviousTurn;
-  final VoidCallback onNextTurn;
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final slice = ref.watch(
-      appProvider.select(
-        (s) => (
-          isLongConversation: s.turns.length >= 3,
-          glassTier: s.glassTier,
-        ),
-      ),
-    );
-    if (!slice.isLongConversation) return const SizedBox.shrink();
-
-    final t = GrassBagTokens.of(context);
-    return ValueListenableBuilder<bool>(
-      valueListenable: showScrollToBottomListenable,
-      builder: (context, showScrollToBottom, _) {
-        return LayoutBuilder(
-          builder: (context, outerBox) {
-            final availW = outerBox.maxWidth.isFinite
-                ? outerBox.maxWidth
-                : MediaQuery.sizeOf(context).width;
-            final maxW = GbViewportMetrics.readableColumnWidth(availW, wide: false);
-            return Center(
-              heightFactor: 1.0,
-              child: ConstrainedBox(
-                constraints: BoxConstraints(maxWidth: maxW),
-                child: Align(
-                  alignment: Alignment.centerRight,
-                  child: AnimatedSwitcher(
-                    duration: GrassBagMotion.duration(
-                      context,
-                      const Duration(milliseconds: 200),
-                    ),
-                    reverseDuration: GrassBagMotion.duration(
-                      context,
-                      const Duration(milliseconds: 150),
-                    ),
-                    switchInCurve: Curves.easeOutCubic,
-                    switchOutCurve: Curves.easeInCubic,
-                    transitionBuilder: (child, anim) {
-                      return SlideTransition(
-                        position: Tween<Offset>(
-                          begin: const Offset(0, 0.2),
-                          end: Offset.zero,
-                        ).animate(anim),
-                        child: GrassBagMaterializeTransition(
-                          animation: anim,
-                          tier: slice.glassTier,
-                          scaleFrom: 0.88,
-                          alignment: Alignment.bottomRight,
-                          child: child,
-                        ),
-                      );
-                    },
-                    child: showScrollToBottom
-                        ? Padding(
-                            key: const ValueKey('floating-turn-stepper-pill'),
-                            padding: const EdgeInsets.only(bottom: 8),
-                            child: GrassBagGlass(
-                              tier: slice.glassTier,
-                              borderRadius: 999,
-                              elevated: true,
-                              interactiveGlow: false,
-                              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Tooltip(
-                                    message: '跳到上一条提问',
-                                    child: GrassBagSpringTap(
-                                      key: const ValueKey('floating-turn-stepper-prev'),
-                                      pressedScale: 0.94,
-                                      enablePointerGlow: false,
-                                      haptic: false,
-                                      onTap: onPreviousTurn,
-                                      child: Padding(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 10,
-                                          vertical: 6,
-                                        ),
-                                        child: Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            Icon(
-                                              CupertinoIcons.chevron_up,
-                                              size: 12.5,
-                                              color: t.text,
-                                            ),
-                                            const SizedBox(width: 4),
-                                            Text(
-                                              '上一问',
-                                              style: TextStyle(
-                                                fontSize: 12,
-                                                fontWeight: FontWeight.w600,
-                                                color: t.text,
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                  Container(
-                                    width: 0.8,
-                                    height: 14,
-                                    color: t.sep,
-                                  ),
-                                  Tooltip(
-                                    message: '跳到下一条提问',
-                                    child: GrassBagSpringTap(
-                                      key: const ValueKey('floating-turn-stepper-next'),
-                                      pressedScale: 0.94,
-                                      enablePointerGlow: false,
-                                      haptic: false,
-                                      onTap: onNextTurn,
-                                      child: Padding(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 10,
-                                          vertical: 6,
-                                        ),
-                                        child: Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            Text(
-                                              '下一问',
-                                              style: TextStyle(
-                                                fontSize: 12,
-                                                fontWeight: FontWeight.w600,
-                                                color: t.text,
-                                              ),
-                                            ),
-                                            const SizedBox(width: 4),
-                                            Icon(
-                                              CupertinoIcons.chevron_down,
-                                              size: 12.5,
-                                              color: t.text,
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          )
-                        : const SizedBox.shrink(key: ValueKey('floating-turn-stepper-empty')),
-                  ),
-                ),
-              ),
-            );
-          },
         );
       },
     );

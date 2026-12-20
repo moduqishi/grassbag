@@ -657,11 +657,32 @@ class DroidBridgeDaemon(
         private val BLOCKED_HOME_SECRET_DIRS = setOf(".dsh", ".android", ".ssh", ".gnupg")
         private val BLOCKED_OPEN_ARCHIVE_EXTENSIONS = setOf("apk", "apks", "xapk")
         private const val ANDROID_PACKAGE_ARCHIVE_MIME = "application/vnd.android.package-archive"
+        private const val ADB_EXEC_PREFIX_FLAGS = """(?:\s+-[a-zA-Z0-9_-]+(?:=\S+|\s+[^-\s]\S*)?)*"""
+        private val IFS_VAR_REGEX = Regex("""\$\{IFS\b[^}]*\}|\${'$'}IFS\b""")
+        private val SHELL_LINE_CONTINUATION_REGEX = Regex("""\\\r?\n""")
         private val HIGH_RISK_ADB_EXEC_REGEX = Regex(
-            """\b(?:input|screencap|screenrecord|uiautomator|monkey|wm|am\s+(?:start(?:-activity|-service|-foreground-service)?|startservice|broadcast|force-stop|kill|instrument)|pm\s+(?:install|uninstall|clear|disable(?:-user)?|grant|revoke)|cmd\s+package\s+(?:install|uninstall|clear|disable(?:-user)?)|cmd\s+(?:activity|input|statusbar|window)|settings\s+(?:put|delete)|appops\s+set|service\s+call)\b"""
+            """\b(?:""" +
+                """input|screencap|screenrecord|uiautomator|monkey|""" +
+                """wm(?![ \t]+(?:size|density)(?:[ \t]*$|[ \t]*[|;&\n]))|""" +
+                """am$ADB_EXEC_PREFIX_FLAGS\s+(?:start(?:-activity|-service|-foreground-service)?|startservice|broadcast|force-stop|kill|instrument)|""" +
+                """pm$ADB_EXEC_PREFIX_FLAGS\s+(?:install|uninstall|clear|disable(?:-user)?|grant|revoke)|""" +
+                """cmd$ADB_EXEC_PREFIX_FLAGS\s+package$ADB_EXEC_PREFIX_FLAGS\s+(?:install|uninstall|clear|disable(?:-user)?|grant|revoke)|""" +
+                """cmd$ADB_EXEC_PREFIX_FLAGS\s+(?:activity|input|statusbar|window|appops|settings|clipboard|overlay|accessibility|notification|device_config)|""" +
+                """settings$ADB_EXEC_PREFIX_FLAGS\s+(?:put|delete)|""" +
+                """appops$ADB_EXEC_PREFIX_FLAGS\s+set|""" +
+                """content$ADB_EXEC_PREFIX_FLAGS\s+(?:insert|update|delete|call)|""" +
+                """service$ADB_EXEC_PREFIX_FLAGS\s+call""" +
+                """)\b"""
         )
         private val SHELL_INDIRECT_ADB_EXEC_REGEX = Regex(
-            """(?:^|[;&|(\s])(?:/\S*/)?(?:ba|a|da|z|k|mk)?sh\s+(?:-[a-zA-Z]+\s+)*-[a-zA-Z]*c\b|\b(?:eval|exec)\b|\|\s*(?:env\s+)?(?:/\S*/)?(?:ba|a|da|z|k|mk)?sh\b|\$'|\$\(|`"""
+            """(?:^|[;&|(\s])(?:/\S*/)?(?:ba|a|da|z|k|mk)?sh(?:\s+\S|\s*<)|""" +
+                """(?:^|[;&|(\n])[ \t]*(?:[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(?:\.|source)\s+\S|""" +
+                """(?:^|[;&|(\s])(?:/\S*/)?(?:xargs|busybox|toybox)\b|""" +
+                """(?:^|[;&|(\s])(?:/\S*/)?(?:env|nohup|timeout)\s+\S|""" +
+                """\b(?:eval|exec)\b|""" +
+                """\|\s*(?:(?:/\S*/)?env\s+)?(?:/\S*/)?(?:ba|a|da|z|k|mk)?sh\b|""" +
+                """\$\{IFS\b[^}]*\}|\${'$'}IFS\b|""" +
+                """\$'|\$\(|`"""
         )
         private val SHELL_TOKEN_SPLIT_OBFUSCATION_REGEX = Regex(
             """[A-Za-z0-9_](?:\\|''|""|['"][A-Za-z0-9_])"""
@@ -721,7 +742,16 @@ class DroidBridgeDaemon(
             ) {
                 return true
             }
-            val deobfuscated = cmd.replace("\\", "").replace("'", "").replace("\"", "")
+            val normalized = cmd
+                .replace(SHELL_LINE_CONTINUATION_REGEX, "")
+                .replace(IFS_VAR_REGEX, " ")
+                .replace("\r\n", "\n")
+                .replace('\r', '\n')
+                .replace('\t', ' ')
+            val deobfuscated = normalized
+                .replace("\\", "")
+                .replace("'", "")
+                .replace("\"", "")
             return deobfuscated != cmd && (
                 HIGH_RISK_ADB_EXEC_REGEX.containsMatchIn(deobfuscated) ||
                     SHELL_INDIRECT_ADB_EXEC_REGEX.containsMatchIn(deobfuscated)

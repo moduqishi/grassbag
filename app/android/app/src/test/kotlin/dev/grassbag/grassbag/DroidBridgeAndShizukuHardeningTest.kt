@@ -515,6 +515,130 @@ class DroidBridgeAndShizukuHardeningTest {
     }
 
     @Test
+    fun `evaluateAdbExecGate blocks script indirect wrappers prefix flags ifs obfuscation and preserves benign commands`() {
+        val bypassCommands = listOf(
+            // Non-interactive shell invocations (file path, redirection, options)
+            "sh /data/local/tmp/payload.sh",
+            "/system/bin/sh /sdcard/run.sh",
+            "bash ./evil.sh",
+            "mksh -e /tmp/a.sh",
+            "dash -s < /tmp/a.sh",
+            "ash /tmp/a.sh",
+            "zsh /tmp/a.sh",
+            "ksh /tmp/a.sh",
+            "sh < /data/local/tmp/payload.sh",
+            "sh</tmp/a.sh",
+            "sh <<< 'input tap 1 2'",
+            // Dot / source indirect execution
+            ". /data/local/tmp/payload.sh",
+            "source /data/local/tmp/payload.sh",
+            "true; . ./evil.sh",
+            "true && source /tmp/a.sh",
+            "FOO=1 . /tmp/a.sh",
+            "echo hi\n'.' '/tmp/a.sh'",
+            "echo hi\r\n'source' '/tmp/a.sh'",
+            // xargs / busybox / toybox / env / nohup / timeout wrappers
+            "echo tap 1 2 | xargs input",
+            "printf 'uninstall com.example\\n' | /system/bin/xargs pm",
+            "xargs -I{} sh -c '{}' < /tmp/cmd",
+            "busybox sh /tmp/a.sh",
+            "/data/local/tmp/busybox ash /tmp/a.sh",
+            "toybox xargs input",
+            "/system/bin/toybox timeout 5 pm uninstall com.example",
+            "env input tap 1 2",
+            "/usr/bin/env sh /tmp/a.sh",
+            "env -i pm uninstall com.example",
+            "nohup pm uninstall com.example &",
+            "timeout 5 am force-stop com.example",
+            "/system/bin/timeout -s KILL 3 input tap 1 2",
+            // $IFS / ${IFS} variable separator obfuscation
+            "pm\$IFS\"uninstall\"\$IFS\"com.example\"",
+            "pm\${IFS}uninstall\${IFS}com.example",
+            "am\${IFS}--user\${IFS}0\${IFS}start",
+            "input\${IFS:- }tap\${IFS}1\${IFS}2",
+            "sh\$IFS/tmp/a.sh",
+            // Prefix flags between command and subcommand
+            "am --user 0 start -n com.example/.MainActivity",
+            "am --user=0 -W start-activity -a android.intent.action.VIEW",
+            "am --user 0 force-stop com.example.app",
+            "pm --user 0 uninstall com.example.app",
+            "pm --user=0 -v clear com.example.app",
+            "pm --user 0 install-create -r",
+            "settings --user 0 put global adb_enabled 1",
+            "settings --user=0 delete secure mock_location",
+            "appops --user 0 set com.example.app SYSTEM_ALERT_WINDOW allow",
+            "cmd -w activity start -n com.example/.MainActivity",
+            "cmd -w package --user 0 uninstall com.example.app",
+            "cmd --user 0 package install /sdcard/a.apk",
+            // Newly covered cmd subcommands and content provider mutations
+            "cmd appops set com.example.app SYSTEM_ALERT_WINDOW allow",
+            "cmd settings put global adb_enabled 1",
+            "cmd clipboard set text hello",
+            "cmd overlay enable com.example.overlay",
+            "cmd accessibility start-trace",
+            "cmd notification post -t title tag text",
+            "cmd device_config put privacy camera_mic_icons_enabled false",
+            "content insert --uri content://settings/global --bind name:s:foo --bind value:s:bar",
+            "content --user 0 update --uri content://settings/global --bind value:s:baz",
+            "content delete --uri content://settings/global --where \"name='foo'\"",
+            "content call --uri content://settings/system --method PUT_system --arg foo",
+            // Whitespace (tab/newline/line continuation) & whole-token quote deobfuscation
+            "'pm'\t'--user'\t'0'\t'uninstall'\t'com.example'",
+            "am\nstart -n com.example/.MainActivity",
+            "pm \\\n uninstall com.example",
+            "'sh' '/tmp/a.sh'",
+            "'.' '/tmp/a.sh'",
+            "'source' '/tmp/a.sh'"
+        )
+        val benignReadOnlyCommands = listOf(
+            "ls",
+            "ls -la /sdcard",
+            "ls .",
+            "ls\t-la /sdcard",
+            "cat /proc/cpuinfo",
+            "cat /sdcard/notes.txt",
+            "cat ./readme.txt",
+            "getprop ro.build.version.release",
+            "getprop \"ro.build.version.release\"",
+            "wm size",
+            "wm density",
+            "wm\tsize",
+            "dumpsys window",
+            "dumpsys activity | grep timeout",
+            "pm list packages",
+            "pm --user 0 list packages",
+            "cmd package list packages",
+            "settings get global adb_enabled",
+            "settings --user 0 get global adb_enabled",
+            "content query --uri content://settings/system"
+        )
+
+        SafetyGate.triggerEmergencyStop()
+        for (cmd in bypassCommands) {
+            assertTrue("Expected high-risk detection for: $cmd", DroidBridgeDaemon.isHighRiskAdbExecCommand(cmd))
+            val res = DroidBridgeDaemon.evaluateAdbExecGate(cmd, "com.example.safe", null)
+            assertFalse("Expected emergency stop to block: $cmd", res.allowed)
+            assertEquals(126, res.exitCode)
+        }
+        for (cmd in benignReadOnlyCommands) {
+            assertFalse("Expected benign command not to be flagged: $cmd", DroidBridgeDaemon.isHighRiskAdbExecCommand(cmd))
+            val res = DroidBridgeDaemon.evaluateAdbExecGate(cmd, "com.example.safe", null)
+            assertTrue("Expected benign command to stay allowed during emergency stop: $cmd", res.allowed)
+        }
+
+        SafetyGate.resetEmergencyStop()
+        for (cmd in bypassCommands) {
+            val res = DroidBridgeDaemon.evaluateAdbExecGate(cmd, "com.eg.android.AlipayGphone", null)
+            assertFalse("Expected protected window to block: $cmd", res.allowed)
+            assertEquals(126, res.exitCode)
+        }
+        for (cmd in benignReadOnlyCommands) {
+            val res = DroidBridgeDaemon.evaluateAdbExecGate(cmd, "com.eg.android.AlipayGphone", null)
+            assertTrue("Expected benign command to stay allowed over protected window: $cmd", res.allowed)
+        }
+    }
+
+    @Test
     fun `resolveShareTarget never downgrades blocked or missing file requests to plain text and records audit`() {
         val home = tempFolder.newFolder("share_home")
         val workspace = File(home, "workspace").apply { mkdirs() }

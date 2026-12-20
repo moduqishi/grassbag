@@ -257,6 +257,7 @@ export function handleWorkerControlMessage(
 }
 
 async function bootIosEngineWorker() {
+  const bootStartMs = Date.now();
   const cfg = workerData || {};
   const engineDir = cfg.engineDir;
   const dshHome = cfg.dshHome;
@@ -268,21 +269,21 @@ async function bootIosEngineWorker() {
   const preferredBridgePort = Number(cfg.bridgePort) || 13180;
   const fullWebUi = isIosFullWebUiEnabled(process.env, cfg);
 
-  fs.mkdirSync(dshHome, { recursive: true });
-  fs.mkdirSync(workspaceDir, { recursive: true });
-  if (documentsDir) fs.mkdirSync(documentsDir, { recursive: true });
+  const dirsToCreate = [dshHome, workspaceDir, ...(documentsDir ? [documentsDir] : [])];
+  const probeBridgeInParallel = preferredBridgePort !== preferredWebPort;
+  const [, shimMod, webPort, initialBridgePort] = await Promise.all([
+    Promise.all(dirsToCreate.map((dir) => fs.promises.mkdir(dir, { recursive: true }))),
+    import('./ios-shim.mjs').catch(() => null),
+    pickLoopbackPort(preferredWebPort),
+    probeBridgeInParallel ? pickLoopbackPort(preferredBridgePort) : Promise.resolve(0),
+  ]);
 
   try {
     process.chdir(workspaceDir);
   } catch {}
 
-  let setIshMaxConcurrencyFn = null;
-  try {
-    const shimMod = await import('./ios-shim.mjs');
-    if (typeof shimMod?.setIshMaxConcurrency === 'function') {
-      setIshMaxConcurrencyFn = shimMod.setIshMaxConcurrency;
-    }
-  } catch {}
+  const setIshMaxConcurrencyFn =
+    typeof shimMod?.setIshMaxConcurrency === 'function' ? shimMod.setIshMaxConcurrency : null;
 
   process.on('unhandledRejection', (reason) => {
     console.error(`[grassbag-ios-worker] Unhandled rejection: ${reason?.stack || reason?.message || reason}`);
@@ -292,8 +293,10 @@ async function bootIosEngineWorker() {
     handleWorkerControlMessage(msg, { setIshMaxConcurrencyFn });
   });
 
-  const webPort = await pickLoopbackPort(preferredWebPort);
-  const bridgePort = await pickLoopbackPort(preferredBridgePort, new Set([webPort]));
+  const bridgePort =
+    initialBridgePort > 0 && initialBridgePort !== webPort
+      ? initialBridgePort
+      : await pickLoopbackPort(preferredBridgePort, new Set([webPort]));
   const patchPath = path.join(dshHome, '.grassbag-ios.patch.yml');
   const subprocessPluginPath = path.join(shimsDir, 'ios-ish-subprocess-plugin.mjs');
   const sandboxPluginPath = path.join(shimsDir, 'ios-sandbox-plugin.mjs');
@@ -303,18 +306,21 @@ async function bootIosEngineWorker() {
         ? path.join(engineDir, 'dsh-gbridge', 'lib', 'index.js')
         : '');
 
-  fs.writeFileSync(
-    patchPath,
-    buildIosCordisPatchYaml({
-      subprocessPluginPath,
-      sandboxPluginPath,
-      bridgePluginPath: bridgeEntry,
-      documentsDir,
-      workspaceDir,
-      fullWebUi,
-    }),
-    'utf8',
-  );
+  const nextPatchYaml = buildIosCordisPatchYaml({
+    subprocessPluginPath,
+    sandboxPluginPath,
+    bridgePluginPath: bridgeEntry,
+    documentsDir,
+    workspaceDir,
+    fullWebUi,
+  });
+  let existingPatchYaml = null;
+  try {
+    existingPatchYaml = await fs.promises.readFile(patchPath, 'utf8');
+  } catch {}
+  if (existingPatchYaml !== nextPatchYaml) {
+    await fs.promises.writeFile(patchPath, nextPatchYaml, 'utf8');
+  }
 
   const binJsPath = path.join(engineDir, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js');
   if (!fs.existsSync(binJsPath)) {
@@ -336,6 +342,9 @@ async function bootIosEngineWorker() {
   process.env.GBRIDGE_LAN_TOKEN = resolvedBridgeToken;
   process.env.GBRIDGE_MDNS = '0';
 
+  const prepMs = Math.max(0, Date.now() - bootStartMs);
+  console.log(`[boot-timing] stage=ios_worker_prep ms=${prepMs} webPort=${webPort} bridgePort=${bridgePort}`);
+
   parentPort?.postMessage({
     type: 'booting',
     port: bridgePort,
@@ -344,6 +353,7 @@ async function bootIosEngineWorker() {
     engineDir,
     bridgeEntry,
     slimMode: !fullWebUi,
+    prepMs,
   });
 
   process.argv = [
@@ -359,7 +369,9 @@ async function bootIosEngineWorker() {
     String(webPort),
   ];
 
+  const importStartMs = Date.now();
   const mod = await import(pathToFileURL(binJsPath).href);
+  console.log(`[boot-timing] stage=ios_dsh_import ms=${Math.max(0, Date.now() - importStartMs)} total_ms=${Math.max(0, Date.now() - bootStartMs)}`);
   if (typeof mod.runCli === 'function') {
     await mod.runCli();
   }

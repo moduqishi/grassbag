@@ -429,6 +429,10 @@ class RuntimeController private constructor(
     @Volatile
     private var etcPrepared: Boolean = false
     @Volatile
+    private var verifiedContainerExtracted: Boolean = false
+    @Volatile
+    private var verifiedExtractedSlots: Set<String> = emptySet()
+    @Volatile
     private var cachedSharedDir: File? = null
     @Volatile
     private var cachedHomeSizeKb: Long = 0L
@@ -1465,7 +1469,38 @@ class RuntimeController private constructor(
         }
     }
 
+    private fun invalidateExtractionCaches() {
+        verifiedContainerExtracted = false
+        verifiedExtractedSlots = emptySet()
+    }
+
+    private fun adaptiveProbeBackoffMs(attempt: Int): Long = when {
+        attempt <= 0 -> 25L
+        attempt == 1 -> 50L
+        attempt == 2 -> 75L
+        attempt == 3 -> 100L
+        attempt == 4 -> 150L
+        attempt == 5 -> 200L
+        attempt == 6 -> 275L
+        else -> 350L
+    }
+
+    private fun isLocalDshPortOccupied(timeoutMs: Int = 35): Boolean = runCatching {
+        java.net.Socket().use { sock ->
+            sock.connect(java.net.InetSocketAddress("127.0.0.1", LOCAL_DSH_PORT), timeoutMs)
+            true
+        }
+    }.getOrDefault(false)
+
+    private fun logBootTiming(stage: String, stageMs: Long, totalMs: Long, extra: String = "") {
+        val suffix = if (extra.isNotEmpty()) " $extra" else ""
+        appendLog("[boot-timing] stage=$stage ms=$stageMs total_ms=$totalMs$suffix")
+    }
+
     fun isContainerExtracted(): Boolean {
+        if (verifiedContainerExtracted && !File(ubuntuRoot, ".extracting").exists() && File(ubuntuRoot, "usr/local/bin/node").exists()) {
+            return true
+        }
         val hasNode = File(ubuntuRoot, "usr/local/bin/node").exists()
         val hasBash = File(ubuntuRoot, "bin/bash").exists() || File(ubuntuRoot, "usr/bin/bash").exists()
         val hasLibc = File(ubuntuRoot, "usr/lib/aarch64-linux-gnu/libc.so.6").exists() ||
@@ -1475,18 +1510,39 @@ class RuntimeController private constructor(
             File(ubuntuRoot, "lib/ld-linux-aarch64.so.1").exists()
         val marker = File(ubuntuRoot, ".extract-complete")
         val legacyPartial = File(ubuntuRoot, ".extracting").exists()
-        if (legacyPartial) return false
-        return hasNode && hasBash && hasLibc && hasLoader && (marker.exists() || readMeta().optBoolean("initialized", false))
+        if (legacyPartial) {
+            verifiedContainerExtracted = false
+            return false
+        }
+        val ok = hasNode && hasBash && hasLibc && hasLoader && (marker.exists() || readMeta().optBoolean("initialized", false))
+        if (ok) {
+            verifiedContainerExtracted = true
+        }
+        return ok
     }
 
     fun isSlotExtracted(slotName: String = readMeta().optString("activeSlot", "slot-a")): Boolean {
         val dir = if (slotName == "slot-b") slotB else slotA
-        if (File(dir, ".extracting").exists()) return false
+        val canonicalSlot = if (slotName == "slot-b") "slot-b" else "slot-a"
+        if (verifiedExtractedSlots.contains(canonicalSlot) &&
+            !File(dir, ".extracting").exists() &&
+            File(dir, "node_modules/@deepseek-ai/dsh/lib/bin.js").exists()
+        ) {
+            return true
+        }
+        if (File(dir, ".extracting").exists()) {
+            verifiedExtractedSlots = verifiedExtractedSlots - canonicalSlot
+            return false
+        }
         val hasDsh = File(dir, "node_modules/@deepseek-ai/dsh/lib/bin.js").exists()
         val hasBoot = File(dir, "node_modules/@deepseek-ai/dsh-app-boot/lib/index.js").exists()
         val hasBridge = File(dir, "dsh-gbridge/lib/index.js").exists()
         val marker = File(dir, ".extract-complete")
-        return hasDsh && hasBoot && hasBridge && (marker.exists() || readMeta().optBoolean("initialized", false))
+        val ok = hasDsh && hasBoot && hasBridge && (marker.exists() || readMeta().optBoolean("initialized", false))
+        if (ok) {
+            verifiedExtractedSlots = verifiedExtractedSlots + canonicalSlot
+        }
+        return ok
     }
 
     private fun readProcStat(pid: Int): Pair<String, Int>? = runCatching {
@@ -1657,8 +1713,8 @@ class RuntimeController private constructor(
                 return mapOf("ok" to true, "healthy" to true, "skipped" to "state_$engineState", "status" to getStatus())
             }
 
-            // 1) Fast UDS `/healthz` probe (1.5s budget)
-            val uds1 = probeUdsHealthzWithStatus(timeoutMs = 1500)
+            // 1) Fast UDS `/healthz` probe (1.2s budget)
+            val uds1 = probeUdsHealthzWithStatus(timeoutMs = 1200)
             if (uds1.first != null) {
                 return mapOf("ok" to true, "healthy" to true, "transport" to "uds", "status" to getStatus())
             }
@@ -1666,22 +1722,28 @@ class RuntimeController private constructor(
                 // Cordis plugin hot-reload in progress — NEVER kill a reloading engine!
                 return mapOf("ok" to true, "healthy" to true, "reloading" to true, "status" to getStatus())
             }
-            // 2) Short retry + TCP fallback check to distinguish transient GC/load from deadlocked Node
-            runCatching { Thread.sleep(500L) }
-            val uds2 = probeUdsHealthzWithStatus(timeoutMs = 1800)
-            if (uds2.first != null || uds2.second == 503) {
-                return mapOf("ok" to true, "healthy" to true, "transport" to "uds", "reloading" to (uds2.second == 503), "status" to getStatus())
-            }
-            val tcpProbe = probeLocalHealthzWithStatus(timeoutMs = 1500)
-            if (tcpProbe.first != null || tcpProbe.second == 503) {
-                return mapOf(
-                    "ok" to true,
-                    "healthy" to true,
-                    "transport" to "tcp",
-                    "udsReady" to false,
-                    "reloading" to (tcpProbe.second == 503),
-                    "status" to getStatus()
-                )
+            // 2) Adaptive millisecond backoff retry + early TCP fallback to distinguish transient GC/load from deadlocked Node
+            var uds2: Pair<JSONObject?, Int> = uds1
+            var tcpProbe: Pair<JSONObject?, Int> = null to -1
+            for (retryIdx in 0 until 4) {
+                runCatching { Thread.sleep(adaptiveProbeBackoffMs(retryIdx)) }
+                uds2 = probeUdsHealthzWithStatus(timeoutMs = 1200)
+                if (uds2.first != null || uds2.second == 503) {
+                    return mapOf("ok" to true, "healthy" to true, "transport" to "uds", "reloading" to (uds2.second == 503), "status" to getStatus())
+                }
+                if (retryIdx == 1 || retryIdx == 3) {
+                    tcpProbe = probeLocalHealthzWithStatus(timeoutMs = 1200)
+                    if (tcpProbe.first != null || tcpProbe.second == 503) {
+                        return mapOf(
+                            "ok" to true,
+                            "healthy" to true,
+                            "transport" to "tcp",
+                            "udsReady" to false,
+                            "reloading" to (tcpProbe.second == 503),
+                            "status" to getStatus()
+                        )
+                    }
+                }
             }
 
             // Both UDS & TCP failed twice while PID is alive -> hung Node event loop or broken bridge!
@@ -3662,6 +3724,7 @@ class RuntimeController private constructor(
                     return@execute
                 }
                 cachedInstalledToolkits = null
+                invalidateExtractionCaches()
 
                 // Release bootstrapLock BEFORE starting DSH engine so status/start calls never stall!
                 if (bootstrapCancelRequested.get()) {
@@ -4319,10 +4382,24 @@ class RuntimeController private constructor(
         }
 
         try {
-            // Re-ensure local UDS daemons idempotently so `/v1/keepalive` and `droid` sockets
-            // stay healthy even if a socket was removed or init failed earlier.
-            runCatching { phoneDaemon.start() }
-            runCatching { droidDaemon.start() }
+            val bootStartMs = SystemClock.elapsedRealtime()
+            // Re-ensure local UDS daemons concurrently on background threads so they overlap
+            // metadata/extraction/overlay/etc checks before DSH spawns!
+            val daemonsLatch = CountDownLatch(2)
+            worker.execute {
+                try {
+                    runCatching { phoneDaemon.start() }
+                } finally {
+                    daemonsLatch.countDown()
+                }
+            }
+            worker.execute {
+                try {
+                    runCatching { droidDaemon.start() }
+                } finally {
+                    daemonsLatch.countDown()
+                }
+            }
 
             val st = readMeta()
             val activeSlot = st.optString("activeSlot", "slot-a")
@@ -4334,11 +4411,13 @@ class RuntimeController private constructor(
                 return mapOf("ok" to false, "error" to "runtime_not_initialized", "status" to getStatus())
             }
 
-            // Adopt an already-healthy local DSH instance via fast UDS probe (retrying once on 503
+            // Adopt an already-healthy local DSH instance via fast UDS probe (adaptive millisecond retry on 503
             // reloading / brief GC pause). NEVER delete a live `bridge.sock` while `recordedPid` is
             // still alive without first killing `recordedPid` — otherwise `:13080` wedges on EADDRINUSE!
+            val adoptStartMs = SystemClock.elapsedRealtime()
+            val hadPriorRuntimeMarkers = pidFile.exists() || bridgeSocket.exists()
             var adoptedPid: Int? = null
-            val existingCaps = if (pidFile.exists() || bridgeSocket.exists()) {
+            val existingCaps = if (hadPriorRuntimeMarkers) {
                 val recordedPid = runCatching {
                     if (pidFile.isFile) pidFile.readText().trim().toIntOrNull() else null
                 }.getOrNull()
@@ -4347,10 +4426,13 @@ class RuntimeController private constructor(
                     runCatching { if (bridgeSocket.exists()) bridgeSocket.delete() }
                     null
                 } else if (bridgeSocket.exists()) {
-                    var udsProbe = probeUdsCapabilitiesWithStatus(timeoutMs = 1200)
+                    var udsProbe = probeUdsCapabilitiesWithStatus(timeoutMs = 900)
                     if (udsProbe.first == null && (udsProbe.second == 503 || recordedPid != null)) {
-                        runCatching { Thread.sleep(350L) }
-                        udsProbe = probeUdsCapabilitiesWithStatus(timeoutMs = 1800)
+                        for (retryIdx in 0 until 4) {
+                            runCatching { Thread.sleep(adaptiveProbeBackoffMs(retryIdx)) }
+                            udsProbe = probeUdsCapabilitiesWithStatus(timeoutMs = 1200)
+                            if (udsProbe.first != null) break
+                        }
                     }
                     val udsCaps = udsProbe.first
                     if (udsCaps != null) {
@@ -4429,6 +4511,11 @@ class RuntimeController private constructor(
                 appendLog("[runtime] startup cancelled before overlay sync")
                 return mapOf("ok" to false, "error" to "engine_stopped", "status" to getStatus())
             }
+            val overlayStartMs = SystemClock.elapsedRealtime()
+            val adoptionMs = overlayStartMs - adoptStartMs
+            if (hadPriorRuntimeMarkers) {
+                logBootTiming("adoption_probe", adoptionMs, overlayStartMs - bootStartMs)
+            }
             if (hasPendingFastOverlayUpdate(activeSlot)) {
                 runCatching { syncFastOverlaysIfNeeded(activeSlot) }.onFailure { err ->
                     Log.w(TAG, "syncFastOverlaysIfNeeded failed: ${err.message}", err)
@@ -4436,6 +4523,8 @@ class RuntimeController private constructor(
                 }
             }
             runCatching { ensureAndroidCordisPatchForCurrentMode(activeSlot) }
+            val afterOverlayMs = SystemClock.elapsedRealtime()
+            logBootTiming("overlay_and_patch", afterOverlayMs - overlayStartMs, afterOverlayMs - bootStartMs)
 
             val nativeLibDir = File(ctx.applicationInfo.nativeLibraryDir)
             val hasTawc = File(nativeLibDir, "libtawcroot.so").exists()
@@ -4470,6 +4559,7 @@ class RuntimeController private constructor(
                 }
             }
 
+            val etcStartMs = SystemClock.elapsedRealtime()
             updateRelativeSymlink(File(containersRoot, "current"), ubuntuRoot.name)
             updateRelativeSymlink(File(slotsRoot, "current"), activeSlot)
             if (!etcPrepared) {
@@ -4477,6 +4567,10 @@ class RuntimeController private constructor(
             } else if (!File(ubuntuRoot, "etc/resolv.conf").isFile) {
                 refreshContainerDns()
             }
+            // Wait briefly for concurrent UDS daemons (phoneDaemon + droidDaemon) before spawning DSH.
+            runCatching { daemonsLatch.await(1500, TimeUnit.MILLISECONDS) }
+            val afterEtcMs = SystemClock.elapsedRealtime()
+            logBootTiming("etc_dns_and_daemons", afterEtcMs - etcStartMs, afterEtcMs - bootStartMs)
 
             // Try fast path first (`tawcroot`), automatically falling back to `proot` (seccomp) -> `proot-legacy` if needed.
             val freshMeta = readMeta()
@@ -4516,7 +4610,14 @@ class RuntimeController private constructor(
                         wakeLockMs = 180_000L
                     )
                 }
-                val res = launchAndWaitForEngine(activeSlot, forceProot, disableSeccomp, myStartEpoch)
+                val res = launchAndWaitForEngine(
+                    activeSlot = activeSlot,
+                    forceProot = forceProot,
+                    disableProotSeccomp = disableSeccomp,
+                    startEpoch = myStartEpoch,
+                    needsOrphanSweep = hadPriorRuntimeMarkers || idx > 0,
+                    bootStartMs = bootStartMs
+                )
                 if (res["ok"] == true) {
                     // If tawcroot or proot (seccomp) hung silently while a fallback succeeded,
                     // remember fallback for this OS fingerprint so subsequent launches skip the hang!
@@ -4648,7 +4749,9 @@ class RuntimeController private constructor(
         activeSlot: String,
         forceProot: Boolean,
         disableProotSeccomp: Boolean,
-        startEpoch: Int
+        startEpoch: Int,
+        needsOrphanSweep: Boolean = true,
+        bootStartMs: Long = SystemClock.elapsedRealtime()
     ): Map<String, Any?> {
         val t0 = SystemClock.elapsedRealtime()
         val proc: Process
@@ -4665,8 +4768,21 @@ class RuntimeController private constructor(
             }
             // Always kill any lingering recorded engine PID BEFORE removing `pidFile` / `bridge.sock`
             // so a surviving orphan can NEVER hold `:13080` and trigger permanent EADDRINUSE!
+            // On a clean cold boot with no pidFile/socket and port 13080 free, skip the costly full `/proc` scan.
+            val sweepStartMs = SystemClock.elapsedRealtime()
+            val hadPidFile = pidFile.exists()
             killRecordedEnginePid()
-            sweepOrphanedEngineProcesses()
+            val shouldSweepProc = needsOrphanSweep || hadPidFile || bridgeSocket.exists() || isLocalDshPortOccupied()
+            if (shouldSweepProc) {
+                sweepOrphanedEngineProcesses()
+            }
+            val afterSweepMs = SystemClock.elapsedRealtime()
+            logBootTiming(
+                "orphan_sweep",
+                afterSweepMs - sweepStartMs,
+                afterSweepMs - bootStartMs,
+                "scanned=$shouldSweepProc"
+            )
             runCatching { if (bridgeSocket.exists()) bridgeSocket.delete() }
             runCatching { if (pidFile.exists()) pidFile.delete() }
             engineState = "starting"
@@ -4877,7 +4993,10 @@ class RuntimeController private constructor(
         val deadline = t0 + timeoutMs
         var consecutive401AfterWebUrl = 0
         var lastBlindTcpProbeAt = 0L
+        var blindTcpProbeAttempt = 0
+        var pollAttempt = 0
         var firstCapsAtMs = 0L
+        logBootTiming("spawn_ready_wait", SystemClock.elapsedRealtime() - t0, SystemClock.elapsedRealtime() - bootStartMs, "executor=$executorTag")
         while (SystemClock.elapsedRealtime() < deadline) {
             if (stopEpoch.get() != startEpoch) {
                 return mapOf("ok" to false, "error" to "engine_stopped", "status" to getStatus())
@@ -4914,10 +5033,12 @@ class RuntimeController private constructor(
             // Only fire fallback TCP HTTP probe if UDS still hasn't responded 3.5s after `dshWebUrl`
             // or after 6s total (avoids cold HttpURLConnection/OkHttp classload on normal UDS boots!).
             val webUrlAgeMs = dshWebUrlAtMs.get().let { if (it > 0L) nowMs - it else 0L }
+            val tcpRetryGapMs = adaptiveProbeBackoffMs(blindTcpProbeAttempt + 3) // 100 -> 150 -> 200 -> 275 -> 350ms
             if (probe.first == null &&
-                ((webUrlAgeMs >= 3500L || elapsed >= 6000L) && nowMs - lastBlindTcpProbeAt >= 500L)
+                ((webUrlAgeMs >= 3500L || elapsed >= 6000L) && nowMs - lastBlindTcpProbeAt >= tcpRetryGapMs)
             ) {
                 lastBlindTcpProbeAt = nowMs
+                blindTcpProbeAttempt++
                 probe = probeLocalCapabilitiesWithStatus()
             }
             val caps = probe.first
@@ -4928,7 +5049,10 @@ class RuntimeController private constructor(
                 }
             }
             if (caps != null) {
-                if (firstCapsAtMs == 0L) firstCapsAtMs = nowMs
+                if (firstCapsAtMs == 0L) {
+                    firstCapsAtMs = nowMs
+                    logBootTiming("first_caps", nowMs - t0, nowMs - bootStartMs, "via_uds=$readyViaUds")
+                }
                 val readyForClients = isCapabilitiesEngineReady(caps, firstCapsAtMs, nowMs)
                 if (!readyForClients) {
                     synchronized(readinessSignal) {
@@ -4937,10 +5061,10 @@ class RuntimeController private constructor(
                     continue
                 }
                 if (!readyViaUds && !bridgeSocket.exists()) {
-                    // Brief grace (up to 150ms) only if TCP responded before bridge.sock appeared.
-                    for (i in 0 until 5) {
+                    // Brief adaptive grace (up to 75ms) only if TCP responded before bridge.sock appeared.
+                    for (i in 0 until 3) {
                         if (bridgeSocket.exists()) break
-                        runCatching { Thread.sleep(30) }
+                        runCatching { Thread.sleep(if (i == 0) 15L else if (i == 1) 25L else 35L) }
                     }
                 }
                 if (bridgeSocket.exists()) {
@@ -4960,10 +5084,12 @@ class RuntimeController private constructor(
                     return mapOf("ok" to false, "error" to "engine_stopped_during_startup", "status" to getStatus())
                 }
                 val bootMs = SystemClock.elapsedRealtime() - t0
+                val totalBootMs = SystemClock.elapsedRealtime() - bootStartMs
                 val endpointsCount = caps.optInt("endpointsCount", 0)
                 lastEngineBootMs = bootMs
                 lastEngineEndpointsCount = endpointsCount
                 keepFgsAcrossStop.set(false)
+                logBootTiming("ready", bootMs, totalBootMs, "executor=$executorTag via_uds=$readyViaUds endpoints=$endpointsCount")
                 appendLog("[runtime] DSH READY in ${bootMs}ms! executor=$executorTag version=$lastCapabilitiesDshVersion endpoints=$endpointsCount uds=${bridgeSocket.exists()} readyViaUds=$readyViaUds webUrl=${dshWebUrl != null} slim=${!localWebUiEnabled} port=$LOCAL_DSH_PORT")
                 // Emit `engine_ready` BEFORE FGS notification Binder IPCs so Flutter starts `/bootstrap`
                 // and WS immediately with zero NotificationManager wait!
@@ -4986,9 +5112,11 @@ class RuntimeController private constructor(
             val waitMs = when {
                 udsEndpointsReady.get() || udsExists -> 15L
                 dshWebUrl != null -> 25L
-                elapsed < 4_000L -> 35L
-                else -> 50L
+                pollAttempt < 4 -> adaptiveProbeBackoffMs(pollAttempt)
+                elapsed < 4_000L -> 50L
+                else -> 75L
             }
+            pollAttempt++
             synchronized(readinessSignal) {
                 runCatching { readinessSignal.wait(waitMs) }
             }
@@ -5349,6 +5477,7 @@ class RuntimeController private constructor(
                     }
                     TarGzExtractor.deleteTreeNoFollow(File(containersRoot, "tawcroot"))
                     etcPrepared = false
+                    invalidateExtractionCaches()
                     ptySupportedCache = null
                     cachedInstalledToolkits = null
                 }

@@ -82,8 +82,32 @@ public final class IosRuntimeController {
   private var thermalReliefLevel: Int = 0
   private var lastGcRequestAt: Date = .distantPast
   private let ishBootLock = NSLock()
+  private let createdAtUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+  private let homeSizeQueue = DispatchQueue(label: "dev.grassbag.ios.home-size", qos: .utility)
+  private var homeSizeRefreshing: Bool = false
   private var cachedHomeSizeKb: Int?
   private var cachedHomeSizeAt: Date?
+  private var bundledManifestLoaded: Bool = false
+  private var cachedBundledManifest: [String: Any]?
+  private var verifiedContainerExtracted: Bool = false
+  private var verifiedExtractedSlots: Set<String> = []
+  private var cachedSlotDshVersions: [String: String] = [:]
+  private var cachedBridgeInfo: (version: String, sha256: String, state: String)?
+  private var verifiedOverlayStampKey: String?
+  private var lastWrittenRpcEnvText: String?
+  private let supervisorReadyCondition = NSCondition()
+  private var supervisorReadySignaled: Bool = false
+  private let gbridgeReadyCondition = NSCondition()
+  private var gbridgeReadySignalSeq: Int = 0
+  private let loopbackSessionDelegate = LoopbackNoRedirectDelegate()
+  private lazy var loopbackSession: URLSession = {
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.timeoutIntervalForRequest = 12.0
+    cfg.timeoutIntervalForResource = 15.0
+    cfg.httpMaximumConnectionsPerHost = 6
+    cfg.connectionProxyDictionary = [:]
+    return URLSession(configuration: cfg, delegate: loopbackSessionDelegate, delegateQueue: nil)
+  }()
   private static let homeSizeCacheTtlSeconds: TimeInterval = 30.0
   private static let semverStrictRegex = try! NSRegularExpression(
     pattern: "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*))?$"
@@ -333,6 +357,7 @@ public final class IosRuntimeController {
     if hadOriginal {
       try? fm.removeItem(at: backupURL)
     }
+    invalidateRuntimeInspectionCaches()
   }
 
   private func activeRpcPort() -> UInt16 {
@@ -521,12 +546,47 @@ public final class IosRuntimeController {
   }
 
   private func loadBundledManifest() -> [String: Any]? {
-    guard let url = bundledAssetURL("runtime-manifest.json"),
-          let data = try? Data(contentsOf: url),
-          let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-      return nil
+    stateLock.lock()
+    if bundledManifestLoaded {
+      let cached = cachedBundledManifest
+      stateLock.unlock()
+      return cached
     }
-    return json
+    stateLock.unlock()
+    let loaded: [String: Any]?
+    if let url = bundledAssetURL("runtime-manifest.json"),
+       let data = try? Data(contentsOf: url),
+       let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+      loaded = json
+    } else {
+      loaded = nil
+    }
+    stateLock.lock()
+    bundledManifestLoaded = true
+    cachedBundledManifest = loaded
+    stateLock.unlock()
+    return loaded
+  }
+
+  private static func adaptiveProbeBackoffSeconds(attempt: Int) -> TimeInterval {
+    switch attempt {
+    case ...0: return 0.025
+    case 1: return 0.050
+    case 2: return 0.075
+    case 3: return 0.100
+    case 4: return 0.150
+    case 5: return 0.200
+    case 6: return 0.275
+    default: return 0.350
+    }
+  }
+
+  private func logBootTiming(stage: String, stageStart: TimeInterval, bootStart: TimeInterval, extra: String = "") {
+    let now = ProcessInfo.processInfo.systemUptime
+    let stageMs = max(0, Int(((now - stageStart) * 1000.0).rounded()))
+    let totalMs = max(0, Int(((now - bootStart) * 1000.0).rounded()))
+    let suffix = extra.isEmpty ? "" : " \(extra)"
+    appendLog("[boot-timing] stage=\(stage) ms=\(stageMs) total_ms=\(totalMs)\(suffix)")
   }
 
   private static let ishDisabledMessage = "当前版本为轻量化模式（已默认关闭 iSH），如需终端命令请连接远程主机"
@@ -731,9 +791,21 @@ public final class IosRuntimeController {
     if !isIshAvailable {
       return true
     }
+    stateLock.lock()
+    let cachedOk = verifiedContainerExtracted
+    stateLock.unlock()
+    if cachedOk {
+      return true
+    }
     let dataDir = alpineRootfsDir.appendingPathComponent("data")
     let metaDb = alpineRootfsDir.appendingPathComponent("meta.db")
-    return fm.fileExists(atPath: dataDir.path) && fm.fileExists(atPath: metaDb.path)
+    let ok = fm.fileExists(atPath: dataDir.path) && fm.fileExists(atPath: metaDb.path)
+    if ok {
+      stateLock.lock()
+      verifiedContainerExtracted = true
+      stateLock.unlock()
+    }
+    return ok
   }
 
   private func slotDirectory(_ slot: String) -> URL {
@@ -741,8 +813,20 @@ public final class IosRuntimeController {
   }
 
   private func isSlotExtracted(_ slot: String) -> Bool {
+    stateLock.lock()
+    let cachedOk = verifiedExtractedSlots.contains(slot)
+    stateLock.unlock()
+    if cachedOk {
+      return true
+    }
     let binJs = slotDirectory(slot).appendingPathComponent("node_modules/@deepseek-ai/dsh/lib/bin.js")
-    return fm.fileExists(atPath: binJs.path)
+    let ok = fm.fileExists(atPath: binJs.path)
+    if ok {
+      stateLock.lock()
+      verifiedExtractedSlots.insert(slot)
+      stateLock.unlock()
+    }
+    return ok
   }
 
   private func readInstalledDshPackageInfo(at slotRoot: URL) -> (name: String, version: String, hasBin: Bool)? {
@@ -765,10 +849,28 @@ public final class IosRuntimeController {
   }
 
   private func readInstalledDshVersion(slot: String) -> String? {
-    return readInstalledDshVersion(at: slotDirectory(slot))
+    stateLock.lock()
+    if let cached = cachedSlotDshVersions[slot] {
+      stateLock.unlock()
+      return cached
+    }
+    stateLock.unlock()
+    let ver = readInstalledDshVersion(at: slotDirectory(slot))
+    if let ver {
+      stateLock.lock()
+      cachedSlotDshVersions[slot] = ver
+      stateLock.unlock()
+    }
+    return ver
   }
 
   private func readInstalledBridgeInfo() -> (version: String, sha256: String, state: String) {
+    stateLock.lock()
+    if let cached = cachedBridgeInfo {
+      stateLock.unlock()
+      return cached
+    }
+    stateLock.unlock()
     let pkg = gbridgeDir.appendingPathComponent("package.json")
     let stamp = gbridgeDir.appendingPathComponent(".gbridge-sha256")
     let manifest = loadBundledManifest()
@@ -787,7 +889,21 @@ public final class IosRuntimeController {
     } else {
       state = "different"
     }
-    return (ver, installedSha, state)
+    let info = (ver, installedSha, state)
+    stateLock.lock()
+    cachedBridgeInfo = info
+    stateLock.unlock()
+    return info
+  }
+
+  private func invalidateRuntimeInspectionCaches() {
+    stateLock.lock()
+    verifiedContainerExtracted = false
+    verifiedExtractedSlots.removeAll()
+    cachedSlotDshVersions.removeAll()
+    cachedBridgeInfo = nil
+    verifiedOverlayStampKey = nil
+    stateLock.unlock()
   }
 
   private func invalidateHomeSizeCache() {
@@ -795,19 +911,66 @@ public final class IosRuntimeController {
     cachedHomeSizeKb = nil
     cachedHomeSizeAt = nil
     stateLock.unlock()
+    invalidateRuntimeInspectionCaches()
+  }
+
+  private func isColdBootWindow() -> Bool {
+    (ProcessInfo.processInfo.systemUptime - createdAtUptime) < 8.0
+  }
+
+  private func refreshHomeSizeAsyncIfStale() {
+    let now = Date()
+    stateLock.lock()
+    let isFresh = cachedHomeSizeKb != nil &&
+      cachedHomeSizeAt != nil &&
+      now.timeIntervalSince(cachedHomeSizeAt!) < Self.homeSizeCacheTtlSeconds
+    if isFresh || homeSizeRefreshing {
+      stateLock.unlock()
+      return
+    }
+    homeSizeRefreshing = true
+    stateLock.unlock()
+
+    let delay: TimeInterval = isColdBootWindow() ? 5.0 : 0.0
+    homeSizeQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+      guard let self else { return }
+      defer {
+        self.stateLock.lock()
+        self.homeSizeRefreshing = false
+        self.stateLock.unlock()
+      }
+      guard let enumerator = self.fm.enumerator(
+        at: self.homeDir,
+        includingPropertiesForKeys: [.fileSizeKey],
+        options: [.skipsHiddenFiles]
+      ) else {
+        return
+      }
+      var bytes: Int64 = 0
+      var count = 0
+      for case let fileURL as URL in enumerator {
+        count += 1
+        if count > 4000 { break }
+        if let sz = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
+          bytes += Int64(sz)
+        }
+      }
+      let kb = Int(bytes / 1024)
+      self.stateLock.lock()
+      self.cachedHomeSizeKb = kb
+      self.cachedHomeSizeAt = Date()
+      self.stateLock.unlock()
+    }
   }
 
   private func calculateHomeSizeKb(forceRefresh: Bool = false) -> Int {
-    let now = Date()
     if !forceRefresh {
       stateLock.lock()
-      if let cached = cachedHomeSizeKb,
-         let cachedAt = cachedHomeSizeAt,
-         now.timeIntervalSince(cachedAt) < Self.homeSizeCacheTtlSeconds {
-        stateLock.unlock()
-        return cached
-      }
+      let cached = cachedHomeSizeKb
       stateLock.unlock()
+      // Never block cold boot / `getStatus()` / `emitRuntimeState()` on a 4,000-file directory walk!
+      refreshHomeSizeAsyncIfStale()
+      return cached ?? 0
     }
     guard let enumerator = fm.enumerator(at: homeDir, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) else {
       return 0
@@ -824,7 +987,7 @@ public final class IosRuntimeController {
     let kb = Int(bytes / 1024)
     stateLock.lock()
     cachedHomeSizeKb = kb
-    cachedHomeSizeAt = now
+    cachedHomeSizeAt = Date()
     stateLock.unlock()
     return kb
   }
@@ -1019,10 +1182,25 @@ public final class IosRuntimeController {
     engineLifecycleLock.lock()
     defer { engineLifecycleLock.unlock() }
     let arts = manifest?["artifacts"] as? [String: Any]
+    let shimsExpectedSha = (((arts?["shims"] as? [String: Any])?["sha256"] as? String) ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let bridgeExpectedSha = (((arts?["gbridge"] as? [String: Any])?["sha256"] as? String) ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let combinedStampKey = "\(shimsExpectedSha)|\(bridgeExpectedSha)"
+
+    // Fast-path: if this process already verified matching overlay stamps and key entrypoints exist,
+    // skip redundant `.shims-sha256` / `.gbridge-sha256` reads and bundle lookups.
+    stateLock.lock()
+    let alreadyVerifiedKey = verifiedOverlayStampKey
+    stateLock.unlock()
+    if alreadyVerifiedKey == combinedStampKey,
+       fm.fileExists(atPath: shimsDir.appendingPathComponent("ios-node-supervisor.mjs").path),
+       fm.fileExists(atPath: gbridgeDir.appendingPathComponent("lib/index.js").path) {
+      return
+    }
 
     if let shimsUrl = bundledAssetURL("ios-shims.gbag") {
-      let expectedSha = (((arts?["shims"] as? [String: Any])?["sha256"] as? String) ?? "")
-        .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      let expectedSha = shimsExpectedSha
       let stampUrl = shimsDir.appendingPathComponent(".shims-sha256")
       let curSha = ((try? String(contentsOf: stampUrl, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
       if !fm.fileExists(atPath: shimsDir.appendingPathComponent("ios-node-supervisor.mjs").path) ||
@@ -1038,8 +1216,7 @@ public final class IosRuntimeController {
     }
 
     if let bridgeUrl = bundledAssetURL("gbridge.gbag") {
-      let expectedSha = (((arts?["gbridge"] as? [String: Any])?["sha256"] as? String) ?? "")
-        .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      let expectedSha = bridgeExpectedSha
       let stampUrl = gbridgeDir.appendingPathComponent(".gbridge-sha256")
       let curSha = ((try? String(contentsOf: stampUrl, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
       if !fm.fileExists(atPath: gbridgeDir.appendingPathComponent("lib/index.js").path) ||
@@ -1053,6 +1230,10 @@ public final class IosRuntimeController {
         try replaceDirectoryAtomically(from: stage, to: gbridgeDir)
       }
     }
+
+    stateLock.lock()
+    verifiedOverlayStampKey = combinedStampKey
+    stateLock.unlock()
   }
 
   private func availableDiskBytes(for url: URL) -> Int64? {
@@ -1886,11 +2067,20 @@ public final class IosRuntimeController {
       try syncBundledOverlaysIfNeeded(manifest: manifest)
     }
 
-    // 1. Ensure local Native RPC server is active & write `/etc/grassbag-rpc.env`
+    // 1. Ensure local Native RPC server is active & write `/etc/grassbag-rpc.env` only when changed
     startNativeRpcServer()
     let rpcPort = activeRpcPort()
     let envText = "export IOS_NATIVE_RPC_PORT=\"\(rpcPort)\"\nexport IOS_NATIVE_RPC_TOKEN=\"\(nativeRpcToken)\"\n"
-    try? envText.write(to: rpcEnvFile, atomically: true, encoding: .utf8)
+    stateLock.lock()
+    let needWriteRpcEnv = (lastWrittenRpcEnvText != envText) || !fm.fileExists(atPath: rpcEnvFile.path)
+    stateLock.unlock()
+    if needWriteRpcEnv {
+      if (try? envText.write(to: rpcEnvFile, atomically: true, encoding: .utf8)) != nil {
+        stateLock.lock()
+        lastWrittenRpcEnvText = envText
+        stateLock.unlock()
+      }
+    }
 
     // 2. Boot NodeMobile 24 Supervisor thread once per process
     stateLock.lock()
@@ -1980,10 +2170,13 @@ public final class IosRuntimeController {
       return ["ok": false, "error": unsupported]
     }
 
+    let bootStart = ProcessInfo.processInfo.systemUptime
+
     stateLock.lock()
     let initialSlot = activeSlot
     stateLock.unlock()
 
+    let overlayStart = ProcessInfo.processInfo.systemUptime
     if !isContainerExtracted() || !isSlotExtracted(initialSlot) {
       let boot = performBootstrapSync(forceExtractContainer: false, forceExtractSlot: false)
       if (boot["ok"] as? Bool) != true {
@@ -1992,6 +2185,7 @@ public final class IosRuntimeController {
     } else if let manifest = loadBundledManifest() {
       try? syncBundledOverlaysIfNeeded(manifest: manifest)
     }
+    logBootTiming(stage: "overlay_sync", stageStart: overlayStart, bootStart: bootStart)
 
     stateLock.lock()
     let alreadyRunning = engineRunning
@@ -2022,6 +2216,7 @@ public final class IosRuntimeController {
 
     // 1-2. Ensure Native RPC server & NodeMobile 24 Supervisor thread are running.
     //      iSH-ARM64 Alpine Linux is intentionally NOT booted here (strictly lazy-booted on demand).
+    let supStart = ProcessInfo.processInfo.systemUptime
     do {
       try ensureSupervisorRunning()
     } catch {
@@ -2029,8 +2224,10 @@ public final class IosRuntimeController {
       failEngineStart(msg)
       return ["ok": false, "error": msg]
     }
+    logBootTiming(stage: "supervisor_ready", stageStart: supStart, bootStart: bootStart)
 
     // 3. Ask supervisor to launch `@deepseek-ai/dsh` + `dsh-gbridge` Worker
+    let workerRpcStart = ProcessInfo.processInfo.systemUptime
     let proxyUrl = proxyEnabled ? resolveSystemHttpProxyUrl() : ""
     let startBody: [String: Any] = [
       "engineDir": slotDirectory(curSlot).path,
@@ -2054,16 +2251,24 @@ public final class IosRuntimeController {
       failEngineStart(msg)
       return ["ok": false, "error": msg]
     }
+    logBootTiming(stage: "worker_start_rpc", stageStart: workerRpcStart, bootStart: bootStart)
 
     let chosenPort = (startResp?["port"] as? NSNumber)?.intValue ?? 13180
     let candidateBaseUrl = "http://127.0.0.1:\(chosenPort)"
     let runtimeDescriptorUrl = dshHomeDir.appendingPathComponent("gbridge-runtime.json")
     try? fm.removeItem(at: runtimeDescriptorUrl)
 
-    // 5. Poll `/gbridge/v1/capabilities` for readiness (up to 65 seconds on `--jitless` cold boot)
+    // 5. Event-driven + adaptive millisecond backoff poll of `/gbridge/v1/capabilities`
+    //    (up to 65 seconds on `--jitless` cold boot, waking immediately on `worker_booting` event!)
+    let gbridgeWaitStart = ProcessInfo.processInfo.systemUptime
     let deadline = Date().addingTimeInterval(65.0)
     var ready = false
+    var pollAttempt = 0
     while Date() < deadline {
+      gbridgeReadyCondition.lock()
+      let seqBeforeProbe = gbridgeReadySignalSeq
+      gbridgeReadyCondition.unlock()
+
       if let rtData = try? Data(contentsOf: runtimeDescriptorUrl),
          let rtObj = (try? JSONSerialization.jsonObject(with: rtData)) as? [String: Any],
          let rtPort = (rtObj["port"] as? NSNumber)?.intValue,
@@ -2086,7 +2291,13 @@ public final class IosRuntimeController {
         ready = true
         break
       }
-      Thread.sleep(forTimeInterval: 0.22)
+      let sleepSec = Self.adaptiveProbeBackoffSeconds(attempt: pollAttempt)
+      pollAttempt += 1
+      gbridgeReadyCondition.lock()
+      if gbridgeReadySignalSeq == seqBeforeProbe {
+        _ = gbridgeReadyCondition.wait(until: Date().addingTimeInterval(sleepSec))
+      }
+      gbridgeReadyCondition.unlock()
     }
 
     if !ready {
@@ -2094,6 +2305,7 @@ public final class IosRuntimeController {
       failEngineStart(msg)
       return ["ok": false, "error": msg]
     }
+    logBootTiming(stage: "gbridge_ready", stageStart: gbridgeWaitStart, bootStart: bootStart, extra: "polls=\(pollAttempt)")
 
     let installedVer = readInstalledDshVersion(slot: curSlot) ?? "0.3.0-rc.2"
     stateLock.lock()
@@ -2177,12 +2389,24 @@ public final class IosRuntimeController {
 
   private func waitForSupervisorHealth(timeoutSec: TimeInterval) -> Bool {
     let deadline = Date().addingTimeInterval(timeoutSec)
+    var attempt = 0
     while Date() < deadline {
       if let res = callSupervisor(method: "GET", path: "/v1/health", body: nil, timeoutSec: 1.0),
          (res["ok"] as? Bool) == true {
         return true
       }
-      Thread.sleep(forTimeInterval: 0.12)
+      let sleepSec = Self.adaptiveProbeBackoffSeconds(attempt: attempt)
+      attempt += 1
+      supervisorReadyCondition.lock()
+      if !supervisorReadySignaled {
+        _ = supervisorReadyCondition.wait(until: Date().addingTimeInterval(sleepSec))
+      }
+      let wasSignaled = supervisorReadySignaled
+      if wasSignaled {
+        // Consume signal edge so we immediately re-probe `/v1/health` on wakeup.
+        supervisorReadySignaled = false
+      }
+      supervisorReadyCondition.unlock()
     }
     return false
   }
@@ -2256,13 +2480,7 @@ public final class IosRuntimeController {
       req.setValue("application/json", forHTTPHeaderField: "Content-Type")
       req.httpBody = try? JSONSerialization.data(withJSONObject: body)
     }
-    let cfg = URLSessionConfiguration.ephemeral
-    cfg.timeoutIntervalForRequest = timeoutSec
-    cfg.timeoutIntervalForResource = timeoutSec + 0.5
-    cfg.connectionProxyDictionary = [:]
-    let delegate = LoopbackNoRedirectDelegate()
-    let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
-
+    let session = loopbackSession
     let box = OneShotResultBox<[String: Any]?>(defaultValue: nil)
     let task = session.dataTask(with: req) { data, resp, _ in
       var parsed: [String: Any]?
@@ -2278,26 +2496,17 @@ public final class IosRuntimeController {
 
     let outcome = box.wait(timeout: .now() + timeoutSec + 0.5) {
       task.cancel()
-      session.invalidateAndCancel()
-    }
-    if !outcome.timedOut {
-      session.finishTasksAndInvalidate()
     }
     return outcome.value
   }
 
   private func probeGbridgeCapabilitiesInfo(baseUrl: String, token: String) -> (ok: Bool, dshVersion: String?) {
     guard let url = URL(string: "\(baseUrl)/gbridge/v1/capabilities") else { return (false, nil) }
-    var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 1.6)
+    var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 1.2)
     if !token.isEmpty {
       req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     }
-    let cfg = URLSessionConfiguration.ephemeral
-    cfg.timeoutIntervalForRequest = 1.6
-    cfg.timeoutIntervalForResource = 1.8
-    cfg.connectionProxyDictionary = [:]
-    let delegate = LoopbackNoRedirectDelegate()
-    let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+    let session = loopbackSession
 
     let box = OneShotResultBox<(ok: Bool, dshVersion: String?)>(defaultValue: (false, nil))
     let task = session.dataTask(with: req) { data, resp, _ in
@@ -2318,12 +2527,8 @@ public final class IosRuntimeController {
     }
     task.resume()
 
-    let outcome = box.wait(timeout: .now() + 1.8) {
+    let outcome = box.wait(timeout: .now() + 1.4) {
       task.cancel()
-      session.invalidateAndCancel()
-    }
-    if !outcome.timedOut {
-      session.finishTasksAndInvalidate()
     }
     return outcome.value
   }
@@ -3720,6 +3925,11 @@ public final class IosRuntimeController {
 
   private func handleSupervisorEvent(type: String, data: [String: Any]) {
     switch type {
+    case "supervisor_ready":
+      supervisorReadyCondition.lock()
+      supervisorReadySignaled = true
+      supervisorReadyCondition.broadcast()
+      supervisorReadyCondition.unlock()
     case "engine_log":
       if let line = data["line"] as? String {
         appendLog(line)
@@ -3731,6 +3941,10 @@ public final class IosRuntimeController {
         bridgeHttpUrl = "http://127.0.0.1:\(port)"
         stateLock.unlock()
       }
+      gbridgeReadyCondition.lock()
+      gbridgeReadySignalSeq += 1
+      gbridgeReadyCondition.broadcast()
+      gbridgeReadyCondition.unlock()
     case "engine_web_url":
       if let url = data["dshWebUrl"] as? String, !url.isEmpty {
         stateLock.lock()

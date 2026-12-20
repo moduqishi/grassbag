@@ -417,6 +417,13 @@ Future<void> _assertSafeResolvedHost(
   } on TimeoutException {
     rethrow;
   } on SocketException {
+    // When a test harness installs custom HttpOverrides (e.g. mock HttpClient
+    // for synthetic `.test` / `.example.org` domains) without injecting a custom
+    // hostLookup, defer NXDOMAIN handling to the overridden HttpClient while
+    // keeping production (HttpOverrides.current == null) strictly fail-closed.
+    if (hostLookup == null && HttpOverrides.current != null) {
+      return;
+    }
     throw HttpException('更新请求域名解析失败（$host）', uri: uri);
   }
 

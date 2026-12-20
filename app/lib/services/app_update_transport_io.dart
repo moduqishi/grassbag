@@ -74,14 +74,42 @@ Uint8List? _tryParseLegacyIpv4(String host) {
 
 Uint8List? _extractEmbeddedIpv4FromIpv6(Uint8List raw) {
   if (raw.length != 16) return null;
-  var prefixZero = true;
-  for (var i = 0; i < 10; i++) {
+
+  // NAT64 well-known prefix (64:ff9b::/96, RFC 6052)
+  // and local-use prefix (64:ff9b:1::/96, RFC 8215).
+  if (raw[0] == 0x00 && raw[1] == 0x64 && raw[2] == 0xff && raw[3] == 0x9b) {
+    final isWellKnown = raw[4] == 0x00 && raw[5] == 0x00;
+    final isLocalUse = raw[4] == 0x00 && raw[5] == 0x01;
+    if (isWellKnown || isLocalUse) {
+      var middleZero = true;
+      for (var i = 6; i < 12; i++) {
+        if (raw[i] != 0) {
+          middleZero = false;
+          break;
+        }
+      }
+      if (middleZero) {
+        return Uint8List.sublistView(raw, 12, 16);
+      }
+    }
+  }
+
+  var first8Zero = true;
+  for (var i = 0; i < 8; i++) {
     if (raw[i] != 0) {
-      prefixZero = false;
+      first8Zero = false;
       break;
     }
   }
-  if (!prefixZero) return null;
+  if (!first8Zero) return null;
+
+  // IPv4-translated IPv6 (::ffff:0:a.b.c.d, RFC 2765)
+  if (raw[8] == 0xff && raw[9] == 0xff && raw[10] == 0x00 && raw[11] == 0x00) {
+    return Uint8List.sublistView(raw, 12, 16);
+  }
+
+  if (raw[8] != 0 || raw[9] != 0) return null;
+
   // IPv4-mapped IPv6 (::ffff:a.b.c.d)
   if (raw[10] == 0xff && raw[11] == 0xff) {
     return Uint8List.sublistView(raw, 12, 16);
@@ -184,6 +212,214 @@ bool _isUnspecifiedHost(String rawHost) {
   return false;
 }
 
+bool _isRestrictedIpv4Bytes(Uint8List b, {bool allowLoopback = false}) {
+  if (b.length != 4) return true;
+  final a = b[0];
+  final c = b[1];
+  final d = b[2];
+  // Unspecified / "This" network (0.0.0.0/8)
+  if (a == 0) return true;
+  // RFC 1918 private networks
+  if (a == 10) return true;
+  if (a == 172 && c >= 16 && c <= 31) return true;
+  if (a == 192 && c == 168) return true;
+  // CGNAT / Shared Address Space (100.64.0.0/10, includes Alibaba Cloud IMDS 100.100.100.200)
+  if (a == 100 && c >= 64 && c <= 127) return true;
+  // Loopback (127.0.0.0/8)
+  if (a == 127) return !allowLoopback;
+  // Link-Local (169.254.0.0/16, includes AWS/GCP/Azure IMDS 169.254.169.254)
+  if (a == 169 && c == 254) return true;
+  // IETF Protocol Assignments (192.0.0.0/24) & TEST-NET-1 (192.0.2.0/24)
+  if (a == 192 && c == 0 && (d == 0 || d == 2)) return true;
+  // Benchmarking (198.18.0.0/15)
+  if (a == 198 && (c == 18 || c == 19)) return true;
+  // TEST-NET-2 (198.51.100.0/24)
+  if (a == 198 && c == 51 && d == 100) return true;
+  // TEST-NET-3 (203.0.113.0/24)
+  if (a == 203 && c == 0 && d == 113) return true;
+  // Multicast (224.0.0.0/4) and Reserved / Broadcast (240.0.0.0/4)
+  if (a >= 224) return true;
+  return false;
+}
+
+bool _isRestrictedIpv6Bytes(Uint8List b, {bool allowLoopback = false}) {
+  if (b.length != 16) return true;
+  // Unspecified (::)
+  var allZero = true;
+  for (var i = 0; i < 16; i++) {
+    if (b[i] != 0) {
+      allZero = false;
+      break;
+    }
+  }
+  if (allZero) return true;
+
+  // Loopback (::1)
+  var first15Zero = true;
+  for (var i = 0; i < 15; i++) {
+    if (b[i] != 0) {
+      first15Zero = false;
+      break;
+    }
+  }
+  if (first15Zero && b[15] == 1) {
+    return !allowLoopback;
+  }
+
+  // Embedded IPv4 (::ffff:a.b.c.d, ::a.b.c.d, ::ffff:0:a.b.c.d, NAT64 64:ff9b::/96, 64:ff9b:1::/96)
+  final embeddedV4 = _extractEmbeddedIpv4FromIpv6(b);
+  if (embeddedV4 != null) {
+    return _isRestrictedIpv4Bytes(embeddedV4, allowLoopback: allowLoopback);
+  }
+
+  // Reserved 0000::/8 (excluding ::1 and embedded IPv4 / NAT64 handled above)
+  if (b[0] == 0x00) return true;
+  // Discard-Only 100::/64 (RFC 6666)
+  if (b[0] == 0x01 &&
+      b[1] == 0x00 &&
+      b[2] == 0x00 &&
+      b[3] == 0x00 &&
+      b[4] == 0x00 &&
+      b[5] == 0x00 &&
+      b[6] == 0x00 &&
+      b[7] == 0x00) {
+    return true;
+  }
+  // Documentation 2001:db8::/32 (RFC 3849)
+  if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0d && b[3] == 0xb8) {
+    return true;
+  }
+  // ULA fc00::/7 (RFC 4193, includes AWS IPv6 IMDS fd00:ec2::254)
+  if ((b[0] & 0xfe) == 0xfc) return true;
+  // Link-Local (fe80::/10), Site-Local (fec0::/10), and reserved fe00::/9
+  if (b[0] == 0xfe) return true;
+  // Multicast ff00::/8
+  if (b[0] == 0xff) return true;
+  return false;
+}
+
+bool _isRestrictedInternetAddress(
+  InternetAddress addr, {
+  bool allowLoopback = false,
+}) {
+  final raw = addr.rawAddress;
+  if (addr.type == InternetAddressType.IPv4) {
+    return _isRestrictedIpv4Bytes(raw, allowLoopback: allowLoopback);
+  }
+  if (addr.type == InternetAddressType.IPv6) {
+    return _isRestrictedIpv6Bytes(raw, allowLoopback: allowLoopback);
+  }
+  // Fail closed on non-IP address types (e.g. unix sockets).
+  return true;
+}
+
+/// Returns true if [rawHost] is a restricted IP literal (RFC 1918, CGNAT,
+/// IPv6 ULA, Link-Local, Loopback, Unspecified, Multicast, Reserved, or
+/// NAT64/IPv4-mapped embedded restricted IPv4) or a malformed IPv6 literal
+/// (fail-closed). Non-IP domain names return false here and are checked via
+/// DNS resolution in [_assertSafeResolvedHost].
+bool _isRestrictedUpdateTargetIp(
+  String rawHost, {
+  bool allowLoopback = false,
+}) {
+  final trimmed = rawHost.trim();
+  if (trimmed.isEmpty) return true;
+  final host = _normalizeHostForPolicy(trimmed);
+  if (host == 'metadata.google.internal' || host == 'metadata.goog') {
+    return true;
+  }
+  if (host == 'localhost' || host.endsWith('.localhost')) {
+    return !allowLoopback;
+  }
+  final ip = _parseIpLiteral(host);
+  if (ip == null) {
+    // Fail closed on malformed IPv6 literals (hostnames cannot contain ':', '[' or ']').
+    if (trimmed.contains(':') || trimmed.contains('[') || trimmed.contains(']')) {
+      return true;
+    }
+    return false;
+  }
+  return ip.isIpv6
+      ? _isRestrictedIpv6Bytes(ip.bytes, allowLoopback: allowLoopback)
+      : _isRestrictedIpv4Bytes(ip.bytes, allowLoopback: allowLoopback);
+}
+
+/// Exposed for security regression tests to verify IP/malformed-IPv6 classification directly.
+bool isRestrictedAppUpdateTargetIp(
+  String rawHost, {
+  bool allowLoopback = false,
+}) =>
+    _isRestrictedUpdateTargetIp(rawHost, allowLoopback: allowLoopback);
+
+typedef AppUpdateHostLookup = Future<List<InternetAddress>> Function(String host);
+
+Future<void> _assertSafeResolvedHost(
+  Uri uri, {
+  required bool allowLoopback,
+  AppUpdateHostLookup? hostLookup,
+  Duration? timeout,
+}) async {
+  final rawHost = uri.host;
+  if (rawHost.isEmpty) {
+    throw HttpException('更新请求目标缺少主机名', uri: uri);
+  }
+  final host = _normalizeHostForPolicy(rawHost);
+  if (_isLinkLocalOrMetadataHost(rawHost)) {
+    throw HttpException('拒绝连接到链路本地或云元数据地址', uri: uri);
+  }
+  if (!allowLoopback && (_isLoopbackHost(rawHost) || _isUnspecifiedHost(rawHost))) {
+    throw HttpException('拒绝连接到本机回环或未指定地址', uri: uri);
+  }
+  if (_isRestrictedUpdateTargetIp(rawHost, allowLoopback: allowLoopback)) {
+    throw HttpException('拒绝连接到内网或受限保留地址', uri: uri);
+  }
+  // Literal IP addresses are already validated above; skip DNS lookup.
+  if (_parseIpLiteral(host) != null) {
+    return;
+  }
+  // Local test fixtures using localhost are allowed only when allowLoopback is true.
+  if (allowLoopback && (host == 'localhost' || host.endsWith('.localhost'))) {
+    return;
+  }
+
+  final lookup = hostLookup ?? InternetAddress.lookup;
+  final List<InternetAddress> addresses;
+  try {
+    final future = lookup(host);
+    addresses = timeout != null ? await future.timeout(timeout) : await future;
+  } on TimeoutException {
+    rethrow;
+  } on SocketException {
+    throw HttpException('更新请求域名解析失败（$host）', uri: uri);
+  }
+
+  if (addresses.isEmpty) {
+    throw HttpException('更新请求域名未解析到有效地址（$host）', uri: uri);
+  }
+  for (final addr in addresses) {
+    if (_isRestrictedInternetAddress(addr, allowLoopback: allowLoopback)) {
+      throw HttpException(
+        '拒绝连接：域名 $host 解析到受限地址（${addr.address}）',
+        uri: uri,
+      );
+    }
+  }
+}
+
+/// Exposed for security regression tests to verify DNS resolution SSRF checks directly.
+Future<void> assertSafeAppUpdateResolvedHost(
+  Uri uri, {
+  required bool allowLoopback,
+  AppUpdateHostLookup? hostLookup,
+  Duration? timeout,
+}) =>
+    _assertSafeResolvedHost(
+      uri,
+      allowLoopback: allowLoopback,
+      hostLookup: hostLookup,
+      timeout: timeout,
+    );
+
 String _formatAppUpdateByteLimit(int maxBytes) {
   const oneMiB = 1024 * 1024;
   const oneKiB = 1024;
@@ -245,9 +481,13 @@ Uri resolveSafeAppUpdateRedirectUri(Uri currentUri, String rawLocation) {
   if (_isLinkLocalOrMetadataHost(nextUri.host)) {
     throw HttpException('拒绝重定向到链路本地或云元数据地址', uri: nextUri);
   }
-  if (!_isLoopbackHost(currentUri.host) &&
+  final fromLoopback = _isLoopbackHost(currentUri.host);
+  if (!fromLoopback &&
       (_isLoopbackHost(nextUri.host) || _isUnspecifiedHost(nextUri.host))) {
     throw HttpException('拒绝从公网地址重定向到本机回环或未指定地址', uri: nextUri);
+  }
+  if (_isRestrictedUpdateTargetIp(nextUri.host, allowLoopback: fromLoopback)) {
+    throw HttpException('拒绝重定向到内网或受限保留地址', uri: nextUri);
   }
   return nextUri;
 }
@@ -256,6 +496,7 @@ Future<AppUpdateHttpResponse> fetchAppUpdateJson(
   Uri uri, {
   Duration timeout = const Duration(seconds: 12),
   int maxBytes = 2 * 1024 * 1024,
+  AppUpdateHostLookup? hostLookup,
 }) async {
   final client = HttpClient()..connectionTimeout = timeout;
   final deadline = DateTime.now().add(timeout);
@@ -268,9 +509,17 @@ Future<AppUpdateHttpResponse> fetchAppUpdateJson(
   }
 
   try {
+    final originIsLoopback = _isLoopbackHost(uri.host);
     var currentUri = uri;
     HttpClientResponse? resp;
     for (var hop = 0; hop <= kAppUpdateMaxRedirects; hop++) {
+      final allowLoopback = originIsLoopback && _isLoopbackHost(currentUri.host);
+      await _assertSafeResolvedHost(
+        currentUri,
+        allowLoopback: allowLoopback,
+        hostLookup: hostLookup,
+        timeout: remainingBudget(),
+      );
       final req = await client.getUrl(currentUri).timeout(remainingBudget());
       req.followRedirects = false;
       final isGitHubTarget = isAppUpdateGitHubHost(currentUri);
@@ -353,6 +602,7 @@ Future<AppUpdateMirrorProbeResult> probeAppUpdateMirror(
   Duration maxStreamDuration = const Duration(milliseconds: 1800),
   bool Function()? isCancelled,
   void Function(void Function() abort)? onAbortReady,
+  AppUpdateHostLookup? hostLookup,
 }) async {
   final sw = Stopwatch()..start();
   final client = HttpClient()..connectionTimeout = timeout;
@@ -378,11 +628,29 @@ Future<AppUpdateMirrorProbeResult> probeAppUpdateMirror(
       return rem;
     }
 
+    final originIsLoopback = _isLoopbackHost(uri.host);
     var currentUri = uri;
     HttpClientResponse? resp;
     for (var hop = 0; hop <= kAppUpdateMaxRedirects; hop++) {
       if (aborted || isCancelled?.call() == true) {
         return AppUpdateMirrorProbeResult(uri: uri, label: label, ok: false, error: '已取消');
+      }
+      final allowLoopback = originIsLoopback && _isLoopbackHost(currentUri.host);
+      try {
+        await _assertSafeResolvedHost(
+          currentUri,
+          allowLoopback: allowLoopback,
+          hostLookup: hostLookup,
+          timeout: remainingBudget(),
+        );
+      } on HttpException catch (e) {
+        return AppUpdateMirrorProbeResult(
+          uri: uri,
+          label: label,
+          ok: false,
+          latencyMs: sw.elapsedMilliseconds,
+          error: e.message,
+        );
       }
       final req = await client.getUrl(currentUri).timeout(remainingBudget());
       req.followRedirects = false;
@@ -563,6 +831,7 @@ Future<String> downloadAppUpdateApk(
   bool allowSlowFailover = false,
   double minSustainedBytesPerSecond = 48 * 1024,
   Duration slowStallWindow = const Duration(seconds: 10),
+  AppUpdateHostLookup? hostLookup,
 }) async {
   final destFile = File(destinationPath);
   await destFile.parent.create(recursive: true);
@@ -600,12 +869,20 @@ Future<String> downloadAppUpdateApk(
       throw const AppUpdateDownloadCancelledException();
     }
     const maxApkBytes = 512 * 1024 * 1024; // 512 MiB hard safety cap
+    final originIsLoopback = _isLoopbackHost(downloadUri.host);
     var currentUri = downloadUri;
     HttpClientResponse? resp;
     for (var hop = 0; hop <= kAppUpdateMaxRedirects; hop++) {
       if (aborted || isCancelled?.call() == true) {
         throw const AppUpdateDownloadCancelledException();
       }
+      final allowLoopback = originIsLoopback && _isLoopbackHost(currentUri.host);
+      await _assertSafeResolvedHost(
+        currentUri,
+        allowLoopback: allowLoopback,
+        hostLookup: hostLookup,
+        timeout: const Duration(seconds: 25),
+      );
       final req = await client.getUrl(currentUri).timeout(const Duration(seconds: 25));
       req.followRedirects = false;
       req.headers.set(HttpHeaders.userAgentHeader, 'GrassBag-App');

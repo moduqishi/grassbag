@@ -863,12 +863,7 @@ test('plugin-auto-update: fetchWithTimeout uses redirect manual, cancels redirec
         fetchedUrls.push(u);
         seenRedirectModes.push(init.redirect);
 
-        // Release API: gh-proxy redirects maliciously to 169.254.169.254 -> blocked -> falls back to direct api.github.com
-        if (u === 'https://gh-proxy.com/https://api.github.com/repos/moduqishi/grassbag/releases/latest') {
-          return makeRedirectResponse('http://169.254.169.254/latest/meta-data/', () => {
-            mirrorCanceled = true;
-          });
-        }
+        // Release API: direct api.github.com is tried first (directFirst: true)
         if (u === 'https://api.github.com/repos/moduqishi/grassbag/releases/latest') {
           return new Response(JSON.stringify(releasePayload), {
             status: 200,
@@ -886,7 +881,9 @@ test('plugin-auto-update: fetchWithTimeout uses redirect manual, cancels redirec
 
         // Tarball: gh-proxy maliciously 302 -> 127.0.0.1 -> blocked -> falls back to direct github.com -> 302 -> objects.githubusercontent.com
         if (u === 'https://gh-proxy.com/https://github.com/moduqishi/grassbag/releases/download/v1.9.1/dsh-gbridge.tgz') {
-          return makeRedirectResponse('https://127.0.0.1/dsh-gbridge.tgz');
+          return makeRedirectResponse('https://127.0.0.1/dsh-gbridge.tgz', () => {
+            mirrorCanceled = true;
+          });
         }
         if (u === 'https://github.com/moduqishi/grassbag/releases/download/v1.9.1/dsh-gbridge.tgz') {
           return makeRedirectResponse(
@@ -914,11 +911,16 @@ test('plugin-auto-update: fetchWithTimeout uses redirect manual, cancels redirec
         const checkRes = await updater.checkForUpdates();
         assert.equal(checkRes.phase, 'idle');
         assert.equal(checkRes.bridgeUpdate.updateAvailable, true);
-        assert.equal(mirrorCanceled, true, 'blocked mirror redirect body must be canceled');
+        assert.equal(
+          fetchedUrls[0],
+          'https://api.github.com/repos/moduqishi/grassbag/releases/latest',
+          'releases/latest must query direct api.github.com first',
+        );
 
         const applyRes = await updater.applyUpdates({ target: 'bridge' });
         assert.equal(applyRes.ok, true);
         assert.equal(applyRes.bridge.ok, true);
+        assert.equal(mirrorCanceled, true, 'blocked mirror redirect body must be canceled');
         assert.equal(githubRedirectCanceled, true, 'followed GitHub redirect body must be canceled');
         assert.ok(seenRedirectModes.every((m) => m === 'manual'), 'every fetch must set redirect: manual');
         assert.equal(

@@ -93,20 +93,16 @@ Future<void> main() async {
     PaintingBinding.instance.imageCache.maximumSizeBytes = 48 * 1024 * 1024;
   }
   SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-  // Preload ONLY tiny SharedPreferences (~1-3ms) before Frame 0 so the OS splash lifts
-  // directly into GrassBagShell (for returning users) with exact saved theme/host polarity,
-  // while GLSL shader compilation warms up AFTER Frame 0 is already visible!
-  final results = await Future.wait<Object?>([
-    GrassBagStorage.instance.loadPrefs(),
-    GrassBagStorage.instance.loadSavedHosts(),
-    GrassBagStorage.instance.tryLoadHostContexts(),
-  ]);
+  // Preload lightweight SharedPreferences + warm Startup Snapshot in ONE parallel pass
+  // before Frame 0 so the OS splash lifts directly into the user's exact theme/accent/glassTier
+  // AND warm sessions/models snapshot with zero post-splash flash!
+  final startupBundle = await GrassBagStorage.instance.preloadStartupBundle();
   final platformDark =
       ui.PlatformDispatcher.instance.platformBrightness == Brightness.dark;
-  final preloaded = results[0];
+  final preloaded = startupBundle.prefs;
   final bool initialDark;
   GrassBagGlassTier initialGlassTier = GrassBagGlassTier.liquid;
-  if (preloaded is Map<String, dynamic>) {
+  if (preloaded != null) {
     if (preloaded['useAppleNativeUi'] is bool) {
       GrassBagAppleNativeUi.enabled.value = preloaded['useAppleNativeUi'] as bool;
     }
@@ -156,13 +152,17 @@ Future<void> main() async {
     );
   }
   SystemChrome.setSystemUIOverlayStyle(_systemOverlayStyleFor(initialDark));
-  final preloadedHosts = results[1];
-  if (preloadedHosts is List<Map<String, dynamic>>) {
+  final preloadedHosts = startupBundle.savedHosts;
+  if (preloadedHosts != null) {
     GrassBagController.preloadedInitialHosts = preloadedHosts;
   }
-  final preloadedContexts = results[2];
-  if (preloadedContexts is Map<String, Map<String, dynamic>>) {
+  final preloadedContexts = startupBundle.hostContexts;
+  if (preloadedContexts != null) {
     GrassBagController.preloadedInitialHostContexts = preloadedContexts;
+  }
+  final preloadedSnapshot = startupBundle.startupSnapshot;
+  if (preloadedSnapshot != null) {
+    GrassBagController.preloadedInitialStartupSnapshot = preloadedSnapshot;
   }
 
   // Start async FragmentProgram asset loading immediately (pure non-blocking disk I/O, zero

@@ -721,18 +721,48 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
   static bool _hasWarmSnapshot(GrassBagAppState s) =>
       s.sessions.isNotEmpty || s.modelGroups.isNotEmpty;
 
+  static bool _isLiveNativeBinding() {
+    final binding = WidgetsBinding.instance;
+    if (binding is! WidgetsFlutterBinding) return false;
+    return !binding.runtimeType.toString().contains('Test');
+  }
+
+  /// True when a warm snapshot is ready to dissolve cleanly without waiting for cold container boot.
+  /// When `main()` preloaded prefs on a real launch, also wait for the single atomic
+  /// `startupStorageHydrated` commit (offline last-session turns + thermal glass tier) so
+  /// the revealed shell never jumps from Empty Home -> Chat or flips glass tier post-splash!
+  static bool _canUseWarmSnapshotFastExit(GrassBagAppState s) {
+    if (!_hasWarmSnapshot(s)) return false;
+    if (GrassBagController.preloadedInitialPrefs != null && !s.startupStorageHydrated) {
+      return false;
+    }
+    return true;
+  }
+
+  void _completeShellWarmupFrame() {
+    if (!mounted) return;
+    _shellPrewarmedFrame = true;
+    if (_pendingDeferredExit && _stage == _GateStage.splash && !_exitingSplash) {
+      _pendingDeferredExit = false;
+      _startExitAnimation(_pendingExitStage ?? _GateStage.ready);
+    }
+  }
+
   void _mountShellForWarmup() {
     if (_shellMounted) return;
     setState(() => _shellMounted = true);
     // Keep `GrassBagShell` live on-stage behind the 100% opaque `_GrassBagSplashLayer` so
     // `_ComposerHeightReporter`, `_ReportedHeightBox`, `_EmptyStagePositioner`, and initial
     // scroll-to-bottom convergence settle completely BEFORE the splash starts dissolving!
+    // On live native runtimes, wait 2 frames so Frame-1 post-frame height/scroll reports paint
+    // on Frame 2 behind the opaque splash -> zero layout jump during fade-out.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      _shellPrewarmedFrame = true;
-      if (_pendingDeferredExit && _stage == _GateStage.splash && !_exitingSplash) {
-        _pendingDeferredExit = false;
-        _startExitAnimation(_pendingExitStage ?? _GateStage.ready);
+      if (_isLiveNativeBinding()) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => _completeShellWarmupFrame());
+        WidgetsBinding.instance.ensureVisualUpdate();
+      } else {
+        _completeShellWarmupFrame();
       }
     });
   }
@@ -917,7 +947,7 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
     }
     final s = ref.read(appProvider);
     _armMaxHoldTimer(s);
-    if (_isStartupHydrationSettled(s) || _hasWarmSnapshot(s)) {
+    if (_isStartupHydrationSettled(s) || _canUseWarmSnapshotFastExit(s)) {
       _dismissTimer?.cancel();
       _beginSplashExit();
     }
@@ -978,7 +1008,7 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
     // Watch full startup readiness while splash is visible so we dissolve right when
     // container + DSH + sessions + models + DeepSeek auth are 100% live!
     if (_stage == _GateStage.splash) {
-      ref.listen<(ConnectionPhase, String, bool, bool, bool, bool, bool, bool, bool)>(
+      ref.listen<(ConnectionPhase, String, bool, bool, bool, bool, bool, bool, bool, bool)>(
         appProvider.select(
           (s) => (
             s.connectionPhase,
@@ -986,6 +1016,7 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
             s.nativeRuntimeStatus.initialized,
             s.nativeRuntimeStatus.engineRunning,
             s.nativeStatusHydrated,
+            s.startupStorageHydrated,
             s.hydratingDomains,
             s.loadingSessions,
             s.sessions.isNotEmpty,
@@ -1021,7 +1052,7 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
           if (!_shellMounted) {
             _mountShellForWarmup();
           }
-          if (_isStartupHydrationSettled(currentState) || _hasWarmSnapshot(currentState)) {
+          if (_isStartupHydrationSettled(currentState) || _canUseWarmSnapshotFastExit(currentState)) {
             _beginSplashExit();
           }
         },
@@ -1093,7 +1124,7 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
   }
 }
 
-class _GrassBagSplashLayer extends ConsumerWidget {
+class _GrassBagSplashLayer extends ConsumerStatefulWidget {
   const _GrassBagSplashLayer({
     required this.exiting,
     required this.exitProgress,
@@ -1111,93 +1142,121 @@ class _GrassBagSplashLayer extends ConsumerWidget {
   final VoidCallback onTapSkip;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final t = GrassBagTokens.of(context);
-    final slice = ref.watch(
-      appProvider.select(
-        (s) => (
-          phase: s.connectionPhase,
-          isLocal: s.activeHost.isLocal,
-          hostName: s.activeHost.name,
-          onboardingDone: s.onboardingCompleted,
-          initialized: s.nativeRuntimeStatus.initialized,
-          engineRunning: s.nativeRuntimeStatus.engineRunning,
-          engineState: s.nativeRuntimeStatus.engineState,
-          hasRemoteHosts: s.hosts.any((h) => !h.isLocal),
-          progressPct: s.runtimeProgressPct,
-          loadingSessions: s.loadingSessions,
-          kernelShortName: s.kernel.descriptor.effectiveShortName,
-          kernelDesktopName: s.kernel.descriptor.effectiveDesktopAppDisplayName,
-          hydrated: !s.hydratingDomains &&
-              !s.loadingSessions &&
-              (s.initialDomainsHydrated ||
-                  s.dshNamespaces.isNotEmpty ||
-                  s.modelGroups.isNotEmpty ||
-                  s.isAccountSignedIn),
-        ),
-      ),
-    );
+  ConsumerState<_GrassBagSplashLayer> createState() => _GrassBagSplashLayerState();
+}
 
+class _GrassBagSplashLayerState extends ConsumerState<_GrassBagSplashLayer> {
+  ({
+    String statusText,
+    bool statusReady,
+    bool isStaticTagline,
+    String kernelDesktopName,
+  })? _frozenExitVisual;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
     final String statusText;
     final bool statusReady;
-    final bool isStaticTagline =
-        !slice.onboardingDone && !slice.initialized && !slice.hasRemoteHosts;
-    if (isStaticTagline) {
-      statusText = '把 ${slice.kernelDesktopName} 装进口袋';
-      statusReady = false;
-    } else if (slice.phase == ConnectionPhase.connected && slice.hydrated) {
-      statusText = slice.isLocal ? '本机核心与模型已就绪' : '已连接到 ${slice.hostName}';
-      statusReady = true;
-    } else if (slice.phase == ConnectionPhase.connected) {
-      statusText = '正在同步模型与历史对话…';
-      statusReady = false;
-    } else if (slice.progressPct > 0 && slice.progressPct < 100) {
-      statusText = '正在部署本机环境 ${slice.progressPct}%…';
-      statusReady = false;
-    } else if (slice.isLocal && slice.engineRunning) {
-      statusText = '正在建立本机核心通道…';
-      statusReady = false;
-    } else if (slice.isLocal && (slice.engineState == 'starting' || slice.phase == ConnectionPhase.connecting)) {
-      statusText = '正在启动 Ubuntu 容器与 ${slice.kernelShortName} 核心…';
-      statusReady = false;
-    } else if (slice.phase == ConnectionPhase.connecting) {
-      statusText = '正在连接 ${slice.hostName}…';
-      statusReady = false;
-    } else if (slice.phase == ConnectionPhase.reconnecting) {
-      statusText = '正在重新连接 ${slice.hostName}…';
-      statusReady = false;
-    } else if (slice.phase == ConnectionPhase.bootstrapping) {
-      statusText = '正在初始化本机运行环境…';
-      statusReady = false;
-    } else if (slice.phase == ConnectionPhase.needsAuth) {
-      statusText = '已连通 ${slice.hostName} · 待授权';
-      statusReady = false;
-    } else if (slice.phase == ConnectionPhase.error || slice.engineState == 'error') {
-      statusText = '正在进入工作台（可稍后检查连接）…';
-      statusReady = false;
-    } else if (slice.isLocal && slice.initialized) {
-      statusText = '正在唤醒本机容器…';
-      statusReady = false;
+    final bool isStaticTagline;
+    final String kernelDesktopName;
+
+    if (widget.exiting && _frozenExitVisual != null) {
+      statusText = _frozenExitVisual!.statusText;
+      statusReady = _frozenExitVisual!.statusReady;
+      isStaticTagline = _frozenExitVisual!.isStaticTagline;
+      kernelDesktopName = _frozenExitVisual!.kernelDesktopName;
     } else {
-      statusText = '正在准备你的工作台…';
-      statusReady = false;
+      final slice = ref.watch(
+        appProvider.select(
+          (s) => (
+            phase: s.connectionPhase,
+            isLocal: s.activeHost.isLocal,
+            hostName: s.activeHost.name,
+            onboardingDone: s.onboardingCompleted,
+            initialized: s.nativeRuntimeStatus.initialized,
+            engineRunning: s.nativeRuntimeStatus.engineRunning,
+            engineState: s.nativeRuntimeStatus.engineState,
+            hasRemoteHosts: s.hosts.any((h) => !h.isLocal),
+            progressPct: s.runtimeProgressPct,
+            loadingSessions: s.loadingSessions,
+            kernelShortName: s.kernel.descriptor.effectiveShortName,
+            kernelDesktopName: s.kernel.descriptor.effectiveDesktopAppDisplayName,
+            hydrated: !s.hydratingDomains &&
+                !s.loadingSessions &&
+                (s.initialDomainsHydrated ||
+                    s.dshNamespaces.isNotEmpty ||
+                    s.modelGroups.isNotEmpty ||
+                    s.isAccountSignedIn),
+          ),
+        ),
+      );
+      kernelDesktopName = slice.kernelDesktopName;
+      isStaticTagline =
+          !slice.onboardingDone && !slice.initialized && !slice.hasRemoteHosts;
+      if (isStaticTagline) {
+        statusText = '把 ${slice.kernelDesktopName} 装进口袋';
+        statusReady = false;
+      } else if (slice.phase == ConnectionPhase.connected && slice.hydrated) {
+        statusText = slice.isLocal ? '本机核心与模型已就绪' : '已连接到 ${slice.hostName}';
+        statusReady = true;
+      } else if (slice.phase == ConnectionPhase.connected) {
+        statusText = '正在同步模型与历史对话…';
+        statusReady = false;
+      } else if (slice.progressPct > 0 && slice.progressPct < 100) {
+        statusText = '正在部署本机环境 ${slice.progressPct}%…';
+        statusReady = false;
+      } else if (slice.isLocal && slice.engineRunning) {
+        statusText = '正在建立本机核心通道…';
+        statusReady = false;
+      } else if (slice.isLocal && (slice.engineState == 'starting' || slice.phase == ConnectionPhase.connecting)) {
+        statusText = '正在启动 Ubuntu 容器与 ${slice.kernelShortName} 核心…';
+        statusReady = false;
+      } else if (slice.phase == ConnectionPhase.connecting) {
+        statusText = '正在连接 ${slice.hostName}…';
+        statusReady = false;
+      } else if (slice.phase == ConnectionPhase.reconnecting) {
+        statusText = '正在重新连接 ${slice.hostName}…';
+        statusReady = false;
+      } else if (slice.phase == ConnectionPhase.bootstrapping) {
+        statusText = '正在初始化本机运行环境…';
+        statusReady = false;
+      } else if (slice.phase == ConnectionPhase.needsAuth) {
+        statusText = '已连通 ${slice.hostName} · 待授权';
+        statusReady = false;
+      } else if (slice.phase == ConnectionPhase.error || slice.engineState == 'error') {
+        statusText = '正在进入工作台（可稍后检查连接）…';
+        statusReady = false;
+      } else if (slice.isLocal && slice.initialized) {
+        statusText = '正在唤醒本机容器…';
+        statusReady = false;
+      } else {
+        statusText = '正在准备你的工作台…';
+        statusReady = false;
+      }
+      _frozenExitVisual = (
+        statusText: statusText,
+        statusReady: statusReady,
+        isStaticTagline: isStaticTagline,
+        kernelDesktopName: kernelDesktopName,
+      );
     }
 
     final reduceMotion = GrassBagMotion.reduceMotion(context);
-    final fadeOutAnim = Tween<double>(begin: 1.0, end: 0.0).animate(exitProgress);
+    final fadeOutAnim = Tween<double>(begin: 1.0, end: 0.0).animate(widget.exitProgress);
     final scaleOutAnim = Tween<double>(
       begin: 1.0,
       end: reduceMotion ? 1.0 : 1.04,
-    ).animate(exitProgress);
+    ).animate(widget.exitProgress);
 
     return Material(
       type: MaterialType.transparency,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTap: allowTapSkip
+        onTap: widget.allowTapSkip
             ? () {
                 GrassBagHaptics.selection();
-                onTapSkip();
+                widget.onTapSkip();
               }
             : null,
         child: FadeTransition(
@@ -1218,9 +1277,9 @@ class _GrassBagSplashLayer extends ConsumerWidget {
                     children: [
                       GrassBagAnimatedLogo(
                         size: 118,
-                        duration: reduceMotion ? Duration.zero : logoDuration,
-                        paused: exiting,
-                        onAssembled: onLogoAssembled,
+                        duration: reduceMotion ? Duration.zero : widget.logoDuration,
+                        paused: widget.exiting,
+                        onAssembled: widget.onLogoAssembled,
                       ),
                       const SizedBox(height: 18),
                       TweenAnimationBuilder<double>(
@@ -1270,16 +1329,20 @@ class _GrassBagSplashLayer extends ConsumerWidget {
                             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
                             tintColor: statusReady ? t.okSoft : null,
                             child: AnimatedSize(
-                              duration: GrassBagMotion.duration(
-                                context,
-                                const Duration(milliseconds: 200),
-                              ),
+                              duration: widget.exiting
+                                  ? Duration.zero
+                                  : GrassBagMotion.duration(
+                                      context,
+                                      const Duration(milliseconds: 200),
+                                    ),
                               curve: Curves.easeOutCubic,
                               child: AnimatedSwitcher(
-                                duration: GrassBagMotion.duration(
-                                  context,
-                                  const Duration(milliseconds: 180),
-                                ),
+                                duration: widget.exiting
+                                    ? Duration.zero
+                                    : GrassBagMotion.duration(
+                                        context,
+                                        const Duration(milliseconds: 180),
+                                      ),
                                 child: Row(
                                   key: ValueKey('$statusReady:$isStaticTagline'),
                                   mainAxisSize: MainAxisSize.min,
@@ -1294,7 +1357,7 @@ class _GrassBagSplashLayer extends ConsumerWidget {
                                         height: 12,
                                         child: GrassBagActivityIndicator(
                                           radius: 5.5,
-                                          animating: !exiting,
+                                          animating: !widget.exiting,
                                           color: t.primary,
                                         ),
                                       ),
@@ -1330,17 +1393,19 @@ class _GrassBagSplashLayer extends ConsumerWidget {
                   bottom: MediaQuery.viewPaddingOf(context).bottom + 24,
                   child: Center(
                     child: AnimatedSwitcher(
-                      duration: GrassBagMotion.duration(
-                        context,
-                        const Duration(milliseconds: 260),
-                      ),
-                      child: allowTapSkip
+                      duration: widget.exiting
+                          ? Duration.zero
+                          : GrassBagMotion.duration(
+                              context,
+                              const Duration(milliseconds: 260),
+                            ),
+                      child: widget.allowTapSkip
                           ? Semantics(
                               key: const ValueKey('splash_skip_cue'),
                               button: true,
                               label: '先进入主页，后台继续启动',
                               child: GrassBagSpringTap(
-                                onTap: onTapSkip,
+                                onTap: widget.onTapSkip,
                                 pressedScale: 0.94,
                                 enablePointerGlow: false,
                                 haptic: true,
@@ -1361,7 +1426,7 @@ class _GrassBagSplashLayer extends ConsumerWidget {
                               ),
                             )
                           : Text(
-                              '${slice.kernelDesktopName} Mobile',
+                              '$kernelDesktopName Mobile',
                               key: const ValueKey('splash_brand_mark'),
                               style: TextStyle(
                                 fontSize: 11.5,

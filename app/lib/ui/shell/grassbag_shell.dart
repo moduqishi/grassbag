@@ -128,7 +128,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   bool _androidComposerHadSoftKeyboard = false;
 
   late final AnimationController _drawerCtrl;
-  bool _phoneDrawerMounted = false;
+  final ValueNotifier<bool> _phoneDrawerMountedNotifier = ValueNotifier<bool>(false);
   bool _phoneDrawerTargetsOpen = false;
   Timer? _phoneDrawerPrewarmTimer;
   ({ChatSessionScope scope, bool waitedForDrawer})? _pendingComposerFocus;
@@ -344,23 +344,29 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         }
       }
       if (!widget.isSplashCovered) {
+        ref.read(appProvider.notifier).markLaunchSplashCompleted();
         _schedulePhoneDrawerPrewarm();
+        _drainPostSplashPendingEntries();
       }
-      final pendingUri = ref.read(appProvider.notifier).consumePendingPairDeepLink();
-      if (pendingUri != null && pendingUri.isNotEmpty) {
-        _dismissKeyboardAndPopovers();
-        showPairComputerSheet(
-          context,
-          initialInput: pendingUri,
-          confirmBeforeConnect: true,
-          onOpenHostSettings: () => _openSettings(initialSection: SettingsSection.hosts),
-        );
-      }
-      unawaited(_reviewPendingMiniApps());
-      _onHomeWake();
-      final pendingApp = ref.read(appProvider.notifier).consumePendingLaunchMiniAppWithMode();
-      if (pendingApp != null) _openQueuedMiniApp(pendingApp);
     });
+  }
+
+  void _drainPostSplashPendingEntries() {
+    if (!mounted || widget.isSplashCovered) return;
+    final pendingUri = ref.read(appProvider.notifier).consumePendingPairDeepLink();
+    if (pendingUri != null && pendingUri.isNotEmpty) {
+      _dismissKeyboardAndPopovers();
+      showPairComputerSheet(
+        context,
+        initialInput: pendingUri,
+        confirmBeforeConnect: true,
+        onOpenHostSettings: () => _openSettings(initialSection: SettingsSection.hosts),
+      );
+    }
+    unawaited(_reviewPendingMiniApps());
+    _onHomeWake();
+    final pendingApp = ref.read(appProvider.notifier).consumePendingLaunchMiniAppWithMode();
+    if (pendingApp != null) _openQueuedMiniApp(pendingApp);
   }
 
   late final _homeEntry = MiniAppHomeEntry(
@@ -460,13 +466,13 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   }
 
   void _schedulePhoneDrawerPrewarm() {
-    if (_phoneDrawerMounted || _phoneDrawerPrewarmTimer != null) return;
-    // Defer offstage sidebar pre-warm until AFTER splash exit + initial frames settle
-    // so cold start never pays drawer layout/rebuilds during first paint!
+    if (_phoneDrawerMountedNotifier.value || _phoneDrawerPrewarmTimer != null) return;
+    // Defer offstage sidebar pre-warm until AFTER splash exit + initial frames settle,
+    // and flip only the drawer ValueNotifier so `_GrassBagShellState` never rebuilds the whole shell!
     _phoneDrawerPrewarmTimer = Timer(const Duration(milliseconds: 650), () {
       _phoneDrawerPrewarmTimer = null;
-      if (mounted && !_phoneDrawerMounted && !widget.isSplashCovered) {
-        setState(() => _phoneDrawerMounted = true);
+      if (mounted && !_phoneDrawerMountedNotifier.value && !widget.isSplashCovered) {
+        _phoneDrawerMountedNotifier.value = true;
       }
     });
   }
@@ -476,8 +482,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     super.didUpdateWidget(oldWidget);
     if (oldWidget.isSplashCovered && !widget.isSplashCovered) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        unawaited(_reviewPendingMiniApps());
-        _onHomeWake();
+        _drainPostSplashPendingEntries();
       });
       _schedulePhoneDrawerPrewarm();
     }
@@ -587,6 +592,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     _drawerOpenForBackNotifier.dispose();
     _hasActiveChatSelectionNotifier.dispose();
     _visibleTurnIndexNotifier.dispose();
+    _phoneDrawerMountedNotifier.dispose();
     _drawerCtrl.dispose();
     super.dispose();
   }
@@ -882,9 +888,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   }
 
   void _openPhoneDrawer() {
-    if (!_phoneDrawerMounted) {
+    if (!_phoneDrawerMountedNotifier.value) {
       _phoneDrawerPrewarmTimer?.cancel();
-      setState(() => _phoneDrawerMounted = true);
+      _phoneDrawerMountedNotifier.value = true;
     }
     SessionsSidebar.dismissOpenRowSwipe(snap: true);
     _dismissKeyboardAndPopovers();
@@ -3709,9 +3715,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                     instance
                       ..onStart = (_) {
                         crossedOpenThreshold = false;
-                        if (!_phoneDrawerMounted) {
+                        if (!_phoneDrawerMountedNotifier.value) {
                           _phoneDrawerPrewarmTimer?.cancel();
-                          setState(() => _phoneDrawerMounted = true);
+                          _phoneDrawerMountedNotifier.value = true;
                         }
                         _beginPhoneDrawerDrag();
                         _drawerEdgeDragDismissed = false;
@@ -5449,44 +5455,48 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         : Builder(
             builder: (context) {
               final effectiveDrawerW = math.min(_phoneDrawerWidth, math.max(220.0, screenSize.width - 48.0));
-              // Lazily mount the floating phone drawer AFTER Frame 0 (or on first swipe/tap),
-              // then keep it hoisted outside AnimatedBuilder for 120fps slide animations!
-              final cachedDrawer = _phoneDrawerMounted
-                  ? RepaintBoundary(
-                      child: GestureDetector(
-                        onHorizontalDragStart: (_) => _beginPhoneDrawerDrag(),
-                        onHorizontalDragUpdate: (d) {
-                          final rawDelta = d.delta.dx / effectiveDrawerW;
-                          final cur = _drawerCtrl.value;
-                          _drawerCtrl.value = (cur >= 1.0 && rawDelta > 0)
-                              ? (cur + rawDelta * 0.18).clamp(0.0, 1.05)
-                              : (cur + rawDelta).clamp(0.0, 1.05);
-                        },
-                        onHorizontalDragEnd: (d) {
-                          final vel = d.velocity.pixelsPerSecond.dx / effectiveDrawerW;
-                          if (vel > 0.5) {
-                            _animateDrawerTo(1.0, velocity: vel);
-                          } else if (vel < -0.5 || _drawerCtrl.value < 0.65) {
-                            _animateDrawerTo(0.0, velocity: vel, haptic: true);
-                          } else {
-                            _animateDrawerTo(1.0, velocity: vel);
-                          }
-                        },
-                        onHorizontalDragCancel: () =>
-                            _animateDrawerTo(_drawerCtrl.value > 0.5 ? 1.0 : 0.0),
-                        child: SessionsSidebar(
-                          isTabletDocked: false,
-                          onCloseDrawer: _closePhoneDrawer,
-                          backHandlerNotifier: _drawerBackHandler,
-                          onOpenTerminal: _openTerminal,
-                          onOpenFeatures: _openAllFeatures,
-                          onOpenSettings: () => _openSettings(),
-                          onOpenHostsSettings: () =>
-                              _openSettings(initialSection: SettingsSection.hosts),
-                        ),
+              // Lazily mount the floating phone drawer AFTER Frame 0 (or on first swipe/tap)
+              // via a scoped ValueListenableBuilder so prewarm NEVER rebuilds the entire shell!
+              final cachedDrawer = ValueListenableBuilder<bool>(
+                valueListenable: _phoneDrawerMountedNotifier,
+                builder: (context, drawerMounted, _) {
+                  if (!drawerMounted) return const SizedBox.shrink();
+                  return RepaintBoundary(
+                    child: GestureDetector(
+                      onHorizontalDragStart: (_) => _beginPhoneDrawerDrag(),
+                      onHorizontalDragUpdate: (d) {
+                        final rawDelta = d.delta.dx / effectiveDrawerW;
+                        final cur = _drawerCtrl.value;
+                        _drawerCtrl.value = (cur >= 1.0 && rawDelta > 0)
+                            ? (cur + rawDelta * 0.18).clamp(0.0, 1.05)
+                            : (cur + rawDelta).clamp(0.0, 1.05);
+                      },
+                      onHorizontalDragEnd: (d) {
+                        final vel = d.velocity.pixelsPerSecond.dx / effectiveDrawerW;
+                        if (vel > 0.5) {
+                          _animateDrawerTo(1.0, velocity: vel);
+                        } else if (vel < -0.5 || _drawerCtrl.value < 0.65) {
+                          _animateDrawerTo(0.0, velocity: vel, haptic: true);
+                        } else {
+                          _animateDrawerTo(1.0, velocity: vel);
+                        }
+                      },
+                      onHorizontalDragCancel: () =>
+                          _animateDrawerTo(_drawerCtrl.value > 0.5 ? 1.0 : 0.0),
+                      child: SessionsSidebar(
+                        isTabletDocked: false,
+                        onCloseDrawer: _closePhoneDrawer,
+                        backHandlerNotifier: _drawerBackHandler,
+                        onOpenTerminal: _openTerminal,
+                        onOpenFeatures: _openAllFeatures,
+                        onOpenSettings: () => _openSettings(),
+                        onOpenHostsSettings: () =>
+                            _openSettings(initialSection: SettingsSection.hosts),
                       ),
-                    )
-                  : const SizedBox.shrink();
+                    ),
+                  );
+                },
+              );
 
               return AnimatedBuilder(
                 animation: _drawerCtrl,

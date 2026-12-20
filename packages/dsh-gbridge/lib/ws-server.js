@@ -439,6 +439,9 @@ export function rejectUpgrade(socket, status, reason = 'Forbidden') {
   }
 }
 
+const RFC6455_WS_KEY_RE = /^[A-Za-z0-9+/]{22}==$/;
+const WS_HEADER_CTRL_RE = /[\x00-\x1f\x7f]/;
+
 /**
  * Perform RFC 6455 HTTP/1.1 Upgrade handshake and return a GbridgeWsConnection.
  */
@@ -446,14 +449,30 @@ export function upgradeWebSocket(req, socket, head, meta = {}) {
   if (socket && typeof socket.listenerCount === 'function' && socket.listenerCount('error') === 0) {
     socket.on('error', () => {});
   }
-  const upgrade = String(req.headers?.upgrade || '').toLowerCase();
-  const key = req.headers?.['sec-websocket-key'];
-  const version = String(req.headers?.['sec-websocket-version'] || '');
-  if (upgrade !== 'websocket' || typeof key !== 'string' || key.length === 0 || version !== '13') {
+  const method = req?.method;
+  const rawUpgrade = req?.headers?.upgrade;
+  const upgrade = typeof rawUpgrade === 'string' ? rawUpgrade.trim().toLowerCase() : '';
+  const rawConnection = req?.headers?.connection;
+  const connectionTokens = (Array.isArray(rawConnection) ? rawConnection : (typeof rawConnection === 'string' ? [rawConnection] : []))
+    .flatMap((v) => String(v).split(','))
+    .map((t) => t.trim().toLowerCase())
+    .filter(Boolean);
+  const hasUpgradeConnection = connectionTokens.includes('upgrade');
+  const rawKey = req?.headers?.['sec-websocket-key'];
+  const key = typeof rawKey === 'string' && !WS_HEADER_CTRL_RE.test(rawKey) ? rawKey.trim() : '';
+  const rawVersion = req?.headers?.['sec-websocket-version'];
+  const version = typeof rawVersion === 'string' ? rawVersion.trim() : '';
+  if (
+    method !== 'GET' ||
+    upgrade !== 'websocket' ||
+    !hasUpgradeConnection ||
+    !RFC6455_WS_KEY_RE.test(key) ||
+    version !== '13'
+  ) {
     rejectUpgrade(socket, 400, 'Bad WebSocket Upgrade');
     return null;
   }
-  const accept = createHash('sha1').update(`${key.trim()}${WS_GUID}`).digest('base64');
+  const accept = createHash('sha1').update(`${key}${WS_GUID}`).digest('base64');
   try {
     socket.write(
       'HTTP/1.1 101 Switching Protocols\r\n' +

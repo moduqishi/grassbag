@@ -7,6 +7,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:gbridge_client/gbridge_client.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart'
+    show GlassAccessibilityData;
 
 import '../../services/models_dev_service.dart';
 import '../../services/native_bridge.dart';
@@ -6617,6 +6619,14 @@ class _UnifiedDiffCodeBoxState extends State<_UnifiedDiffCodeBox> {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final diffTier = resolveAmbientGlassTier(context);
+    final reduceTransparency =
+        GlassAccessibilityData.of(context).reduceTransparency;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+    final useSolidSurface =
+        diffTier == GrassBagGlassTier.solid || reduceTransparency || highContrast;
+    final isFrosted = !useSolidSurface && diffTier == GrassBagGlassTier.frosted;
+
     final textScale = MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.8);
     final diffScaler = TextScaler.linear(textScale);
     final rowHeight = (_kDiffFontSize * _kDiffLineHeight * textScale).ceilToDouble() + 3.0;
@@ -6625,63 +6635,125 @@ class _UnifiedDiffCodeBoxState extends State<_UnifiedDiffCodeBox> {
     final newColWidth = (_newDigits * digitAdvance + 11.0).ceilToDouble();
     final codeWidth = (_codeContentWidth * textScale).clamp(220.0, 4800.0);
 
-    final addRailColor = t.isDark ? const Color(0xFF34D399) : const Color(0xFF10B981);
-    final delRailColor = t.isDark ? const Color(0xFFF87171) : const Color(0xFFE5484D);
+    final addRailColor = t.ok;
+    final delRailColor = t.err;
 
-    final addRowBg = t.isDark
-        ? const Color(0xFF34D399).withValues(alpha: 0.115)
-        : const Color(0xFF10B981).withValues(alpha: 0.088);
-    final delRowBg = t.isDark
-        ? const Color(0xFFF87171).withValues(alpha: 0.12)
-        : const Color(0xFFE5484D).withValues(alpha: 0.082);
+    final addRowBg = t.ok.withValues(
+      alpha: highContrast
+          ? (t.isDark ? 0.22 : 0.15)
+          : (useSolidSurface
+              ? (t.isDark ? 0.16 : 0.115)
+              : (isFrosted
+                  ? (t.isDark ? 0.14 : 0.10)
+                  : (t.isDark ? 0.12 : 0.088))),
+    );
+    final delRowBg = t.err.withValues(
+      alpha: highContrast
+          ? (t.isDark ? 0.23 : 0.15)
+          : (useSolidSurface
+              ? (t.isDark ? 0.165 : 0.11)
+              : (isFrosted
+                  ? (t.isDark ? 0.145 : 0.095)
+                  : (t.isDark ? 0.125 : 0.084))),
+    );
 
-    final addGutterBg = t.isDark
-        ? const Color(0xFF34D399).withValues(alpha: 0.155)
-        : const Color(0xFF10B981).withValues(alpha: 0.125);
-    final delGutterBg = t.isDark
-        ? const Color(0xFFF87171).withValues(alpha: 0.16)
-        : const Color(0xFFE5484D).withValues(alpha: 0.115);
+    final addGutterBg = t.ok.withValues(
+      alpha: highContrast
+          ? (t.isDark ? 0.30 : 0.21)
+          : (useSolidSurface
+              ? (t.isDark ? 0.22 : 0.16)
+              : (isFrosted
+                  ? (t.isDark ? 0.19 : 0.14)
+                  : (t.isDark ? 0.16 : 0.125))),
+    );
+    final delGutterBg = t.err.withValues(
+      alpha: highContrast
+          ? (t.isDark ? 0.31 : 0.21)
+          : (useSolidSurface
+              ? (t.isDark ? 0.225 : 0.155)
+              : (isFrosted
+                  ? (t.isDark ? 0.195 : 0.135)
+                  : (t.isDark ? 0.165 : 0.12))),
+    );
 
-    final addTextFg = t.isDark ? const Color(0xFFA7F3D0) : const Color(0xFF0A5C3B);
-    final delTextFg = t.isDark ? const Color(0xFFFECACA) : const Color(0xFF991B1B);
-    final addGutterFg = t.isDark
-        ? const Color(0xFF6EE7B7).withValues(alpha: 0.78)
-        : const Color(0xFF0E744A).withValues(alpha: 0.80);
-    final delGutterFg = t.isDark
-        ? const Color(0xFFFCA5A5).withValues(alpha: 0.78)
-        : const Color(0xFFB42318).withValues(alpha: 0.80);
-    final ctxGutterFg = t.text3.withValues(alpha: t.isDark ? 0.50 : 0.56);
+    final addTextFg = Color.lerp(
+      t.ok,
+      t.text,
+      highContrast ? (t.isDark ? 0.56 : 0.42) : (t.isDark ? 0.46 : 0.28),
+    )!;
+    final delTextFg = Color.lerp(
+      t.err,
+      t.text,
+      highContrast ? (t.isDark ? 0.56 : 0.42) : (t.isDark ? 0.46 : 0.28),
+    )!;
+    final addGutterFg = t.ok.withValues(
+      alpha: highContrast ? 0.96 : (t.isDark ? 0.84 : 0.86),
+    );
+    final delGutterFg = t.err.withValues(
+      alpha: highContrast ? 0.96 : (t.isDark ? 0.84 : 0.86),
+    );
+    final ctxGutterFg = t.text3.withValues(
+      alpha: highContrast ? 0.88 : (t.isDark ? 0.56 : 0.62),
+    );
 
-    final gutterDividerColor = t.isDark
-        ? Colors.white.withValues(alpha: 0.095)
-        : t.sep.withValues(alpha: t.sep.a * 0.95);
-    final innerGutterSepColor = t.isDark
-        ? Colors.white.withValues(alpha: 0.055)
-        : t.sep.withValues(alpha: t.sep.a * 0.55);
-    final gutterBaseBg = t.isDark
-        ? Colors.white.withValues(alpha: 0.022)
-        : t.primary.withValues(alpha: 0.026);
+    final dividerWidth = highContrast ? 1.0 : 0.5;
+    final gutterDividerColor = highContrast
+        ? t.sepStrong
+        : (useSolidSurface
+            ? t.sepStrong.withValues(alpha: t.isDark ? 0.55 : 0.62)
+            : t.sep);
+    final innerGutterSepColor = highContrast
+        ? t.sepStrong.withValues(alpha: t.isDark ? 0.65 : 0.72)
+        : t.sep.withValues(alpha: t.sep.a * (t.isDark ? 0.62 : 0.58));
+    final gutterBaseBg = highContrast
+        ? Color.lerp(t.codeBg, t.cardSolid, t.isDark ? 0.16 : 0.28)!
+        : (useSolidSurface
+            ? Color.lerp(t.codeBg, t.cardSolid, t.isDark ? 0.08 : 0.20)!
+            : t.primary.withValues(alpha: t.isDark ? 0.036 : 0.028));
 
-    final hunkBandBg = t.isDark
-        ? const Color(0xFF38BDF8).withValues(alpha: 0.082)
-        : const Color(0xFF0284C7).withValues(alpha: 0.052);
-    final hunkBorderColor = t.isDark
-        ? const Color(0xFF7DD3FC).withValues(alpha: 0.14)
-        : const Color(0xFF0284C7).withValues(alpha: 0.12);
-    final hunkCapsuleTint = t.isDark
-        ? const Color(0xFF38BDF8).withValues(alpha: 0.16)
-        : const Color(0xFFE0F2FE).withValues(alpha: 0.90);
-    final hunkAccentFg = t.isDark ? const Color(0xFF7DD3FC) : const Color(0xFF0369A1);
+    final hunkAccentBase = t.isDark ? t.primaryHi : t.primary;
+    final hunkBandBg = highContrast
+        ? Color.lerp(t.codeBg, t.cardSolid, t.isDark ? 0.24 : 0.42)!
+        : (useSolidSurface
+            ? Color.lerp(t.codeBg, hunkAccentBase, t.isDark ? 0.14 : 0.09)!
+            : hunkAccentBase.withValues(
+                alpha: isFrosted
+                    ? (t.isDark ? 0.12 : 0.085)
+                    : (t.isDark ? 0.095 : 0.062),
+              ));
+    final hunkBorderColor = highContrast
+        ? t.sepStrong
+        : (useSolidSurface
+            ? t.sepStrong.withValues(alpha: t.isDark ? 0.62 : 0.55)
+            : hunkAccentBase.withValues(alpha: t.isDark ? 0.20 : 0.16));
+    final hunkCapsuleTint = highContrast
+        ? Color.lerp(t.cardSolid, hunkAccentBase, t.isDark ? 0.28 : 0.16)!
+        : (useSolidSurface
+            ? Color.lerp(t.cardSolid, hunkAccentBase, t.isDark ? 0.20 : 0.12)!
+            : hunkAccentBase.withValues(
+                alpha: isFrosted
+                    ? (t.isDark ? 0.22 : 0.16)
+                    : (t.isDark ? 0.18 : 0.13),
+              ));
+    final hunkAccentFg = highContrast
+        ? Color.lerp(hunkAccentBase, t.text, 0.32)!
+        : hunkAccentBase;
+    final hunkContextFg = highContrast
+        ? t.text
+        : t.text2.withValues(alpha: t.isDark ? 0.88 : 0.86);
 
     Widget buildHunkBanner(_ParsedDiffLine hunk, {required bool isFirst}) {
       return SelectionContainer.disabled(
         child: Container(
+          key: ValueKey('diff-hunk-banner-${hunk.hunkIndex}'),
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
           decoration: BoxDecoration(
             color: hunkBandBg,
             border: Border(
-              top: isFirst ? BorderSide.none : BorderSide(color: hunkBorderColor, width: 0.5),
-              bottom: BorderSide(color: hunkBorderColor, width: 0.5),
+              top: isFirst
+                  ? BorderSide.none
+                  : BorderSide(color: hunkBorderColor, width: dividerWidth),
+              bottom: BorderSide(color: hunkBorderColor, width: dividerWidth),
             ),
           ),
           child: Row(
@@ -6689,6 +6761,7 @@ class _UnifiedDiffCodeBoxState extends State<_UnifiedDiffCodeBox> {
               GrassBagFresnelGlassSurface(
                 key: ValueKey('diff-hunk-capsule-${hunk.hunkIndex}'),
                 isPill: true,
+                innerWell: true,
                 elevated: false,
                 paintTopSheen: false,
                 tintColor: hunkCapsuleTint,
@@ -6720,7 +6793,7 @@ class _UnifiedDiffCodeBoxState extends State<_UnifiedDiffCodeBox> {
                       fontSize: 11.0,
                       height: 1.25,
                       fontWeight: FontWeight.w500,
-                      color: t.text2.withValues(alpha: t.isDark ? 0.82 : 0.84),
+                      color: hunkContextFg,
                     ),
                   ),
                 ),
@@ -6742,7 +6815,7 @@ class _UnifiedDiffCodeBoxState extends State<_UnifiedDiffCodeBox> {
               decoration: BoxDecoration(
                 color: gutterBaseBg,
                 border: Border(
-                  right: BorderSide(color: gutterDividerColor, width: 0.5),
+                  right: BorderSide(color: gutterDividerColor, width: dividerWidth),
                 ),
               ),
               child: Column(
@@ -6806,9 +6879,9 @@ class _UnifiedDiffCodeBoxState extends State<_UnifiedDiffCodeBox> {
                                 ),
                               ),
                             ),
-                            // 0.5px delicate divider between old & new gutters
+                            // Hairline divider between old & new gutters
                             Container(
-                              width: 0.5,
+                              width: dividerWidth,
                               color: innerGutterSepColor,
                             ),
                             // New line number
@@ -6939,25 +7012,36 @@ class _UnifiedDiffCodeBoxState extends State<_UnifiedDiffCodeBox> {
       );
     }
 
-    final diffTier = resolveAmbientGlassTier(context);
-    final diffSolid = diffTier == GrassBagGlassTier.solid;
-    final wellSurface = t.isDark
-        ? Color.lerp(t.codeBg, const Color(0xFF0A101A), 0.28)!
-        : Color.lerp(t.codeBg, Colors.white, 0.36)!;
+    final wellSurface = highContrast
+        ? t.codeBg
+        : (useSolidSurface
+            ? Color.lerp(t.codeBg, t.cardSolid, t.isDark ? 0.12 : 0.18)!
+            : (isFrosted
+                ? Color.lerp(t.codeBg, t.cardSolid, t.isDark ? 0.18 : 0.24)!
+                    .withValues(alpha: t.isDark ? 0.90 : 0.92)
+                : Color.lerp(t.codeBg, t.cardSolid, t.isDark ? 0.08 : 0.34)!
+                    .withValues(alpha: t.isDark ? 0.80 : 0.86)));
+    final noticeBg = highContrast
+        ? Color.lerp(t.codeBg, t.cardSolid, t.isDark ? 0.22 : 0.45)!
+        : (useSolidSurface
+            ? Color.lerp(t.codeBg, t.cardSolid, t.isDark ? 0.18 : 0.38)!
+            : t.primary.withValues(alpha: t.isDark ? 0.055 : 0.036));
+    final noticeFg = highContrast ? t.text : t.text3;
+
+    final outerBorderSide = highContrast
+        ? BorderSide(color: t.sepStrong, width: 1.0)
+        : (useSolidSurface
+            ? BorderSide(color: t.sep, width: 0.5)
+            : BorderSide.none);
 
     final diffBox = ClipRSuperellipse(
       borderRadius: BorderRadius.circular(15),
       child: DecoratedBox(
+        key: const ValueKey('diff-viewport-container'),
         decoration: ShapeDecoration(
           color: wellSurface,
           shape: RoundedSuperellipseBorder(
             borderRadius: BorderRadius.circular(15),
-            side: diffSolid
-                ? BorderSide(
-                    color: t.isDark ? Colors.white.withValues(alpha: 0.09) : t.sep,
-                    width: 0.5,
-                  )
-                : BorderSide.none,
           ),
         ),
         child: SelectionArea(
@@ -6974,13 +7058,12 @@ class _UnifiedDiffCodeBoxState extends State<_UnifiedDiffCodeBox> {
               if (_clipped)
                 SelectionContainer.disabled(
                   child: Container(
+                    key: const ValueKey('diff-truncation-notice'),
                     padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6.5),
                     decoration: BoxDecoration(
-                      color: t.isDark
-                          ? Colors.white.withValues(alpha: 0.03)
-                          : t.primary.withValues(alpha: 0.032),
+                      color: noticeBg,
                       border: Border(
-                        top: BorderSide(color: gutterDividerColor, width: 0.5),
+                        top: BorderSide(color: gutterDividerColor, width: dividerWidth),
                       ),
                     ),
                     child: Text(
@@ -6988,7 +7071,7 @@ class _UnifiedDiffCodeBoxState extends State<_UnifiedDiffCodeBox> {
                       style: TextStyle(
                         fontSize: 11,
                         fontWeight: FontWeight.w500,
-                        color: t.isDark ? const Color(0xFF8AA0BC) : t.text3,
+                        color: noticeFg,
                       ),
                     ),
                   ),
@@ -7000,20 +7083,31 @@ class _UnifiedDiffCodeBoxState extends State<_UnifiedDiffCodeBox> {
     );
 
     return RepaintBoundary(
-      child: diffSolid
-          ? diffBox
-          : CustomPaint(
-              foregroundPainter: GrassBagFresnelRimPainter(
+      child: CustomPaint(
+        key: const ValueKey('diff-viewport-rim'),
+        foregroundPainter: useSolidSurface
+            ? null
+            : GrassBagFresnelRimPainter(
                 isDark: t.isDark,
                 borderRadius: 15,
                 accent: t.isDark ? t.primaryHi : null,
                 innerWell: true,
-                frosted: diffTier == GrassBagGlassTier.frosted,
+                frosted: isFrosted,
                 paintTopSheen: false,
                 strokeWidth: 0.55,
               ),
-              child: diffBox,
+        child: DecoratedBox(
+          key: const ValueKey('diff-viewport-border'),
+          position: DecorationPosition.foreground,
+          decoration: ShapeDecoration(
+            shape: RoundedSuperellipseBorder(
+              borderRadius: BorderRadius.circular(15),
+              side: outerBorderSide,
             ),
+          ),
+          child: diffBox,
+        ),
+      ),
     );
   }
 }

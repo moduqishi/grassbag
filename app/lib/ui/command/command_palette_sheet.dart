@@ -423,10 +423,13 @@ class _CommandPalettePanelState extends State<CommandPalettePanel> {
         final isCompact = constraints.maxWidth < 480;
         const radius = 22.0;
 
+        final isFrosted = effectiveTier == GrassBagGlassTier.frosted;
+        final double blurSigma = isFrosted ? 28.0 : 16.0;
         final Color surfaceTint = t.isDark
-            ? Color.lerp(t.cardSolid, Colors.black, 0.22)!
-                .withValues(alpha: 0.56)
-            : Colors.white.withValues(alpha: 0.72);
+            ? Color.lerp(t.cardSolid, t.sheetTop, isFrosted ? 0.18 : 0.28)!
+                .withValues(alpha: isFrosted ? 0.78 : 0.56)
+            : Color.lerp(t.cardSolid, t.sheetTop, isFrosted ? 0.25 : 0.35)!
+                .withValues(alpha: isFrosted ? 0.80 : 0.62);
 
         final content = Column(
           mainAxisSize: MainAxisSize.min,
@@ -441,13 +444,24 @@ class _CommandPalettePanelState extends State<CommandPalettePanel> {
             Flexible(
               child: _flatMatches.isEmpty
                   ? _buildEmptyState(context, t, isCompact: isCompact)
-                  : _buildResultList(context, t, isCompact: isCompact),
+                  : _buildResultList(
+                      context,
+                      t,
+                      isCompact: isCompact,
+                      effectiveTier: effectiveTier,
+                    ),
             ),
             Container(
               height: 0.5,
               color: t.sep,
             ),
-            _buildFooterBar(context, t, isCompact: isCompact),
+            _buildFooterBar(
+              context,
+              t,
+              isCompact: isCompact,
+              effectiveTier: effectiveTier,
+              highContrast: highContrast,
+            ),
           ],
         );
 
@@ -458,8 +472,8 @@ class _CommandPalettePanelState extends State<CommandPalettePanel> {
             child: BackdropFilter(
               key: const ValueKey('command-palette-live-backdrop-filter'),
               filter: ui.ImageFilter.blur(
-                sigmaX: 26,
-                sigmaY: 26,
+                sigmaX: blurSigma,
+                sigmaY: blurSigma,
                 tileMode: ui.TileMode.clamp,
               ),
               child: GrassBagFresnelGlassSurface(
@@ -486,13 +500,6 @@ class _CommandPalettePanelState extends State<CommandPalettePanel> {
                   width: highContrast ? 1.0 : 0.5,
                 ),
               ),
-              shadows: [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: t.isDark ? 0.16 : 0.06),
-                  blurRadius: 18,
-                  offset: const Offset(0, 6),
-                ),
-              ],
             ),
             child: ClipRSuperellipse(
               borderRadius: BorderRadius.circular(radius),
@@ -704,6 +711,7 @@ class _CommandPalettePanelState extends State<CommandPalettePanel> {
     BuildContext context,
     GrassBagTokens t, {
     required bool isCompact,
+    required GrassBagGlassTier effectiveTier,
   }) {
     final children = <Widget>[];
     var flatIdx = 0;
@@ -753,6 +761,7 @@ class _CommandPalettePanelState extends State<CommandPalettePanel> {
             match: match,
             selected: isSelected,
             compact: isCompact,
+            effectiveTier: effectiveTier,
             onHover: () {
               if (_selectedIndex != currentIndex) {
                 setState(() => _selectedIndex = currentIndex);
@@ -854,12 +863,31 @@ class _CommandPalettePanelState extends State<CommandPalettePanel> {
     BuildContext context,
     GrassBagTokens t, {
     required bool isCompact,
+    required GrassBagGlassTier effectiveTier,
+    required bool highContrast,
   }) {
-    final footerTint = t.isDark
-        ? Colors.white.withValues(alpha: 0.025)
-        : const Color(0x05122436);
+    final Color footerTint;
+    if (highContrast) {
+      footerTint = t.bgGrouped;
+    } else if (effectiveTier == GrassBagGlassTier.solid) {
+      footerTint = t.isDark
+          ? Color.alphaBlend(
+              Colors.white.withValues(alpha: 0.032),
+              t.cardSolid,
+            )
+          : Color.lerp(t.cardSolid, t.bgGrouped, 0.55)!;
+    } else if (effectiveTier == GrassBagGlassTier.frosted) {
+      footerTint = t.isDark
+          ? Colors.white.withValues(alpha: 0.04)
+          : t.text.withValues(alpha: 0.028);
+    } else {
+      footerTint = t.isDark
+          ? Colors.white.withValues(alpha: 0.028)
+          : t.text.withValues(alpha: 0.018);
+    }
 
     return DecoratedBox(
+      key: const ValueKey('command-palette-footer-bar'),
       decoration: BoxDecoration(color: footerTint),
       child: Padding(
         padding: EdgeInsets.symmetric(
@@ -926,6 +954,7 @@ class _CommandPaletteRow extends StatefulWidget {
     required this.match,
     required this.selected,
     required this.compact,
+    required this.effectiveTier,
     required this.onHover,
     required this.onTap,
   });
@@ -933,6 +962,7 @@ class _CommandPaletteRow extends StatefulWidget {
   final CommandPaletteMatch match;
   final bool selected;
   final bool compact;
+  final GrassBagGlassTier effectiveTier;
   final VoidCallback onHover;
   final VoidCallback onTap;
 
@@ -953,17 +983,27 @@ class _CommandPaletteRowState extends State<_CommandPaletteRow> {
       const Duration(milliseconds: 120),
     );
 
+    final highContrast = MediaQuery.highContrastOf(context);
+    final isSolid = widget.effectiveTier == GrassBagGlassTier.solid;
+    final isFrosted = widget.effectiveTier == GrassBagGlassTier.frosted;
+
     final Color rowBg;
-    final Color rowBorder;
+    final BorderSide rowBorderSide;
     if (selected) {
-      rowBg = t.primary.withValues(alpha: t.isDark ? 0.19 : 0.11);
-      rowBorder = t.primary.withValues(alpha: t.isDark ? 0.34 : 0.22);
+      rowBg = t.isDark
+          ? Colors.white.withValues(alpha: isSolid ? 0.10 : (isFrosted ? 0.08 : 0.095))
+          : t.text.withValues(alpha: isSolid ? 0.065 : (isFrosted ? 0.055 : 0.050));
+      rowBorderSide = highContrast
+          ? BorderSide(color: t.primary, width: 1.25)
+          : BorderSide.none;
     } else if (_hovering) {
-      rowBg = t.fill1;
-      rowBorder = Colors.transparent;
+      rowBg = t.isDark
+          ? Colors.white.withValues(alpha: 0.045)
+          : t.text.withValues(alpha: 0.032);
+      rowBorderSide = BorderSide.none;
     } else {
       rowBg = Colors.transparent;
-      rowBorder = Colors.transparent;
+      rowBorderSide = BorderSide.none;
     }
 
     final iconSpec = _resolveIconSpec(item.icon, t);
@@ -996,7 +1036,7 @@ class _CommandPaletteRowState extends State<_CommandPaletteRow> {
               color: rowBg,
               shape: RoundedSuperellipseBorder(
                 borderRadius: BorderRadius.circular(13),
-                side: BorderSide(color: rowBorder, width: 0.5),
+                side: rowBorderSide,
               ),
             ),
             child: Row(
@@ -1032,7 +1072,9 @@ class _CommandPaletteRowState extends State<_CommandPaletteRow> {
                         baseStyle: TextStyle(
                           fontSize: widget.compact ? 13.5 : 13.8,
                           fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                          color: t.text,
+                          color: selected
+                              ? (highContrast ? t.text : t.primary)
+                              : t.text,
                           height: 1.25,
                         ),
                         highlightColor: t.primary,

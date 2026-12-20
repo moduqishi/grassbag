@@ -292,8 +292,8 @@ void main() {
     });
   });
 
-  group('UX-3: 长对话上一问/下一问步进与长回复完成触觉反馈', () {
-    testWidgets('长对话 (>=3 轮) 上滑后出现上一问/下一问悬浮步进条并可平滑步进；短对话不显示',
+  group('UX-3: 不再渲染冗余上一问/下一问胶囊与长回复完成触觉反馈', () {
+    testWidgets('长对话与短对话上滑后均不再渲染悬浮「上一问 / 下一问」胶囊',
         (tester) async {
       await tester.binding.setSurfaceSize(const Size(430, 840));
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -319,43 +319,25 @@ void main() {
       await tester.pumpWidget(_wrapShell(container));
       await tester.pumpAndSettle();
 
-      // 短对话即使上滑也不显示上一问/下一问悬浮步进条
+      // 短对话上滑后不渲染悬浮「上一问 / 下一问」胶囊
       await tester.drag(find.byType(CustomScrollView).first, const Offset(0, 600));
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('floating-turn-stepper-pill')), findsNothing);
+      expect(find.text('上一问'), findsNothing);
+      expect(find.text('下一问'), findsNothing);
 
-      // 切换到 6 轮长对话，位于底部时不显示
+      // 切换到 6 轮长对话，无论在底部还是上滑远离底部，均不再渲染悬浮「上一问 / 下一问」胶囊
       ctrl.selectSession('sess-long');
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('floating-turn-stepper-pill')), findsNothing);
+      expect(find.text('上一问'), findsNothing);
+      expect(find.text('下一问'), findsNothing);
 
-      // 上滑远离底部后，出现轻巧的「上一问 / 下一问」步进胶囊
       await tester.drag(find.byType(CustomScrollView).first, const Offset(0, 1200));
       await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('floating-turn-stepper-pill')), findsOneWidget);
-      expect(find.text('上一问'), findsOneWidget);
-      expect(find.text('下一问'), findsOneWidget);
-
-      ScrollPosition chatScrollPos() {
-        final scrollable = tester.state<ScrollableState>(
-          find.descendant(
-            of: find.byType(CustomScrollView).first,
-            matching: find.byType(Scrollable),
-          ),
-        );
-        return scrollable.position;
-      }
-
-      final beforePrev = chatScrollPos().pixels;
-      await tester.tap(find.byKey(const ValueKey('floating-turn-stepper-prev')));
-      await tester.pumpAndSettle();
-      final afterPrev = chatScrollPos().pixels;
-      expect(afterPrev, lessThan(beforePrev));
-
-      await tester.tap(find.byKey(const ValueKey('floating-turn-stepper-next')));
-      await tester.pumpAndSettle();
-      final afterNext = chatScrollPos().pixels;
-      expect(afterNext, greaterThan(afterPrev));
+      expect(find.byKey(const ValueKey('floating-turn-stepper-pill')), findsNothing);
+      expect(find.text('上一问'), findsNothing);
+      expect(find.text('下一问'), findsNothing);
     });
 
     testWidgets('持续 >2 秒的流式回复完成触发 1 次 GrassBagHaptics.confirm()，短回复或切会话不误触发',

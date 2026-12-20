@@ -416,38 +416,170 @@ export async function ensureUpstreamDshCookie(curEntry, ctx, wsInfo, { forceRefr
   return cookieHeader;
 }
 
-export function buildUpstreamWebHeaders(req, wsInfo, upstreamCookie) {
+const RFC7230_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const UNSAFE_HEADER_CTRL_RE = /[\x00-\x08\x0a-\x1f\x7f]/;
+const ANY_CTRL_RE = /[\x00-\x1f\x7f]/;
+const URI_SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
+
+const STRIPPED_UPSTREAM_HEADERS = new Set([
+  'authorization',
+  'cookie',
+  'host',
+  // Hop-by-hop headers (RFC 7230 / RFC 9110)
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'proxy-connection',
+  'te',
+  'trailer',
+  'trailers',
+  'transfer-encoding',
+  'upgrade',
+  // Forged forwarding / proxy identity headers
+  'forwarded',
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-forwarded-proto',
+  'x-forwarded-port',
+  'x-forwarded-prefix',
+  'x-real-ip',
+  'via',
+  'client-ip',
+  'true-client-ip',
+  'cf-connecting-ip',
+]);
+
+function isValidHeaderName(name) {
+  return typeof name === 'string' && name.length > 0 && RFC7230_TOKEN_RE.test(name);
+}
+
+function sanitizeHeaderValue(value) {
+  if (Array.isArray(value)) {
+    const clean = [];
+    for (const item of value) {
+      if (item === undefined || item === null) continue;
+      const str = String(item);
+      if (!UNSAFE_HEADER_CTRL_RE.test(str)) {
+        clean.push(str);
+      }
+    }
+    return clean.length > 0 ? clean : undefined;
+  }
+  if (value === undefined || value === null) return undefined;
+  const str = String(value);
+  return UNSAFE_HEADER_CTRL_RE.test(str) ? undefined : str;
+}
+
+function sanitizeUpstreamLocation(rawLocation, upstreamPort) {
+  if (typeof rawLocation !== 'string') return null;
+  if (ANY_CTRL_RE.test(rawLocation)) return null;
+  const trimmed = rawLocation.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('//') || trimmed.startsWith('/\\') || trimmed.startsWith('\\')) {
+    return null;
+  }
+  if (URI_SCHEME_RE.test(trimmed)) {
+    let loc;
+    try {
+      loc = new URL(trimmed);
+    } catch {
+      return null;
+    }
+    if (loc.protocol !== 'http:' && loc.protocol !== 'https:') {
+      return null;
+    }
+    const host = loc.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    const isLocalRewriteHost =
+      host === '127.0.0.1' ||
+      host === 'localhost' ||
+      host === '::1' ||
+      host === '0:0:0:0:0:0:0:1' ||
+      host === '0.0.0.0' ||
+      host.startsWith('127.');
+    const locPort = loc.port ? Number(loc.port) : (loc.protocol === 'https:' ? 443 : 80);
+    if (isLocalRewriteHost && locPort === Number(upstreamPort)) {
+      const rewritten = `${loc.pathname}${loc.search}${loc.hash}` || '/';
+      if (!rewritten.startsWith('/') || rewritten.startsWith('//') || rewritten.startsWith('/\\')) {
+        return null;
+      }
+      return rewritten;
+    }
+    return trimmed;
+  }
+  return trimmed;
+}
+
+export function buildUpstreamWebHeaders(req, wsInfo, upstreamCookie, { allowUpgrade = false } = {}) {
   const upstreamOrigin = `http://127.0.0.1:${wsInfo.port}`;
   const out = {};
+  const dynamicHopByHop = new Set();
+  let hasUpgradeConnection = false;
   for (const [k, v] of Object.entries(req.headers || {})) {
-    if (v === undefined) continue;
+    if (v === undefined || v === null || typeof k !== 'string') continue;
+    if (k.toLowerCase() !== 'connection') continue;
+    const rawList = Array.isArray(v) ? v : [v];
+    for (const item of rawList) {
+      const str = String(item);
+      if (UNSAFE_HEADER_CTRL_RE.test(str)) continue;
+      for (const token of str.split(',')) {
+        const name = token.trim().toLowerCase();
+        if (!name) continue;
+        if (name === 'upgrade') {
+          hasUpgradeConnection = true;
+        } else if (isValidHeaderName(name)) {
+          dynamicHopByHop.add(name);
+        }
+      }
+    }
+  }
+  for (const [k, v] of Object.entries(req.headers || {})) {
+    if (v === undefined || v === null) continue;
+    if (!isValidHeaderName(k)) continue;
     const lower = k.toLowerCase();
-    if (lower === 'authorization' || lower === 'cookie' || lower === 'host') continue;
     if (lower === 'origin') {
-      out[k] = upstreamOrigin;
+      out.origin = upstreamOrigin;
       continue;
     }
-    if (lower === 'referer' && typeof v === 'string') {
-      try {
-        const ref = new URL(v);
-        out[k] = `${upstreamOrigin}${ref.pathname}${ref.search}${ref.hash}`;
-      } catch {
-        out[k] = `${upstreamOrigin}/`;
+    if (lower === 'referer') {
+      if (typeof v === 'string' && !UNSAFE_HEADER_CTRL_RE.test(v)) {
+        try {
+          const ref = new URL(v);
+          const rewritten = `${upstreamOrigin}${ref.pathname}${ref.search}${ref.hash}`;
+          if (!UNSAFE_HEADER_CTRL_RE.test(rewritten)) {
+            out.referer = rewritten;
+          }
+        } catch {
+          out.referer = `${upstreamOrigin}/`;
+        }
       }
       continue;
     }
-    out[k] = v;
+    if (allowUpgrade && lower === 'upgrade') {
+      const cleanUpgrade = sanitizeHeaderValue(v);
+      if (cleanUpgrade !== undefined) {
+        out.upgrade = cleanUpgrade;
+      }
+      continue;
+    }
+    if (STRIPPED_UPSTREAM_HEADERS.has(lower) || dynamicHopByHop.has(lower)) continue;
+    const cleanVal = sanitizeHeaderValue(v);
+    if (cleanVal === undefined) continue;
+    out[lower] = cleanVal;
+  }
+  if (allowUpgrade && (hasUpgradeConnection || out.upgrade !== undefined)) {
+    out.connection = 'Upgrade';
   }
   out.host = `127.0.0.1:${wsInfo.port}`;
   const filteredCookies = String(req.headers?.cookie || '')
     .split(';')
     .map((c) => c.trim())
     .filter((c) => {
-      if (!c) return false;
+      if (!c || UNSAFE_HEADER_CTRL_RE.test(c)) return false;
       const lower = c.toLowerCase();
       return !lower.startsWith('gbridge-lan-auth') && !lower.startsWith('dsh-auth');
     });
-  if (upstreamCookie) {
+  if (typeof upstreamCookie === 'string' && upstreamCookie && !UNSAFE_HEADER_CTRL_RE.test(upstreamCookie)) {
     filteredCookies.push(upstreamCookie);
   }
   if (filteredCookies.length > 0) {
@@ -545,19 +677,19 @@ export async function proxyHttpToLocalWebServer(
           const list = Array.isArray(outHeaders['set-cookie'])
             ? outHeaders['set-cookie']
             : [String(outHeaders['set-cookie'])];
-          const kept = list.filter((c) => !String(c).trim().toLowerCase().startsWith('dsh-auth'));
+          const kept = list.filter((c) => {
+            const raw = String(c ?? '');
+            if (UNSAFE_HEADER_CTRL_RE.test(raw)) return false;
+            const lower = raw.trim().toLowerCase();
+            return !lower.startsWith('dsh-auth') && !lower.startsWith('gbridge-lan-auth');
+          });
           if (kept.length > 0) outHeaders['set-cookie'] = kept;
           else delete outHeaders['set-cookie'];
         }
-        if (typeof outHeaders.location === 'string') {
-          try {
-            const loc = new URL(outHeaders.location);
-            if ((loc.hostname === '127.0.0.1' || loc.hostname === 'localhost') && Number(loc.port) === Number(wsInfo.port)) {
-              outHeaders.location = `${loc.pathname}${loc.search}${loc.hash}` || '/';
-            }
-          } catch {
-            // Relative location header; leave unchanged.
-          }
+        if (outHeaders.location !== undefined) {
+          const safeLoc = sanitizeUpstreamLocation(outHeaders.location, wsInfo.port);
+          if (safeLoc) outHeaders.location = safeLoc;
+          else delete outHeaders.location;
         }
         if (!res.headersSent && !res.writableEnded) {
           res.writeHead(upstreamRes.statusCode || 200, outHeaders);
@@ -626,11 +758,60 @@ export async function proxyUpgradeToLocalWebServer(
     }
   };
   try {
-    if (typeof req.headers?.origin === 'string' && req.headers.origin) {
+    const method = req.method === undefined ? 'GET' : req.method;
+    const url = req.url === undefined ? '/' : req.url;
+    const httpVersion = req.httpVersion === undefined ? '1.1' : req.httpVersion;
+    if (
+      typeof method !== 'string' ||
+      !RFC7230_TOKEN_RE.test(method) ||
+      typeof url !== 'string' ||
+      !url.startsWith('/') ||
+      url.startsWith('//') ||
+      url.startsWith('/\\') ||
+      ANY_CTRL_RE.test(url) ||
+      /\s/.test(url) ||
+      httpVersion !== '1.1'
+    ) {
+      rejectUpgrade(socket, 400, 'Bad Request');
+      return;
+    }
+
+    const rawHost = typeof req.headers?.host === 'string' ? req.headers.host.trim() : '';
+    if (!rawHost || ANY_CTRL_RE.test(rawHost) || /\s/.test(rawHost) || rawHost.includes('/') || rawHost.includes('@')) {
+      rejectUpgrade(socket, 400, 'Bad Request');
+      return;
+    }
+    try {
+      const parsedReqHost = new URL(`http://${rawHost}`);
+      if (parsedReqHost.username || parsedReqHost.password || parsedReqHost.pathname !== '/' || parsedReqHost.search || parsedReqHost.hash) {
+        rejectUpgrade(socket, 400, 'Bad Request');
+        return;
+      }
+    } catch {
+      rejectUpgrade(socket, 400, 'Bad Request');
+      return;
+    }
+
+    if (req.headers?.origin !== undefined) {
+      if (typeof req.headers.origin !== 'string' || !req.headers.origin.trim() || ANY_CTRL_RE.test(req.headers.origin)) {
+        rejectUpgrade(socket, 403, 'Forbidden');
+        return;
+      }
       try {
-        const orig = new URL(req.headers.origin);
-        const reqHost = String(req.headers.host || '').trim().toLowerCase();
-        if (reqHost && orig.host.toLowerCase() !== reqHost) {
+        const orig = new URL(req.headers.origin.trim());
+        if (
+          (orig.protocol !== 'http:' && orig.protocol !== 'https:') ||
+          orig.username ||
+          orig.password ||
+          orig.pathname !== '/' ||
+          orig.search ||
+          orig.hash
+        ) {
+          rejectUpgrade(socket, 403, 'Forbidden');
+          return;
+        }
+        const expectedHost = new URL(`${orig.protocol}//${rawHost}`).host.toLowerCase();
+        if (orig.host.toLowerCase() !== expectedHost) {
           rejectUpgrade(socket, 403, 'Forbidden');
           return;
         }
@@ -641,7 +822,7 @@ export async function proxyUpgradeToLocalWebServer(
     }
     const cookie = await ensureUpstreamDshCookie(curEntry, ctx, wsInfo, { timeoutMs: cookieTimeoutMs });
     if (socket.destroyed) return;
-    const headers = buildUpstreamWebHeaders(req, wsInfo, cookie);
+    const headers = buildUpstreamWebHeaders(req, wsInfo, cookie, { allowUpgrade: true });
     const upstreamSocket = connectImpl(wsInfo.port, '127.0.0.1');
     curEntry.proxiedSockets?.add?.(socket);
     curEntry.proxiedSockets?.add?.(upstreamSocket);
@@ -682,12 +863,17 @@ export async function proxyUpgradeToLocalWebServer(
         return;
       }
       upgraded = true;
-      const lines = [`${req.method || 'GET'} ${req.url || '/'} HTTP/${req.httpVersion || '1.1'}`];
+      const lines = [`${method} ${url} HTTP/${httpVersion}`];
       for (const [k, v] of Object.entries(headers)) {
+        if (!isValidHeaderName(k)) continue;
         if (Array.isArray(v)) {
-          for (const item of v) lines.push(`${k}: ${item}`);
+          for (const item of v) {
+            const s = String(item);
+            if (!UNSAFE_HEADER_CTRL_RE.test(s)) lines.push(`${k}: ${s}`);
+          }
         } else if (v !== undefined) {
-          lines.push(`${k}: ${v}`);
+          const s = String(v);
+          if (!UNSAFE_HEADER_CTRL_RE.test(s)) lines.push(`${k}: ${s}`);
         }
       }
       lines.push('', '');

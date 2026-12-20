@@ -75,6 +75,44 @@ export function assertContainedWorkspacePath(baseDir, requestedPath) {
   return { realBase, fullPath: realTarget };
 }
 
+export function resolveContainedRpcPath(dirPath, rawPath, options = {}) {
+  const allowEmptyDot = options?.allowEmptyDot === true;
+  if (typeof rawPath === 'string' && rawPath.includes('\0')) {
+    throw new GbridgeError(400, 'gbridge/validation_error', 'path must not contain NUL bytes');
+  }
+  const trimmed = typeof rawPath === 'string' ? rawPath.trim() : '';
+  if (!trimmed) {
+    if (allowEmptyDot) {
+      if (dirPath) {
+        assertContainedWorkspacePath(dirPath, '.');
+      }
+      return '.';
+    }
+    throw new GbridgeError(400, 'gbridge/validation_error', 'path is required');
+  }
+  const segments = trimmed.split(/[\\/]+/).filter(Boolean);
+  if (segments.includes('..')) {
+    throw new GbridgeError(403, 'gbridge/path_outside_workspace', 'requested path escapes workspace root');
+  }
+  const hasWindowsDrive = /^[A-Za-z]:/.test(trimmed);
+  const hasUncOrLeadingBackslash = trimmed.startsWith('\\');
+  const hasTildePrefix = trimmed.startsWith('~');
+  const hasPosixAbs = trimmed.startsWith('/');
+  if (!dirPath) {
+    if (isAbsolute(trimmed) || hasPosixAbs || hasUncOrLeadingBackslash || hasWindowsDrive || hasTildePrefix) {
+      throw new GbridgeError(403, 'gbridge/path_outside_workspace', 'requested path escapes workspace root');
+    }
+    const normalized = segments.filter((seg) => seg !== '.').join('/');
+    return normalized || '.';
+  }
+  if (hasTildePrefix || (process.platform !== 'win32' && (hasWindowsDrive || hasUncOrLeadingBackslash))) {
+    throw new GbridgeError(403, 'gbridge/path_outside_workspace', 'requested path escapes workspace root');
+  }
+  const candidateInput = process.platform === 'win32' ? trimmed : trimmed.replace(/\\/g, '/');
+  const { realBase, fullPath } = assertContainedWorkspacePath(dirPath, candidateInput);
+  return relative(realBase, fullPath).replace(/\\/g, '/') || '.';
+}
+
 export function isProtectedGitPath(relPath) {
   const normalized = String(relPath ?? '').replace(/\\/g, '/');
   if (!normalized || normalized === '.') return false;
@@ -1157,8 +1195,8 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
 
   router.get('/workspaces/:id/files/tree', async (_req, res, { params, searchParams, peer }) => {
     const rawRel = searchParams.get('path');
-    const relPath = rawRel && rawRel.trim() ? rawRel.trim() : '.';
     const { sid, dirPath } = await resolveWorkspaceScope(params.id, searchParams.get('sessionId'), peer);
+    const rpcPath = resolveContainedRpcPath(dirPath, rawRel, { allowEmptyDot: true });
     // DSH 0.2.2-rc.5 `workspaceFileScopeId` ONLY resolves a SessionId (never `ws-...` WorkspaceId or filesystem path).
     const scopeId = sid || (!isFilesystemPath(params.id) && !params.id.startsWith('ws-') ? params.id : null);
     if (scopeId && gateway.has('workspaceFiles/list')) {
@@ -1166,7 +1204,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
         const entries = await gateway.call('workspaceFiles/list', {
           workspaceFileScopeId: scopeId,
           workspaceId: params.id,
-          path: relPath,
+          path: rpcPath,
         }, { peer });
         sendJson(res, 200, { v: 1, entries });
         return;
@@ -1177,7 +1215,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     if (!dirPath) {
       throw new GbridgeError(403, 'gbridge/workspace_not_allowed', 'requested workspace path is outside allowed roots');
     }
-    const { realBase, fullPath: targetDir } = assertContainedWorkspacePath(dirPath, relPath);
+    const { realBase, fullPath: targetDir } = assertContainedWorkspacePath(dirPath, rpcPath);
     sendJson(res, 200, {
       v: 1,
       entries: await fallbackBrowseDir(targetDir, { relativeTo: realBase, includeDotfiles: true }),
@@ -1256,11 +1294,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     const offset = parseIntClamped(searchParams.get('offset') ?? 1, 1, 1, 1000000);
     const limit = parseIntClamped(searchParams.get('limit') ?? 400, 400, 1, 5000);
     const { sid, dirPath } = await resolveWorkspaceScope(params.id, searchParams.get('sessionId'), peer);
-    let rpcPath = path;
-    if (dirPath && isAbsolute(path)) {
-      const contained = assertContainedWorkspacePath(dirPath, path);
-      rpcPath = relative(contained.realBase, contained.fullPath).replace(/\\/g, '/') || '.';
-    }
+    const rpcPath = resolveContainedRpcPath(dirPath, path, { allowEmptyDot: false });
     const scopeId = sid || (!isFilesystemPath(params.id) && !params.id.startsWith('ws-') ? params.id : null);
     const ep = binary && gateway.has('workspaceFiles/readBytes') ? 'workspaceFiles/readBytes' : 'workspaceFiles/read';
     if (scopeId && gateway.has(ep)) {
@@ -1295,7 +1329,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     if (!dirPath) {
       throw new GbridgeError(403, 'gbridge/workspace_not_allowed', 'requested workspace path is outside allowed roots');
     }
-    const { realBase, fullPath } = assertContainedWorkspacePath(dirPath, path);
+    const { realBase, fullPath } = assertContainedWorkspacePath(dirPath, rpcPath);
     let st;
     try {
       st = await stat(fullPath);
@@ -1740,26 +1774,24 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       ? body.sessionId.trim()
       : searchParams.get('sessionId');
     const { sid, dirPath } = await resolveWorkspaceScope(params.id, reqSessionId, peer);
-    const reqPath = (typeof body.path === 'string' && body.path.trim())
-      ? body.path.trim()
-      : (searchParams.get('path')?.trim() || '');
-    const reqFilePath = typeof body.filePath === 'string' && body.filePath.trim()
-      ? body.filePath.trim()
+    const rawReqPath = (typeof body.path === 'string' && body.path.trim())
+      ? body.path
+      : (searchParams.get('path') ?? '');
+    const rawReqFilePath = (typeof body.filePath === 'string' && body.filePath.trim())
+      ? body.filePath
       : '';
-    for (const candidatePath of [reqPath, reqFilePath]) {
-      if (!candidatePath) continue;
-      if (dirPath) {
-        assertContainedWorkspacePath(dirPath, candidatePath);
-      } else if (candidatePath.split(/[\\/]/).includes('..')) {
-        throw new GbridgeError(403, 'gbridge/path_outside_workspace', 'requested path escapes workspace root');
-      }
-    }
+    const safeReqPath = rawReqPath.trim()
+      ? resolveContainedRpcPath(dirPath, rawReqPath, { allowEmptyDot: false })
+      : '';
+    const safeReqFilePath = rawReqFilePath.trim()
+      ? resolveContainedRpcPath(dirPath, rawReqFilePath, { allowEmptyDot: false })
+      : '';
     const ep = gateway.has('officeKit/render') ? 'officeKit/render' : 'officeToPdf/render';
     const rawPriority = body.priority;
     const priority = rawPriority === 'background' ? 'background' : 'foreground';
     const renderPayload = {
-      ...(reqPath ? { path: reqPath } : {}),
-      ...(reqFilePath ? { filePath: reqFilePath } : {}),
+      ...(safeReqPath ? { path: safeReqPath } : {}),
+      ...(safeReqFilePath ? { filePath: safeReqFilePath } : {}),
       ...(typeof body.format === 'string' && body.format.trim() ? { format: body.format.trim() } : {}),
       ...(typeof body.force === 'boolean' ? { force: body.force } : {}),
       ...(typeof body.refresh === 'boolean' ? { refresh: body.refresh } : {}),

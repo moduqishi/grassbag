@@ -5,6 +5,8 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:gbridge_client/gbridge_client.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart'
+    show GlassAccessibilityData;
 
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
@@ -727,9 +729,14 @@ class _WorkspaceSearchPaneState extends ConsumerState<WorkspaceSearchPane> {
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
     final ambientTier = resolveAmbientGlassTier(context);
-    final effectiveTier = GrassBagGlassTierScope.maybeOf(context) != null
+    final reduceTransparency =
+        GlassAccessibilityData.of(context).reduceTransparency;
+    final hasScopedTier = GrassBagGlassTierScope.maybeOf(context) != null;
+    final rawTier = hasScopedTier
         ? ambientTier
         : resolveEffectiveGlassTier(context, state.glassTier);
+    final effectiveTier =
+        reduceTransparency ? GrassBagGlassTier.solid : rawTier;
     final client = ctrl.liveClient;
     final scope = resolveWorkspaceSearchScope(
       state,
@@ -930,8 +937,11 @@ class _WorkspaceSearchPaneState extends ConsumerState<WorkspaceSearchPane> {
   ) {
     final hasGlob = _globCtrl.text.isNotEmpty;
     final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+    final reduceTransparency =
+        GlassAccessibilityData.of(context).reduceTransparency;
     final isSolid = tier == GrassBagGlassTier.solid;
-    final isLiquid = tier == GrassBagGlassTier.liquid;
+    final useSolid = isSolid || reduceTransparency;
+    final isLiquid = !useSolid && tier == GrassBagGlassTier.liquid;
     final fieldContent = Row(
         children: [
           Text(
@@ -988,7 +998,7 @@ class _WorkspaceSearchPaneState extends ConsumerState<WorkspaceSearchPane> {
             ),
         ],
       );
-    if (isSolid || highContrast) {
+    if (useSolid || highContrast) {
       return Container(
         key: const ValueKey('workspace-search-glob-field'),
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
@@ -1177,10 +1187,13 @@ class _SearchFilterKeycap extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final ambientTier = resolveAmbientGlassTier(context);
+    final reduceTransparency =
+        GlassAccessibilityData.of(context).reduceTransparency;
     final isSolid = ambientTier == GrassBagGlassTier.solid;
-    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final useSolid = isSolid || reduceTransparency;
+    final isLiquid = !useSolid && ambientTier == GrassBagGlassTier.liquid;
     final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
-    final activeTint = isSolid
+    final activeTint = useSolid
         ? (t.isDark
             ? t.primary.withValues(alpha: 0.24)
             : t.primarySoft)
@@ -1189,7 +1202,7 @@ class _SearchFilterKeycap extends StatelessWidget {
                 .withValues(alpha: isLiquid ? 0.20 : 0.24)
             : Color.lerp(Colors.white, t.primary, 0.14)!
                 .withValues(alpha: isLiquid ? 0.84 : 0.92));
-    final idleTint = isSolid
+    final idleTint = useSolid
         ? (t.isDark ? t.fill2 : t.fill1)
         : (t.isDark
             ? Colors.white.withValues(alpha: isLiquid ? 0.068 : 0.09)
@@ -1238,7 +1251,7 @@ class _SearchFilterKeycap extends StatelessWidget {
           enablePointerGlow: false,
           haptic: false,
           onTap: onTap,
-          child: (isSolid || highContrast)
+          child: (useSolid || highContrast)
               ? Container(
                   padding:
                       const EdgeInsets.symmetric(horizontal: 10, vertical: 5.5),
@@ -1331,8 +1344,11 @@ class _SearchFileGroupCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final ambientTier = resolveAmbientGlassTier(context);
+    final reduceTransparency =
+        GlassAccessibilityData.of(context).reduceTransparency;
     final isSolid = ambientTier == GrassBagGlassTier.solid;
-    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final useSolid = isSolid || reduceTransparency;
+    final isLiquid = !useSolid && ambientTier == GrassBagGlassTier.liquid;
     final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
     final textScale = MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.8);
     final (fileIcon, fileIconColor) = _resolveFileIcon(group.fileName, t);
@@ -1344,49 +1360,41 @@ class _SearchFileGroupCard extends StatelessWidget {
     final digits = math.max(2, maxLine.toString().length);
     final gutterWidth = (digits * 7.9 * textScale + 15.0).ceilToDouble();
 
-    final cardTint = isSolid
+    final cardTint = useSolid
         ? t.cardSolid
         : (t.isDark
             ? Colors.white.withValues(alpha: isLiquid ? 0.062 : 0.082)
             : Colors.white.withValues(alpha: isLiquid ? 0.72 : 0.84));
-    final headerBg = isSolid
+    final headerBg = useSolid
         ? (t.isDark
             ? Color.lerp(t.cardSolid, Colors.white, 0.045)!
-            : Color.lerp(t.cardSolid, const Color(0xFF0E1E32), 0.035)!)
+            : Color.lerp(t.cardSolid, Colors.black, 0.035)!)
         : (t.isDark
             ? Colors.white.withValues(alpha: isLiquid ? 0.026 : 0.036)
-            : Color(isLiquid ? 0x070E1E32 : 0x0B0E1E32));
-    final gutterBg = isSolid
+            : Colors.black.withValues(alpha: isLiquid ? 0.028 : 0.042));
+    final gutterBg = useSolid
         ? (t.isDark
             ? Color.lerp(t.cardSolid, Colors.white, 0.030)!
-            : Color.lerp(t.cardSolid, const Color(0xFF0E1E32), 0.025)!)
+            : Color.lerp(t.cardSolid, Colors.black, 0.025)!)
         : (t.isDark
             ? Colors.white.withValues(alpha: isLiquid ? 0.020 : 0.028)
-            : Color(isLiquid ? 0x050E1E32 : 0x080E1E32));
+            : Colors.black.withValues(alpha: isLiquid ? 0.020 : 0.032));
     final dividerColor = highContrast
         ? t.sepStrong
-        : isSolid
+        : useSolid
             ? t.sep
             : (t.isDark
                 ? Colors.white.withValues(alpha: isLiquid ? 0.05 : 0.072)
-                : Color(isLiquid ? 0x0C0E1E32 : 0x120E1E32));
+                : Colors.black.withValues(alpha: isLiquid ? 0.048 : 0.072));
     final dividerWidth = highContrast ? 1.0 : 0.5;
     final showSectionRule = highContrast || !isLiquid;
-    final countPillTint = isSolid
+    final countPillTint = useSolid
         ? (t.isDark ? t.fill2 : t.fill1)
         : (t.isDark
             ? Colors.white.withValues(alpha: isLiquid ? 0.08 : 0.10)
             : t.primary.withValues(alpha: isLiquid ? 0.075 : 0.095));
 
-    return GrassBagFresnelGlassSurface(
-      key: ValueKey('workspace-search-group-${group.path}'),
-      borderRadius: 18,
-      elevated: false,
-      paintTopSheen: false,
-      clipBehavior: Clip.antiAlias,
-      tintColor: cardTint,
-      padding: EdgeInsets.zero,
-      child: Column(
+    final cardContent = Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -1444,24 +1452,49 @@ class _SearchFileGroupCard extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(width: 8),
-                    GrassBagFresnelGlassSurface(
-                      isPill: true,
-                      innerWell: true,
-                      tintColor: countPillTint,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 7.5,
-                        vertical: 2,
-                      ),
-                      child: Text(
-                        '${group.matches.length}',
-                        style: TextStyle(
-                          fontSize: 10.8,
-                          fontWeight: FontWeight.w700,
-                          fontFeatures: _kTabularFeatures,
-                          color: t.isDark ? t.primaryHi : t.primary,
+                    if (useSolid || highContrast)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7.5,
+                          vertical: 2,
+                        ),
+                        decoration: ShapeDecoration(
+                          color: countPillTint,
+                          shape: StadiumBorder(
+                            side: highContrast
+                                ? BorderSide(color: t.sepStrong, width: 1.0)
+                                : BorderSide.none,
+                          ),
+                        ),
+                        child: Text(
+                          '${group.matches.length}',
+                          style: TextStyle(
+                            fontSize: 10.8,
+                            fontWeight: FontWeight.w700,
+                            fontFeatures: _kTabularFeatures,
+                            color: t.isDark ? t.primaryHi : t.primary,
+                          ),
+                        ),
+                      )
+                    else
+                      GrassBagFresnelGlassSurface(
+                        isPill: true,
+                        innerWell: true,
+                        tintColor: countPillTint,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7.5,
+                          vertical: 2,
+                        ),
+                        child: Text(
+                          '${group.matches.length}',
+                          style: TextStyle(
+                            fontSize: 10.8,
+                            fontWeight: FontWeight.w700,
+                            fontFeatures: _kTabularFeatures,
+                            color: t.isDark ? t.primaryHi : t.primary,
+                          ),
                         ),
                       ),
-                    ),
                     const SizedBox(width: 6),
                     Icon(
                       collapsed
@@ -1498,7 +1531,34 @@ class _SearchFileGroupCard extends StatelessWidget {
                 ),
               ],
           ],
-      ),
+    );
+
+    if (useSolid || highContrast) {
+      return Container(
+        key: ValueKey('workspace-search-group-${group.path}'),
+        clipBehavior: Clip.antiAlias,
+        decoration: ShapeDecoration(
+          color: cardTint,
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(18),
+            side: highContrast
+                ? BorderSide(color: t.sepStrong, width: 1.0)
+                : BorderSide(color: t.sep, width: 0.5),
+          ),
+        ),
+        child: cardContent,
+      );
+    }
+
+    return GrassBagFresnelGlassSurface(
+      key: ValueKey('workspace-search-group-${group.path}'),
+      borderRadius: 18,
+      elevated: false,
+      paintTopSheen: false,
+      clipBehavior: Clip.antiAlias,
+      tintColor: cardTint,
+      padding: EdgeInsets.zero,
+      child: cardContent,
     );
   }
 
@@ -1520,8 +1580,11 @@ class _SearchFileGroupCard extends StatelessWidget {
       regex: regex,
       caseSensitive: caseSensitive,
     );
-    final isLiquid = ambientTier == GrassBagGlassTier.liquid;
+    final reduceTransparency =
+        GlassAccessibilityData.of(context).reduceTransparency;
     final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final useSolid = isSolid || reduceTransparency;
+    final isLiquid = !useSolid && ambientTier == GrassBagGlassTier.liquid;
     final codeFg = t.isDark
         ? Colors.white.withValues(alpha: 0.88)
         : t.text.withValues(alpha: 0.90);
@@ -1529,8 +1592,12 @@ class _SearchFileGroupCard extends StatelessWidget {
         ? t.primaryHi.withValues(alpha: 0.72)
         : t.primary.withValues(alpha: 0.74);
     final highlightBg = t.isDark
-        ? t.primaryHi.withValues(alpha: isLiquid ? 0.22 : (isSolid ? 0.28 : 0.25))
-        : t.primary.withValues(alpha: isLiquid ? 0.13 : (isSolid ? 0.18 : 0.15));
+        ? t.primaryHi.withValues(
+            alpha: isLiquid ? 0.22 : (useSolid ? 0.28 : 0.25),
+          )
+        : t.primary.withValues(
+            alpha: isLiquid ? 0.13 : (useSolid ? 0.18 : 0.15),
+          );
     final highlightFg = t.isDark ? const Color(0xFFE0F4FF) : t.primary;
 
     final baseStyle = TextStyle(

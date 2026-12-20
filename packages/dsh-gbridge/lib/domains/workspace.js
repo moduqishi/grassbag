@@ -26,14 +26,17 @@ function loadArchiveInspector() {
 
 const execFileAsync = promisify(execFile);
 
-function resolveContainedCandidate(baseDir, requestedPath) {
+function resolveContainedCandidate(baseDir, requestedPath, options = {}) {
   // Security boundary check: always resolve live realpaths without touching SAFE_REALPATH_CACHE
   // so symlink swaps cannot bypass containment during any cache TTL window (TOCTOU).
   const realBase = resolveRealpathUncached(baseDir);
   if (!realBase) {
     throw new GbridgeError(400, 'gbridge/validation_error', 'workspace base directory could not be resolved');
   }
-  const cleanRel = typeof requestedPath === 'string' && requestedPath.trim() ? requestedPath.trim() : '.';
+  const preserveWhitespace = options?.preserveWhitespace === true;
+  const cleanRel = typeof requestedPath === 'string' && requestedPath.length > 0
+    ? (preserveWhitespace ? requestedPath : (requestedPath.trim() || '.'))
+    : '.';
   const reqIsAbs = isAbsolute(cleanRel);
   const candidate = reqIsAbs ? resolve(cleanRel) : resolve(realBase, cleanRel);
   // Check both lexical resolution and live symlink-resolved target.
@@ -78,18 +81,18 @@ export function isProtectedGitPath(relPath) {
   return normalized.split('/').some((seg) => seg.toLowerCase() === '.git');
 }
 
-export function assertContainedWorkspaceLeafPath(baseDir, requestedPath) {
-  const { realBase, candidate, reqIsAbs } = resolveContainedCandidate(baseDir, requestedPath);
+export function assertContainedWorkspaceLeafPath(baseDir, requestedPath, options) {
+  const { realBase, candidate, reqIsAbs } = resolveContainedCandidate(baseDir, requestedPath, options);
   if (candidate === realBase) {
     return { realBase, fullPath: realBase };
   }
   const parentDir = dirname(candidate);
   const leafName = basename(candidate);
-  const realParent = resolveRealpathUncached(parentDir);
+  const realParent = resolveRealpathUncached(parentDir, 0, options);
   if (realParent && (realParent === realBase || realParent.startsWith(realBase + sep))) {
     return { realBase, fullPath: join(realParent, leafName) };
   }
-  if (reqIsAbs && resolveRealpathUncached(candidate) === realBase) {
+  if (reqIsAbs && resolveRealpathUncached(candidate, 0, options) === realBase) {
     return { realBase, fullPath: realBase };
   }
   throw new GbridgeError(403, 'gbridge/path_outside_workspace', 'resolved symlink escapes workspace root');
@@ -110,8 +113,10 @@ const SAFE_REALPATH_CACHE = new Map(); // abs -> { ts, value }
 const SAFE_REALPATH_TTL_MS = 10_000;
 const SAFE_REALPATH_MAX = 512;
 
-function resolveRealpathUncached(p, depth = 0) {
-  const expanded = expandHomePath(p);
+function resolveRealpathUncached(p, depth = 0, options) {
+  const expanded = options?.preserveWhitespace
+    ? (typeof p === 'string' ? p : '')
+    : expandHomePath(p);
   if (!expanded) return '';
   const abs = resolve(expanded);
   try {
@@ -129,7 +134,7 @@ function resolveRealpathUncached(p, depth = 0) {
             const linkTarget = readlinkSync(cur);
             const nextBase = isAbsolute(linkTarget) ? linkTarget : resolve(dirname(cur), linkTarget);
             const nextPath = trailing.length > 0 ? join(nextBase, ...trailing) : nextBase;
-            return resolveRealpathUncached(nextPath, depth + 1);
+            return resolveRealpathUncached(nextPath, depth + 1, options);
           }
         } catch {
           // Entry does not exist; keep walking up to parent.
@@ -2204,12 +2209,13 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
         throw new GbridgeError(403, 'gbridge/path_outside_workspace', `restore path traversal is forbidden: ${trimmed}`);
       }
       const normalized = segments.filter((seg) => seg !== '.').join('/');
-      if (!normalized || normalized === '.git' || normalized.startsWith('.git/')) {
+      if (!normalized || isProtectedGitPath(normalized)) {
         throw new GbridgeError(403, 'gbridge/path_outside_workspace', `invalid restore path: ${trimmed}`);
       }
-      const { realBase, fullPath } = assertContainedWorkspacePath(gitRoot, normalized);
+      const { realBase, fullPath } = assertContainedWorkspaceLeafPath(gitRoot, normalized);
+      assertContainedWorkspacePath(gitRoot, normalized);
       const rel = relative(realBase, fullPath).replace(/\\/g, '/');
-      if (!rel || rel === '.' || rel === '..' || rel.startsWith('../') || rel === '.git' || rel.startsWith('.git/')) {
+      if (!rel || rel === '.' || rel === '..' || rel.startsWith('../') || isProtectedGitPath(rel)) {
         throw new GbridgeError(403, 'gbridge/path_outside_workspace', `restore path escapes workspace root: ${trimmed}`);
       }
       if (!seen.has(rel)) {
@@ -2218,6 +2224,32 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       }
     }
     return out;
+  }
+
+  async function removeWorkspacePathSafely(gitRoot, relPath) {
+    if (isProtectedGitPath(relPath)) {
+      throw new GbridgeError(403, 'gbridge/protected_path', `direct mutation of .git internals is forbidden: ${relPath}`);
+    }
+    const { realBase, fullPath } = assertContainedWorkspaceLeafPath(gitRoot, relPath, { preserveWhitespace: true });
+    const rel = relative(realBase, fullPath).replace(/\\/g, '/');
+    if (fullPath === realBase || !rel || rel === '.' || rel === '..' || rel.startsWith('../')) {
+      throw new GbridgeError(403, 'gbridge/path_outside_workspace', `restore cleanup path escapes workspace root: ${relPath}`);
+    }
+    if (isProtectedGitPath(rel)) {
+      throw new GbridgeError(403, 'gbridge/protected_path', `direct mutation of .git internals is forbidden: ${relPath}`);
+    }
+    let targetStat;
+    try {
+      targetStat = await lstat(fullPath);
+    } catch (err) {
+      if (err?.code === 'ENOENT') return;
+      throw err;
+    }
+    if (targetStat.isSymbolicLink()) {
+      await unlink(fullPath);
+    } else {
+      await rm(fullPath, { recursive: true, force: true });
+    }
   }
 
   async function readBoundedFileHead(fullPath, maxReadBytes) {
@@ -2379,7 +2411,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
           }
         } else {
           try {
-            const { fullPath } = assertContainedWorkspacePath(gitRoot, entry.path);
+            const { fullPath } = assertContainedWorkspaceLeafPath(gitRoot, entry.path);
             const lst = lstatSync(fullPath);
             if (lst.isSymbolicLink()) {
               additions = 1;
@@ -2480,13 +2512,13 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       }
     }
 
-    const prevTreeFilesRaw = await runGitAsync(['-c', 'core.quotepath=false', 'ls-tree', '-r', '--name-only', found.treeSha], rootOpts);
-    const targetFileSet = new Set(prevTreeFilesRaw.split('\n').map((s) => s.trim()).filter(Boolean));
+    const prevTreeFilesRaw = await runGitAsync(['ls-tree', '-r', '-z', '--name-only', found.treeSha], rootOpts);
+    const targetFileSet = new Set(prevTreeFilesRaw.split('\0').filter((s) => s.length > 0));
     const currentTrackedAndUntrackedRaw = await runGitAsync(
-      ['-c', 'core.quotepath=false', 'ls-files', '--cached', '--others', '--exclude-standard'],
+      ['ls-files', '-z', '--cached', '--others', '--exclude-standard'],
       rootOpts,
     ).catch(() => '');
-    const currentFiles = currentTrackedAndUntrackedRaw.split('\n').map((s) => s.trim()).filter(Boolean);
+    const currentFiles = currentTrackedAndUntrackedRaw.split('\0').filter((s) => s.length > 0);
 
     if (isPartial) {
       const matchesSelected = (relFile) =>
@@ -2500,16 +2532,12 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       // Remove files added after checkpoint that were explicitly selected for rollback.
       for (const relFile of currentFiles) {
         if (!targetFileSet.has(relFile) && matchesSelected(relFile)) {
-          const { fullPath } = assertContainedWorkspacePath(gitRoot, relFile);
-          await rm(fullPath, { recursive: true, force: true }).catch(() => {});
+          await removeWorkspacePathSafely(gitRoot, relFile);
         }
       }
       for (const sel of selectedPaths) {
         if (!targetFileSet.has(sel) && !pathsToCheckout.some((p) => p.startsWith(`${sel}/`))) {
-          const { fullPath } = assertContainedWorkspacePath(gitRoot, sel);
-          if (existsSync(fullPath)) {
-            await rm(fullPath, { recursive: true, force: true }).catch(() => {});
-          }
+          await removeWorkspacePathSafely(gitRoot, sel);
         }
       }
       if (pathsToCheckout.length > 0) {
@@ -2538,8 +2566,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     // Full restore: materialize exact treeSha into working directory and remove files created after that snapshot.
     for (const relFile of currentFiles) {
       if (!targetFileSet.has(relFile)) {
-        const { fullPath } = assertContainedWorkspacePath(gitRoot, relFile);
-        await rm(fullPath, { recursive: true, force: true }).catch(() => {});
+        await removeWorkspacePathSafely(gitRoot, relFile);
       }
     }
     const tmpIdx = join(gitMetaDir, `gb-restore-idx-${randomUUID().slice(0, 8)}`);

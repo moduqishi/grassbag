@@ -542,14 +542,15 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
         }
 
         // Single-layer Safari-style unified address capsule (zero nested field border!).
-        final addressCapsule = GrassBagFresnelGlassSurface(
+        final addressCapsule = _LivePortControlSurface(
           key: const ValueKey('live-port-toolbar'),
-          isPill: true,
+          isCircle: false,
           innerWell: true,
-          paintTopSheen: false,
+          highContrast: highContrast,
           tintColor: barTint,
           height: controlHeight,
           padding: const EdgeInsets.fromLTRB(12, 0, 5, 0),
+          tokens: t,
           child: Row(
             children: [
               Icon(
@@ -783,7 +784,6 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
     BuildContext context, {
     required GrassBagTokens t,
   }) {
-    const double viewportRadius = 22.0;
     final ambientTier = resolveAmbientGlassTier(context);
     final isSolid = ambientTier == GrassBagGlassTier.solid;
     final highContrast = MediaQuery.highContrastOf(context);
@@ -791,23 +791,13 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
     final accent = t.isDark ? t.primaryHi : t.primary;
     final neutralSurfaceTint = isOpaqueTier
         ? t.bgSolid
-        : t.bgSolid.withValues(alpha: t.isDark ? 0.74 : 0.68);
+        : t.bgSolid.withValues(alpha: t.isDark ? 0.78 : 0.72);
     final inspectActive = _inspectMode && _activePort != null;
-    // Single-layer neutral perimeter expression: never draw a harsh green
-    // rectangle around the preview viewport. Inspect mode communicates via its
-    // serene floating Liquid Glass HUD pill instead.
-    final useFresnelRim = !isOpaqueTier;
-    final BorderSide frameSide;
-    if (highContrast) {
-      frameSide = BorderSide(color: t.sepStrong, width: 1.1);
-    } else if (isOpaqueTier) {
-      frameSide = BorderSide(
-        color: t.sep.withValues(alpha: t.isDark ? 0.18 : 0.15),
-        width: 0.55,
-      );
-    } else {
-      frameSide = BorderSide.none;
-    }
+    // Full-bleed Safari-style hairline divider separating header chrome from
+    // the edge-to-edge web canvas — zero left/right/bottom perimeter border!
+    final dividerColor = highContrast
+        ? t.sepStrong.withValues(alpha: t.isDark ? 0.65 : 0.55)
+        : t.sep;
 
     final Widget content;
     if (_proxyError != null) {
@@ -946,7 +936,7 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
             Positioned(
               left: 16,
               right: 16,
-              bottom: 14,
+              bottom: 18,
               child: Center(
                 child: _FloatingGlassSurface(
                   key: const ValueKey('live-port-bottom-bar'),
@@ -999,35 +989,28 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
       );
     }
 
-    // Keep DecoratedBox/CustomPaint tree depth constant across inspect and tier
-    // switches so the underlying WebViewWidget never unmounts/remounts.
+    // Full-bleed edge-to-edge canvas with a single 0.5px top hairline divider.
+    // Constant DecoratedBox/ClipRect tree depth ensures WebViewWidget never remounts.
     return DecoratedBox(
       key: const ValueKey('live-port-preview-frame'),
-      decoration: ShapeDecoration(
-        color: neutralSurfaceTint,
-        shape: RoundedSuperellipseBorder(
-          borderRadius: BorderRadius.circular(viewportRadius),
-        ),
-      ),
-      child: CustomPaint(
-        foregroundPainter: useFresnelRim
-            ? GrassBagFresnelRimPainter(
-                isDark: t.isDark,
-                borderRadius: viewportRadius,
-                accent: t.primaryHi,
-                innerWell: true,
-                frosted: ambientTier == GrassBagGlassTier.frosted,
-                paintTopSheen: false,
-              )
-            : PreviewFrameBorderPainter(
-                borderRadius: viewportRadius,
-                side: frameSide,
+      decoration: BoxDecoration(color: neutralSurfaceTint),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          ClipRect(child: content),
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            child: IgnorePointer(
+              child: Container(
+                key: const ValueKey('live-port-top-divider'),
+                height: 0.5,
+                color: dividerColor,
               ),
-        child: ClipRSuperellipse(
-          borderRadius: BorderRadius.circular(viewportRadius),
-          clipBehavior: Clip.antiAlias,
-          child: content,
-        ),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -1048,49 +1031,27 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _buildToolbar(context, t: t, tier: tier),
-        _buildPortRail(
-          context,
-          t: t,
-          isOpaqueTier: isOpaqueTier,
-          highContrast: highContrast,
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _buildToolbar(context, t: t, tier: tier),
+              _buildPortRail(
+                context,
+                t: t,
+                isOpaqueTier: isOpaqueTier,
+                highContrast: highContrast,
+              ),
+            ],
+          ),
         ),
-        const SizedBox(height: 10),
         Expanded(
           child: _buildPreviewContainer(context, t: t),
         ),
       ],
     );
   }
-}
-
-/// Paints a single crisp superellipse border over the preview content without
-/// stacking with [GrassBagFresnelRimPainter] or adding outer shadows.
-@visibleForTesting
-class PreviewFrameBorderPainter extends CustomPainter {
-  const PreviewFrameBorderPainter({
-    required this.borderRadius,
-    required this.side,
-  });
-
-  final double borderRadius;
-  final BorderSide side;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (side == BorderSide.none || side.width <= 0 || side.color.a <= 0) {
-      return;
-    }
-    final shape = RoundedSuperellipseBorder(
-      borderRadius: BorderRadius.circular(borderRadius),
-      side: side,
-    );
-    shape.paint(canvas, Offset.zero & size);
-  }
-
-  @override
-  bool shouldRepaint(covariant PreviewFrameBorderPainter oldDelegate) =>
-      oldDelegate.borderRadius != borderRadius || oldDelegate.side != side;
 }
 
 class _AddressConnectButton extends StatelessWidget {
@@ -1116,7 +1077,7 @@ class _AddressConnectButton extends StatelessWidget {
         ? Color.alphaBlend(tokens.fill1, tokens.cardSolid)
         : accent.withValues(alpha: tokens.isDark ? 0.16 : 0.11);
     final border = highContrast
-        ? BorderSide(color: tokens.sepStrong, width: 1.0)
+        ? BorderSide(color: tokens.sepStrong, width: 0.85)
         : BorderSide.none;
     return Semantics(
       button: true,
@@ -1185,15 +1146,16 @@ class _ToolbarGlassCapsuleButton extends StatelessWidget {
     final tint = isOpaqueTier
         ? (active ? Color.alphaBlend(t.fill1, t.cardSolid) : t.cardSolid)
         : t.fill1;
-    final surface = GrassBagFresnelGlassSurface(
-      isPill: true,
+    final surface = _LivePortControlSurface(
+      isCircle: false,
       innerWell: true,
       interactive: active,
-      paintTopSheen: false,
+      highContrast: highContrast,
       height: height,
       padding: const EdgeInsets.symmetric(horizontal: 13),
       alignment: Alignment.center,
       tintColor: tint,
+      tokens: t,
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -1267,11 +1229,12 @@ class _PortRailPill extends StatelessWidget {
         enablePointerGlow: false,
         haptic: true,
         minHitHeight: 28,
-        child: GrassBagFresnelGlassSurface(
-          isPill: true,
+        child: _LivePortControlSurface(
+          isCircle: false,
           innerWell: !selected,
-          paintTopSheen: false,
+          highContrast: highContrast,
           tintColor: tint,
+          tokens: tokens,
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
           child: Row(
             mainAxisSize: MainAxisSize.min,
@@ -1431,11 +1394,12 @@ class _FloatingGlassSurface extends StatelessWidget {
                 ? (frosted ? 0.78 : 0.62)
                 : (frosted ? 0.84 : 0.72),
           );
-    final surface = GrassBagFresnelGlassSurface(
-      isPill: true,
+    final surface = _LivePortControlSurface(
+      isCircle: false,
       innerWell: true,
-      paintTopSheen: false,
+      highContrast: highContrast,
       tintColor: tint,
+      tokens: tokens,
       padding: padding,
       child: child,
     );
@@ -1564,15 +1528,16 @@ class _ToolbarGlassIconButton extends StatelessWidget {
     final tint = isOpaqueTier
         ? (active ? Color.alphaBlend(t.fill1, t.cardSolid) : t.cardSolid)
         : (active ? t.fill1 : t.fill1.withValues(alpha: t.fill1.a * 0.6));
-    final badge = GrassBagFresnelGlassSurface(
+    final badge = _LivePortControlSurface(
       isCircle: true,
       innerWell: true,
       interactive: active,
-      paintTopSheen: false,
+      highContrast: highContrast,
       width: size,
       height: size,
       alignment: Alignment.center,
       tintColor: tint,
+      tokens: t,
       child: child,
     );
     return Semantics(
@@ -1591,6 +1556,73 @@ class _ToolbarGlassIconButton extends StatelessWidget {
               child: badge,
             )
           : badge,
+    );
+  }
+}
+
+/// Restrained capsule/circle surface: uses [GrassBagFresnelGlassSurface] on
+/// Liquid/Frosted/Solid tiers and a crisp 0.85px `sepStrong` hairline on
+/// High Contrast so interactive controls stay legible without heavy borders.
+class _LivePortControlSurface extends StatelessWidget {
+  const _LivePortControlSurface({
+    super.key,
+    required this.isCircle,
+    required this.innerWell,
+    required this.highContrast,
+    required this.tintColor,
+    required this.tokens,
+    required this.child,
+    this.interactive = false,
+    this.padding,
+    this.width,
+    this.height,
+    this.alignment,
+  });
+
+  final bool isCircle;
+  final bool innerWell;
+  final bool highContrast;
+  final Color tintColor;
+  final GrassBagTokens tokens;
+  final Widget child;
+  final bool interactive;
+  final EdgeInsetsGeometry? padding;
+  final double? width;
+  final double? height;
+  final AlignmentGeometry? alignment;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!highContrast) {
+      return GrassBagFresnelGlassSurface(
+        isPill: !isCircle,
+        isCircle: isCircle,
+        innerWell: innerWell,
+        interactive: interactive,
+        paintTopSheen: false,
+        width: width,
+        height: height,
+        alignment: alignment,
+        padding: padding,
+        tintColor: tintColor,
+        child: child,
+      );
+    }
+    final side = BorderSide(color: tokens.sepStrong, width: 0.85);
+    return DecoratedBox(
+      decoration: ShapeDecoration(
+        color: tintColor,
+        shape: isCircle ? CircleBorder(side: side) : StadiumBorder(side: side),
+      ),
+      child: CustomPaint(
+        child: Container(
+          width: width,
+          height: height,
+          padding: padding,
+          alignment: alignment,
+          child: child,
+        ),
+      ),
     );
   }
 }

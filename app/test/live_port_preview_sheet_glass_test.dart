@@ -78,10 +78,7 @@ Widget _wrapHarness({
             child: SizedBox(
               width: width,
               height: height,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                child: child,
-              ),
+              child: child,
             ),
           ),
         ),
@@ -221,7 +218,7 @@ void main() {
     ),
   ];
 
-  void expectFresnelSurfaceTier(
+  void expectControlSurfaceTier(
     WidgetTester tester,
     Finder finder, {
     required GrassBagTokens tokens,
@@ -230,35 +227,39 @@ void main() {
     required Color expectedTint,
   }) {
     expect(finder, findsOneWidget);
-    final surface = tester.widget<GrassBagFresnelGlassSurface>(
-      finder.evaluate().first.widget is GrassBagFresnelGlassSurface
-          ? finder
-          : find.descendant(
-              of: finder,
-              matching: find.byType(GrassBagFresnelGlassSurface),
-            ).first,
-    );
-    expect(surface.tintColor, expectedTint);
-    if (expectOpaque) {
-      expect(surface.tintColor?.a, closeTo(1.0, 0.001));
-    }
-
     final decoFinder = find
         .descendant(of: finder, matching: find.byType(DecoratedBox))
         .first;
     final decoBox = tester.widget<DecoratedBox>(decoFinder);
     final shapeDeco = decoBox.decoration as ShapeDecoration;
+
     if (highContrast) {
+      expect(shapeDeco.color, expectedTint);
+      expect(shapeDeco.color?.a, closeTo(1.0, 0.001));
       final shape = shapeDeco.shape;
-      final BorderSide side = shape is RoundedSuperellipseBorder
+      final BorderSide side = shape is StadiumBorder
           ? shape.side
-          : shape is StadiumBorder
-              ? shape.side
-              : (shape as CircleBorder).side;
+          : (shape as CircleBorder).side;
       expect(side.color, tokens.sepStrong);
-      expect(side.width, closeTo(1.1, 0.001));
+      // Restrained hairline border on small interactive controls (0.75-1.0px).
+      expect(side.width, closeTo(0.85, 0.001));
+      final paint = tester.widget<CustomPaint>(
+        find.descendant(of: decoFinder, matching: find.byType(CustomPaint)).first,
+      );
+      expect(paint.foregroundPainter, isNull);
+      return;
     }
 
+    final surface = tester.widget<GrassBagFresnelGlassSurface>(
+      find.descendant(
+        of: finder,
+        matching: find.byType(GrassBagFresnelGlassSurface),
+      ).first,
+    );
+    expect(surface.tintColor, expectedTint);
+    if (expectOpaque) {
+      expect(surface.tintColor?.a, closeTo(1.0, 0.001));
+    }
     final paint = tester.widget<CustomPaint>(
       find.descendant(of: decoFinder, matching: find.byType(CustomPaint)).first,
     );
@@ -269,12 +270,12 @@ void main() {
     }
   }
 
-  group('LivePortPreviewSheet iOS 27 Safari liquid glass invariants', () {
+  group('LivePortPreviewSheet v3 full-bleed Safari liquid glass invariants', () {
     for (final brightness in Brightness.values) {
       for (final mode in modes) {
         for (final inspectActive in [false, true]) {
           testWidgets(
-            'unified materials, concentric rim & zero harsh chrome (${brightness.name} / ${mode.label} / inspect=$inspectActive)',
+            'full-bleed frameless canvas & restrained controls (${brightness.name} / ${mode.label} / inspect=$inspectActive)',
             (tester) async {
               final tokens = GrassBagTokens.resolve(
                 GrassBagAccent.teal,
@@ -311,72 +312,48 @@ void main() {
               await tester.pump();
               expect(tester.takeException(), isNull);
 
+              final bodyRect =
+                  tester.getRect(find.byType(LivePortPreviewBody));
               final frameFinder =
                   find.byKey(const ValueKey('live-port-preview-frame'));
               expect(frameFinder, findsOneWidget);
+              final frameRect = tester.getRect(frameFinder);
 
-              // Single-layer concentric 22pt superellipse viewport, zero outer border stacking.
+              // Full-bleed edge-to-edge layout: zero left/right/bottom margins.
+              expect(frameRect.left, closeTo(bodyRect.left, 0.01));
+              expect(frameRect.right, closeTo(bodyRect.right, 0.01));
+              expect(frameRect.bottom, closeTo(bodyRect.bottom, 0.01));
+
+              // Frameless viewport: pure flat BoxDecoration with zero border,
+              // zero rounded inner frame, zero shadows across all tiers.
               final frameBox = tester.widget<DecoratedBox>(frameFinder);
               expect(frameBox.position, DecorationPosition.background);
-              expect(
-                find.ancestor(
-                  of: frameFinder,
-                  matching: find.byType(AnimatedContainer),
-                ),
-                findsNothing,
-              );
-              final frameDeco = frameBox.decoration as ShapeDecoration;
-              expect(frameDeco.shadows, anyOf(isNull, isEmpty));
+              expect(frameBox.decoration, isA<BoxDecoration>());
+              final frameDeco = frameBox.decoration as BoxDecoration;
+              expect(frameDeco.border, isNull);
+              expect(frameDeco.borderRadius, isNull);
+              expect(frameDeco.boxShadow, anyOf(isNull, isEmpty));
               expect(
                 frameDeco.color,
                 mode.expectSolid
                     ? tokens.bgSolid
                     : tokens.bgSolid.withValues(
-                        alpha: tokens.isDark ? 0.74 : 0.68,
+                        alpha: tokens.isDark ? 0.78 : 0.72,
                       ),
               );
               if (mode.expectSolid) {
                 expect(frameDeco.color?.a, closeTo(1.0, 0.001));
               }
-              expect(frameDeco.shape, isA<RoundedSuperellipseBorder>());
-              final rse = frameDeco.shape as RoundedSuperellipseBorder;
-              expect(rse.borderRadius, BorderRadius.circular(22));
-              expect(rse.side, BorderSide.none);
 
-              // Never draw a harsh green border around the entire preview frame.
-              final framePaint = tester.widget<CustomPaint>(
-                find
-                    .descendant(
-                      of: frameFinder,
-                      matching: find.byType(CustomPaint),
-                    )
-                    .first,
-              );
-              if (mode.highContrast) {
-                expect(
-                  framePaint.foregroundPainter,
-                  isA<PreviewFrameBorderPainter>(),
-                );
-                final painter =
-                    framePaint.foregroundPainter! as PreviewFrameBorderPainter;
-                expect(painter.borderRadius, 22);
-                expect(painter.side.width, closeTo(1.1, 0.001));
-                expect(painter.side.color, tokens.sepStrong);
-              } else if (mode.expectSolid) {
-                expect(
-                  framePaint.foregroundPainter,
-                  isA<PreviewFrameBorderPainter>(),
-                );
-                final painter =
-                    framePaint.foregroundPainter! as PreviewFrameBorderPainter;
-                expect(painter.borderRadius, 22);
-                expect(painter.side.width, closeTo(0.55, 0.001));
-              } else {
-                expect(
-                  framePaint.foregroundPainter,
-                  isA<GrassBagFresnelRimPainter>(),
-                );
-              }
+              // Single crisp 0.5px top hairline divider (zero side/bottom borders).
+              final dividerFinder =
+                  find.byKey(const ValueKey('live-port-top-divider'));
+              expect(dividerFinder, findsOneWidget);
+              final dividerRect = tester.getRect(dividerFinder);
+              expect(dividerRect.top, closeTo(frameRect.top, 0.01));
+              expect(dividerRect.left, closeTo(frameRect.left, 0.01));
+              expect(dividerRect.right, closeTo(frameRect.right, 0.01));
+              expect(dividerRect.height, closeTo(0.5, 0.05));
 
               // Placeholder canvas uses tokens.bgSolid (no hardcoded dark/light gray).
               final placeholderBoxes = tester.widgetList<ColoredBox>(
@@ -390,10 +367,10 @@ void main() {
                 isTrue,
               );
 
-              // Unified Safari address capsule obeys semantic tint & opaque-tier contract.
+              // Unified Safari address capsule obeys semantic tint & restrained HC hairline.
               final toolbarFinder =
                   find.byKey(const ValueKey('live-port-toolbar'));
-              expectFresnelSurfaceTier(
+              expectControlSurfaceTier(
                 tester,
                 toolbarFinder,
                 tokens: tokens,
@@ -403,15 +380,12 @@ void main() {
                     mode.expectSolid ? tokens.cardSolid : tokens.fill1,
               );
 
-              // Detached circular toolbar icon buttons obey opaque-tier contract.
-              final iconButtonSurfaces = find.byWidgetPredicate(
-                (w) => w is GrassBagFresnelGlassSurface && w.isCircle,
-              );
-              expect(iconButtonSurfaces, findsNWidgets(2));
-              for (var i = 0; i < 2; i++) {
-                expectFresnelSurfaceTier(
+              // Detached circular toolbar icon buttons obey semantic tint & HC hairline.
+              for (final label in ['嗅探活跃端口', '刷新预览']) {
+                final iconBtnFinder = find.bySemanticsLabel(label);
+                expectControlSurfaceTier(
                   tester,
-                  iconButtonSurfaces.at(i),
+                  iconBtnFinder,
                   tokens: tokens,
                   expectOpaque: mode.expectSolid,
                   highContrast: mode.highContrast,
@@ -421,13 +395,11 @@ void main() {
                 );
               }
 
-              // Top-edge Safari loading progress bar never overlaps centered content
-              // and respects disableAnimations / reduceMotion.
+              // Top-edge Safari loading progress bar layers at top edge & respects reduceMotion.
               final loadingBarFinder =
                   find.byKey(const ValueKey('live-port-loading-bar'));
               expect(loadingBarFinder, findsOneWidget);
               final barRect = tester.getRect(loadingBarFinder);
-              final frameRect = tester.getRect(frameFinder);
               expect(barRect.top, closeTo(frameRect.top, 1.0));
               expect(barRect.height, closeTo(2.5, 0.2));
               expect(
@@ -438,7 +410,7 @@ void main() {
                 mode.disableAnimations ? findsOneWidget : findsNothing,
               );
 
-              // Floating Liquid Glass bottom action capsule (replaces chunky blue/red slabs).
+              // Floating Liquid Glass bottom action capsule hovers over full-bleed canvas.
               final bottomBarFinder =
                   find.byKey(const ValueKey('live-port-bottom-bar'));
               final expectedFloatingTint = mode.expectSolid
@@ -448,7 +420,7 @@ void main() {
                           ? (mode.tier == GrassBagGlassTier.frosted ? 0.78 : 0.62)
                           : (mode.tier == GrassBagGlassTier.frosted ? 0.84 : 0.72),
                     );
-              expectFresnelSurfaceTier(
+              expectControlSurfaceTier(
                 tester,
                 bottomBarFinder,
                 tokens: tokens,
@@ -486,7 +458,7 @@ void main() {
               if (inspectActive) {
                 final pillFinder =
                     find.byKey(const ValueKey('live-port-inspect-pill'));
-                expectFresnelSurfaceTier(
+                expectControlSurfaceTier(
                   tester,
                   pillFinder,
                   tokens: tokens,
@@ -502,11 +474,9 @@ void main() {
                   mode.expectSolid ? findsNothing : findsOneWidget,
                 );
 
-                // Inspect pill sits cleanly below the top loading bar.
                 final pillRect = tester.getRect(pillFinder);
                 expect(pillRect.top, greaterThan(barRect.bottom + 6));
 
-                // Indicator dot is crisp solid circle with zero neon BoxShadow glow.
                 final dotFinder =
                     find.byKey(const ValueKey('live-port-inspect-dot'));
                 expect(dotFinder, findsOneWidget);

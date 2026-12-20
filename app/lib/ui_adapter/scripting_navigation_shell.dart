@@ -254,20 +254,25 @@ class ScriptingIos27GlassSurface extends StatelessWidget {
       final side = BorderSide(
         color: resolvedTheme.highContrast
             ? resolvedTheme.colors.borderStrong
-            : resolvedTheme.colors.border,
-        width: resolvedTheme.surface.borderWidth,
+            : (resolvedTheme.isDark
+                ? Colors.white.withValues(alpha: 0.14)
+                : resolvedTheme.colors.border),
+        width: resolvedTheme.highContrast
+            ? resolvedTheme.surface.borderWidth
+            : 0.75,
       );
       final solidColor = tintColor != null
           ? Color.alphaBlend(tintColor!, resolvedTheme.colors.surfaceSolid)
           : resolvedTheme.colors.surfaceSolid;
-      final solidShadows = elevatedShadow && !resolvedTheme.highContrast
+      final solidShadows = elevatedShadow &&
+              !resolvedTheme.highContrast &&
+              !resolvedTheme.reduceTransparency &&
+              !resolvedTheme.isDark
           ? [
               BoxShadow(
-                color: Colors.black.withValues(
-                  alpha: resolvedTheme.isDark ? 0.24 : 0.07,
-                ),
-                blurRadius: 16,
-                offset: const Offset(0, 5),
+                color: Colors.black.withValues(alpha: 0.045),
+                blurRadius: 12.0,
+                offset: const Offset(0, 3.0),
               ),
             ]
           : null;
@@ -1303,7 +1308,7 @@ class ScriptingTabBarItem {
 /// `LiquidGlassLayer` on iOS/macOS) with [IndexedStack] subtree preservation.
 ///
 /// - Outer Dock capsule: crystal-clear real curved-bevel SDF refraction,
-///   Rec.709 vibrancy, 45° opposite-corner specular rim, and touch-following
+///   Rec.709 vibrancy, soft top-edge Fresnel rim, and touch-following
 ///   optical glow floating directly over full-bleed scrollable tab content.
 /// - Active tab droplet: driven by [KyantDampedDragController] with damped
 ///   spring glide, horizontal drag-to-scrub across tabs, velocity-coupled jelly
@@ -1430,26 +1435,27 @@ class _ScriptingFloatingGlassTabBarState
       saturation: isDark ? 1.32 : 1.38,
       surfaceColor: surface,
       highlightKind: KyantHighlightKind.defaultSpecular,
-      highlightAlpha: isDark ? 0.58 : 0.86,
-      highlightAngleDeg: 45.0,
-      highlightFalloff: 1.16,
-      highlightWidth: 0.94,
-      highlightBlur: 0.28,
-      ambientEdgeDarken: isDark ? 0.08 : 0.14,
-      specularSheen: isDark ? 0.46 : 0.58,
-      shadows: [
-        BoxShadow(
-          color: Colors.black.withValues(alpha: isDark ? 0.30 : 0.095),
-          blurRadius: 22.0,
-          offset: const Offset(0, 7.0),
-        ),
-        if (!isDark)
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.04),
-            blurRadius: 4.0,
-            offset: const Offset(0, 1.5),
-          ),
-      ],
+      highlightAlpha: isDark ? 0.42 : 0.64,
+      highlightAngleDeg: -90.0,
+      highlightFalloff: 1.8,
+      highlightWidth: 0.72,
+      highlightBlur: 0.35,
+      ambientEdgeDarken: isDark ? 0.0 : 0.06,
+      specularSheen: isDark ? 0.24 : 0.34,
+      shadows: (isDark || theme.reduceTransparency || theme.highContrast)
+          ? const <BoxShadow>[]
+          : [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.06),
+                blurRadius: 16.0,
+                offset: const Offset(0, 4.0),
+              ),
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.025),
+                blurRadius: 4.0,
+                offset: const Offset(0, 1.0),
+              ),
+            ],
     );
   }
 
@@ -1698,27 +1704,29 @@ class _ScriptingFloatingGlassTabBarState
     Widget buildStaticRestingLens(double restingAlpha) {
       if (floating && usesGlass && !theme.highContrast) {
         final fill = theme.isDark
-            ? Colors.white.withValues(alpha: 0.16 * restingAlpha)
-            : Colors.white.withValues(alpha: 0.70 * restingAlpha);
+            ? Colors.white.withValues(alpha: 0.14 * restingAlpha)
+            : Colors.white.withValues(alpha: 0.68 * restingAlpha);
         final rim = BorderSide(
           color: theme.isDark
-              ? Colors.white.withValues(alpha: 0.28 * restingAlpha)
-              : Colors.white.withValues(alpha: 0.96 * restingAlpha),
-          width: 0.65,
+              ? Colors.white.withValues(alpha: 0.24 * restingAlpha)
+              : Colors.white.withValues(alpha: 0.92 * restingAlpha),
+          width: 0.6,
         );
         return DecoratedBox(
           decoration: ShapeDecoration(
             color: fill,
             shape: StadiumBorder(side: rim),
-            shadows: [
-              BoxShadow(
-                color: Colors.black.withValues(
-                  alpha: (theme.isDark ? 0.20 : 0.075) * restingAlpha,
-                ),
-                blurRadius: 10,
-                offset: const Offset(0, 2),
-              ),
-            ],
+            shadows: theme.isDark
+                ? null
+                : [
+                    BoxShadow(
+                      color: Colors.black.withValues(
+                        alpha: 0.045 * restingAlpha,
+                      ),
+                      blurRadius: 8.0,
+                      offset: const Offset(0, 1.5),
+                    ),
+                  ],
           ),
         );
       }
@@ -2471,25 +2479,26 @@ class _ScriptingInteractiveSheetState extends State<ScriptingInteractiveSheet> {
                         pressedScale: 0.90,
                         isCircle: true,
                         onTap: () => widget.onDismiss?.call(),
-                        child: Container(
+                        child: ScriptingIos27GlassSurface(
+                          key: const ValueKey(
+                            'scripting-interactive-sheet-close-surface',
+                          ),
+                          theme: theme,
+                          tier: widget.tier,
+                          isCircle: true,
                           width: 30.0,
                           height: 30.0,
-                          decoration: BoxDecoration(
-                            color: theme.isDark
-                                ? Colors.white.withValues(alpha: 0.12)
-                                : Colors.black.withValues(alpha: 0.065),
-                            shape: BoxShape.circle,
-                            border: Border.all(
-                              color: theme.isDark
-                                  ? Colors.white.withValues(alpha: 0.14)
-                                  : Colors.black.withValues(alpha: 0.04),
-                              width: 0.5,
-                            ),
-                          ),
+                          alignment: Alignment.center,
+                          useBackdropFilter: widget.fullScreenCover,
+                          clearGlass: true,
+                          elevatedShadow: false,
+                          interactiveGlow: true,
                           child: Icon(
                             CupertinoIcons.xmark,
                             size: 13.5,
-                            color: theme.colors.textSecondary,
+                            color: theme.highContrast
+                                ? theme.colors.text
+                                : theme.colors.textSecondary,
                           ),
                         ),
                       ),

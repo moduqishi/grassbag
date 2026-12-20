@@ -10,7 +10,7 @@ import { validateMiniAppProject } from './miniapp-validator.js';
 import { randomUUID } from 'node:crypto';
 import { mkdir, realpath, rename, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
 import { isPlainObject } from './http-util.js';
 
@@ -241,8 +241,92 @@ const MINIAPP_TOOL_DEFS = [
 ];
 
 const UNSAFE_OUTPUT_PATH_RE = /[:\\\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/;
+const CATALOG_CTRL_BIDI_RE = /[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+const CATALOG_LINEBREAK_RE = /[\r\n\u2028\u2029]+/g;
+const CATALOG_LEADING_MD_RE = /^(#{1,6}|---+|\*\*\*+|___+|>+)/;
 
-async function resolveSafeOutputTarget(baseDir, outputPath) {
+const CATALOG_MAX_ID_LEN = 80;
+const CATALOG_MAX_NAME_LEN = 120;
+const CATALOG_MAX_DESC_LEN = 240;
+const CATALOG_MAX_EXAMPLE_LEN = 160;
+const CATALOG_MAX_MODE_LEN = 32;
+const CATALOG_MAX_TYPE_LEN = 64;
+
+function hasGitSegment(relPath) {
+  return relPath
+    .split(/[\\/]/)
+    .some((seg) => seg.toLowerCase() === '.git');
+}
+
+export function sanitizeCatalogText(value, maxLen = CATALOG_MAX_DESC_LEN) {
+  if (value === undefined || value === null) return '';
+  let text = String(value)
+    .replace(CATALOG_LINEBREAK_RE, ' ')
+    .replace(CATALOG_CTRL_BIDI_RE, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim()
+    .replace(/\\?`/g, '\\`')
+    .replace(CATALOG_LEADING_MD_RE, '\\$1');
+  if (Number.isInteger(maxLen) && maxLen > 0 && text.length > maxLen) {
+    let end = maxLen;
+    if (/[\uD800-\uDBFF]/.test(text[end - 1])) end -= 1;
+    text = text.slice(0, end).trimEnd();
+    if (text.endsWith('\\')) text = text.slice(0, -1);
+  }
+  return text;
+}
+
+function sanitizeCatalogApp(app) {
+  const sanitized = {
+    ...app,
+    id: sanitizeCatalogText(app.id, CATALOG_MAX_ID_LEN),
+    name: sanitizeCatalogText(app.name, CATALOG_MAX_NAME_LEN),
+  };
+  if (app.description !== undefined) {
+    sanitized.description = sanitizeCatalogText(app.description, CATALOG_MAX_DESC_LEN);
+  }
+  return sanitized;
+}
+
+function sanitizeCatalogParam(param) {
+  return {
+    ...param,
+    name: sanitizeCatalogText(param.name, CATALOG_MAX_ID_LEN),
+    type: sanitizeCatalogText(param.type, CATALOG_MAX_TYPE_LEN),
+    required: Boolean(param.required),
+    ...(param.description !== undefined
+      ? { description: sanitizeCatalogText(param.description, CATALOG_MAX_DESC_LEN) }
+      : {}),
+  };
+}
+
+function sanitizeCatalogSkill(skill) {
+  const sanitized = {
+    ...skill,
+    appId: sanitizeCatalogText(skill.appId, CATALOG_MAX_ID_LEN),
+    appName: sanitizeCatalogText(skill.appName, CATALOG_MAX_NAME_LEN),
+    id: sanitizeCatalogText(skill.id, CATALOG_MAX_ID_LEN),
+    name: sanitizeCatalogText(skill.name, CATALOG_MAX_NAME_LEN),
+    description: sanitizeCatalogText(skill.description, CATALOG_MAX_DESC_LEN),
+    mode: sanitizeCatalogText(skill.mode, CATALOG_MAX_MODE_LEN) || 'headless',
+  };
+  if (Array.isArray(skill.paramList)) {
+    sanitized.paramList = skill.paramList
+      .filter(isPlainObject)
+      .slice(0, 32)
+      .map(sanitizeCatalogParam);
+  }
+  if (Array.isArray(skill.examples)) {
+    sanitized.examples = skill.examples
+      .filter((e) => e !== undefined && e !== null)
+      .slice(0, 10)
+      .map((e) => sanitizeCatalogText(e, CATALOG_MAX_EXAMPLE_LEN))
+      .filter(Boolean);
+  }
+  return sanitized;
+}
+
+export async function resolveSafeOutputTarget(baseDir, outputPath) {
   if (typeof outputPath !== 'string' || !outputPath.trim() || outputPath.length > 512) {
     return { ok: false, error: 'outputPath 必须是非空相对文件路径。' };
   }
@@ -253,6 +337,9 @@ async function resolveSafeOutputTarget(baseDir, outputPath) {
   const segs = normalized.split('/');
   if (segs.some((s) => !s || s === '.' || s === '..')) {
     return { ok: false, error: `非法输出路径（禁止 .. 路径穿越）：${outputPath}` };
+  }
+  if (segs.some((s) => s.toLowerCase() === '.git')) {
+    return { ok: false, error: `非法输出路径（禁止写入 .git 目录）：${outputPath}` };
   }
   const rootAbs = resolve(baseDir);
   const targetAbs = resolve(rootAbs, normalized);
@@ -270,6 +357,9 @@ async function resolveSafeOutputTarget(baseDir, outputPath) {
       const probeRel = relative(rootReal, probeReal);
       if (probeRel.startsWith('..') || isAbsolute(probeRel)) {
         return { ok: false, error: `输出路径通过符号链接逃逸工作区：${outputPath}` };
+      }
+      if (probeRel && hasGitSegment(probeRel)) {
+        return { ok: false, error: `输出路径通过符号链接指向 .git 目录：${outputPath}` };
       }
       break;
     } catch {
@@ -346,7 +436,7 @@ const workflowGuide = [
   '只在用户明确请求时用 miniapp_call_skill，按 miniapp_list 中已启用技能的 parameters 传 JSON 对象。返回已请求打开不代表业务执行成功。拒绝、冲突、取消、超时或结果不明时停止，切勿自动重发。',
 ];
 
-function buildDynamicSystemPromptSection(catalog) {
+export function buildDynamicSystemPromptSection(catalog) {
   const apps = Array.isArray(catalog?.apps) ? catalog.apps : [];
   const skills = Array.isArray(catalog?.skills) ? catalog.skills : [];
   const lines = [
@@ -358,21 +448,40 @@ function buildDynamicSystemPromptSection(catalog) {
   if (skills.length > 0) {
     lines.push('\n### Enabled Mini-App Skills');
     for (const s of skills.slice(0, 24)) {
-      const params = Array.isArray(s.paramList) && s.paramList.length > 0
-        ? ` | params: ${s.paramList.map((p) => `${p.name}:${p.type}${p.required ? '*' : ''}`).join(', ')}`
+      const appId = sanitizeCatalogText(s?.appId, CATALOG_MAX_ID_LEN);
+      const id = sanitizeCatalogText(s?.id, CATALOG_MAX_ID_LEN);
+      const appName = sanitizeCatalogText(s?.appName, CATALOG_MAX_NAME_LEN);
+      const name = sanitizeCatalogText(s?.name, CATALOG_MAX_NAME_LEN);
+      const mode = sanitizeCatalogText(s?.mode, CATALOG_MAX_MODE_LEN) || 'headless';
+      const description = sanitizeCatalogText(s?.description, CATALOG_MAX_DESC_LEN);
+      const params = Array.isArray(s?.paramList) && s.paramList.length > 0
+        ? ` | params: ${s.paramList
+          .filter(isPlainObject)
+          .slice(0, 32)
+          .map((p) => {
+            const pName = sanitizeCatalogText(p.name, CATALOG_MAX_ID_LEN);
+            const pType = sanitizeCatalogText(p.type, CATALOG_MAX_TYPE_LEN);
+            return `${pName}:${pType}${p.required ? '*' : ''}`;
+          })
+          .join(', ')}`
         : '';
       lines.push(
-        `- \`${s.appId}\` / \`${s.id}\` (${s.appName} · ${s.name}, mode=${s.mode || 'headless'}): ${s.description || ''}${params}`,
+        `- \`${appId}\` / \`${id}\` (${appName} · ${name}, mode=${mode}): ${description}${params}`,
       );
     }
   } else if (apps.length > 0) {
-    lines.push(`\nInstalled Mini-Apps (${apps.length}): ${apps.slice(0, 12).map((a) => `${a.name} (${a.id})`).join(', ')}.`);
+    lines.push(
+      `\nInstalled Mini-Apps (${apps.length}): ${apps
+        .slice(0, 12)
+        .map((a) => `${sanitizeCatalogText(a?.name, CATALOG_MAX_NAME_LEN)} (${sanitizeCatalogText(a?.id, CATALOG_MAX_ID_LEN)})`)
+        .join(', ')}.`,
+    );
   }
 
   return lines.join('\n');
 }
 
-function buildDynamicSkillFileMarkdown(catalog) {
+export function buildDynamicSkillFileMarkdown(catalog) {
   const skills = Array.isArray(catalog?.skills) ? catalog.skills : [];
   const apps = Array.isArray(catalog?.apps) ? catalog.apps : [];
   const lines = [
@@ -393,18 +502,38 @@ function buildDynamicSkillFileMarkdown(catalog) {
   } else {
     lines.push(`## 已启用技能（${skills.length} 项）`);
     for (const s of skills.slice(0, 40)) {
+      const appId = sanitizeCatalogText(s?.appId, CATALOG_MAX_ID_LEN);
+      const id = sanitizeCatalogText(s?.id, CATALOG_MAX_ID_LEN);
+      const appName = sanitizeCatalogText(s?.appName, CATALOG_MAX_NAME_LEN);
+      const name = sanitizeCatalogText(s?.name, CATALOG_MAX_NAME_LEN);
+      const description = sanitizeCatalogText(s?.description, CATALOG_MAX_DESC_LEN);
+      const mode = sanitizeCatalogText(s?.mode, CATALOG_MAX_MODE_LEN) || 'headless';
       lines.push('');
-      lines.push(`### \`${s.appId}\` · \`${s.id}\` — ${s.appName} / ${s.name}`);
-      lines.push(`- 说明：${s.description || ''}`);
-      lines.push(`- 模式：\`${s.mode || 'headless'}\``);
-      if (Array.isArray(s.paramList) && s.paramList.length > 0) {
+      lines.push(`### \`${appId}\` · \`${id}\` — ${appName} / ${name}`);
+      lines.push(`- 说明：${description}`);
+      lines.push(`- 模式：\`${mode}\``);
+      if (Array.isArray(s?.paramList) && s.paramList.length > 0) {
         const desc = s.paramList
-          .map((p) => `\`${p.name}\` (${p.type}${p.required ? ', 必填' : ''}): ${p.description || ''}`)
+          .filter(isPlainObject)
+          .slice(0, 32)
+          .map((p) => {
+            const pName = sanitizeCatalogText(p.name, CATALOG_MAX_ID_LEN);
+            const pType = sanitizeCatalogText(p.type, CATALOG_MAX_TYPE_LEN);
+            const pDesc = sanitizeCatalogText(p.description, CATALOG_MAX_DESC_LEN);
+            return `\`${pName}\` (${pType}${p.required ? ', 必填' : ''}): ${pDesc}`;
+          })
           .join('；');
-        lines.push(`- 参数：${desc}`);
+        if (desc) lines.push(`- 参数：${desc}`);
       }
-      if (Array.isArray(s.examples) && s.examples.length > 0) {
-        lines.push(`- 示例：${s.examples.join(' / ')}`);
+      if (Array.isArray(s?.examples) && s.examples.length > 0) {
+        const safeExamples = s.examples
+          .filter((e) => e !== undefined && e !== null)
+          .slice(0, 10)
+          .map((e) => sanitizeCatalogText(e, CATALOG_MAX_EXAMPLE_LEN))
+          .filter(Boolean);
+        if (safeExamples.length > 0) {
+          lines.push(`- 示例：${safeExamples.join(' / ')}`);
+        }
       }
     }
   }
@@ -683,15 +812,30 @@ export function mountMiniAppTools(
           return { ok: false, offline: true, code: 'UNSAFE_OUTPUT_PATH', retryable: false, error: safe.error };
         }
         await mkdir(dirname(safe.targetAbs), { recursive: true });
-        const parentReal = await realpath(dirname(safe.targetAbs)).catch(() => dirname(safe.targetAbs));
+        let parentReal;
+        try {
+          parentReal = await realpath(dirname(safe.targetAbs));
+        } catch (err) {
+          return {
+            ok: false,
+            offline: true,
+            code: 'UNSAFE_OUTPUT_PATH',
+            retryable: false,
+            error: `无法解析输出目录真实路径：${err?.message || err}`,
+          };
+        }
         const parentRel = relative(safe.rootReal, parentReal);
         if (parentRel.startsWith('..') || isAbsolute(parentRel)) {
           return { ok: false, offline: true, code: 'UNSAFE_OUTPUT_PATH', retryable: false, error: '输出目录通过符号链接逃逸工作区。' };
         }
-        const tmpOut = `${safe.targetAbs}.${process.pid}.${randomUUID()}.tmp`;
+        if (parentRel && hasGitSegment(parentRel)) {
+          return { ok: false, offline: true, code: 'UNSAFE_OUTPUT_PATH', retryable: false, error: '输出目录指向 .git 目录，已拒绝写入。' };
+        }
+        const finalTarget = join(parentReal, basename(safe.targetAbs));
+        const tmpOut = `${finalTarget}.${process.pid}.${randomUUID()}.tmp`;
         try {
           await writeFile(tmpOut, packed.zipBuffer);
-          await rename(tmpOut, safe.targetAbs);
+          await rename(tmpOut, finalTarget);
         } catch (err) {
           await unlink(tmpOut).catch(() => {});
           return { ok: false, offline: true, code: 'PACKAGE_WRITE_FAILED', retryable: false, error: `写入压缩包失败：${err?.message || err}` };
@@ -725,8 +869,12 @@ export function mountMiniAppTools(
 
   function updateCatalog(raw) {
     if (!isPlainObject(raw)) return catalog;
-    const apps = Array.isArray(raw.apps) ? raw.apps.filter(isPlainObject).slice(0, 200) : [];
-    const skills = Array.isArray(raw.skills) ? raw.skills.filter(isPlainObject).slice(0, 300) : [];
+    const apps = Array.isArray(raw.apps)
+      ? raw.apps.filter(isPlainObject).slice(0, 200).map(sanitizeCatalogApp)
+      : [];
+    const skills = Array.isArray(raw.skills)
+      ? raw.skills.filter(isPlainObject).slice(0, 300).map(sanitizeCatalogSkill)
+      : [];
     catalog = {
       v: 1,
       updatedAtMs: Date.now(),

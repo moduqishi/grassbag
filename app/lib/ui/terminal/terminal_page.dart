@@ -7,6 +7,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:gbridge_client/gbridge_client.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart'
+    show GlassAccessibilityData;
 import 'package:xterm/xterm.dart';
 
 import '../../services/native_bridge.dart';
@@ -2270,7 +2272,13 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
         ),
       ),
     );
-    final glassTier = slice.glassTier;
+    final hasScopedGlassTier = GrassBagGlassTierScope.maybeOf(context) != null;
+    final glassTier = hasScopedGlassTier
+        ? resolveAmbientGlassTier(context)
+        : resolveEffectiveGlassTier(context, slice.glassTier);
+    final reduceTransparency =
+        GlassAccessibilityData.of(context).reduceTransparency;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
     final t = GrassBagTokens.of(context);
     final tab = _tabs[_activeIndex];
     final isIosLocal = !kIsWeb && GrassBagNativeBridge.instance.isIosNative;
@@ -2586,11 +2594,32 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                       final item = _tabs[idx];
                       final active = idx == _activeIndex;
                       final canCloseInline = _tabs.length > 1;
-                      final isSolid = glassTier == GrassBagGlassTier.solid;
-                      final isFrosted = glassTier == GrassBagGlassTier.frosted;
+                      final isSolid = glassTier == GrassBagGlassTier.solid ||
+                          reduceTransparency ||
+                          highContrast;
+                      final isFrosted =
+                          !isSolid && glassTier == GrassBagGlassTier.frosted;
                       final Color tabFillColor;
-                      if (isSolid) {
-                        tabFillColor = active ? t.primarySoft : t.fill1;
+                      if (highContrast) {
+                        tabFillColor = active
+                            ? Color.lerp(
+                                t.cardSolid,
+                                t.primary,
+                                t.isDark ? 0.22 : 0.18,
+                              )!
+                            : t.cardSolid;
+                      } else if (isSolid) {
+                        if (active) {
+                          tabFillColor = Color.lerp(
+                            t.cardSolid,
+                            t.primary,
+                            t.isDark ? 0.20 : 0.14,
+                          )!;
+                        } else {
+                          tabFillColor = t.isDark
+                              ? Color.lerp(t.cardSolid, Colors.white, 0.08)!
+                              : Color.lerp(Colors.white, Colors.black, 0.05)!;
+                        }
                       } else if (active) {
                         tabFillColor = t.isDark
                             ? t.primary.withValues(alpha: isFrosted ? 0.24 : 0.19)
@@ -2605,6 +2634,11 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                             ? Colors.white.withValues(alpha: isFrosted ? 0.09 : 0.065)
                             : Colors.white.withValues(alpha: isFrosted ? 0.68 : 0.54);
                       }
+                      final tabActiveFg =
+                          (t.isDark && (isSolid || highContrast))
+                              ? t.primaryHi
+                              : t.primary;
+                      final tabInactiveFg = highContrast ? t.text : t.text2;
                       return Center(
                         child: GrassBagGlassLongPressTrigger(
                           tier: glassTier,
@@ -2694,14 +2728,21 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                               decoration: BoxDecoration(
                                 color: tabFillColor,
                                 borderRadius: BorderRadius.circular(999),
-                                border: isSolid
+                                border: highContrast
                                     ? Border.all(
-                                        color: active
-                                            ? t.primary.withValues(alpha: t.isDark ? 0.42 : 0.28)
-                                            : t.sep,
-                                        width: 0.55,
+                                        color: active ? t.primary : t.sepStrong,
+                                        width: 1.0,
                                       )
-                                    : null,
+                                    : (isSolid
+                                        ? Border.all(
+                                            color: active
+                                                ? t.primary.withValues(
+                                                    alpha: t.isDark ? 0.46 : 0.34,
+                                                  )
+                                                : t.sep,
+                                            width: 0.6,
+                                          )
+                                        : null),
                               ),
                               child: Row(
                                 mainAxisSize: MainAxisSize.min,
@@ -2725,44 +2766,53 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                     style: TextStyle(
                                       fontSize: 13,
                                       fontWeight: active ? FontWeight.w600 : FontWeight.w500,
-                                      color: active ? t.primary : t.text2,
+                                      color: active ? tabActiveFg : tabInactiveFg,
                                     ),
                                   ),
-                                  AnimatedSize(
-                                    duration: GrassBagMotion.duration(
-                                      context,
-                                      const Duration(milliseconds: 170),
-                                    ),
-                                    curve: Curves.easeOutCubic,
-                                    child: canCloseInline
-                                        ? Row(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              const SizedBox(width: 8),
-                                              Tooltip(
-                                                message: '关闭此终端',
-                                                child: GestureDetector(
-                                                  behavior: HitTestBehavior.opaque,
-                                                  onTap: () {
-                                                    GrassBagHaptics.selection();
-                                                    _closeTabAt(idx);
-                                                  },
-                                                  child: SizedBox(
-                                                    width: 34,
-                                                    height: 36,
-                                                    child: Center(
-                                                      child: Icon(
-                                                        CupertinoIcons.xmark,
-                                                        size: 12.5,
-                                                        color: active ? t.primary : t.text3,
+                                  Builder(
+                                    builder: (closeCtx) {
+                                      final closeWidget = canCloseInline
+                                          ? Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                const SizedBox(width: 8),
+                                                Tooltip(
+                                                  message: '关闭此终端',
+                                                  child: GestureDetector(
+                                                    behavior: HitTestBehavior.opaque,
+                                                    onTap: () {
+                                                      GrassBagHaptics.selection();
+                                                      _closeTabAt(idx);
+                                                    },
+                                                    child: SizedBox(
+                                                      width: 34,
+                                                      height: 36,
+                                                      child: Center(
+                                                        child: Icon(
+                                                          CupertinoIcons.xmark,
+                                                          size: 12.5,
+                                                          color: active
+                                                              ? tabActiveFg
+                                                              : (highContrast
+                                                                  ? t.text2
+                                                                  : t.text3),
+                                                        ),
                                                       ),
                                                     ),
                                                   ),
                                                 ),
-                                              ),
-                                            ],
-                                          )
-                                        : const SizedBox.shrink(),
+                                              ],
+                                            )
+                                          : const SizedBox.shrink();
+                                      if (GrassBagMotion.reduceMotion(closeCtx)) {
+                                        return closeWidget;
+                                      }
+                                      return AnimatedSize(
+                                        duration: const Duration(milliseconds: 170),
+                                        curve: Curves.easeOutCubic,
+                                        child: closeWidget,
+                                      );
+                                    },
                                   ),
                                 ],
                               ),
@@ -2779,11 +2829,15 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                   child: _TerminalKeyboardMargin(
                     restingBottomMargin: restingBottomMargin,
                     child: () {
-                      final darkTerm = GrassBagTokens.resolve(t.accent, Brightness.dark);
-                      final consoleTier = resolveAmbientGlassTier(context);
+                      final darkTerm = GrassBagTokens.resolve(
+                        t.accent,
+                        Brightness.dark,
+                        highContrast: highContrast,
+                      );
+                      final consoleTier = glassTier;
                       final consoleSolid = consoleTier == GrassBagGlassTier.solid;
                       final consoleFrosted = consoleTier == GrassBagGlassTier.frosted;
-                      final consoleHighContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+                      final consoleHighContrast = highContrast;
                       final consoleCard = DecoratedBox(
                         decoration: ShapeDecoration(
                           color: darkTerm.codeBg,
@@ -3267,6 +3321,23 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                     final row1Keys = buildExtraKeysRow1();
                                     final row2Keys = buildExtraKeysRow2();
 
+                                    final trayReduceTransparency =
+                                        GlassAccessibilityData.of(dockCtx)
+                                            .reduceTransparency;
+                                    final trayHighContrast =
+                                        MediaQuery.maybeHighContrastOf(dockCtx) ??
+                                            false;
+                                    final trayTier = (trayHighContrast ||
+                                            trayReduceTransparency)
+                                        ? GrassBagGlassTier.solid
+                                        : GrassBagGlassConfig.applyThermalRelief(
+                                            consoleTier,
+                                          );
+                                    final traySolid =
+                                        trayTier == GrassBagGlassTier.solid;
+                                    final trayFrosted = !traySolid &&
+                                        trayTier == GrassBagGlassTier.frosted;
+
                                     Widget buildSingleKeyPill((String, String) k) {
                                       final latch = k.$2 == 'ctrl'
                                           ? _ctrl
@@ -3286,12 +3357,12 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                         _ => null,
                                       };
                                       final isCompactKey = k.$1.length == 1;
-                                      final keyFg = isActive
+                                      final keyFg = (isActive || trayHighContrast)
                                           ? Colors.white
                                           : Colors.white.withValues(alpha: 0.92);
                                       final pill = _TerminalGlassKeycap(
                                         darkTerm: darkTerm,
-                                        tier: consoleTier,
+                                        tier: trayTier,
                                         active: isActive,
                                         locked: isLocked,
                                         minWidth: isCompactKey ? 34.0 : 40.0,
@@ -3343,47 +3414,86 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                     return AnimatedContainer(
                                       key: const ValueKey('term-extra-keys-tray'),
                                       duration: GrassBagMotion.duration(
-                                        context,
+                                        dockCtx,
                                         const Duration(milliseconds: 160),
                                       ),
                                       curve: Curves.easeOutCubic,
                                       height: useTwoRows ? 90 : 52,
-                                      decoration: BoxDecoration(
-                                        gradient: LinearGradient(
-                                          begin: Alignment.topCenter,
-                                          end: Alignment.bottomCenter,
-                                          colors: [
-                                            Color.lerp(darkTerm.codeBar, Colors.white, 0.055)!
-                                                .withValues(alpha: 0.90),
-                                            Color.lerp(darkTerm.codeBar, Colors.black, 0.08)!
-                                                .withValues(alpha: 0.95),
-                                          ],
-                                        ),
-                                      ),
+                                      decoration: traySolid
+                                          ? BoxDecoration(
+                                              color: trayHighContrast
+                                                  ? Color.lerp(
+                                                      darkTerm.codeBar,
+                                                      Colors.black,
+                                                      0.20,
+                                                    )!
+                                                  : darkTerm.codeBar,
+                                              border: Border(
+                                                top: BorderSide(
+                                                  color: trayHighContrast
+                                                      ? darkTerm.sepStrong
+                                                      : Colors.white.withValues(
+                                                          alpha: 0.12,
+                                                        ),
+                                                  width: trayHighContrast
+                                                      ? 1.0
+                                                      : 0.6,
+                                                ),
+                                              ),
+                                            )
+                                          : BoxDecoration(
+                                              gradient: LinearGradient(
+                                                begin: Alignment.topCenter,
+                                                end: Alignment.bottomCenter,
+                                                colors: [
+                                                  Color.lerp(
+                                                    darkTerm.codeBar,
+                                                    Colors.white,
+                                                    trayFrosted ? 0.04 : 0.055,
+                                                  )!
+                                                      .withValues(
+                                                    alpha: trayFrosted
+                                                        ? 0.94
+                                                        : 0.88,
+                                                  ),
+                                                  Color.lerp(
+                                                    darkTerm.codeBar,
+                                                    Colors.black,
+                                                    trayFrosted ? 0.05 : 0.08,
+                                                  )!
+                                                      .withValues(
+                                                    alpha: trayFrosted
+                                                        ? 0.97
+                                                        : 0.94,
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
                                       child: Stack(
                                         children: [
-                                          // 0.5px 135°-balanced top specular hairline highlight
-                                          Positioned(
-                                            left: 0,
-                                            right: 0,
-                                            top: 0,
-                                            height: 0.5,
-                                            child: IgnorePointer(
-                                              child: DecoratedBox(
-                                                decoration: BoxDecoration(
-                                                  gradient: LinearGradient(
-                                                    colors: [
-                                                      Colors.white.withValues(alpha: 0.06),
-                                                      Colors.white.withValues(alpha: 0.22),
-                                                      Colors.white.withValues(alpha: 0.14),
-                                                      Colors.white.withValues(alpha: 0.05),
-                                                    ],
-                                                    stops: const [0.0, 0.28, 0.72, 1.0],
+                                          if (!traySolid)
+                                            // 0.5px 135°-balanced top specular hairline highlight
+                                            Positioned(
+                                              left: 0,
+                                              right: 0,
+                                              top: 0,
+                                              height: 0.5,
+                                              child: IgnorePointer(
+                                                child: DecoratedBox(
+                                                  decoration: BoxDecoration(
+                                                    gradient: LinearGradient(
+                                                      colors: [
+                                                        Colors.white.withValues(alpha: 0.06),
+                                                        Colors.white.withValues(alpha: 0.22),
+                                                        Colors.white.withValues(alpha: 0.14),
+                                                        Colors.white.withValues(alpha: 0.05),
+                                                      ],
+                                                      stops: const [0.0, 0.28, 0.72, 1.0],
+                                                    ),
                                                   ),
                                                 ),
                                               ),
                                             ),
-                                          ),
                                           Row(
                                             children: [
                                               Expanded(
@@ -3574,9 +3684,13 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                                       defaultTargetPlatform ==
                                                           TargetPlatform.iOS)) ...[
                                                 Container(
-                                                  width: 0.5,
+                                                  width: trayHighContrast ? 1.0 : 0.5,
                                                   height: useTwoRows ? 54 : 24,
-                                                  color: Colors.white.withValues(alpha: 0.16),
+                                                  color: trayHighContrast
+                                                      ? darkTerm.sepStrong
+                                                      : Colors.white.withValues(
+                                                          alpha: traySolid ? 0.14 : 0.16,
+                                                        ),
                                                 ),
                                                 Padding(
                                                   padding: const EdgeInsets.fromLTRB(6, 7.5, 0, 7.5),
@@ -3979,25 +4093,64 @@ class _TerminalGlassKeycap extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final isSolid = tier == GrassBagGlassTier.solid;
-    final isFrosted = tier == GrassBagGlassTier.frosted;
+    final reduceTransparency =
+        GlassAccessibilityData.of(context).reduceTransparency;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+    final effectiveTier = (highContrast || reduceTransparency)
+        ? GrassBagGlassTier.solid
+        : GrassBagGlassConfig.applyThermalRelief(tier);
+    final isSolid = effectiveTier == GrassBagGlassTier.solid;
+    final isFrosted = !isSolid && effectiveTier == GrassBagGlassTier.frosted;
     final darkAccent = darkTerm.primaryHi;
     final darkPrimary = darkTerm.primary;
 
     final Color fillColor;
-    if (locked) {
+    if (highContrast) {
+      if (locked) {
+        fillColor = Color.lerp(darkTerm.codeBar, darkPrimary, 0.50)!;
+      } else if (active) {
+        fillColor = Color.lerp(darkTerm.codeBar, darkPrimary, 0.34)!;
+      } else {
+        fillColor = Color.lerp(darkTerm.codeBar, Colors.white, 0.14)!;
+      }
+    } else if (isSolid) {
+      if (locked) {
+        fillColor = Color.lerp(darkTerm.codeBar, darkPrimary, 0.56)!;
+      } else if (active) {
+        fillColor = Color.lerp(darkTerm.codeBar, darkAccent, 0.28)!;
+      } else {
+        fillColor = Color.lerp(darkTerm.codeBar, Colors.white, 0.11)!;
+      }
+    } else if (locked) {
       final base = Color.lerp(darkPrimary, darkAccent, 0.30)!;
       fillColor = base.withValues(
-        alpha: isSolid ? 0.92 : (isFrosted ? 0.78 : 0.66),
+        alpha: isFrosted ? 0.78 : 0.66,
       );
     } else if (active) {
-      fillColor = isSolid
-          ? Color.lerp(darkTerm.codeBar, darkAccent, 0.28)!
-          : darkPrimary.withValues(alpha: isFrosted ? 0.34 : 0.26);
+      fillColor = darkPrimary.withValues(alpha: isFrosted ? 0.34 : 0.26);
     } else {
       fillColor = Colors.white.withValues(
-        alpha: isSolid ? 0.11 : (isFrosted ? 0.11 : 0.085),
+        alpha: isFrosted ? 0.11 : 0.085,
       );
+    }
+
+    final BorderSide side;
+    if (highContrast) {
+      side = BorderSide(
+        color: (locked || active) ? darkPrimary : darkTerm.sepStrong,
+        width: 1.0,
+      );
+    } else if (isSolid) {
+      side = BorderSide(
+        color: locked
+            ? darkAccent.withValues(alpha: 0.76)
+            : (active
+                ? darkAccent.withValues(alpha: 0.42)
+                : Colors.white.withValues(alpha: 0.12)),
+        width: locked ? 0.75 : 0.55,
+      );
+    } else {
+      side = BorderSide.none;
     }
 
     final keySurface = Container(
@@ -4010,22 +4163,13 @@ class _TerminalGlassKeycap extends StatelessWidget {
         color: fillColor,
         shape: RoundedSuperellipseBorder(
           borderRadius: BorderRadius.circular(10.5),
-          side: isSolid
-              ? BorderSide(
-                  color: locked
-                      ? darkAccent.withValues(alpha: 0.76)
-                      : (active
-                          ? darkAccent.withValues(alpha: 0.42)
-                          : Colors.white.withValues(alpha: 0.10)),
-                  width: locked ? 0.75 : 0.55,
-                )
-              : BorderSide.none,
+          side: side,
         ),
       ),
       child: child,
     );
 
-    if (isSolid) return keySurface;
+    if (isSolid || highContrast) return keySurface;
     return CustomPaint(
       foregroundPainter: GrassBagFresnelRimPainter(
         isDark: true,

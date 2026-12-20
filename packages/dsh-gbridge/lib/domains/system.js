@@ -1,11 +1,13 @@
+import { lookup as dnsLookupAsync } from 'node:dns/promises';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { mkdir, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { isIP } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { DEFAULT_MAX_UPLOAD_BYTES, GbridgeError, isPlainObject, readJsonBody, sendBinary, sendJson } from '../http-util.js';
-import { patchToSettingsOps, writeSettingsPatch } from '../gateway.js';
+import { GatewayAdapter, patchToSettingsOps, writeSettingsPatch } from '../gateway.js';
 import { detectDshVersion, resolveLocalWebServerInfo } from './meta.js';
 import { ignoreCleanupError, logSuppressed } from '../diagnostics.js';
 import { modelCatalogEndpoint } from '../model-catalog.js';
@@ -262,26 +264,109 @@ function expandIpv6Groups(rawIp) {
   return groups;
 }
 
+function parseIpv4Octets(rawIp) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(rawIp);
+  if (!m) return null;
+  const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return 'invalid';
+  return octets;
+}
+
+function isCloudMetadataOrLinkLocalIpv4(a, b, c, d) {
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local & AWS/GCP/Azure IMDS)
+  if (a === 100 && b === 100 && c === 100 && d === 200) return true; // Alibaba Cloud IMDS
+  return false;
+}
+
+function isBlockedMarketIpv4(a, b, c, d) {
+  if (a === 0) return true; // 0.0.0.0/8 (unspecified / "this network")
+  if (a === 10) return true; // 10.0.0.0/8 (RFC 1918 private)
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT, incl. Alibaba Cloud IMDS 100.100.100.200)
+  if (a === 127) return true; // 127.0.0.0/8 (loopback)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / cloud metadata)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC 1918 private)
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC 1918 private)
+  if (a >= 224) return true; // 224.0.0.0/4 (multicast) & 240.0.0.0/4 (reserved / broadcast)
+  return false;
+}
+
 function isBlockedHost(hostname, blockLocal = false) {
   let host = String(hostname || '').trim().toLowerCase().replace(/\.+$/, '');
   if (!host) return true;
   if (host === 'metadata.google.internal' || host === 'metadata.goog') return true;
   if (blockLocal && (host === 'localhost' || host.endsWith('.localhost'))) return true;
   if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
-  if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
-  if (blockLocal && /^(?:127|0)\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+
+  const v4 = parseIpv4Octets(host);
+  if (v4 === 'invalid') return true;
+  if (v4) {
+    const [a, b, c, d] = v4;
+    return blockLocal ? isBlockedMarketIpv4(a, b, c, d) : isCloudMetadataOrLinkLocalIpv4(a, b, c, d);
+  }
+  // Malformed dotted-quad with >3 digit octet -> fail closed
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) return true;
+
   if (host.includes(':')) {
     const g = expandIpv6Groups(host);
     if (!g) return true;
-    if ((g[0] & 0xffc0) === 0xfe80) return true;
-    const z4 = !g[0] && !g[1] && !g[2] && !g[3];
-    const emb = z4 && ((!g[4] && g[5] === 0xffff) || (g[4] === 0xffff && !g[5]) || (!g[4] && !g[5]));
-    if (emb && g[6] === 0xa9fe) return true;
+    const [g0, g1, g2, g3, g4, g5, g6, g7] = g;
+
+    // Link-local fe80::/10 (always blocked)
+    if ((g0 & 0xffc0) === 0xfe80) return true;
+    // AWS IPv6 IMDS fd00:ec2::254 (always blocked)
+    if (g0 === 0xfd00 && g1 === 0x0ec2 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 0x0254) {
+      return true;
+    }
+
+    const z4 = !g0 && !g1 && !g2 && !g3;
+    const isIpv4Mapped = z4 && !g4 && g5 === 0xffff; // ::ffff:0:0/96
+    const isIpv4Translated = z4 && g4 === 0xffff && !g5; // ::ffff:0:0:0/96
+    const isIpv4Compatible = z4 && !g4 && !g5 && (g6 !== 0 || g7 > 1); // ::/96 (excluding :: and ::1)
+    const isNat64WellKnown = g0 === 0x0064 && g1 === 0xff9b && !g2 && !g3 && !g4 && !g5; // 64:ff9b::/96
+    const isNat64LocalUse = g0 === 0x0064 && g1 === 0xff9b && g2 === 0x0001; // 64:ff9b:1::/48 (incl. 64:ff9b:1::/96)
+    const is6to4 = g0 === 0x2002; // 2002::/16
+    const isTeredo = g0 === 0x2001 && g1 === 0x0000; // 2001:0000::/32
+
     if (blockLocal) {
-      if (z4 && !g[4] && !g[5] && !g[6] && (g[7] === 0 || g[7] === 1)) return true;
-      if (emb) {
-        const hi = (g[6] >> 8) & 0xff;
-        if (hi === 127 || hi === 0) return true;
+      if (z4 && !g4 && !g5 && !g6 && (g7 === 0 || g7 === 1)) return true; // :: and ::1
+      if ((g0 & 0xfe00) === 0xfc00) return true; // fc00::/7 (ULA / private)
+      if ((g0 & 0xffc0) === 0xfec0) return true; // fec0::/10 (deprecated site-local)
+      if ((g0 & 0xff00) === 0xff00) return true; // ff00::/8 (multicast)
+      if (isNat64WellKnown || isNat64LocalUse || is6to4 || isTeredo) return true;
+      if (isIpv4Mapped || isIpv4Translated || isIpv4Compatible) {
+        const a = (g6 >> 8) & 0xff;
+        const b = g6 & 0xff;
+        const c = (g7 >> 8) & 0xff;
+        const d = g7 & 0xff;
+        if (isBlockedMarketIpv4(a, b, c, d)) return true;
+      }
+    } else {
+      // Discover mode: allow local/LAN IPv6, but strictly block metadata embedded in
+      // IPv4-mapped/translated/compatible, NAT64, 6to4, and Teredo addresses.
+      if (isIpv4Mapped || isIpv4Translated || isIpv4Compatible || isNat64WellKnown || isNat64LocalUse) {
+        const a = (g6 >> 8) & 0xff;
+        const b = g6 & 0xff;
+        const c = (g7 >> 8) & 0xff;
+        const d = g7 & 0xff;
+        if (isCloudMetadataOrLinkLocalIpv4(a, b, c, d)) return true;
+      }
+      if (is6to4) {
+        const a = (g1 >> 8) & 0xff;
+        const b = g1 & 0xff;
+        const c = (g2 >> 8) & 0xff;
+        const d = g2 & 0xff;
+        if (isCloudMetadataOrLinkLocalIpv4(a, b, c, d)) return true;
+      }
+      if (isTeredo) {
+        // Teredo embeds obfuscated client IPv4 in g6:g7 (XOR 0xffff) and server IPv4 in g2:g3.
+        const cHi = g6 ^ 0xffff;
+        const cLo = g7 ^ 0xffff;
+        if (isCloudMetadataOrLinkLocalIpv4((cHi >> 8) & 0xff, cHi & 0xff, (cLo >> 8) & 0xff, cLo & 0xff)) {
+          return true;
+        }
+        if (isCloudMetadataOrLinkLocalIpv4((g2 >> 8) & 0xff, g2 & 0xff, (g3 >> 8) & 0xff, g3 & 0xff)) {
+          return true;
+        }
       }
     }
   }
@@ -320,7 +405,42 @@ export function validateHttpMarketUrl(raw) {
     fail(`插件市场索引必须使用 http 或 https: ${trimmed}`);
   }
   if (parsed.username || parsed.password) fail('插件市场索引 URL 不允许包含凭据');
-  if (isBlockedMarketOrRegistryHost(parsed.hostname)) fail('插件市场索引 URL 不允许指向本机、回环或元数据地址');
+  if (isBlockedMarketOrRegistryHost(parsed.hostname)) fail('插件市场索引 URL 不允许指向本机、回环、内网或元数据地址');
+  return trimmed;
+}
+
+export async function validateHttpMarketUrlWithDns(raw, { lookup = dnsLookupAsync } = {}) {
+  const trimmed = validateHttpMarketUrl(raw);
+  if (lookup === null) return trimmed;
+  const parsed = new URL(trimmed);
+  const rawHost = parsed.hostname.trim().toLowerCase().replace(/\.+$/, '');
+  const unbracketed = rawHost.startsWith('[') && rawHost.endsWith(']')
+    ? rawHost.slice(1, -1)
+    : rawHost;
+  // Literal IP addresses are already validated by validateHttpMarketUrl -> isBlockedMarketOrRegistryHost.
+  if (isIP(unbracketed) !== 0) {
+    return trimmed;
+  }
+  const fail = (msg) => { throw new GbridgeError(400, 'gbridge/validation_error', msg); };
+  if (typeof lookup !== 'function') {
+    fail('插件市场索引 URL DNS 解析校验不可用');
+  }
+  let records;
+  try {
+    records = await lookup(unbracketed, { all: true });
+  } catch {
+    fail(`插件市场索引 URL 域名解析失败: ${unbracketed}`);
+  }
+  const list = Array.isArray(records) ? records : (records ? [records] : []);
+  if (list.length === 0) {
+    fail(`插件市场索引 URL 域名未解析到有效地址: ${unbracketed}`);
+  }
+  for (const record of list) {
+    const addr = typeof record === 'string' ? record.trim() : String(record?.address || '').trim();
+    if (!addr || isIP(addr) === 0 || isBlockedMarketOrRegistryHost(addr)) {
+      fail('插件市场索引 URL 域名解析到受限内网、回环或元数据地址');
+    }
+  }
   return trimmed;
 }
 
@@ -703,7 +823,49 @@ export async function fetchAccountPayload({ gateway, peer, fast = false } = {}) 
   };
 }
 
-export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = null, isLocalAndroid = false, ephemeralSessions = null, pluginAutoUpdater = null }) {
+export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = null, isLocalAndroid = false, ephemeralSessions = null, pluginAutoUpdater = null, dnsLookup = undefined }) {
+  const effectiveDnsLookup = typeof dnsLookup === 'function'
+    ? dnsLookup
+    : (dnsLookup === null
+      ? null
+      : (gateway instanceof GatewayAdapter ? dnsLookupAsync : null));
+  const validateMarketUrl = (raw) => validateHttpMarketUrlWithDns(raw, { lookup: effectiveDnsLookup });
+  const validatePluginTargetBody = async (body) => {
+    if (!isPlainObject(body)) return body;
+    const out = { ...body };
+    const validateOptionalUrlField = async (val, fieldName) => {
+      if (val === undefined || val === null) return val;
+      if (typeof val !== 'string') {
+        throw new GbridgeError(400, 'gbridge/validation_error', `无效的 ${fieldName} URL`);
+      }
+      if (hasControlChars(val) || val.trim() !== '') {
+        return validateMarketUrl(val);
+      }
+      return val;
+    };
+    if ('registry' in out) {
+      out.registry = await validateOptionalUrlField(out.registry, 'registry');
+    }
+    if ('url' in out) {
+      out.url = await validateOptionalUrlField(out.url, 'url');
+    }
+    if (isPlainObject(out.options) && 'registry' in out.options) {
+      out.options = {
+        ...out.options,
+        registry: await validateOptionalUrlField(out.options.registry, 'options.registry'),
+      };
+    }
+    if ('spec' in out && out.spec !== undefined && out.spec !== null) {
+      if (typeof out.spec !== 'string' || hasControlChars(out.spec)) {
+        throw new GbridgeError(400, 'gbridge/validation_error', '无效的插件 spec');
+      }
+      const trimmedSpec = out.spec.trim();
+      if (/^[a-z][a-z0-9+.-]*:/i.test(trimmedSpec) || trimmedSpec.startsWith('//')) {
+        out.spec = await validateMarketUrl(trimmedSpec);
+      }
+    }
+    return out;
+  };
   // Use gateway coalescing cache when available; fallback to local Map in tests.
   const localShortCache = new Map(); // key -> { ts, value, promise }
   const callCoalesced = (key, fn, ttlMs = 10_000) => {
@@ -1403,7 +1565,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
     if (!pkgName) throw new GbridgeError(400, 'gbridge/validation_error', 'bundle name is required');
     const rawRegistry = searchParams.get('registry');
     const registry = rawRegistry !== null && (hasControlChars(rawRegistry) || rawRegistry.trim() !== '')
-      ? validateHttpMarketUrl(rawRegistry)
+      ? await validateMarketUrl(rawRegistry)
       : undefined;
     if (!gateway.has('pluginManager/listVersions')) {
       sendJson(res, 200, { v: 1, name: pkgName, versions: [] });
@@ -1493,11 +1655,13 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
 
   router.put('/plugins/market/indexes', async (req, res, { peer }) => {
     const body = await readJsonBody(req);
-    const urls = Array.isArray(body.urls)
-      ? body.urls
-        .filter((u) => u !== null && u !== undefined && (hasControlChars(String(u)) || String(u).trim() !== ''))
-        .map((u) => validateHttpMarketUrl(typeof u === 'string' ? u : String(u)))
+    const rawUrls = Array.isArray(body.urls)
+      ? body.urls.filter((u) => u !== null && u !== undefined && (hasControlChars(String(u)) || String(u).trim() !== ''))
       : [];
+    const urls = [];
+    for (const u of rawUrls) {
+      urls.push(await validateMarketUrl(typeof u === 'string' ? u : String(u)));
+    }
     if (!gateway.has('pluginMarket/setIndexes')) {
       throw new GbridgeError(501, 'gbridge/unsupported', '当前 DSH 版本不支持自定义插件市场索引');
     }
@@ -1510,7 +1674,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
     const name = String(body.name || '').trim();
     if (!name) throw new GbridgeError(400, 'gbridge/validation_error', 'plugin name is required');
     const hasBodyUrl = body.url !== undefined && body.url !== null && (hasControlChars(String(body.url)) || String(body.url).trim() !== '');
-    let url = hasBodyUrl ? validateHttpMarketUrl(typeof body.url === 'string' ? body.url : '') : null;
+    let url = hasBodyUrl ? await validateMarketUrl(typeof body.url === 'string' ? body.url : '') : null;
     const version = typeof body.version === 'string' && body.version.trim() ? body.version.trim() : undefined;
     const language = typeof body.language === 'string' && body.language.trim() ? body.language.trim() : 'zh-CN';
     const refresh = Boolean(body.refresh);
@@ -1518,7 +1682,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
     if (!url && gateway.has('pluginMarket/listIndexes')) {
       const indexes = await gateway.call('pluginMarket/listIndexes', {}, { peer }).catch(() => []);
       if (Array.isArray(indexes) && indexes.length > 0 && indexes[0]?.url) {
-        url = validateHttpMarketUrl(String(indexes[0].url));
+        url = await validateMarketUrl(String(indexes[0].url));
       }
     }
 
@@ -1572,14 +1736,14 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(50, Math.round(rawLimit))) : 20;
 
     const hasBodyUrl = body.url !== undefined && body.url !== null && (hasControlChars(String(body.url)) || String(body.url).trim() !== '');
-    let validatedBodyUrl = hasBodyUrl ? validateHttpMarketUrl(typeof body.url === 'string' ? body.url : '') : null;
+    let validatedBodyUrl = hasBodyUrl ? await validateMarketUrl(typeof body.url === 'string' ? body.url : '') : null;
 
     if (gateway.has('pluginMarket/search')) {
       let url = validatedBodyUrl;
       if (!url && gateway.has('pluginMarket/listIndexes')) {
         const indexes = await gateway.call('pluginMarket/listIndexes', {}, { peer }).catch(() => []);
         if (Array.isArray(indexes) && indexes.length > 0 && indexes[0]?.url) {
-          url = validateHttpMarketUrl(String(indexes[0].url));
+          url = await validateMarketUrl(String(indexes[0].url));
         }
       }
       if (url) {
@@ -1691,13 +1855,13 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
   }, { domain: 'plugins' });
 
   router.post('/plugins/inspect', async (req, res, { peer }) => {
-    const body = await readJsonBody(req);
+    const body = await validatePluginTargetBody(await readJsonBody(req));
     const result = await gateway.call('pluginManager/inspect', body, { peer });
     sendJson(res, 200, { v: 1, inspection: result });
   }, { domain: 'plugins' });
 
   router.post('/plugins/install', async (req, res, { peer }) => {
-    const body = await readJsonBody(req);
+    const body = await validatePluginTargetBody(await readJsonBody(req));
     const result = await gateway.call('pluginManager/installBundle', body, { peer });
     CLIENT_UI_INSPECT_CACHE.clear();
     invalidateShortCache('pluginManager/listBundles', 'settings/describe', 'session/modelCatalog', 'agentPresets/list');

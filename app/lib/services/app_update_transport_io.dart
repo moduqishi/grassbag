@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'sha256_util.dart';
@@ -231,6 +232,8 @@ bool _isRestrictedIpv4Bytes(Uint8List b, {bool allowLoopback = false}) {
   if (a == 169 && c == 254) return true;
   // IETF Protocol Assignments (192.0.0.0/24) & TEST-NET-1 (192.0.2.0/24)
   if (a == 192 && c == 0 && (d == 0 || d == 2)) return true;
+  // 6to4 Relay Anycast (192.88.99.0/24, RFC 3068 / RFC 7526)
+  if (a == 192 && c == 88 && d == 99) return true;
   // Benchmarking (198.18.0.0/15)
   if (a == 198 && (c == 18 || c == 19)) return true;
   // TEST-NET-2 (198.51.100.0/24)
@@ -285,8 +288,32 @@ bool _isRestrictedIpv6Bytes(Uint8List b, {bool allowLoopback = false}) {
       b[7] == 0x00) {
     return true;
   }
+  // Teredo (2001:0000::/32, RFC 4380)
+  if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x00) {
+    return true;
+  }
+  // Benchmarking (2001:2::/48, RFC 5180)
+  if (b[0] == 0x20 &&
+      b[1] == 0x01 &&
+      b[2] == 0x00 &&
+      b[3] == 0x02 &&
+      b[4] == 0x00 &&
+      b[5] == 0x00) {
+    return true;
+  }
+  // ORCHID (2001:10::/28, RFC 4843) & ORCHIDv2 (2001:20::/28, RFC 7343)
+  if (b[0] == 0x20 &&
+      b[1] == 0x01 &&
+      b[2] == 0x00 &&
+      ((b[3] & 0xf0) == 0x10 || (b[3] & 0xf0) == 0x20)) {
+    return true;
+  }
   // Documentation 2001:db8::/32 (RFC 3849)
   if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0d && b[3] == 0xb8) {
+    return true;
+  }
+  // 6to4 (2002::/16, RFC 3056)
+  if (b[0] == 0x20 && b[1] == 0x02) {
     return true;
   }
   // ULA fc00::/7 (RFC 4193, includes AWS IPv6 IMDS fd00:ec2::254)
@@ -353,6 +380,27 @@ bool isRestrictedAppUpdateTargetIp(
 
 typedef AppUpdateHostLookup = Future<List<InternetAddress>> Function(String host);
 
+typedef AppUpdatePinnedSocketConnector = Future<ConnectionTask<Socket>> Function(
+  InternetAddress address,
+  int port,
+);
+
+typedef AppUpdateProxySocketConnector = Future<ConnectionTask<Socket>> Function(
+  String proxyHost,
+  int proxyPort,
+);
+
+typedef AppUpdatePinnedTlsUpgrader = Future<Socket> Function(
+  Socket socket, {
+  required String host,
+});
+
+typedef AppUpdateHttpConnectionFactory = Future<ConnectionTask<Socket>> Function(
+  Uri url,
+  String? proxyHost,
+  int? proxyPort,
+);
+
 Future<T> _awaitDnsLookupWithTimeout<T>(Future<T> future, Duration timeout) {
   final completer = Completer<T>();
   // Use Zone.root so real OS DNS lookups initiated in background widget-test
@@ -380,7 +428,7 @@ Future<T> _awaitDnsLookupWithTimeout<T>(Future<T> future, Duration timeout) {
   return completer.future;
 }
 
-Future<void> _assertSafeResolvedHost(
+Future<List<InternetAddress>> _assertSafeResolvedHost(
   Uri uri, {
   required bool allowLoopback,
   AppUpdateHostLookup? hostLookup,
@@ -400,13 +448,25 @@ Future<void> _assertSafeResolvedHost(
   if (_isRestrictedUpdateTargetIp(rawHost, allowLoopback: allowLoopback)) {
     throw HttpException('拒绝连接到内网或受限保留地址', uri: uri);
   }
-  // Literal IP addresses are already validated above; skip DNS lookup.
-  if (_parseIpLiteral(host) != null) {
-    return;
+  // Literal IP addresses are already validated above; return the parsed address
+  // directly so callers can pin TCP/TLS sockets without triggering DNS lookup.
+  final parsedLiteral = _parseIpLiteral(host);
+  if (parsedLiteral != null) {
+    return List<InternetAddress>.unmodifiable(<InternetAddress>[
+      InternetAddress.fromRawAddress(
+        parsedLiteral.bytes,
+        type: parsedLiteral.isIpv6
+            ? InternetAddressType.IPv6
+            : InternetAddressType.IPv4,
+      ),
+    ]);
   }
   // Local test fixtures using localhost are allowed only when allowLoopback is true.
   if (allowLoopback && (host == 'localhost' || host.endsWith('.localhost'))) {
-    return;
+    return List<InternetAddress>.unmodifiable(<InternetAddress>[
+      InternetAddress.loopbackIPv4,
+      InternetAddress.loopbackIPv6,
+    ]);
   }
 
   final lookup = hostLookup ?? InternetAddress.lookup;
@@ -422,7 +482,7 @@ Future<void> _assertSafeResolvedHost(
     // hostLookup, defer NXDOMAIN handling to the overridden HttpClient while
     // keeping production (HttpOverrides.current == null) strictly fail-closed.
     if (hostLookup == null && HttpOverrides.current != null) {
-      return;
+      return const <InternetAddress>[];
     }
     throw HttpException('更新请求域名解析失败（$host）', uri: uri);
   }
@@ -438,10 +498,11 @@ Future<void> _assertSafeResolvedHost(
       );
     }
   }
+  return List<InternetAddress>.unmodifiable(addresses);
 }
 
 /// Exposed for security regression tests to verify DNS resolution SSRF checks directly.
-Future<void> assertSafeAppUpdateResolvedHost(
+Future<List<InternetAddress>> assertSafeAppUpdateResolvedHost(
   Uri uri, {
   required bool allowLoopback,
   AppUpdateHostLookup? hostLookup,
@@ -453,6 +514,232 @@ Future<void> assertSafeAppUpdateResolvedHost(
       hostLookup: hostLookup,
       timeout: timeout,
     );
+
+/// Builds a `dart:io` [HttpClient.connectionFactory] that pins direct TCP/TLS
+/// connections to the pre-validated [InternetAddress] list in [pinnedHosts]
+/// (keyed by [_normalizeHostForPolicy]), preventing TOCTOU DNS rebinding
+/// between SSRF validation and socket connection.
+///
+/// - When a system proxy is active ([proxyHost] and [proxyPort] are non-null),
+///   connects to `(proxyHost, proxyPort)` so `HttpClient` can perform standard
+///   HTTP proxy forwarding or `CONNECT` tunneling.
+/// - For direct connections (`proxyHost == null`), connects exclusively to the
+///   pre-validated [InternetAddress] entries in [pinnedHosts] without triggering
+///   OS DNS resolution; unpinned hosts fail closed with [SocketException].
+/// - For `https` targets, upgrades the pinned TCP socket via
+///   [SecureSocket.secure] using the original `uri.host` to preserve TLS SNI
+///   and certificate hostname verification.
+AppUpdateHttpConnectionFactory createAppUpdatePinnedConnectionFactory({
+  required Map<String, List<InternetAddress>> pinnedHosts,
+  AppUpdatePinnedSocketConnector? socketConnector,
+  AppUpdateProxySocketConnector? proxySocketConnector,
+  AppUpdatePinnedTlsUpgrader? tlsUpgrader,
+}) {
+  final connectPinned = socketConnector ??
+      (InternetAddress address, int port) => Socket.startConnect(address, port);
+  final connectProxy = proxySocketConnector ??
+      (String host, int port) => Socket.startConnect(host, port);
+  final upgradeTls = tlsUpgrader ??
+      (Socket socket, {required String host}) =>
+          SecureSocket.secure(socket, host: host);
+
+  return (Uri uri, String? proxyHost, int? proxyPort) async {
+    if (proxyHost != null && proxyHost.isNotEmpty && proxyPort != null) {
+      return connectProxy(proxyHost, proxyPort);
+    }
+
+    final normHost = _normalizeHostForPolicy(uri.host);
+    final addresses = pinnedHosts[normHost];
+    if (addresses == null || addresses.isEmpty) {
+      throw SocketException(
+        '安全策略拦截：拒绝连接未通过 DNS 校验固定的主机（${uri.host}）',
+      );
+    }
+
+    final isSecure = uri.scheme.toLowerCase() == 'https';
+    final port =
+        (uri.hasPort && uri.port > 0) ? uri.port : (isSecure ? 443 : 80);
+
+    // Fast path: single pinned IP for plain TCP (http).
+    if (!isSecure && addresses.length == 1) {
+      return connectPinned(addresses.first, port);
+    }
+
+    final completer = Completer<Socket>();
+    var cancelled = false;
+    ConnectionTask<Socket>? activeTask;
+    Socket? activeRawSocket;
+
+    void cancel() {
+      if (cancelled) return;
+      cancelled = true;
+      try {
+        activeTask?.cancel();
+      } catch (_) {}
+      activeTask = null;
+      final sock = activeRawSocket;
+      activeRawSocket = null;
+      if (sock != null) {
+        try {
+          sock.destroy();
+        } catch (_) {}
+      }
+      if (!completer.isCompleted) {
+        completer.completeError(
+          SocketException(
+            'Connection attempt cancelled, host: ${uri.host}, port: $port',
+          ),
+        );
+      }
+    }
+
+    Future<void> connectSequential() async {
+      Object? lastError;
+      StackTrace? lastStackTrace;
+      for (final addr in addresses) {
+        if (cancelled) return;
+        Socket? rawSocket;
+        try {
+          final task = await connectPinned(addr, port);
+          if (cancelled) {
+            try {
+              task.cancel();
+            } catch (_) {}
+            return;
+          }
+          activeTask = task;
+          rawSocket = await task.socket;
+          activeTask = null;
+          if (cancelled) {
+            try {
+              rawSocket.destroy();
+            } catch (_) {}
+            return;
+          }
+          if (!isSecure) {
+            if (!completer.isCompleted) {
+              completer.complete(rawSocket);
+            } else {
+              try {
+                rawSocket.destroy();
+              } catch (_) {}
+            }
+            return;
+          }
+          activeRawSocket = rawSocket;
+          final secureSocket = await upgradeTls(rawSocket, host: uri.host);
+          activeRawSocket = null;
+          if (cancelled) {
+            try {
+              secureSocket.destroy();
+            } catch (_) {}
+            return;
+          }
+          if (!completer.isCompleted) {
+            completer.complete(secureSocket);
+          } else {
+            try {
+              secureSocket.destroy();
+            } catch (_) {}
+          }
+          return;
+        } catch (err, st) {
+          activeTask = null;
+          if (activeRawSocket != null) {
+            try {
+              activeRawSocket!.destroy();
+            } catch (_) {}
+            activeRawSocket = null;
+          } else if (rawSocket != null) {
+            try {
+              rawSocket.destroy();
+            } catch (_) {}
+          }
+          if (cancelled) return;
+          // TLS/certificate handshake errors must fail immediately rather than
+          // silently falling back to another IP.
+          if (err is HandshakeException || err is TlsException) {
+            if (!completer.isCompleted) {
+              completer.completeError(err, st);
+            }
+            return;
+          }
+          lastError = err;
+          lastStackTrace = st;
+        }
+      }
+      if (!completer.isCompleted) {
+        completer.completeError(
+          lastError ??
+              SocketException(
+                'Failed to connect to pinned host: ${uri.host}',
+                address: addresses.first,
+                port: port,
+              ),
+          lastStackTrace,
+        );
+      }
+    }
+
+    unawaited(connectSequential());
+    return ConnectionTask.fromSocket<Socket>(completer.future, cancel);
+  };
+}
+
+HttpClient _createPinnedAppUpdateHttpClient(
+  Map<String, List<InternetAddress>> pinnedHosts, {
+  Duration? connectionTimeout,
+  AppUpdatePinnedSocketConnector? socketConnector,
+  AppUpdatePinnedTlsUpgrader? tlsUpgrader,
+}) {
+  final client = HttpClient();
+  if (connectionTimeout != null) {
+    client.connectionTimeout = connectionTimeout;
+  }
+  final factory = createAppUpdatePinnedConnectionFactory(
+    pinnedHosts: pinnedHosts,
+    socketConnector: socketConnector,
+    tlsUpgrader: tlsUpgrader,
+  );
+  try {
+    client.connectionFactory = factory;
+  } on NoSuchMethodError {
+    // Allow partial HttpClient test doubles installed via HttpOverrides that
+    // omit `set connectionFactory`. In production (HttpOverrides.current == null),
+    // real dart:io HttpClient always supports `connectionFactory` — fail closed.
+    if (HttpOverrides.current == null) {
+      rethrow;
+    }
+  }
+  return client;
+}
+
+void _updatePinnedHost(
+  Map<String, List<InternetAddress>> pinnedHosts,
+  Uri uri,
+  List<InternetAddress> addresses,
+) {
+  pinnedHosts.clear();
+  if (addresses.isNotEmpty) {
+    pinnedHosts[_normalizeHostForPolicy(uri.host)] = addresses;
+  }
+}
+
+String _randomTempPartSuffixHex() {
+  final rng = Random.secure();
+  final buf = StringBuffer();
+  for (var i = 0; i < 8; i++) {
+    buf.write(rng.nextInt(256).toRadixString(16).padLeft(2, '0'));
+  }
+  return buf.toString();
+}
+
+void _assertNotSymlink(String path, {required String label}) {
+  final type = FileSystemEntity.typeSync(path, followLinks: false);
+  if (type == FileSystemEntityType.link) {
+    throw FileSystemException('安全策略拦截：拒绝操作符号链接$label', path);
+  }
+}
 
 String _formatAppUpdateByteLimit(int maxBytes) {
   const oneMiB = 1024 * 1024;
@@ -531,8 +818,16 @@ Future<AppUpdateHttpResponse> fetchAppUpdateJson(
   Duration timeout = const Duration(seconds: 12),
   int maxBytes = 2 * 1024 * 1024,
   AppUpdateHostLookup? hostLookup,
+  AppUpdatePinnedSocketConnector? socketConnector,
+  AppUpdatePinnedTlsUpgrader? tlsUpgrader,
 }) async {
-  final client = HttpClient()..connectionTimeout = timeout;
+  final pinnedHosts = <String, List<InternetAddress>>{};
+  final client = _createPinnedAppUpdateHttpClient(
+    pinnedHosts,
+    connectionTimeout: timeout,
+    socketConnector: socketConnector,
+    tlsUpgrader: tlsUpgrader,
+  );
   final deadline = DateTime.now().add(timeout);
   Duration remainingBudget() {
     final rem = deadline.difference(DateTime.now());
@@ -548,12 +843,13 @@ Future<AppUpdateHttpResponse> fetchAppUpdateJson(
     HttpClientResponse? resp;
     for (var hop = 0; hop <= kAppUpdateMaxRedirects; hop++) {
       final allowLoopback = originIsLoopback && _isLoopbackHost(currentUri.host);
-      await _assertSafeResolvedHost(
+      final resolvedAddresses = await _assertSafeResolvedHost(
         currentUri,
         allowLoopback: allowLoopback,
         hostLookup: hostLookup,
         timeout: remainingBudget(),
       );
+      _updatePinnedHost(pinnedHosts, currentUri, resolvedAddresses);
       final req = await client.getUrl(currentUri).timeout(remainingBudget());
       req.followRedirects = false;
       final isGitHubTarget = isAppUpdateGitHubHost(currentUri);
@@ -637,9 +933,17 @@ Future<AppUpdateMirrorProbeResult> probeAppUpdateMirror(
   bool Function()? isCancelled,
   void Function(void Function() abort)? onAbortReady,
   AppUpdateHostLookup? hostLookup,
+  AppUpdatePinnedSocketConnector? socketConnector,
+  AppUpdatePinnedTlsUpgrader? tlsUpgrader,
 }) async {
   final sw = Stopwatch()..start();
-  final client = HttpClient()..connectionTimeout = timeout;
+  final pinnedHosts = <String, List<InternetAddress>>{};
+  final client = _createPinnedAppUpdateHttpClient(
+    pinnedHosts,
+    connectionTimeout: timeout,
+    socketConnector: socketConnector,
+    tlsUpgrader: tlsUpgrader,
+  );
   var aborted = false;
   void abortNow() {
     aborted = true;
@@ -670,8 +974,9 @@ Future<AppUpdateMirrorProbeResult> probeAppUpdateMirror(
         return AppUpdateMirrorProbeResult(uri: uri, label: label, ok: false, error: '已取消');
       }
       final allowLoopback = originIsLoopback && _isLoopbackHost(currentUri.host);
+      final List<InternetAddress> resolvedAddresses;
       try {
-        await _assertSafeResolvedHost(
+        resolvedAddresses = await _assertSafeResolvedHost(
           currentUri,
           allowLoopback: allowLoopback,
           hostLookup: hostLookup,
@@ -686,6 +991,7 @@ Future<AppUpdateMirrorProbeResult> probeAppUpdateMirror(
           error: e.message,
         );
       }
+      _updatePinnedHost(pinnedHosts, currentUri, resolvedAddresses);
       final req = await client.getUrl(currentUri).timeout(remainingBudget());
       req.followRedirects = false;
       req.headers.set(HttpHeaders.userAgentHeader, 'GrassBag-App');
@@ -866,13 +1172,16 @@ Future<String> downloadAppUpdateApk(
   double minSustainedBytesPerSecond = 48 * 1024,
   Duration slowStallWindow = const Duration(seconds: 10),
   AppUpdateHostLookup? hostLookup,
+  AppUpdatePinnedSocketConnector? socketConnector,
+  AppUpdatePinnedTlsUpgrader? tlsUpgrader,
 }) async {
   final destFile = File(destinationPath);
+  _assertNotSymlink(destFile.parent.path, label: '目标目录');
+  _assertNotSymlink(destinationPath, label: '目标路径');
   await destFile.parent.create(recursive: true);
-  final partFile = File('$destinationPath.part');
-  if (await partFile.exists()) {
-    await partFile.delete();
-  }
+  _assertNotSymlink(destFile.parent.path, label: '目标目录');
+  final partFile = File('$destinationPath.${_randomTempPartSuffixHex()}.part');
+  _assertNotSymlink(partFile.path, label: '临时路径');
 
   // Only append cache-busting query param on direct GitHub URLs; keep mirror paths untouched
   // so reverse-proxy mirrors (e.g. ghfast.top) never treat `_t` as part of the upstream path.
@@ -889,7 +1198,13 @@ Future<String> downloadAppUpdateApk(
         )
       : uri;
 
-  final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
+  final pinnedHosts = <String, List<InternetAddress>>{};
+  final client = _createPinnedAppUpdateHttpClient(
+    pinnedHosts,
+    connectionTimeout: const Duration(seconds: 20),
+    socketConnector: socketConnector,
+    tlsUpgrader: tlsUpgrader,
+  );
   var aborted = false;
   onAbortReady?.call(() {
     aborted = true;
@@ -911,12 +1226,13 @@ Future<String> downloadAppUpdateApk(
         throw const AppUpdateDownloadCancelledException();
       }
       final allowLoopback = originIsLoopback && _isLoopbackHost(currentUri.host);
-      await _assertSafeResolvedHost(
+      final resolvedAddresses = await _assertSafeResolvedHost(
         currentUri,
         allowLoopback: allowLoopback,
         hostLookup: hostLookup,
         timeout: const Duration(seconds: 25),
       );
+      _updatePinnedHost(pinnedHosts, currentUri, resolvedAddresses);
       final req = await client.getUrl(currentUri).timeout(const Duration(seconds: 25));
       req.followRedirects = false;
       req.headers.set(HttpHeaders.userAgentHeader, 'GrassBag-App');
@@ -963,6 +1279,14 @@ Future<String> downloadAppUpdateApk(
     var bytesSinceFlush = 0;
     final cleanExpectedSha = expectedSha256?.trim().toLowerCase() ?? '';
     final sha256 = cleanExpectedSha.isNotEmpty ? StreamingSha256() : null;
+    _assertNotSymlink(destFile.parent.path, label: '目标目录');
+    _assertNotSymlink(destinationPath, label: '目标路径');
+    _assertNotSymlink(partFile.path, label: '临时路径');
+    partFile.createSync(exclusive: true);
+    if (FileSystemEntity.typeSync(partFile.path, followLinks: false) !=
+        FileSystemEntityType.file) {
+      throw FileSystemException('安全策略拦截：临时文件状态异常', partFile.path);
+    }
     sink = partFile.openWrite();
     onProgress?.call(0, totalBytes);
 
@@ -1037,6 +1361,7 @@ Future<String> downloadAppUpdateApk(
       }
     }
     // Verify APK ZIP local file header magic (`PK\x03\x04`) before replacing installed cache!
+    _assertNotSymlink(partFile.path, label: '临时路径');
     final raf = await partFile.open(mode: FileMode.read);
     try {
       final magic = await raf.read(4);
@@ -1053,19 +1378,30 @@ Future<String> downloadAppUpdateApk(
 
     // Prune older cached `grassbag-*.apk` installers to avoid >100MB cache bloat.
     try {
-      await for (final entity in destFile.parent.list()) {
+      await for (final entity in destFile.parent.list(followLinks: false)) {
         if (entity is File && entity.path != partFile.path) {
           final lower = entity.path.toLowerCase();
-          if (lower.endsWith('.apk') || lower.endsWith('.apk.part')) {
-            await entity.delete().catchError((_) => entity);
+          if (lower.endsWith('.apk') ||
+              lower.endsWith('.apk.part') ||
+              RegExp(r'\.apk\.[0-9a-f]+\.part$').hasMatch(lower)) {
+            if (FileSystemEntity.typeSync(entity.path, followLinks: false) ==
+                FileSystemEntityType.file) {
+              await entity.delete().catchError((_) => entity);
+            }
           }
         }
       }
     } catch (_) {}
 
-    if (await destFile.exists()) {
+    _assertNotSymlink(destFile.parent.path, label: '目标目录');
+    _assertNotSymlink(partFile.path, label: '临时路径');
+    _assertNotSymlink(destinationPath, label: '目标路径');
+    if (FileSystemEntity.typeSync(destinationPath, followLinks: false) ==
+        FileSystemEntityType.file) {
       await destFile.delete();
     }
+    _assertNotSymlink(destinationPath, label: '目标路径');
+    _assertNotSymlink(partFile.path, label: '临时路径');
     await partFile.rename(destinationPath);
     return destinationPath;
   } catch (err) {
@@ -1073,7 +1409,8 @@ Future<String> downloadAppUpdateApk(
       await sink?.close();
     } catch (_) {}
     try {
-      if (await partFile.exists()) {
+      if (FileSystemEntity.typeSync(partFile.path, followLinks: false) ==
+          FileSystemEntityType.file) {
         await partFile.delete();
       }
     } catch (_) {}

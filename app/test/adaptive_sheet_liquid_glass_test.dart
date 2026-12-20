@@ -246,7 +246,7 @@ void main() {
   group('Phone Adaptive Sheet Liquid Glass (R15-B1)', () {
     for (final brightness in Brightness.values) {
       testWidgets(
-        'renders ClipRSuperellipse + BackdropFilter(sigma: 24, clamp) + Fresnel glass ($brightness)',
+        'renders ClipRSuperellipse + BackdropFilter(sigma: 28, clamp) + Fresnel glass ($brightness)',
         (tester) async {
           tester.view.devicePixelRatio = 1.0;
           tester.view.physicalSize = phoneSize;
@@ -294,8 +294,8 @@ void main() {
             sheetBlur.filter,
             equals(
               ui.ImageFilter.blur(
-                sigmaX: 24.0,
-                sigmaY: 24.0,
+                sigmaX: 28.0,
+                sigmaY: 28.0,
                 tileMode: ui.TileMode.clamp,
               ),
             ),

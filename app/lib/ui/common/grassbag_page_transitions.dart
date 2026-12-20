@@ -829,8 +829,7 @@ class GrassBagPadSheetRoute<T> extends PopupRoute<T> {
           behavior: HitTestBehavior.opaque,
           onTap: dismissible ? () => Navigator.of(context).maybePop() : null,
           child: ColoredBox(
-            color: (t.isDark ? const Color(0xFF05080F) : const Color(0xFF0E1B2B))
-                .withValues(alpha: scrimAlpha),
+            color: Colors.black.withValues(alpha: scrimAlpha),
           ),
         );
         if (blurSigma > 0.2) {
@@ -844,11 +843,7 @@ class GrassBagPadSheetRoute<T> extends PopupRoute<T> {
           );
         }
 
-        final surfaceRim = highContrast
-            ? t.sepStrong
-            : (t.isDark
-                ? Colors.white.withValues(alpha: 0.12)
-                : Colors.white.withValues(alpha: 0.72));
+        final surfaceRim = highContrast ? t.sepStrong : t.sep;
 
         if (isPad) {
           final sheetScale = reduceMotion
@@ -900,14 +895,15 @@ class GrassBagPadSheetRoute<T> extends PopupRoute<T> {
             // Crisp translucent optical glass sheet with real BackdropFilter blur + single
             // 135° 0.5px Fresnel rim painted by GrassBagFresnelGlassSurface (zero double border,
             // zero outer OpacityLayer over BackdropFilter so Impeller stays razor-sharp mid-flight).
-            final baseSheetBlur = tier == GrassBagGlassTier.liquid ? 30.0 : 24.0;
+            final isLiquid = tier == GrassBagGlassTier.liquid;
+            final baseSheetBlur = isLiquid ? 30.0 : 24.0;
             final sheetBlur = reduceMotion ? baseSheetBlur : baseSheetBlur * curved;
             final baseSheetTint = t.isDark
-                ? const Color(0xFF141E30).withValues(
-                    alpha: tier == GrassBagGlassTier.liquid ? 0.80 : 0.78,
+                ? Color.lerp(t.cardSolid, Colors.black, 0.22)!.withValues(
+                    alpha: isLiquid ? 0.62 : 0.76,
                   )
                 : Colors.white.withValues(
-                    alpha: tier == GrassBagGlassTier.liquid ? 0.86 : 0.84,
+                    alpha: isLiquid ? 0.70 : 0.84,
                   );
             final sheetTint = baseSheetTint.withValues(
               alpha: baseSheetTint.a * sheetOpacity,
@@ -1020,12 +1016,18 @@ class GrassBagPadSheetRoute<T> extends PopupRoute<T> {
             ),
           );
         } else {
+          final isLiquid = tier == GrassBagGlassTier.liquid;
+          final basePhoneBlur = isLiquid ? 28.0 : 22.0;
           final basePhoneTint = t.isDark
-              ? const Color(0xFF141D2D).withValues(alpha: 0.78)
-              : Colors.white.withValues(alpha: 0.84);
+              ? Color.lerp(t.cardSolid, Colors.black, 0.22)!.withValues(
+                  alpha: isLiquid ? 0.62 : 0.76,
+                )
+              : Colors.white.withValues(
+                  alpha: isLiquid ? 0.70 : 0.84,
+                );
           final phoneTint =
               basePhoneTint.withValues(alpha: basePhoneTint.a * phoneOpacity);
-          final phoneBlur = reduceMotion ? 24.0 * curved : 24.0;
+          final phoneBlur = basePhoneBlur;
           phoneSurface = ClipRSuperellipse(
             key: const ValueKey('grassbag-pad-sheet-surface'),
             borderRadius: phoneTopRadius,
@@ -1208,6 +1210,7 @@ class _PadSheetChromeWrapper extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1222,8 +1225,8 @@ class _PadSheetChromeWrapper extends StatelessWidget {
                 height: 4.5,
                 decoration: BoxDecoration(
                   color: t.isDark
-                      ? Colors.white.withValues(alpha: 0.24)
-                      : const Color(0x280E1E32),
+                      ? Colors.white.withValues(alpha: highContrast ? 0.56 : 0.28)
+                      : Colors.black.withValues(alpha: highContrast ? 0.42 : 0.18),
                   borderRadius: BorderRadius.circular(999),
                 ),
               ),

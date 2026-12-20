@@ -12,6 +12,7 @@ import { DEFAULT_MAX_UPLOAD_BYTES, GbridgeError, readJsonBody, readRawBody, secu
 import { isEphemeralScratchPath } from '../ephemeral-sessions.js';
 import { ignoreCleanupError, logSuppressed } from '../diagnostics.js';
 import { searchWorkspaceContent } from '../workspace-search.js';
+import { resolveLocalWebServerInfo } from './meta.js';
 
 let archiveInspectorModulePromise = null;
 function loadArchiveInspector() {
@@ -2776,7 +2777,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     if (Number.isInteger(Number(lanPort)) && Number(lanPort) > 0) {
       excluded.add(Number(lanPort));
     }
-    const webPort = Number((typeof ctx?.get === 'function' ? ctx.get('webServer') : ctx?.webServer)?.port ?? 0);
+    const webPort = Number(resolveLocalWebServerInfo(ctx).port ?? 0);
     if (Number.isInteger(webPort) && webPort > 0) {
       excluded.add(webPort);
     }
@@ -2784,12 +2785,14 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     sendJson(res, 200, { v: 1, ports });
   }, { domain: 'files' });
 
+  const PREVIEW_SANDBOX_CSP = 'sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads';
+
   const handlePortPreviewProxy = async (req, res, { params, searchParams, lanPort }) => {
     const port = Number(params.port);
     if (!Number.isInteger(port) || port < 1024 || port > 65535 || port === 5037) {
       throw new GbridgeError(400, 'gbridge/invalid_preview_port', 'preview port must be an unprivileged user port (1024-65535)');
     }
-    const ownWebPort = Number((typeof ctx?.get === 'function' ? ctx.get('webServer') : ctx?.webServer)?.port ?? 0);
+    const ownWebPort = Number(resolveLocalWebServerInfo(ctx).port ?? 0);
     const internalControlPorts = getInternalControlPorts();
     if (
       (Number.isInteger(Number(lanPort)) && port === Number(lanPort)) ||
@@ -2799,13 +2802,31 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       throw new GbridgeError(403, 'gbridge/preview_self_forbidden', 'cannot proxy preview requests back into the DSH/gbridge or internal control port');
     }
     const rawUrlStr = String(req.url || '');
-    const qIdx = rawUrlStr.indexOf('?');
-    const rawPathname = qIdx >= 0 ? rawUrlStr.slice(0, qIdx) : rawUrlStr;
-    const rawQueryPart = qIdx >= 0 ? rawUrlStr.slice(qIdx + 1) : '';
-    const hadTrailingSlash = rawPathname.length > 1 && rawPathname.endsWith('/');
-    const restPath = params.rest
-      ? `/${params.rest}${hadTrailingSlash && !params.rest.endsWith('/') ? '/' : ''}`
-      : '/';
+    const hashIdx = rawUrlStr.indexOf('#');
+    const rawNoHash = hashIdx >= 0 ? rawUrlStr.slice(0, hashIdx) : rawUrlStr;
+    const qIdx = rawNoHash.indexOf('?');
+    const rawPathname = qIdx >= 0 ? rawNoHash.slice(0, qIdx) : rawNoHash;
+    const rawQueryPart = qIdx >= 0 ? rawNoHash.slice(qIdx + 1) : '';
+    let normalizedRawPathname = rawPathname;
+    try {
+      normalizedRawPathname = new URL(rawUrlStr, 'http://gbridge.local').pathname;
+    } catch {
+      // Keep rawPathname as-is if URL parsing fails.
+    }
+    const hadTrailingSlash = normalizedRawPathname.length > 1 && normalizedRawPathname.endsWith('/');
+    const previewPrefixMatch = /^(?:\/gbridge\/v1)?\/preview\/[^/]+(\/.*)?$/.exec(normalizedRawPathname);
+    let restPath;
+    if (previewPrefixMatch) {
+      restPath = previewPrefixMatch[1] || '/';
+    } else if (params.rest) {
+      const reencoded = String(params.rest)
+        .split('/')
+        .map((seg) => encodeURIComponent(seg))
+        .join('/');
+      restPath = `/${reencoded}${hadTrailingSlash && !reencoded.endsWith('/') ? '/' : ''}`;
+    } else {
+      restPath = '/';
+    }
     const qs = rawQueryPart
       ? rawQueryPart
           .split('&')
@@ -2817,7 +2838,10 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
           return fwdParams.toString();
         })();
     const targetPath = `${restPath}${qs ? `?${qs}` : ''}`;
-    if (/[\x00-\x1f\x7f]/.test(targetPath)) {
+    if (
+      (typeof params.rest === 'string' && /[\x00-\x1f\x7f]/.test(params.rest)) ||
+      /[\x00-\x1f\x7f]/.test(targetPath)
+    ) {
       throw new GbridgeError(400, 'gbridge/validation_error', 'preview target path must not contain control characters');
     }
 
@@ -2843,8 +2867,9 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       'accept-encoding': 'identity', // uncompressed so Flutter loopback proxy can inject inspector script cleanly
     };
     for (const hdr of ['accept', 'accept-language', 'content-type', 'user-agent', 'cache-control']) {
-      if (typeof req.headers?.[hdr] === 'string') {
-        fwdHeaders[hdr] = req.headers[hdr];
+      const safeVal = sanitizePreviewHeaderValue(req.headers?.[hdr]);
+      if (safeVal) {
+        fwdHeaders[hdr] = safeVal;
       }
     }
     if (bodyBuf && bodyBuf.length > 0) {
@@ -2964,6 +2989,8 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
             const outHeaders = securityHeaders({
               'content-type': safeContentType,
               'content-length': payload.length,
+              'content-security-policy': PREVIEW_SANDBOX_CSP,
+              'referrer-policy': 'no-referrer',
             });
             const safeLocation = sanitizePreviewHeaderValue(upstreamRes.headers.location);
             if (safeLocation) {

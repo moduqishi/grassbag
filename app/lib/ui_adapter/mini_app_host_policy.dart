@@ -104,41 +104,83 @@ Uint8List? tryParseMiniAppLegacyIpv4(String normalizedHost) {
   }
 }
 
+bool _isNat64LocalPrefix(List<int> raw) =>
+    raw[0] == 0x00 &&
+    raw[1] == 0x64 &&
+    raw[2] == 0xFF &&
+    raw[3] == 0x9B &&
+    raw[4] == 0x00 &&
+    raw[5] == 0x01;
+
+bool _is6to4Prefix(List<int> raw) => raw[0] == 0x20 && raw[1] == 0x02;
+
+bool _isTeredoPrefix(List<int> raw) =>
+    raw[0] == 0x20 && raw[1] == 0x01 && raw[2] == 0x00 && raw[3] == 0x00;
+
+bool _isAwsIpv6ImdsBytes(List<int> raw) {
+  if (raw[0] != 0xFD ||
+      raw[1] != 0x00 ||
+      raw[2] != 0x0E ||
+      raw[3] != 0xC2 ||
+      raw[14] != 0x02 ||
+      raw[15] != 0x54) {
+    return false;
+  }
+  for (var i = 4; i < 14; i++) {
+    if (raw[i] != 0) return false;
+  }
+  return true;
+}
+
 /// Extracts an embedded 4-byte IPv4 address from a 16-byte IPv6 address when it
-/// uses one of the standard IPv4-embedding prefixes:
+/// uses one of the standard IPv4-embedding or transition prefixes:
 /// - IPv4-mapped IPv6 (`::ffff:a.b.c.d`, RFC 4291)
 /// - IPv4-compatible IPv6 (`::a.b.c.d`, excluding `::` and `::1`)
-/// - NAT64 well-known (`64:ff9b::/96`, RFC 6052) and local-use (`64:ff9b:1::/96`, RFC 8215)
+/// - IPv4-translated IPv6 (`::ffff:0:a.b.c.d`, RFC 2765)
+/// - NAT64 well-known (`64:ff9b::/96`, RFC 6052) and local-use (`64:ff9b:1::/48`, RFC 8215)
+/// - 6to4 (`2002::/16`, RFC 3056, bytes 2..5)
+/// - Teredo (`2001:0000::/32`, RFC 4380, bytes 12..15 bitwise-inverted)
 Uint8List? extractMiniAppEmbeddedIpv4FromIpv6(List<int> raw) {
   if (raw.length != 16) return null;
 
-  var first10Zero = true;
-  for (var i = 0; i < 10; i++) {
+  var first8Zero = true;
+  for (var i = 0; i < 8; i++) {
     if (raw[i] != 0) {
-      first10Zero = false;
+      first8Zero = false;
       break;
     }
   }
-  if (first10Zero) {
-    // IPv4-mapped IPv6: ::ffff:a.b.c.d
-    if (raw[10] == 0xFF && raw[11] == 0xFF) {
-      return Uint8List.fromList(raw.sublist(12, 16));
+  if (first8Zero) {
+    if (raw[8] == 0 && raw[9] == 0) {
+      // IPv4-mapped IPv6: ::ffff:a.b.c.d
+      if (raw[10] == 0xFF && raw[11] == 0xFF) {
+        return Uint8List.fromList(raw.sublist(12, 16));
+      }
+      // IPv4-compatible IPv6: ::a.b.c.d (excluding :: and ::1)
+      if (raw[10] == 0 &&
+          raw[11] == 0 &&
+          (raw[12] != 0 || raw[13] != 0 || raw[14] != 0 || raw[15] > 1)) {
+        return Uint8List.fromList(raw.sublist(12, 16));
+      }
     }
-    // IPv4-compatible IPv6: ::a.b.c.d (excluding :: and ::1)
-    if (raw[10] == 0 &&
-        raw[11] == 0 &&
-        (raw[12] != 0 || raw[13] != 0 || raw[14] != 0 || raw[15] > 1)) {
+    // IPv4-translated IPv6 (SIIT): ::ffff:0:a.b.c.d (::ffff:0:0:0/96)
+    if (raw[8] == 0xFF && raw[9] == 0xFF && raw[10] == 0 && raw[11] == 0) {
       return Uint8List.fromList(raw.sublist(12, 16));
     }
   }
 
-  // NAT64 well-known prefix (64:ff9b::/96) and local-use prefix (64:ff9b:1::/96).
+  // NAT64 local-use prefix (RFC 8215: full 64:ff9b:1::/48).
+  if (_isNat64LocalPrefix(raw)) {
+    return Uint8List.fromList(raw.sublist(12, 16));
+  }
+
+  // NAT64 well-known prefix (RFC 6052: 64:ff9b::/96).
   if (raw[0] == 0x00 &&
       raw[1] == 0x64 &&
       raw[2] == 0xFF &&
       raw[3] == 0x9B &&
       raw[4] == 0x00 &&
-      (raw[5] == 0x00 || raw[5] == 0x01)) {
+      raw[5] == 0x00) {
     var midZero = true;
     for (var i = 6; i < 12; i++) {
       if (raw[i] != 0) {
@@ -149,6 +191,21 @@ Uint8List? extractMiniAppEmbeddedIpv4FromIpv6(List<int> raw) {
     if (midZero) {
       return Uint8List.fromList(raw.sublist(12, 16));
     }
+  }
+
+  // 6to4 (RFC 3056: 2002::/16) embeds IPv4 in bytes 2..5.
+  if (_is6to4Prefix(raw)) {
+    return Uint8List.fromList(raw.sublist(2, 6));
+  }
+
+  // Teredo (RFC 4380: 2001:0000::/32) embeds obfuscated client IPv4 in bytes 12..15.
+  if (_isTeredoPrefix(raw)) {
+    return Uint8List.fromList(<int>[
+      raw[12] ^ 0xFF,
+      raw[13] ^ 0xFF,
+      raw[14] ^ 0xFF,
+      raw[15] ^ 0xFF,
+    ]);
   }
 
   return null;
@@ -212,9 +269,19 @@ bool isMiniAppMalformedIpv6Host(String rawHost) {
   return null;
 }
 
-/// Returns `true` if [bytes] is an IPv4 link-local / cloud metadata address (`169.254.0.0/16`).
-bool isMiniAppLinkLocalIpv4Bytes(List<int> bytes) =>
-    bytes.length == 4 && bytes[0] == 169 && bytes[1] == 254;
+/// Returns `true` if [bytes] is an IPv4 link-local / cloud metadata address
+/// (`169.254.0.0/16` or Alibaba Cloud IMDS `100.100.100.200`).
+bool isMiniAppLinkLocalIpv4Bytes(List<int> bytes) {
+  if (bytes.length != 4) return false;
+  if (bytes[0] == 169 && bytes[1] == 254) return true;
+  if (bytes[0] == 100 &&
+      bytes[1] == 100 &&
+      bytes[2] == 100 &&
+      bytes[3] == 200) {
+    return true;
+  }
+  return false;
+}
 
 /// Returns `true` if [bytes] is an IPv4 loopback address (`127.0.0.0/8`).
 bool isMiniAppLoopbackIpv4Bytes(List<int> bytes) =>
@@ -224,11 +291,26 @@ bool isMiniAppLoopbackIpv4Bytes(List<int> bytes) =>
 bool isMiniAppUnspecifiedIpv4Bytes(List<int> bytes) =>
     bytes.length == 4 && bytes[0] == 0;
 
-/// Returns `true` if [bytes] is an IPv6 link-local (`fe80::/10`) address or
-/// embeds an IPv4 link-local/metadata address (IPv4-mapped, IPv4-compatible, or NAT64).
+/// Returns `true` if [bytes] is an IPv6 link-local (`fe80::/10`), deprecated
+/// site-local (`fec0::/10`), AWS IPv6 IMDS (`fd00:ec2::254`), fail-closed
+/// IPv4-transition/local-NAT64 prefix (`64:ff9b:1::/48`, `2002::/16`,
+/// `2001:0000::/32`), or embeds an IPv4 link-local/metadata address
+/// (IPv4-mapped, IPv4-compatible, IPv4-translated, or NAT64).
 bool isMiniAppLinkLocalIpv6Bytes(List<int> bytes) {
   if (bytes.length != 16) return true; // Fail closed on malformed length.
-  if (bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80) {
+  // Link-local (fe80::/10) and deprecated site-local (fec0::/10, RFC 3879).
+  if (bytes[0] == 0xFE &&
+      ((bytes[1] & 0xC0) == 0x80 || (bytes[1] & 0xC0) == 0xC0)) {
+    return true;
+  }
+  // AWS IPv6 IMDS (fd00:ec2::254).
+  if (_isAwsIpv6ImdsBytes(bytes)) {
+    return true;
+  }
+  // Fail closed on local-use NAT64 (/48), 6to4 (/16), and Teredo (/32).
+  if (_isNat64LocalPrefix(bytes) ||
+      _is6to4Prefix(bytes) ||
+      _isTeredoPrefix(bytes)) {
     return true;
   }
   final embeddedV4 = extractMiniAppEmbeddedIpv4FromIpv6(bytes);
@@ -296,9 +378,14 @@ bool isMiniAppLoopbackOrLinkLocalIpBytes(List<int> bytes) {
 }
 
 /// Returns `true` if [rawHost] identifies a cloud metadata endpoint
-/// (`metadata.google.internal`, `metadata.goog`), mDNS link-local host (`*.local`),
-/// link-local IP literal (`169.254.0.0/16`, `fe80::/10`, including legacy IPv4
-/// and IPv4-mapped/IPv4-compatible/NAT64 IPv6), or a malformed IPv6 literal (fail-closed).
+/// (`metadata.google.internal`, `metadata.goog`, `metadata.azure.internal`,
+/// `instance-data`, `instance-data.ec2.internal`, `metadata.tencentyun.com`),
+/// mDNS link-local host (`*.local`), link-local / metadata / deprecated
+/// site-local / fail-closed transition IP literal (`169.254.0.0/16`,
+/// `100.100.100.200`, `fe80::/10`, `fec0::/10`, `fd00:ec2::254`,
+/// `64:ff9b:1::/48`, `2002::/16`, `2001:0000::/32`, including legacy IPv4
+/// and IPv4-mapped/IPv4-compatible/IPv4-translated/NAT64 IPv6), or a malformed
+/// IPv6 literal (fail-closed).
 bool isMiniAppCloudMetadataOrLinkLocalHost(String rawHost) {
   if (isMiniAppMalformedIpv6Host(rawHost)) return true;
   final h = normalizeMiniAppHostLiteral(rawHost);
@@ -307,6 +394,14 @@ bool isMiniAppCloudMetadataOrLinkLocalHost(String rawHost) {
       h.endsWith('.metadata.google.internal') ||
       h == 'metadata.goog' ||
       h.endsWith('.metadata.goog') ||
+      h == 'metadata.azure.internal' ||
+      h.endsWith('.metadata.azure.internal') ||
+      h == 'instance-data' ||
+      h.endsWith('.instance-data') ||
+      h == 'instance-data.ec2.internal' ||
+      h.endsWith('.instance-data.ec2.internal') ||
+      h == 'metadata.tencentyun.com' ||
+      h.endsWith('.metadata.tencentyun.com') ||
       (h.endsWith('.local') && h.length > '.local'.length)) {
     return true;
   }

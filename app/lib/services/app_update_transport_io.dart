@@ -353,6 +353,33 @@ bool isRestrictedAppUpdateTargetIp(
 
 typedef AppUpdateHostLookup = Future<List<InternetAddress>> Function(String host);
 
+Future<T> _awaitDnsLookupWithTimeout<T>(Future<T> future, Duration timeout) {
+  final completer = Completer<T>();
+  // Use Zone.root so real OS DNS lookups initiated in background widget-test
+  // tasks do not register dangling FakeAsync timers, while production still
+  // enforces the exact wall-clock timeout.
+  final timer = Zone.root.createTimer(timeout, () {
+    if (!completer.isCompleted) {
+      completer.completeError(TimeoutException('DNS lookup timed out', timeout));
+    }
+  });
+  future.then(
+    (value) {
+      timer.cancel();
+      if (!completer.isCompleted) {
+        completer.complete(value);
+      }
+    },
+    onError: (Object error, StackTrace stackTrace) {
+      timer.cancel();
+      if (!completer.isCompleted) {
+        completer.completeError(error, stackTrace);
+      }
+    },
+  );
+  return completer.future;
+}
+
 Future<void> _assertSafeResolvedHost(
   Uri uri, {
   required bool allowLoopback,
@@ -386,7 +413,7 @@ Future<void> _assertSafeResolvedHost(
   final List<InternetAddress> addresses;
   try {
     final future = lookup(host);
-    addresses = timeout != null ? await future.timeout(timeout) : await future;
+    addresses = timeout != null ? await _awaitDnsLookupWithTimeout(future, timeout) : await future;
   } on TimeoutException {
     rethrow;
   } on SocketException {

@@ -3075,7 +3075,10 @@ class ScriptingEngine extends ChangeNotifier {
         return v < 0 ? -math.pow(-v, 1.0 / 3.0) : math.pow(v, 1.0 / 3.0);
       }),
       'pow': ScriptingHostFunction.sync(
-        (a) => math.pow(_toNum(a.firstOrNull), _toNum(a.length > 1 ? a[1] : 1)),
+        (a) => _jsPow(
+          _jsToNumber(a.firstOrNull),
+          _jsToNumber(a.length > 1 ? a[1] : null),
+        ),
       ),
       'min': ScriptingHostFunction.sync((a) {
         if (a.isEmpty) return double.infinity;
@@ -10999,9 +11002,11 @@ class ScriptingEngine extends ChangeNotifier {
           final len = list.length;
           var start = a.isNotEmpty ? _toSafeInt(a[0], min: -len, max: len) : 0;
           if (start < 0) start = (len + start).clamp(0, len);
-          final delCount = a.length > 1
-              ? _toSafeInt(a[1], min: 0, max: len - start)
-              : len - start;
+          final delCount = a.isEmpty
+              ? 0
+              : (a.length > 1
+                  ? _toSafeInt(a[1], min: 0, max: len - start)
+                  : len - start);
           final removed = list.sublist(start, start + delCount);
           list.removeRange(start, start + delCount);
           if (a.length > 2) list.insertAll(start, a.sublist(2));
@@ -11017,8 +11022,15 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'sort':
         return ScriptingHostFunction.sync((a) {
-          final cmp = _asCallable(a.firstOrNull);
+          final rawCmp = a.firstOrNull;
+          final cmp = _asCallable(rawCmp);
+          if (rawCmp != null && cmp == null) {
+            _throwJsTypeError('The comparison function must be either a function or undefined');
+          }
           list.sort((x, y) {
+            if (x == null && y == null) return 0;
+            if (x == null) return 1;
+            if (y == null) return -1;
             if (cmp != null) return _compareResultToSign(_toNum(cmp.callSync([x, y])));
             return _toJsString(x).compareTo(_toJsString(y));
           });
@@ -11109,9 +11121,16 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'toSorted':
         return ScriptingHostFunction.sync((a) {
+          final rawCmp = a.firstOrNull;
+          final cmp = _asCallable(rawCmp);
+          if (rawCmp != null && cmp == null) {
+            _throwJsTypeError('The comparison function must be either a function or undefined');
+          }
           final copy = List<Object?>.from(list);
-          final cmp = _asCallable(a.firstOrNull);
           copy.sort((x, y) {
+            if (x == null && y == null) return 0;
+            if (x == null) return 1;
+            if (y == null) return -1;
             if (cmp != null) return _compareResultToSign(_toNum(cmp.callSync([x, y])));
             return _toJsString(x).compareTo(_toJsString(y));
           });
@@ -11137,9 +11156,11 @@ class ScriptingEngine extends ChangeNotifier {
           final len = copy.length;
           var start = a.isNotEmpty ? _toSafeInt(a[0], min: -len, max: len) : 0;
           if (start < 0) start = (len + start).clamp(0, len);
-          final delCount = a.length > 1
-              ? _toSafeInt(a[1], min: 0, max: len - start)
-              : len - start;
+          final delCount = a.isEmpty
+              ? 0
+              : (a.length > 1
+                  ? _toSafeInt(a[1], min: 0, max: len - start)
+                  : len - start);
           copy.removeRange(start, start + delCount);
           if (a.length > 2) copy.insertAll(start, a.sublist(2));
           return copy;
@@ -11147,9 +11168,12 @@ class ScriptingEngine extends ChangeNotifier {
       case 'with':
         return ScriptingHostFunction.sync((a) {
           final copy = List<Object?>.from(list);
-          var idx = _toSafeInt(a.firstOrNull);
-          if (idx < 0) idx += copy.length;
-          if (idx >= 0 && idx < copy.length) copy[idx] = a.length > 1 ? a[1] : null;
+          final idx = _toSafeInt(a.firstOrNull);
+          final resolved = idx < 0 ? idx + copy.length : idx;
+          if (resolved < 0 || resolved >= copy.length) {
+            _throwJsRangeError('Invalid index : $idx');
+          }
+          copy[resolved] = a.length > 1 ? a[1] : null;
           return copy;
         });
       case 'toString':
@@ -11343,11 +11367,12 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'replace':
         return ScriptingHostFunction.sync((a) {
-          if (a.length < 2) return s;
+          if (a.isEmpty) return s;
           final target = a[0];
-          final repArg = a[1];
+          final repArg = a.length > 1 ? a[1] : null;
+          final repFn = _asCallable(repArg);
           String evalRep(Match m) {
-            if (repArg is ScriptingCallable) {
+            if (repFn != null) {
               final groups = <Object?>[
                 for (var i = 0; i <= m.groupCount; i++) m.group(i),
                 m.start,
@@ -11358,9 +11383,11 @@ class ScriptingEngine extends ChangeNotifier {
                   for (final name in m.groupNames) name: m.namedGroup(name),
                 });
               }
-              return _toJsString(repArg.callSync(groups));
+              final res = repFn.callSync(groups);
+              return res == null ? 'undefined' : _toJsString(res);
             }
-            return _expandReplacePattern(_toJsString(repArg), m, s);
+            final repStr = repArg == null ? 'undefined' : _toJsString(repArg);
+            return _expandReplacePattern(repStr, m, s);
           }
 
           if (target is _ScRegExp) {
@@ -11371,7 +11398,7 @@ class ScriptingEngine extends ChangeNotifier {
           if (target is RegExp) {
             return s.replaceFirstMapped(target, evalRep);
           }
-          return s.replaceFirstMapped(target.toString(), evalRep);
+          return s.replaceFirstMapped(_toJsString(target), evalRep);
         });
       case 'replaceAll':
         return ScriptingHostFunction.sync((a) {
@@ -11382,11 +11409,12 @@ class ScriptingEngine extends ChangeNotifier {
               'message': 'String.prototype.replaceAll called with a non-global RegExp argument',
             });
           }
-          if (a.length < 2) return s;
+          if (a.isEmpty) return s;
           final target = a[0];
-          final repArg = a[1];
+          final repArg = a.length > 1 ? a[1] : null;
+          final repFn = _asCallable(repArg);
           String evalRep(Match m) {
-            if (repArg is ScriptingCallable) {
+            if (repFn != null) {
               final groups = <Object?>[
                 for (var i = 0; i <= m.groupCount; i++) m.group(i),
                 m.start,
@@ -11397,14 +11425,16 @@ class ScriptingEngine extends ChangeNotifier {
                   for (final name in m.groupNames) name: m.namedGroup(name),
                 });
               }
-              return _toJsString(repArg.callSync(groups));
+              final res = repFn.callSync(groups);
+              return res == null ? 'undefined' : _toJsString(res);
             }
-            return _expandReplacePattern(_toJsString(repArg), m, s);
+            final repStr = repArg == null ? 'undefined' : _toJsString(repArg);
+            return _expandReplacePattern(repStr, m, s);
           }
 
           if (target is _ScRegExp) return s.replaceAllMapped(target.regex, evalRep);
           if (target is RegExp) return s.replaceAllMapped(target, evalRep);
-          return s.replaceAllMapped(target.toString(), evalRep);
+          return s.replaceAllMapped(_toJsString(target), evalRep);
         });
       case 'padStart':
         return ScriptingHostFunction.sync((a) => _jsPadString(s, a, start: true));
@@ -11781,7 +11811,7 @@ class ScriptingEngine extends ChangeNotifier {
         if (rv.isInfinite) return lv;
         return lv.remainder(rv);
       case '**':
-        return math.pow(_toNum(l), _toNum(r));
+        return _jsPow(_jsToNumber(l), _jsToNumber(r));
       case '===':
         return _strictEq(l, r);
       case '!==':
@@ -12162,6 +12192,50 @@ class ScriptingEngine extends ChangeNotifier {
     if (d.abs() >= 4503599627370496.0) return d;
     final f = d.floor();
     return (d - f) >= 0.5 ? f + 1 : f;
+  }
+
+  static num _jsPow(num base, num exp) {
+    if (exp.isNaN) return double.nan;
+    if (exp == 0) return 1;
+    if (base.isNaN) return double.nan;
+
+    final b = base.toDouble();
+    final e = exp.toDouble();
+    final isOddIntExp =
+        e.isFinite && e == e.truncateToDouble() && e.remainder(2).abs() == 1;
+
+    if (b.isInfinite) {
+      if (!b.isNegative) {
+        return e > 0 ? double.infinity : 0;
+      }
+      if (e > 0) {
+        return isOddIntExp ? double.negativeInfinity : double.infinity;
+      }
+      return isOddIntExp ? -0.0 : 0;
+    }
+
+    if (b == 0) {
+      if (!b.isNegative) {
+        return e > 0 ? 0 : double.infinity;
+      }
+      if (e > 0) {
+        return isOddIntExp ? -0.0 : 0;
+      }
+      return isOddIntExp ? double.negativeInfinity : double.infinity;
+    }
+
+    if (e.isInfinite) {
+      final absB = b.abs();
+      if (absB == 1) return double.nan;
+      if (e > 0) {
+        return absB > 1 ? double.infinity : 0;
+      }
+      return absB > 1 ? 0 : double.infinity;
+    }
+
+    if (b < 0 && e != e.truncateToDouble()) return double.nan;
+
+    return math.pow(b, e);
   }
 
   static bool _isJsFunction(Object? v) {

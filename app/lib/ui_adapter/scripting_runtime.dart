@@ -3064,14 +3064,15 @@ class ScriptingEngine extends ChangeNotifier {
       'LOG10E': math.log10e,
       'SQRT2': math.sqrt2,
       'SQRT1_2': math.sqrt1_2,
-      'abs': ScriptingHostFunction.sync((a) => _toNum(a.firstOrNull).abs()),
-      'floor': ScriptingHostFunction.sync((a) => _jsMathFloor(_toNum(a.firstOrNull))),
-      'ceil': ScriptingHostFunction.sync((a) => _jsMathCeil(_toNum(a.firstOrNull))),
-      'round': ScriptingHostFunction.sync((a) => _jsMathRound(_toNum(a.firstOrNull))),
-      'trunc': ScriptingHostFunction.sync((a) => _jsMathTrunc(_toNum(a.firstOrNull))),
-      'sqrt': ScriptingHostFunction.sync((a) => math.sqrt(_toNum(a.firstOrNull))),
+      'abs': ScriptingHostFunction.sync((a) => _jsToNumber(a.firstOrNull).abs()),
+      'floor': ScriptingHostFunction.sync((a) => _jsMathFloor(_jsToNumber(a.firstOrNull))),
+      'ceil': ScriptingHostFunction.sync((a) => _jsMathCeil(_jsToNumber(a.firstOrNull))),
+      'round': ScriptingHostFunction.sync((a) => _jsMathRound(_jsToNumber(a.firstOrNull))),
+      'trunc': ScriptingHostFunction.sync((a) => _jsMathTrunc(_jsToNumber(a.firstOrNull))),
+      'sqrt': ScriptingHostFunction.sync((a) => math.sqrt(_jsToNumber(a.firstOrNull))),
       'cbrt': ScriptingHostFunction.sync((a) {
-        final v = _toNum(a.firstOrNull).toDouble();
+        final v = _jsToNumber(a.firstOrNull).toDouble();
+        if (v.isNaN || v == 0 || v.isInfinite) return v;
         return v < 0 ? -math.pow(-v, 1.0 / 3.0) : math.pow(v, 1.0 / 3.0);
       }),
       'pow': ScriptingHostFunction.sync(
@@ -3084,7 +3085,7 @@ class ScriptingEngine extends ChangeNotifier {
         if (a.isEmpty) return double.infinity;
         num best = double.infinity;
         for (final raw in a) {
-          final v = _toNum(raw);
+          final v = _jsToNumber(raw);
           if (v.isNaN) return double.nan;
           if (v < best || (v == 0 && best == 0 && v.isNegative)) {
             best = v;
@@ -3096,7 +3097,7 @@ class ScriptingEngine extends ChangeNotifier {
         if (a.isEmpty) return double.negativeInfinity;
         num best = double.negativeInfinity;
         for (final raw in a) {
-          final v = _toNum(raw);
+          final v = _jsToNumber(raw);
           if (v.isNaN) return double.nan;
           if (v > best || (v == 0 && best == 0 && !v.isNegative && best.isNegative)) {
             best = v;
@@ -3104,55 +3105,59 @@ class ScriptingEngine extends ChangeNotifier {
         }
         return best;
       }),
-      'sin': ScriptingHostFunction.sync((a) => math.sin(_toNum(a.firstOrNull))),
-      'cos': ScriptingHostFunction.sync((a) => math.cos(_toNum(a.firstOrNull))),
-      'tan': ScriptingHostFunction.sync((a) => math.tan(_toNum(a.firstOrNull))),
-      'asin': ScriptingHostFunction.sync((a) => math.asin(_toNum(a.firstOrNull))),
-      'acos': ScriptingHostFunction.sync((a) => math.acos(_toNum(a.firstOrNull))),
-      'atan': ScriptingHostFunction.sync((a) => math.atan(_toNum(a.firstOrNull))),
+      'sin': ScriptingHostFunction.sync((a) => math.sin(_jsToNumber(a.firstOrNull))),
+      'cos': ScriptingHostFunction.sync((a) => math.cos(_jsToNumber(a.firstOrNull))),
+      'tan': ScriptingHostFunction.sync((a) => math.tan(_jsToNumber(a.firstOrNull))),
+      'asin': ScriptingHostFunction.sync((a) => math.asin(_jsToNumber(a.firstOrNull))),
+      'acos': ScriptingHostFunction.sync((a) => math.acos(_jsToNumber(a.firstOrNull))),
+      'atan': ScriptingHostFunction.sync((a) => math.atan(_jsToNumber(a.firstOrNull))),
       'atan2': ScriptingHostFunction.sync(
-        (a) => math.atan2(_toNum(a.firstOrNull), _toNum(a.length > 1 ? a[1] : 0)),
+        (a) => math.atan2(_jsToNumber(a.firstOrNull), _jsToNumber(a.length > 1 ? a[1] : null)),
       ),
       'sinh': ScriptingHostFunction.sync((a) {
-        final x = _toNum(a.firstOrNull).toDouble();
+        final x = _jsToNumber(a.firstOrNull).toDouble();
+        if (x.isNaN || x == 0) return x;
         return (math.exp(x) - math.exp(-x)) / 2.0;
       }),
       'cosh': ScriptingHostFunction.sync((a) {
-        final x = _toNum(a.firstOrNull).toDouble();
+        final x = _jsToNumber(a.firstOrNull).toDouble();
         return (math.exp(x) + math.exp(-x)) / 2.0;
       }),
       'tanh': ScriptingHostFunction.sync((a) {
-        final x = _toNum(a.firstOrNull).toDouble();
+        final x = _jsToNumber(a.firstOrNull).toDouble();
+        if (x.isNaN || x == 0) return x;
+        if (x >= 20.0) return 1.0;
+        if (x <= -20.0) return -1.0;
         final ep = math.exp(x);
         final em = math.exp(-x);
         return (ep - em) / (ep + em);
       }),
       'asinh': ScriptingHostFunction.sync((a) {
-        final x = _toNum(a.firstOrNull).toDouble();
+        final x = _jsToNumber(a.firstOrNull).toDouble();
         return math.log(x + math.sqrt(x * x + 1.0));
       }),
       'acosh': ScriptingHostFunction.sync((a) {
-        final x = _toNum(a.firstOrNull).toDouble();
+        final x = _jsToNumber(a.firstOrNull).toDouble();
         return math.log(x + math.sqrt(x * x - 1.0));
       }),
       'atanh': ScriptingHostFunction.sync((a) {
-        final x = _toNum(a.firstOrNull).toDouble();
+        final x = _jsToNumber(a.firstOrNull).toDouble();
         return 0.5 * math.log((1.0 + x) / (1.0 - x));
       }),
-      'exp': ScriptingHostFunction.sync((a) => math.exp(_toNum(a.firstOrNull))),
-      'expm1': ScriptingHostFunction.sync((a) => math.exp(_toNum(a.firstOrNull).toDouble()) - 1.0),
-      'log': ScriptingHostFunction.sync((a) => math.log(_toNum(a.firstOrNull))),
-      'log1p': ScriptingHostFunction.sync((a) => math.log(1.0 + _toNum(a.firstOrNull).toDouble())),
-      'log10': ScriptingHostFunction.sync((a) => math.log(_toNum(a.firstOrNull)) / math.ln10),
-      'log2': ScriptingHostFunction.sync((a) => math.log(_toNum(a.firstOrNull)) / math.ln2),
+      'exp': ScriptingHostFunction.sync((a) => math.exp(_jsToNumber(a.firstOrNull))),
+      'expm1': ScriptingHostFunction.sync((a) => math.exp(_jsToNumber(a.firstOrNull).toDouble()) - 1.0),
+      'log': ScriptingHostFunction.sync((a) => math.log(_jsToNumber(a.firstOrNull))),
+      'log1p': ScriptingHostFunction.sync((a) => math.log(1.0 + _jsToNumber(a.firstOrNull).toDouble())),
+      'log10': ScriptingHostFunction.sync((a) => math.log(_jsToNumber(a.firstOrNull)) / math.ln10),
+      'log2': ScriptingHostFunction.sync((a) => math.log(_jsToNumber(a.firstOrNull)) / math.ln2),
       'imul': ScriptingHostFunction.sync((a) {
-        final x = _toInt32(_toNum(a.firstOrNull));
-        final y = _toInt32(_toNum(a.length > 1 ? a[1] : 0));
+        final x = _toInt32(_jsToNumber(a.firstOrNull));
+        final y = _toInt32(_jsToNumber(a.length > 1 ? a[1] : null));
         final prod = ((x & 0xFFFF) * y + ((((x >>> 16) & 0xFFFF) * y) << 16)) & 0xFFFFFFFF;
         return prod >= 0x80000000 ? prod - 0x100000000 : prod;
       }),
       'clz32': ScriptingHostFunction.sync((a) {
-        var v = _toInt32(_toNum(a.firstOrNull)) & 0xFFFFFFFF;
+        var v = _toInt32(_jsToNumber(a.firstOrNull)) & 0xFFFFFFFF;
         if (v == 0) return 32;
         var count = 0;
         for (var bit = 31; bit >= 0; bit--) {
@@ -3162,19 +3167,33 @@ class ScriptingEngine extends ChangeNotifier {
         return count;
       }),
       'fround': ScriptingHostFunction.sync((a) {
-        final bd = ByteData(4)..setFloat32(0, _toNum(a.firstOrNull).toDouble(), Endian.host);
+        final bd = ByteData(4)..setFloat32(0, _jsToNumber(a.firstOrNull).toDouble(), Endian.host);
         return bd.getFloat32(0, Endian.host);
       }),
       'hypot': ScriptingHostFunction.sync((a) {
-        double sum = 0;
-        for (final v in a) {
-          final n = _toNum(v).toDouble();
-          sum += n * n;
+        if (a.isEmpty) return 0.0;
+        final coerced = <double>[
+          for (final v in a) _jsToNumber(v).toDouble(),
+        ];
+        for (final n in coerced) {
+          if (n.isInfinite) return double.infinity;
         }
-        return math.sqrt(sum);
+        var maxAbs = 0.0;
+        for (final n in coerced) {
+          if (n.isNaN) return double.nan;
+          final absN = n.abs();
+          if (absN > maxAbs) maxAbs = absN;
+        }
+        if (maxAbs == 0.0) return 0.0;
+        var sum = 0.0;
+        for (final n in coerced) {
+          final scaled = n / maxAbs;
+          sum += scaled * scaled;
+        }
+        return maxAbs * math.sqrt(sum);
       }),
       'random': ScriptingHostFunction.sync((_) => math.Random().nextDouble()),
-      'sign': ScriptingHostFunction.sync((a) => _toNum(a.firstOrNull).sign),
+      'sign': ScriptingHostFunction.sync((a) => _jsToNumber(a.firstOrNull).sign),
     });
 
     env.define('Object', <String, Object?>{
@@ -3194,23 +3213,40 @@ class ScriptingEngine extends ChangeNotifier {
         final target = a.first!;
         for (var i = 1; i < a.length; i++) {
           final src = a[i];
-          if (src is Map || src is _ScProxy) {
+          if (src is Map || src is _ScProxy || src is List) {
             for (final k in _enumerableKeysOf(src)) {
               _setProperty(target, k, _getProperty(src!, k));
+            }
+          } else if (src is String) {
+            for (var idx = 0; idx < src.length; idx++) {
+              _setProperty(target, idx.toString(), src[idx]);
             }
           }
         }
         return target;
       }),
       'fromEntries': ScriptingHostFunction.sync((a) {
+        final src = a.firstOrNull;
+        final iterable = _extractIterable(src) ?? (src is String ? src.split('') : null);
+        if (iterable == null) {
+          _throwJsTypeError('Object.fromEntries requires an iterable argument');
+        }
         final out = <String, Object?>{};
-        final iterable = _extractIterable(a.firstOrNull);
-        if (iterable != null) {
-          for (final pair in iterable) {
-            if (pair is List && pair.length >= 2) {
-              out[pair[0].toString()] = pair[1];
-            }
+        for (final entry in iterable) {
+          if (entry == null || entry is num || entry is bool || entry is String) {
+            _throwJsTypeError('Iterator value is not an entry object');
           }
+          final Object? rawKey;
+          final Object? rawVal;
+          if (entry is List) {
+            rawKey = entry.isNotEmpty ? entry[0] : null;
+            rawVal = entry.length > 1 ? entry[1] : null;
+          } else {
+            rawKey = _getProperty(entry, '0');
+            rawVal = _getProperty(entry, '1');
+          }
+          final key = rawKey == null ? 'undefined' : _toJsString(rawKey);
+          out[key] = rawVal;
         }
         return out;
       }),
@@ -3487,35 +3523,49 @@ class ScriptingEngine extends ChangeNotifier {
           'errors': errors,
         };
 
+    ScriptingPromise makeTypeErrorPromise(String message) => ScriptingPromise(
+          Future<Object?>.error(
+            _JsThrown(<String, Object?>{
+              '__gb_error__': true,
+              'name': 'TypeError',
+              'message': message,
+            }),
+          ),
+        );
+
+    List<Object?>? extractPromiseIterable(Object? raw) {
+      if (raw is String) return raw.split('');
+      return _extractIterable(raw);
+    }
+
     env.define('Promise', <String, Object?>{
       '__ctor__': ScriptingHostFunction.sync((args) {
+        final executor = _asCallable(args.firstOrNull);
+        if (executor == null) {
+          _throwJsTypeError('Promise resolver is not a function');
+        }
         final completer = Completer<Object?>();
-        final executor = args.firstOrNull;
-        if (executor is ScriptingCallable) {
-          final resolveFn = ScriptingHostFunction.sync((rArgs) {
-            if (!completer.isCompleted) {
-              final val = rArgs.firstOrNull;
-              if (val is ScriptingPromise) {
-                completer.complete(val.future);
-              } else {
-                completer.complete(val);
-              }
+        final resolveFn = ScriptingHostFunction.sync((rArgs) {
+          if (!completer.isCompleted) {
+            final val = rArgs.firstOrNull;
+            if (val is ScriptingPromise) {
+              completer.complete(val.future);
+            } else {
+              completer.complete(val);
             }
-            return null;
-          });
-          final rejectFn = ScriptingHostFunction.sync((rArgs) {
-            if (!completer.isCompleted) {
-              completer.completeError(_JsThrown(rArgs.firstOrNull ?? 'Rejected'));
-            }
-            return null;
-          });
-          try {
-            executor.callSync([resolveFn, rejectFn]);
-          } catch (err) {
-            if (!completer.isCompleted) completer.completeError(err);
           }
-        } else {
-          completer.complete(null);
+          return null;
+        });
+        final rejectFn = ScriptingHostFunction.sync((rArgs) {
+          if (!completer.isCompleted) {
+            completer.completeError(_JsThrown(rArgs.isEmpty ? null : rArgs.first));
+          }
+          return null;
+        });
+        try {
+          executor.callSync([resolveFn, rejectFn]);
+        } catch (err) {
+          if (!completer.isCompleted) completer.completeError(err);
         }
         return ScriptingPromise(completer.future);
       }),
@@ -3529,6 +3579,22 @@ class ScriptingEngine extends ChangeNotifier {
       'reject': ScriptingHostFunction.sync(
         (a) => ScriptingPromise(Future<Object?>.error(_JsThrown(a.isEmpty ? null : a.first))),
       ),
+      'try': ScriptingHostFunction.sync((a) {
+        final cb = _asCallable(a.firstOrNull);
+        if (cb == null) {
+          return makeTypeErrorPromise('Promise.try callback is not a function');
+        }
+        final callArgs = a.length > 1 ? a.sublist(1) : const <Object?>[];
+        try {
+          final result = cb.callSync(callArgs);
+          if (result is ScriptingPromise) return ScriptingPromise(result.future);
+          if (result is Future<Object?>) return ScriptingPromise(result);
+          if (result is Future) return ScriptingPromise(result.then<Object?>((v) => v));
+          return ScriptingPromise(Future<Object?>.value(result));
+        } catch (err) {
+          return ScriptingPromise(Future<Object?>.error(err));
+        }
+      }),
       'withResolvers': ScriptingHostFunction.sync((_) {
         final completer = Completer<Object?>();
         final resolveFn = ScriptingHostFunction.sync((rArgs) {
@@ -3544,7 +3610,7 @@ class ScriptingEngine extends ChangeNotifier {
         });
         final rejectFn = ScriptingHostFunction.sync((rArgs) {
           if (!completer.isCompleted) {
-            completer.completeError(_JsThrown(rArgs.firstOrNull ?? 'Rejected'));
+            completer.completeError(_JsThrown(rArgs.isEmpty ? null : rArgs.first));
           }
           return null;
         });
@@ -3555,7 +3621,15 @@ class ScriptingEngine extends ChangeNotifier {
         };
       }),
       'all': ScriptingHostFunction.sync((a) {
-        final list = _extractIterable(a.firstOrNull) ?? const <Object?>[];
+        final List<Object?>? list;
+        try {
+          list = extractPromiseIterable(a.firstOrNull);
+        } catch (err) {
+          return ScriptingPromise(Future<Object?>.error(err));
+        }
+        if (list == null) {
+          return makeTypeErrorPromise('Promise.all requires an iterable argument');
+        }
         if (list.isEmpty) {
           return ScriptingPromise(Future<Object?>.value(<Object?>[]));
         }
@@ -3582,7 +3656,15 @@ class ScriptingEngine extends ChangeNotifier {
         return ScriptingPromise(completer.future);
       }),
       'allSettled': ScriptingHostFunction.sync((a) {
-        final list = _extractIterable(a.firstOrNull) ?? const <Object?>[];
+        final List<Object?>? list;
+        try {
+          list = extractPromiseIterable(a.firstOrNull);
+        } catch (err) {
+          return ScriptingPromise(Future<Object?>.error(err));
+        }
+        if (list == null) {
+          return makeTypeErrorPromise('Promise.allSettled requires an iterable argument');
+        }
         if (list.isEmpty) {
           return ScriptingPromise(Future<Object?>.value(<Object?>[]));
         }
@@ -3612,7 +3694,15 @@ class ScriptingEngine extends ChangeNotifier {
         return ScriptingPromise(completer.future);
       }),
       'race': ScriptingHostFunction.sync((a) {
-        final list = _extractIterable(a.firstOrNull) ?? const <Object?>[];
+        final List<Object?>? list;
+        try {
+          list = extractPromiseIterable(a.firstOrNull);
+        } catch (err) {
+          return ScriptingPromise(Future<Object?>.error(err));
+        }
+        if (list == null) {
+          return makeTypeErrorPromise('Promise.race requires an iterable argument');
+        }
         if (list.isEmpty) {
           return ScriptingPromise(Completer<Object?>().future);
         }
@@ -3630,7 +3720,15 @@ class ScriptingEngine extends ChangeNotifier {
         return ScriptingPromise(completer.future);
       }),
       'any': ScriptingHostFunction.sync((a) {
-        final list = _extractIterable(a.firstOrNull) ?? const <Object?>[];
+        final List<Object?>? list;
+        try {
+          list = extractPromiseIterable(a.firstOrNull);
+        } catch (err) {
+          return ScriptingPromise(Future<Object?>.error(err));
+        }
+        if (list == null) {
+          return makeTypeErrorPromise('Promise.any requires an iterable argument');
+        }
         if (list.isEmpty) {
           return ScriptingPromise(
             Future<Object?>.error(_JsThrown(makeAggregateError(<Object?>[]))),

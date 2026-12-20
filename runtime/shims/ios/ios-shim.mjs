@@ -27,8 +27,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { pathToFileURL } from 'node:url';
-import { spawnIshCommand } from './ios-ish-rpc.mjs';
 import { guestPathToHost } from './ios-path-map.mjs';
+
+let lazySpawnIshCommandPromise = null;
+async function loadSpawnIshCommand() {
+  if (!lazySpawnIshCommandPromise) {
+    lazySpawnIshCommandPromise = import('./ios-ish-rpc.mjs').then((m) => m.spawnIshCommand);
+  }
+  return lazySpawnIshCommandPromise;
+}
 
 const { registerHooks, syncBuiltinESMExports } = nodeModule;
 
@@ -1480,6 +1487,12 @@ export function createIshChildProcess(argv, options = {}) {
       return;
     }
     try {
+      const spawnIshCommand = await loadSpawnIshCommand();
+      if (settled || child.killed) {
+        releaseSlot();
+        settle(null, child._killSignal || killSignal);
+        return;
+      }
       remote = spawnIshCommand({
         argv,
         cwd: options.cwd ? String(options.cwd) : process.cwd(),

@@ -16,7 +16,16 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import v8 from 'node:v8';
 import { Worker } from 'node:worker_threads';
-import { installDshIntoSlot } from './ios-dsh-slot-installer.mjs';
+
+const supervisorBootStartMs = Date.now();
+let lazyInstallDshIntoSlotPromise = null;
+async function defaultInstallDshIntoSlot(opts) {
+  if (!lazyInstallDshIntoSlotPromise) {
+    lazyInstallDshIntoSlotPromise = import('./ios-dsh-slot-installer.mjs').then((m) => m.installDshIntoSlot);
+  }
+  const fn = await lazyInstallDshIntoSlotPromise;
+  return fn(opts);
+}
 
 const shimsDir = path.dirname(fileURLToPath(import.meta.url));
 const supervisorPort = Number(process.env.GRASSBAG_IOS_SUPERVISOR_PORT || 0);
@@ -351,7 +360,7 @@ export async function startEngineWorker(cfg, { WorkerCtor = Worker, killTimeoutM
   const shimUrl = pathToFileURL(path.join(shimsDir, 'ios-shim.mjs')).href;
   const workerEntry = path.join(shimsDir, 'ios-engine-worker.mjs');
   const compileCacheDir = path.join(cfg.homeDir, '.cache', 'v8-compile-cache');
-  fs.mkdirSync(compileCacheDir, { recursive: true });
+  await fs.promises.mkdir(compileCacheDir, { recursive: true });
 
   const hasThermalLevel =
     cfg &&
@@ -757,7 +766,7 @@ function requestWorkerGc(worker, reason, timeoutMs = 1_500) {
 export function createSupervisorServer(
   expectedToken = supervisorToken,
   {
-    installDsh = installDshIntoSlot,
+    installDsh = defaultInstallDshIntoSlot,
     onEvent = notifySwiftEvent,
     getActiveWorker = () => activeWorker,
     gcTimeoutMs = 1_500,
@@ -1003,9 +1012,12 @@ if (isExecutedDirectly()) {
 
   const server = createSupervisorServer();
   server.listen(supervisorPort, '127.0.0.1', () => {
+    const listenMs = Math.max(0, Date.now() - supervisorBootStartMs);
+    emitLogLine(`[boot-timing] stage=ios_supervisor_listen ms=${listenMs}`);
     notifySwiftEvent('supervisor_ready', {
       supervisorPort,
       nodeVersion: process.version,
+      bootMs: listenMs,
     });
   });
 

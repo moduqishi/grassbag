@@ -303,14 +303,39 @@ class MiniAppsCenterPage extends ConsumerStatefulWidget {
 
 class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
   final GbMiniAppRegistry _registry = GbMiniAppRegistry.instance;
+  final TextEditingController _searchCtrl = TextEditingController();
+  String _searchQuery = '';
   int _runtimeFilter = 0; // 0 = 全部, 1 = Scripting TSX, 2 = 声明式 JSON
 
   @override
   void initState() {
     super.initState();
+    _searchCtrl.addListener(_onSearchChanged);
     unawaited(_registry.ensureLoaded());
     unawaited(GbMiniAppSkillRegistry.instance.ensureLoaded());
     unawaited(GbMiniAppPermissionManager.instance.ensureLoaded());
+  }
+
+  void _onSearchChanged() {
+    final next = _searchCtrl.text;
+    if (next != _searchQuery && mounted) {
+      setState(() => _searchQuery = next);
+    }
+  }
+
+  void _clearSearch() {
+    if (_searchCtrl.text.isEmpty && _searchQuery.isEmpty) return;
+    _searchCtrl.clear();
+    if (mounted) {
+      setState(() => _searchQuery = '');
+    }
+  }
+
+  @override
+  void dispose() {
+    _searchCtrl.removeListener(_onSearchChanged);
+    _searchCtrl.dispose();
+    super.dispose();
   }
 
   void _launchApp(GbMiniAppPackage pkg, {bool replaceCurrent = false}) {
@@ -328,6 +353,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
       unawaited(_openEditor(pkg, replaceCurrent: replaceCurrent));
       return;
     }
+    unawaited(_registry.recordOpened(pkg.id));
     final route = GrassBagMiniAppRoute<void>(
       builder: (_) => GbMiniAppHostRunner(
         package: pkg,
@@ -1102,6 +1128,33 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                 _launchApp(pkg);
               },
             ),
+            GrassBagListTile(
+              key: ValueKey('miniapp-toggle-pin-${pkg.id}'),
+              leading: GrassBagSquircleIcon(
+                icon: _registry.isPinned(pkg.id)
+                    ? CupertinoIcons.pin_slash_fill
+                    : CupertinoIcons.pin_fill,
+                color: _registry.isPinned(pkg.id) ? t.warn : t.primary,
+                size: 32,
+                iconSize: 15,
+              ),
+              title: Text(_registry.isPinned(pkg.id) ? '取消置顶' : '置顶到常用'),
+              subtitle: Text(
+                _registry.isPinned(pkg.id)
+                    ? '从小程序中心顶部「常用 / 最近」快启栏移出'
+                    : '固定到小程序中心顶部快启栏，与桌面快捷方式相互独立',
+              ),
+              onTap: () async {
+                Navigator.of(sheetCtx).pop();
+                final nowPinned = await _registry.togglePin(pkg.id);
+                if (mounted) {
+                  appCtrl.showToast(
+                    nowPinned ? '已置顶「${pkg.name}」到常用' : '已取消置顶「${pkg.name}」',
+                    tone: ToastTone.ok,
+                  );
+                }
+              },
+            ),
             if (GrassBagNativeBridge.instance.isAndroidNative &&
                 !ref.read(appProvider).isTemporaryChat && MiniAppHome.eligible(pkg))
               GrassBagListTile(
@@ -1338,11 +1391,18 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
   }
 
   List<GbMiniAppPackage> _applyFilter(List<GbMiniAppPackage> list) {
-    return switch (_runtimeFilter) {
-      1 => list.where((a) => a.isScripting).toList(growable: false),
-      2 => list.where((a) => !a.isScripting).toList(growable: false),
+    final runtimeFiltered = switch (_runtimeFilter) {
+      1 => list.where((a) => a.isScripting),
+      2 => list.where((a) => !a.isScripting),
       _ => list,
     };
+    final query = _searchQuery.trim();
+    if (query.isEmpty) {
+      return runtimeFiltered.toList(growable: false);
+    }
+    return runtimeFiltered
+        .where((a) => GbMiniAppRegistry.matchesSearchQuery(a, query))
+        .toList(growable: false);
   }
 
   Widget _studioActions(BuildContext context, GrassBagGlassTier tier) {
@@ -1395,16 +1455,22 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
     return ListenableBuilder(
       listenable: _registry,
       builder: (ctx, _) {
-        final customApps = _applyFilter(_registry.customApps);
+        final hasSearchQuery = _searchQuery.trim().isNotEmpty;
+        final customApps = _registry.sortByPinAndRecent(_applyFilter(_registry.customApps));
         final builtInApps = widget.showBuiltInExamples
             ? _applyFilter(_registry.builtInApps)
             : const <GbMiniAppPackage>[];
         final flagshipApps = builtInApps
             .where((a) => isFlagshipMiniAppId(a.id))
             .toList(growable: false);
-        final otherBuiltInApps = builtInApps
-            .where((a) => !isFlagshipMiniAppId(a.id))
-            .toList(growable: false);
+        final otherBuiltInApps = _registry.sortByPinAndRecent(
+          builtInApps.where((a) => !isFlagshipMiniAppId(a.id)),
+        );
+        final quickLaunchCandidates = <GbMiniAppPackage>[
+          ..._registry.customApps,
+          if (widget.showBuiltInExamples) ..._registry.builtInApps,
+        ];
+        final quickLaunchApps = _registry.quickLaunchApps(quickLaunchCandidates);
         final totalCount = _registry.customApps.length +
             (widget.showBuiltInExamples ? _registry.builtInApps.length : 0);
         final isEmptyCatalog = customApps.isEmpty && builtInApps.isEmpty;
@@ -1428,6 +1494,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                               ? _MiniAppCard(
                                   package: apps[i + c],
                                   color: _accentColorFor(apps[i + c].accent, t),
+                                  isPinned: _registry.isPinned(apps[i + c].id),
                                   onLaunch: () => _launchApp(apps[i + c]),
                                   onMore: () => _showAppMenu(apps[i + c]),
                                 )
@@ -1461,6 +1528,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                     package: apps[i],
                     color: _accentColorFor(apps[i].accent, t),
                     compactFlagship: true,
+                    isPinned: _registry.isPinned(apps[i].id),
                     onLaunch: () => _launchApp(apps[i]),
                     onMore: () => _showAppMenu(apps[i]),
                   ),
@@ -1492,78 +1560,96 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              GrassBagNeutralGlassCard(
-                                borderRadius: 22,
-                                padding: const EdgeInsets.fromLTRB(14, 14, 14, 2),
-                                borderColor:
-                                    glass.useAccessibleSolid ? t.sepStrong : null,
-                                borderWidth:
-                                    glass.useAccessibleSolid ? 1.0 : null,
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                                  children: [
-                                    _studioActions(context, tier),
-                                    const SizedBox(height: 10),
-                                    Divider(
-                                      height: 1,
-                                      thickness: glass.highContrast ? 1.0 : 0.5,
-                                      color: _neutralDividerColor(
-                                        t,
-                                        useAccessibleSolid:
-                                            glass.useAccessibleSolid,
-                                        lightAlpha: 0.07,
-                                        darkAlpha: 0.08,
-                                      ),
-                                    ),
-                                    TextButton(
-                                      key: const ValueKey('studio-developer-tools'),
-                                      onPressed: _showDeveloperTools,
-                                      style: TextButton.styleFrom(
-                                        foregroundColor: t.text2,
-                                        minimumSize: const Size(48, 48),
-                                        padding: const EdgeInsets.symmetric(horizontal: 4),
-                                      ),
-                                      child: Row(
-                                        children: [
-                                          Icon(
-                                            CupertinoIcons.chevron_left_slash_chevron_right,
-                                            size: 16,
-                                            color: t.text2,
-                                          ),
-                                          const SizedBox(width: 9),
-                                          Text(
-                                            '开发工具',
-                                            style: TextStyle(
-                                              fontSize: 14,
-                                              fontWeight: FontWeight.w500,
-                                              letterSpacing: -0.15,
-                                              color: t.text,
-                                            ),
-                                          ),
-                                          if (MediaQuery.textScalerOf(ctx).scale(14) < 17)
-                                            Expanded(
-                                              child: Text(
-                                                'TSX、JSON 和技能',
-                                                maxLines: 1,
-                                                textAlign: TextAlign.end,
-                                                overflow: TextOverflow.ellipsis,
-                                                style: TextStyle(
-                                                  color: t.text3,
-                                                  fontWeight: FontWeight.w400,
-                                                  fontSize: 12.5,
-                                                ),
-                                              ),
-                                            )
-                                          else
-                                            const Spacer(),
-                                          const SizedBox(width: 6),
-                                          Icon(CupertinoIcons.chevron_right, size: 13, color: t.text3),
-                                        ],
-                                      ),
-                                    ),
-                                  ],
-                                ),
+                              _MiniAppsSearchBar(
+                                controller: _searchCtrl,
+                                hasQuery: _searchQuery.isNotEmpty,
+                                onClear: _clearSearch,
                               ),
+                              if (!hasSearchQuery && quickLaunchApps.isNotEmpty) ...[
+                                const SizedBox(height: 12),
+                                _MiniAppsQuickLaunchBar(
+                                  apps: quickLaunchApps,
+                                  isPinned: _registry.isPinned,
+                                  accentFor: (accent) => _accentColorFor(accent, t),
+                                  onLaunch: _launchApp,
+                                  onMore: _showAppMenu,
+                                ),
+                              ],
+                              if (!hasSearchQuery) ...[
+                                const SizedBox(height: 12),
+                                GrassBagNeutralGlassCard(
+                                  borderRadius: 22,
+                                  padding: const EdgeInsets.fromLTRB(14, 14, 14, 2),
+                                  borderColor:
+                                      glass.useAccessibleSolid ? t.sepStrong : null,
+                                  borderWidth:
+                                      glass.useAccessibleSolid ? 1.0 : null,
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                                    children: [
+                                      _studioActions(context, tier),
+                                      const SizedBox(height: 10),
+                                      Divider(
+                                        height: 1,
+                                        thickness: glass.highContrast ? 1.0 : 0.5,
+                                        color: _neutralDividerColor(
+                                          t,
+                                          useAccessibleSolid:
+                                              glass.useAccessibleSolid,
+                                          lightAlpha: 0.07,
+                                          darkAlpha: 0.08,
+                                        ),
+                                      ),
+                                      TextButton(
+                                        key: const ValueKey('studio-developer-tools'),
+                                        onPressed: _showDeveloperTools,
+                                        style: TextButton.styleFrom(
+                                          foregroundColor: t.text2,
+                                          minimumSize: const Size(48, 48),
+                                          padding: const EdgeInsets.symmetric(horizontal: 4),
+                                        ),
+                                        child: Row(
+                                          children: [
+                                            Icon(
+                                              CupertinoIcons.chevron_left_slash_chevron_right,
+                                              size: 16,
+                                              color: t.text2,
+                                            ),
+                                            const SizedBox(width: 9),
+                                            Text(
+                                              '开发工具',
+                                              style: TextStyle(
+                                                fontSize: 14,
+                                                fontWeight: FontWeight.w500,
+                                                letterSpacing: -0.15,
+                                                color: t.text,
+                                              ),
+                                            ),
+                                            if (MediaQuery.textScalerOf(ctx).scale(14) < 17)
+                                              Expanded(
+                                                child: Text(
+                                                  'TSX、JSON 和技能',
+                                                  maxLines: 1,
+                                                  textAlign: TextAlign.end,
+                                                  overflow: TextOverflow.ellipsis,
+                                                  style: TextStyle(
+                                                    color: t.text3,
+                                                    fontWeight: FontWeight.w400,
+                                                    fontSize: 12.5,
+                                                  ),
+                                                ),
+                                              )
+                                            else
+                                              const Spacer(),
+                                            const SizedBox(width: 6),
+                                            Icon(CupertinoIcons.chevron_right, size: 13, color: t.text3),
+                                          ],
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
 
                               const SizedBox(height: 14),
                               GrassBagSegmentedControl(
@@ -1573,7 +1659,20 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                                 onSelected: (i) => setState(() => _runtimeFilter = i),
                               ),
 
-                              if (isEmptyCatalog) ...[
+                              if (isEmptyCatalog && hasSearchQuery) ...[
+                                const SizedBox(height: 28),
+                                GrassBagFramelessEmptyState(
+                                  key: const ValueKey('miniapps-search-empty-state'),
+                                  icon: CupertinoIcons.search,
+                                  title: '未找到匹配的小程序',
+                                  subtitle:
+                                      '没有找到与「${_searchQuery.trim()}」匹配的名称、简介、ID、作者或标签',
+                                  actionLabel: '清空搜索',
+                                  actionIcon: CupertinoIcons.xmark_circle,
+                                  onAction: _clearSearch,
+                                  tier: tier,
+                                ),
+                              ] else if (isEmptyCatalog) ...[
                                 const SizedBox(height: 28),
                                 Stack(
                                   alignment: Alignment.topCenter,
@@ -1804,6 +1903,254 @@ Color _tintedPillFill(
   return accent.withValues(alpha: alpha);
 }
 
+class _MiniAppsSearchBar extends StatelessWidget {
+  const _MiniAppsSearchBar({
+    required this.controller,
+    required this.hasQuery,
+    required this.onClear,
+  });
+
+  final TextEditingController controller;
+  final bool hasQuery;
+  final VoidCallback onClear;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final glass = _resolveMiniAppsGlassState(context);
+    return GrassBagNeutralGlassCard(
+      key: const ValueKey('miniapps-search-bar'),
+      borderRadius: 16,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+      borderColor: glass.useAccessibleSolid ? t.sepStrong : null,
+      borderWidth: glass.useAccessibleSolid ? 1.0 : null,
+      child: Row(
+        children: [
+          Icon(
+            CupertinoIcons.search,
+            size: 16,
+            color: t.text3,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: TextField(
+              key: const ValueKey('miniapps-search-field'),
+              controller: controller,
+              textInputAction: TextInputAction.search,
+              style: TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.w400,
+                letterSpacing: -0.1,
+                color: t.text,
+              ),
+              cursorColor: t.primary,
+              decoration: InputDecoration(
+                isDense: true,
+                border: InputBorder.none,
+                enabledBorder: InputBorder.none,
+                focusedBorder: InputBorder.none,
+                contentPadding: const EdgeInsets.symmetric(vertical: 10),
+                hintText: '搜索小程序名称、简介、ID、作者或标签',
+                hintStyle: TextStyle(
+                  fontSize: 13.5,
+                  color: t.text3,
+                ),
+              ),
+            ),
+          ),
+          if (hasQuery)
+            Semantics(
+              button: true,
+              label: '清空搜索',
+              child: GestureDetector(
+                key: const ValueKey('miniapps-search-clear'),
+                behavior: HitTestBehavior.opaque,
+                onTap: onClear,
+                child: SizedBox(
+                  width: 30,
+                  height: 30,
+                  child: Center(
+                    child: Icon(
+                      CupertinoIcons.xmark_circle_fill,
+                      size: 16,
+                      color: t.text3,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _MiniAppsQuickLaunchBar extends StatelessWidget {
+  const _MiniAppsQuickLaunchBar({
+    required this.apps,
+    required this.isPinned,
+    required this.accentFor,
+    required this.onLaunch,
+    required this.onMore,
+  });
+
+  final List<GbMiniAppPackage> apps;
+  final bool Function(String appId) isPinned;
+  final Color Function(String accentName) accentFor;
+  final void Function(GbMiniAppPackage pkg) onLaunch;
+  final void Function(GbMiniAppPackage pkg) onMore;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final glass = _resolveMiniAppsGlassState(context);
+    final pinnedCount = apps.where((a) => isPinned(a.id)).length;
+    final recentCount = apps.length - pinnedCount;
+    final metaLabel = pinnedCount > 0 && recentCount > 0
+        ? '$pinnedCount 置顶 · $recentCount 最近'
+        : (pinnedCount > 0 ? '$pinnedCount 个已置顶' : '最近使用');
+
+    return Column(
+      key: const ValueKey('miniapps-quick-launch-bar'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(6, 0, 6, 7),
+          child: Row(
+            children: [
+              Icon(
+                pinnedCount > 0 ? CupertinoIcons.pin_fill : CupertinoIcons.clock_fill,
+                size: 12,
+                color: pinnedCount > 0 ? t.primary : t.text3,
+              ),
+              const SizedBox(width: 5),
+              Text(
+                '常用 / 最近',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: -0.1,
+                  color: t.text3,
+                ),
+              ),
+              const Spacer(),
+              Text(
+                metaLabel,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w500,
+                  color: t.text3,
+                ),
+              ),
+            ],
+          ),
+        ),
+        GrassBagEdgeFadeMask(
+          fadeEnd: true,
+          fadeWidth: 22,
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            physics: const BouncingScrollPhysics(),
+            padding: const EdgeInsets.only(right: 12),
+            child: Row(
+              children: [
+                for (var i = 0; i < apps.length; i++) ...[
+                  if (i > 0) const SizedBox(width: 8),
+                  _QuickLaunchPill(
+                    package: apps[i],
+                    accent: accentFor(apps[i].accent),
+                    pinned: isPinned(apps[i].id),
+                    glass: glass,
+                    onTap: () => onLaunch(apps[i]),
+                    onLongPress: () => onMore(apps[i]),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _QuickLaunchPill extends StatelessWidget {
+  const _QuickLaunchPill({
+    required this.package,
+    required this.accent,
+    required this.pinned,
+    required this.glass,
+    required this.onTap,
+    required this.onLongPress,
+  });
+
+  final GbMiniAppPackage package;
+  final Color accent;
+  final bool pinned;
+  final _MiniAppsGlassState glass;
+  final VoidCallback onTap;
+  final VoidCallback onLongPress;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    return GestureDetector(
+      onLongPress: onLongPress,
+      child: GrassBagSpringTap(
+        key: ValueKey('miniapp-quick-launch-${package.id}'),
+        pressedScale: 0.96,
+        haptic: true,
+        borderRadius: 15,
+        onTap: onTap,
+        child: GrassBagNeutralGlassCard(
+          borderRadius: 15,
+          padding: const EdgeInsets.fromLTRB(7, 6, 11, 6),
+          borderColor: glass.useAccessibleSolid
+              ? (pinned && glass.highContrast ? accent : t.sepStrong)
+              : null,
+          borderWidth: glass.useAccessibleSolid ? 1.0 : null,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              GrassBagFrostedIconBadge(
+                icon: GrassBagUiAdapter.resolveIcon(package.icon),
+                accent: accent,
+                size: 26,
+                borderRadius: 8,
+                iconSize: 13.5,
+              ),
+              const SizedBox(width: 7),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 118),
+                child: Text(
+                  package.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: -0.15,
+                    color: t.text,
+                  ),
+                ),
+              ),
+              if (pinned) ...[
+                const SizedBox(width: 5),
+                Icon(
+                  CupertinoIcons.pin_fill,
+                  size: 10.5,
+                  color: accent,
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _MiniAppCard extends StatelessWidget {
   const _MiniAppCard({
     required this.package,
@@ -1811,6 +2158,7 @@ class _MiniAppCard extends StatelessWidget {
     required this.onLaunch,
     required this.onMore,
     this.compactFlagship = false,
+    this.isPinned = false,
   });
 
   final GbMiniAppPackage package;
@@ -1818,6 +2166,7 @@ class _MiniAppCard extends StatelessWidget {
   final VoidCallback onLaunch;
   final VoidCallback onMore;
   final bool compactFlagship;
+  final bool isPinned;
 
   @override
   Widget build(BuildContext context) {
@@ -1856,6 +2205,16 @@ class _MiniAppCard extends StatelessWidget {
                     iconSize: 16.5,
                   ),
                   const Spacer(),
+                  if (isPinned)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 2),
+                      child: Icon(
+                        CupertinoIcons.pin_fill,
+                        key: ValueKey('miniapp-card-pinned-${package.id}'),
+                        size: 11,
+                        color: color,
+                      ),
+                    ),
                   GestureDetector(
                     behavior: HitTestBehavior.opaque,
                     onTap: onMore,
@@ -1958,6 +2317,33 @@ class _MiniAppCard extends StatelessWidget {
                     spacing: 5,
                     runSpacing: 4,
                     children: [
+                      if (isPinned)
+                        Container(
+                          key: ValueKey('miniapp-card-pinned-${package.id}'),
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                          decoration: ShapeDecoration(
+                            color: _tintedPillFill(
+                              t,
+                              color,
+                              tier: glass.tier,
+                              isSolid: glass.isSolid,
+                              useAccessibleSolid: glass.useAccessibleSolid,
+                            ),
+                            shape: StadiumBorder(
+                              side: glass.useAccessibleSolid
+                                  ? BorderSide(
+                                      color: glass.highContrast ? color : t.sepStrong,
+                                      width: 0.9,
+                                    )
+                                  : BorderSide.none,
+                            ),
+                          ),
+                          child: Icon(
+                            CupertinoIcons.pin_fill,
+                            size: 10,
+                            color: color,
+                          ),
+                        ),
                       Container(
                         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                         decoration: ShapeDecoration(

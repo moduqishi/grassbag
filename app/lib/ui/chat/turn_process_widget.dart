@@ -19,6 +19,7 @@ import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../common/file_preview_sheet.dart';
 import '../common/grassbag_sheets.dart';
+import '../common/live_port_preview_sheet.dart';
 import '../common/temporary_attachment_image.dart';
 import '../common/preview_highlight_utils.dart';
 import '../common/preview_webview_pane.dart';
@@ -92,6 +93,107 @@ void clearPreviewRenderCachesForTest() => _clearMarkdownAndCodeRenderLrus();
 @visibleForTesting
 int snapStreamingRevealBoundaryForTest(String text, int rawNext) =>
     _AssistantBodyState._snapRevealBoundary(text, rawNext, text.length);
+
+/// Parsed local development server URL target eligible for in-app Live Port Preview.
+@immutable
+class LocalDevServerTarget {
+  const LocalDevServerTarget({
+    required this.port,
+    required this.initialPath,
+    required this.originalUrl,
+  });
+
+  final int port;
+  final String initialPath;
+  final String originalUrl;
+
+  @override
+  bool operator ==(Object other) =>
+      other is LocalDevServerTarget &&
+      other.port == port &&
+      other.initialPath == initialPath &&
+      other.originalUrl == originalUrl;
+
+  @override
+  int get hashCode => Object.hash(port, initialPath, originalUrl);
+
+  @override
+  String toString() =>
+      'LocalDevServerTarget(port: $port, initialPath: $initialPath, originalUrl: $originalUrl)';
+}
+
+final RegExp _localDevServerControlCharsRe = RegExp(r'[\x00-\x1F\x7F]');
+final RegExp _localDevServerExactRe = RegExp(
+  r'^https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):(\d{1,5})([/?#].*)?$',
+  caseSensitive: false,
+);
+final RegExp _localDevServerUrlScanRe = RegExp(
+  r'''https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):\d{1,5}(?:[^\s<>"'`\x00-\x1F\x7F]*)''',
+  caseSensitive: false,
+);
+
+/// Parses a local development server URL (`http(s)://localhost:<port>...`,
+/// `127.0.0.1`, `0.0.0.0`, or `[::1]` with an explicit valid port `1..65535`).
+///
+/// Returns `null` for external hosts, missing/invalid ports, userinfo URLs,
+/// non-HTTP(S) schemes, or control-character payloads.
+LocalDevServerTarget? parseLocalDevServerUrl(String rawUrl) {
+  if (rawUrl.isEmpty || _localDevServerControlCharsRe.hasMatch(rawUrl)) {
+    return null;
+  }
+  final trimmed = rawUrl.trim();
+  if (trimmed.isEmpty) return null;
+  final match = _localDevServerExactRe.firstMatch(trimmed);
+  if (match == null) return null;
+  final port = int.tryParse(match.group(1) ?? '');
+  if (port == null || port < 1 || port > 65535) return null;
+
+  final uri = Uri.tryParse(trimmed);
+  if (uri == null || !uri.hasScheme || !uri.hasAuthority || uri.userInfo.isNotEmpty) {
+    return null;
+  }
+  final rawTail = match.group(2) ?? '/';
+  final candidatePath = rawTail.startsWith('/') ? rawTail : '/$rawTail';
+  final safePath = sanitizeLivePortInitialPath(candidatePath);
+  return LocalDevServerTarget(
+    port: port,
+    initialPath: safePath,
+    originalUrl: trimmed,
+  );
+}
+
+/// Extracts unique local dev server targets (deduplicated by port, preserving
+/// first-seen order) from command/tool output text (e.g. Vite/Next.js/Flutter Web logs).
+List<LocalDevServerTarget> extractLocalDevServerTargets(String rawText) {
+  if (rawText.isEmpty || !rawText.contains('://')) {
+    return const <LocalDevServerTarget>[];
+  }
+  final clean = _stripAnsiEscapes(rawText);
+  final seenPorts = <int>{};
+  final results = <LocalDevServerTarget>[];
+  for (final m in _localDevServerUrlScanRe.allMatches(clean)) {
+    var candidate = m.group(0) ?? '';
+    while (candidate.isNotEmpty) {
+      final last = candidate[candidate.length - 1];
+      if ('.,;:!?'.contains(last)) {
+        candidate = candidate.substring(0, candidate.length - 1);
+      } else if (last == ')' &&
+          '('.allMatches(candidate).length < ')'.allMatches(candidate).length) {
+        candidate = candidate.substring(0, candidate.length - 1);
+      } else if (last == ']' &&
+          '['.allMatches(candidate).length < ']'.allMatches(candidate).length) {
+        candidate = candidate.substring(0, candidate.length - 1);
+      } else {
+        break;
+      }
+    }
+    final parsed = parseLocalDevServerUrl(candidate);
+    if (parsed != null && seenPorts.add(parsed.port)) {
+      results.add(parsed);
+    }
+  }
+  return results;
+}
 
 Uint8List _decodeBase64Payload(String payload) {
   try {
@@ -8276,6 +8378,9 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
             if (stdoutText.isNotEmpty) stdoutText,
             if (stderrText.isNotEmpty) stderrText,
           ].join('\n');
+          final detectedDevServers = hasAnyOutput
+              ? extractLocalDevServerTargets(combinedOutput)
+              : const <LocalDevServerTarget>[];
 
           final searchScope = GrassBagChatSearchScope.maybeOf(context);
           final searchQ = searchScope?.query.trim() ?? '';
@@ -8766,6 +8871,45 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                                 ),
                               ),
                             ),
+                            for (final target in detectedDevServers.take(3))
+                              Semantics(
+                                button: true,
+                                label: '预览本地端口 ${target.port}',
+                                child: GrassBagSpringTap(
+                                  key: ValueKey('tool-live-preview-${step.callId}-${target.port}'),
+                                  haptic: true,
+                                  enablePointerGlow: false,
+                                  onTap: () => showLivePortPreviewSheet(
+                                    context,
+                                    initialPort: target.port,
+                                    initialPath: target.initialPath,
+                                    externalUrl: target.originalUrl,
+                                  ),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6.5),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                          CupertinoIcons.globe,
+                                          size: 11.2,
+                                          color: linkBlue,
+                                        ),
+                                        const SizedBox(width: 4),
+                                        Text(
+                                          '预览 :${target.port}',
+                                          style: TextStyle(
+                                            fontSize: 11.2,
+                                            fontWeight: FontWeight.w600,
+                                            fontFeatures: const [FontFeature.tabularFigures()],
+                                            color: linkBlue,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
                           ],
                         ),
                       ),
@@ -9183,6 +9327,41 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                                 ),
                               ),
                             ],
+                          ),
+                        ),
+                      ),
+                    for (final target in extractLocalDevServerTargets(effectiveOutput).take(3))
+                      Semantics(
+                        button: true,
+                        label: '预览本地端口 ${target.port}',
+                        child: GrassBagSpringTap(
+                          key: ValueKey('tool-live-preview-${step.callId}-${target.port}'),
+                          haptic: true,
+                          enablePointerGlow: false,
+                          onTap: () => showLivePortPreviewSheet(
+                            context,
+                            initialPort: target.port,
+                            initialPath: target.initialPath,
+                            externalUrl: target.originalUrl,
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6.5),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(CupertinoIcons.globe, size: 11.5, color: linkBlue),
+                                const SizedBox(width: 4),
+                                Text(
+                                  '预览 :${target.port}',
+                                  style: TextStyle(
+                                    fontSize: 11.3,
+                                    fontWeight: FontWeight.w600,
+                                    fontFeatures: const [FontFeature.tabularFigures()],
+                                    color: linkBlue,
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -11672,6 +11851,16 @@ class _AssistantBodyState extends State<_AssistantBody>
   ) {
     return TapGestureRecognizer()
       ..onTap = () {
+        final localTarget = parseLocalDevServerUrl(url);
+        if (localTarget != null && previewContext != null && previewContext.mounted) {
+          showLivePortPreviewSheet(
+            previewContext,
+            initialPort: localTarget.port,
+            initialPath: localTarget.initialPath,
+            externalUrl: localTarget.originalUrl,
+          );
+          return;
+        }
         if (!openUrlInNewTab(url)) {
           if (GrassBagNativeBridge.instance.hasNativeChannel) {
             GrassBagNativeBridge.instance.openExternalUrl(url);

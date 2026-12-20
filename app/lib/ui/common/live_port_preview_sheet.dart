@@ -7,10 +7,12 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
+import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_ios27_primitives.dart';
 import '../../theme/grassbag_theme.dart';
+import '../web/web_embed.dart';
 import 'grassbag_sheets.dart';
 import 'live_port_proxy_stub.dart' if (dart.library.io) 'live_port_proxy_io.dart';
 import 'preview_webview_pane.dart' show stopWebViewSafely;
@@ -72,6 +74,80 @@ bool isAllowedLivePortNavigation(String url, {required int proxyPort}) {
     return false;
   }
   return uri.port == proxyPort;
+}
+
+String _decodePercentAsciiPath(String input) {
+  return input.replaceAllMapped(RegExp(r'%([0-9A-Fa-f]{2})'), (m) {
+    final code = int.tryParse(m.group(1)!, radix: 16);
+    if (code == null) return m.group(0)!;
+    return String.fromCharCode(code);
+  });
+}
+
+bool _hasDotDotSegment(String pathOnly) {
+  for (final seg in pathOnly.split('/')) {
+    if (seg == '..') return true;
+  }
+  return false;
+}
+
+/// Sanitizes an optional initial route/query/fragment passed into
+/// [showLivePortPreviewSheet] so navigation stays strictly same-origin on the
+/// loopback reverse proxy.
+///
+/// Guarantees:
+/// - Always starts with a single `/` (defaults to `'/'` for null, empty, or unsafe values).
+/// - Rejects raw or percent-encoded ASCII control characters (CR/LF/NUL/etc.).
+/// - Rejects protocol-relative (`//`, `/\`), backslash smuggling, scheme/authority injection,
+///   and `..` path traversal segments (raw or percent-encoded).
+String sanitizeLivePortInitialPath(String? rawPath) {
+  if (rawPath == null || rawPath.isEmpty) return '/';
+  if (_livePortNavControlChars.hasMatch(rawPath)) return '/';
+  final trimmed = rawPath.trim();
+  if (trimmed.isEmpty || !trimmed.startsWith('/')) return '/';
+  final decoded = _decodePercentAsciiPath(trimmed);
+  if (_livePortNavControlChars.hasMatch(decoded)) return '/';
+  if (trimmed.startsWith('//') ||
+      decoded.startsWith('//') ||
+      trimmed.contains(r'\') ||
+      decoded.contains(r'\')) {
+    return '/';
+  }
+  final parsed = Uri.tryParse(trimmed);
+  if (parsed == null || parsed.hasScheme || parsed.hasAuthority) {
+    return '/';
+  }
+  final queryIdx = trimmed.indexOf('?');
+  final fragIdx = trimmed.indexOf('#');
+  final cutIdx = [
+    if (queryIdx >= 0) queryIdx,
+    if (fragIdx >= 0) fragIdx,
+  ].fold<int>(trimmed.length, (a, b) => a < b ? a : b);
+  final rawPathOnly = trimmed.substring(0, cutIdx);
+  final decodedPathOnly = _decodePercentAsciiPath(rawPathOnly);
+  if (_hasDotDotSegment(rawPathOnly) || _hasDotDotSegment(decodedPathOnly)) {
+    return '/';
+  }
+  return trimmed;
+}
+
+/// Builds the loopback proxy bootstrap URI preserving a sanitized [initialPath]
+/// (sub-route, query parameters, and optional hash fragment).
+Uri buildLivePortBootstrapUri(String rootUrl, {String? initialPath}) {
+  final baseUri = Uri.parse(rootUrl);
+  final safePath = sanitizeLivePortInitialPath(initialPath);
+  if (safePath == '/') {
+    return baseUri;
+  }
+  final trimmedRoot =
+      rootUrl.endsWith('/') ? rootUrl.substring(0, rootUrl.length - 1) : rootUrl;
+  final candidate = Uri.tryParse('$trimmedRoot$safePath');
+  if (candidate != null &&
+      baseUri.hasPort &&
+      isAllowedLivePortNavigation(candidate.toString(), proxyPort: baseUri.port)) {
+    return candidate;
+  }
+  return baseUri;
 }
 
 const String _kGrassBagInspectorJs = r'''
@@ -186,7 +262,10 @@ const String _kGrassBagInspectorJs = r'''
 void showLivePortPreviewSheet(
   BuildContext context, {
   int? initialPort,
+  String? initialPath,
+  String? externalUrl,
 }) {
+  final safePath = initialPath != null ? sanitizeLivePortInitialPath(initialPath) : null;
   showGrassBagSheet<void>(
     context,
     title: 'Web 端口预览',
@@ -196,7 +275,11 @@ void showLivePortPreviewSheet(
     initialExpanded: true,
     wideLayout: true,
     scrollableBody: false,
-    bodyBuilder: (_) => LivePortPreviewBody(initialPort: initialPort),
+    bodyBuilder: (_) => LivePortPreviewBody(
+      initialPort: initialPort,
+      initialPath: safePath,
+      externalUrl: externalUrl,
+    ),
   );
 }
 
@@ -206,6 +289,8 @@ class LivePortPreviewBody extends ConsumerStatefulWidget {
   const LivePortPreviewBody({
     super.key,
     this.initialPort,
+    this.initialPath,
+    this.externalUrl,
     this.debugSkipInitialScan = false,
     this.debugInitialScanning,
     this.debugInitialActivePort,
@@ -220,6 +305,8 @@ class LivePortPreviewBody extends ConsumerStatefulWidget {
   });
 
   final int? initialPort;
+  final String? initialPath;
+  final String? externalUrl;
   final bool debugSkipInitialScan;
   final bool? debugInitialScanning;
   final int? debugInitialActivePort;
@@ -243,6 +330,7 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
   int? _proxyPort;
   WebViewController? _webCtrl;
   int? _activePort;
+  String _activePath = '/';
   int _openSeq = 0;
   int _scanSeq = 0;
   bool _disposed = false;
@@ -255,6 +343,7 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
   @override
   void initState() {
     super.initState();
+    _activePath = sanitizeLivePortInitialPath(widget.initialPath);
     if (widget.debugInitialPorts != null) {
       _discoveredPorts = widget.debugInitialPorts!;
     }
@@ -299,6 +388,7 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
     setState(() {
       _discoveredPorts = const [];
       _activePort = null;
+      _activePath = '/';
       _portCtrl.clear();
       _scanningPorts = true;
       _loadingPage = false;
@@ -364,15 +454,19 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
       }
     });
     if (chosen != null) {
-      await _openPort(chosen);
+      final pathForChosen = chosen == widget.initialPort ? _activePath : '/';
+      await _openPort(chosen, initialPath: pathForChosen);
     }
   }
 
-  Future<void> _openPort(int port) async {
+  Future<void> _openPort(int port, {String? initialPath}) async {
     if (port < 1024 || port > 65535) {
       ref.read(appProvider.notifier).showToast('请输入 1024–65535 之间的开发端口号', tone: ToastTone.warn);
       return;
     }
+    final targetPath = initialPath != null
+        ? sanitizeLivePortInitialPath(initialPath)
+        : (port == _activePort ? _activePath : '/');
     final seq = ++_openSeq;
     final hostIdAtStart = ref.read(appProvider).activeHostId;
     final client = ref.read(appProvider.notifier).liveClient;
@@ -382,6 +476,7 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
       setState(() {
         _loadingPage = false;
         _activePort = null;
+        _activePath = targetPath;
         _proxyError = '当前未连接到主机';
       });
       return;
@@ -392,6 +487,7 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
       _inspectMode = false;
       _capturedErrors.clear();
       _activePort = port;
+      _activePath = targetPath;
       _portCtrl.text = '$port';
     });
     _disposeProxy();
@@ -446,7 +542,41 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
             ),
           ));
     _webCtrl = wCtrl;
-    await wCtrl.loadRequest(Uri.parse(nextProxy.rootUrl));
+    await wCtrl.loadRequest(
+      buildLivePortBootstrapUri(nextProxy.rootUrl, initialPath: targetPath),
+    );
+  }
+
+  String? _resolveExternalBrowserUrl() {
+    final port = _activePort ?? int.tryParse(_portCtrl.text.trim()) ?? widget.initialPort;
+    if (port == null || port < 1 || port > 65535) return null;
+    final rawExt = widget.externalUrl?.trim();
+    if (rawExt != null && rawExt.isNotEmpty && port == widget.initialPort) {
+      final parsed = Uri.tryParse(rawExt);
+      if (parsed != null &&
+          (parsed.scheme == 'http' || parsed.scheme == 'https') &&
+          parsed.hasAuthority &&
+          parsed.userInfo.isEmpty &&
+          parsed.hasPort &&
+          parsed.port == port) {
+        return rawExt;
+      }
+    }
+    final path = sanitizeLivePortInitialPath(_activePath);
+    return 'http://localhost:$port$path';
+  }
+
+  void _openInExternalBrowser() {
+    final url = _resolveExternalBrowserUrl();
+    if (url == null) return;
+    if (!openUrlInNewTab(url)) {
+      if (GrassBagNativeBridge.instance.hasNativeChannel) {
+        GrassBagNativeBridge.instance.openExternalUrl(url);
+      } else {
+        Clipboard.setData(ClipboardData(text: url));
+        ref.read(appProvider.notifier).showToast('已复制链接');
+      }
+    }
   }
 
   void _handleInspectorMessage(String raw) {
@@ -801,10 +931,27 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
 
     final Widget content;
     if (_proxyError != null) {
-      content = GrassBagFramelessEmptyState(
-        icon: CupertinoIcons.exclamationmark_triangle,
-        title: _proxyError!,
-        accentColor: t.warn,
+      final externalUrl = _resolveExternalBrowserUrl();
+      content = Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            GrassBagFramelessEmptyState(
+              icon: CupertinoIcons.exclamationmark_triangle,
+              title: _proxyError!,
+              accentColor: t.warn,
+            ),
+            if (externalUrl != null) ...[
+              const SizedBox(height: 12),
+              _ToolbarGlassCapsuleButton(
+                label: '用外部浏览器打开',
+                icon: CupertinoIcons.arrow_up_right_square,
+                height: 36,
+                onTap: _openInExternalBrowser,
+              ),
+            ],
+          ],
+        ),
       );
     } else if (_activePort == null) {
       content = _scanningPorts
@@ -848,7 +995,7 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
                       iconSize: 26,
                     ),
                     title: '已连接预览 :$_activePort',
-                    subtitle: 'http://127.0.0.1:$_activePort',
+                    subtitle: 'http://127.0.0.1:$_activePort${_activePath == '/' ? '' : _activePath}',
                   ),
             ),
           if (_loadingPage)
@@ -946,22 +1093,43 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
                   tokens: t,
                   blurSigma: 20,
                   padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 4),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      _BottomBarAction(
-                        key: const ValueKey('live-port-inspect-action'),
-                        icon: CupertinoIcons.scope,
-                        label: inspectActive ? '退出点选' : '点选元素',
-                        iconColor: inspectActive ? t.ok : accent,
-                        active: inspectActive,
-                        activeTint: isOpaqueTier
-                            ? Color.alphaBlend(t.fill1, t.cardSolid)
-                            : t.ok.withValues(alpha: t.isDark ? 0.20 : 0.14),
-                        tokens: t,
-                        onTap: _toggleInspectMode,
-                      ),
-                      if (_capturedErrors.isNotEmpty) ...[
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    physics: const ClampingScrollPhysics(),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _BottomBarAction(
+                          key: const ValueKey('live-port-inspect-action'),
+                          icon: CupertinoIcons.scope,
+                          label: inspectActive ? '退出点选' : '点选元素',
+                          iconColor: inspectActive ? t.ok : accent,
+                          active: inspectActive,
+                          activeTint: isOpaqueTier
+                              ? Color.alphaBlend(t.fill1, t.cardSolid)
+                              : t.ok.withValues(alpha: t.isDark ? 0.20 : 0.14),
+                          tokens: t,
+                          onTap: _toggleInspectMode,
+                        ),
+                        if (_capturedErrors.isNotEmpty) ...[
+                          Container(
+                            width: 0.7,
+                            height: 18,
+                            margin: const EdgeInsets.symmetric(horizontal: 4),
+                            color: highContrast ? t.sepStrong : t.sep,
+                          ),
+                          _BottomBarAction(
+                            key: const ValueKey('live-port-errors-action'),
+                            icon: CupertinoIcons.exclamationmark_circle_fill,
+                            label: '报错',
+                            iconColor: t.err,
+                            badgeText: '${_capturedErrors.length}',
+                            badgeBg: t.errSoft,
+                            badgeFg: t.err,
+                            tokens: t,
+                            onTap: _sendConsoleErrorsToChat,
+                          ),
+                        ],
                         Container(
                           width: 0.7,
                           height: 18,
@@ -969,18 +1137,16 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
                           color: highContrast ? t.sepStrong : t.sep,
                         ),
                         _BottomBarAction(
-                          key: const ValueKey('live-port-errors-action'),
-                          icon: CupertinoIcons.exclamationmark_circle_fill,
-                          label: '报错',
-                          iconColor: t.err,
-                          badgeText: '${_capturedErrors.length}',
-                          badgeBg: t.errSoft,
-                          badgeFg: t.err,
+                          key: const ValueKey('live-port-external-open-action'),
+                          icon: CupertinoIcons.arrow_up_right_square,
+                          label: '外部打开',
+                          semanticsLabel: '用外部浏览器打开',
+                          iconColor: t.text2,
                           tokens: t,
-                          onTap: _sendConsoleErrorsToChat,
+                          onTap: _openInExternalBrowser,
                         ),
                       ],
-                    ],
+                    ),
                   ),
                 ),
               ),
@@ -1424,6 +1590,7 @@ class _BottomBarAction extends StatelessWidget {
     required this.iconColor,
     required this.tokens,
     required this.onTap,
+    this.semanticsLabel,
     this.active = false,
     this.activeTint,
     this.badgeText,
@@ -1433,6 +1600,7 @@ class _BottomBarAction extends StatelessWidget {
 
   final IconData icon;
   final String label;
+  final String? semanticsLabel;
   final Color iconColor;
   final GrassBagTokens tokens;
   final VoidCallback onTap;
@@ -1444,9 +1612,11 @@ class _BottomBarAction extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final resolvedSemantics = semanticsLabel ?? (badgeText != null ? '$label $badgeText' : label);
     return Semantics(
       button: true,
-      label: badgeText != null ? '$label $badgeText' : label,
+      excludeSemantics: semanticsLabel != null,
+      label: resolvedSemantics,
       child: GrassBagSpringTap(
         onTap: onTap,
         pressedScale: 0.94,
@@ -1456,7 +1626,7 @@ class _BottomBarAction extends StatelessWidget {
         minHitHeight: 36,
         child: Container(
           height: 36,
-          padding: const EdgeInsets.symmetric(horizontal: 14),
+          padding: const EdgeInsets.symmetric(horizontal: 12),
           decoration: ShapeDecoration(
             color: active ? activeTint : null,
             shape: const StadiumBorder(),

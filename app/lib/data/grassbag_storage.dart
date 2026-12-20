@@ -565,15 +565,66 @@ class GrassBagStorage {
   }
 
   SharedPreferences? _cachedPrefs;
+  Future<SharedPreferences?>? _prefsInFlight;
   int _resetEpoch = 0;
 
   Future<SharedPreferences?> _prefs() async {
-    if (_cachedPrefs != null) return _cachedPrefs;
-    try {
-      return _cachedPrefs = await SharedPreferences.getInstance();
-    } catch (_) {
-      return null;
-    }
+    final cached = _cachedPrefs;
+    if (cached != null) return cached;
+    final inFlight = _prefsInFlight;
+    if (inFlight != null) return inFlight;
+    final epoch = _resetEpoch;
+    final future = () async {
+      try {
+        final instance = await SharedPreferences.getInstance();
+        if (epoch == _resetEpoch) {
+          _cachedPrefs = instance;
+        }
+        return instance;
+      } catch (_) {
+        return null;
+      } finally {
+        if (epoch == _resetEpoch) {
+          _prefsInFlight = null;
+        }
+      }
+    }();
+    _prefsInFlight = future;
+    return future;
+  }
+
+  /// Preloads all lightweight Frame-0 startup metadata in one parallel pass so
+  /// `GrassBagController._initialState()` starts with exact theme, glass tier,
+  /// active host, host contexts, and warm startup snapshot before the first frame.
+  ///
+  /// The optional [snapshotTimeout] guarantees a slow/corrupted disk cache never
+  /// stalls Frame 0; if it times out, `_hydrateFromStorageAndNative()` completes
+  /// snapshot loading asynchronously behind the splash.
+  Future<({
+    Map<String, dynamic>? prefs,
+    List<Map<String, dynamic>>? savedHosts,
+    Map<String, Map<String, dynamic>>? hostContexts,
+    Map<String, dynamic>? startupSnapshot,
+  })> preloadStartupBundle({
+    Duration snapshotTimeout = const Duration(milliseconds: 180),
+  }) async {
+    final snapshotFuture = loadStartupSnapshot()
+        .timeout(snapshotTimeout, onTimeout: () => const <String, dynamic>{})
+        .catchError((_) => const <String, dynamic>{});
+    final results = await Future.wait<Object?>([
+      loadPrefs(),
+      loadSavedHosts(),
+      tryLoadHostContexts(),
+      snapshotFuture,
+    ]);
+    final snap = results[3];
+    return (
+      prefs: results[0] as Map<String, dynamic>?,
+      savedHosts: results[1] as List<Map<String, dynamic>>?,
+      hostContexts: results[2] as Map<String, Map<String, dynamic>>?,
+      startupSnapshot:
+          (snap is Map<String, dynamic> && snap.isNotEmpty) ? snap : null,
+    );
   }
 
   /// Writes a critical key (prefs / hosts / web secrets / mini-apps) to `SharedPreferences`.
@@ -2088,6 +2139,7 @@ class GrassBagStorage {
     _rejectedKv = null;
     _outboxTail = null;
     _cachedPrefs = null;
+    _prefsInFlight = null;
     _webSecretLock = Future<void>.value();
     _webSecretLockZone = null;
     _offlineHistoryLock = Future<void>.value();

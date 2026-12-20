@@ -545,7 +545,12 @@ void validateMiniAppInitialTarget({
 
 /// Resolves non-literal domain names and validates the resulting IP addresses
 /// fail-closed: any DNS lookup failure or empty result rejects the request.
-Future<void> _validateMiniAppHostWithDnsFailClosed({
+///
+/// Returns the validated, unmodifiable list of [InternetAddress] targets (or
+/// the parsed literal [InternetAddress] for IP literals) so callers can pin
+/// subsequent TCP/TLS sockets via [HttpClient.connectionFactory] without
+/// triggering a second DNS resolution (TOCTOU DNS rebinding protection).
+Future<List<InternetAddress>> _validateMiniAppHostWithDnsFailClosed({
   required Uri targetUri,
   required void Function(List<InternetAddress> resolved) validateResolved,
   required Duration Function() remainingBudget,
@@ -556,10 +561,22 @@ Future<void> _validateMiniAppHostWithDnsFailClosed({
   if (normHost.isEmpty) {
     throw StateError('安全策略拦截：$targetLabel目标缺少主机名');
   }
-  // IP literals are already checked syntactically; no DNS lookup needed.
-  if (tryParseMiniAppIpLiteral(targetUri.host) != null ||
-      InternetAddress.tryParse(normHost) != null) {
-    return;
+  // IP literals are already checked syntactically; return the parsed address
+  // directly so no DNS lookup is needed.
+  final parsedLiteral = tryParseMiniAppIpLiteral(targetUri.host);
+  if (parsedLiteral != null) {
+    return List<InternetAddress>.unmodifiable(<InternetAddress>[
+      InternetAddress.fromRawAddress(
+        parsedLiteral.bytes,
+        type: parsedLiteral.isIpv6
+            ? InternetAddressType.IPv6
+            : InternetAddressType.IPv4,
+      ),
+    ]);
+  }
+  final parsedAddress = InternetAddress.tryParse(normHost);
+  if (parsedAddress != null) {
+    return List<InternetAddress>.unmodifiable(<InternetAddress>[parsedAddress]);
   }
 
   final resolver = hostResolver ?? InternetAddress.lookup;
@@ -579,6 +596,220 @@ Future<void> _validateMiniAppHostWithDnsFailClosed({
     );
   }
   validateResolved(resolved);
+  return List<InternetAddress>.unmodifiable(resolved);
+}
+
+typedef MiniAppPinnedSocketConnector = Future<ConnectionTask<Socket>> Function(
+  InternetAddress address,
+  int port,
+);
+
+typedef MiniAppProxySocketConnector = Future<ConnectionTask<Socket>> Function(
+  String proxyHost,
+  int proxyPort,
+);
+
+typedef MiniAppPinnedTlsUpgrader = Future<Socket> Function(
+  Socket socket, {
+  required String host,
+});
+
+typedef MiniAppHttpConnectionFactory = Future<ConnectionTask<Socket>> Function(
+  Uri url,
+  String? proxyHost,
+  int? proxyPort,
+);
+
+/// Builds a `dart:io` [HttpClient.connectionFactory] that pins direct TCP/TLS
+/// connections to the pre-validated [InternetAddress] list in [pinnedHosts]
+/// (keyed by [normalizeMiniAppHostLiteral]), preventing TOCTOU DNS rebinding
+/// between SSRF validation and socket connection.
+///
+/// - When a system proxy is active ([proxyHost] and [proxyPort] are non-null),
+///   connects to `(proxyHost, proxyPort)` so `HttpClient` can perform standard
+///   HTTP proxy forwarding or `CONNECT` tunneling.
+/// - For direct connections (`proxyHost == null`), connects exclusively to the
+///   pre-validated [InternetAddress] entries in [pinnedHosts] without triggering
+///   OS DNS resolution; unpinned hosts fail closed with [SocketException].
+/// - For `https` / `wss` targets, upgrades the pinned TCP socket via
+///   [SecureSocket.secure] using the original `uri.host` to preserve TLS SNI
+///   and certificate hostname verification.
+MiniAppHttpConnectionFactory createMiniAppPinnedConnectionFactory({
+  required Map<String, List<InternetAddress>> pinnedHosts,
+  MiniAppPinnedSocketConnector? socketConnector,
+  MiniAppProxySocketConnector? proxySocketConnector,
+  MiniAppPinnedTlsUpgrader? tlsUpgrader,
+}) {
+  final connectPinned = socketConnector ??
+      (InternetAddress address, int port) => Socket.startConnect(address, port);
+  final connectProxy = proxySocketConnector ??
+      (String host, int port) => Socket.startConnect(host, port);
+  final upgradeTls = tlsUpgrader ??
+      (Socket socket, {required String host}) =>
+          SecureSocket.secure(socket, host: host);
+
+  return (Uri uri, String? proxyHost, int? proxyPort) async {
+    if (proxyHost != null && proxyHost.isNotEmpty && proxyPort != null) {
+      return connectProxy(proxyHost, proxyPort);
+    }
+
+    final normHost = normalizeMiniAppHostLiteral(uri.host);
+    final addresses = pinnedHosts[normHost];
+    if (addresses == null || addresses.isEmpty) {
+      throw SocketException(
+        '安全策略拦截：拒绝连接未通过 DNS 校验钉定的主机 (${uri.host})',
+      );
+    }
+
+    final scheme = uri.scheme.toLowerCase();
+    final isSecure = scheme == 'https' || scheme == 'wss';
+    final port =
+        (uri.hasPort && uri.port > 0) ? uri.port : (isSecure ? 443 : 80);
+
+    // Fast path: single pinned IP for plain TCP (http / ws).
+    if (!isSecure && addresses.length == 1) {
+      return connectPinned(addresses.first, port);
+    }
+
+    final completer = Completer<Socket>();
+    var cancelled = false;
+    ConnectionTask<Socket>? activeTask;
+    Socket? activeRawSocket;
+
+    void cancel() {
+      if (cancelled) return;
+      cancelled = true;
+      try {
+        activeTask?.cancel();
+      } catch (_) {}
+      activeTask = null;
+      final sock = activeRawSocket;
+      activeRawSocket = null;
+      if (sock != null) {
+        try {
+          sock.destroy();
+        } catch (_) {}
+      }
+      if (!completer.isCompleted) {
+        completer.completeError(
+          SocketException(
+            'Connection attempt cancelled, host: ${uri.host}, port: $port',
+          ),
+        );
+      }
+    }
+
+    Future<void> connectSequential() async {
+      Object? lastError;
+      StackTrace? lastStackTrace;
+      for (final addr in addresses) {
+        if (cancelled) return;
+        Socket? rawSocket;
+        try {
+          final task = await connectPinned(addr, port);
+          if (cancelled) {
+            try {
+              task.cancel();
+            } catch (_) {}
+            return;
+          }
+          activeTask = task;
+          rawSocket = await task.socket;
+          activeTask = null;
+          if (cancelled) {
+            try {
+              rawSocket.destroy();
+            } catch (_) {}
+            return;
+          }
+          if (!isSecure) {
+            if (!completer.isCompleted) {
+              completer.complete(rawSocket);
+            } else {
+              try {
+                rawSocket.destroy();
+              } catch (_) {}
+            }
+            return;
+          }
+          activeRawSocket = rawSocket;
+          final secureSocket = await upgradeTls(rawSocket, host: uri.host);
+          activeRawSocket = null;
+          if (cancelled) {
+            try {
+              secureSocket.destroy();
+            } catch (_) {}
+            return;
+          }
+          if (!completer.isCompleted) {
+            completer.complete(secureSocket);
+          } else {
+            try {
+              secureSocket.destroy();
+            } catch (_) {}
+          }
+          return;
+        } catch (err, st) {
+          activeTask = null;
+          if (activeRawSocket != null) {
+            try {
+              activeRawSocket!.destroy();
+            } catch (_) {}
+            activeRawSocket = null;
+          } else if (rawSocket != null) {
+            try {
+              rawSocket.destroy();
+            } catch (_) {}
+          }
+          if (cancelled) return;
+          // TLS/certificate handshake errors must fail immediately rather than
+          // silently falling back to another IP.
+          if (err is HandshakeException || err is TlsException) {
+            if (!completer.isCompleted) {
+              completer.completeError(err, st);
+            }
+            return;
+          }
+          lastError = err;
+          lastStackTrace = st;
+        }
+      }
+      if (!completer.isCompleted) {
+        completer.completeError(
+          lastError ??
+              SocketException(
+                'Failed to connect to pinned host: ${uri.host}',
+                address: addresses.first,
+                port: port,
+              ),
+          lastStackTrace,
+        );
+      }
+    }
+
+    unawaited(connectSequential());
+    return ConnectionTask.fromSocket<Socket>(completer.future, cancel);
+  };
+}
+
+HttpClient _createPinnedMiniAppHttpClient(
+  Map<String, List<InternetAddress>> pinnedHosts,
+) {
+  final client = HttpClient()..findProxy = resolveMiniAppProxyForUri;
+  final factory = createMiniAppPinnedConnectionFactory(
+    pinnedHosts: pinnedHosts,
+  );
+  try {
+    client.connectionFactory = factory;
+  } on NoSuchMethodError {
+    // Allow partial HttpClient test doubles installed via HttpOverrides that
+    // omit `set connectionFactory`. In production (HttpOverrides.current == null),
+    // real dart:io HttpClient always supports `connectionFactory` — fail closed.
+    if (HttpOverrides.current == null) {
+      rethrow;
+    }
+  }
+  return client;
 }
 
 /// Pure SSRF redirect guard: blocks external hosts from redirecting to loopback
@@ -717,7 +948,7 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
       targetLabel: initialLabel,
     );
     // DNS-level SSRF check (fail-closed) on initial target before opening socket.
-    await raceAbort(
+    final initialPinnedAddresses = await raceAbort(
       _validateMiniAppHostWithDnsFailClosed(
         targetUri: initialUri,
         remainingBudget: remainingBudget,
@@ -737,9 +968,12 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
       throw abortReason();
     }
 
+    final pinnedHosts = <String, List<InternetAddress>>{
+      normalizeMiniAppHostLiteral(initialUri.host): initialPinnedAddresses,
+    };
     final httpClient = httpClientFactory != null
         ? httpClientFactory()
-        : (HttpClient()..findProxy = resolveMiniAppProxyForUri);
+        : _createPinnedMiniAppHttpClient(pinnedHosts);
     client = httpClient;
     httpClient.connectionTimeout = timeout;
 
@@ -802,7 +1036,7 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
         );
 
         // DNS-level SSRF check (fail-closed) for domain names to block DNS-rebinding/localtest redirects
-        await raceAbort(
+        final nextPinnedAddresses = await raceAbort(
           _validateMiniAppHostWithDnsFailClosed(
             targetUri: nextUri,
             remainingBudget: remainingBudget,
@@ -818,6 +1052,8 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
             },
           ),
         );
+        pinnedHosts[normalizeMiniAppHostLiteral(nextUri.host)] =
+            nextPinnedAddresses;
 
         if (!_isSameOrigin(currentUri, nextUri)) {
           currentHeaders.removeWhere((k, _) {
@@ -943,7 +1179,7 @@ Future<MiniAppStreamingHttpResponse> openStreamingRequest(
     blockLoopback: scriptImport,
     targetLabel: initialLabel,
   );
-  await _validateMiniAppHostWithDnsFailClosed(
+  final initialPinnedAddresses = await _validateMiniAppHostWithDnsFailClosed(
     targetUri: initialUri,
     remainingBudget: remainingBudget,
     targetLabel: initialLabel,
@@ -961,9 +1197,12 @@ Future<MiniAppStreamingHttpResponse> openStreamingRequest(
     throw signal.reason ?? StateError('AbortError: 请求已中止');
   }
 
+  final pinnedHosts = <String, List<InternetAddress>>{
+    normalizeMiniAppHostLiteral(initialUri.host): initialPinnedAddresses,
+  };
   final client = httpClientFactory != null
       ? httpClientFactory()
-      : (HttpClient()..findProxy = resolveMiniAppProxyForUri);
+      : _createPinnedMiniAppHttpClient(pinnedHosts);
   client.connectionTimeout = timeout;
 
   void onHandshakeAbort(Object? _) {
@@ -1025,7 +1264,7 @@ Future<MiniAppStreamingHttpResponse> openStreamingRequest(
           targetUri: nextUri,
           treatInitialHostAsExternalForTest: treatInitialHostAsExternalForTest,
         );
-        await _validateMiniAppHostWithDnsFailClosed(
+        final nextPinnedAddresses = await _validateMiniAppHostWithDnsFailClosed(
           targetUri: nextUri,
           remainingBudget: remainingBudget,
           targetLabel: 'HTTP 重定向',
@@ -1040,6 +1279,8 @@ Future<MiniAppStreamingHttpResponse> openStreamingRequest(
             );
           },
         );
+        pinnedHosts[normalizeMiniAppHostLiteral(nextUri.host)] =
+            nextPinnedAddresses;
 
         if (!_isSameOrigin(currentUri, nextUri)) {
           currentHeaders.removeWhere((k, _) {
@@ -2167,7 +2408,7 @@ class MiniAppWebSocketHandle {
         targetLabel: 'WebSocket 连接',
       );
       // DNS-level SSRF check (fail-closed)
-      await _validateMiniAppHostWithDnsFailClosed(
+      final pinnedAddresses = await _validateMiniAppHostWithDnsFailClosed(
         targetUri: uri,
         remainingBudget: remainingBudget,
         targetLabel: 'WebSocket 连接',
@@ -2187,9 +2428,12 @@ class MiniAppWebSocketHandle {
       }
 
       final budget = remainingBudget();
+      final pinnedHosts = <String, List<InternetAddress>>{
+        normalizeMiniAppHostLiteral(uri.host): pinnedAddresses,
+      };
       final client = httpClientFactory != null
           ? httpClientFactory()
-          : (HttpClient()..findProxy = resolveMiniAppProxyForUri);
+          : _createPinnedMiniAppHttpClient(pinnedHosts);
       client.connectionTimeout = budget;
       _connectingClient = client;
 

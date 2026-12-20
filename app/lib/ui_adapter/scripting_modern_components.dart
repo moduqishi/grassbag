@@ -387,24 +387,50 @@ class ScriptingReorderableList extends StatelessWidget {
                 ? 1.0
                 : Curves.easeOutCubic.transform(animation.value);
             final scale = style.reduceMotion ? 1.0 : ui.lerpDouble(1.0, 1.02, t)!;
-            final shadowAlpha = (style.isDark ? 0.30 : 0.11) * t;
+            final isSolidTier = style.glassTier == GrassBagGlassTier.solid ||
+                style.highContrast ||
+                style.reduceTransparency;
+            final isFrostedTier = style.glassTier == GrassBagGlassTier.frosted;
+            final proxySide = !surfaceItems
+                ? BorderSide.none
+                : BorderSide(
+                    color: style.highContrast
+                        ? style.borderStrong
+                        : (style.isDark
+                            ? Colors.white.withValues(
+                                alpha: (isSolidTier ? 0.14 : 0.10) * t,
+                              )
+                            : Colors.black.withValues(
+                                alpha: (isSolidTier ? 0.08 : 0.06) * t,
+                              )),
+                    width: style.highContrast ? 1.0 : 0.5,
+                  );
             return Transform.scale(
               scale: scale,
               child: DecoratedBox(
+                key: ValueKey('scripting-reorder-proxy-$index'),
                 decoration: ShapeDecoration(
                   color: surfaceItems
-                      ? style.surfaceSolid.withValues(alpha: 0.94 * t)
+                      ? style.surfaceSolid.withValues(
+                          alpha: (isSolidTier
+                                  ? 1.0
+                                  : (style.isDark ? 0.90 : 0.92)) *
+                              t,
+                        )
                       : Colors.transparent,
                   shape: RoundedSuperellipseBorder(
                     borderRadius: BorderRadius.circular(liftRadius),
+                    side: proxySide,
                   ),
-                  shadows: style.highContrast
+                  shadows: (style.isDark || isSolidTier)
                       ? null
                       : [
                           BoxShadow(
-                            color: Colors.black.withValues(alpha: shadowAlpha),
-                            blurRadius: 22.0 * t,
-                            offset: Offset(0, 8.0 * t),
+                            color: Colors.black.withValues(
+                              alpha: (isFrostedTier ? 0.06 : 0.05) * t,
+                            ),
+                            blurRadius: (isFrostedTier ? 14.0 : 12.0) * t,
+                            offset: Offset(0, 4.0 * t),
                           ),
                         ],
                 ),
@@ -835,6 +861,10 @@ class ScriptingMediaCard extends StatelessWidget {
     final cardRadius = style.scaleRadius(20.0);
     final clampedRatio = aspectRatio.clamp(1.0, 2.6).toDouble();
 
+    final isSolidTier = style.glassTier == GrassBagGlassTier.solid ||
+        style.highContrast ||
+        style.reduceTransparency;
+
     if (compact) {
       return GrassBagNeutralGlassCard(
         key: const ValueKey('scripting-media-card'),
@@ -845,19 +875,18 @@ class ScriptingMediaCard extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.center,
           children: [
             DecoratedBox(
+              key: const ValueKey('scripting-media-card-artwork-shell'),
               decoration: ShapeDecoration(
                 shape: RoundedSuperellipseBorder(
                   borderRadius: BorderRadius.circular(style.scaleRadius(14.0)),
                 ),
-                shadows: style.highContrast
+                shadows: (style.isDark || isSolidTier)
                     ? null
                     : [
                         BoxShadow(
-                          color: Colors.black.withValues(
-                            alpha: style.isDark ? 0.30 : 0.10,
-                          ),
-                          blurRadius: 12,
-                          offset: const Offset(0, 4),
+                          color: Colors.black.withValues(alpha: 0.055),
+                          blurRadius: 10,
+                          offset: const Offset(0, 3),
                         ),
                       ],
               ),
@@ -1045,15 +1074,15 @@ class ScriptingMediaCard extends StatelessWidget {
     Color accent, {
     required bool compactArt,
   }) {
-    final topColor = style.isDark
-        ? Color.lerp(style.surfaceSolid, accent, 0.34)!
-        : Color.lerp(style.surfaceSolid, accent, 0.22)!;
-    final bottomColor = style.isDark
-        ? Color.lerp(style.background, accent, 0.16)!
-        : Color.lerp(style.surfaceSecondary, accent, 0.08)!;
+    final isSolidTier = style.glassTier == GrassBagGlassTier.solid ||
+        style.highContrast ||
+        style.reduceTransparency;
+    final baseColor = style.isDark
+        ? Color.lerp(style.background, Colors.white, isSolidTier ? 0.045 : 0.055)!
+        : style.surfaceSecondary;
     final bloomColor = style.isDark
-        ? Color.lerp(accent, Colors.white, 0.25)!.withValues(alpha: 0.26)
-        : accent.withValues(alpha: 0.18);
+        ? Color.lerp(accent, Colors.white, 0.22)!.withValues(alpha: 0.14)
+        : accent.withValues(alpha: 0.11);
 
     final safeImageUrl =
         imageUrl != null && isSafeScriptingNetworkUrl(imageUrl)
@@ -1061,26 +1090,22 @@ class ScriptingMediaCard extends StatelessWidget {
             : null;
 
     final gradientBg = DecoratedBox(
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [topColor, bottomColor],
-        ),
-      ),
+      key: const ValueKey('scripting-media-card-artwork-bg'),
+      decoration: BoxDecoration(color: baseColor),
       child: Stack(
         fit: StackFit.expand,
         children: [
-          // Soft radial ambient glow (zero 45° diagonal plastic slash)
-          DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: RadialGradient(
-                center: const Alignment(-0.55, -0.55),
-                radius: 1.15,
-                colors: [bloomColor, Colors.transparent],
+          // Soft restrained radial ambient glow (zero 45° diagonal slash, zero muddy dark tint)
+          if (!isSolidTier)
+            DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: RadialGradient(
+                  center: const Alignment(-0.45, -0.45),
+                  radius: 1.05,
+                  colors: [bloomColor, Colors.transparent],
+                ),
               ),
             ),
-          ),
           if (safeImageUrl != null)
             Image.network(
               safeImageUrl,
@@ -1346,49 +1371,49 @@ class ScriptingAudioPlayerBar extends StatelessWidget {
     final resolvedDuration = durationLabel ??
         (durationSeconds != null ? formatDuration(durationSeconds!) : null);
 
-    final artTop = style.isDark
-        ? Color.lerp(style.surfaceSolid, accent, 0.36)!
-        : Color.lerp(style.surfaceSolid, accent, 0.22)!;
-    final artBottom = style.isDark
-        ? Color.lerp(style.background, accent, 0.18)!
-        : Color.lerp(style.surfaceSecondary, accent, 0.10)!;
+    final effectiveTier = resolveMiniAppFloatingGlassTier(theme, tier: tier);
+    final isSolidTier = effectiveTier == GrassBagGlassTier.solid ||
+        style.highContrast ||
+        style.reduceTransparency;
     final artRadius = style.scaleRadius(12.0);
     final artIconFg = style.isDark
-        ? Color.lerp(accent, Colors.white, 0.32)!
+        ? Color.lerp(accent, Colors.white, 0.28)!
         : accent;
 
-    final artworkThumb = DecoratedBox(
-      decoration: ShapeDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [artTop, artBottom],
-        ),
-        shape: RoundedSuperellipseBorder(
-          borderRadius: BorderRadius.circular(artRadius),
-          side: BorderSide(
-            color: style.isDark
-                ? Colors.white.withValues(alpha: 0.12)
-                : Colors.black.withValues(alpha: 0.05),
-            width: 0.5,
-          ),
-        ),
-        shadows: style.highContrast
-            ? null
-            : [
-                BoxShadow(
-                  color: Colors.black.withValues(
-                    alpha: style.isDark ? 0.32 : 0.11,
-                  ),
-                  blurRadius: 10,
-                  offset: const Offset(0, 4),
-                ),
-              ],
-      ),
-      child: SizedBox(
+    final artworkThumb = GrassBagGlassTierScope(
+      tier: effectiveTier,
+      child: GrassBagFresnelGlassSurface(
+        key: const ValueKey('scripting-audio-artwork-tile'),
         width: 44,
         height: 44,
-        child: Icon(icon, size: 20, color: artIconFg),
+        borderRadius: artRadius,
+        innerWell: true,
+        paintTopSheen: false,
+        clipBehavior: Clip.antiAlias,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            if (!isSolidTier)
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: RadialGradient(
+                    center: const Alignment(-0.35, -0.35),
+                    radius: 1.0,
+                    colors: [
+                      (style.isDark
+                              ? Color.lerp(accent, Colors.white, 0.22)!
+                              : accent)
+                          .withValues(alpha: style.isDark ? 0.14 : 0.10),
+                      Colors.transparent,
+                    ],
+                  ),
+                ),
+              ),
+            Center(
+              child: Icon(icon, size: 20, color: artIconFg),
+            ),
+          ],
+        ),
       ),
     );
 
@@ -1785,6 +1810,12 @@ class ScriptingToastBanner extends StatelessWidget {
             style.controlRadius() >= 900.0);
     final radiusValue = isCapsule ? 999.0 : style.scaleRadius(18.0);
 
+    final effectiveTier = resolveMiniAppFloatingGlassTier(theme, tier: tier);
+    final isSolidTier = effectiveTier == GrassBagGlassTier.solid ||
+        style.highContrast ||
+        style.reduceTransparency;
+    final isFrostedTier = effectiveTier == GrassBagGlassTier.frosted;
+
     Widget banner = Semantics(
       liveRegion: true,
       label: hasSubtitle ? '$message，${subtitle!.trim()}' : message,
@@ -1804,7 +1835,7 @@ class ScriptingToastBanner extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.center,
           children: [
-            // Semantic luminous micro-dot
+            // Semantic status micro-dot (strictly shadow-free in dark / solid / highContrast)
             Container(
               key: ValueKey('scripting-toast-dot-${tone.name}'),
               width: 8,
@@ -1812,12 +1843,14 @@ class ScriptingToastBanner extends StatelessWidget {
               decoration: ShapeDecoration(
                 color: dotColor,
                 shape: const CircleBorder(),
-                shadows: style.highContrast
+                shadows: (style.isDark || isSolidTier)
                     ? null
                     : [
                         BoxShadow(
-                          color: dotColor.withValues(alpha: 0.36),
-                          blurRadius: 6,
+                          color: dotColor.withValues(
+                            alpha: isFrostedTier ? 0.16 : 0.22,
+                          ),
+                          blurRadius: 4,
                         ),
                       ],
               ),
@@ -2214,12 +2247,26 @@ class _ScriptingRealLiquidGlassSurface extends StatelessWidget {
       );
     }
 
+    final isSolid = !usesGlass;
+    final isFrosted = effectiveTier == GrassBagGlassTier.frosted;
+    final fillColor = isSolid || theme.highContrast || theme.reduceTransparency
+        ? theme.colors.surfaceSolid
+        : (isFrosted
+            ? theme.colors.surfaceSolid.withValues(
+                alpha: theme.isDark ? 0.90 : 0.92,
+              )
+            : (theme.isDark
+                ? Color.lerp(theme.colors.surfaceSolid, Colors.white, 0.04)!
+                    .withValues(alpha: 0.80)
+                : Colors.white.withValues(alpha: 0.84)));
     final side = BorderSide(
       color: theme.highContrast
           ? theme.colors.borderStrong
-          : (theme.isDark
-              ? Colors.white.withValues(alpha: 0.08)
-              : Colors.black.withValues(alpha: 0.06)),
+          : (isSolid
+              ? theme.colors.border
+              : (theme.isDark
+                  ? Colors.white.withValues(alpha: isFrosted ? 0.10 : 0.12)
+                  : Colors.black.withValues(alpha: isFrosted ? 0.06 : 0.055))),
       width: theme.highContrast ? 1.0 : 0.5,
     );
     final shape = isPill
@@ -2237,24 +2284,21 @@ class _ScriptingRealLiquidGlassSurface extends StatelessWidget {
           );
     return DecoratedBox(
       decoration: ShapeDecoration(
-        color: theme.colors.surfaceSolid,
+        color: fillColor,
         shape: shape,
-        shadows: theme.highContrast
+        shadows: (theme.isDark ||
+                isSolid ||
+                theme.highContrast ||
+                theme.reduceTransparency)
             ? null
             : [
                 BoxShadow(
                   color: Colors.black.withValues(
-                    alpha: theme.isDark ? 0.24 : 0.055,
+                    alpha: isFrosted ? 0.05 : 0.045,
                   ),
-                  blurRadius: 18,
-                  offset: const Offset(0, 6),
+                  blurRadius: isFrosted ? 14 : 16,
+                  offset: const Offset(0, 4),
                 ),
-                if (!theme.isDark)
-                  BoxShadow(
-                    color: Colors.black.withValues(alpha: 0.025),
-                    blurRadius: 4,
-                    offset: const Offset(0, 1),
-                  ),
               ],
       ),
       child: clipped,

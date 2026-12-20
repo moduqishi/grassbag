@@ -74,6 +74,8 @@ export function isLoopbackOrigin(origin) {
   return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(origin.trim());
 }
 
+const ANY_CTRL_RE = /[\x00-\x1f\x7f]/;
+
 function getExplicitAllowedOrigins() {
   const raw = process.env.GB_ALLOWED_ORIGINS || '';
   if (!raw.trim()) return [];
@@ -81,6 +83,140 @@ function getExplicitAllowedOrigins() {
     .split(',')
     .map((s) => s.trim().replace(/\/+$/, ''))
     .filter((s) => s.length > 0 && s !== '*' && /^https?:\/\//i.test(s));
+}
+
+function parseNormalizedHost(rawHost, protocol = 'http:') {
+  if (typeof rawHost !== 'string') return null;
+  const trimmed = rawHost.trim();
+  if (!trimmed || ANY_CTRL_RE.test(trimmed) || /\s/.test(trimmed) || trimmed.includes('/') || trimmed.includes('@')) {
+    return null;
+  }
+  try {
+    const parsed = new URL(`${protocol}//${trimmed}`);
+    if (parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) {
+      return null;
+    }
+    return parsed.host.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function isExplicitlyAllowedOrigin(normalizedOrigin) {
+  const target = normalizedOrigin.toLowerCase();
+  for (const entry of getExplicitAllowedOrigins()) {
+    if (ANY_CTRL_RE.test(entry)) continue;
+    try {
+      const parsed = new URL(entry);
+      if (
+        (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+        !parsed.username &&
+        !parsed.password &&
+        parsed.pathname === '/' &&
+        !parsed.search &&
+        !parsed.hash &&
+        parsed.origin.toLowerCase() === target
+      ) {
+        return true;
+      }
+    } catch {
+      // ignore malformed allowlist entry
+    }
+  }
+  return false;
+}
+
+/**
+ * Fail-closed Origin & Sec-Fetch-Site validation for cookie/ambient-auth HTTP & WebSocket requests.
+ * - Requests without Origin or cross-site Sec-Fetch-Site headers (e.g. native Flutter/CLI clients) are allowed.
+ * - Requests carrying Origin MUST also provide a valid non-empty Host header (fail-closed 403 otherwise),
+ *   reject control chars and non-http(s) schemes (e.g. `Origin: null`), and match either Host or `GB_ALLOWED_ORIGINS`.
+ * - Rejects `Sec-Fetch-Site: cross-site` and cross-port `same-site` (except optional safe top-level navigation
+ *   or explicitly allowlisted `GB_ALLOWED_ORIGINS` origins).
+ */
+export function validateSameOriginRequest(req, { allowSafeTopNav = false } = {}) {
+  const rawOrigin = req?.headers?.origin;
+  let explicitlyAllowed = false;
+
+  if (rawOrigin !== undefined) {
+    if (typeof rawOrigin !== 'string' || !rawOrigin.trim() || ANY_CTRL_RE.test(rawOrigin)) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'gbridge/origin_rejected',
+        message: 'malformed origin header',
+      };
+    }
+    let parsedOrigin;
+    try {
+      parsedOrigin = new URL(rawOrigin.trim());
+    } catch {
+      return {
+        ok: false,
+        status: 403,
+        code: 'gbridge/origin_rejected',
+        message: 'malformed origin header',
+      };
+    }
+    if (
+      (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') ||
+      parsedOrigin.username ||
+      parsedOrigin.password ||
+      parsedOrigin.pathname !== '/' ||
+      parsedOrigin.search ||
+      parsedOrigin.hash
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'gbridge/origin_rejected',
+        message: 'malformed origin header',
+      };
+    }
+    const expectedHost = parseNormalizedHost(req?.headers?.host, parsedOrigin.protocol);
+    if (!expectedHost) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'gbridge/origin_rejected',
+        message: 'missing or invalid host header',
+      };
+    }
+    const sameHost = parsedOrigin.host.toLowerCase() === expectedHost;
+    explicitlyAllowed = isExplicitlyAllowedOrigin(parsedOrigin.origin);
+    if (!sameHost && !explicitlyAllowed) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'gbridge/origin_rejected',
+        message: 'cross-origin request rejected',
+      };
+    }
+  }
+
+  if (!explicitlyAllowed) {
+    const rawFetchSite = req?.headers?.['sec-fetch-site'];
+    const secFetchSite = typeof rawFetchSite === 'string'
+      ? rawFetchSite.trim().toLowerCase()
+      : (Array.isArray(rawFetchSite) ? rawFetchSite.join(',').trim().toLowerCase() : '');
+    const rawFetchMode = req?.headers?.['sec-fetch-mode'];
+    const secFetchMode = typeof rawFetchMode === 'string' ? rawFetchMode.trim().toLowerCase() : '';
+    const methodUpper = String(req?.method || 'GET').toUpperCase();
+    const isSafeTopNav = allowSafeTopNav && (methodUpper === 'GET' || methodUpper === 'HEAD') && secFetchMode === 'navigate';
+    if (
+      secFetchSite === 'cross-site' ||
+      (secFetchSite === 'same-site' && !isSafeTopNav)
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'gbridge/cross_site_rejected',
+        message: 'cross-origin request rejected',
+      };
+    }
+  }
+
+  return { ok: true };
 }
 
 export function isAllowedCorsOrigin(origin) {
@@ -440,17 +576,6 @@ export function createWebAdmission() {
 }
 
 export function admitRequest(req, { mode, ctx, bearerToken, lanPort, hostPeer } = {}) {
-  // Never derive this identity from headers, URL, request body or client hello.
-  // A host-provided scope takes precedence over any legacy bridge credential.
-  if (mode === 'webServer' && hostPeer !== undefined) {
-    if (typeof hostPeer?.id !== 'string' || !hostPeer.id ||
-        hostPeer.principal?.kind !== 'owner' || !(hostPeer.signal instanceof AbortSignal) ||
-        hostPeer.signal.aborted) {
-      return { ok: false, status: 403, code: 'gbridge/forbidden', message: 'active host owner required' };
-    }
-    return { ok: true, peer: hostPeer };
-  }
-
   const headerToken = parseBearerToken(req);
   let queryToken = null;
   if (!headerToken && typeof req.url === 'string' && req.url.includes('?')) {
@@ -461,6 +586,20 @@ export function admitRequest(req, { mode, ctx, bearerToken, lanPort, hostPeer } 
     }
   }
   const reqToken = headerToken ?? queryToken;
+
+  // Never derive this identity from headers, URL, request body or client hello.
+  // A host-provided scope takes precedence over any legacy bridge credential.
+  if (mode === 'webServer' && hostPeer !== undefined) {
+    if (typeof hostPeer?.id !== 'string' || !hostPeer.id ||
+        hostPeer.principal?.kind !== 'owner' || !(hostPeer.signal instanceof AbortSignal) ||
+        hostPeer.signal.aborted) {
+      return { ok: false, status: 403, code: 'gbridge/forbidden', message: 'active host owner required' };
+    }
+    const configuredToken = bearerToken || process.env.GBRIDGE_TOKEN || undefined;
+    const viaToken = Boolean(configuredToken && reqToken && safeEqualString(reqToken, configuredToken));
+    return { ok: true, peer: hostPeer, authMethod: viaToken ? 'token' : 'host' };
+  }
+
   const resolveConnPeer = (conn) => {
     if (conn?.browserPeer && !conn.browserPeer.signal?.aborted) return conn.browserPeer;
     if (conn?.operator && !conn.operator.signal?.aborted) return conn.operator;
@@ -491,52 +630,18 @@ export function admitRequest(req, { mode, ctx, bearerToken, lanPort, hostPeer } 
       };
     }
     if (mode === 'lan' && !tokenOk && cookieOk) {
-      const secFetchSite = String(req.headers?.['sec-fetch-site'] || '').toLowerCase();
-      const secFetchMode = String(req.headers?.['sec-fetch-mode'] || '').toLowerCase();
-      const methodUpper = String(req.method || 'GET').toUpperCase();
-      const isSafeTopNav = (methodUpper === 'GET' || methodUpper === 'HEAD') && secFetchMode === 'navigate';
-      // Reject both `cross-site` AND cross-port `same-site` browser requests (except top-level navigation)
-      if (
-        secFetchSite === 'cross-site' ||
-        (secFetchSite === 'same-site' && !isSafeTopNav)
-      ) {
-        return {
-          ok: false,
-          status: 403,
-          code: 'gbridge/cross_site_rejected',
-          message: 'cross-origin cookie request rejected',
-        };
-      }
-      const originHeader = String(req.headers?.origin || '').trim();
-      const hostHeader = String(req.headers?.host || '').trim().toLowerCase();
-      if (originHeader && hostHeader) {
-        try {
-          const originHost = new URL(originHeader).host.toLowerCase();
-          if (originHost !== hostHeader) {
-            return {
-              ok: false,
-              status: 403,
-              code: 'gbridge/origin_rejected',
-              message: 'cross-origin cookie request rejected',
-            };
-          }
-        } catch {
-          return {
-            ok: false,
-            status: 403,
-            code: 'gbridge/origin_rejected',
-            message: 'malformed origin header',
-          };
-        }
+      const originCheck = validateSameOriginRequest(req, { allowSafeTopNav: true });
+      if (!originCheck.ok) {
+        return originCheck;
       }
     }
     const connection = ctx?.get?.('connection');
-    return { ok: true, peer: resolveConnPeer(connection) };
+    return { ok: true, peer: resolveConnPeer(connection), authMethod: tokenOk ? 'token' : 'cookie' };
   }
   const configuredToken = bearerToken || process.env.GBRIDGE_TOKEN || undefined;
   if (configuredToken && reqToken && safeEqualString(reqToken, configuredToken)) {
     const connection = ctx?.get?.('connection');
-    return { ok: true, peer: resolveConnPeer(connection) };
+    return { ok: true, peer: resolveConnPeer(connection), authMethod: 'token' };
   }
   const connection = ctx?.get?.('connection');
   if (!connection) {
@@ -560,7 +665,7 @@ export function admitRequest(req, { mode, ctx, bearerToken, lanPort, hostPeer } 
     if (!peer?.id || peer.signal?.aborted || (peer.principal && peer.principal.kind !== 'owner')) {
       return { ok: false, status: 403, code: 'gbridge/forbidden', message: 'host guard did not admit an owner' };
     }
-    return { ok: true, peer };
+    return { ok: true, peer, authMethod: 'host' };
   }
   if (typeof connection.requestRejection === 'function') {
     const rejection = connection.requestRejection(req);
@@ -573,7 +678,7 @@ export function admitRequest(req, { mode, ctx, bearerToken, lanPort, hostPeer } 
         message: status === 401 ? 'authentication required' : 'request rejected by host guard',
       };
     }
-    return { ok: true, peer: resolveConnPeer(connection) };
+    return { ok: true, peer: resolveConnPeer(connection), authMethod: 'host' };
   }
   return { ok: false, status: 503, code: 'gbridge/host_unavailable', message: 'DSH connection guard lacks admit/requestRejection' };
 }

@@ -18,6 +18,7 @@ import {
   sendError,
   sendJson,
   signLanCookieValue,
+  validateSameOriginRequest,
 } from './http-util.js';
 import { rejectUpgrade, upgradeWebSocket } from './ws-server.js';
 import { GatewayAdapter } from './gateway.js';
@@ -1791,8 +1792,15 @@ export function createGbridgeCore(ctx, options = {}) {
       }
       const auth = admitRequest(req, { mode, ctx, bearerToken: bearerToken ?? capturedBridgeToken, lanPort, hostPeer });
       if (!auth.ok) {
-        rejectUpgrade(socket, auth.status, auth.status === 401 ? 'Unauthorized' : 'Forbidden');
+        rejectUpgrade(socket, auth.status, auth.status === 401 ? 'Unauthorized' : (auth.status === 503 ? 'Service Unavailable' : 'Forbidden'));
         return;
+      }
+      if (mode !== 'uds' && auth.authMethod !== 'token') {
+        const originCheck = validateSameOriginRequest(req, { allowSafeTopNav: false });
+        if (!originCheck.ok) {
+          rejectUpgrade(socket, originCheck.status, 'Forbidden');
+          return;
+        }
       }
       const ws = upgradeWebSocket(req, socket, head, { peer: auth.peer });
       if (ws) {

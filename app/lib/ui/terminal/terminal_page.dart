@@ -11,6 +11,7 @@ import 'package:liquid_glass_widgets/liquid_glass_widgets.dart'
     show GlassAccessibilityData;
 import 'package:xterm/xterm.dart';
 
+import '../../data/grassbag_storage.dart';
 import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
@@ -18,6 +19,120 @@ import '../../theme/grassbag_theme.dart';
 import '../common/grassbag_sheets.dart';
 
 enum _ModLatch { off, once, locked }
+
+/// Single match location inside a terminal's scrollback + active viewport buffer.
+class TerminalSearchMatch {
+  const TerminalSearchMatch({
+    required this.lineIndex,
+    required this.startCol,
+    required this.endCol,
+  });
+
+  /// Zero-based line index in `terminal.buffer.lines`.
+  final int lineIndex;
+
+  /// Inclusive starting cell column on [lineIndex].
+  final int startCol;
+
+  /// Exclusive ending cell column on [lineIndex].
+  final int endCol;
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is TerminalSearchMatch &&
+        other.lineIndex == lineIndex &&
+        other.startCol == startCol &&
+        other.endCol == endCol;
+  }
+
+  @override
+  int get hashCode => Object.hash(lineIndex, startCol, endCol);
+
+  @override
+  String toString() =>
+      'TerminalSearchMatch(line: $lineIndex, cols: $startCol..$endCol)';
+}
+
+/// Pure buffer search engine over `xterm`'s scrollback + active viewport buffer.
+class TerminalBufferSearch {
+  TerminalBufferSearch._();
+
+  /// Scans all lines in [terminal.buffer.lines] and returns every non-overlapping
+  /// occurrence of [query], mapping UTF-16 offsets accurately onto cell columns
+  /// (including double-width CJK / emoji cells).
+  static List<TerminalSearchMatch> findMatches(
+    Terminal terminal,
+    String query, {
+    bool caseSensitive = false,
+  }) {
+    if (query.isEmpty) return const <TerminalSearchMatch>[];
+    final needle = caseSensitive ? query : query.toLowerCase();
+    final needleLen = needle.length;
+    if (needleLen == 0) return const <TerminalSearchMatch>[];
+
+    final lines = terminal.buffer.lines;
+    final matches = <TerminalSearchMatch>[];
+
+    for (var lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+      final line = lines[lineIdx];
+      final cellCount = line.length;
+      if (cellCount <= 0) continue;
+
+      final textBuf = StringBuffer();
+      final cellStarts = <int>[];
+      final cellEnds = <int>[];
+
+      for (var col = 0; col < cellCount; col++) {
+        final cp = line.getCodePoint(col);
+        if (cp == 0) continue;
+        final width = math.max(1, line.getWidth(col));
+        if (col + width > cellCount) continue;
+        final piece = String.fromCharCode(cp);
+        textBuf.write(piece);
+        for (var u = 0; u < piece.length; u++) {
+          cellStarts.add(col);
+          cellEnds.add(col + width);
+        }
+      }
+
+      if (textBuf.isEmpty) continue;
+      final rawText = textBuf.toString();
+      final haystack = caseSensitive ? rawText : rawText.toLowerCase();
+      var from = 0;
+      while (from <= haystack.length - needleLen) {
+        final idx = haystack.indexOf(needle, from);
+        if (idx < 0) break;
+        final endChar = idx + needleLen - 1;
+        if (idx < cellStarts.length && endChar < cellEnds.length) {
+          matches.add(
+            TerminalSearchMatch(
+              lineIndex: lineIdx,
+              startCol: cellStarts[idx],
+              endCol: cellEnds[endChar],
+            ),
+          );
+        }
+        from = idx + needleLen;
+      }
+    }
+
+    return matches;
+  }
+
+  /// Computes the next match index with wrap-around for Previous / Next navigation.
+  static int stepIndex(
+    int currentIndex,
+    int totalCount, {
+    required bool forward,
+  }) {
+    if (totalCount <= 0) return -1;
+    if (currentIndex < 0 || currentIndex >= totalCount) {
+      return forward ? 0 : totalCount - 1;
+    }
+    return (currentIndex + (forward ? 1 : -1) + totalCount) % totalCount;
+  }
+}
 
 enum _TermBackend { remoteWs, androidLocal, simulated }
 
@@ -292,6 +407,366 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
   List<({String path, String label})> _availableShells = const [];
   String _shellsFetchedForHostId = '';
 
+  // Real-time terminal scrollback search state
+  bool _searchOpen = false;
+  final TextEditingController _searchCtrl = TextEditingController();
+  final FocusNode _searchFocusNode = FocusNode();
+  List<TerminalSearchMatch> _searchMatches = const <TerminalSearchMatch>[];
+  int _searchMatchIndex = -1;
+  final List<TerminalHighlight> _searchHighlights = <TerminalHighlight>[];
+  Terminal? _searchObservedTerminal;
+  Timer? _searchRefreshDebounce;
+
+  // Quick command snippets bar state
+  bool _snippetsExpanded = false;
+  List<TerminalCommandSnippet> _snippets =
+      List<TerminalCommandSnippet>.of(kDefaultTerminalCommandSnippets);
+  final ScrollController _snippetsScrollCtrl = ScrollController();
+
+  Future<void> _loadSnippets() async {
+    final loaded = await GrassBagStorage.instance.loadTerminalSnippets();
+    if (!mounted) return;
+    setState(() {
+      _snippets = loaded;
+    });
+  }
+
+  Future<void> _persistSnippets(List<TerminalCommandSnippet> next) async {
+    if (mounted) {
+      setState(() {
+        _snippets = List<TerminalCommandSnippet>.of(next);
+      });
+    } else {
+      _snippets = List<TerminalCommandSnippet>.of(next);
+    }
+    await GrassBagStorage.instance.saveTerminalSnippets(_snippets);
+  }
+
+  void _sendSnippetCommand(
+    TerminalCommandSnippet snippet, {
+    bool? executeOverride,
+  }) {
+    if (_tabs.isEmpty) return;
+    final tab = _tabs[_activeIndex];
+    if (tab.closed) return;
+    final shouldExecute = executeOverride ?? snippet.autoSubmit;
+    final clearCtrl = _ctrl == _ModLatch.once;
+    final clearAlt = _alt == _ModLatch.once;
+    if (clearCtrl || clearAlt) {
+      setState(() {
+        if (clearCtrl) _ctrl = _ModLatch.off;
+        if (clearAlt) _alt = _ModLatch.off;
+      });
+    }
+    GrassBagHaptics.selection();
+    _bypassLatchTransform = true;
+    try {
+      tab.terminal.textInput(
+        shouldExecute ? '${snippet.command}\r' : snippet.command,
+      );
+    } finally {
+      _bypassLatchTransform = false;
+    }
+    _scrollTabToBottomAndFocus(tab, focus: false);
+  }
+
+  void _openSnippetEditorSheet({TerminalCommandSnippet? editing}) {
+    final tier = ref.read(appProvider).glassTier;
+    showGrassBagSheet<void>(
+      context,
+      title: editing == null ? '新增命令片段' : '编辑命令片段',
+      icon: editing == null ? CupertinoIcons.plus_circle : CupertinoIcons.pencil,
+      preferredHeight: editing == null ? 310 : 356,
+      bodyBuilder: (sheetCtx) => _TerminalSnippetEditorSheetBody(
+        initial: editing,
+        tier: tier,
+        onSave: (label, command, autoSubmit) {
+          final cleanCmd = command.trim();
+          if (cleanCmd.isEmpty) return;
+          final cleanLabel = label.trim();
+          final next = List<TerminalCommandSnippet>.of(_snippets);
+          if (editing == null) {
+            next.add(
+              TerminalCommandSnippet(
+                id: 'snip_${DateTime.now().microsecondsSinceEpoch}',
+                label: cleanLabel.isEmpty ? cleanCmd : cleanLabel,
+                command: cleanCmd,
+                autoSubmit: autoSubmit,
+              ),
+            );
+          } else {
+            final idx = next.indexWhere((s) => s.id == editing.id);
+            final updated = editing.copyWith(
+              label: cleanLabel.isEmpty ? cleanCmd : cleanLabel,
+              command: cleanCmd,
+              autoSubmit: autoSubmit,
+            );
+            if (idx >= 0) {
+              next[idx] = updated;
+            } else {
+              next.add(updated);
+            }
+          }
+          unawaited(_persistSnippets(next));
+          Navigator.of(sheetCtx).pop();
+        },
+        onDelete: editing == null
+            ? null
+            : () {
+                final next = _snippets
+                    .where((s) => s.id != editing.id)
+                    .toList(growable: false);
+                unawaited(_persistSnippets(next));
+                Navigator.of(sheetCtx).pop();
+              },
+        onCancel: () => Navigator.of(sheetCtx).pop(),
+      ),
+    );
+  }
+
+  void _deleteSnippet(TerminalCommandSnippet snippet) {
+    final next = _snippets.where((s) => s.id != snippet.id).toList(growable: false);
+    unawaited(_persistSnippets(next));
+  }
+
+  void _restoreDefaultSnippets() {
+    unawaited(_persistSnippets(kDefaultTerminalCommandSnippets));
+  }
+
+  void _attachSearchTerminalListener(Terminal? terminal) {
+    if (identical(_searchObservedTerminal, terminal)) return;
+    _searchObservedTerminal?.removeListener(_onSearchObservedTerminalChanged);
+    _searchObservedTerminal = terminal;
+    if (terminal != null && _searchOpen) {
+      terminal.addListener(_onSearchObservedTerminalChanged);
+    }
+  }
+
+  void _detachSearchTerminalListener() {
+    _searchObservedTerminal?.removeListener(_onSearchObservedTerminalChanged);
+    _searchObservedTerminal = null;
+    _searchRefreshDebounce?.cancel();
+    _searchRefreshDebounce = null;
+  }
+
+  void _onSearchObservedTerminalChanged() {
+    if (!mounted || !_searchOpen || _searchCtrl.text.isEmpty) return;
+    _searchRefreshDebounce?.cancel();
+    _searchRefreshDebounce = Timer(const Duration(milliseconds: 120), () {
+      if (!mounted || !_searchOpen || _searchCtrl.text.isEmpty) return;
+      _runSearch(scrollToCurrent: false);
+    });
+  }
+
+  void _clearSearchHighlights() {
+    if (_searchHighlights.isEmpty) return;
+    for (final h in _searchHighlights) {
+      h.p1.dispose();
+      h.p2.dispose();
+      h.dispose();
+    }
+    _searchHighlights.clear();
+  }
+
+  void _openSearch() {
+    if (_tabs.isEmpty) return;
+    GrassBagHaptics.selection();
+    setState(() {
+      _searchOpen = true;
+    });
+    _attachSearchTerminalListener(_tabs[_activeIndex].terminal);
+    if (_searchCtrl.text.isNotEmpty) {
+      _runSearch(scrollToCurrent: true);
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_searchOpen) return;
+      _searchFocusNode.requestFocus();
+    });
+  }
+
+  void _closeSearch({bool restoreFocus = true}) {
+    _clearSearchHighlights();
+    _detachSearchTerminalListener();
+    if (_searchFocusNode.hasFocus) {
+      _searchFocusNode.unfocus();
+    }
+    if (mounted) {
+      setState(() {
+        _searchOpen = false;
+        _searchMatches = const <TerminalSearchMatch>[];
+        _searchMatchIndex = -1;
+      });
+    } else {
+      _searchOpen = false;
+      _searchMatches = const <TerminalSearchMatch>[];
+      _searchMatchIndex = -1;
+    }
+    if (restoreFocus && mounted && _tabs.isNotEmpty) {
+      _focusTab(_activeIndex);
+    }
+  }
+
+  void _toggleSearch() {
+    if (_searchOpen) {
+      _closeSearch(restoreFocus: true);
+    } else {
+      _openSearch();
+    }
+  }
+
+  void _runSearch({required bool scrollToCurrent}) {
+    _clearSearchHighlights();
+    if (!_searchOpen || _tabs.isEmpty) return;
+    final tab = _tabs[_activeIndex];
+    if (tab.closed) return;
+    _attachSearchTerminalListener(tab.terminal);
+
+    final query = _searchCtrl.text;
+    if (query.isEmpty) {
+      if (mounted) {
+        setState(() {
+          _searchMatches = const <TerminalSearchMatch>[];
+          _searchMatchIndex = -1;
+        });
+      }
+      return;
+    }
+
+    final matches = TerminalBufferSearch.findMatches(tab.terminal, query);
+    final int nextIndex;
+    if (matches.isEmpty) {
+      nextIndex = -1;
+    } else if (_searchMatchIndex >= 0 && _searchMatchIndex < matches.length) {
+      nextIndex = _searchMatchIndex;
+    } else {
+      nextIndex = 0;
+    }
+
+    if (mounted) {
+      setState(() {
+        _searchMatches = matches;
+        _searchMatchIndex = nextIndex;
+      });
+    } else {
+      _searchMatches = matches;
+      _searchMatchIndex = nextIndex;
+    }
+
+    if (nextIndex >= 0) {
+      _applySearchHighlights(tab, matches, nextIndex);
+      if (scrollToCurrent) {
+        _scrollToSearchMatch(tab, matches[nextIndex]);
+      }
+    }
+  }
+
+  void _stepSearchMatch({required bool forward}) {
+    if (!_searchOpen || _tabs.isEmpty || _searchMatches.isEmpty) return;
+    final tab = _tabs[_activeIndex];
+    if (tab.closed) return;
+    final next = TerminalBufferSearch.stepIndex(
+      _searchMatchIndex,
+      _searchMatches.length,
+      forward: forward,
+    );
+    if (next < 0) return;
+    GrassBagHaptics.selection();
+    setState(() {
+      _searchMatchIndex = next;
+    });
+    _clearSearchHighlights();
+    _applySearchHighlights(tab, _searchMatches, next);
+    _scrollToSearchMatch(tab, _searchMatches[next]);
+  }
+
+  void _applySearchHighlights(
+    _LocalTermTab tab,
+    List<TerminalSearchMatch> matches,
+    int activeIndex,
+  ) {
+    if (tab.closed || matches.isEmpty || !mounted) return;
+    final t = GrassBagTokens.of(context);
+    final termTheme = _resolveTerminalTheme(t);
+    final darkTerm = GrassBagTokens.resolve(t.accent, Brightness.dark);
+    final lines = tab.terminal.buffer.lines;
+
+    // Subtle full-line band on the active hit line so the user spots it immediately.
+    if (activeIndex >= 0 && activeIndex < matches.length) {
+      final activeMatch = matches[activeIndex];
+      if (activeMatch.lineIndex >= 0 && activeMatch.lineIndex < lines.length) {
+        final activeLine = lines[activeMatch.lineIndex];
+        final lineWidth = math.max(1, tab.terminal.viewWidth);
+        final rowStart = activeLine.createAnchor(0);
+        final rowEnd = activeLine.createAnchor(lineWidth);
+        _searchHighlights.add(
+          tab.terminalController.highlight(
+            p1: rowStart,
+            p2: rowEnd,
+            color: darkTerm.primaryHi.withValues(alpha: 0.18),
+          ),
+        );
+      }
+    }
+
+    // Cap rendered highlight anchors around the active hit so 1000+ hit logs stay 120fps.
+    const maxRenderedHighlights = 400;
+    final int windowStart;
+    final int windowEnd;
+    if (matches.length <= maxRenderedHighlights) {
+      windowStart = 0;
+      windowEnd = matches.length;
+    } else {
+      final half = maxRenderedHighlights ~/ 2;
+      windowStart = (activeIndex - half).clamp(0, matches.length - maxRenderedHighlights);
+      windowEnd = windowStart + maxRenderedHighlights;
+    }
+
+    for (var i = windowStart; i < windowEnd; i++) {
+      final m = matches[i];
+      if (m.lineIndex < 0 || m.lineIndex >= lines.length) continue;
+      final line = lines[m.lineIndex];
+      final p1 = line.createAnchor(m.startCol);
+      final p2 = line.createAnchor(m.endCol);
+      final isCurrent = i == activeIndex;
+      _searchHighlights.add(
+        tab.terminalController.highlight(
+          p1: p1,
+          p2: p2,
+          color: isCurrent
+              ? termTheme.searchHitBackgroundCurrent
+              : termTheme.searchHitBackground,
+        ),
+      );
+    }
+  }
+
+  void _scrollToSearchMatch(_LocalTermTab tab, TerminalSearchMatch match) {
+    if (!tab.scrollController.hasClients) return;
+    final pos = tab.scrollController.position;
+    if (!pos.hasContentDimensions || !pos.hasViewportDimension) return;
+    double lineHeight = _fontSize * 1.35;
+    try {
+      final rt = tab.viewKey.currentState?.renderTerminal;
+      if (rt != null && rt.lineHeight > 0) {
+        lineHeight = rt.lineHeight;
+      }
+    } catch (_) {}
+    final rawTarget = match.lineIndex * lineHeight - pos.viewportDimension * 0.35;
+    final target = rawTarget.clamp(pos.minScrollExtent, pos.maxScrollExtent);
+    if ((target - tab.scrollController.offset).abs() < 1.0) return;
+    if (mounted && GrassBagMotion.reduceMotion(context)) {
+      tab.scrollController.jumpTo(target);
+    } else {
+      unawaited(
+        tab.scrollController.animateTo(
+          target,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+        ),
+      );
+    }
+  }
+
   Future<void> _refreshAvailableShells(GbridgeClient client, String hostId) async {
     if (_shellsFetchedForHostId == hostId && _availableShells.isNotEmpty) return;
     _shellsFetchedForHostId = hostId;
@@ -498,6 +973,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
       idx = currentIdx;
     }
     final hadFocus = _tabs.any((t) => t.focusNode.hasFocus);
+    _clearSearchHighlights();
     setState(() {
       _tabs.removeAt(idx);
       if (_activeIndex >= _tabs.length) {
@@ -509,7 +985,9 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
       _alt = _ModLatch.off;
     });
     _teardownTabs([closing], deferResourceDispose: true);
-    if (hadFocus) {
+    if (_searchOpen) {
+      _runSearch(scrollToCurrent: false);
+    } else if (hadFocus) {
       _focusTab(_activeIndex);
     }
   }
@@ -849,6 +1327,8 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     final appSnap = ref.read(appProvider);
     _boundIsTemporary = appSnap.isTemporaryChat;
     _boundRenderGen = appSnap.sessionRenderGen;
+    _clearSearchHighlights();
+    _detachSearchTerminalListener();
     final oldTabs = List<_LocalTermTab>.of(_tabs);
     _tabs.clear();
     _activeIndex = 0;
@@ -880,6 +1360,8 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
 
   void _resetForHostSwitch() {
     final prevHostId = _boundHostId;
+    _clearSearchHighlights();
+    _detachSearchTerminalListener();
     final oldTabs = List<_LocalTermTab>.of(_tabs);
     final prevActiveIdx = _activeIndex;
     final prevLabelSeq = _tabLabelSeq;
@@ -955,11 +1437,14 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
           : const [],
     );
     final hadFocus = _tabs.any((t) => t.focusNode.hasFocus);
+    _clearSearchHighlights();
     setState(() {
       _tabs[_activeIndex] = replacement;
     });
     _teardownTabs([old], deferResourceDispose: true);
-    if (hadFocus) {
+    if (_searchOpen) {
+      _runSearch(scrollToCurrent: false);
+    } else if (hadFocus) {
       _focusTab(_activeIndex);
     }
     if (backend == _TermBackend.remoteWs && live != null) {
@@ -989,10 +1474,16 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
       _tabPulseCurve,
     );
     _initTabsForActiveHost();
+    unawaited(_loadSnippets());
   }
 
   @override
   void dispose() {
+    _clearSearchHighlights();
+    _detachSearchTerminalListener();
+    _searchCtrl.dispose();
+    _searchFocusNode.dispose();
+    _snippetsScrollCtrl.dispose();
     _tabScrollCtrl.dispose();
     _extraKeysScrollCtrl.dispose();
     _extraKeysRow2ScrollCtrl.dispose();
@@ -2014,6 +2505,18 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
             Offset(media.size.width - 24, media.viewPadding.top + 62),
         headerTitle: '终端选项 · $envLabel',
         items: [
+          GrassBagContextMenuItem(
+            label: _searchOpen ? '关闭输出搜索' : '搜索终端输出',
+            icon: CupertinoIcons.search,
+            selected: _searchOpen,
+            onTap: _toggleSearch,
+          ),
+          GrassBagContextMenuItem(
+            label: _snippetsExpanded ? '收起常用命令片段' : '展开常用命令片段',
+            icon: CupertinoIcons.bolt_fill,
+            selected: _snippetsExpanded,
+            onTap: () => setState(() => _snippetsExpanded = !_snippetsExpanded),
+          ),
           if (activeTab.terminalController.selection != null)
             GrassBagContextMenuItem(
               label: '复制选中文本',
@@ -2405,6 +2908,17 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
           const SizedBox(width: 8),
         ],
         if (!showLightweightGuidance) ...[
+          GrassBagGlassCircleButton(
+            key: const ValueKey('term-search-button'),
+            icon: CupertinoIcons.search,
+            iconSize: 16,
+            iconColor: _searchOpen ? t.primary : null,
+            tooltip: _searchOpen ? '关闭搜索' : '搜索终端输出',
+            tier: glassTier,
+            useOwnLayer: false,
+            onTap: _toggleSearch,
+          ),
+          const SizedBox(width: 6),
           Builder(
             builder: (quoteBtnCtx) => GrassBagGlassCircleButton(
               icon: CupertinoIcons.quote_bubble,
@@ -2421,7 +2935,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
               },
             ),
           ),
-          const SizedBox(width: 8),
+          const SizedBox(width: 6),
         ],
         Builder(
           builder: (btnCtx) => GrassBagGlassCircleButton(
@@ -2683,6 +3197,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                             onTap: () {
                               if (_activeIndex == idx) return;
                               final hadFocus = _tabs.any((tabItem) => tabItem.focusNode.hasFocus);
+                              _clearSearchHighlights();
                               setState(() {
                                 _activeIndex = idx;
                                 _ctrl = _ModLatch.off;
@@ -2691,7 +3206,9 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                               if (!GrassBagMotion.reduceMotion(context)) {
                                 _tabPulseCtrl.forward(from: 0.0);
                               }
-                              if (hadFocus) {
+                              if (_searchOpen) {
+                                _runSearch(scrollToCurrent: false);
+                              } else if (hadFocus) {
                                 _focusTab(idx);
                               }
                             },
@@ -2879,7 +3396,11 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                     ),
                                     child: Stack(
                                       children: [
-                                        IndexedStack(
+                                        Padding(
+                                          padding: EdgeInsets.only(
+                                            top: _searchOpen ? 50 : 0,
+                                          ),
+                                          child: IndexedStack(
                                           index: _activeIndex,
                                           children: [
                                             for (var idx = 0; idx < _tabs.length; idx++)
@@ -2926,13 +3447,42 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                                   ),
                                                 );
                                               }(),
-                                          ],
+                                            ],
+                                          ),
                                         ),
+                                        // Floating real-time scrollback search bar
+                                        if (_searchOpen)
+                                          Positioned(
+                                            top: 6,
+                                            left: 6,
+                                            right: 6,
+                                            child: _TerminalSearchBar(
+                                              controller: _searchCtrl,
+                                              focusNode: _searchFocusNode,
+                                              darkTerm: darkTerm,
+                                              tier: consoleTier,
+                                              matchCount: _searchMatches.length,
+                                              currentMatchIndex: _searchMatchIndex,
+                                              onChanged: (_) =>
+                                                  _runSearch(scrollToCurrent: true),
+                                              onPrevious: () =>
+                                                  _stepSearchMatch(forward: false),
+                                              onNext: () =>
+                                                  _stepSearchMatch(forward: true),
+                                              onClearQuery: () {
+                                                _searchCtrl.clear();
+                                                _runSearch(scrollToCurrent: false);
+                                                _searchFocusNode.requestFocus();
+                                              },
+                                              onClose: () =>
+                                                  _closeSearch(restoreFocus: true),
+                                            ),
+                                          ),
                                         // Persistent modifier-latch indicator on the console frame so
                                         // locked Ctrl/Alt is NEVER forgotten when the key bar is scrolled!
                                         if (_ctrl != _ModLatch.off || _alt != _ModLatch.off)
                                           Positioned(
-                                            top: 8,
+                                            top: _searchOpen ? 56 : 8,
                                             right: 8,
                                             child: Tooltip(
                                               message: '点击取消修饰键锁定',
@@ -3305,6 +3855,36 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                   ),
                                 ),
                               ),
+                              AnimatedSize(
+                                duration: GrassBagMotion.duration(
+                                  context,
+                                  const Duration(milliseconds: 170),
+                                ),
+                                curve: Curves.easeOutCubic,
+                                alignment: Alignment.bottomCenter,
+                                child: _snippetsExpanded
+                                    ? _TerminalSnippetsBar(
+                                        snippets: _snippets,
+                                        scrollController: _snippetsScrollCtrl,
+                                        darkTerm: darkTerm,
+                                        tier: consoleTier,
+                                        onRunSnippet: (s) => _sendSnippetCommand(s),
+                                        onInsertOnly: (s) => _sendSnippetCommand(
+                                          s,
+                                          executeOverride: false,
+                                        ),
+                                        onExecuteNow: (s) => _sendSnippetCommand(
+                                          s,
+                                          executeOverride: true,
+                                        ),
+                                        onAddSnippet: () => _openSnippetEditorSheet(),
+                                        onEditSnippet: (s) =>
+                                            _openSnippetEditorSheet(editing: s),
+                                        onDeleteSnippet: _deleteSnippet,
+                                        onRestoreDefaults: _restoreDefaultSnippets,
+                                      )
+                                    : const SizedBox.shrink(),
+                              ),
                               if (!GrassBagAppleNativeUi.isMacOs &&
                                   ((!kIsWeb &&
                                           (defaultTargetPlatform == TargetPlatform.android ||
@@ -3638,46 +4218,158 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                                   ),
                                                 ),
                                               ],
-                                              if (narrowDock)
+                                              if (narrowDock && useTwoRows)
                                                 Padding(
-                                                  padding: const EdgeInsets.fromLTRB(2, 7.5, 5, 7.5),
+                                                  padding: const EdgeInsets.fromLTRB(2, 7, 5, 7),
+                                                  child: Column(
+                                                    children: [
+                                                      Expanded(
+                                                        child: Tooltip(
+                                                          message: _snippetsExpanded
+                                                              ? '收起常用命令片段栏'
+                                                              : '展开常用命令片段栏',
+                                                          child: GrassBagSpringTap(
+                                                            key: const ValueKey(
+                                                              'term-snippets-toggle',
+                                                            ),
+                                                            onTap: () {
+                                                              GrassBagHaptics.selection();
+                                                              setState(
+                                                                () => _snippetsExpanded =
+                                                                    !_snippetsExpanded,
+                                                              );
+                                                            },
+                                                            pressedScale: 0.91,
+                                                            borderRadius: 10.5,
+                                                            enablePointerGlow: false,
+                                                            haptic: false,
+                                                            child: _TerminalGlassKeycap(
+                                                              darkTerm: darkTerm,
+                                                              tier: consoleTier,
+                                                              active: _snippetsExpanded,
+                                                              width: 32,
+                                                              horizontalPadding: 0,
+                                                              child: Icon(
+                                                                CupertinoIcons.bolt_fill,
+                                                                size: 14,
+                                                                color: _snippetsExpanded
+                                                                    ? Colors.white
+                                                                    : darkTerm.primaryHi,
+                                                              ),
+                                                            ),
+                                                          ),
+                                                        ),
+                                                      ),
+                                                      const SizedBox(height: 4),
+                                                      Expanded(
+                                                        child: Tooltip(
+                                                          message: '切换单排按键栏',
+                                                          child: GrassBagSpringTap(
+                                                            key: const ValueKey(
+                                                              'term-toggle-two-row-keys',
+                                                            ),
+                                                            onTap: () => setState(
+                                                              () => _twoRowExtraKeysOverride =
+                                                                  false,
+                                                            ),
+                                                            pressedScale: 0.91,
+                                                            borderRadius: 10.5,
+                                                            enablePointerGlow: false,
+                                                            haptic: true,
+                                                            child: _TerminalGlassKeycap(
+                                                              darkTerm: darkTerm,
+                                                              tier: consoleTier,
+                                                              active: false,
+                                                              width: 32,
+                                                              horizontalPadding: 0,
+                                                              child: Icon(
+                                                                CupertinoIcons
+                                                                    .rectangle_compress_vertical,
+                                                                size: 14,
+                                                                color: darkTerm.primaryHi,
+                                                              ),
+                                                            ),
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                )
+                                              else ...[
+                                                Padding(
+                                                  padding: const EdgeInsets.fromLTRB(2, 7.5, 3, 7.5),
                                                   child: Tooltip(
-                                                    message: useTwoRows
-                                                        ? '切换单排按键栏'
-                                                        : '展开双排完整按键栏',
+                                                    message: _snippetsExpanded
+                                                        ? '收起常用命令片段栏'
+                                                        : '展开常用命令片段栏',
                                                     child: GrassBagSpringTap(
                                                       key: const ValueKey(
-                                                        'term-toggle-two-row-keys',
+                                                        'term-snippets-toggle',
                                                       ),
-                                                      onTap: () => setState(
-                                                        () => _twoRowExtraKeysOverride = !useTwoRows,
-                                                      ),
+                                                      onTap: () {
+                                                        GrassBagHaptics.selection();
+                                                        setState(
+                                                          () => _snippetsExpanded =
+                                                              !_snippetsExpanded,
+                                                        );
+                                                      },
                                                       pressedScale: 0.91,
                                                       borderRadius: 10.5,
                                                       enablePointerGlow: false,
-                                                      haptic: true,
+                                                      haptic: false,
                                                       child: _TerminalGlassKeycap(
                                                         darkTerm: darkTerm,
                                                         tier: consoleTier,
-                                                        active: false,
+                                                        active: _snippetsExpanded,
                                                         width: 32,
-                                                        height: useTwoRows ? 74 : 36,
+                                                        height: 36,
                                                         horizontalPadding: 0,
                                                         child: Icon(
-                                                          useTwoRows
-                                                              ? CupertinoIcons
-                                                                  .rectangle_compress_vertical
-                                                              : CupertinoIcons
-                                                                  .rectangle_expand_vertical,
+                                                          CupertinoIcons.bolt_fill,
                                                           size: 14.5,
-                                                          color: useTwoRows
-                                                              ? darkTerm.primaryHi
-                                                              : Colors.white.withValues(alpha: 0.90),
+                                                          color: _snippetsExpanded
+                                                              ? Colors.white
+                                                              : darkTerm.primaryHi,
                                                         ),
                                                       ),
                                                     ),
                                                   ),
                                                 ),
+                                                if (narrowDock)
+                                                  Padding(
+                                                    padding: const EdgeInsets.fromLTRB(2, 7.5, 5, 7.5),
+                                                    child: Tooltip(
+                                                      message: '展开双排完整按键栏',
+                                                      child: GrassBagSpringTap(
+                                                        key: const ValueKey(
+                                                          'term-toggle-two-row-keys',
+                                                        ),
+                                                        onTap: () => setState(
+                                                          () => _twoRowExtraKeysOverride = true,
+                                                        ),
+                                                        pressedScale: 0.91,
+                                                        borderRadius: 10.5,
+                                                        enablePointerGlow: false,
+                                                        haptic: true,
+                                                        child: _TerminalGlassKeycap(
+                                                          darkTerm: darkTerm,
+                                                          tier: consoleTier,
+                                                          active: false,
+                                                          width: 32,
+                                                          height: 36,
+                                                          horizontalPadding: 0,
+                                                          child: Icon(
+                                                            CupertinoIcons
+                                                                .rectangle_expand_vertical,
+                                                            size: 14.5,
+                                                            color: Colors.white
+                                                                .withValues(alpha: 0.90),
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ),
+                                              ],
                                               if (!kIsWeb &&
                                                   (defaultTargetPlatform ==
                                                           TargetPlatform.android ||
@@ -4484,6 +5176,590 @@ class _RenameTerminalTabSheetBodyState extends State<_RenameTerminalTabSheetBody
             ),
           ],
         ),
+      ],
+    );
+  }
+}
+
+/// Compact Liquid Glass floating search bar over the terminal viewport.
+class _TerminalSearchBar extends StatelessWidget {
+  const _TerminalSearchBar({
+    required this.controller,
+    required this.focusNode,
+    required this.darkTerm,
+    required this.tier,
+    required this.matchCount,
+    required this.currentMatchIndex,
+    required this.onChanged,
+    required this.onPrevious,
+    required this.onNext,
+    required this.onClearQuery,
+    required this.onClose,
+  });
+
+  final TextEditingController controller;
+  final FocusNode focusNode;
+  final GrassBagTokens darkTerm;
+  final GrassBagGlassTier tier;
+  final int matchCount;
+  final int currentMatchIndex;
+  final ValueChanged<String> onChanged;
+  final VoidCallback onPrevious;
+  final VoidCallback onNext;
+  final VoidCallback onClearQuery;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    final reduceTransparency =
+        GlassAccessibilityData.of(context).reduceTransparency;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+    final effectiveTier = (highContrast || reduceTransparency)
+        ? GrassBagGlassTier.solid
+        : GrassBagGlassConfig.applyThermalRelief(tier);
+    final isSolid = effectiveTier == GrassBagGlassTier.solid;
+    final isFrosted = !isSolid && effectiveTier == GrassBagGlassTier.frosted;
+
+    final query = controller.text;
+    final hasQuery = query.isNotEmpty;
+    final hasMatches = matchCount > 0 && currentMatchIndex >= 0;
+    final countText = hasMatches ? '${currentMatchIndex + 1} / $matchCount' : '0 / 0';
+
+    final barBg = highContrast
+        ? Color.lerp(darkTerm.codeBar, Colors.black, 0.16)!
+        : (isSolid
+            ? Color.lerp(darkTerm.codeBar, Colors.white, 0.06)!
+            : Color.lerp(darkTerm.codeBar, Colors.white, 0.08)!.withValues(
+                alpha: isFrosted ? 0.95 : 0.90,
+              ));
+
+    final barSurface = Container(
+      key: const ValueKey('term-search-bar'),
+      height: 40,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      decoration: ShapeDecoration(
+        color: barBg,
+        shape: RoundedSuperellipseBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: highContrast
+              ? BorderSide(color: darkTerm.sepStrong, width: 1.0)
+              : (isSolid
+                  ? BorderSide(
+                      color: Colors.white.withValues(alpha: 0.16),
+                      width: 0.6,
+                    )
+                  : BorderSide.none),
+        ),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            CupertinoIcons.search,
+            size: 14.5,
+            color: hasQuery ? darkTerm.primaryHi : Colors.white.withValues(alpha: 0.62),
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: TextField(
+              key: const ValueKey('term-search-input'),
+              controller: controller,
+              focusNode: focusNode,
+              onChanged: onChanged,
+              onSubmitted: (_) => onNext(),
+              textInputAction: TextInputAction.search,
+              style: const TextStyle(
+                fontFamily: 'monospace',
+                fontSize: 12.5,
+                color: Colors.white,
+                height: 1.2,
+              ),
+              cursorColor: darkTerm.primaryHi,
+              decoration: InputDecoration(
+                isDense: true,
+                border: InputBorder.none,
+                contentPadding: const EdgeInsets.symmetric(vertical: 6),
+                hintText: '搜索终端输出…',
+                hintStyle: TextStyle(
+                  fontSize: 12.5,
+                  color: Colors.white.withValues(alpha: 0.45),
+                ),
+              ),
+            ),
+          ),
+          if (hasQuery) ...[
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: onClearQuery,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+                child: Icon(
+                  CupertinoIcons.xmark_circle_fill,
+                  size: 14,
+                  color: Colors.white.withValues(alpha: 0.48),
+                ),
+              ),
+            ),
+            Container(
+              key: const ValueKey('term-search-count'),
+              margin: const EdgeInsets.only(right: 4),
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              decoration: ShapeDecoration(
+                color: hasMatches
+                    ? darkTerm.primary.withValues(alpha: 0.26)
+                    : darkTerm.err.withValues(alpha: 0.26),
+                shape: const StadiumBorder(),
+              ),
+              child: Text(
+                countText,
+                style: TextStyle(
+                  fontFamily: 'monospace',
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  color: hasMatches ? Colors.white : const Color(0xFFF3A7A1),
+                ),
+              ),
+            ),
+          ],
+          _SearchNavIconButton(
+            buttonKey: const ValueKey('term-search-prev'),
+            icon: CupertinoIcons.chevron_up,
+            tooltip: '上一条匹配',
+            enabled: hasMatches,
+            onTap: onPrevious,
+          ),
+          _SearchNavIconButton(
+            buttonKey: const ValueKey('term-search-next'),
+            icon: CupertinoIcons.chevron_down,
+            tooltip: '下一条匹配',
+            enabled: hasMatches,
+            onTap: onNext,
+          ),
+          _SearchNavIconButton(
+            buttonKey: const ValueKey('term-search-close'),
+            icon: CupertinoIcons.xmark,
+            tooltip: '关闭搜索',
+            enabled: true,
+            onTap: onClose,
+          ),
+        ],
+      ),
+    );
+
+    if (isSolid || highContrast) return barSurface;
+    return CustomPaint(
+      foregroundPainter: GrassBagFresnelRimPainter(
+        isDark: true,
+        borderRadius: 14,
+        accent: hasQuery ? darkTerm.primaryHi : null,
+        tinted: hasQuery,
+        frosted: isFrosted,
+        paintTopSheen: false,
+        strokeWidth: 0.58,
+      ),
+      child: barSurface,
+    );
+  }
+}
+
+class _SearchNavIconButton extends StatelessWidget {
+  const _SearchNavIconButton({
+    required this.buttonKey,
+    required this.icon,
+    required this.tooltip,
+    required this.enabled,
+    required this.onTap,
+  });
+
+  final Key buttonKey;
+  final IconData icon;
+  final String tooltip;
+  final bool enabled;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: tooltip,
+      child: GestureDetector(
+        key: buttonKey,
+        behavior: HitTestBehavior.opaque,
+        onTap: enabled ? onTap : null,
+        child: SizedBox(
+          width: 28,
+          height: 32,
+          child: Center(
+            child: Icon(
+              icon,
+              size: 14,
+              color: enabled
+                  ? Colors.white.withValues(alpha: 0.92)
+                  : Colors.white.withValues(alpha: 0.28),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Compact expandable horizontal capsule strip for quick terminal command snippets.
+class _TerminalSnippetsBar extends StatelessWidget {
+  const _TerminalSnippetsBar({
+    required this.snippets,
+    required this.scrollController,
+    required this.darkTerm,
+    required this.tier,
+    required this.onRunSnippet,
+    required this.onInsertOnly,
+    required this.onExecuteNow,
+    required this.onAddSnippet,
+    required this.onEditSnippet,
+    required this.onDeleteSnippet,
+    required this.onRestoreDefaults,
+  });
+
+  final List<TerminalCommandSnippet> snippets;
+  final ScrollController scrollController;
+  final GrassBagTokens darkTerm;
+  final GrassBagGlassTier tier;
+  final ValueChanged<TerminalCommandSnippet> onRunSnippet;
+  final ValueChanged<TerminalCommandSnippet> onInsertOnly;
+  final ValueChanged<TerminalCommandSnippet> onExecuteNow;
+  final VoidCallback onAddSnippet;
+  final ValueChanged<TerminalCommandSnippet> onEditSnippet;
+  final ValueChanged<TerminalCommandSnippet> onDeleteSnippet;
+  final VoidCallback onRestoreDefaults;
+
+  @override
+  Widget build(BuildContext context) {
+    final reduceTransparency =
+        GlassAccessibilityData.of(context).reduceTransparency;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+    final effectiveTier = (highContrast || reduceTransparency)
+        ? GrassBagGlassTier.solid
+        : GrassBagGlassConfig.applyThermalRelief(tier);
+    final isSolid = effectiveTier == GrassBagGlassTier.solid;
+    final isFrosted = !isSolid && effectiveTier == GrassBagGlassTier.frosted;
+
+    return Container(
+      key: const ValueKey('term-snippets-bar'),
+      height: 42,
+      decoration: BoxDecoration(
+        color: isSolid
+            ? Color.lerp(darkTerm.codeBar, Colors.black, 0.10)!
+            : darkTerm.codeBar.withValues(alpha: isFrosted ? 0.88 : 0.78),
+        border: Border(
+          top: BorderSide(
+            color: highContrast
+                ? darkTerm.sepStrong
+                : Colors.white.withValues(alpha: 0.10),
+            width: highContrast ? 1.0 : 0.5,
+          ),
+        ),
+      ),
+      child: Row(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(8, 5, 4, 5),
+            child: Tooltip(
+              message: '新增常用命令片段',
+              child: GrassBagSpringTap(
+                key: const ValueKey('term-snippets-add'),
+                onTap: onAddSnippet,
+                pressedScale: 0.90,
+                borderRadius: 999,
+                enablePointerGlow: false,
+                haptic: true,
+                child: Container(
+                  width: 30,
+                  height: 30,
+                  decoration: ShapeDecoration(
+                    color: darkTerm.primary.withValues(alpha: isSolid ? 0.34 : 0.24),
+                    shape: StadiumBorder(
+                      side: BorderSide(
+                        color: darkTerm.primaryHi.withValues(alpha: 0.45),
+                        width: 0.6,
+                      ),
+                    ),
+                  ),
+                  alignment: Alignment.center,
+                  child: Icon(
+                    CupertinoIcons.add,
+                    size: 15,
+                    color: darkTerm.primaryHi,
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Expanded(
+            child: snippets.isEmpty
+                ? Row(
+                    children: [
+                      const SizedBox(width: 6),
+                      Text(
+                        '暂无命令片段',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: Colors.white.withValues(alpha: 0.55),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      GestureDetector(
+                        onTap: onRestoreDefaults,
+                        child: Text(
+                          '恢复默认',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: darkTerm.primaryHi,
+                          ),
+                        ),
+                      ),
+                    ],
+                  )
+                : _TerminalAlphaFadeStrip(
+                    controller: scrollController,
+                    fadeWidth: 20.0,
+                    child: ListView.separated(
+                      controller: scrollController,
+                      scrollDirection: Axis.horizontal,
+                      physics: const BouncingScrollPhysics(),
+                      padding: const EdgeInsets.fromLTRB(4, 6, 12, 6),
+                      itemCount: snippets.length,
+                      separatorBuilder: (_, __) => const SizedBox(width: 6),
+                      itemBuilder: (_, idx) {
+                        final snippet = snippets[idx];
+                        return GrassBagGlassLongPressTrigger(
+                          tier: effectiveTier,
+                          anticipationBorderRadius: 999,
+                          menuBuilder: (_) => GrassBagLongPressMenuSpec(
+                            headerTitle: snippet.displayLabel,
+                            headerSubtitle: snippet.command,
+                            menuWidth: 224.0,
+                            preferAbove: true,
+                            items: [
+                              GrassBagContextMenuItem(
+                                label: '直接发送执行',
+                                icon: CupertinoIcons.play_fill,
+                                accentColor: darkTerm.primaryHi,
+                                onTap: () => onExecuteNow(snippet),
+                              ),
+                              GrassBagContextMenuItem(
+                                label: '仅填入命令行',
+                                icon: CupertinoIcons.text_cursor,
+                                onTap: () => onInsertOnly(snippet),
+                              ),
+                              GrassBagContextMenuItem(
+                                label: '编辑片段',
+                                icon: CupertinoIcons.pencil,
+                                dividerBefore: true,
+                                onTap: () => onEditSnippet(snippet),
+                              ),
+                              GrassBagContextMenuItem(
+                                label: '删除片段',
+                                icon: CupertinoIcons.trash,
+                                destructive: true,
+                                onTap: () => onDeleteSnippet(snippet),
+                              ),
+                            ],
+                          ),
+                          child: Tooltip(
+                            message: snippet.autoSubmit
+                                ? '点击执行：${snippet.command}（长按编辑/删除）'
+                                : '点击填入：${snippet.command}（长按编辑/删除）',
+                            child: GrassBagSpringTap(
+                              key: ValueKey('term-snippet-${snippet.id}'),
+                              onTap: () => onRunSnippet(snippet),
+                              pressedScale: 0.93,
+                              borderRadius: 999,
+                              enablePointerGlow: false,
+                              haptic: false,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 10),
+                                alignment: Alignment.center,
+                                decoration: ShapeDecoration(
+                                  color: isSolid
+                                      ? Color.lerp(darkTerm.codeBar, Colors.white, 0.11)!
+                                      : Colors.white.withValues(
+                                          alpha: isFrosted ? 0.12 : 0.09,
+                                        ),
+                                  shape: StadiumBorder(
+                                    side: BorderSide(
+                                      color: highContrast
+                                          ? darkTerm.sepStrong
+                                          : Colors.white.withValues(alpha: 0.16),
+                                      width: highContrast ? 0.9 : 0.55,
+                                    ),
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      snippet.autoSubmit
+                                          ? CupertinoIcons.chevron_right
+                                          : CupertinoIcons.text_cursor,
+                                      size: 10.5,
+                                      color: darkTerm.primaryHi,
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      snippet.displayLabel,
+                                      style: const TextStyle(
+                                        fontFamily: 'monospace',
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: Colors.white,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _TerminalSnippetEditorSheetBody extends StatefulWidget {
+  const _TerminalSnippetEditorSheetBody({
+    required this.initial,
+    required this.tier,
+    required this.onSave,
+    required this.onCancel,
+    this.onDelete,
+  });
+
+  final TerminalCommandSnippet? initial;
+  final GrassBagGlassTier tier;
+  final void Function(String label, String command, bool autoSubmit) onSave;
+  final VoidCallback onCancel;
+  final VoidCallback? onDelete;
+
+  @override
+  State<_TerminalSnippetEditorSheetBody> createState() =>
+      _TerminalSnippetEditorSheetBodyState();
+}
+
+class _TerminalSnippetEditorSheetBodyState
+    extends State<_TerminalSnippetEditorSheetBody> {
+  late final TextEditingController _labelCtrl;
+  late final TextEditingController _cmdCtrl;
+  late bool _autoSubmit;
+
+  @override
+  void initState() {
+    super.initState();
+    _labelCtrl = TextEditingController(text: widget.initial?.label ?? '');
+    _cmdCtrl = TextEditingController(text: widget.initial?.command ?? '');
+    _autoSubmit = widget.initial?.autoSubmit ?? true;
+  }
+
+  @override
+  void dispose() {
+    _labelCtrl.dispose();
+    _cmdCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        GrassBagTextField(
+          key: const ValueKey('term-snippet-label-input'),
+          controller: _labelCtrl,
+          placeholder: '显示名称（可选，默认同命令）',
+          insideGlass: true,
+          textInputAction: TextInputAction.next,
+        ),
+        const SizedBox(height: 10),
+        GrassBagTextField(
+          key: const ValueKey('term-snippet-command-input'),
+          controller: _cmdCtrl,
+          autofocus: true,
+          placeholder: '输入终端命令，如 npm test 或 git status',
+          insideGlass: true,
+          textInputAction: TextInputAction.done,
+          onSubmitted: (_) =>
+              widget.onSave(_labelCtrl.text, _cmdCtrl.text, _autoSubmit),
+        ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                '点击片段直接发送回车执行',
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w500,
+                  color: t.text2,
+                ),
+              ),
+            ),
+            CupertinoSwitch(
+              key: const ValueKey('term-snippet-autosubmit-switch'),
+              value: _autoSubmit,
+              activeTrackColor: t.primary,
+              onChanged: (v) => setState(() => _autoSubmit = v),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            Expanded(
+              child: GrassBagSecondaryGlassButton(
+                label: '取消',
+                tier: widget.tier,
+                insideGlass: true,
+                onTap: widget.onCancel,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: GrassBagPrimaryGlassButton(
+                key: const ValueKey('term-snippet-save-button'),
+                label: '保存',
+                tier: widget.tier,
+                insideGlass: true,
+                onTap: () =>
+                    widget.onSave(_labelCtrl.text, _cmdCtrl.text, _autoSubmit),
+              ),
+            ),
+          ],
+        ),
+        if (widget.onDelete != null) ...[
+          const SizedBox(height: 8),
+          Center(
+            child: GestureDetector(
+              key: const ValueKey('term-snippet-delete-button'),
+              onTap: widget.onDelete,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                child: Text(
+                  '删除此片段',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: t.err,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
       ],
     );
   }

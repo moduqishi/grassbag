@@ -10,6 +10,101 @@ import '../services/native_bridge.dart';
 
 enum MiniAppStateWrite { saved, failed, retired, conflict }
 
+/// Lightweight user-customizable terminal command snippet persisted in
+/// `GrassBagStorage` under `grassbag_terminal_snippets_v1`.
+class TerminalCommandSnippet {
+  const TerminalCommandSnippet({
+    required this.id,
+    required this.label,
+    required this.command,
+    this.autoSubmit = true,
+  });
+
+  final String id;
+  final String label;
+  final String command;
+  final bool autoSubmit;
+
+  String get displayLabel => label.trim().isNotEmpty ? label.trim() : command.trim();
+
+  TerminalCommandSnippet copyWith({
+    String? id,
+    String? label,
+    String? command,
+    bool? autoSubmit,
+  }) {
+    return TerminalCommandSnippet(
+      id: id ?? this.id,
+      label: label ?? this.label,
+      command: command ?? this.command,
+      autoSubmit: autoSubmit ?? this.autoSubmit,
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'id': id,
+        'label': label,
+        'command': command,
+        'autoSubmit': autoSubmit,
+      };
+
+  static TerminalCommandSnippet? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final cmd = raw['command']?.toString().trim() ?? '';
+    if (cmd.isEmpty) return null;
+    final rawId = raw['id']?.toString().trim() ?? '';
+    final rawLabel = raw['label']?.toString().trim() ?? '';
+    final autoSubmit = raw['autoSubmit'] is bool ? raw['autoSubmit'] as bool : true;
+    return TerminalCommandSnippet(
+      id: rawId.isNotEmpty ? rawId : 'snip_${cmd.hashCode.abs()}',
+      label: rawLabel,
+      command: cmd,
+      autoSubmit: autoSubmit,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is TerminalCommandSnippet &&
+        other.id == id &&
+        other.label == label &&
+        other.command == command &&
+        other.autoSubmit == autoSubmit;
+  }
+
+  @override
+  int get hashCode => Object.hash(id, label, command, autoSubmit);
+}
+
+const List<TerminalCommandSnippet> kDefaultTerminalCommandSnippets = <TerminalCommandSnippet>[
+  TerminalCommandSnippet(
+    id: 'builtin_git_status',
+    label: 'git status',
+    command: 'git status',
+  ),
+  TerminalCommandSnippet(
+    id: 'builtin_git_diff_stat',
+    label: 'git diff --stat',
+    command: 'git diff --stat',
+  ),
+  TerminalCommandSnippet(
+    id: 'builtin_git_log',
+    label: 'git log -n 10',
+    command: 'git log -n 10 --oneline',
+  ),
+  TerminalCommandSnippet(
+    id: 'builtin_ls_la',
+    label: 'ls -la',
+    command: 'ls -la',
+  ),
+  TerminalCommandSnippet(
+    id: 'builtin_clear',
+    label: 'clear',
+    command: 'clear',
+  ),
+];
+
 enum _NativeJsonWriteOutcome { saved, failed, unimplemented }
 
 const MethodChannel _kNativeStorageChannel = MethodChannel('dev.grassbag/native');
@@ -429,6 +524,7 @@ class GrassBagStorage {
   static const _kMiniAppStatesKey = 'grassbag_mini_app_states_v1';
   static const _kMiniAppPermissionsKey = 'grassbag_mini_app_perms_v1';
   static const _kMiniAppKvKey = 'grassbag_mini_app_kv_v1';
+  static const _kTerminalSnippetsKey = 'grassbag_terminal_snippets_v1';
 
   static const _kOfflineHistoryFile = 'offline_history_v1.json';
   static const _kStartupSnapshotFile = 'startup_snapshot_v1.json';
@@ -1939,6 +2035,45 @@ class GrassBagStorage {
 
   Future<void> clearMiniAppKv(String appId) async {
     await saveMiniAppKv(appId, const {});
+  }
+
+  /// Loads user-customizable terminal quick command snippets.
+  /// Returns [kDefaultTerminalCommandSnippets] when no custom list has been saved yet.
+  Future<List<TerminalCommandSnippet>> loadTerminalSnippets() async {
+    final p = await _prefs();
+    final raw = p?.getString(_kTerminalSnippetsKey);
+    if (raw == null) {
+      return List<TerminalCommandSnippet>.of(kDefaultTerminalCommandSnippets);
+    }
+    if (raw.isEmpty) return <TerminalCommandSnippet>[];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) {
+        return List<TerminalCommandSnippet>.of(kDefaultTerminalCommandSnippets);
+      }
+      final parsed = <TerminalCommandSnippet>[];
+      for (final item in decoded) {
+        final snippet = TerminalCommandSnippet.fromJson(item);
+        if (snippet != null) parsed.add(snippet);
+      }
+      return parsed;
+    } catch (_) {
+      return List<TerminalCommandSnippet>.of(kDefaultTerminalCommandSnippets);
+    }
+  }
+
+  /// Persists the ordered list of terminal quick command snippets.
+  Future<void> saveTerminalSnippets(List<TerminalCommandSnippet> snippets) async {
+    final p = await _prefs();
+    if (p == null) return;
+    try {
+      final payload = snippets.map((s) => s.toJson()).toList(growable: false);
+      await _setCriticalStringWithQuotaRecovery(
+        p,
+        _kTerminalSnippetsKey,
+        jsonEncode(payload),
+      );
+    } catch (_) {}
   }
 
   void resetCacheForTest() {

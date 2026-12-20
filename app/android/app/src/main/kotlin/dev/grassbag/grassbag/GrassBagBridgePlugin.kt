@@ -1321,6 +1321,12 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 }
                 replySafe(result) { it.success(true) }
             }
+            "app.moveTaskToBack" -> {
+                val moved = runCatching {
+                    !activity.isFinishing && !activity.isDestroyed && activity.moveTaskToBack(true)
+                }.getOrDefault(false)
+                replySafe(result) { it.success(moved) }
+            }
             "app.syncThemeMode" -> {
                 val isDark = call.argument<Boolean>("isDark") ?: false
                 val followSystemTheme = call.argument<Boolean>("followSystemTheme") ?: false

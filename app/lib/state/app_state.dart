@@ -2936,6 +2936,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   String get _kernelDesktopAppName => _kernelDesc.effectiveDesktopAppDisplayName;
   String get _kernelCliWeb => _kernelDesc.cliWebCommand;
 
+  bool get launchSplashCompleted => _launchSplashCompleted;
+
   /// Marks that the launch splash overlay has finished revealing the shell to the user,
   /// preventing delayed background session auto-restores from yanking an already-visible Empty Home stage,
   /// and releases deferred non-first-frame background tasks smoothly after the revealed frame paints.
@@ -6497,6 +6499,20 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       preloadedInitialHostContexts?[initialActiveHostId],
     );
 
+    final initialActivePermissionId =
+        (preSnap != null && preSnap.activePermissionId.isNotEmpty)
+            ? preSnap.activePermissionId
+            : 'workspace-write';
+    final initialActivePresetId =
+        (preSnap != null && preSnap.activePresetId.isNotEmpty)
+            ? preSnap.activePresetId
+            : 'standard';
+    final initialPermissionTiers =
+        (preSnap != null && preSnap.permissionTiers.isNotEmpty)
+            ? preSnap.permissionTiers
+            : kPermissionTiers;
+    final initialPlanMode = preSnap?.planMode ?? false;
+
     return GrassBagAppState(
       isDark: initialDark,
       accent: initialAccent,
@@ -6524,6 +6540,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       sessions: initialSessions,
       workspaces: initialWorkspaces,
       activeWorkspace: initialActiveWorkspace,
+      activePresetId: initialActivePresetId,
+      activePermissionId: initialActivePermissionId,
+      permissionTiers: initialPermissionTiers,
+      planMode: initialPlanMode,
       modelGroups: initialModelGroups,
       routableProviders: initialRoutableProviders,
       activeModelProvider: preSnap?.activeModelProvider ?? '',
@@ -6673,6 +6693,33 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }());
   }
 
+  void _scheduleSaveStartupSnapshotForCurrentState() {
+    if (!mounted) return;
+    if (state.isTemporaryChat || isEphemeralSessionId(state.activeSessionId)) return;
+    final hostId = state.activeHostId;
+    if (hostId.isEmpty) return;
+    _scheduleSaveStartupSnapshot(
+      hostId: hostId,
+      hostOrigin: _hostOriginKey(hostId),
+      sessions: state.sessions,
+      workspaces: state.workspaces,
+      activeWorkspace: state.activeWorkspace,
+      modelGroups: state.modelGroups,
+      routableProviders: state.routableProviders,
+      activeModelProvider: state.activeModelProvider,
+      activeModelId: state.activeModelId,
+      modelName: state.modelName,
+      modelShort: state.modelShort,
+      modelEffortId: state.modelEffortId,
+      modelEffort: state.modelEffort,
+      accountSignedIn: state.isAccountSignedIn,
+      activePermissionId: state.activePermissionId == 'auto' ? null : state.activePermissionId,
+      activePresetId: state.activePresetId,
+      planMode: state.planMode,
+      permissionTiers: state.permissionTiers,
+    );
+  }
+
   void _scheduleSaveStartupSnapshot({
     required String hostId,
     required String hostOrigin,
@@ -6688,6 +6735,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     String? modelEffortId,
     String? modelEffort,
     bool? accountSignedIn,
+    String? activePermissionId,
+    String? activePresetId,
+    bool? planMode,
+    List<PermissionTier>? permissionTiers,
   }) {
     if (hostId.isEmpty) return;
     final trimmedSessions = sessions
@@ -6758,9 +6809,29 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         )
         .toList(growable: false);
     final prev = _startupSnapshotByHost[hostId];
+    final resolvedPermissionId = () {
+      final candidate = (activePermissionId ?? state.activePermissionId).trim();
+      if (candidate.isNotEmpty && candidate != 'auto') return candidate;
+      final prevPerm = prev?['activePermissionId']?.toString().trim() ?? '';
+      return prevPerm.isNotEmpty && prevPerm != 'auto' ? prevPerm : '';
+    }();
+    final resolvedPresetId = (activePresetId ?? state.activePresetId).trim();
+    final effPermissionTiers = permissionTiers ?? state.permissionTiers;
+    final trimmedPermissionTiers = effPermissionTiers
+        .take(12)
+        .map(
+          (tier) => <String, dynamic>{
+            'id': tier.id,
+            'name': tier.name,
+            'desc': tier.desc,
+            if (tier.risky) 'risky': true,
+            if (tier.isDefault) 'isDefault': true,
+          },
+        )
+        .toList(growable: false);
     _startupSnapshotByHost.remove(hostId);
     _startupSnapshotByHost[hostId] = <String, dynamic>{
-      'v': 2,
+      'v': 3,
       'origin': hostOrigin,
       'updatedAtMs': DateTime.now().millisecondsSinceEpoch,
       'activeWorkspace': activeWorkspace,
@@ -6775,6 +6846,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       'modelEffortId': modelEffortId ?? state.modelEffortId,
       'modelEffort': modelEffort ?? state.modelEffort,
       'accountSignedIn': accountSignedIn ?? state.isAccountSignedIn,
+      if (resolvedPermissionId.isNotEmpty) 'activePermissionId': resolvedPermissionId,
+      if (resolvedPresetId.isNotEmpty) 'activePresetId': resolvedPresetId,
+      'planMode': planMode ?? state.planMode,
+      if (trimmedPermissionTiers.isNotEmpty)
+        'permissionTiers': trimmedPermissionTiers
+      else if (prev?['permissionTiers'] != null)
+        'permissionTiers': prev!['permissionTiers'],
     };
     while (_startupSnapshotByHost.length > _maxStartupSnapshotHosts) {
       _startupSnapshotByHost.remove(_startupSnapshotByHost.keys.first);
@@ -6807,6 +6885,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     String modelEffortId,
     String modelEffort,
     bool accountSignedIn,
+    String activePermissionId,
+    String activePresetId,
+    bool planMode,
+    List<PermissionTier> permissionTiers,
   })? _readStartupSnapshotForHost(String hostId) => _parseStartupSnapshotMap(
         _startupSnapshotByHost[hostId],
         _hostOriginKey(hostId),
@@ -6825,6 +6907,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     String modelEffortId,
     String modelEffort,
     bool accountSignedIn,
+    String activePermissionId,
+    String activePresetId,
+    bool planMode,
+    List<PermissionTier> permissionTiers,
   })? _parseStartupSnapshotMap(Map<String, dynamic>? raw, String curOrigin) {
     if (raw == null || raw.isEmpty) return null;
     final savedOrigin = raw['origin']?.toString().trim().toLowerCase() ?? '';
@@ -6937,7 +7023,38 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             .toList(growable: false) ??
         const <String>[];
     final activeWs = raw['activeWorkspace']?.toString() ?? '';
-    if (sessions.isEmpty && workspaces.isEmpty && modelGroups.isEmpty) return null;
+    final activeModelId = raw['activeModelId']?.toString() ?? '';
+    final rawPermId = raw['activePermissionId']?.toString().trim() ?? '';
+    final activePermissionId = rawPermId == 'auto' ? '' : rawPermId;
+    final activePresetId = raw['activePresetId']?.toString().trim() ?? '';
+    final planMode = raw['planMode'] == true;
+    final permissionTiers = <PermissionTier>[];
+    final rawPermTiers = raw['permissionTiers'];
+    if (rawPermTiers is List) {
+      for (final item in rawPermTiers) {
+        if (item is! Map) continue;
+        final id = item['id']?.toString().trim() ?? '';
+        final name = item['name']?.toString().trim() ?? '';
+        if (id.isEmpty || name.isEmpty) continue;
+        permissionTiers.add(
+          PermissionTier(
+            id: id,
+            name: name,
+            desc: item['desc']?.toString() ?? '',
+            risky: item['risky'] == true,
+            isDefault: item['isDefault'] == true,
+          ),
+        );
+      }
+    }
+    if (sessions.isEmpty &&
+        workspaces.isEmpty &&
+        modelGroups.isEmpty &&
+        activeModelId.isEmpty &&
+        activePermissionId.isEmpty &&
+        activePresetId.isEmpty) {
+      return null;
+    }
     return (
       sessions: sessions,
       workspaces: workspaces,
@@ -6945,12 +7062,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       modelGroups: modelGroups,
       routableProviders: routableProviders,
       activeModelProvider: raw['activeModelProvider']?.toString() ?? '',
-      activeModelId: raw['activeModelId']?.toString() ?? '',
+      activeModelId: activeModelId,
       modelName: raw['modelName']?.toString() ?? '',
       modelShort: raw['modelShort']?.toString() ?? '',
       modelEffortId: raw['modelEffortId']?.toString() ?? '',
       modelEffort: raw['modelEffort']?.toString() ?? '',
       accountSignedIn: raw['accountSignedIn'] == true,
+      activePermissionId: activePermissionId,
+      activePresetId: activePresetId,
+      planMode: planMode,
+      permissionTiers: permissionTiers,
     );
   }
 
@@ -7826,10 +7947,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               (nextState.activeModelId.isEmpty && snap != null && snap.activeModelId.isNotEmpty)
                   ? snap.activeModelId
                   : nextState.activeModelId,
-          modelName: (nextState.modelGroups.isEmpty && snap != null && snap.modelName.isNotEmpty)
+          modelName: ((nextState.modelGroups.isEmpty || nextState.activeModelId.isEmpty) &&
+                  snap != null &&
+                  snap.modelName.isNotEmpty)
               ? snap.modelName
               : nextState.modelName,
-          modelShort: (nextState.modelGroups.isEmpty && snap != null && snap.modelShort.isNotEmpty)
+          modelShort: ((nextState.modelGroups.isEmpty || nextState.activeModelId.isEmpty) &&
+                  snap != null &&
+                  snap.modelShort.isNotEmpty)
               ? snap.modelShort
               : nextState.modelShort,
           modelEffortId:
@@ -7839,6 +7964,22 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           modelEffort: (nextState.modelEffort.isEmpty && snap != null && snap.modelEffort.isNotEmpty)
               ? snap.modelEffort
               : nextState.modelEffort,
+          activePermissionId: (_permissionSelectionGen == 0 &&
+                  snap != null &&
+                  snap.activePermissionId.isNotEmpty)
+              ? snap.activePermissionId
+              : nextState.activePermissionId,
+          activePresetId: (_presetSelectionGen == 0 &&
+                  snap != null &&
+                  snap.activePresetId.isNotEmpty)
+              ? snap.activePresetId
+              : nextState.activePresetId,
+          permissionTiers: (snap != null && snap.permissionTiers.isNotEmpty)
+              ? snap.permissionTiers
+              : nextState.permissionTiers,
+          planMode: (_planSelectionGen == 0 && snap != null)
+              ? snap.planMode
+              : nextState.planMode,
           accountSnapshot: (snap != null && snap.accountSignedIn && nextState.accountSnapshot == null)
               ? const <String, dynamic>{
                   'fast': true,
@@ -14583,6 +14724,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         } else {
           showToast('已切换预设：${preset.name}');
         }
+        _scheduleSaveStartupSnapshotForCurrentState();
       }
     } catch (e) {
       if (!_isStillLive(client) || myPresetGen != _presetSelectionGen) return;
@@ -15233,6 +15375,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           ] : null);
       if (!isTempScope) _unconfirmedOrdinaryPermission = null;
       if (sid == null && !isTempScope) _syncNativeChatPermissionPreset(permId);
+      if (!isTempScope && permId != 'auto') _scheduleSaveStartupSnapshotForCurrentState();
       showToast('操作权限：${perm.name}', tone: perm.risky ? ToastTone.warn : ToastTone.ok);
       if (!locallyScoped && !conversationOnly && !isTempScope && permId != 'auto') {
         unawaited(_hydrateLiveDomains(client, skipAutoDefaultSync: true));
@@ -15492,6 +15635,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final selectionGen = ++_planSelectionGen;
     if (sid == null) {
       state = state.copyWith(planMode: enabled, clearChatPlanRequest: true);
+      _scheduleSaveStartupSnapshotForCurrentState();
       showToast(enabled ? '已开启计划模式' : '已关闭计划模式', tone: ToastTone.info);
       return true;
     }
@@ -16427,6 +16571,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         );
       }
       _lastAutoSyncedDefaultKey = '${state.activeHostId}|$nextProvider|$nextModelId|$nextEffortId';
+      if (!isTempModelScope) {
+        _scheduleSaveStartupSnapshotForCurrentState();
+      }
       if (!silent) {
         showToast(
           nextEffortLabel.isNotEmpty ? '已切换到 $resolvedName · 思考$nextEffortLabel' : '已切换到 $resolvedName',
@@ -28437,6 +28584,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
       // Commit Wave 1 (settings schema, manifest, presets, permissions)
       state = next;
+      _scheduleSaveStartupSnapshotForCurrentState();
 
       // Yield briefly on initial cold boot before firing non-critical Stage 2 RPCs so active
       // session turns & WebSocket `hello` never contend with background catalog requests!

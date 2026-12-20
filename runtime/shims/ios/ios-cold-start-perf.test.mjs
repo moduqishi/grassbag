@@ -103,8 +103,9 @@ test('IosRuntimeController.swift uses fast-path caches, async homeSizeKb, reusab
   assert.match(iosCtrlSrc, /private var bundledManifestLoaded: Bool = false/);
   assert.match(iosCtrlSrc, /private var verifiedOverlayStampKey: String\?/);
 
-  // Reusable loopback URLSession instead of per-probe ephemeral session churn
-  assert.match(iosCtrlSrc, /private lazy var loopbackSession: URLSession =/);
+  // Reusable thread-safe loopback URLSession (eager `let`, never non-thread-safe `lazy var`)
+  assert.match(iosCtrlSrc, /private let loopbackSession: URLSession/);
+  assert.doesNotMatch(iosCtrlSrc, /lazy var loopbackSession/);
 
   // Event-driven wakeup + adaptive millisecond backoff (no fixed 0.12s / 0.22s sleeps)
   assert.match(iosCtrlSrc, /case "supervisor_ready":/);
@@ -120,7 +121,7 @@ test('IosRuntimeController.swift uses fast-path caches, async homeSizeKb, reusab
 
 test('Android RuntimeController.kt uses extraction fast-path cache, conditional orphan sweep, concurrent daemons, adaptive backoff, and boot-timing', () => {
   assert.match(androidCtrlSrc, /private var verifiedContainerExtracted: Boolean = false/);
-  assert.match(androidCtrlSrc, /private var verifiedExtractedSlots: Set<String> = emptySet\(\)/);
+  assert.match(androidCtrlSrc, /private val verifiedExtractedSlots: MutableSet<String> = ConcurrentHashMap\.newKeySet\(\)/);
   assert.match(androidCtrlSrc, /private fun adaptiveProbeBackoffMs\(attempt: Int\): Long/);
   assert.match(androidCtrlSrc, /private fun isLocalDshPortOccupied\(timeoutMs: Int = 35\): Boolean/);
   assert.match(androidCtrlSrc, /val daemonsLatch = CountDownLatch\(2\)/);

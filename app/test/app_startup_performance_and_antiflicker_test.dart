@@ -23,6 +23,9 @@ Map<String, Object> _buildWarmColdStartStorageFixture({
   String accent = 'moss',
   String glassTier = 'solid',
   String lastSessionId = 'cached-s1',
+  String activePermissionId = 'full-access',
+  String activePresetId = 'architect',
+  bool planMode = true,
 }) {
   final nowMs = DateTime.now().millisecondsSinceEpoch;
   return <String, Object>{
@@ -96,6 +99,9 @@ Map<String, Object> _buildWarmColdStartStorageFixture({
         'modelEffortId': 'high',
         'modelEffort': '高',
         'accountSignedIn': true,
+        'activePermissionId': activePermissionId,
+        'activePresetId': activePresetId,
+        'planMode': planMode,
       },
     }),
     'grassbag_offline_history_v1': jsonEncode(<String, dynamic>{
@@ -179,6 +185,9 @@ void main() {
     expect(frame0.modelGroups, isNotEmpty);
     expect(frame0.activeModelId, 'deepseek-chat');
     expect(frame0.isAccountSignedIn, isTrue);
+    expect(frame0.activePermissionId, 'full-access');
+    expect(frame0.activePresetId, 'architect');
+    expect(frame0.planMode, isTrue);
 
     // Non-first-frame tasks must NOT have started during Frame 0 before splash completes.
     final ctrl = container.read(appProvider.notifier);
@@ -269,6 +278,17 @@ void main() {
     expect(container.read(appProvider).activeSessionId, 'cached-s1');
     expect(find.textContaining('冷启动缓存会话已原子水合就绪'), findsOneWidget);
 
+    // Cold-start composer MUST immediately render the real hydrated model & effort
+    // (NOT '未连接' / '连接中…' / '配置模型') even while connectionPhase is still `connecting`!
+    expect(find.text('DeepSeek'), findsOneWidget);
+    expect(find.text('高'), findsOneWidget);
+    expect(find.text('未连接'), findsNothing);
+    expect(find.text('连接中…'), findsNothing);
+    expect(find.text('配置模型'), findsNothing);
+    expect(container.read(appProvider).activePermissionId, 'full-access');
+    expect(container.read(appProvider).activePresetId, 'architect');
+    expect(container.read(appProvider).planMode, isTrue);
+
     // Non-first-frame background tasks unlock strictly AFTER splash exit + post-frame!
     await tester.pump();
     expect(ctrl.deferredPostFirstFrameTasksStarted, isTrue);
@@ -278,6 +298,49 @@ void main() {
     expect(observedThemes.toSet(), {Brightness.dark}, reason: 'Zero light/dark theme flash across splash exit');
 
     // Advance past the 650ms offstage phone-drawer prewarm timer and verify zero errors.
+    await tester.pump(const Duration(milliseconds: 750));
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('GrassBagAppGate bypasses splash immediately when launchSplashCompleted is already true (resume/remount safety)',
+      (tester) async {
+    SharedPreferences.setMockInitialValues(
+      _buildWarmColdStartStorageFixture(
+        isDark: true,
+        accent: 'teal',
+        glassTier: 'solid',
+        lastSessionId: 'cached-s1',
+      ),
+    );
+    GrassBagStorage.instance.resetCacheForTest();
+
+    final bundle = await tester.runAsync(
+      () => GrassBagStorage.instance.preloadStartupBundle(),
+    );
+    GrassBagController.preloadedInitialPrefs = bundle!.prefs;
+    GrassBagController.preloadedInitialHosts = bundle.savedHosts;
+    GrassBagController.preloadedInitialHostContexts = bundle.hostContexts;
+    GrassBagController.preloadedInitialStartupSnapshot = bundle.startupSnapshot;
+
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    container.read(appProvider.notifier).markLaunchSplashCompleted();
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: const GrassBagApp(),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.byType(GrassBagAnimatedLogo), findsNothing);
+    expect(find.byType(GrassBagShell), findsOneWidget);
+    expect(find.text('DeepSeek'), findsOneWidget);
+    expect(find.text('未连接'), findsNothing);
+
     await tester.pump(const Duration(milliseconds: 750));
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(milliseconds: 50));

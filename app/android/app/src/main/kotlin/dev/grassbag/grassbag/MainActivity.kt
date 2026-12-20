@@ -78,10 +78,10 @@ class MainActivity : FlutterActivity() {
         applySavedLaunchSurfaceTheme()
         registerDisplayRefreshListener()
 
-        // Hold initial window draw briefly until Flutter's Frame 0 is rendered (strict 280ms ceiling
+        // Hold initial window draw briefly until Flutter's Frame 0 is rendered (strict 120ms ceiling
         // enforced by both monotonic clock AND main-looper postDelayed wakeup) so there is zero
-        // SurfaceView flash while guaranteeing the first launcher icon tap ALWAYS enters the app.
-        val holdBudgetMs = 280L
+        // SurfaceView flash while guaranteeing Android 13-16 OEM Shell Transitions never stall.
+        val holdBudgetMs = 120L
         holdDeadlineMs = SystemClock.elapsedRealtime() + holdBudgetMs
         val contentView: View = findViewById<View>(android.R.id.content) ?: window.decorView
         val listener = object : ViewTreeObserver.OnPreDrawListener {
@@ -178,6 +178,7 @@ class MainActivity : FlutterActivity() {
         super.onResume()
         startedActivityRef = WeakReference(this)
         resumedActivityRef = WeakReference(this)
+        clearFlutterDelegateUnboundedPreDraw()
         if (preDrawListener != null && (flutterUiReady || SystemClock.elapsedRealtime() >= holdDeadlineMs)) {
             releaseFirstDrawHold()
         }
@@ -201,6 +202,11 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onPause() {
+        // Release any pending first-draw hold before backgrounding so a stale OnPreDrawListener
+        // can never linger across rapid background -> launcher-icon transitions.
+        if (preDrawListener != null) {
+            releaseFirstDrawHold()
+        }
         // Reinforce foreground service + CPU/Wi-Fi locks BEFORE the Activity loses foreground
         // importance so switching to other apps never freezes the DSH container or drops LLM sockets!
         RuntimeController.onActivityBackgrounded(applicationContext)
@@ -398,9 +404,9 @@ class MainActivity : FlutterActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (preDrawListener != null && (flutterUiReady || SystemClock.elapsedRealtime() >= holdDeadlineMs)) {
-            releaseFirstDrawHold()
-        }
+        // Always release any pending first-draw hold on a fresh launcher/notification intent so
+        // tapping the desktop icon immediately paints and enters the app.
+        releaseFirstDrawHold()
         bridgePlugin?.handleNotificationIntent(intent)
     }
 

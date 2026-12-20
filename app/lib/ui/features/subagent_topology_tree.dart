@@ -3,6 +3,8 @@ import 'dart:math' as math;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart'
+    show GlassAccessibilityData;
 
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
@@ -427,6 +429,13 @@ class SubagentTelemetryBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final reduceTransparency =
+        GlassAccessibilityData.of(context).reduceTransparency;
+    final highContrast = MediaQuery.highContrastOf(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid ||
+        reduceTransparency ||
+        highContrast;
     final reduceMotion = GrassBagMotion.reduceMotion(context);
     final pulseRunning = supportsStreams && summary.running > 0 && !reduceMotion;
 
@@ -438,6 +447,7 @@ class SubagentTelemetryBar extends StatelessWidget {
           borderRadius: 18,
           elevated: false,
           paintTopSheen: false,
+          tintColor: isSolid ? t.cardSolid : null,
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
           child: LayoutBuilder(
             builder: (context, constraints) {
@@ -592,27 +602,36 @@ class _CompactViewModeToggle extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final ambientTier = resolveAmbientGlassTier(context);
-    final isSolid = ambientTier == GrassBagGlassTier.solid;
-    final isFrosted = ambientTier == GrassBagGlassTier.frosted;
+    final reduceTransparency =
+        GlassAccessibilityData.of(context).reduceTransparency;
     final highContrast = MediaQuery.highContrastOf(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid ||
+        reduceTransparency ||
+        highContrast;
+    final isFrosted = !isSolid && ambientTier == GrassBagGlassTier.frosted;
 
     final trackColor = t.isDark
-        ? Colors.white.withValues(alpha: isSolid ? 0.10 : (isFrosted ? 0.085 : 0.075))
-        : (isSolid ? const Color(0x14122436) : (isFrosted ? const Color(0x10122436) : const Color(0x0E122436)));
+        ? (isSolid
+            ? Color.lerp(t.cardSolid, Colors.white, 0.09)!
+            : Colors.white.withValues(alpha: isFrosted ? 0.085 : 0.075))
+        : (isSolid
+            ? Color.lerp(t.cardSolid, Colors.black, 0.075)!
+            : Colors.black.withValues(alpha: isFrosted ? 0.06 : 0.05));
     final activeColor = t.isDark
         ? (isSolid
-            ? Color.lerp(t.cardSolid, Colors.white, 0.14)!
+            ? Color.lerp(t.cardSolid, Colors.white, 0.16)!
             : Colors.white.withValues(alpha: isFrosted ? 0.16 : 0.175))
-        : (isSolid ? Colors.white : Colors.white.withValues(alpha: 0.96));
-    final activeShadows = (!isSolid && !highContrast && !t.isDark)
-        ? const [
-            BoxShadow(
-              color: Color(0x120E1E32),
-              blurRadius: 4,
-              offset: Offset(0, 1),
-            ),
-          ]
-        : null;
+        : (isSolid ? t.cardSolid : Colors.white.withValues(alpha: 0.96));
+    final List<BoxShadow> activeShadows =
+        (!isSolid && !reduceTransparency && !highContrast && !t.isDark)
+            ? [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.06),
+                  blurRadius: 4,
+                  offset: const Offset(0, 1),
+                ),
+              ]
+            : const [];
 
     Widget buildOption({
       required Key key,
@@ -640,10 +659,10 @@ class _CompactViewModeToggle extends StatelessWidget {
               color: selected ? activeColor : Colors.transparent,
               shape: StadiumBorder(
                 side: (selected && highContrast)
-                    ? BorderSide(color: t.sepStrong, width: 0.8)
+                    ? BorderSide(color: t.sepStrong, width: 1.0)
                     : BorderSide.none,
               ),
-              shadows: selected ? activeShadows : null,
+              shadows: selected ? activeShadows : const [],
             ),
             child: Text(
               label,
@@ -662,8 +681,11 @@ class _CompactViewModeToggle extends StatelessWidget {
     return DecoratedBox(
       decoration: ShapeDecoration(
         color: trackColor,
+        shadows: const [],
         shape: StadiumBorder(
-          side: highContrast ? BorderSide(color: t.sep, width: 0.6) : BorderSide.none,
+          side: highContrast
+              ? BorderSide(color: t.sepStrong, width: 1.0)
+              : BorderSide.none,
         ),
       ),
       child: Padding(
@@ -700,8 +722,11 @@ class _DegradedCapabilityNotice extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final ambientTier = resolveAmbientGlassTier(context);
-    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final reduceTransparency =
+        GlassAccessibilityData.of(context).reduceTransparency;
     final highContrast = MediaQuery.highContrastOf(context);
+    final isSolid =
+        ambientTier == GrassBagGlassTier.solid || reduceTransparency;
     final cleanName = kernelDisplayName.trim().isNotEmpty ? kernelDisplayName.trim() : '当前';
 
     final content = Row(
@@ -725,15 +750,19 @@ class _DegradedCapabilityNotice extends StatelessWidget {
       ],
     );
 
-    if (isSolid && !highContrast) {
+    if (isSolid || highContrast) {
       final solidBg = t.isDark
-          ? Colors.white.withValues(alpha: 0.085)
-          : const Color(0x0E122436);
+          ? Color.lerp(t.cardSolid, Colors.white, 0.07)!
+          : Color.lerp(t.cardSolid, Colors.black, 0.045)!;
       return DecoratedBox(
         decoration: ShapeDecoration(
           color: solidBg,
+          shadows: const [],
           shape: RoundedSuperellipseBorder(
             borderRadius: BorderRadius.circular(14),
+            side: highContrast
+                ? BorderSide(color: t.sepStrong, width: 1.0)
+                : BorderSide.none,
           ),
         ),
         child: Padding(
@@ -972,6 +1001,9 @@ class _SubagentTopologyTreeState extends State<SubagentTopologyTree> {
                   painter: _TopologyBranchPainter(
                     tokens: GrassBagTokens.of(context),
                     glassTier: resolveAmbientGlassTier(context),
+                    reduceTransparency:
+                        GlassAccessibilityData.of(context).reduceTransparency,
+                    highContrast: MediaQuery.highContrastOf(context),
                     depth: effectiveDepth,
                     indentStep: indentStep,
                     topGap: topGap,
@@ -1025,8 +1057,13 @@ class _MainAgentRootAnchor extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final ambientTier = resolveAmbientGlassTier(context);
-    final isSolid = ambientTier == GrassBagGlassTier.solid;
-    final isFrosted = ambientTier == GrassBagGlassTier.frosted;
+    final reduceTransparency =
+        GlassAccessibilityData.of(context).reduceTransparency;
+    final highContrast = MediaQuery.highContrastOf(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid ||
+        reduceTransparency ||
+        highContrast;
+    final isFrosted = !isSolid && ambientTier == GrassBagGlassTier.frosted;
     final reduceMotion = GrassBagMotion.reduceMotion(context);
     final effectiveTitle =
         (title != null && title!.trim().isNotEmpty) ? title!.trim() : '主代理会话';
@@ -1042,6 +1079,7 @@ class _MainAgentRootAnchor extends StatelessWidget {
       borderRadius: 16,
       elevated: false,
       paintTopSheen: false,
+      tintColor: isSolid ? t.cardSolid : null,
       padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
       child: Row(
         children: [
@@ -1145,6 +1183,8 @@ class _TopologyBranchPainter extends CustomPainter {
   const _TopologyBranchPainter({
     required this.tokens,
     required this.glassTier,
+    required this.reduceTransparency,
+    required this.highContrast,
     required this.depth,
     required this.indentStep,
     required this.topGap,
@@ -1156,6 +1196,8 @@ class _TopologyBranchPainter extends CustomPainter {
 
   final GrassBagTokens tokens;
   final GrassBagGlassTier glassTier;
+  final bool reduceTransparency;
+  final bool highContrast;
   final int depth;
   final double indentStep;
   final double topGap;
@@ -1168,24 +1210,29 @@ class _TopologyBranchPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     if (size.width <= 0 || size.height <= 0 || depth <= 0) return;
 
-    final isSolid = glassTier == GrassBagGlassTier.solid;
-    final baseStrokeColor = tokens.isDark
-        ? Colors.white.withValues(alpha: isSolid ? 0.20 : 0.16)
-        : (isSolid ? const Color(0x30122436) : const Color(0x28122436));
-    final activeStrokeColor = tokens.isDark
-        ? tokens.primaryHi.withValues(alpha: isSolid ? 0.48 : 0.42)
-        : tokens.primary.withValues(alpha: isSolid ? 0.42 : 0.36);
+    final isSolid = glassTier == GrassBagGlassTier.solid || reduceTransparency;
+    final baseStrokeColor = highContrast
+        ? tokens.sepStrong
+        : (tokens.isDark
+            ? Colors.white.withValues(alpha: isSolid ? 0.22 : 0.16)
+            : Colors.black.withValues(alpha: isSolid ? 0.20 : 0.15));
+    final activeStrokeColor = highContrast
+        ? (tokens.isDark ? tokens.primaryHi : tokens.primary)
+        : (tokens.isDark
+            ? tokens.primaryHi.withValues(alpha: isSolid ? 0.52 : 0.42)
+            : tokens.primary.withValues(alpha: isSolid ? 0.46 : 0.36));
+    final strokeWidth = highContrast ? 1.4 : 1.0;
 
     final guidePaint = Paint()
       ..color = baseStrokeColor
-      ..strokeWidth = 1.0
+      ..strokeWidth = strokeWidth
       ..style = PaintingStyle.stroke
       ..strokeCap = StrokeCap.round
       ..strokeJoin = StrokeJoin.round;
 
     final branchPaint = Paint()
       ..color = accentActive ? activeStrokeColor : baseStrokeColor
-      ..strokeWidth = 1.0
+      ..strokeWidth = strokeWidth
       ..style = PaintingStyle.stroke
       ..strokeCap = StrokeCap.round
       ..strokeJoin = StrokeJoin.round;
@@ -1250,7 +1297,11 @@ class _TopologyBranchPainter extends CustomPainter {
   bool shouldRepaint(covariant _TopologyBranchPainter oldDelegate) {
     return oldDelegate.tokens.isDark != tokens.isDark ||
         oldDelegate.tokens.primary != tokens.primary ||
+        oldDelegate.tokens.primaryHi != tokens.primaryHi ||
+        oldDelegate.tokens.sepStrong != tokens.sepStrong ||
         oldDelegate.glassTier != glassTier ||
+        oldDelegate.reduceTransparency != reduceTransparency ||
+        oldDelegate.highContrast != highContrast ||
         oldDelegate.depth != depth ||
         oldDelegate.indentStep != indentStep ||
         oldDelegate.topGap != topGap ||
@@ -1287,6 +1338,13 @@ class _SubagentTopologyCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final reduceTransparency =
+        GlassAccessibilityData.of(context).reduceTransparency;
+    final highContrast = MediaQuery.highContrastOf(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid ||
+        reduceTransparency ||
+        highContrast;
     final item = node.item;
     final reduceMotion = GrassBagMotion.reduceMotion(context);
     final isRunning = statusKind == SubagentNodeStatusKind.running;
@@ -1326,14 +1384,19 @@ class _SubagentTopologyCard extends StatelessWidget {
         onInspect != null ||
         onToggleTail != null;
 
-    final dividerColor = t.isDark
-        ? Colors.white.withValues(alpha: 0.08)
-        : const Color(0x100E1E32);
+    final dividerColor = highContrast
+        ? t.sepStrong
+        : (isSolid
+            ? t.sep
+            : (t.isDark
+                ? Colors.white.withValues(alpha: 0.08)
+                : Colors.black.withValues(alpha: 0.07)));
 
     return GrassBagFresnelGlassSurface(
       borderRadius: 18,
       elevated: false,
       paintTopSheen: false,
+      tintColor: isSolid ? t.cardSolid : null,
       padding: const EdgeInsets.fromLTRB(13, 10.5, 13, 8.5),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1440,7 +1503,10 @@ class _SubagentTopologyCard extends StatelessWidget {
             ),
           if (hasActions) ...[
             const SizedBox(height: 7.5),
-            Container(height: 0.5, color: dividerColor),
+            Container(
+              height: highContrast ? 1.0 : 0.5,
+              color: dividerColor,
+            ),
             const SizedBox(height: 5),
             Wrap(
               spacing: 12,
@@ -1507,20 +1573,37 @@ class _QuietStatusTag extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final ambientTier = resolveAmbientGlassTier(context);
-    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final reduceTransparency =
+        GlassAccessibilityData.of(context).reduceTransparency;
+    final highContrast = MediaQuery.highContrastOf(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid ||
+        reduceTransparency ||
+        highContrast;
     final bg = muted
         ? (t.isDark
-            ? Colors.white.withValues(alpha: isSolid ? 0.09 : 0.065)
-            : (isSolid ? const Color(0x0E122436) : const Color(0x0A122436)))
-        : color.withValues(
-            alpha: t.isDark ? (isSolid ? 0.20 : 0.16) : (isSolid ? 0.13 : 0.10),
-          );
+            ? (isSolid
+                ? Color.lerp(t.cardSolid, Colors.white, 0.09)!
+                : Colors.white.withValues(alpha: 0.065))
+            : (isSolid
+                ? Color.lerp(t.cardSolid, Colors.black, 0.055)!
+                : Colors.black.withValues(alpha: 0.045)))
+        : (isSolid
+            ? Color.alphaBlend(
+                color.withValues(alpha: t.isDark ? 0.20 : 0.13),
+                t.cardSolid,
+              )
+            : color.withValues(alpha: t.isDark ? 0.16 : 0.10));
     final fg = muted ? t.text2 : color;
 
     return DecoratedBox(
       decoration: ShapeDecoration(
         color: bg,
-        shape: const StadiumBorder(),
+        shadows: const [],
+        shape: StadiumBorder(
+          side: highContrast
+              ? BorderSide(color: t.sepStrong, width: 1.0)
+              : BorderSide.none,
+        ),
       ),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 2.5),
@@ -1673,11 +1756,20 @@ class _SubagentLiveTailWellState extends State<SubagentLiveTailWell> {
     if (_visibleLines.isEmpty) return const SizedBox.shrink();
     final t = GrassBagTokens.of(context);
     final ambientTier = resolveAmbientGlassTier(context);
-    final isSolid = ambientTier == GrassBagGlassTier.solid;
-    final isFrosted = ambientTier == GrassBagGlassTier.frosted;
+    final reduceTransparency =
+        GlassAccessibilityData.of(context).reduceTransparency;
+    final highContrast = MediaQuery.highContrastOf(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid ||
+        reduceTransparency ||
+        highContrast;
+    final isFrosted = !isSolid && ambientTier == GrassBagGlassTier.frosted;
     final wellBg = t.isDark
-        ? Colors.black.withValues(alpha: isSolid ? 0.28 : (isFrosted ? 0.24 : 0.26))
-        : (isSolid ? const Color(0x10122436) : (isFrosted ? const Color(0x0C122436) : const Color(0x0A122436)));
+        ? (isSolid
+            ? Color.lerp(t.cardSolid, Colors.black, 0.28)!
+            : Colors.black.withValues(alpha: isFrosted ? 0.24 : 0.26))
+        : (isSolid
+            ? Color.lerp(t.cardSolid, Colors.black, 0.06)!
+            : Colors.black.withValues(alpha: isFrosted ? 0.05 : 0.04));
     final activeAccent = t.isDark ? t.primaryHi : t.primary;
 
     return SizedBox(
@@ -1685,8 +1777,12 @@ class _SubagentLiveTailWellState extends State<SubagentLiveTailWell> {
       child: DecoratedBox(
         decoration: ShapeDecoration(
           color: wellBg,
+          shadows: const [],
           shape: RoundedSuperellipseBorder(
             borderRadius: BorderRadius.circular(11),
+            side: highContrast
+                ? BorderSide(color: t.sepStrong, width: 1.0)
+                : BorderSide.none,
           ),
         ),
         child: Padding(

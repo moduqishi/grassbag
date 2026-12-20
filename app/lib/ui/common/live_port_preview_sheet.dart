@@ -1,8 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ui' as ui;
 
 import 'package:flutter/cupertino.dart';
-import 'package:flutter/material.dart' show Colors;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:webview_flutter/webview_flutter.dart';
@@ -35,8 +35,7 @@ void releaseLivePortWebViewSafely(WebViewController? ctrl) {
   stopWebViewSafely(ctrl);
 }
 
-Color _livePortPreviewCanvasColor(bool isDark) =>
-    isDark ? const Color(0xFF121215) : const Color(0xFFF6F7F9);
+Color _livePortPreviewCanvasColor(GrassBagTokens t) => t.bgSolid;
 
 final RegExp _livePortNavControlChars = RegExp(r'[\x00-\x1F\x7F]');
 
@@ -212,10 +211,12 @@ class LivePortPreviewBody extends ConsumerStatefulWidget {
     this.debugInitialActivePort,
     this.debugInitialPorts,
     this.debugInitialInspectMode = false,
+    this.debugInitialLoading = false,
     this.debugInitialCapturedErrors,
     this.debugInitialProxyError,
     this.debugWebViewController,
     this.debugShowWebViewPlaceholder = false,
+    this.debugPreviewContent,
   });
 
   final int? initialPort;
@@ -224,10 +225,12 @@ class LivePortPreviewBody extends ConsumerStatefulWidget {
   final int? debugInitialActivePort;
   final List<Map<String, dynamic>>? debugInitialPorts;
   final bool debugInitialInspectMode;
+  final bool debugInitialLoading;
   final List<String>? debugInitialCapturedErrors;
   final String? debugInitialProxyError;
   final WebViewController? debugWebViewController;
   final bool debugShowWebViewPlaceholder;
+  final Widget? debugPreviewContent;
 
   @override
   ConsumerState<LivePortPreviewBody> createState() => _LivePortPreviewBodyState();
@@ -265,6 +268,7 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
       _portCtrl.text = '${widget.initialPort}';
     }
     _inspectMode = widget.debugInitialInspectMode;
+    _loadingPage = widget.debugInitialLoading;
     if (widget.debugInitialCapturedErrors != null) {
       _capturedErrors.addAll(widget.debugInitialCapturedErrors!);
     }
@@ -421,10 +425,10 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
       });
       return;
     }
-    final isDark = ref.read(appProvider).isDark;
+    final tokens = GrassBagTokens.of(context);
     final wCtrl = _webCtrl ??
         (WebViewController()
-          ..setBackgroundColor(_livePortPreviewCanvasColor(isDark))
+          ..setBackgroundColor(_livePortPreviewCanvasColor(tokens))
           ..setJavaScriptMode(JavaScriptMode.unrestricted)
           ..addJavaScriptChannel(
             livePortInspectorChannelName,
@@ -518,61 +522,106 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
     required GrassBagTokens t,
     required GrassBagGlassTier tier,
   }) {
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
+    final isOpaqueTier = isSolid || highContrast;
     final showRefresh = _webCtrl != null && _activePort != null;
-    final toolbarTint = t.isDark
-        ? Colors.white.withValues(alpha: 0.055)
-        : const Color(0x0B122436);
+    final accent = t.isDark ? t.primaryHi : t.primary;
+    final barTint = isOpaqueTier ? t.cardSolid : t.fill1;
 
     return LayoutBuilder(
       builder: (ctx, constraints) {
-        final compact = constraints.maxWidth < 380;
-        final controlHeight = compact ? 32.0 : 34.0;
-        final gap = compact ? 5.0 : 6.0;
+        final compact = constraints.maxWidth < 420;
+        final controlHeight = compact ? 38.0 : 40.0;
         final useCompactScanIcon = compact && showRefresh;
 
-        final portField = GrassBagTextField(
-          controller: _portCtrl,
-          placeholder: compact ? '端口 5173' : '输入端口如 5173',
-          insideGlass: true,
-          borderRadius: 999,
-          fontSize: compact ? 12.2 : 12.5,
-          keyboardType: TextInputType.number,
-          padding: EdgeInsets.fromLTRB(
-            0,
-            compact ? 6.5 : 7.5,
-            10,
-            compact ? 6.5 : 7.5,
-          ),
-          prefix: Padding(
-            padding: const EdgeInsets.only(left: 11, right: 3),
-            child: Text(
-              ':',
-              style: TextStyle(
-                fontFamily: 'monospace',
-                fontSize: compact ? 12.5 : 13,
-                fontWeight: FontWeight.w700,
-                color: t.isDark ? t.primaryHi : t.primary,
-              ),
-            ),
-          ),
-          onSubmitted: (v) {
-            final p = int.tryParse(v.trim());
-            if (p != null) unawaited(_openPort(p));
-          },
-        );
+        void submitPort() {
+          final p = int.tryParse(_portCtrl.text.trim());
+          if (p != null) unawaited(_openPort(p));
+        }
 
-        final connectBtn = GrassBagSecondaryGlassButton(
-          label: '连接',
-          icon: CupertinoIcons.arrow_right_circle,
+        // Single-layer Safari-style unified address capsule (zero nested field border!).
+        final addressCapsule = _LivePortControlSurface(
+          key: const ValueKey('live-port-toolbar'),
+          isCircle: false,
+          innerWell: true,
+          highContrast: highContrast,
+          tintColor: barTint,
           height: controlHeight,
-          padding: EdgeInsets.symmetric(horizontal: compact ? 9 : 12),
-          tier: tier,
-          insideGlass: true,
-          accentForeground: true,
-          onTap: () {
-            final p = int.tryParse(_portCtrl.text.trim());
-            if (p != null) unawaited(_openPort(p));
-          },
+          padding: const EdgeInsets.fromLTRB(12, 0, 5, 0),
+          tokens: t,
+          child: Row(
+            children: [
+              Icon(
+                CupertinoIcons.globe,
+                size: 14,
+                color: t.text3,
+              ),
+              const SizedBox(width: 6),
+              if (!compact)
+                Text(
+                  'localhost:',
+                  style: TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 12.6,
+                    fontWeight: FontWeight.w500,
+                    letterSpacing: -0.2,
+                    color: t.text3,
+                  ),
+                )
+              else
+                Text(
+                  ':',
+                  style: TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                    color: accent,
+                  ),
+                ),
+              const SizedBox(width: 2),
+              Expanded(
+                child: CupertinoTextField(
+                  controller: _portCtrl,
+                  placeholder: '5173',
+                  keyboardType: TextInputType.number,
+                  textInputAction: TextInputAction.go,
+                  maxLines: 1,
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  decoration: null,
+                  style: TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: compact ? 13.5 : 13.2,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.1,
+                    color: t.text,
+                    fontFeatures: const [ui.FontFeature.tabularFigures()],
+                  ),
+                  placeholderStyle: TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: compact ? 13.2 : 13.0,
+                    fontWeight: FontWeight.w500,
+                    color: t.text3.withValues(alpha: 0.72),
+                  ),
+                  cursorColor: accent,
+                  onSubmitted: (v) {
+                    final p = int.tryParse(v.trim());
+                    if (p != null) unawaited(_openPort(p));
+                  },
+                ),
+              ),
+              const SizedBox(width: 6),
+              _AddressConnectButton(
+                compact: compact,
+                accent: accent,
+                isOpaqueTier: isOpaqueTier,
+                highContrast: highContrast,
+                tokens: t,
+                onTap: submitPort,
+              ),
+            ],
+          ),
         );
 
         final scanBtn = useCompactScanIcon
@@ -581,23 +630,17 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
                 size: controlHeight,
                 onTap: _scanningPorts ? null : () => unawaited(_scanAndConnect()),
                 child: _scanningPorts
-                    ? GrassBagActivityIndicator(
-                        radius: 6.5,
-                        color: t.isDark ? t.primaryHi : t.primary,
-                      )
+                    ? GrassBagActivityIndicator(radius: 6.5, color: accent)
                     : Icon(
                         CupertinoIcons.antenna_radiowaves_left_right,
-                        size: 15,
+                        size: 16,
                         color: t.text,
                       ),
               )
-            : GrassBagSecondaryGlassButton(
+            : _ToolbarGlassCapsuleButton(
                 label: _scanningPorts ? '扫描…' : '嗅探',
                 icon: CupertinoIcons.antenna_radiowaves_left_right,
                 height: controlHeight,
-                padding: EdgeInsets.symmetric(horizontal: compact ? 9 : 12),
-                tier: tier,
-                insideGlass: true,
                 onTap: _scanningPorts ? null : () => unawaited(_scanAndConnect()),
               );
 
@@ -612,17 +655,14 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
                     },
                     child: Icon(
                       CupertinoIcons.refresh,
-                      size: 15,
+                      size: 16,
                       color: t.text,
                     ),
                   )
-                : GrassBagSecondaryGlassButton(
+                : _ToolbarGlassCapsuleButton(
                     label: '刷新',
                     icon: CupertinoIcons.refresh,
                     height: controlHeight,
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                    tier: tier,
-                    insideGlass: true,
                     onTap: () {
                       setState(() => _loadingPage = true);
                       _webCtrl?.reload();
@@ -630,42 +670,70 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
                   ))
             : null;
 
-        return GrassBagFresnelGlassSurface(
-          isPill: true,
-          innerWell: true,
-          paintTopSheen: false,
-          tintColor: toolbarTint,
-          padding: EdgeInsets.symmetric(
-            horizontal: compact ? 5 : 6,
-            vertical: compact ? 4 : 5,
-          ),
-          child: Row(
-            children: [
-              if (compact)
-                Expanded(child: portField)
-              else
-                Flexible(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 184),
-                    child: portField,
-                  ),
-                ),
-              SizedBox(width: gap),
-              connectBtn,
-              SizedBox(width: gap),
-              scanBtn,
-              if (refreshBtn != null) ...[
-                if (!compact) const Spacer() else SizedBox(width: gap),
-                refreshBtn,
-              ],
+        return Row(
+          children: [
+            Expanded(child: addressCapsule),
+            const SizedBox(width: 8),
+            scanBtn,
+            if (refreshBtn != null) ...[
+              const SizedBox(width: 8),
+              refreshBtn,
             ],
-          ),
+          ],
         );
       },
     );
   }
 
-  Widget _buildStatusCard(
+  Widget _buildPortRail(
+    BuildContext context, {
+    required GrassBagTokens t,
+    required bool isOpaqueTier,
+    required bool highContrast,
+  }) {
+    final accent = t.isDark ? t.primaryHi : t.primary;
+    return GrassBagSmoothDisclosure(
+      expanded: _discoveredPorts.isNotEmpty,
+      fade: false,
+      child: Padding(
+        padding: const EdgeInsets.only(top: 10),
+        child: GrassBagEdgeFadeMask(
+          fadeStart: false,
+          fadeEnd: _discoveredPorts.length > 2,
+          fadeWidth: 18,
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            physics: const BouncingScrollPhysics(),
+            child: Row(
+              children: [
+                for (final item in _discoveredPorts) ...[
+                  () {
+                    final p = (item['port'] as num?)?.toInt() ?? 0;
+                    final hint = item['frameworkHint']?.toString() ?? 'Dev';
+                    final selected = _activePort == p;
+                    return Padding(
+                      padding: const EdgeInsets.only(right: 7),
+                      child: _PortRailPill(
+                        label: ':$p · $hint',
+                        selected: selected,
+                        accent: accent,
+                        isOpaqueTier: isOpaqueTier,
+                        highContrast: highContrast,
+                        tokens: t,
+                        onTap: () => unawaited(_openPort(p)),
+                      ),
+                    );
+                  }(),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFramelessState(
     BuildContext context, {
     required GrassBagTokens t,
     required Widget badge,
@@ -673,52 +741,40 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
     String? subtitle,
     Color? titleColor,
   }) {
-    final isSolid = resolveAmbientGlassTier(context) == GrassBagGlassTier.solid;
-    final cardTint = t.isDark
-        ? Colors.white.withValues(alpha: isSolid ? 0.08 : 0.055)
-        : Colors.white.withValues(alpha: isSolid ? 0.96 : 0.78);
-
     return Center(
       child: Padding(
-        padding: const EdgeInsets.all(20),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 276),
-          child: GrassBagFresnelGlassSurface(
-            borderRadius: 20,
-            innerWell: true,
-            paintTopSheen: false,
-            tintColor: cardTint,
-            padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 22),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                badge,
-                const SizedBox(height: 14),
-                Text(
-                  title,
+        padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 32),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            badge,
+            const SizedBox(height: 16),
+            Text(
+              title,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w600,
+                letterSpacing: -0.25,
+                color: titleColor ?? t.text,
+              ),
+            ),
+            if (subtitle != null && subtitle.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 256),
+                child: Text(
+                  subtitle,
                   textAlign: TextAlign.center,
                   style: TextStyle(
-                    fontSize: 14.2,
-                    fontWeight: FontWeight.w600,
-                    letterSpacing: -0.2,
-                    color: titleColor ?? t.text,
+                    fontSize: 12.6,
+                    height: 1.44,
+                    color: t.text3,
                   ),
                 ),
-                if (subtitle != null && subtitle.isNotEmpty) ...[
-                  const SizedBox(height: 6),
-                  Text(
-                    subtitle,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontSize: 12,
-                      height: 1.42,
-                      color: t.text3,
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
+              ),
+            ],
+          ],
         ),
       ),
     );
@@ -731,82 +787,47 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
     final ambientTier = resolveAmbientGlassTier(context);
     final isSolid = ambientTier == GrassBagGlassTier.solid;
     final highContrast = MediaQuery.highContrastOf(context);
+    final isOpaqueTier = isSolid || highContrast;
     final accent = t.isDark ? t.primaryHi : t.primary;
-    final neutralSurfaceTint = t.isDark
-        ? const Color(0xFF141518).withValues(alpha: isSolid ? 1.0 : 0.70)
-        : Colors.white.withValues(alpha: isSolid ? 1.0 : 0.54);
+    final neutralSurfaceTint = isOpaqueTier
+        ? t.bgSolid
+        : t.bgSolid.withValues(alpha: t.isDark ? 0.78 : 0.72);
     final inspectActive = _inspectMode && _activePort != null;
-    // Single-layer boundary expression: never stack an outer border or colored
-    // spread shadow on top of GrassBagFresnelRimPainter. Paint the active/tier
-    // hairline in foregroundPainter so an opaque WebView never occludes it.
-    final useFresnelRim = !inspectActive && !isSolid && !highContrast;
-    final BorderSide frameSide;
-    if (highContrast) {
-      frameSide = BorderSide(
-        color: inspectActive ? t.ok : t.sepStrong,
-        width: 1.1,
-      );
-    } else if (inspectActive) {
-      frameSide = BorderSide(
-        color: t.ok.withValues(
-          alpha: isSolid
-              ? (t.isDark ? 0.72 : 0.64)
-              : (t.isDark ? 0.56 : 0.46),
-        ),
-        width: isSolid ? 1.0 : 0.9,
-      );
-    } else if (isSolid) {
-      frameSide = BorderSide(
-        color: t.sep.withValues(alpha: t.isDark ? 0.18 : 0.15),
-        width: 0.55,
-      );
-    } else {
-      frameSide = BorderSide.none;
-    }
+    // Full-bleed Safari-style hairline divider separating header chrome from
+    // the edge-to-edge web canvas — zero left/right/bottom perimeter border!
+    final dividerColor = highContrast
+        ? t.sepStrong.withValues(alpha: t.isDark ? 0.65 : 0.55)
+        : t.sep;
 
     final Widget content;
     if (_proxyError != null) {
-      content = _buildStatusCard(
-        context,
-        t: t,
-        badge: GrassBagFrostedIconBadge(
-          icon: CupertinoIcons.exclamationmark_triangle,
-          accent: t.warn,
-          size: 50,
-          borderRadius: 15,
-          iconSize: 22,
-        ),
+      content = GrassBagFramelessEmptyState(
+        icon: CupertinoIcons.exclamationmark_triangle,
         title: _proxyError!,
-        titleColor: t.warn,
+        accentColor: t.warn,
       );
     } else if (_activePort == null) {
       content = _scanningPorts
-          ? _buildStatusCard(
+          ? _buildFramelessState(
               context,
               t: t,
               badge: GrassBagFrostedIconBadge(
                 accent: accent,
-                size: 52,
-                borderRadius: 16,
-                child: GrassBagActivityIndicator(radius: 10, color: accent),
+                size: 64,
+                borderRadius: 20,
+                child: GrassBagActivityIndicator(radius: 11, color: accent),
               ),
               title: '正在嗅探活跃开发端口…',
               subtitle: '正在自动扫描 localhost 服务\n发现可用端口后将即刻连接',
             )
-          : _buildStatusCard(
-              context,
-              t: t,
-              badge: GrassBagFrostedIconBadge(
-                icon: CupertinoIcons.globe,
-                accent: accent,
-                size: 52,
-                borderRadius: 16,
-                iconSize: 24,
-              ),
+          : GrassBagFramelessEmptyState(
+              icon: CupertinoIcons.globe,
               title: '暂未检测到运行中的 Web 服务',
-              subtitle: '启动服务后点击「嗅探」\n或在上方输入端口号连接',
+              subtitle: '启动服务后轻点上方嗅探\n或在地址栏输入端口连接',
+              accentColor: accent,
             );
     } else {
+      final hasBottomBar = _activePort != null && _webCtrl != null;
       content = Stack(
         fit: StackFit.expand,
         children: [
@@ -814,51 +835,47 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
             WebViewWidget(controller: _webCtrl!)
           else if (_webCtrl != null && widget.debugShowWebViewPlaceholder)
             ColoredBox(
-              color: _livePortPreviewCanvasColor(t.isDark),
-              child: _buildStatusCard(
-                context,
-                t: t,
-                badge: GrassBagFrostedIconBadge(
-                  icon: CupertinoIcons.globe,
-                  accent: inspectActive ? t.ok : accent,
-                  size: 48,
-                  borderRadius: 15,
-                  iconSize: 22,
-                ),
-                title: '已连接预览 :$_activePort',
-                subtitle: 'http://127.0.0.1:$_activePort',
-              ),
+              color: _livePortPreviewCanvasColor(t),
+              child: widget.debugPreviewContent ??
+                  _buildFramelessState(
+                    context,
+                    t: t,
+                    badge: GrassBagFrostedIconBadge(
+                      icon: CupertinoIcons.globe,
+                      accent: accent,
+                      size: 60,
+                      borderRadius: 19,
+                      iconSize: 26,
+                    ),
+                    title: '已连接预览 :$_activePort',
+                    subtitle: 'http://127.0.0.1:$_activePort',
+                  ),
             ),
           if (_loadingPage)
-            Center(
-              child: GrassBagFresnelGlassSurface(
-                borderRadius: 16,
-                innerWell: true,
-                paintTopSheen: false,
-                tintColor: t.isDark
-                    ? const Color(0xCC131417)
-                    : Colors.white.withValues(alpha: 0.86),
-                padding: const EdgeInsets.all(14),
-                child: GrassBagActivityIndicator(radius: 10, color: accent),
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              child: _SafariLoadingBar(
+                key: const ValueKey('live-port-loading-bar'),
+                color: accent,
+                trackColor: t.fill1,
               ),
             ),
           if (inspectActive)
             Positioned(
               top: 10,
-              left: 12,
-              right: 12,
+              left: 14,
+              right: 14,
               child: Center(
-                child: GrassBagFresnelGlassSurface(
+                child: _FloatingGlassSurface(
                   key: const ValueKey('live-port-inspect-pill'),
-                  isPill: true,
-                  innerWell: true,
-                  paintTopSheen: false,
-                  tintColor: isSolid
-                      ? t.cardSolid
-                      : (t.isDark
-                          ? const Color(0xD8131417)
-                          : Colors.white.withValues(alpha: 0.90)),
-                  padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
+                  isOpaqueTier: isOpaqueTier,
+                  highContrast: highContrast,
+                  frosted: ambientTier == GrassBagGlassTier.frosted,
+                  tokens: t,
+                  blurSigma: 16,
+                  padding: const EdgeInsets.fromLTRB(11, 5.5, 6, 5.5),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -871,19 +888,98 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
                           shape: BoxShape.circle,
                         ),
                       ),
-                      const SizedBox(width: 6),
+                      const SizedBox(width: 7),
                       Flexible(
                         child: Text(
                           '点选模式已开启 · 点击元素排查',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                            fontSize: 11.2,
+                            fontSize: 11.4,
                             fontWeight: FontWeight.w600,
+                            letterSpacing: -0.1,
                             color: t.text,
                           ),
                         ),
                       ),
+                      const SizedBox(width: 6),
+                      Semantics(
+                        button: true,
+                        label: '退出点选',
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: _toggleInspectMode,
+                          child: Container(
+                            width: 18,
+                            height: 18,
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: isOpaqueTier
+                                  ? Color.alphaBlend(t.fill1, t.cardSolid)
+                                  : t.fill1,
+                              shape: BoxShape.circle,
+                            ),
+                            child: Icon(
+                              CupertinoIcons.xmark,
+                              size: 9.5,
+                              color: t.text2,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          if (hasBottomBar)
+            Positioned(
+              left: 16,
+              right: 16,
+              bottom: 18,
+              child: Center(
+                child: _FloatingGlassSurface(
+                  key: const ValueKey('live-port-bottom-bar'),
+                  isOpaqueTier: isOpaqueTier,
+                  highContrast: highContrast,
+                  frosted: ambientTier == GrassBagGlassTier.frosted,
+                  tokens: t,
+                  blurSigma: 20,
+                  padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 4),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _BottomBarAction(
+                        key: const ValueKey('live-port-inspect-action'),
+                        icon: CupertinoIcons.scope,
+                        label: inspectActive ? '退出点选' : '点选元素',
+                        iconColor: inspectActive ? t.ok : accent,
+                        active: inspectActive,
+                        activeTint: isOpaqueTier
+                            ? Color.alphaBlend(t.fill1, t.cardSolid)
+                            : t.ok.withValues(alpha: t.isDark ? 0.20 : 0.14),
+                        tokens: t,
+                        onTap: _toggleInspectMode,
+                      ),
+                      if (_capturedErrors.isNotEmpty) ...[
+                        Container(
+                          width: 0.7,
+                          height: 18,
+                          margin: const EdgeInsets.symmetric(horizontal: 4),
+                          color: highContrast ? t.sepStrong : t.sep,
+                        ),
+                        _BottomBarAction(
+                          key: const ValueKey('live-port-errors-action'),
+                          icon: CupertinoIcons.exclamationmark_circle_fill,
+                          label: '报错',
+                          iconColor: t.err,
+                          badgeText: '${_capturedErrors.length}',
+                          badgeBg: t.errSoft,
+                          badgeFg: t.err,
+                          tokens: t,
+                          onTap: _sendConsoleErrorsToChat,
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -893,35 +989,28 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
       );
     }
 
-    // Keep DecoratedBox/CustomPaint tree depth constant across inspect and tier
-    // switches so the underlying WebViewWidget never unmounts/remounts.
+    // Full-bleed edge-to-edge canvas with a single 0.5px top hairline divider.
+    // Constant DecoratedBox/ClipRect tree depth ensures WebViewWidget never remounts.
     return DecoratedBox(
       key: const ValueKey('live-port-preview-frame'),
-      decoration: ShapeDecoration(
-        color: neutralSurfaceTint,
-        shape: RoundedSuperellipseBorder(
-          borderRadius: BorderRadius.circular(18),
-        ),
-      ),
-      child: CustomPaint(
-        foregroundPainter: useFresnelRim
-            ? GrassBagFresnelRimPainter(
-                isDark: t.isDark,
-                borderRadius: 18,
-                accent: t.primaryHi,
-                innerWell: true,
-                frosted: ambientTier == GrassBagGlassTier.frosted,
-                paintTopSheen: false,
-              )
-            : PreviewFrameBorderPainter(
-                borderRadius: 18,
-                side: frameSide,
+      decoration: BoxDecoration(color: neutralSurfaceTint),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          ClipRect(child: content),
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            child: IgnorePointer(
+              child: Container(
+                key: const ValueKey('live-port-top-divider'),
+                height: 0.5,
+                color: dividerColor,
               ),
-        child: ClipRSuperellipse(
-          borderRadius: BorderRadius.circular(18),
-          clipBehavior: Clip.antiAlias,
-          child: content,
-        ),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -935,108 +1024,484 @@ class _LivePortPreviewBodyState extends ConsumerState<LivePortPreviewBody> {
     });
     final t = GrassBagTokens.of(context);
     final tier = ref.watch(appProvider.select((s) => s.glassTier));
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
+    final isOpaqueTier = isSolid || highContrast;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _buildToolbar(context, t: t, tier: tier),
-        GrassBagSmoothDisclosure(
-          expanded: _discoveredPorts.isNotEmpty,
-          fade: false,
-          child: Padding(
-            padding: const EdgeInsets.only(top: 8),
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              physics: const BouncingScrollPhysics(),
-              child: Row(
-                children: [
-                  for (final item in _discoveredPorts) ...[
-                    () {
-                      final p = (item['port'] as num?)?.toInt() ?? 0;
-                      final hint = item['frameworkHint']?.toString() ?? 'Dev';
-                      return Padding(
-                        padding: const EdgeInsets.only(right: 6),
-                        child: GrassBagFilterChip(
-                          label: ':$p · $hint',
-                          selected: _activePort == p,
-                          fontSize: 11.2,
-                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                          onTap: () => unawaited(_openPort(p)),
-                        ),
-                      );
-                    }(),
-                  ],
-                ],
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _buildToolbar(context, t: t, tier: tier),
+              _buildPortRail(
+                context,
+                t: t,
+                isOpaqueTier: isOpaqueTier,
+                highContrast: highContrast,
               ),
-            ),
+            ],
           ),
         ),
-        const SizedBox(height: 10),
         Expanded(
           child: _buildPreviewContainer(context, t: t),
         ),
-        if (_activePort != null && _webCtrl != null) ...[
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(
-                child: GrassBagPrimaryGlassButton(
-                  label: _inspectMode ? '请点选网页元素…' : '点选元素修 Bug',
-                  icon: CupertinoIcons.scope,
-                  height: 38,
-                  tier: tier,
-                  insideGlass: true,
-                  onTap: _toggleInspectMode,
-                ),
-              ),
-              if (_capturedErrors.isNotEmpty) ...[
-                const SizedBox(width: 8),
-                Expanded(
-                  child: GrassBagSecondaryGlassButton(
-                    label: '发送报错 (${_capturedErrors.length})',
-                    icon: CupertinoIcons.exclamationmark_octagon_fill,
-                    height: 38,
-                    tier: tier,
-                    insideGlass: true,
-                    destructive: true,
-                    onTap: _sendConsoleErrorsToChat,
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ],
       ],
     );
   }
 }
 
-/// Paints a single crisp superellipse border over the preview content without
-/// stacking with [GrassBagFresnelRimPainter] or adding outer shadows.
-@visibleForTesting
-class PreviewFrameBorderPainter extends CustomPainter {
-  const PreviewFrameBorderPainter({
-    required this.borderRadius,
-    required this.side,
+class _AddressConnectButton extends StatelessWidget {
+  const _AddressConnectButton({
+    required this.compact,
+    required this.accent,
+    required this.isOpaqueTier,
+    required this.highContrast,
+    required this.tokens,
+    required this.onTap,
   });
 
-  final double borderRadius;
-  final BorderSide side;
+  final bool compact;
+  final Color accent;
+  final bool isOpaqueTier;
+  final bool highContrast;
+  final GrassBagTokens tokens;
+  final VoidCallback onTap;
 
   @override
-  void paint(Canvas canvas, Size size) {
-    if (side == BorderSide.none || side.width <= 0 || side.color.a <= 0) {
-      return;
-    }
-    final shape = RoundedSuperellipseBorder(
-      borderRadius: BorderRadius.circular(borderRadius),
-      side: side,
+  Widget build(BuildContext context) {
+    final bg = isOpaqueTier
+        ? Color.alphaBlend(tokens.fill1, tokens.cardSolid)
+        : accent.withValues(alpha: tokens.isDark ? 0.16 : 0.11);
+    final border = highContrast
+        ? BorderSide(color: tokens.sepStrong, width: 0.85)
+        : BorderSide.none;
+    return Semantics(
+      button: true,
+      label: '连接',
+      child: GrassBagSpringTap(
+        onTap: onTap,
+        pressedScale: 0.92,
+        borderRadius: 999,
+        enablePointerGlow: false,
+        haptic: true,
+        minHitHeight: 28,
+        child: Container(
+          height: 28,
+          padding: EdgeInsets.symmetric(horizontal: compact ? 9 : 11),
+          decoration: ShapeDecoration(
+            color: bg,
+            shape: StadiumBorder(side: border),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                '连接',
+                style: TextStyle(
+                  fontSize: 11.4,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: -0.1,
+                  color: accent,
+                ),
+              ),
+              const SizedBox(width: 3),
+              Icon(
+                CupertinoIcons.arrow_right,
+                size: 11,
+                color: accent,
+              ),
+            ],
+          ),
+        ),
+      ),
     );
-    shape.paint(canvas, Offset.zero & size);
+  }
+}
+
+class _ToolbarGlassCapsuleButton extends StatelessWidget {
+  const _ToolbarGlassCapsuleButton({
+    required this.label,
+    required this.icon,
+    required this.height,
+    required this.onTap,
+  });
+
+  final String label;
+  final IconData icon;
+  final double height;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
+    final isOpaqueTier = isSolid || highContrast;
+    final active = onTap != null;
+    final tint = isOpaqueTier
+        ? (active ? Color.alphaBlend(t.fill1, t.cardSolid) : t.cardSolid)
+        : t.fill1;
+    final surface = _LivePortControlSurface(
+      isCircle: false,
+      innerWell: true,
+      interactive: active,
+      highContrast: highContrast,
+      height: height,
+      padding: const EdgeInsets.symmetric(horizontal: 13),
+      alignment: Alignment.center,
+      tintColor: tint,
+      tokens: t,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 14, color: active ? t.text2 : t.text3),
+          const SizedBox(width: 5),
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 12.2,
+              fontWeight: FontWeight.w600,
+              letterSpacing: -0.1,
+              color: active ? t.text : t.text3,
+            ),
+          ),
+        ],
+      ),
+    );
+    return Semantics(
+      button: true,
+      enabled: active,
+      label: label,
+      child: active
+          ? GrassBagSpringTap(
+              onTap: onTap!,
+              pressedScale: 0.94,
+              borderRadius: 999,
+              enablePointerGlow: false,
+              haptic: true,
+              minHitHeight: height,
+              child: surface,
+            )
+          : surface,
+    );
+  }
+}
+
+class _PortRailPill extends StatelessWidget {
+  const _PortRailPill({
+    required this.label,
+    required this.selected,
+    required this.accent,
+    required this.isOpaqueTier,
+    required this.highContrast,
+    required this.tokens,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final Color accent;
+  final bool isOpaqueTier;
+  final bool highContrast;
+  final GrassBagTokens tokens;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final tint = selected
+        ? (isOpaqueTier
+            ? tokens.cardSolid
+            : tokens.cardSolid.withValues(alpha: tokens.isDark ? 0.92 : 0.96))
+        : (isOpaqueTier ? tokens.cardSolid : tokens.fill1);
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: label,
+      child: GrassBagSpringTap(
+        onTap: onTap,
+        pressedScale: 0.94,
+        borderRadius: 999,
+        enablePointerGlow: false,
+        haptic: true,
+        minHitHeight: 28,
+        child: _LivePortControlSurface(
+          isCircle: false,
+          innerWell: !selected,
+          highContrast: highContrast,
+          tintColor: tint,
+          tokens: tokens,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (selected) ...[
+                Container(
+                  width: 5.5,
+                  height: 5.5,
+                  decoration: BoxDecoration(
+                    color: highContrast ? accent : tokens.ok,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+                const SizedBox(width: 5.5),
+              ],
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 11.2,
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                  letterSpacing: -0.05,
+                  color: selected ? tokens.text : tokens.text2,
+                  fontFeatures: const [ui.FontFeature.tabularFigures()],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Ultra-fine Safari-style top-edge progress hairline that never overlaps page content.
+class _SafariLoadingBar extends StatefulWidget {
+  const _SafariLoadingBar({
+    super.key,
+    required this.color,
+    required this.trackColor,
+  });
+
+  final Color color;
+  final Color trackColor;
+
+  @override
+  State<_SafariLoadingBar> createState() => _SafariLoadingBarState();
+}
+
+class _SafariLoadingBarState extends State<_SafariLoadingBar>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1400),
+    );
   }
 
   @override
-  bool shouldRepaint(covariant PreviewFrameBorderPainter oldDelegate) =>
-      oldDelegate.borderRadius != borderRadius || oldDelegate.side != side;
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (GrassBagMotion.reduceMotion(context)) {
+      _ctrl.stop();
+      _ctrl.value = 0.68;
+    } else if (!_ctrl.isAnimating) {
+      _ctrl.repeat();
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final reduceMotion = GrassBagMotion.reduceMotion(context);
+    return SizedBox(
+      height: 2.5,
+      child: ColoredBox(
+        color: widget.trackColor,
+        child: reduceMotion
+            ? FractionallySizedBox(
+                alignment: Alignment.centerLeft,
+                widthFactor: 0.68,
+                child: ColoredBox(color: widget.color),
+              )
+            : AnimatedBuilder(
+                animation: _ctrl,
+                builder: (_, __) {
+                  final v = _ctrl.value;
+                  final start = (v - 0.36).clamp(0.0, 1.0);
+                  final end = v.clamp(0.0, 1.0);
+                  return LayoutBuilder(
+                    builder: (_, c) => Stack(
+                      children: [
+                        Positioned(
+                          left: c.maxWidth * start,
+                          width: (c.maxWidth * (end - start)).clamp(24.0, c.maxWidth),
+                          top: 0,
+                          bottom: 0,
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(999),
+                              gradient: LinearGradient(
+                                colors: [
+                                  widget.color.withValues(alpha: 0.15),
+                                  widget.color,
+                                  widget.color.withValues(alpha: 0.85),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                },
+              ),
+      ),
+    );
+  }
+}
+
+/// Real frosted floating Liquid Glass capsule hovering over the live preview webpage.
+/// Drops BackdropFilter completely on opaque/high-contrast tiers.
+class _FloatingGlassSurface extends StatelessWidget {
+  const _FloatingGlassSurface({
+    super.key,
+    required this.isOpaqueTier,
+    required this.highContrast,
+    required this.frosted,
+    required this.tokens,
+    required this.padding,
+    required this.child,
+    this.blurSigma = 18.0,
+  });
+
+  final bool isOpaqueTier;
+  final bool highContrast;
+  final bool frosted;
+  final GrassBagTokens tokens;
+  final EdgeInsetsGeometry padding;
+  final Widget child;
+  final double blurSigma;
+
+  @override
+  Widget build(BuildContext context) {
+    final tint = isOpaqueTier
+        ? tokens.cardSolid
+        : tokens.cardSolid.withValues(
+            alpha: tokens.isDark
+                ? (frosted ? 0.78 : 0.62)
+                : (frosted ? 0.84 : 0.72),
+          );
+    final surface = _LivePortControlSurface(
+      isCircle: false,
+      innerWell: true,
+      highContrast: highContrast,
+      tintColor: tint,
+      tokens: tokens,
+      padding: padding,
+      child: child,
+    );
+    if (isOpaqueTier) {
+      return surface;
+    }
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(999),
+      child: BackdropFilter(
+        filter: ui.ImageFilter.blur(sigmaX: blurSigma, sigmaY: blurSigma),
+        child: surface,
+      ),
+    );
+  }
+}
+
+class _BottomBarAction extends StatelessWidget {
+  const _BottomBarAction({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.iconColor,
+    required this.tokens,
+    required this.onTap,
+    this.active = false,
+    this.activeTint,
+    this.badgeText,
+    this.badgeBg,
+    this.badgeFg,
+  });
+
+  final IconData icon;
+  final String label;
+  final Color iconColor;
+  final GrassBagTokens tokens;
+  final VoidCallback onTap;
+  final bool active;
+  final Color? activeTint;
+  final String? badgeText;
+  final Color? badgeBg;
+  final Color? badgeFg;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: true,
+      label: badgeText != null ? '$label $badgeText' : label,
+      child: GrassBagSpringTap(
+        onTap: onTap,
+        pressedScale: 0.94,
+        borderRadius: 999,
+        enablePointerGlow: false,
+        haptic: true,
+        minHitHeight: 36,
+        child: Container(
+          height: 36,
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          decoration: ShapeDecoration(
+            color: active ? activeTint : null,
+            shape: const StadiumBorder(),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 15, color: iconColor),
+              const SizedBox(width: 6),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12.6,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: -0.15,
+                  color: tokens.text,
+                ),
+              ),
+              if (badgeText != null) ...[
+                const SizedBox(width: 6),
+                Container(
+                  constraints: const BoxConstraints(minWidth: 18, minHeight: 18),
+                  padding: const EdgeInsets.symmetric(horizontal: 5),
+                  alignment: Alignment.center,
+                  decoration: ShapeDecoration(
+                    color: badgeBg,
+                    shape: const StadiumBorder(),
+                  ),
+                  child: Text(
+                    badgeText!,
+                    style: TextStyle(
+                      fontSize: 10.6,
+                      fontWeight: FontWeight.w700,
+                      color: badgeFg,
+                      fontFeatures: const [ui.FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class _ToolbarGlassIconButton extends StatelessWidget {
@@ -1055,19 +1520,24 @@ class _ToolbarGlassIconButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
+    final isOpaqueTier = isSolid || highContrast;
     final active = onTap != null;
-    final tint = t.isDark
-        ? Colors.white.withValues(alpha: active ? 0.11 : 0.055)
-        : Colors.black.withValues(alpha: active ? 0.065 : 0.032);
-    final badge = GrassBagFresnelGlassSurface(
+    final tint = isOpaqueTier
+        ? (active ? Color.alphaBlend(t.fill1, t.cardSolid) : t.cardSolid)
+        : (active ? t.fill1 : t.fill1.withValues(alpha: t.fill1.a * 0.6));
+    final badge = _LivePortControlSurface(
       isCircle: true,
       innerWell: true,
       interactive: active,
-      paintTopSheen: false,
+      highContrast: highContrast,
       width: size,
       height: size,
       alignment: Alignment.center,
       tintColor: tint,
+      tokens: t,
       child: child,
     );
     return Semantics(
@@ -1086,6 +1556,73 @@ class _ToolbarGlassIconButton extends StatelessWidget {
               child: badge,
             )
           : badge,
+    );
+  }
+}
+
+/// Restrained capsule/circle surface: uses [GrassBagFresnelGlassSurface] on
+/// Liquid/Frosted/Solid tiers and a crisp 0.85px `sepStrong` hairline on
+/// High Contrast so interactive controls stay legible without heavy borders.
+class _LivePortControlSurface extends StatelessWidget {
+  const _LivePortControlSurface({
+    super.key,
+    required this.isCircle,
+    required this.innerWell,
+    required this.highContrast,
+    required this.tintColor,
+    required this.tokens,
+    required this.child,
+    this.interactive = false,
+    this.padding,
+    this.width,
+    this.height,
+    this.alignment,
+  });
+
+  final bool isCircle;
+  final bool innerWell;
+  final bool highContrast;
+  final Color tintColor;
+  final GrassBagTokens tokens;
+  final Widget child;
+  final bool interactive;
+  final EdgeInsetsGeometry? padding;
+  final double? width;
+  final double? height;
+  final AlignmentGeometry? alignment;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!highContrast) {
+      return GrassBagFresnelGlassSurface(
+        isPill: !isCircle,
+        isCircle: isCircle,
+        innerWell: innerWell,
+        interactive: interactive,
+        paintTopSheen: false,
+        width: width,
+        height: height,
+        alignment: alignment,
+        padding: padding,
+        tintColor: tintColor,
+        child: child,
+      );
+    }
+    final side = BorderSide(color: tokens.sepStrong, width: 0.85);
+    return DecoratedBox(
+      decoration: ShapeDecoration(
+        color: tintColor,
+        shape: isCircle ? CircleBorder(side: side) : StadiumBorder(side: side),
+      ),
+      child: CustomPaint(
+        child: Container(
+          width: width,
+          height: height,
+          padding: padding,
+          alignment: alignment,
+          child: child,
+        ),
+      ),
     );
   }
 }

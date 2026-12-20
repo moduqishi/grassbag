@@ -4,6 +4,8 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart'
+    show GlassAccessibilityData;
 
 import '../../data/grassbag_storage.dart';
 import '../../services/native_bridge.dart';
@@ -1379,11 +1381,11 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
 
   @override
   Widget build(BuildContext context) {
-    final ambientTier = resolveAmbientGlassTier(context);
-    final requestedTier = ref.watch(appProvider.select((s) => s.glassTier));
-    final effectiveTier = resolveEffectiveGlassTier(context, requestedTier);
-    final tier =
-        effectiveTier.index > ambientTier.index ? effectiveTier : ambientTier;
+    final glass = _resolveMiniAppsGlassState(
+      context,
+      requestedTier: ref.watch(appProvider.select((s) => s.glassTier)),
+    );
+    final tier = glass.tier;
     final t = GrassBagTokens.of(context);
     final metrics = GbViewportMetrics.of(context);
     final topPad = metrics.effectiveTopInset;
@@ -1493,6 +1495,10 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                               GrassBagNeutralGlassCard(
                                 borderRadius: 22,
                                 padding: const EdgeInsets.fromLTRB(14, 14, 14, 2),
+                                borderColor:
+                                    glass.useAccessibleSolid ? t.sepStrong : null,
+                                borderWidth:
+                                    glass.useAccessibleSolid ? 1.0 : null,
                                 child: Column(
                                   crossAxisAlignment: CrossAxisAlignment.stretch,
                                   children: [
@@ -1500,10 +1506,14 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                                     const SizedBox(height: 10),
                                     Divider(
                                       height: 1,
-                                      thickness: 0.5,
-                                      color: t.isDark
-                                          ? Colors.white.withValues(alpha: 0.08)
-                                          : const Color(0x120E1E32),
+                                      thickness: glass.highContrast ? 1.0 : 0.5,
+                                      color: _neutralDividerColor(
+                                        t,
+                                        useAccessibleSolid:
+                                            glass.useAccessibleSolid,
+                                        lightAlpha: 0.07,
+                                        darkAlpha: 0.08,
+                                      ),
                                     ),
                                     TextButton(
                                       key: const ValueKey('studio-developer-tools'),
@@ -1694,6 +1704,106 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
   }
 }
 
+typedef _MiniAppsGlassState = ({
+  GrassBagGlassTier tier,
+  bool isSolid,
+  bool highContrast,
+  bool reduceTransparency,
+  bool useAccessibleSolid,
+});
+
+_MiniAppsGlassState _resolveMiniAppsGlassState(
+  BuildContext context, {
+  GrassBagGlassTier? requestedTier,
+}) {
+  final ambientTier = resolveAmbientGlassTier(context);
+  final effectiveTier = requestedTier == null
+      ? ambientTier
+      : resolveEffectiveGlassTier(context, requestedTier);
+  final tier =
+      effectiveTier.index > ambientTier.index ? effectiveTier : ambientTier;
+  final highContrast = MediaQuery.highContrastOf(context);
+  final reduceTransparency =
+      GlassAccessibilityData.of(context).reduceTransparency;
+  final isSolid =
+      tier == GrassBagGlassTier.solid || highContrast || reduceTransparency;
+  return (
+    tier: tier,
+    isSolid: isSolid,
+    highContrast: highContrast,
+    reduceTransparency: reduceTransparency,
+    useAccessibleSolid: highContrast || reduceTransparency,
+  );
+}
+
+Color _neutralDividerColor(
+  GrassBagTokens t, {
+  required bool useAccessibleSolid,
+  required double lightAlpha,
+  required double darkAlpha,
+}) {
+  if (useAccessibleSolid) return t.sepStrong;
+  return t.isDark
+      ? Colors.white.withValues(alpha: darkAlpha)
+      : Colors.black.withValues(alpha: lightAlpha);
+}
+
+Color _neutralPillFill(
+  GrassBagTokens t, {
+  required GrassBagGlassTier tier,
+  required bool isSolid,
+  required bool useAccessibleSolid,
+  double lightLiquidAlpha = 0.055,
+  double lightClassicAlpha = 0.065,
+  double lightSolidAlpha = 0.075,
+  double darkLiquidAlpha = 0.075,
+  double darkClassicAlpha = 0.09,
+  double darkSolidAlpha = 0.11,
+}) {
+  if (useAccessibleSolid) {
+    final overlay = t.isDark
+        ? Colors.white.withValues(alpha: darkSolidAlpha)
+        : Colors.black.withValues(alpha: lightSolidAlpha);
+    return Color.alphaBlend(overlay, t.cardSolid);
+  }
+  if (t.isDark) {
+    final alpha = isSolid
+        ? darkSolidAlpha
+        : (tier == GrassBagGlassTier.liquid ? darkLiquidAlpha : darkClassicAlpha);
+    return Colors.white.withValues(alpha: alpha);
+  }
+  final alpha = isSolid
+      ? lightSolidAlpha
+      : (tier == GrassBagGlassTier.liquid ? lightLiquidAlpha : lightClassicAlpha);
+  return Colors.black.withValues(alpha: alpha);
+}
+
+Color _tintedPillFill(
+  GrassBagTokens t,
+  Color accent, {
+  required GrassBagGlassTier tier,
+  required bool isSolid,
+  required bool useAccessibleSolid,
+  double darkLiquidAlpha = 0.16,
+  double darkClassicAlpha = 0.19,
+  double darkSolidAlpha = 0.22,
+  double lightLiquidAlpha = 0.10,
+  double lightClassicAlpha = 0.12,
+  double lightSolidAlpha = 0.15,
+}) {
+  final alpha = t.isDark
+      ? (isSolid
+          ? darkSolidAlpha
+          : (tier == GrassBagGlassTier.liquid ? darkLiquidAlpha : darkClassicAlpha))
+      : (isSolid
+          ? lightSolidAlpha
+          : (tier == GrassBagGlassTier.liquid ? lightLiquidAlpha : lightClassicAlpha));
+  if (useAccessibleSolid) {
+    return Color.alphaBlend(accent.withValues(alpha: alpha), t.cardSolid);
+  }
+  return accent.withValues(alpha: alpha);
+}
+
 class _MiniAppCard extends StatelessWidget {
   const _MiniAppCard({
     required this.package,
@@ -1712,9 +1822,7 @@ class _MiniAppCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final ambientTier = resolveAmbientGlassTier(context);
-    final isSolid = ambientTier == GrassBagGlassTier.solid;
-    final highContrast = MediaQuery.highContrastOf(context);
+    final glass = _resolveMiniAppsGlassState(context);
     final permCount = GbMiniAppPermissionManager.detectPermissions(package).length;
     final flagshipMeta = flagshipMiniAppMetaForId(package.id);
     final tagColor = flagshipMeta != null
@@ -1732,6 +1840,8 @@ class _MiniAppCard extends StatelessWidget {
         child: GrassBagNeutralGlassCard(
           borderRadius: 18,
           padding: const EdgeInsets.fromLTRB(10, 10, 8, 10),
+          borderColor: glass.useAccessibleSolid ? t.sepStrong : null,
+          borderWidth: glass.useAccessibleSolid ? 1.0 : null,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
@@ -1783,14 +1893,19 @@ class _MiniAppCard extends StatelessWidget {
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
                 decoration: ShapeDecoration(
-                  color: color.withValues(
-                    alpha: t.isDark
-                        ? (isSolid ? 0.22 : (ambientTier == GrassBagGlassTier.liquid ? 0.16 : 0.19))
-                        : (isSolid ? 0.15 : (ambientTier == GrassBagGlassTier.liquid ? 0.10 : 0.12)),
+                  color: _tintedPillFill(
+                    t,
+                    color,
+                    tier: glass.tier,
+                    isSolid: glass.isSolid,
+                    useAccessibleSolid: glass.useAccessibleSolid,
                   ),
                   shape: StadiumBorder(
-                    side: highContrast
-                        ? BorderSide(color: color, width: 0.9)
+                    side: glass.useAccessibleSolid
+                        ? BorderSide(
+                            color: glass.highContrast ? color : t.sepStrong,
+                            width: 0.9,
+                          )
                         : BorderSide.none,
                   ),
                 ),
@@ -1820,6 +1935,8 @@ class _MiniAppCard extends StatelessWidget {
       child: GrassBagNeutralGlassCard(
         borderRadius: 20,
         padding: const EdgeInsets.fromLTRB(14, 12, 8, 14),
+        borderColor: glass.useAccessibleSolid ? t.sepStrong : null,
+        borderWidth: glass.useAccessibleSolid ? 1.0 : null,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
@@ -1845,32 +1962,54 @@ class _MiniAppCard extends StatelessWidget {
                         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                         decoration: ShapeDecoration(
                           color: flagshipMeta != null
-                              ? color.withValues(
-                                  alpha: t.isDark
-                                      ? (isSolid ? 0.22 : (ambientTier == GrassBagGlassTier.liquid ? 0.16 : 0.19))
-                                      : (isSolid ? 0.15 : (ambientTier == GrassBagGlassTier.liquid ? 0.10 : 0.12)),
+                              ? _tintedPillFill(
+                                  t,
+                                  color,
+                                  tier: glass.tier,
+                                  isSolid: glass.isSolid,
+                                  useAccessibleSolid: glass.useAccessibleSolid,
                                 )
                               : (package.isScripting
-                                  ? t.dusk.withValues(
-                                      alpha: t.isDark
-                                          ? (isSolid ? 0.22 : (ambientTier == GrassBagGlassTier.liquid ? 0.16 : 0.19))
-                                          : (isSolid ? 0.15 : (ambientTier == GrassBagGlassTier.liquid ? 0.10 : 0.12)),
+                                  ? _tintedPillFill(
+                                      t,
+                                      t.dusk,
+                                      tier: glass.tier,
+                                      isSolid: glass.isSolid,
+                                      useAccessibleSolid:
+                                          glass.useAccessibleSolid,
                                     )
                                   : (package.builtIn
-                                      ? (t.isDark
-                                          ? Colors.white.withValues(alpha: isSolid ? 0.11 : 0.08)
-                                          : const Color(0x0E0E1E32))
-                                      : t.primary.withValues(
-                                          alpha: t.isDark
-                                              ? (isSolid ? 0.22 : (ambientTier == GrassBagGlassTier.liquid ? 0.16 : 0.19))
-                                              : (isSolid ? 0.15 : (ambientTier == GrassBagGlassTier.liquid ? 0.10 : 0.12)),
+                                      ? _neutralPillFill(
+                                          t,
+                                          tier: glass.tier,
+                                          isSolid: glass.isSolid,
+                                          useAccessibleSolid:
+                                              glass.useAccessibleSolid,
+                                          lightLiquidAlpha: 0.055,
+                                          lightClassicAlpha: 0.065,
+                                          lightSolidAlpha: 0.075,
+                                          darkLiquidAlpha: 0.075,
+                                          darkClassicAlpha: 0.09,
+                                          darkSolidAlpha: 0.11,
+                                        )
+                                      : _tintedPillFill(
+                                          t,
+                                          t.primary,
+                                          tier: glass.tier,
+                                          isSolid: glass.isSolid,
+                                          useAccessibleSolid:
+                                              glass.useAccessibleSolid,
                                         ))),
                           shape: StadiumBorder(
-                            side: highContrast
+                            side: glass.useAccessibleSolid
                                 ? BorderSide(
-                                    color: flagshipMeta != null
-                                        ? color
-                                        : (package.isScripting ? t.dusk : t.sepStrong),
+                                    color: glass.highContrast
+                                        ? (flagshipMeta != null
+                                            ? color
+                                            : (package.isScripting
+                                                ? t.dusk
+                                                : t.sepStrong))
+                                        : t.sepStrong,
                                     width: 0.9,
                                   )
                                 : BorderSide.none,
@@ -1894,11 +2033,20 @@ class _MiniAppCard extends StatelessWidget {
                         Container(
                           padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
                           decoration: ShapeDecoration(
-                            color: t.isDark
-                                ? Colors.white.withValues(alpha: isSolid ? 0.10 : 0.075)
-                                : const Color(0x0C0E1E32),
+                            color: _neutralPillFill(
+                              t,
+                              tier: glass.tier,
+                              isSolid: glass.isSolid,
+                              useAccessibleSolid: glass.useAccessibleSolid,
+                              lightLiquidAlpha: 0.047,
+                              lightClassicAlpha: 0.057,
+                              lightSolidAlpha: 0.068,
+                              darkLiquidAlpha: 0.07,
+                              darkClassicAlpha: 0.085,
+                              darkSolidAlpha: 0.10,
+                            ),
                             shape: StadiumBorder(
-                              side: highContrast
+                              side: glass.useAccessibleSolid
                                   ? BorderSide(color: t.sepStrong, width: 0.9)
                                   : BorderSide.none,
                             ),
@@ -2210,19 +2358,22 @@ class _MiniAppAiBuilderSheetContentState
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final ambientTier = resolveAmbientGlassTier(context);
-    final effectiveTier = resolveEffectiveGlassTier(context, widget.glassTier);
-    final tier =
-        effectiveTier.index > ambientTier.index ? effectiveTier : ambientTier;
-    final isSolid = tier == GrassBagGlassTier.solid;
-    final highContrast = MediaQuery.highContrastOf(context);
+    final glass = _resolveMiniAppsGlassState(
+      context,
+      requestedTier: widget.glassTier,
+    );
+    final tier = glass.tier;
+    final isSolid = glass.isSolid;
     final activeAccent = _resolvedActiveAccent(t);
     final goalReady = _goalCtrl.text.trim().isNotEmpty;
     final canSubmit = !widget.isTemporaryChat && goalReady && !_sending;
     final isInteractive = !widget.isTemporaryChat;
-    final hairline = t.isDark
-        ? Colors.white.withValues(alpha: 0.085)
-        : const Color(0x140E1E32);
+    final hairline = _neutralDividerColor(
+      t,
+      useAccessibleSolid: glass.useAccessibleSolid,
+      lightAlpha: 0.08,
+      darkAlpha: 0.085,
+    );
     final activeSwatch = findMiniAppAccentSwatch(_accentColor);
     final showSwatchDrawer =
         _showSwatches || _themePreset == MiniAppThemePreset.custom;
@@ -2359,18 +2510,31 @@ class _MiniAppAiBuilderSheetContentState
               padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
               decoration: ShapeDecoration(
                 color: showSwatchDrawer
-                    ? activeAccent.withValues(
-                        alpha: t.isDark
-                            ? (isSolid ? 0.22 : (tier == GrassBagGlassTier.liquid ? 0.16 : 0.19))
-                            : (isSolid ? 0.15 : (tier == GrassBagGlassTier.liquid ? 0.10 : 0.12)),
+                    ? _tintedPillFill(
+                        t,
+                        activeAccent,
+                        tier: tier,
+                        isSolid: isSolid,
+                        useAccessibleSolid: glass.useAccessibleSolid,
                       )
-                    : (t.isDark
-                        ? Colors.white.withValues(alpha: isSolid ? 0.10 : 0.075)
-                        : const Color(0x0D0E1E32)),
+                    : _neutralPillFill(
+                        t,
+                        tier: tier,
+                        isSolid: isSolid,
+                        useAccessibleSolid: glass.useAccessibleSolid,
+                        lightLiquidAlpha: 0.051,
+                        lightClassicAlpha: 0.061,
+                        lightSolidAlpha: 0.072,
+                        darkLiquidAlpha: 0.07,
+                        darkClassicAlpha: 0.085,
+                        darkSolidAlpha: 0.10,
+                      ),
                 shape: StadiumBorder(
-                  side: highContrast
+                  side: glass.useAccessibleSolid
                       ? BorderSide(
-                          color: showSwatchDrawer ? activeAccent : t.sepStrong,
+                          color: showSwatchDrawer && glass.highContrast
+                              ? activeAccent
+                              : t.sepStrong,
                           width: 0.9,
                         )
                       : BorderSide.none,
@@ -2581,6 +2745,8 @@ class _MiniAppAiBuilderSheetContentState
         GrassBagNeutralGlassCard(
           borderRadius: 16,
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+          borderColor: glass.useAccessibleSolid ? t.sepStrong : null,
+          borderWidth: glass.useAccessibleSolid ? 1.0 : null,
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -2595,7 +2761,11 @@ class _MiniAppAiBuilderSheetContentState
                 switchKey: const ValueKey('ai-builder-skill-switch'),
                 onChanged: (v) => setState(() => _exposeAiSkill = v),
               ),
-              Divider(height: 0.5, thickness: 0.5, color: hairline),
+              Divider(
+                height: glass.highContrast ? 1.0 : 0.5,
+                thickness: glass.highContrast ? 1.0 : 0.5,
+                color: hairline,
+              ),
               _CapabilityToggleRow(
                 icon: CupertinoIcons.sparkles,
                 title: '应用内嵌 AI',
@@ -2722,17 +2892,28 @@ class _MiniAppAiBuilderSheetContentState
             Builder(
               builder: (context) {
                 final copyEnabled = !widget.isTemporaryChat && goalReady;
-                final copyFill = t.isDark
-                    ? Colors.white.withValues(
-                        alpha: copyEnabled
-                            ? (isSolid ? 0.12 : (tier == GrassBagGlassTier.liquid ? 0.09 : 0.105))
-                            : 0.038,
+                final copyFill = glass.useAccessibleSolid
+                    ? Color.alphaBlend(
+                        t.isDark
+                            ? Colors.white.withValues(
+                                alpha: copyEnabled ? 0.12 : 0.05,
+                              )
+                            : Colors.black.withValues(
+                                alpha: copyEnabled ? 0.06 : 0.03,
+                              ),
+                        t.cardSolid,
                       )
-                    : Colors.white.withValues(
-                        alpha: copyEnabled
-                            ? (isSolid ? 0.92 : (tier == GrassBagGlassTier.liquid ? 0.78 : 0.86))
-                            : 0.38,
-                      );
+                    : (t.isDark
+                        ? Colors.white.withValues(
+                            alpha: copyEnabled
+                                ? (isSolid ? 0.12 : (tier == GrassBagGlassTier.liquid ? 0.09 : 0.105))
+                                : 0.038,
+                          )
+                        : Colors.white.withValues(
+                            alpha: copyEnabled
+                                ? (isSolid ? 0.92 : (tier == GrassBagGlassTier.liquid ? 0.78 : 0.86))
+                                : 0.38,
+                          ));
                 final copyIconColor = copyEnabled
                     ? t.text2
                     : t.text2.withValues(alpha: t.text2.a * 0.42);
@@ -2754,7 +2935,7 @@ class _MiniAppAiBuilderSheetContentState
                         decoration: ShapeDecoration(
                           color: copyFill,
                           shape: CircleBorder(
-                            side: highContrast
+                            side: glass.useAccessibleSolid
                                 ? BorderSide(color: t.sepStrong, width: 1.0)
                                 : BorderSide.none,
                           ),
@@ -2841,9 +3022,12 @@ class _BuilderNoticeBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final glass = _resolveMiniAppsGlassState(context);
     return GrassBagNeutralGlassCard(
       borderRadius: 14,
       padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+      borderColor: glass.useAccessibleSolid ? t.sepStrong : null,
+      borderWidth: glass.useAccessibleSolid ? 1.0 : null,
       child: Row(
         children: [
           GrassBagFrostedIconBadge(
@@ -2909,24 +3093,40 @@ class _MiniPillChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final ambientTier = resolveAmbientGlassTier(context);
-    final isSolid = ambientTier == GrassBagGlassTier.solid;
-    final highContrast = MediaQuery.highContrastOf(context);
+    final glass = _resolveMiniAppsGlassState(context);
     final baseBg = selected
-        ? accent.withValues(
-            alpha: t.isDark
-                ? (isSolid ? 0.24 : (ambientTier == GrassBagGlassTier.liquid ? 0.20 : 0.22))
-                : (isSolid ? 0.16 : (ambientTier == GrassBagGlassTier.liquid ? 0.12 : 0.14)),
+        ? _tintedPillFill(
+            t,
+            accent,
+            tier: glass.tier,
+            isSolid: glass.isSolid,
+            useAccessibleSolid: glass.useAccessibleSolid,
+            darkLiquidAlpha: 0.20,
+            darkClassicAlpha: 0.22,
+            darkSolidAlpha: 0.24,
+            lightLiquidAlpha: 0.12,
+            lightClassicAlpha: 0.14,
+            lightSolidAlpha: 0.16,
           )
-        : (t.isDark
-            ? Colors.white.withValues(alpha: isSolid ? 0.10 : 0.075)
-            : const Color(0x0D0E1E32));
+        : _neutralPillFill(
+            t,
+            tier: glass.tier,
+            isSolid: glass.isSolid,
+            useAccessibleSolid: glass.useAccessibleSolid,
+            lightLiquidAlpha: 0.051,
+            lightClassicAlpha: 0.061,
+            lightSolidAlpha: 0.072,
+            darkLiquidAlpha: 0.07,
+            darkClassicAlpha: 0.085,
+            darkSolidAlpha: 0.10,
+          );
     final baseFg = selected
         ? (t.isDark ? Color.lerp(accent, Colors.white, 0.28)! : accent)
         : t.text2;
     final bg = enabled ? baseBg : baseBg.withValues(alpha: baseBg.a * 0.48);
     final fg = enabled ? baseFg : baseFg.withValues(alpha: baseFg.a * 0.48);
-    final baseRim = selected ? accent : t.sepStrong;
+    final baseRim =
+        selected && glass.highContrast ? accent : t.sepStrong;
 
     final chip = Container(
       padding: EdgeInsets.symmetric(
@@ -2936,7 +3136,7 @@ class _MiniPillChip extends StatelessWidget {
       decoration: ShapeDecoration(
         color: bg,
         shape: StadiumBorder(
-          side: highContrast
+          side: glass.useAccessibleSolid
               ? BorderSide(
                   color: enabled ? baseRim : baseRim.withValues(alpha: 0.48),
                   width: 0.9,
@@ -3006,20 +3206,26 @@ class _MiniAppThemePresetCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final ambientTier = resolveAmbientGlassTier(context);
-    final isSolid = ambientTier == GrassBagGlassTier.solid;
-    final highContrast = MediaQuery.highContrastOf(context);
-    final cardFill = t.isDark
-        ? Colors.white.withValues(
-            alpha: selected
-                ? (isSolid ? 0.12 : 0.095)
-                : (isSolid ? 0.072 : 0.052),
-          )
-        : Colors.white.withValues(
-            alpha: selected
-                ? (isSolid ? 0.98 : 0.92)
-                : (isSolid ? 0.86 : 0.68),
-          );
+    final glass = _resolveMiniAppsGlassState(context);
+    final isSolid = glass.isSolid;
+    final cardFill = glass.useAccessibleSolid
+        ? (selected
+            ? Color.alphaBlend(
+                accentColor.withValues(alpha: t.isDark ? 0.10 : 0.05),
+                t.cardSolid,
+              )
+            : t.cardSolid)
+        : (t.isDark
+            ? Colors.white.withValues(
+                alpha: selected
+                    ? (isSolid ? 0.12 : 0.095)
+                    : (isSolid ? 0.072 : 0.052),
+              )
+            : Colors.white.withValues(
+                alpha: selected
+                    ? (isSolid ? 0.98 : 0.92)
+                    : (isSolid ? 0.86 : 0.68),
+              ));
     final checkFg = MiniAppThemeColorUtils.accessibleOnColor(accentColor);
 
     final body = Container(
@@ -3032,9 +3238,9 @@ class _MiniAppThemePresetCard extends StatelessWidget {
           side: selected
               ? BorderSide(
                   color: accentColor,
-                  width: highContrast ? 1.8 : 1.5,
+                  width: glass.highContrast ? 1.8 : 1.5,
                 )
-              : (highContrast
+              : (glass.useAccessibleSolid
                   ? BorderSide(color: t.sepStrong, width: 0.9)
                   : BorderSide.none),
         ),
@@ -3557,23 +3763,32 @@ class _AccentSwatchDot extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final highContrast = MediaQuery.highContrastOf(context);
+    final glass = _resolveMiniAppsGlassState(context);
     final alphaScale = enabled ? 1.0 : 0.45;
     final baseRingColor = color ?? t.primary;
     final ringColor = enabled
         ? baseRingColor
         : baseRingColor.withValues(alpha: baseRingColor.a * alphaScale);
     final baseFill = color ??
-        (t.isDark
-            ? Colors.white.withValues(alpha: 0.11)
-            : const Color(0x140E1E32));
+        _neutralPillFill(
+          t,
+          tier: glass.tier,
+          isSolid: glass.isSolid,
+          useAccessibleSolid: glass.useAccessibleSolid,
+          lightLiquidAlpha: 0.07,
+          lightClassicAlpha: 0.08,
+          lightSolidAlpha: 0.09,
+          darkLiquidAlpha: 0.095,
+          darkClassicAlpha: 0.11,
+          darkSolidAlpha: 0.13,
+        );
     final fillColor =
         enabled ? baseFill : baseFill.withValues(alpha: baseFill.a * alphaScale);
-    final baseInnerBorder = highContrast
+    final baseInnerBorder = glass.useAccessibleSolid
         ? t.sepStrong
         : (t.isDark
             ? Colors.white.withValues(alpha: 0.14)
-            : const Color(0x180E1E32));
+            : Colors.black.withValues(alpha: 0.095));
     final innerBorderColor = enabled
         ? baseInnerBorder
         : baseInnerBorder.withValues(alpha: baseInnerBorder.a * alphaScale);
@@ -3595,7 +3810,7 @@ class _AccentSwatchDot extends StatelessWidget {
         color: fillColor,
         shape: BoxShape.circle,
         border: (color == null && !selected)
-            ? (highContrast
+            ? (glass.useAccessibleSolid
                 ? Border.all(color: innerBorderColor, width: 1.0)
                 : null)
             : null,
@@ -3625,7 +3840,10 @@ class _AccentSwatchDot extends StatelessWidget {
       decoration: BoxDecoration(
         shape: BoxShape.circle,
         border: selected
-            ? Border.all(color: ringColor, width: highContrast ? 1.9 : 1.5)
+            ? Border.all(
+                color: ringColor,
+                width: glass.highContrast ? 1.9 : 1.5,
+              )
             : null,
       ),
       child: inner,

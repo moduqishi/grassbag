@@ -1,6 +1,5 @@
 import 'dart:typed_data';
 
-import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -222,7 +221,7 @@ void main() {
     ),
   ];
 
-  void expectGlassSurfaceTier(
+  void expectFresnelSurfaceTier(
     WidgetTester tester,
     Finder finder, {
     required GrassBagTokens tokens,
@@ -231,14 +230,22 @@ void main() {
     required Color expectedTint,
   }) {
     expect(finder, findsOneWidget);
-    final surface = tester.widget<GrassBagFresnelGlassSurface>(finder);
+    final surface = tester.widget<GrassBagFresnelGlassSurface>(
+      finder.evaluate().first.widget is GrassBagFresnelGlassSurface
+          ? finder
+          : find.descendant(
+              of: finder,
+              matching: find.byType(GrassBagFresnelGlassSurface),
+            ).first,
+    );
     expect(surface.tintColor, expectedTint);
     if (expectOpaque) {
       expect(surface.tintColor?.a, closeTo(1.0, 0.001));
     }
 
-    final decoFinder =
-        find.descendant(of: finder, matching: find.byType(DecoratedBox)).first;
+    final decoFinder = find
+        .descendant(of: finder, matching: find.byType(DecoratedBox))
+        .first;
     final decoBox = tester.widget<DecoratedBox>(decoFinder);
     final shapeDeco = decoBox.decoration as ShapeDecoration;
     if (highContrast) {
@@ -262,12 +269,12 @@ void main() {
     }
   }
 
-  group('LivePortPreviewSheet R19-B2 single-layer liquid glass invariants', () {
+  group('LivePortPreviewSheet iOS 27 Safari liquid glass invariants', () {
     for (final brightness in Brightness.values) {
       for (final mode in modes) {
         for (final inspectActive in [false, true]) {
           testWidgets(
-            'zero colored shadow and zero double-border (${brightness.name} / ${mode.label} / inspect=$inspectActive)',
+            'unified materials, concentric rim & zero harsh chrome (${brightness.name} / ${mode.label} / inspect=$inspectActive)',
             (tester) async {
               final tokens = GrassBagTokens.resolve(
                 GrassBagAccent.teal,
@@ -308,7 +315,7 @@ void main() {
                   find.byKey(const ValueKey('live-port-preview-frame'));
               expect(frameFinder, findsOneWidget);
 
-              // Never wrap the preview frame in a foregroundDecoration border.
+              // Single-layer concentric 22pt superellipse viewport, zero outer border stacking.
               final frameBox = tester.widget<DecoratedBox>(frameFinder);
               expect(frameBox.position, DecorationPosition.background);
               expect(
@@ -318,21 +325,6 @@ void main() {
                 ),
                 findsNothing,
               );
-              expect(
-                find.descendant(
-                  of: frameFinder,
-                  matching: find.byWidgetPredicate(
-                    (w) =>
-                        w is DecoratedBox &&
-                        w.position == DecorationPosition.foreground,
-                  ),
-                ),
-                findsNothing,
-              );
-
-              // Frame itself uses RoundedSuperellipseBorder with zero shadows
-              // and zero background border (single-layer boundary lives in
-              // foregroundPainter so an opaque WebView never occludes it).
               final frameDeco = frameBox.decoration as ShapeDecoration;
               expect(frameDeco.shadows, anyOf(isNull, isEmpty));
               expect(
@@ -348,10 +340,45 @@ void main() {
               }
               expect(frameDeco.shape, isA<RoundedSuperellipseBorder>());
               final rse = frameDeco.shape as RoundedSuperellipseBorder;
-              expect(rse.borderRadius, BorderRadius.circular(18));
+              expect(rse.borderRadius, BorderRadius.circular(22));
               expect(rse.side, BorderSide.none);
 
-              // Placeholder canvas inside the preview frame uses tokens.bgSolid.
+              // Never draw a harsh green border around the entire preview frame.
+              final framePaint = tester.widget<CustomPaint>(
+                find
+                    .descendant(
+                      of: frameFinder,
+                      matching: find.byType(CustomPaint),
+                    )
+                    .first,
+              );
+              if (mode.highContrast) {
+                expect(
+                  framePaint.foregroundPainter,
+                  isA<PreviewFrameBorderPainter>(),
+                );
+                final painter =
+                    framePaint.foregroundPainter! as PreviewFrameBorderPainter;
+                expect(painter.borderRadius, 22);
+                expect(painter.side.width, closeTo(1.1, 0.001));
+                expect(painter.side.color, tokens.sepStrong);
+              } else if (mode.expectSolid) {
+                expect(
+                  framePaint.foregroundPainter,
+                  isA<PreviewFrameBorderPainter>(),
+                );
+                final painter =
+                    framePaint.foregroundPainter! as PreviewFrameBorderPainter;
+                expect(painter.borderRadius, 22);
+                expect(painter.side.width, closeTo(0.55, 0.001));
+              } else {
+                expect(
+                  framePaint.foregroundPainter,
+                  isA<GrassBagFresnelRimPainter>(),
+                );
+              }
+
+              // Placeholder canvas uses tokens.bgSolid (no hardcoded dark/light gray).
               final placeholderBoxes = tester.widgetList<ColoredBox>(
                 find.descendant(
                   of: frameFinder,
@@ -363,28 +390,26 @@ void main() {
                 isTrue,
               );
 
-              // Outer toolbar capsule obeys semantic tint & opaque-tier contract.
+              // Unified Safari address capsule obeys semantic tint & opaque-tier contract.
               final toolbarFinder =
                   find.byKey(const ValueKey('live-port-toolbar'));
-              expectGlassSurfaceTier(
+              expectFresnelSurfaceTier(
                 tester,
                 toolbarFinder,
                 tokens: tokens,
                 expectOpaque: mode.expectSolid,
                 highContrast: mode.highContrast,
-                expectedTint: mode.expectSolid ? tokens.cardSolid : tokens.fill1,
+                expectedTint:
+                    mode.expectSolid ? tokens.cardSolid : tokens.fill1,
               );
 
-              // Compact toolbar icon buttons obey semantic tint & opaque-tier contract.
-              final iconButtonSurfaces = find.descendant(
-                of: toolbarFinder,
-                matching: find.byWidgetPredicate(
-                  (w) => w is GrassBagFresnelGlassSurface && w.isCircle,
-                ),
+              // Detached circular toolbar icon buttons obey opaque-tier contract.
+              final iconButtonSurfaces = find.byWidgetPredicate(
+                (w) => w is GrassBagFresnelGlassSurface && w.isCircle,
               );
               expect(iconButtonSurfaces, findsNWidgets(2));
               for (var i = 0; i < 2; i++) {
-                expectGlassSurfaceTier(
+                expectFresnelSurfaceTier(
                   tester,
                   iconButtonSurfaces.at(i),
                   tokens: tokens,
@@ -392,120 +417,94 @@ void main() {
                   highContrast: mode.highContrast,
                   expectedTint: mode.expectSolid
                       ? Color.alphaBlend(tokens.fill1, tokens.cardSolid)
-                      : tokens.fill2,
+                      : tokens.fill1,
                 );
               }
 
-              // Loading floating capsule obeys semantic tint, opaque-tier & disableAnimations.
-              final loadingFinder =
-                  find.byKey(const ValueKey('live-port-loading-pill'));
-              expectGlassSurfaceTier(
+              // Top-edge Safari loading progress bar never overlaps centered content
+              // and respects disableAnimations / reduceMotion.
+              final loadingBarFinder =
+                  find.byKey(const ValueKey('live-port-loading-bar'));
+              expect(loadingBarFinder, findsOneWidget);
+              final barRect = tester.getRect(loadingBarFinder);
+              final frameRect = tester.getRect(frameFinder);
+              expect(barRect.top, closeTo(frameRect.top, 1.0));
+              expect(barRect.height, closeTo(2.5, 0.2));
+              expect(
+                find.descendant(
+                  of: loadingBarFinder,
+                  matching: find.byType(FractionallySizedBox),
+                ),
+                mode.disableAnimations ? findsOneWidget : findsNothing,
+              );
+
+              // Floating Liquid Glass bottom action capsule (replaces chunky blue/red slabs).
+              final bottomBarFinder =
+                  find.byKey(const ValueKey('live-port-bottom-bar'));
+              final expectedFloatingTint = mode.expectSolid
+                  ? tokens.cardSolid
+                  : tokens.cardSolid.withValues(
+                      alpha: tokens.isDark
+                          ? (mode.tier == GrassBagGlassTier.frosted ? 0.78 : 0.62)
+                          : (mode.tier == GrassBagGlassTier.frosted ? 0.84 : 0.72),
+                    );
+              expectFresnelSurfaceTier(
                 tester,
-                loadingFinder,
+                bottomBarFinder,
                 tokens: tokens,
                 expectOpaque: mode.expectSolid,
                 highContrast: mode.highContrast,
-                expectedTint: mode.expectSolid
-                    ? tokens.cardSolid
-                    : tokens.cardSolid.withValues(
-                        alpha: tokens.isDark ? 0.84 : 0.88,
-                      ),
+                expectedTint: expectedFloatingTint,
               );
-              final spinner = tester.widget<CupertinoActivityIndicator>(
+              expect(
                 find.descendant(
-                  of: loadingFinder,
-                  matching: find.byType(CupertinoActivityIndicator),
+                  of: bottomBarFinder,
+                  matching: find.byType(BackdropFilter),
                 ),
+                mode.expectSolid ? findsNothing : findsOneWidget,
               );
-              expect(spinner.animating, isNot(mode.disableAnimations));
-
-              // Constant-depth CustomPaint directly inside the frame.
-              final framePaint = tester.widget<CustomPaint>(
-                find.descendant(
-                  of: frameFinder,
-                  matching: find.byType(CustomPaint),
-                ).first,
+              expect(
+                find.byKey(const ValueKey('live-port-inspect-action')),
+                findsOneWidget,
+              );
+              expect(
+                find.byKey(const ValueKey('live-port-errors-action')),
+                findsOneWidget,
               );
 
-              if (mode.highContrast) {
-                expect(
-                  framePaint.foregroundPainter,
-                  isA<PreviewFrameBorderPainter>(),
-                );
-                final painter =
-                    framePaint.foregroundPainter! as PreviewFrameBorderPainter;
-                expect(painter.borderRadius, 18);
-                expect(painter.side.width, closeTo(1.1, 0.001));
-                expect(
-                  painter.side.color,
-                  inspectActive ? tokens.ok : tokens.sepStrong,
-                );
-              } else if (inspectActive) {
-                expect(
-                  framePaint.foregroundPainter,
-                  isA<PreviewFrameBorderPainter>(),
-                );
-                final painter =
-                    framePaint.foregroundPainter! as PreviewFrameBorderPainter;
-                expect(painter.borderRadius, 18);
-                expect(painter.side, isNot(BorderSide.none));
-                expect(painter.side.width, lessThanOrEqualTo(1.0));
-                expect(painter.side.width, greaterThan(0.0));
-                // Semantic border uses restrained alpha rather than a heavy 1.4px hard frame.
-                expect(
-                  painter.side.color.toARGB32() & 0x00FFFFFF,
-                  tokens.ok.toARGB32() & 0x00FFFFFF,
-                );
-              } else if (mode.expectSolid) {
-                expect(
-                  framePaint.foregroundPainter,
-                  isA<PreviewFrameBorderPainter>(),
-                );
-                final painter =
-                    framePaint.foregroundPainter! as PreviewFrameBorderPainter;
-                expect(painter.borderRadius, 18);
-                expect(painter.side.width, closeTo(0.55, 0.001));
-              } else {
-                // Liquid / Frosted idle: single Fresnel rim, zero BorderSide stacking.
-                expect(
-                  framePaint.foregroundPainter,
-                  isA<GrassBagFresnelRimPainter>(),
-                );
-              }
-
-              // Strictly zero shadows anywhere inside the preview frame.
+              // Strictly zero shadows inside preview frame & zero colored/outer shadows overall.
               _expectNoColoredOrOuterShadows(
                 tester,
                 frameFinder,
                 forbidAnyShadow: true,
               );
-              // Zero visible colored/outer/spread shadows anywhere in the entire body.
               _expectNoColoredOrOuterShadows(
                 tester,
                 find.byType(LivePortPreviewBody),
               );
 
               if (inspectActive) {
-                // Status pill uses single-layer GrassBagFresnelGlassSurface.
                 final pillFinder =
                     find.byKey(const ValueKey('live-port-inspect-pill'));
-                expectGlassSurfaceTier(
+                expectFresnelSurfaceTier(
                   tester,
                   pillFinder,
                   tokens: tokens,
                   expectOpaque: mode.expectSolid,
                   highContrast: mode.highContrast,
-                  expectedTint: mode.expectSolid
-                      ? tokens.cardSolid
-                      : tokens.cardSolid.withValues(
-                          alpha: tokens.isDark ? 0.88 : 0.92,
-                        ),
+                  expectedTint: expectedFloatingTint,
                 );
-                final pill =
-                    tester.widget<GrassBagFresnelGlassSurface>(pillFinder);
-                expect(pill.isPill, isTrue);
-                expect(pill.innerWell, isTrue);
-                expect(pill.paintTopSheen, isFalse);
+                expect(
+                  find.descendant(
+                    of: pillFinder,
+                    matching: find.byType(BackdropFilter),
+                  ),
+                  mode.expectSolid ? findsNothing : findsOneWidget,
+                );
+
+                // Inspect pill sits cleanly below the top loading bar.
+                final pillRect = tester.getRect(pillFinder);
+                expect(pillRect.top, greaterThan(barRect.bottom + 6));
 
                 // Indicator dot is crisp solid circle with zero neon BoxShadow glow.
                 final dotFinder =
@@ -533,7 +532,7 @@ void main() {
     }
 
     testWidgets(
-      'toggling inspect mode preserves preview subtree identity without remounting',
+      'toggling inspect mode preserves preview subtree identity and dismisses via HUD button',
       (tester) async {
         final fakeCtrl = _FakeLivePortWebViewController();
         await tester.pumpWidget(
@@ -555,7 +554,7 @@ void main() {
 
         final statusBefore = tester.element(find.text('已连接预览 :5173'));
 
-        await tester.tap(find.text('点选元素修 Bug'));
+        await tester.tap(find.byKey(const ValueKey('live-port-inspect-action')));
         await tester.pump();
 
         final statusAfter = tester.element(find.text('已连接预览 :5173'));
@@ -563,6 +562,13 @@ void main() {
         expect(
           find.byKey(const ValueKey('live-port-inspect-pill')),
           findsOneWidget,
+        );
+
+        await tester.tap(find.bySemanticsLabel('退出点选').first);
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey('live-port-inspect-pill')),
+          findsNothing,
         );
         expect(tester.takeException(), isNull);
       },

@@ -9,6 +9,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart'
+    show GlassAccessibilityData;
 
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
@@ -1667,16 +1669,25 @@ class _ComposerQueueDeckState extends ConsumerState<ComposerQueueDeck>
         ? t.warn.withValues(alpha: t.isDark ? 0.085 : 0.055)
         : Colors.transparent;
 
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
     final numFg = isSteer
         ? t.warn
-        : (isNextQueue ? t.primary : t.text3);
+        : (isNextQueue ? t.primary : (highContrast ? t.text : t.text3));
     final numBg = isSteer
-        ? t.warn.withValues(alpha: t.isDark ? 0.16 : 0.11)
+        ? t.warn.withValues(
+            alpha: t.isDark
+                ? (highContrast ? 0.22 : 0.16)
+                : (highContrast ? 0.16 : 0.11),
+          )
         : (isNextQueue
-            ? t.primary.withValues(alpha: t.isDark ? 0.16 : 0.10)
+            ? t.primary.withValues(
+                alpha: t.isDark
+                    ? (highContrast ? 0.22 : 0.16)
+                    : (highContrast ? 0.16 : 0.10),
+              )
             : (t.isDark
-                ? Colors.white.withValues(alpha: 0.07)
-                : const Color(0x0D162E42)));
+                ? Colors.white.withValues(alpha: highContrast ? 0.14 : 0.07)
+                : Colors.black.withValues(alpha: highContrast ? 0.095 : 0.055)));
 
     final modePill = _QueueModePill(
       key: ValueKey('queue-inline-mode-${item.id}'),
@@ -1787,12 +1798,21 @@ class _ComposerQueueDeckState extends ConsumerState<ComposerQueueDeck>
                 const SizedBox(width: 6),
               ],
               Container(
+                key: ValueKey('queue-inline-index-${item.id}'),
                 width: 20,
                 height: 20,
                 alignment: Alignment.center,
                 decoration: BoxDecoration(
                   color: numBg,
                   borderRadius: BorderRadius.circular(7),
+                  border: highContrast
+                      ? Border.all(
+                          color: isSteer
+                              ? t.warn
+                              : (isNextQueue ? t.primary : t.sepStrong),
+                          width: 0.85,
+                        )
+                      : null,
                 ),
                 child: Text(
                   '${index + 1}',
@@ -1995,9 +2015,13 @@ class _ComposerQueueDeckState extends ConsumerState<ComposerQueueDeck>
   }
 }
 
-/// Crystalline modern Apple iOS 27 micro-frosted floating glass container
-/// built on [GrassBagFresnelGlassSurface] — airy translucent surface with a
-/// whisper-fine 0.5px edge, zero top gloss arc, zero colored glow or 3D bevel.
+/// Crystalline modern Apple iOS 27 floating glass container with full
+/// three-tier accessibility material support:
+/// - `liquid` / `frosted`: [GrassBagFresnelGlassSurface] with distinct optical
+///   blur sigma, tint opacity, and neutral hairline shadow (light mode only).
+/// - `reduceTransparency` / `solid`: zero blur, zero shadow, clean `t.cardSolid`
+///   backing with a neutral hairline border.
+/// - `highContrast`: zero blur, zero shadow, crisp `t.sepStrong` (1.0px) outline.
 class _FloatingLiquidGlassFrame extends StatelessWidget {
   const _FloatingLiquidGlassFrame({
     required this.tier,
@@ -2016,73 +2040,100 @@ class _FloatingLiquidGlassFrame extends StatelessWidget {
     final t = GrassBagTokens.of(context);
     final effectiveTier = resolveEffectiveGlassTier(context, tier);
     final isSolid = effectiveTier == GrassBagGlassTier.solid;
-    final highContrast = MediaQuery.highContrastOf(context);
-    final reduceTransparency = isSolid || highContrast;
+    final isLiquid = effectiveTier == GrassBagGlassTier.liquid;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+    final reduceTransparency = isSolid ||
+        highContrast ||
+        GlassAccessibilityData.of(context).reduceTransparency;
     final radius = isPill ? 999.0 : borderRadius;
 
-    final Color surfaceTint = reduceTransparency
-        ? t.cardSolid
-        : (t.isDark
-            ? Color.lerp(t.cardSolid, Colors.white, 0.055)!
-                .withValues(alpha: 0.68)
-            : Colors.white.withValues(alpha: 0.80));
-
-    final shadows = reduceTransparency
-        ? <BoxShadow>[
-            if (!t.isDark)
-              const BoxShadow(
-                color: Color(0x070E1E32),
-                blurRadius: 8,
-                spreadRadius: -2,
-                offset: Offset(0, 1.5),
-              ),
-          ]
-        : <BoxShadow>[
-            if (!t.isDark)
-              BoxShadow(
-                color: const Color(0x070E2238),
-                blurRadius: isPill ? 9 : 11,
-                spreadRadius: -4,
-                offset: Offset(0, isPill ? 2 : 2.5),
-              ),
-          ];
-
-    Widget surface = GrassBagFresnelGlassSurface(
-      borderRadius: borderRadius,
-      isPill: isPill,
-      tintColor: surfaceTint,
-      paintTopSheen: false,
-      clipBehavior: Clip.antiAlias,
-      child: child,
-    );
-
-    if (!reduceTransparency) {
-      surface = isPill
+    if (reduceTransparency) {
+      final side = highContrast
+          ? BorderSide(color: t.sepStrong, width: 1.0)
+          : BorderSide(color: t.sep, width: 0.65);
+      final shape = isPill
+          ? StadiumBorder(side: side)
+          : RoundedSuperellipseBorder(
+              borderRadius: BorderRadius.circular(radius),
+              side: side,
+            );
+      final clippedChild = isPill
           ? ClipRRect(
               borderRadius: BorderRadius.circular(radius),
-              child: BackdropFilter(
-                filter: ui.ImageFilter.blur(
-                  sigmaX: 20,
-                  sigmaY: 20,
-                  tileMode: ui.TileMode.clamp,
-                ),
-                child: surface,
-              ),
+              clipBehavior: Clip.antiAlias,
+              child: child,
             )
           : ClipRSuperellipse(
               borderRadius: BorderRadius.circular(radius),
-              child: BackdropFilter(
-                filter: ui.ImageFilter.blur(
-                  sigmaX: 20,
-                  sigmaY: 20,
-                  tileMode: ui.TileMode.clamp,
-                ),
-                child: surface,
-              ),
+              clipBehavior: Clip.antiAlias,
+              child: child,
             );
+      return DecoratedBox(
+        key: const ValueKey('composer-queue-glass-frame'),
+        decoration: ShapeDecoration(
+          color: t.cardSolid,
+          shape: shape,
+          shadows: const [],
+        ),
+        child: clippedChild,
+      );
     }
 
+    final double blurSigma = isLiquid ? 14.0 : 22.0;
+    final Color surfaceTint = t.isDark
+        ? Color.lerp(t.cardSolid, Colors.white, isLiquid ? 0.045 : 0.06)!
+            .withValues(alpha: isLiquid ? 0.54 : 0.72)
+        : Colors.white.withValues(alpha: isLiquid ? 0.68 : 0.84);
+
+    final shadows = t.isDark
+        ? const <BoxShadow>[]
+        : <BoxShadow>[
+            BoxShadow(
+              color: Colors.black.withValues(alpha: isLiquid ? 0.045 : 0.055),
+              blurRadius: isPill ? 10 : 12,
+              spreadRadius: -4,
+              offset: Offset(0, isPill ? 2 : 2.5),
+            ),
+          ];
+
+    final Widget surface = GrassBagGlassTierScope(
+      tier: effectiveTier,
+      child: GrassBagFresnelGlassSurface(
+        borderRadius: borderRadius,
+        isPill: isPill,
+        tintColor: surfaceTint,
+        paintTopSheen: false,
+        clipBehavior: Clip.antiAlias,
+        child: child,
+      ),
+    );
+
+    final Widget filtered = isPill
+        ? ClipRRect(
+            borderRadius: BorderRadius.circular(radius),
+            child: BackdropFilter(
+              filter: ui.ImageFilter.blur(
+                sigmaX: blurSigma,
+                sigmaY: blurSigma,
+                tileMode: ui.TileMode.clamp,
+              ),
+              child: surface,
+            ),
+          )
+        : ClipRSuperellipse(
+            borderRadius: BorderRadius.circular(radius),
+            child: BackdropFilter(
+              filter: ui.ImageFilter.blur(
+                sigmaX: blurSigma,
+                sigmaY: blurSigma,
+                tileMode: ui.TileMode.clamp,
+              ),
+              child: surface,
+            ),
+          );
+
     return DecoratedBox(
+      key: const ValueKey('composer-queue-glass-frame'),
       decoration: ShapeDecoration(
         shape: isPill
             ? const StadiumBorder()
@@ -2091,7 +2142,7 @@ class _FloatingLiquidGlassFrame extends StatelessWidget {
               ),
         shadows: shadows,
       ),
-      child: surface,
+      child: filtered,
     );
   }
 }

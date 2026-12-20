@@ -32,6 +32,8 @@ class _MiniAppChangesPageState extends State<MiniAppChangesPage> {
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final tier = resolveAmbientGlassTier(context);
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+    final effectiveSolid = tier == GrassBagGlassTier.solid || highContrast;
     final metrics = GbViewportMetrics.of(context);
     final index = _source ? _page : _hunk;
     final count = _source ? _changes.pageCount : _changes.hunkCount;
@@ -78,15 +80,28 @@ class _MiniAppChangesPageState extends State<MiniAppChangesPage> {
                     ),
                     itemCount: _source ? 3 : (rows.isEmpty ? 1 : 2),
                     itemBuilder: (ctx, i) {
-                      if (i == 0) return _heading(t);
+                      if (i == 0) {
+                        return _heading(t, highContrast: highContrast);
+                      }
                       if (_source) {
                         final old = i == 1;
                         final part = _changes.page(
                             old ? widget.before : widget.after, index);
                         if (part == null) return const SizedBox.shrink();
-                        return _sourcePage(t, part, old);
+                        return _sourcePage(
+                          t,
+                          part,
+                          old,
+                          effectiveSolid: effectiveSolid,
+                          highContrast: highContrast,
+                        );
                       }
-                      return _hunkCard(ctx, t, rows);
+                      return _hunkCard(
+                        ctx,
+                        t,
+                        rows,
+                        effectiveSolid: effectiveSolid,
+                      );
                     },
                   ),
                 ),
@@ -139,7 +154,7 @@ class _MiniAppChangesPageState extends State<MiniAppChangesPage> {
     );
   }
 
-  Widget _heading(GrassBagTokens t) {
+  Widget _heading(GrassBagTokens t, {required bool highContrast}) {
     final kind = widget.before == null
         ? '新增文件'
         : widget.after == null
@@ -161,9 +176,11 @@ class _MiniAppChangesPageState extends State<MiniAppChangesPage> {
           const SizedBox(height: 14),
           Wrap(spacing: 8, runSpacing: 6, children: [
             if (_changes.removed > 0)
-              _badge(t, '− 移除 ${_changes.removed} 行', true),
+              _badge(t, '− 移除 ${_changes.removed} 行', true,
+                  highContrast: highContrast),
             if (_changes.added > 0)
-              _badge(t, '+ 新增 ${_changes.added} 行', false),
+              _badge(t, '+ 新增 ${_changes.added} 行', false,
+                  highContrast: highContrast),
           ]),
         ] else if (_changes.pageCount > 1) ...[
           const SizedBox(height: 8),
@@ -174,10 +191,23 @@ class _MiniAppChangesPageState extends State<MiniAppChangesPage> {
     );
   }
 
-  Widget _badge(GrassBagTokens t, String label, bool old) => DecoratedBox(
+  Widget _badge(
+    GrassBagTokens t,
+    String label,
+    bool old, {
+    bool highContrast = false,
+  }) =>
+      DecoratedBox(
         decoration: ShapeDecoration(
           color: old ? t.errSoft : t.okSoft,
-          shape: const StadiumBorder(),
+          shape: StadiumBorder(
+            side: highContrast
+                ? BorderSide(
+                    color: (old ? t.err : t.ok).withValues(alpha: 0.80),
+                    width: 1.0,
+                  )
+                : BorderSide.none,
+          ),
         ),
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 11),
@@ -205,16 +235,24 @@ class _MiniAppChangesPageState extends State<MiniAppChangesPage> {
         height: 1.55,
       );
 
-  Widget _sourcePage(GrassBagTokens t, String code, bool old) => Padding(
+  Widget _sourcePage(
+    GrassBagTokens t,
+    String code,
+    bool old, {
+    required bool effectiveSolid,
+    required bool highContrast,
+  }) =>
+      Padding(
         padding: const EdgeInsets.only(bottom: 14),
         child: GrassBagFresnelGlassSurface(
           borderRadius: 20,
           clipBehavior: Clip.antiAlias,
           paintTopSheen: false,
+          tintColor: effectiveSolid ? t.cardSolid : null,
           padding: const EdgeInsets.all(16),
           child:
               Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            _badge(t, old ? '原版' : '新版', old),
+            _badge(t, old ? '原版' : '新版', old, highContrast: highContrast),
             const SizedBox(height: 12),
             SelectableText(code.isEmpty ? '（空文件）' : code,
                 style: _code(t), textDirection: TextDirection.ltr),
@@ -225,12 +263,14 @@ class _MiniAppChangesPageState extends State<MiniAppChangesPage> {
   Widget _hunkCard(
     BuildContext context,
     GrassBagTokens t,
-    List<MiniAppSourceRow> rows,
-  ) =>
+    List<MiniAppSourceRow> rows, {
+    required bool effectiveSolid,
+  }) =>
       GrassBagFresnelGlassSurface(
         borderRadius: 20,
         clipBehavior: Clip.antiAlias,
         paintTopSheen: false,
+        tintColor: effectiveSolid ? t.cardSolid : null,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -363,16 +403,18 @@ class _PaginationCapsule extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final tier = resolveAmbientGlassTier(context);
-    final isSolid = tier == GrassBagGlassTier.solid;
-    final capsuleTint = isSolid
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+    final effectiveSolid = tier == GrassBagGlassTier.solid || highContrast;
+    final isLiquid = tier == GrassBagGlassTier.liquid && !effectiveSolid;
+    final capsuleTint = effectiveSolid
         ? t.cardSolid
         : (t.isDark
-            ? Color.lerp(t.cardSolid, Colors.white, 0.05)!
-                .withValues(alpha: 0.78)
-            : Colors.white.withValues(alpha: 0.78));
+            ? Color.lerp(t.cardSolid, Colors.white, isLiquid ? 0.06 : 0.04)!
+                .withValues(alpha: isLiquid ? 0.54 : 0.80)
+            : Colors.white.withValues(alpha: isLiquid ? 0.58 : 0.82));
     final capsule = GrassBagFresnelGlassSurface(
       isPill: true,
-      elevated: true,
+      elevated: !t.isDark && !effectiveSolid,
       paintTopSheen: false,
       tintColor: capsuleTint,
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
@@ -413,17 +455,17 @@ class _PaginationCapsule extends StatelessWidget {
         ],
       ),
     );
-    if (isSolid) return capsule;
+    if (effectiveSolid) return capsule;
     return Stack(
       clipBehavior: Clip.none,
       children: [
         Positioned.fill(
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(999),
+          child: ClipPath(
+            clipper: const ShapeBorderClipper(shape: StadiumBorder()),
             child: BackdropFilter(
               filter: ImageFilter.blur(
-                sigmaX: tier == GrassBagGlassTier.liquid ? 20 : 14,
-                sigmaY: tier == GrassBagGlassTier.liquid ? 20 : 14,
+                sigmaX: isLiquid ? 20 : 14,
+                sigmaY: isLiquid ? 20 : 14,
                 tileMode: TileMode.clamp,
               ),
               child: const SizedBox.expand(),

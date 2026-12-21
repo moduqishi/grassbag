@@ -675,6 +675,100 @@ internal func gbCookieMatches(
   return reqPath[cookiePath.endIndex] == "/"
 }
 
+internal struct GbWebViewCookiePair: Equatable {
+  let name: String
+  let value: String
+}
+
+internal struct GbValidatedWebViewCookieRequest: Equatable {
+  let url: URL
+  let host: String
+  let isSecure: Bool
+  let pairs: [GbWebViewCookiePair]
+}
+
+private let gbWebViewCookieAttributeKeys: Set<String> = [
+  "path",
+  "domain",
+  "expires",
+  "max-age",
+  "samesite",
+  "priority",
+  "httponly",
+  "secure",
+  "partitioned",
+]
+
+internal func gbValidateWebViewCookieUrl(_ rawUrl: String?) -> URL? {
+  guard let rawUrl = rawUrl else { return nil }
+  for scalar in rawUrl.unicodeScalars {
+    if scalar.value < 0x20 || scalar.value == 0x7F || CharacterSet.controlCharacters.contains(scalar) {
+      return nil
+    }
+  }
+  let trimmed = rawUrl.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+  guard !trimmed.isEmpty,
+        !trimmed.contains("\\"),
+        !trimmed.contains(where: { $0.isWhitespace }),
+        let url = URL(string: trimmed),
+        let scheme = url.scheme?.lowercased(),
+        scheme == "http" || scheme == "https",
+        let comps = URLComponents(string: trimmed),
+        let compHost = comps.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !compHost.isEmpty,
+        let urlHost = url.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !urlHost.isEmpty,
+        compHost.lowercased() == urlHost.lowercased(),
+        !compHost.contains("/"),
+        !compHost.contains("\\") else {
+    return nil
+  }
+  return url
+}
+
+internal func gbParseWebViewCookieHeader(_ rawHeader: String?) -> [GbWebViewCookiePair] {
+  guard let rawHeader = rawHeader else { return [] }
+  for scalar in rawHeader.unicodeScalars {
+    if scalar.value != 0x09 &&
+       (scalar.value < 0x20 || scalar.value == 0x7F || CharacterSet.controlCharacters.contains(scalar)) {
+      return []
+    }
+  }
+  guard !rawHeader.trimmingCharacters(in: .whitespaces).isEmpty else {
+    return []
+  }
+  var pairs: [GbWebViewCookiePair] = []
+  for rawPart in rawHeader.split(separator: ";", omittingEmptySubsequences: false) {
+    let part = rawPart.trimmingCharacters(in: .whitespaces)
+    guard let eq = part.firstIndex(of: "=") else { continue }
+    let name = String(part[..<eq]).trimmingCharacters(in: .whitespaces)
+    guard !name.isEmpty else { continue }
+    if gbWebViewCookieAttributeKeys.contains(name.lowercased()) {
+      continue
+    }
+    let val = String(part[part.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+    pairs.append(GbWebViewCookiePair(name: name, value: val))
+  }
+  return pairs
+}
+
+internal func gbValidateWebViewCookieSetRequest(
+  url rawUrl: String?,
+  cookieHeader rawHeader: String?
+) -> GbValidatedWebViewCookieRequest? {
+  guard let url = gbValidateWebViewCookieUrl(rawUrl),
+        let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !host.isEmpty else {
+    return nil
+  }
+  let pairs = gbParseWebViewCookieHeader(rawHeader)
+  guard !pairs.isEmpty else {
+    return nil
+  }
+  let isSecure = url.scheme?.lowercased() == "https"
+  return GbValidatedWebViewCookieRequest(url: url, host: host, isSecure: isSecure, pairs: pairs)
+}
+
 internal func gbSanitizeStoreKey(_ raw: String) -> String {
   var safe = raw.replacingOccurrences(of: "[^A-Za-z0-9_.-]", with: "_", options: .regularExpression)
   while safe.contains("..") {
@@ -2374,19 +2468,19 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
 
     // 8. WKWebView Cookie Store
     case "webview.getCookies":
-      guard let urlStr = args["url"] as? String, let url = URL(string: urlStr) else {
+      guard let urlStr = args["url"] as? String,
+            let url = gbValidateWebViewCookieUrl(urlStr) else {
         result(nil)
         return
       }
       getWebViewCookies(for: url, result: result)
     case "webview.setCookies":
       guard let urlStr = args["url"] as? String,
-            let url = URL(string: urlStr),
             let header = args["cookieHeader"] as? String else {
         result(false)
         return
       }
-      setWebViewCookies(for: url, cookieHeader: header, result: result)
+      setWebViewCookies(forUrlString: urlStr, cookieHeader: header, result: result)
     case "webview.clearCookies":
       clearWebViewCookies(result: result)
 
@@ -5321,13 +5415,14 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
   // MARK: - WKWebView Cookies
 
   private func getWebViewCookies(for url: URL, result: @escaping FlutterResult) {
-    let reqHost = url.host ?? ""
-    guard !reqHost.isEmpty else {
+    guard let validatedUrl = gbValidateWebViewCookieUrl(url.absoluteString),
+          let reqHost = validatedUrl.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !reqHost.isEmpty else {
       result(nil)
       return
     }
-    let reqPath = url.path.isEmpty ? "/" : url.path
-    let reqScheme = url.scheme ?? ""
+    let reqPath = validatedUrl.path.isEmpty ? "/" : validatedUrl.path
+    let reqScheme = validatedUrl.scheme?.lowercased() ?? ""
     let now = Date()
     WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
       let matched = cookies.filter { c in
@@ -5353,23 +5448,22 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     }
   }
 
-  private func setWebViewCookies(for url: URL, cookieHeader: String, result: @escaping FlutterResult) {
-    guard let host = url.host else { result(false); return }
+  private func setWebViewCookies(forUrlString rawUrl: String, cookieHeader: String, result: @escaping FlutterResult) {
+    guard let request = gbValidateWebViewCookieSetRequest(url: rawUrl, cookieHeader: cookieHeader) else {
+      result(false)
+      return
+    }
     let store = WKWebsiteDataStore.default().httpCookieStore
-    let pairs = cookieHeader.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }
     let group = DispatchGroup()
     var count = 0
-    for pair in pairs {
-      guard let eq = pair.firstIndex(of: "=") else { continue }
-      let name = String(pair[..<eq]).trimmingCharacters(in: .whitespaces)
-      let val = String(pair[pair.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+    for pair in request.pairs {
       var props: [HTTPCookiePropertyKey: Any] = [
-        .domain: host,
+        .domain: request.host,
         .path: "/",
-        .name: name,
-        .value: val,
+        .name: pair.name,
+        .value: pair.value,
       ]
-      if url.scheme == "https" { props[.secure] = "TRUE" }
+      if request.isSecure { props[.secure] = "TRUE" }
       if let cookie = HTTPCookie(properties: props) {
         count += 1
         group.enter()

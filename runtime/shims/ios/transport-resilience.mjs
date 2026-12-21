@@ -21,13 +21,23 @@
  *    structured diagnostic logging to `stderr`.
  */
 import dns from 'node:dns';
-import http from 'node:http';
-import https from 'node:https';
 import * as nodeModule from 'node:module';
 import net from 'node:net';
 import tls from 'node:tls';
 
-const { syncBuiltinESMExports } = nodeModule;
+const { createRequire, syncBuiltinESMExports } = nodeModule;
+
+function loadBuiltinSync(specifier) {
+  if (typeof process.getBuiltinModule === 'function') {
+    const mod = process.getBuiltinModule(specifier);
+    if (mod) return mod;
+  }
+  try {
+    return createRequire(import.meta.url)(specifier);
+  } catch {
+    return null;
+  }
+}
 
 export const PRE_TLS_HANDSHAKE_ERROR_SYM = Symbol.for('grassbag.preTlsHandshakeError');
 const SOCKET_KEEPALIVE_PATCHED_SYM = Symbol.for('grassbag.socketKeepAlivePatched');
@@ -479,10 +489,20 @@ export function drainUndiciDispatcherPools(dispatcher, visited = new Set()) {
 /**
  * Destroys ONLY idle `freeSockets` on `http.globalAgent` and `https.globalAgent` (never touching
  * active in-flight `sockets`), purging stale half-open sockets for `node:https` / `https-proxy-agent`.
+ * Loads `node:http` / `node:https` lazily so importing this module at cold boot never eagerly
+ * initializes Node 24's built-in Undici dispatcher.
  */
-export function purgeIdleNodeHttpAgents() {
+export function purgeIdleNodeHttpAgents({ skipIfMockDispatcher = false } = {}) {
+  if (skipIfMockDispatcher) {
+    const s2 = globalThis[UNDICI_DISPATCHER_V7_SYM];
+    if (s2 && typeof s2 === 'object' && !hasUndiciPoolInternals(s2)) {
+      return 0;
+    }
+  }
+  const httpsMod = loadBuiltinSync('node:https');
+  const httpMod = loadBuiltinSync('node:http');
   let purged = 0;
-  for (const agent of [https.globalAgent, http.globalAgent]) {
+  for (const agent of [httpsMod?.globalAgent, httpMod?.globalAgent]) {
     if (!agent || typeof agent !== 'object') continue;
     const freeMap = agent.freeSockets;
     if (!freeMap || typeof freeMap !== 'object') continue;
@@ -636,7 +656,7 @@ export function resetTransportPools(proxyInfo = null, { force = false, extraDisp
   if (!proxyInfo && !force && now - lastDispatcherResetAtMs < 400) {
     // Still drain an explicit failing custom dispatcher & idle Node agents even during debounce.
     if (extraDispatcher) drainUndiciDispatcherPools(extraDispatcher);
-    purgeIdleNodeHttpAgents();
+    purgeIdleNodeHttpAgents({ skipIfMockDispatcher: true });
     return false;
   }
   lastDispatcherResetAtMs = now;
@@ -738,7 +758,7 @@ export function resetTransportPools(proxyInfo = null, { force = false, extraDisp
       }
     }
 
-    const purgedAgents = purgeIdleNodeHttpAgents();
+    const purgedAgents = purgeIdleNodeHttpAgents({ skipIfMockDispatcher: true });
     return recycled || drained > 0 || purgedAgents > 0 || proxyChanged;
   } catch {}
   return false;

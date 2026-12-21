@@ -291,11 +291,11 @@ void main() {
           findsOneWidget,
         );
 
-        // 3. Confident Apple display headline typography
+        // 3. Apple Keynote display headline typography (w500, refined letter-spacing)
         final headlineFinder = find.text('今天想做点什么？');
         expect(headlineFinder, findsOneWidget);
         final headlineWidget = tester.widget<Text>(headlineFinder);
-        expect(headlineWidget.style?.fontWeight, FontWeight.w600);
+        expect(headlineWidget.style?.fontWeight, FontWeight.w500);
 
         // 4. Poised golden-horizon composition: balanced sky & floor, generous Toast clearance
         final mascotRect = tester.getRect(mascotFinder);
@@ -307,11 +307,11 @@ void main() {
           find.byKey(const ValueKey('composer-pill')),
         );
         expect(mascotRect.center.dy, inInclusiveRange(220.0, 340.0));
-        expect(dockRect.top - headlineRect.bottom, inInclusiveRange(16.0, 40.0));
+        expect(dockRect.top - headlineRect.bottom, inInclusiveRange(18.0, 40.0));
         expect(dockRect.bottom, lessThan(composerRect.top));
         expect(composerRect.top - dockRect.bottom, greaterThan(100.0));
 
-        // 5. Dual Liquid Glass capsules: content-hugging Workspace pill above unified segmented pill
+        // 5. Two-tier Liquid Glass capsules: 40px Hero Workspace pill above 38px secondary segmented pill
         final wsRect =
             tester.getRect(find.byKey(const ValueKey('empty-workspace-anchor')));
         final presetRect =

@@ -16,15 +16,22 @@ import '../common/android_runtime_action.dart';
 import '../common/grassbag_sheets.dart';
 import '../web/deepseek_signin_page.dart';
 
-/// Apple iOS 27 Flagship New Chat Welcome Screen (V3 — Crystal Emblem × Dual Floating Liquid Glass Capsules):
-/// - Sculptural crystal Liquid Glass mascot emblem (`70×70` continuous squircle) floating over a
-///   delicate zenith optical atmosphere with serene sinusoidal breathing (respecting Reduce Motion)
-/// - Crisp Apple display typography (live ambient eyebrow + confident tight-tracked headline)
-/// - Lightweight centered dual Liquid Glass floating capsules:
-///   1. Primary Workspace Capsule (`📁 grassbag ⌄`, content-hugging crystal pill)
-///   2. Unified Segmented Control Capsule (`🧭 标准模式 ⌄ | 🛡 工作区内修改 ⌄ | 👁 临时聊天`)
-///      with concentric inner active pills for Temporary Chat & elevated Permission states
-/// - Zero AI suggestion cards, zero bulky settings forms, zero toggle switches, zero Toast overlap
+/// Apple Design Award Craft New Chat Welcome Screen (V4):
+/// - Luminous multi-stop optical sky vault atmosphere (porcelain skylight in Light Mode,
+///   velvety midnight ocean glow in Dark Mode, adapting cleanly across all 6 accents and
+///   degrading smoothly in Solid / High Contrast tiers)
+/// - `76×76` multi-layer optical glass relief mascot emblem with concentric precision
+///   micro-orbit ring, brand-tinted environmental levitation shadow, internal 135° sapphire
+///   specular meniscus sheen, and serene 4.6s breath (respecting Reduce Motion & thermal relief)
+/// - Apple Keynote editorial typography: wide-tracked dot-free eyebrow (`letterSpacing: 2.0`)
+///   paired with a refined `25.5px w500` tight-tracked headline (pearl-to-silver vertical
+///   micro-sheen ShaderMask in Dark Mode, warm deep obsidian-slate in Light Mode)
+/// - Two-tier floating Liquid Glass capsule hierarchy:
+///   1. `40px` Primary Hero Workspace Capsule (concentric `22×22` tinted icon medallion,
+///      `0.6px` top crown specular highlight, soft brand-tinted ambient lift)
+///   2. `38px` Secondary Precision Micro-Control Capsule (half a visual step airier, `10×0.5px`
+///      hairline micro-ticks that fade next to active concentric liquid inner capsules)
+/// - Zero AI suggestion cards, zero bulky settings forms, untouched `composer_bar.dart`
 class ChatEmptyState extends ConsumerWidget {
   const ChatEmptyState({
     super.key,
@@ -60,7 +67,7 @@ class ChatEmptyState extends ConsumerWidget {
   final ValueListenable<double>? keyboardProgressListenable;
 
   /// Optional visible stage height between top floating chrome and bottom composer.
-  /// Enables exact Frame-0 golden optical centering with zero jump or Toast overlap.
+  /// Enables exact Frame-0 golden-horizon centering with zero jump or Toast overlap.
   final double? availableHeight;
 
   /// Reports resting hero section height to the parent stage for monotonic IME glide.
@@ -173,26 +180,25 @@ class ChatEmptyState extends ConsumerWidget {
     final ultraCompactStage = effectiveAvailH < 370.0;
     final narrowScreen = mediaSize.width < 378.0;
 
-    final emblemSize = ultraCompactStage ? 54.0 : (compactStage ? 62.0 : 70.0);
-    final heroTitleSize = ultraCompactStage ? 22.0 : (compactStage ? 24.5 : 27.5);
-    final afterEmblemGap = ultraCompactStage ? 12.0 : (compactStage ? 15.0 : 17.0);
-    final heroToCapsulesGap = ultraCompactStage ? 17.0 : (compactStage ? 21.0 : 24.0);
+    // Compact architectural vertical rhythm:
+    // 76px Relief Emblem -> 18px -> Wide-Tracked Eyebrow -> 6px -> Keynote Headline -> 26px -> 40px Hero Capsule -> 12px -> 38px Control Capsule
+    final emblemSize = ultraCompactStage ? 58.0 : (compactStage ? 66.0 : 76.0);
+    final heroTitleSize = ultraCompactStage ? 21.5 : (compactStage ? 23.5 : 25.5);
+    final afterEmblemGap = ultraCompactStage ? 12.0 : (compactStage ? 15.0 : 18.0);
+    final heroToCapsulesGap = ultraCompactStage ? 18.0 : (compactStage ? 22.0 : 26.0);
 
-    final eyebrowAccent = state.isTemporaryChat ? t.dusk : t.primary;
     final eyebrowColor = highContrast
         ? t.text2
         : (state.isTemporaryChat
-            ? t.dusk.withValues(alpha: t.isDark ? 0.92 : 0.88)
-            : t.text.withValues(alpha: t.isDark ? 0.60 : 0.54));
-    final headlineColor = highContrast
+            ? t.dusk.withValues(alpha: t.isDark ? 0.90 : 0.84)
+            : t.text.withValues(alpha: t.isDark ? 0.52 : 0.48));
+    final lightHeadlineInk = highContrast
         ? t.text
-        : (t.isDark
-            ? const Color(0xFFF5F9FF)
-            : Color.lerp(t.text, const Color(0xFF0A1420), 0.45)!);
+        : Color.lerp(t.text, const Color(0xFF0E1B2A), 0.42)!;
 
-    // 1. Sculptural Crystal Liquid Glass Mascot Emblem (continuous Apple squircle)
+    // 1. Artisan Multi-Layer Optical Glass Relief Mascot Emblem (`76×76`)
     final mascotEmblem = RepaintBoundary(
-      child: _CrystalMascotEmblem(
+      child: _OpticalReliefMascotEmblem(
         size: emblemSize,
         tier: effectiveTier,
         isSolid: isSolid,
@@ -201,50 +207,64 @@ class ChatEmptyState extends ConsumerWidget {
       ),
     );
 
-    // 2. Crisp Apple Display Greeting + Tight-Tracked Headline
+    // 2. Apple Keynote Editorial Typography (zero blue dot, wide-tracked eyebrow, pearl-silver dark headline)
+    final headlineText = Text(
+      state.isTemporaryChat ? '临时聊天' : '今天想做点什么？',
+      textAlign: TextAlign.center,
+      style: TextStyle(
+        fontSize: heroTitleSize,
+        fontWeight: FontWeight.w500,
+        letterSpacing: -0.55,
+        height: 1.22,
+        color: t.isDark
+            ? (highContrast ? t.text : Colors.white)
+            : lightHeadlineInk,
+      ),
+    );
+
+    final Widget renderedHeadline = (t.isDark && !highContrast)
+        ? ShaderMask(
+            blendMode: BlendMode.srcIn,
+            shaderCallback: (bounds) => LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: state.isTemporaryChat
+                  ? [
+                      Colors.white,
+                      Color.lerp(Colors.white, t.dusk, 0.24)!,
+                    ]
+                  : const [
+                      Color(0xFFFFFFFF),
+                      Color(0xFFEAF2FC),
+                      Color(0xFFC2D1E3),
+                    ],
+              stops: state.isTemporaryChat
+                  ? const [0.0, 1.0]
+                  : const [0.0, 0.52, 1.0],
+            ).createShader(bounds),
+            child: headlineText,
+          )
+        : headlineText;
+
     final greetingBlock = RepaintBoundary(
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              Container(
-                width: 5.5,
-                height: 5.5,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: eyebrowAccent.withValues(alpha: t.isDark ? 0.90 : 0.85),
-                ),
-              ),
-              const SizedBox(width: 6.5),
-              Text(
-                state.isTemporaryChat ? '不进聊天列表' : _timeGreeting(),
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 13.0,
-                  fontWeight: FontWeight.w500,
-                  letterSpacing: 0.7,
-                  height: 1.3,
-                  color: eyebrowColor,
-                ),
-              ),
-            ],
-          ),
-          SizedBox(height: ultraCompactStage ? 5.0 : 7.0),
           Text(
-            state.isTemporaryChat ? '临时聊天' : '今天想做点什么？',
+            state.isTemporaryChat ? '不进聊天列表' : _timeGreeting(),
             textAlign: TextAlign.center,
             style: TextStyle(
-              fontSize: heroTitleSize,
-              fontWeight: FontWeight.w600,
-              letterSpacing: -0.65,
-              height: 1.2,
-              color: headlineColor,
+              fontSize: 12.5,
+              fontWeight:
+                  state.isTemporaryChat ? FontWeight.w500 : FontWeight.w400,
+              letterSpacing: state.isTemporaryChat ? 1.4 : 2.0,
+              height: 1.3,
+              color: eyebrowColor,
             ),
           ),
+          SizedBox(height: ultraCompactStage ? 4.5 : 6.0),
+          renderedHeadline,
           if (state.isTemporaryChat)
             Padding(
               padding: const EdgeInsets.only(top: 8.0),
@@ -252,12 +272,12 @@ class ChatEmptyState extends ConsumerWidget {
                 '退出时清理聊天、附件和临时工作区。\n原件不删，工作区外的修改不撤回。',
                 textAlign: TextAlign.center,
                 style: TextStyle(
-                  fontSize: 12.2,
+                  fontSize: 12.0,
                   height: 1.44,
-                  letterSpacing: 0.05,
+                  letterSpacing: 0.08,
                   color: highContrast
                       ? t.dusk
-                      : t.dusk.withValues(alpha: t.isDark ? 0.88 : 0.84),
+                      : t.dusk.withValues(alpha: t.isDark ? 0.84 : 0.78),
                   fontWeight: FontWeight.w400,
                 ),
               ),
@@ -482,9 +502,9 @@ class ChatEmptyState extends ConsumerWidget {
       return const SizedBox.shrink();
     }
 
-    // ─── 4. Lightweight Centered Dual Floating Liquid Glass Capsules ─────────
-    // Row 1: Primary Workspace Crystal Pill (content-hugging)
-    // Row 2: Unified Segmented Liquid Glass Control Capsule (Preset · Permission · Temporary Chat)
+    // ─── 4. Two-Tier Sculpted Liquid Glass Capsules ─────────────────────────
+    // Tier 1 (Primary Visual Hero · 40px): Workspace Capsule with concentric 22×22 icon medallion
+    // Tier 2 (Secondary Precision Bar · 38px): Airier Segmented Micro-Control Capsule
     final workspaceConnecting = !state.isTemporaryChat &&
         (isLocalTransientBooting ||
             isHostTransientConnecting ||
@@ -499,7 +519,7 @@ class ChatEmptyState extends ConsumerWidget {
                 ? state.activeWorkspace
                 : '${state.activeWorkspace} · ${state.hostName}'));
 
-    final workspaceCapsule = _WorkspaceCrystalCapsule(
+    final workspaceHeroCapsule = _WorkspaceHeroCapsule(
       key: const ValueKey('empty-workspace-anchor'),
       label: workspaceLabel,
       tier: effectiveTier,
@@ -517,7 +537,7 @@ class ChatEmptyState extends ConsumerWidget {
 
     final segmentTextScale = MediaQuery.textScalerOf(context).scale(13.0) / 13.0;
     final segmentItems = <Widget>[
-      _GlassSegmentAction(
+      _MicroControlSegment(
         key: const ValueKey('empty-chat-preset'),
         icon: CupertinoIcons.compass,
         label: state.activePreset.name,
@@ -537,18 +557,18 @@ class ChatEmptyState extends ConsumerWidget {
               ),
             ),
           );
-          final hideLeftDivider = permission.risky;
-          final hideRightDivider = permission.risky || state.isTemporaryChat;
+          final hideLeftTick = permission.risky;
+          final hideRightTick = permission.risky || state.isTemporaryChat;
           return Row(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              _CapsuleOpticalDivider(
+              _HairlineMicroTick(
                 color: t.sep,
                 highContrast: highContrast,
-                hidden: hideLeftDivider,
+                hidden: hideLeftTick,
               ),
-              _GlassSegmentAction(
+              _MicroControlSegment(
                 key: const ValueKey('empty-chat-permission'),
                 icon: permission.risky
                     ? CupertinoIcons.exclamationmark_shield_fill
@@ -561,16 +581,16 @@ class ChatEmptyState extends ConsumerWidget {
                 highContrast: highContrast,
                 onTap: () => showPermissionSheet(context, ref),
               ),
-              _CapsuleOpticalDivider(
+              _HairlineMicroTick(
                 color: t.sep,
                 highContrast: highContrast,
-                hidden: hideRightDivider,
+                hidden: hideRightTick,
               ),
             ],
           );
         },
       ),
-      _GlassSegmentAction(
+      _MicroControlSegment(
         key: const ValueKey('empty-temp-chat-toggle'),
         icon: state.isTemporaryChat
             ? CupertinoIcons.eye_slash_fill
@@ -585,7 +605,7 @@ class ChatEmptyState extends ConsumerWidget {
       ),
     ];
 
-    final segmentedControlCapsule = _SegmentedControlGlassCapsule(
+    final secondaryControlCapsule = _SecondaryControlCapsule(
       tier: effectiveTier,
       highContrast: highContrast,
       wrapMode: segmentTextScale > 1.3,
@@ -598,9 +618,9 @@ class ChatEmptyState extends ConsumerWidget {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
-          workspaceCapsule,
+          workspaceHeroCapsule,
           SizedBox(height: ultraCompactStage ? 9.0 : 12.0),
-          segmentedControlCapsule,
+          secondaryControlCapsule,
         ],
       ),
     );
@@ -683,11 +703,10 @@ class ChatEmptyState extends ConsumerWidget {
             );
           }
 
-          // Full-stage optical equilibrium measured synchronously on Frame 0:
-          // anchors the complete [Crystal Emblem + Display Title + Dual Liquid Glass Capsules]
-          // centerpiece right at the golden visual horizon — serene, magnetic, zero dead void,
-          // and comfortably above the bottom Toast/Composer zone!
-          final topRatio = hasAnyBanner ? 0.22 : 0.42;
+          // Frame-0 golden-horizon composition: keeps the optical relief emblem,
+          // Keynote headline, and dual floating capsules poised at the visual focal center
+          // with >100px clean air above the composer & Toast band.
+          final topRatio = hasAnyBanner ? 0.22 : 0.41;
           final stageContent = Center(
             child: ConstrainedBox(
               constraints: BoxConstraints(
@@ -939,8 +958,10 @@ class _RenderEmptyGalleryLayout extends RenderBox
   }
 }
 
-/// Delicate optical zenith light field cradling the crystal mascot & dual capsules.
-/// Always fades to same-hue alpha 0 well inside stage edges (zero seams, zero grey rings).
+/// Multi-stop optical sky dome atmosphere behind the hero emblem & dual glass capsules:
+/// - Light Mode: glacier-sky atmospheric veil cradling a pure porcelain skylight bloom
+/// - Dark Mode: velvety midnight ocean volumetric glow with a cool silver-cyan heart
+/// Every radial stop fades to same-hue alpha 0 well inside stage edges (zero banding or seams).
 class _EmptyOpticalAtmosphere extends StatelessWidget {
   const _EmptyOpticalAtmosphere({
     required this.isDark,
@@ -959,7 +980,7 @@ class _EmptyOpticalAtmosphere extends StatelessWidget {
     return CustomPaint(
       isComplex: true,
       willChange: false,
-      painter: _OpticalAtmospherePainter(
+      painter: _OpticalSkyDomePainter(
         isDark: isDark,
         accent: accent,
         secondaryAccent: secondaryAccent,
@@ -969,8 +990,8 @@ class _EmptyOpticalAtmosphere extends StatelessWidget {
   }
 }
 
-class _OpticalAtmospherePainter extends CustomPainter {
-  const _OpticalAtmospherePainter({
+class _OpticalSkyDomePainter extends CustomPainter {
+  const _OpticalSkyDomePainter({
     required this.isDark,
     required this.accent,
     required this.secondaryAccent,
@@ -987,93 +1008,138 @@ class _OpticalAtmospherePainter extends CustomPainter {
     if (size.isEmpty) return;
     final cx = size.width * 0.5;
     final cy = size.height * heroFocalY;
-    final edgeLimit = math.min(cx, math.max(cy, 120.0));
-    final primaryRadius =
-        math.min(size.width * 0.64, edgeLimit * 1.24).clamp(115.0, 250.0);
+    final maxSafeR = math.min(cx * 1.18, math.max(cy * 1.12, 165.0));
 
-    // 1. Primary zenith porcelain skylight / midnight nebula bloom
-    final primaryCenter = Offset(cx, cy + 6.0);
-    final primaryRect =
-        Rect.fromCircle(center: primaryCenter, radius: primaryRadius);
-    final primaryTint = isDark
-        ? Color.lerp(accent, const Color(0xFFDCEBFF), 0.42)!
-        : Colors.white;
-    canvas.drawCircle(
-      primaryCenter,
-      primaryRadius,
-      Paint()
-        ..shader = RadialGradient(
-          colors: isDark
-              ? [
-                  primaryTint.withValues(alpha: 0.115),
-                  primaryTint.withValues(alpha: 0.042),
-                  primaryTint.withValues(alpha: 0.0),
-                ]
-              : [
-                  primaryTint.withValues(alpha: 0.78),
-                  primaryTint.withValues(alpha: 0.34),
-                  primaryTint.withValues(alpha: 0.0),
-                ],
-          stops: const [0.0, 0.46, 1.0],
-        ).createShader(primaryRect),
-    );
+    if (isDark) {
+      // 1. Wide velvety midnight-ocean atmospheric dome
+      final domeR = math.min(size.width * 0.80, maxSafeR * 1.38).clamp(160.0, 305.0);
+      final domeCenter = Offset(cx, cy + 12.0);
+      final domeTint = Color.lerp(accent, const Color(0xFF4CA8FF), 0.30)!;
+      canvas.drawCircle(
+        domeCenter,
+        domeR,
+        Paint()
+          ..shader = RadialGradient(
+            colors: [
+              domeTint.withValues(alpha: 0.21),
+              domeTint.withValues(alpha: 0.105),
+              domeTint.withValues(alpha: 0.042),
+              domeTint.withValues(alpha: 0.010),
+              domeTint.withValues(alpha: 0.0),
+            ],
+            stops: const [0.0, 0.28, 0.56, 0.80, 1.0],
+          ).createShader(Rect.fromCircle(center: domeCenter, radius: domeR)),
+      );
 
-    // 2. Subtle off-axis sky-tint pool
-    final accentCenter = Offset(cx + size.width * 0.13, cy - 8.0);
-    final accentRadius =
-        math.min(primaryRadius * 0.84, edgeLimit * 1.04).clamp(95.0, 195.0);
-    final accentRect =
-        Rect.fromCircle(center: accentCenter, radius: accentRadius);
-    canvas.drawCircle(
-      accentCenter,
-      accentRadius,
-      Paint()
-        ..shader = RadialGradient(
-          colors: [
-            accent.withValues(alpha: isDark ? 0.072 : 0.078),
-            accent.withValues(alpha: isDark ? 0.022 : 0.024),
-            accent.withValues(alpha: 0.0),
-          ],
-          stops: const [0.0, 0.50, 1.0],
-        ).createShader(accentRect),
-    );
+      // 2. Luminous cool silver-cyan heart directly behind the obsidian relief emblem
+      final heartR = math.min(domeR * 0.52, 140.0);
+      final heartCenter = Offset(cx, cy - 4.0);
+      final heartTint = Color.lerp(accent, const Color(0xFFE4F2FF), 0.54)!;
+      canvas.drawCircle(
+        heartCenter,
+        heartR,
+        Paint()
+          ..shader = RadialGradient(
+            colors: [
+              heartTint.withValues(alpha: 0.145),
+              heartTint.withValues(alpha: 0.048),
+              heartTint.withValues(alpha: 0.0),
+            ],
+            stops: const [0.0, 0.48, 1.0],
+          ).createShader(Rect.fromCircle(center: heartCenter, radius: heartR)),
+      );
 
-    // 3. Soft lower-left counter-balance mist cradling the dual glass capsules
-    final balanceCenter = Offset(cx - size.width * 0.14, cy + size.height * 0.20);
-    final balanceRadius =
-        math.min(primaryRadius * 0.80, cx * 0.94).clamp(88.0, 185.0);
-    final balanceRect =
-        Rect.fromCircle(center: balanceCenter, radius: balanceRadius);
-    final balanceTint = isDark
-        ? Color.lerp(secondaryAccent, const Color(0xFFDCEBFF), 0.34)!
-        : Color.lerp(secondaryAccent, Colors.white, 0.32)!;
-    canvas.drawCircle(
-      balanceCenter,
-      balanceRadius,
-      Paint()
-        ..shader = RadialGradient(
-          colors: [
-            balanceTint.withValues(alpha: isDark ? 0.052 : 0.068),
-            balanceTint.withValues(alpha: 0.0),
-          ],
-          stops: const [0.0, 1.0],
-        ).createShader(balanceRect),
-    );
+      // 3. Soft lower-left counter-drift supporting the dual glass capsules
+      final driftR = math.min(domeR * 0.72, cx * 0.96).clamp(100.0, 200.0);
+      final driftCenter = Offset(cx - size.width * 0.10, cy + size.height * 0.21);
+      final driftTint = Color.lerp(secondaryAccent, const Color(0xFF7CA6FF), 0.32)!;
+      canvas.drawCircle(
+        driftCenter,
+        driftR,
+        Paint()
+          ..shader = RadialGradient(
+            colors: [
+              driftTint.withValues(alpha: 0.072),
+              driftTint.withValues(alpha: 0.022),
+              driftTint.withValues(alpha: 0.0),
+            ],
+            stops: const [0.0, 0.52, 1.0],
+          ).createShader(Rect.fromCircle(center: driftCenter, radius: driftR)),
+      );
+    } else {
+      // 1. Ethereal brand-sky atmospheric halo (creates genuine luminous contrast around white glass!)
+      final skyR = math.min(size.width * 0.76, maxSafeR * 1.28).clamp(145.0, 275.0);
+      final skyCenter = Offset(cx, cy + 16.0);
+      final skyTint = Color.lerp(accent, const Color(0xFF7CC0FF), 0.34)!;
+      canvas.drawCircle(
+        skyCenter,
+        skyR,
+        Paint()
+          ..shader = RadialGradient(
+            colors: [
+              skyTint.withValues(alpha: 0.115),
+              skyTint.withValues(alpha: 0.056),
+              skyTint.withValues(alpha: 0.018),
+              skyTint.withValues(alpha: 0.0),
+            ],
+            stops: const [0.0, 0.36, 0.70, 1.0],
+          ).createShader(Rect.fromCircle(center: skyCenter, radius: skyR)),
+      );
+
+      // 2. Pure porcelain zenith skylight centered behind the 76px crystal relief jewel
+      final zenithR = math.min(skyR * 0.62, 165.0);
+      final zenithCenter = Offset(cx, cy - 8.0);
+      canvas.drawCircle(
+        zenithCenter,
+        zenithR,
+        Paint()
+          ..shader = RadialGradient(
+            colors: [
+              Colors.white.withValues(alpha: 0.88),
+              Colors.white.withValues(alpha: 0.46),
+              Colors.white.withValues(alpha: 0.12),
+              Colors.white.withValues(alpha: 0.0),
+            ],
+            stops: const [0.0, 0.38, 0.72, 1.0],
+          ).createShader(Rect.fromCircle(center: zenithCenter, radius: zenithR)),
+      );
+
+      // 3. Soft warm-pearl / secondary accent lower drift cradling the floating capsules
+      final mistR = math.min(skyR * 0.74, cx * 0.96).clamp(100.0, 195.0);
+      final mistCenter = Offset(cx + size.width * 0.08, cy + size.height * 0.22);
+      final mistTint = Color.lerp(secondaryAccent, const Color(0xFFAAD2FF), 0.35)!;
+      canvas.drawCircle(
+        mistCenter,
+        mistR,
+        Paint()
+          ..shader = RadialGradient(
+            colors: [
+              mistTint.withValues(alpha: 0.075),
+              mistTint.withValues(alpha: 0.022),
+              mistTint.withValues(alpha: 0.0),
+            ],
+            stops: const [0.0, 0.54, 1.0],
+          ).createShader(Rect.fromCircle(center: mistCenter, radius: mistR)),
+      );
+    }
   }
 
   @override
-  bool shouldRepaint(covariant _OpticalAtmospherePainter oldDelegate) =>
+  bool shouldRepaint(covariant _OpticalSkyDomePainter oldDelegate) =>
       oldDelegate.isDark != isDark ||
       oldDelegate.accent != accent ||
       oldDelegate.secondaryAccent != secondaryAccent ||
       (oldDelegate.heroFocalY - heroFocalY).abs() > 0.005;
 }
 
-/// Sculptural Crystal Liquid Glass Squircle housing [GrassBagMascot]:
-/// blends the grounded Apple-jewel presence of a continuous superellipse crystal tile
-/// with an understated dual-layer ambient halo and serene ~4.8s sinusoidal breath.
-class _CrystalMascotEmblem extends StatefulWidget {
-  const _CrystalMascotEmblem({
+/// Artisan `76×76` Multi-Layer Optical Glass Relief Mascot Emblem:
+/// - Outer precision concentric optical micro-orbit rings (`0.75px` 135°-lit squircle + faint horizon)
+/// - Brand-tinted environmental levitation shadow (zero muddy black drop shadow!)
+/// - `GrassBagFresnelGlassSurface` continuous Apple superellipse with internal 135° sapphire
+///   specular meniscus sheen and subtle caustic bottom depth
+/// - Gentle `4.6s` sinusoidal breath (strictly respecting Reduce Motion & thermal relief)
+class _OpticalReliefMascotEmblem extends StatefulWidget {
+  const _OpticalReliefMascotEmblem({
     required this.size,
     required this.tier,
     required this.isSolid,
@@ -1088,10 +1154,11 @@ class _CrystalMascotEmblem extends StatefulWidget {
   final bool isTemporaryChat;
 
   @override
-  State<_CrystalMascotEmblem> createState() => _CrystalMascotEmblemState();
+  State<_OpticalReliefMascotEmblem> createState() =>
+      _OpticalReliefMascotEmblemState();
 }
 
-class _CrystalMascotEmblemState extends State<_CrystalMascotEmblem>
+class _OpticalReliefMascotEmblemState extends State<_OpticalReliefMascotEmblem>
     with TickerProviderStateMixin {
   late final SingleSpringController _spring;
   AnimationController? _breathCtrl;
@@ -1132,7 +1199,7 @@ class _CrystalMascotEmblemState extends State<_CrystalMascotEmblem>
     }
     _breathCtrl ??= AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 4800),
+      duration: const Duration(milliseconds: 4600),
     );
     if (!_breathCtrl!.isAnimating) {
       _breathCtrl!.repeat();
@@ -1163,7 +1230,7 @@ class _CrystalMascotEmblemState extends State<_CrystalMascotEmblem>
   }
 
   @override
-  void didUpdateWidget(covariant _CrystalMascotEmblem oldWidget) {
+  void didUpdateWidget(covariant _OpticalReliefMascotEmblem oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.isSolid != widget.isSolid ||
         oldWidget.highContrast != widget.highContrast) {
@@ -1192,16 +1259,16 @@ class _CrystalMascotEmblemState extends State<_CrystalMascotEmblem>
     final t = GrassBagTokens.of(context);
     final isFrosted = widget.tier == GrassBagGlassTier.frosted;
     final haloAccent = widget.isTemporaryChat ? t.dusk : t.primaryHi;
-    final outerHaloSize = widget.size * 2.15;
-    final innerHaloSize = widget.size * 1.38;
-    final squircleRadius = (widget.size * 0.31).clamp(16.0, 23.0);
-    final mascotInnerSize = (widget.size * 0.65).clamp(34.0, 48.0);
+    final brandAccent = widget.isTemporaryChat ? t.dusk : t.primary;
+    final squircleRadius = (widget.size * 0.31).clamp(17.5, 24.0);
+    final mascotInnerSize = (widget.size * 0.62).clamp(35.0, 48.0);
+    final orbitCanvasSize = widget.size + 42.0;
 
     final Color crystalFill;
     if (widget.highContrast || widget.isSolid) {
       crystalFill = widget.isTemporaryChat
           ? Color.alphaBlend(
-              t.dusk.withValues(alpha: t.isDark ? 0.20 : 0.10),
+              t.dusk.withValues(alpha: t.isDark ? 0.22 : 0.11),
               t.cardSolid,
             )
           : t.cardSolid;
@@ -1212,96 +1279,96 @@ class _CrystalMascotEmblemState extends State<_CrystalMascotEmblem>
             : (isFrosted ? 0.16 : 0.11),
       );
     } else if (t.isDark) {
-      crystalFill = Colors.white.withValues(alpha: isFrosted ? 0.135 : 0.084);
+      crystalFill = Colors.white.withValues(alpha: isFrosted ? 0.145 : 0.095);
     } else {
-      crystalFill = Colors.white.withValues(alpha: isFrosted ? 0.92 : 0.84);
+      crystalFill = Colors.white.withValues(alpha: isFrosted ? 0.94 : 0.88);
     }
 
-    final crystalCard = GrassBagGlassTierScope(
-      tier: widget.tier,
-      child: GrassBagFresnelGlassSurface(
-        width: widget.size,
-        height: widget.size,
-        borderRadius: squircleRadius,
-        elevated: false,
-        paintTopSheen: false,
-        tintColor: crystalFill,
-        alignment: Alignment.center,
-        clipBehavior: Clip.antiAlias,
-        child: Transform.translate(
-          offset: const Offset(0, -0.5),
-          child: GrassBagMascot(
-            size: mascotInnerSize,
-            withShadow: true,
+    final crystalJewel = CustomPaint(
+      // Exterior-only brand-tinted environmental levitation shadow (100% masked outside the
+      // translucent glass shape so ZERO dark shadow ever bleeds through the crystal interior!)
+      painter: (widget.isSolid || widget.highContrast)
+          ? null
+          : _ExteriorOnlyGlassShadowPainter(
+              borderRadius: squircleRadius,
+              isPill: false,
+              isDark: t.isDark,
+              accent: t.isDark ? haloAccent : brandAccent,
+              elevation: 1.0,
+            ),
+      child: GrassBagGlassTierScope(
+        tier: widget.tier,
+        child: GrassBagFresnelGlassSurface(
+          width: widget.size,
+          height: widget.size,
+          borderRadius: squircleRadius,
+          elevated: false,
+          paintTopSheen: false,
+          tintColor: crystalFill,
+          clipBehavior: Clip.antiAlias,
+          child: Stack(
+            fit: StackFit.expand,
+            alignment: Alignment.center,
+            children: [
+              // Internal 135° sapphire specular meniscus sheen + subtle caustic bounce (zero double rim!)
+              if (!widget.isSolid && !widget.highContrast)
+                IgnorePointer(
+                  child: CustomPaint(
+                    painter: _CrystalReliefSheenPainter(
+                      isDark: t.isDark,
+                      accent: brandAccent,
+                    ),
+                  ),
+                ),
+              Center(
+                child: Transform.translate(
+                  offset: const Offset(0, -0.5),
+                  child: GrassBagMascot(
+                    size: mascotInnerSize,
+                    withShadow: true,
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
       ),
     );
 
     Widget buildEmblem(double breathWave) {
-      final haloScale = 0.96 + 0.07 * breathWave;
-      final haloOpacityFactor = 0.86 + 0.14 * breathWave;
-      final floatDy = (0.5 - breathWave) * 2.0;
+      final orbitScale = 0.985 + 0.03 * breathWave;
+      final orbitOpacity = 0.88 + 0.12 * breathWave;
+      final floatDy = (0.5 - breathWave) * 1.8;
 
       return SizedBox(
-        width: widget.size + 16,
-        height: widget.size + 8,
+        width: widget.size + 24,
+        height: widget.size + 14,
         child: Stack(
           clipBehavior: Clip.none,
           alignment: Alignment.center,
           children: [
-            if (!widget.isSolid && !widget.highContrast) ...[
+            // Concentric precision optical micro-orbit rings (Flighty / Apple Watch ceremony)
+            if (!widget.isSolid && !widget.highContrast)
               OverflowBox(
-                maxWidth: outerHaloSize,
-                maxHeight: outerHaloSize,
+                maxWidth: orbitCanvasSize,
+                maxHeight: orbitCanvasSize,
                 child: Transform.scale(
-                  scale: haloScale,
-                  child: Container(
-                    width: outerHaloSize,
-                    height: outerHaloSize,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      gradient: RadialGradient(
-                        colors: [
-                          (t.isDark ? haloAccent : Colors.white).withValues(
-                            alpha: (t.isDark ? 0.15 : 0.72) * haloOpacityFactor,
-                          ),
-                          (t.isDark ? haloAccent : Colors.white).withValues(
-                            alpha: (t.isDark ? 0.048 : 0.28) * haloOpacityFactor,
-                          ),
-                          (t.isDark ? haloAccent : Colors.white)
-                              .withValues(alpha: 0.0),
-                        ],
-                        stops: const [0.0, 0.48, 1.0],
+                  scale: orbitScale,
+                  child: SizedBox(
+                    width: orbitCanvasSize,
+                    height: orbitCanvasSize,
+                    child: CustomPaint(
+                      painter: _ConcentricOrbitRingsPainter(
+                        isDark: t.isDark,
+                        accent: haloAccent,
+                        innerSize: widget.size,
+                        innerRadius: squircleRadius,
+                        opacityFactor: orbitOpacity,
                       ),
                     ),
                   ),
                 ),
               ),
-              OverflowBox(
-                maxWidth: innerHaloSize,
-                maxHeight: innerHaloSize,
-                child: Transform.scale(
-                  scale: 0.98 + 0.04 * breathWave,
-                  child: Container(
-                    width: innerHaloSize,
-                    height: innerHaloSize,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      gradient: RadialGradient(
-                        colors: [
-                          haloAccent.withValues(
-                            alpha: (t.isDark ? 0.18 : 0.11) * haloOpacityFactor,
-                          ),
-                          haloAccent.withValues(alpha: 0.0),
-                        ],
-                        stops: const [0.0, 1.0],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ],
             Transform.translate(
               offset: Offset(0, floatDy),
               child: GestureDetector(
@@ -1309,7 +1376,7 @@ class _CrystalMascotEmblemState extends State<_CrystalMascotEmblem>
                 onTap: _bounceMascot,
                 child: ListenableBuilder(
                   listenable: _spring,
-                  child: crystalCard,
+                  child: crystalJewel,
                   builder: (_, child) {
                     final v = _spring.value;
                     final clamped = v.clamp(0.0, 1.0);
@@ -1329,8 +1396,8 @@ class _CrystalMascotEmblemState extends State<_CrystalMascotEmblem>
             ),
             if (widget.isTemporaryChat)
               Positioned(
-                right: 3,
-                bottom: 0,
+                right: 7,
+                bottom: 2,
                 child: Container(
                   width: 22,
                   height: 22,
@@ -1366,10 +1433,274 @@ class _CrystalMascotEmblemState extends State<_CrystalMascotEmblem>
   }
 }
 
-/// Primary floating Workspace Crystal Capsule (content-hugging StadiumBorder pill).
-/// Crisp, balanced, effortless to tap — matches the top host pill & bottom composer DNA.
-class _WorkspaceCrystalCapsule extends StatelessWidget {
-  const _WorkspaceCrystalCapsule({
+/// Paints an exterior-only brand-tinted environmental levitation shadow behind a
+/// translucent Liquid Glass surface using `PathOperation.difference` so ZERO shadow
+/// ever bleeds through the translucent glass interior!
+class _ExteriorOnlyGlassShadowPainter extends CustomPainter {
+  const _ExteriorOnlyGlassShadowPainter({
+    required this.borderRadius,
+    required this.isPill,
+    required this.isDark,
+    required this.accent,
+    this.elevation = 1.0,
+  });
+
+  final double borderRadius;
+  final bool isPill;
+  final bool isDark;
+  final Color accent;
+  final double elevation;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    final rect = Offset.zero & size;
+    final ShapeBorder shape = isPill
+        ? const StadiumBorder()
+        : RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(borderRadius),
+          );
+    final innerPath = shape.getOuterPath(rect);
+    final bleed = 48.0 * elevation;
+    final outerBounds = Path()..addRect(rect.inflate(bleed));
+    final exteriorOnly = Path.combine(
+      PathOperation.difference,
+      outerBounds,
+      innerPath,
+    );
+
+    canvas.save();
+    canvas.clipPath(exteriorOnly);
+
+    if (isDark) {
+      // Soft backlit brand ambient halo + deep velvet floor lift
+      final haloPath = shape.getOuterPath(rect.shift(Offset(0, 2.5 * elevation)));
+      canvas.drawPath(
+        haloPath,
+        Paint()
+          ..color = accent.withValues(alpha: 0.22 * elevation)
+          ..maskFilter = MaskFilter.blur(BlurStyle.normal, 18.0 * elevation),
+      );
+      final floorPath = shape.getOuterPath(rect.shift(Offset(0, 9.0 * elevation)));
+      canvas.drawPath(
+        floorPath,
+        Paint()
+          ..color = const Color(0xFF01060E).withValues(alpha: 0.44 * elevation)
+          ..maskFilter = MaskFilter.blur(BlurStyle.normal, 14.0 * elevation),
+      );
+    } else {
+      // Luminous brand-tinted porcelain ambient lift (zero muddy grey!)
+      final wideTint = Color.lerp(accent, const Color(0xFF1A4670), 0.32)!;
+      final widePath = shape.getOuterPath(rect.shift(Offset(0, 8.5 * elevation)));
+      canvas.drawPath(
+        widePath,
+        Paint()
+          ..color = wideTint.withValues(alpha: 0.14 * elevation)
+          ..maskFilter = MaskFilter.blur(BlurStyle.normal, 16.0 * elevation),
+      );
+      final contactPath = shape.getOuterPath(rect.shift(Offset(0, 3.0 * elevation)));
+      canvas.drawPath(
+        contactPath,
+        Paint()
+          ..color = wideTint.withValues(alpha: 0.08 * elevation)
+          ..maskFilter = MaskFilter.blur(BlurStyle.normal, 5.5 * elevation),
+      );
+    }
+
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant _ExteriorOnlyGlassShadowPainter oldDelegate) =>
+      oldDelegate.borderRadius != borderRadius ||
+      oldDelegate.isPill != isPill ||
+      oldDelegate.isDark != isDark ||
+      oldDelegate.accent != accent ||
+      oldDelegate.elevation != elevation;
+}
+
+/// Paints ONE pure, harmonious concentric `0.75px` Apple superellipse optical micro-orbit
+/// ring (`+18px` outside the 76×76 relief emblem) lit softly from 135° top-left —
+/// zero competing circles, exact parallel concentric geometry!
+class _ConcentricOrbitRingsPainter extends CustomPainter {
+  const _ConcentricOrbitRingsPainter({
+    required this.isDark,
+    required this.accent,
+    required this.innerSize,
+    required this.innerRadius,
+    required this.opacityFactor,
+  });
+
+  final bool isDark;
+  final Color accent;
+  final double innerSize;
+  final double innerRadius;
+  final double opacityFactor;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = size.center(Offset.zero);
+
+    // Pure concentric Apple RoundedSuperellipse halo (+18px -> exact 9px parallel clearance!)
+    final ringSize = innerSize + 18.0;
+    final ringRect =
+        Rect.fromCenter(center: center, width: ringSize, height: ringSize);
+    final ringShape = RoundedSuperellipseBorder(
+      borderRadius: BorderRadius.circular(innerRadius + 9.0),
+    );
+    final ringPath = ringShape.getOuterPath(ringRect);
+
+    final hiColor = isDark
+        ? Color.lerp(Colors.white, accent, 0.22)!
+        : Colors.white;
+    final midColor = isDark
+        ? Color.lerp(accent, const Color(0xFF9AC8FF), 0.30)!
+        : Color.lerp(accent, const Color(0xFF2D6CA2), 0.25)!;
+
+    canvas.drawPath(
+      ringPath,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 0.75
+        ..shader = LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: isDark
+              ? [
+                  hiColor.withValues(alpha: 0.34 * opacityFactor),
+                  midColor.withValues(alpha: 0.16 * opacityFactor),
+                  midColor.withValues(alpha: 0.055 * opacityFactor),
+                  hiColor.withValues(alpha: 0.14 * opacityFactor),
+                ]
+              : [
+                  hiColor.withValues(alpha: 0.88 * opacityFactor),
+                  midColor.withValues(alpha: 0.24 * opacityFactor),
+                  midColor.withValues(alpha: 0.08 * opacityFactor),
+                  hiColor.withValues(alpha: 0.48 * opacityFactor),
+                ],
+          stops: const [0.0, 0.38, 0.72, 1.0],
+        ).createShader(ringRect),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _ConcentricOrbitRingsPainter oldDelegate) =>
+      oldDelegate.isDark != isDark ||
+      oldDelegate.accent != accent ||
+      oldDelegate.innerSize != innerSize ||
+      (oldDelegate.opacityFactor - opacityFactor).abs() > 0.005;
+}
+
+/// Paints internal sapphire-crystal transmission depth + 135° top-left optical meniscus sheen
+/// inside the 76×76 relief glass mascot tile (zero redundant inner rim stroke!).
+class _CrystalReliefSheenPainter extends CustomPainter {
+  const _CrystalReliefSheenPainter({
+    required this.isDark,
+    required this.accent,
+  });
+
+  final bool isDark;
+  final Color accent;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rect = Offset.zero & size;
+
+    // 1. Silky 135° internal optical transmission & faint bottom caustic bounce
+    canvas.drawRect(
+      rect,
+      Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: isDark
+              ? [
+                  Colors.white.withValues(alpha: 0.11),
+                  Colors.white.withValues(alpha: 0.015),
+                  accent.withValues(alpha: 0.04),
+                  accent.withValues(alpha: 0.11),
+                ]
+              : [
+                  Colors.white.withValues(alpha: 0.65),
+                  Colors.white.withValues(alpha: 0.10),
+                  accent.withValues(alpha: 0.03),
+                  accent.withValues(alpha: 0.08),
+                ],
+          stops: const [0.0, 0.36, 0.72, 1.0],
+        ).createShader(rect),
+    );
+
+    // 2. Soft top-left elliptical optical meniscus highlight (real curved sapphire crystal)
+    final glossCenter = Offset(size.width * 0.26, size.height * 0.14);
+    final glossR = size.width * 0.54;
+    canvas.drawCircle(
+      glossCenter,
+      glossR,
+      Paint()
+        ..shader = RadialGradient(
+          colors: [
+            Colors.white.withValues(alpha: isDark ? 0.14 : 0.56),
+            Colors.white.withValues(alpha: isDark ? 0.035 : 0.16),
+            Colors.white.withValues(alpha: 0.0),
+          ],
+          stops: const [0.0, 0.45, 1.0],
+        ).createShader(Rect.fromCircle(center: glossCenter, radius: glossR)),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _CrystalReliefSheenPainter oldDelegate) =>
+      oldDelegate.isDark != isDark || oldDelegate.accent != accent;
+}
+
+/// Paints an ultra-crisp `0.6px` top-edge specular crown highlight on the primary `40px`
+/// Workspace Hero Capsule so it visually leads the lighter `38px` micro-control bar below.
+class _PillTopCrownPainter extends CustomPainter {
+  const _PillTopCrownPainter({
+    required this.isDark,
+    required this.tint,
+  });
+
+  final bool isDark;
+  final Color tint;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.width < 24 || size.height < 12) return;
+    final r = size.height * 0.5;
+    final startX = r * 0.85;
+    final endX = size.width - r * 0.85;
+    if (endX <= startX) return;
+    final rect = Rect.fromLTWH(startX, 0.0, endX - startX, 1.2);
+    canvas.drawLine(
+      Offset(startX, 0.55),
+      Offset(endX, 0.55),
+      Paint()
+        ..strokeWidth = 0.6
+        ..strokeCap = StrokeCap.round
+        ..shader = LinearGradient(
+          colors: [
+            Colors.white.withValues(alpha: 0.0),
+            Color.lerp(Colors.white, tint, isDark ? 0.14 : 0.0)!
+                .withValues(alpha: isDark ? 0.36 : 0.95),
+            Color.lerp(Colors.white, tint, isDark ? 0.10 : 0.0)!
+                .withValues(alpha: isDark ? 0.22 : 0.72),
+            Colors.white.withValues(alpha: 0.0),
+          ],
+          stops: const [0.0, 0.28, 0.72, 1.0],
+        ).createShader(rect),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _PillTopCrownPainter oldDelegate) =>
+      oldDelegate.isDark != isDark || oldDelegate.tint != tint;
+}
+
+/// Tier-1 Primary Hero Workspace Capsule (`height: 40px`, concentric `22×22` icon medallion,
+/// `0.6px` top-edge specular crown highlight, and subtle brand-tinted ambient levitation shadow).
+class _WorkspaceHeroCapsule extends StatelessWidget {
+  const _WorkspaceHeroCapsule({
     super.key,
     required this.label,
     required this.tier,
@@ -1393,6 +1724,7 @@ class _WorkspaceCrystalCapsule extends StatelessWidget {
     final t = GrassBagTokens.of(context);
     final isSolid = tier == GrassBagGlassTier.solid;
     final isFrosted = tier == GrassBagGlassTier.frosted;
+    final accent = isTemporaryChat ? t.dusk : t.primary;
 
     final Color fill;
     if (highContrast || isSolid) {
@@ -1405,46 +1737,55 @@ class _WorkspaceCrystalCapsule extends StatelessWidget {
     } else if (isTemporaryChat) {
       fill = t.dusk.withValues(
         alpha: t.isDark
-            ? (isFrosted ? 0.25 : 0.18)
-            : (isFrosted ? 0.17 : 0.11),
+            ? (isFrosted ? 0.26 : 0.19)
+            : (isFrosted ? 0.17 : 0.12),
       );
     } else if (t.isDark) {
-      fill = Colors.white.withValues(alpha: isFrosted ? 0.135 : 0.082);
+      fill = Colors.white.withValues(alpha: isFrosted ? 0.145 : 0.095);
     } else {
-      fill = Colors.white.withValues(alpha: isFrosted ? 0.90 : 0.80);
+      fill = Colors.white.withValues(alpha: isFrosted ? 0.93 : 0.86);
     }
 
     final Color fg = isTemporaryChat
         ? (t.isDark ? Colors.white.withValues(alpha: 0.96) : t.dusk)
         : (highContrast
             ? t.text
-            : (t.isDark ? const Color(0xFFF3F8FF) : t.text));
+            : (t.isDark ? const Color(0xFFF5F9FF) : const Color(0xFF101D2B)));
+    final Color badgeBg = isTemporaryChat
+        ? t.dusk
+        : accent.withValues(alpha: t.isDark ? 0.22 : 0.12);
     final Color iconColor = isTemporaryChat
-        ? (t.isDark ? Colors.white.withValues(alpha: 0.94) : t.dusk)
-        : t.primary;
+        ? Colors.white
+        : (t.isDark ? Color.lerp(t.primaryHi, Colors.white, 0.18)! : t.primary);
     final Color chevronColor = isTemporaryChat
         ? (t.isDark
             ? Colors.white.withValues(alpha: 0.78)
             : t.dusk.withValues(alpha: 0.78))
         : (highContrast
             ? t.text2
-            : t.text.withValues(alpha: t.isDark ? 0.50 : 0.45));
+            : t.text.withValues(alpha: t.isDark ? 0.46 : 0.40));
 
     final scaleFactor = MediaQuery.textScalerOf(context).scale(14.0) / 14.0;
     final innerRow = Row(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.center,
       children: [
-        if (isTemporaryChat) ...[
-          Icon(CupertinoIcons.eye_slash_fill, size: 14.5, color: iconColor),
-          const SizedBox(width: 7.0),
-        ] else if (isConnecting) ...[
-          GrassBagStatusDot(color: t.primary, pulsing: true, size: 7.0),
-          const SizedBox(width: 7.5),
-        ] else ...[
-          Icon(CupertinoIcons.folder_fill, size: 14.8, color: iconColor),
-          const SizedBox(width: 7.5),
-        ],
+        // Concentric 22×22 soft frosted circular medallion inside 40px pill (9px exact inset!)
+        Container(
+          width: 22.0,
+          height: 22.0,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: badgeBg,
+          ),
+          alignment: Alignment.center,
+          child: isTemporaryChat
+              ? Icon(CupertinoIcons.eye_slash_fill, size: 12.0, color: iconColor)
+              : (isConnecting
+                  ? GrassBagStatusDot(color: t.primary, pulsing: true, size: 6.5)
+                  : Icon(CupertinoIcons.folder, size: 12.5, color: iconColor)),
+        ),
+        const SizedBox(width: 8.5),
         ConstrainedBox(
           constraints: BoxConstraints(
             maxWidth: (210.0 * scaleFactor).clamp(210.0, 290.0),
@@ -1454,33 +1795,58 @@ class _WorkspaceCrystalCapsule extends StatelessWidget {
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
-              fontSize: 13.8,
-              fontWeight: FontWeight.w600,
+              fontSize: 14.0,
+              fontWeight: FontWeight.w500,
               letterSpacing: -0.15,
               height: 1.2,
               color: fg,
             ),
           ),
         ),
-        const SizedBox(width: 6.0),
+        const SizedBox(width: 7.0),
         Icon(
           isTemporaryChat ? CupertinoIcons.xmark : CupertinoIcons.chevron_down,
-          size: isTemporaryChat ? 11.5 : 10.5,
+          size: isTemporaryChat ? 11.0 : 10.0,
           color: chevronColor,
         ),
       ],
     );
 
-    final surface = GrassBagGlassTierScope(
-      tier: tier,
-      child: GrassBagFresnelGlassSurface(
-        isPill: true,
-        elevated: false,
-        paintTopSheen: false,
-        padding: const EdgeInsets.symmetric(horizontal: 15.5, vertical: 9.0),
-        tintColor: fill,
-        clipBehavior: Clip.antiAlias,
-        child: innerRow,
+    final surface = CustomPaint(
+      // Exterior-only brand-tinted ambient lift shadow (zero shadow bleed inside the pill!)
+      painter: (isSolid || highContrast)
+          ? null
+          : _ExteriorOnlyGlassShadowPainter(
+              borderRadius: 999.0,
+              isPill: true,
+              isDark: t.isDark,
+              accent: accent,
+              elevation: 0.72,
+            ),
+      child: GrassBagGlassTierScope(
+        tier: tier,
+        child: GrassBagFresnelGlassSurface(
+          height: scaleFactor > 1.2 ? null : 40.0,
+          isPill: true,
+          elevated: false,
+          paintTopSheen: false,
+          tintColor: fill,
+          clipBehavior: Clip.antiAlias,
+          child: CustomPaint(
+            foregroundPainter: (!isSolid && !highContrast)
+                ? _PillTopCrownPainter(isDark: t.isDark, tint: accent)
+                : null,
+            child: Padding(
+              padding: EdgeInsets.only(
+                left: 9.0,
+                right: 13.5,
+                top: scaleFactor > 1.2 ? 8.0 : 0.0,
+                bottom: scaleFactor > 1.2 ? 8.0 : 0.0,
+              ),
+              child: innerRow,
+            ),
+          ),
+        ),
       ),
     );
 
@@ -1503,11 +1869,11 @@ class _WorkspaceCrystalCapsule extends StatelessWidget {
   }
 }
 
-/// Unified Segmented Liquid Glass Control Capsule (`角色预设 · 操作权限 · 临时聊天`).
-/// Uses slightly softer glass optical density than the primary Workspace capsule above
-/// so the dual-capsule cluster reads with effortless Apple two-tier hierarchy.
-class _SegmentedControlGlassCapsule extends StatelessWidget {
-  const _SegmentedControlGlassCapsule({
+/// Tier-2 Secondary Precision Micro-Control Capsule (`height: 38px`):
+/// deliberately half a visual step airier and lighter than the `40px` Workspace Hero
+/// Capsule above so the two-capsule stack exhibits clear Apple primary/secondary hierarchy.
+class _SecondaryControlCapsule extends StatelessWidget {
+  const _SecondaryControlCapsule({
     required this.tier,
     required this.highContrast,
     required this.wrapMode,
@@ -1529,19 +1895,19 @@ class _SegmentedControlGlassCapsule extends StatelessWidget {
     if (highContrast || isSolid) {
       fill = t.cardSolid;
     } else if (t.isDark) {
-      fill = Colors.white.withValues(alpha: isFrosted ? 0.112 : 0.062);
+      fill = Colors.white.withValues(alpha: isFrosted ? 0.095 : 0.048);
     } else {
-      fill = Colors.white.withValues(alpha: isFrosted ? 0.84 : 0.70);
+      fill = Colors.white.withValues(alpha: isFrosted ? 0.78 : 0.56);
     }
 
     if (wrapMode) {
       return GrassBagGlassTierScope(
         tier: tier,
         child: GrassBagFresnelGlassSurface(
-          borderRadius: 22.0,
+          borderRadius: 20.0,
           elevated: false,
           paintTopSheen: false,
-          padding: const EdgeInsets.symmetric(horizontal: 8.0, vertical: 6.0),
+          padding: const EdgeInsets.symmetric(horizontal: 8.0, vertical: 5.0),
           tintColor: fill,
           clipBehavior: Clip.antiAlias,
           child: Wrap(
@@ -1561,10 +1927,11 @@ class _SegmentedControlGlassCapsule extends StatelessWidget {
       child: GrassBagGlassTierScope(
         tier: tier,
         child: GrassBagFresnelGlassSurface(
+          height: 38.0,
           isPill: true,
           elevated: false,
           paintTopSheen: false,
-          padding: const EdgeInsets.symmetric(horizontal: 5.0, vertical: 4.0),
+          padding: const EdgeInsets.symmetric(horizontal: 4.0, vertical: 3.5),
           tintColor: fill,
           clipBehavior: Clip.antiAlias,
           child: Row(
@@ -1578,11 +1945,11 @@ class _SegmentedControlGlassCapsule extends StatelessWidget {
   }
 }
 
-/// Concentric interactive segment inside [_SegmentedControlGlassCapsule].
-/// Calm, crisp, effortless at rest; blooms into a concentric semantic pill when
-/// Temporary Chat is enabled or Permission is elevated.
-class _GlassSegmentAction extends StatelessWidget {
-  const _GlassSegmentAction({
+/// Precision segment inside [_SecondaryControlCapsule]:
+/// uniform `13.5px` icons, exact vertical centering, calm secondary weight at rest,
+/// and a concentric inset liquid-tinted capsule when activated (e.g. Temporary Chat / risky permission).
+class _MicroControlSegment extends StatelessWidget {
+  const _MicroControlSegment({
     super.key,
     required this.icon,
     required this.label,
@@ -1622,21 +1989,23 @@ class _GlassSegmentAction extends StatelessWidget {
       iconColor = t.text;
     } else {
       fgColor = t.isDark
-          ? Colors.white.withValues(alpha: 0.84)
-          : t.text.withValues(alpha: 0.84);
+          ? Colors.white.withValues(alpha: 0.78)
+          : t.text.withValues(alpha: 0.76);
       iconColor = t.isDark
-          ? Colors.white.withValues(alpha: 0.68)
-          : Color.lerp(t.text, t.primary, 0.25)!.withValues(alpha: 0.78);
+          ? Colors.white.withValues(alpha: 0.62)
+          : Color.lerp(t.text, t.primary, 0.22)!.withValues(alpha: 0.70);
     }
 
     final Color bgColor;
     final BorderSide side;
     if (activeTone) {
-      bgColor = t.dusk.withValues(alpha: t.isDark ? 0.34 : 0.15);
+      bgColor = t.dusk.withValues(alpha: t.isDark ? 0.34 : 0.16);
       side = highContrast
           ? BorderSide(color: t.dusk, width: 1.0)
           : BorderSide(
-              color: t.dusk.withValues(alpha: t.isDark ? 0.44 : 0.24),
+              color: t.isDark
+                  ? Colors.white.withValues(alpha: 0.18)
+                  : t.dusk.withValues(alpha: 0.24),
               width: 0.5,
             );
     } else if (warnTone) {
@@ -1653,10 +2022,10 @@ class _GlassSegmentAction extends StatelessWidget {
     }
 
     final chevronColor = isLit
-        ? fgColor.withValues(alpha: 0.78)
+        ? fgColor.withValues(alpha: 0.76)
         : (highContrast
             ? t.text2
-            : t.text.withValues(alpha: t.isDark ? 0.40 : 0.36));
+            : t.text.withValues(alpha: t.isDark ? 0.36 : 0.32));
 
     return Semantics(
       button: true,
@@ -1670,7 +2039,7 @@ class _GlassSegmentAction extends StatelessWidget {
           borderRadius: 999.0,
           enablePointerGlow: false,
           haptic: true,
-          minHitHeight: 40,
+          minHitHeight: 38,
           child: AnimatedContainer(
             duration: GrassBagMotion.duration(
               context,
@@ -1678,8 +2047,8 @@ class _GlassSegmentAction extends StatelessWidget {
             ),
             curve: Curves.easeOutCubic,
             padding: EdgeInsets.symmetric(
-              horizontal: compact ? 8.5 : 11.5,
-              vertical: 7.5,
+              horizontal: compact ? 8.5 : 11.0,
+              vertical: 6.0,
             ),
             decoration: ShapeDecoration(
               color: bgColor,
@@ -1689,22 +2058,22 @@ class _GlassSegmentAction extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                Icon(icon, size: compact ? 13.5 : 14.2, color: iconColor),
-                SizedBox(width: compact ? 4.5 : 5.5),
+                Icon(icon, size: 13.5, color: iconColor),
+                SizedBox(width: compact ? 4.5 : 5.0),
                 ConstrainedBox(
                   constraints: BoxConstraints(
-                    maxWidth: (120.0 *
+                    maxWidth: (118.0 *
                             (MediaQuery.textScalerOf(context).scale(13.0) / 13.0))
-                        .clamp(120.0, 220.0),
+                        .clamp(118.0, 220.0),
                   ),
                   child: Text(
                     label,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      fontSize: compact ? 12.4 : 13.0,
+                      fontSize: compact ? 12.2 : 12.6,
                       fontWeight: isLit ? FontWeight.w600 : FontWeight.w500,
-                      letterSpacing: -0.1,
+                      letterSpacing: -0.08,
                       height: 1.2,
                       color: fgColor,
                     ),
@@ -1714,7 +2083,7 @@ class _GlassSegmentAction extends StatelessWidget {
                   const SizedBox(width: 3.5),
                   Icon(
                     CupertinoIcons.chevron_down,
-                    size: 9.5,
+                    size: 9.0,
                     color: chevronColor,
                   ),
                 ],
@@ -1727,11 +2096,10 @@ class _GlassSegmentAction extends StatelessWidget {
   }
 }
 
-/// Delicate 0.5px hairline divider separating segments inside the unified glass capsule.
-/// Smoothly fades out when adjacent to an illuminated inner pill (matching native iOS
-/// `CupertinoSlidingSegmentedControl` optics).
-class _CapsuleOpticalDivider extends StatelessWidget {
-  const _CapsuleOpticalDivider({
+/// Ultra-delicate `10px × 0.5px` hairline micro-tick separating segments inside the
+/// secondary precision bar; fades smoothly to transparent next to lit inner capsules.
+class _HairlineMicroTick extends StatelessWidget {
+  const _HairlineMicroTick({
     required this.color,
     this.highContrast = false,
     this.hidden = false,
@@ -1748,12 +2116,12 @@ class _CapsuleOpticalDivider extends StatelessWidget {
         context,
         const Duration(milliseconds: 160),
       ),
-      width: highContrast ? 0.9 : 0.5,
-      height: 14.0,
-      margin: const EdgeInsets.symmetric(horizontal: 2.0),
+      width: highContrast ? 0.85 : 0.5,
+      height: 10.0,
+      margin: const EdgeInsets.symmetric(horizontal: 1.5),
       color: hidden
           ? color.withValues(alpha: 0.0)
-          : color.withValues(alpha: highContrast ? 0.85 : 0.52),
+          : color.withValues(alpha: highContrast ? 0.82 : 0.40),
     );
   }
 }

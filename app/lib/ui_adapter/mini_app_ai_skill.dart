@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import '../kernel/dsh/dsh_runtime_descriptor.dart';
 import 'mini_app_edit_scope.dart';
 import 'mini_app_io.dart';
 import 'mini_app_test_runner.dart';
@@ -1065,10 +1066,30 @@ export function runTests() {
     return list;
   }
 
-  /// Installs the built-in Skill into local `~/.dsh/skills/grassbag-miniapp-builder/SKILL.md`
-  /// on desktop hosts so every DSH preset (CLI / Desktop / GrassBag) can invoke `/skill:grassbag-miniapp-builder`.
-  static Future<({bool ok, String path, String? error})> installToLocalDsh() {
-    return miniAppInstallLocalDshSkill(
+  /// Installs the built-in Skill into the local DSH runtime skills directory
+  /// resolved via [DshRuntimeDescriptor.resolveLocalBaseDir] on desktop hosts.
+  static Future<({bool ok, String path, String? error})> installToLocalDsh({
+    Map<String, String>? environment,
+  }) async {
+    if (!miniAppSupportsLocalSkillInstall) {
+      return miniAppInstallLocalSkill(
+        baseDir: '',
+        skillName: skillName,
+        markdown: skillMarkdown,
+      );
+    }
+    final baseDir = DshRuntimeDescriptor.resolveLocalBaseDir(
+      environment: environment ?? miniAppPlatformEnvironment(),
+    );
+    if (baseDir == null) {
+      return (
+        ok: false,
+        path: '',
+        error: '无法定位本机服务核心目录（服务核心数据目录或 HOME 环境变量未设置或非法）',
+      );
+    }
+    return miniAppInstallLocalSkill(
+      baseDir: baseDir,
       skillName: skillName,
       markdown: skillMarkdown,
     );

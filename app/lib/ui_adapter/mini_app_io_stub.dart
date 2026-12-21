@@ -853,9 +853,26 @@ Future<({bool ok, int exitCode, String stdout, String stderr})> miniAppRunSshCom
   return (ok: false, exitCode: -1, stdout: '', stderr: '当前平台不支持原生 SSH 进程');
 }
 
-Future<({bool ok, String path, String? error})> miniAppInstallLocalDshSkill({
+bool get miniAppSupportsLocalSkillInstall => false;
+
+Map<String, String> miniAppPlatformEnvironment() => const <String, String>{};
+
+Future<({bool ok, String path, String? error})> miniAppInstallLocalSkill({
+  required String baseDir,
   required String skillName,
   required String markdown,
 }) async {
   return (ok: false, path: '', error: '当前平台不支持写入桌面服务核心本地技能目录');
+}
+
+Future<({bool ok, String path, String? error})> miniAppInstallLocalDshSkill({
+  required String skillName,
+  required String markdown,
+  Map<String, String>? environment,
+}) async {
+  return miniAppInstallLocalSkill(
+    baseDir: '',
+    skillName: skillName,
+    markdown: markdown,
+  );
 }

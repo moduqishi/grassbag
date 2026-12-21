@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
+import '../kernel/dsh/dsh_runtime_descriptor.dart';
 import 'mini_app_host_policy.dart';
 
 class MiniAppHttpResponse {
@@ -2886,37 +2888,308 @@ Future<({bool ok, int exitCode, String stdout, String stderr})> miniAppRunSshCom
   );
 }
 
-/// Installs or updates a GrassBag built-in Skill (`SKILL.md`) into local `$DSH_HOME/skills/<skillName>/SKILL.md`
-/// (or `$HOME/.dsh/skills/<skillName>/SKILL.md`) on desktop platforms so every DSH preset discovers it automatically.
-Future<({bool ok, String path, String? error})> miniAppInstallLocalDshSkill({
+/// Whether the current platform supports writing local Skill files to disk.
+bool get miniAppSupportsLocalSkillInstall =>
+    Platform.isMacOS || Platform.isLinux || Platform.isWindows;
+
+/// Returns a read-only view of the host process environment on `dart:io` platforms.
+Map<String, String> miniAppPlatformEnvironment() => Platform.environment;
+
+List<String>? _collectAbsolutePathPrefixes(String normalizedPath) {
+  if (normalizedPath.startsWith('//')) {
+    final parts = normalizedPath
+        .substring(2)
+        .split('/')
+        .where((s) => s.isNotEmpty)
+        .toList();
+    if (parts.length < 2) return null;
+    if (parts.any((s) => s == '..')) return null;
+    var acc = '//${parts[0]}/${parts[1]}';
+    final prefixes = <String>[acc];
+    for (var i = 2; i < parts.length; i++) {
+      acc = '$acc/${parts[i]}';
+      prefixes.add(acc);
+    }
+    return prefixes;
+  }
+
+  if (RegExp(r'^[A-Za-z]:(/|$)').hasMatch(normalizedPath)) {
+    final root = '${normalizedPath.substring(0, 2)}/';
+    final rest = normalizedPath.length > 3
+        ? normalizedPath
+            .substring(3)
+            .split('/')
+            .where((s) => s.isNotEmpty)
+            .toList()
+        : const <String>[];
+    if (rest.any((s) => s == '..')) return null;
+    final prefixes = <String>[root];
+    var acc = normalizedPath.substring(0, 2);
+    for (final seg in rest) {
+      acc = '$acc/$seg';
+      prefixes.add(acc);
+    }
+    return prefixes;
+  }
+
+  if (normalizedPath.startsWith('/')) {
+    final parts = normalizedPath
+        .substring(1)
+        .split('/')
+        .where((s) => s.isNotEmpty)
+        .toList();
+    if (parts.any((s) => s == '..')) return null;
+    if (parts.isEmpty) return const <String>['/'];
+    final prefixes = <String>[];
+    var acc = '';
+    for (final seg in parts) {
+      acc = '$acc/$seg';
+      prefixes.add(acc);
+    }
+    return prefixes;
+  }
+
+  return null;
+}
+
+bool _isAllowedMacOsSystemSymlinkAncestor(String prefix) {
+  if (!Platform.isMacOS) return false;
+  if (prefix != '/var' && prefix != '/tmp') return false;
+  try {
+    final resolved = _stripTrailingSlash(
+      _normalizeSlashes(Directory(prefix).resolveSymbolicLinksSync()),
+    );
+    return resolved == '/private$prefix';
+  } catch (_) {
+    return false;
+  }
+}
+
+String? _validateLocalSkillBaseDirChain(String rawBaseDir) {
+  if (rawBaseDir.contains('\u0000')) {
+    return '安全策略拦截：本地技能目录路径包含非法 NUL 字符';
+  }
+  final trimmed = rawBaseDir.trim();
+  if (trimmed.isEmpty || !_isAbsoluteFsPath(trimmed)) {
+    return '安全策略拦截：本地技能目录必须为非空绝对路径';
+  }
+  final normalized = _stripTrailingSlash(_normalizeSlashes(trimmed));
+  final prefixes = _collectAbsolutePathPrefixes(normalized);
+  if (prefixes == null || prefixes.isEmpty) {
+    return '安全策略拦截：本地技能目录路径非法或包含上级目录穿越';
+  }
+
+  for (var i = 0; i < prefixes.length; i++) {
+    final prefix = prefixes[i];
+    final isBaseDirSelf = i == prefixes.length - 1;
+    final type = FileSystemEntity.typeSync(prefix, followLinks: false);
+    if (type == FileSystemEntityType.notFound) {
+      break;
+    }
+    if (type == FileSystemEntityType.link) {
+      if (!isBaseDirSelf && _isAllowedMacOsSystemSymlinkAncestor(prefix)) {
+        continue;
+      }
+      return '安全策略拦截：拒绝通过符号链接目录或符号链接父路径写入本地技能 ($prefix)';
+    }
+    if (type != FileSystemEntityType.directory) {
+      return '安全策略拦截：本地技能目录或其父路径不是有效目录 ($prefix)';
+    }
+  }
+  return null;
+}
+
+/// Kernel-agnostic local Skill installer writing `<baseDir>/skills/<skillName>/SKILL.md`
+/// with strict symlink traversal protection and atomic temp-file replacement.
+Future<({bool ok, String path, String? error})> miniAppInstallLocalSkill({
+  required String baseDir,
   required String skillName,
   required String markdown,
 }) async {
-  if (!(Platform.isMacOS || Platform.isLinux || Platform.isWindows)) {
+  if (!miniAppSupportsLocalSkillInstall) {
     return (
       ok: false,
       path: '',
       error: '移动端由内置 Skill 引擎直接注入，无需写入桌面服务核心本地技能目录',
     );
   }
+  if (skillName.contains('\u0000')) {
+    return (ok: false, path: '', error: 'Skill 名称包含非法 NUL 字符');
+  }
+  final cleanName = skillName.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '');
+  if (cleanName.isEmpty) {
+    return (ok: false, path: '', error: 'Skill 名称无效');
+  }
+
+  final baseDirError = _validateLocalSkillBaseDirChain(baseDir);
+  if (baseDirError != null) {
+    return (ok: false, path: '', error: baseDirError);
+  }
+
+  File? tempFile;
   try {
-    final env = Platform.environment;
-    final dshHome = (env['DSH_HOME'] ?? '').trim();
-    final home = (env['HOME'] ?? env['USERPROFILE'] ?? '').trim();
-    final baseDir = dshHome.isNotEmpty ? dshHome : (home.isNotEmpty ? '$home/.dsh' : '');
-    if (baseDir.isEmpty) {
-      return (ok: false, path: '', error: '无法定位本机服务核心目录（HOME / 服务核心数据目录环境变量未设置）');
+    final normalizedBaseDir =
+        _stripTrailingSlash(_normalizeSlashes(baseDir.trim()));
+    final baseDirType =
+        FileSystemEntity.typeSync(normalizedBaseDir, followLinks: false);
+    if (baseDirType == FileSystemEntityType.link) {
+      return (ok: false, path: '', error: '安全策略拦截：拒绝将符号链接作为本地技能根目录');
     }
-    final cleanName = skillName.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '');
-    if (cleanName.isEmpty) {
-      return (ok: false, path: '', error: 'Skill 名称无效');
+    if (baseDirType == FileSystemEntityType.notFound) {
+      await Directory(normalizedBaseDir).create(recursive: true);
+    } else if (baseDirType != FileSystemEntityType.directory) {
+      return (ok: false, path: '', error: '安全策略拦截：本地技能根目录不是有效目录');
     }
-    final targetDir = Directory('$baseDir/skills/$cleanName');
-    await targetDir.create(recursive: true);
-    final targetFile = File('${targetDir.path}/SKILL.md');
-    await targetFile.writeAsString(markdown);
-    return (ok: true, path: targetFile.path, error: null);
+    if (FileSystemEntity.typeSync(normalizedBaseDir, followLinks: false) !=
+        FileSystemEntityType.directory) {
+      return (ok: false, path: '', error: '安全策略拦截：本地技能根目录校验失败');
+    }
+
+    final canonicalBaseDir = _stripTrailingSlash(
+      _normalizeSlashes(Directory(normalizedBaseDir).resolveSymbolicLinksSync()),
+    );
+
+    final skillsDirPath = '$canonicalBaseDir/skills';
+    final skillsType =
+        FileSystemEntity.typeSync(skillsDirPath, followLinks: false);
+    if (skillsType == FileSystemEntityType.link) {
+      return (ok: false, path: '', error: '安全策略拦截：拒绝通过符号链接写入 skills 目录');
+    }
+    if (skillsType == FileSystemEntityType.notFound) {
+      await Directory(skillsDirPath).create();
+    } else if (skillsType != FileSystemEntityType.directory) {
+      return (ok: false, path: '', error: '安全策略拦截：skills 路径不是有效目录');
+    }
+    if (FileSystemEntity.typeSync(skillsDirPath, followLinks: false) !=
+        FileSystemEntityType.directory) {
+      return (ok: false, path: '', error: '安全策略拦截：skills 目录符号链接校验失败');
+    }
+    final canonicalSkillsDir = _stripTrailingSlash(
+      _normalizeSlashes(Directory(skillsDirPath).resolveSymbolicLinksSync()),
+    );
+    if (!_isWithinCanonicalRoot(canonicalSkillsDir, canonicalBaseDir) ||
+        canonicalSkillsDir == canonicalBaseDir) {
+      return (ok: false, path: '', error: '安全策略拦截：skills 目录逃逸出规范化根目录');
+    }
+
+    final targetDirPath = '$canonicalSkillsDir/$cleanName';
+    final targetDirType =
+        FileSystemEntity.typeSync(targetDirPath, followLinks: false);
+    if (targetDirType == FileSystemEntityType.link) {
+      return (ok: false, path: '', error: '安全策略拦截：拒绝通过符号链接写入技能目录');
+    }
+    if (targetDirType == FileSystemEntityType.notFound) {
+      await Directory(targetDirPath).create();
+    } else if (targetDirType != FileSystemEntityType.directory) {
+      return (ok: false, path: '', error: '安全策略拦截：目标技能路径不是有效目录');
+    }
+    if (FileSystemEntity.typeSync(targetDirPath, followLinks: false) !=
+        FileSystemEntityType.directory) {
+      return (ok: false, path: '', error: '安全策略拦截：目标技能目录符号链接校验失败');
+    }
+    final canonicalTargetDir = _stripTrailingSlash(
+      _normalizeSlashes(Directory(targetDirPath).resolveSymbolicLinksSync()),
+    );
+    if (!_isWithinCanonicalRoot(canonicalTargetDir, canonicalBaseDir) ||
+        !_isWithinCanonicalRoot(canonicalTargetDir, canonicalSkillsDir) ||
+        canonicalTargetDir == canonicalSkillsDir) {
+      return (ok: false, path: '', error: '安全策略拦截：目标技能目录逃逸出规范化根目录');
+    }
+
+    final targetFilePath = '$canonicalTargetDir/SKILL.md';
+    final initialFileType =
+        FileSystemEntity.typeSync(targetFilePath, followLinks: false);
+    if (initialFileType == FileSystemEntityType.link) {
+      return (ok: false, path: '', error: '安全策略拦截：拒绝覆盖符号链接目标 SKILL.md');
+    }
+    if (initialFileType != FileSystemEntityType.notFound &&
+        initialFileType != FileSystemEntityType.file) {
+      return (ok: false, path: '', error: '安全策略拦截：目标 SKILL.md 不是普通文件');
+    }
+
+    final random = Random.secure();
+    final token = List<int>.generate(12, (_) => random.nextInt(256))
+        .map((b) => b.toRadixString(16).padLeft(2, '0'))
+        .join();
+    final tempFilePath = '$canonicalTargetDir/.SKILL.md.$pid.$token.tmp';
+    if (FileSystemEntity.typeSync(tempFilePath, followLinks: false) !=
+        FileSystemEntityType.notFound) {
+      return (ok: false, path: '', error: '安全策略拦截：临时文件冲突');
+    }
+
+    tempFile = File(tempFilePath);
+    await tempFile.writeAsString(markdown, flush: true);
+
+    if (FileSystemEntity.typeSync(tempFilePath, followLinks: false) !=
+        FileSystemEntityType.file) {
+      throw StateError('安全策略拦截：临时文件状态异常');
+    }
+    if (FileSystemEntity.typeSync(skillsDirPath, followLinks: false) !=
+            FileSystemEntityType.directory ||
+        FileSystemEntity.typeSync(targetDirPath, followLinks: false) !=
+            FileSystemEntityType.directory) {
+      throw StateError('安全策略拦截：写入期间目录变为符号链接或失效');
+    }
+    final preRenameFileType =
+        FileSystemEntity.typeSync(targetFilePath, followLinks: false);
+    if (preRenameFileType == FileSystemEntityType.link) {
+      throw StateError('安全策略拦截：拒绝原子替换符号链接目标 SKILL.md');
+    }
+    if (preRenameFileType != FileSystemEntityType.notFound &&
+        preRenameFileType != FileSystemEntityType.file) {
+      throw StateError('安全策略拦截：目标 SKILL.md 不是普通文件');
+    }
+    final verifiedTargetDir = _stripTrailingSlash(
+      _normalizeSlashes(Directory(targetDirPath).resolveSymbolicLinksSync()),
+    );
+    if (!_isWithinCanonicalRoot(verifiedTargetDir, canonicalBaseDir)) {
+      throw StateError('安全策略拦截：目标技能目录在提交前逃逸出规范化根目录');
+    }
+
+    await tempFile.rename(targetFilePath);
+    tempFile = null;
+    return (ok: true, path: targetFilePath, error: null);
   } catch (e) {
+    if (tempFile != null) {
+      try {
+        if (FileSystemEntity.typeSync(tempFile.path, followLinks: false) ==
+            FileSystemEntityType.file) {
+          await tempFile.delete();
+        }
+      } catch (_) {}
+    }
     return (ok: false, path: '', error: e.toString());
   }
+}
+
+/// Compatibility wrapper that resolves the local DSH base directory via
+/// [DshRuntimeDescriptor.resolveLocalBaseDir] and delegates to
+/// [miniAppInstallLocalSkill].
+Future<({bool ok, String path, String? error})> miniAppInstallLocalDshSkill({
+  required String skillName,
+  required String markdown,
+  Map<String, String>? environment,
+}) async {
+  if (!miniAppSupportsLocalSkillInstall) {
+    return miniAppInstallLocalSkill(
+      baseDir: '',
+      skillName: skillName,
+      markdown: markdown,
+    );
+  }
+  final baseDir = DshRuntimeDescriptor.resolveLocalBaseDir(
+    environment: environment ?? Platform.environment,
+  );
+  if (baseDir == null) {
+    return (
+      ok: false,
+      path: '',
+      error: '无法定位本机服务核心目录（服务核心数据目录或 HOME 环境变量未设置或非法）',
+    );
+  }
+  return miniAppInstallLocalSkill(
+    baseDir: baseDir,
+    skillName: skillName,
+    markdown: markdown,
+  );
 }

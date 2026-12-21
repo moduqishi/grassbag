@@ -1372,7 +1372,12 @@ Uint8List? miniAppReadLocalFileBytesSync(
 }) =>
     null;
 
-Future<({bool ok, String path, String? error})> miniAppInstallLocalDshSkill({
+bool get miniAppSupportsLocalSkillInstall => false;
+
+Map<String, String> miniAppPlatformEnvironment() => const <String, String>{};
+
+Future<({bool ok, String path, String? error})> miniAppInstallLocalSkill({
+  required String baseDir,
   required String skillName,
   required String markdown,
 }) async {
@@ -1380,5 +1385,17 @@ Future<({bool ok, String path, String? error})> miniAppInstallLocalDshSkill({
     ok: false,
     path: '',
     error: 'Web 端由内置 Skill 引擎直接随请求注入，支持任意预设与模型使用',
+  );
+}
+
+Future<({bool ok, String path, String? error})> miniAppInstallLocalDshSkill({
+  required String skillName,
+  required String markdown,
+  Map<String, String>? environment,
+}) async {
+  return miniAppInstallLocalSkill(
+    baseDir: '',
+    skillName: skillName,
+    markdown: markdown,
   );
 }

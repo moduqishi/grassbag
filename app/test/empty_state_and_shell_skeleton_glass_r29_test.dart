@@ -669,7 +669,7 @@ void main() {
 
             if (tier == GrassBagGlassTier.solid) {
               expect(anchorDec.color, equals(t.cardSolid));
-              expect((anchorDec.shape as RoundedSuperellipseBorder).side.width, closeTo(0.65, 0.01));
+              expect((anchorDec.shape as StadiumBorder).side.width, closeTo(0.65, 0.01));
               expect(_fresnelRimPaints(tester, anchorSurface), isEmpty);
             } else {
               final c = anchorDec.color!;
@@ -714,7 +714,7 @@ void main() {
           ).first;
           final hcAnchorDec = _surfaceDecoratedBox(tester, hcAnchorSurface).decoration as ShapeDecoration;
           expect(hcAnchorDec.color, equals(t.cardSolid));
-          expect((hcAnchorDec.shape as RoundedSuperellipseBorder).side.width, greaterThanOrEqualTo(1.0));
+          expect((hcAnchorDec.shape as StadiumBorder).side.width, greaterThanOrEqualTo(1.0));
           expect(_fresnelRimPaints(tester, hcAnchorSurface), isEmpty);
         },
       );

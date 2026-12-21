@@ -665,13 +665,13 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // Workspace Bento hero card spans cleanly with generous thumb height, and 2x2 Bento tiles stay 2 columns on 360dp phones!
+        // Workspace crystal pill tightly hugs its content and segmented glass controls align cleanly on 360dp phones!
         final wsAnchor = find.byKey(const ValueKey('empty-workspace-anchor'));
         expect(wsAnchor, findsOneWidget);
         expect(find.descendant(of: wsAnchor, matching: find.text('demo')), findsOneWidget);
         final wsRect = tester.getRect(wsAnchor);
-        expect(wsRect.width, greaterThan(260.0));
-        expect(wsRect.height, inInclusiveRange(54.0, 74.0));
+        expect(wsRect.width, lessThan(200.0));
+        expect(wsRect.height, inInclusiveRange(34.0, 48.0));
 
         final presetRect = tester.getRect(find.byKey(const ValueKey('empty-chat-preset')));
         final permRect = tester.getRect(find.byKey(const ValueKey('empty-chat-permission')));

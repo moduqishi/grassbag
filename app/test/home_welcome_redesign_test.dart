@@ -231,7 +231,7 @@ void main() {
 
   group('Apple Minimal Home Welcome Redesign', () {
     testWidgets(
-      'renders frameless mascot, golden-ratio Bento Control Deck (Workspace + 2x2 controls), and zero suggestion cards',
+      'renders crystal Liquid Glass mascot emblem, centered dual floating glass capsules, and zero suggestion cards',
       (tester) async {
         tester.view.physicalSize = const Size(393, 852);
         tester.view.devicePixelRatio = 1.0;
@@ -277,7 +277,7 @@ void main() {
         }
         expect(find.byTooltip('轻点切换使用提示'), findsNothing);
 
-        // 2. Frameless mascot (no Fresnel box wrapping GrassBagMascot!)
+        // 2. Crystal Liquid Glass mascot emblem houses GrassBagMascot
         final mascotFinder = find.descendant(
           of: find.byType(ChatEmptyState),
           matching: find.byType(GrassBagMascot),
@@ -288,16 +288,16 @@ void main() {
             of: mascotFinder,
             matching: find.byType(GrassBagFresnelGlassSurface),
           ),
-          findsNothing,
+          findsOneWidget,
         );
 
         // 3. Confident Apple display headline typography
         final headlineFinder = find.text('今天想做点什么？');
         expect(headlineFinder, findsOneWidget);
         final headlineWidget = tester.widget<Text>(headlineFinder);
-        expect(headlineWidget.style?.fontWeight, FontWeight.w500);
+        expect(headlineWidget.style?.fontWeight, FontWeight.w600);
 
-        // 4. Balanced golden-ratio composition: no dead central void AND ample Toast clearance above composer
+        // 4. Poised golden-horizon composition: balanced sky & floor, generous Toast clearance
         final mascotRect = tester.getRect(mascotFinder);
         final headlineRect = tester.getRect(headlineFinder);
         final dockRect = tester.getRect(
@@ -306,37 +306,28 @@ void main() {
         final composerRect = tester.getRect(
           find.byKey(const ValueKey('composer-pill')),
         );
-        expect(mascotRect.top, inInclusiveRange(175.0, 255.0));
-        expect(dockRect.top - headlineRect.bottom, inInclusiveRange(18.0, 48.0));
+        expect(mascotRect.center.dy, inInclusiveRange(220.0, 340.0));
+        expect(dockRect.top - headlineRect.bottom, inInclusiveRange(16.0, 40.0));
         expect(dockRect.bottom, lessThan(composerRect.top));
-        expect(composerRect.top - dockRect.bottom, greaterThan(56.0));
+        expect(composerRect.top - dockRect.bottom, greaterThan(100.0));
 
-        // 5. Full-width Workspace Hero Card + symmetric 2x2 Bento control tiles
+        // 5. Dual Liquid Glass capsules: content-hugging Workspace pill above unified segmented pill
         final wsRect =
             tester.getRect(find.byKey(const ValueKey('empty-workspace-anchor')));
         final presetRect =
             tester.getRect(find.byKey(const ValueKey('empty-chat-preset')));
         final permRect =
             tester.getRect(find.byKey(const ValueKey('empty-chat-permission')));
-        final planRect =
-            tester.getRect(find.byKey(const ValueKey('empty-plan-mode-toggle')));
         final tempRect =
             tester.getRect(find.byKey(const ValueKey('empty-temp-chat-toggle')));
 
-        // Row 1 spans full dock width with generous thumb height
-        expect(wsRect.width, closeTo(dockRect.width, 1.0));
-        expect(wsRect.height, inInclusiveRange(56.0, 72.0));
-
-        // Row 2: Role Preset & Operation Permission side-by-side equal width/height
+        expect(wsRect.width, lessThan(200.0));
+        expect(wsRect.center.dx, closeTo(393.0 / 2.0, 1.5));
+        expect(presetRect.top, greaterThan(wsRect.bottom));
         expect((presetRect.center.dy - permRect.center.dy).abs(), lessThan(1.5));
-        expect((presetRect.width - permRect.width).abs(), lessThan(1.5));
+        expect((permRect.center.dy - tempRect.center.dy).abs(), lessThan(1.5));
         expect(permRect.left, greaterThan(presetRect.right));
-
-        // Row 3: Plan Mode & Temporary Chat side-by-side equal width/height below Row 2
-        expect((planRect.center.dy - tempRect.center.dy).abs(), lessThan(1.5));
-        expect((planRect.width - tempRect.width).abs(), lessThan(1.5));
-        expect(tempRect.left, greaterThan(planRect.right));
-        expect(planRect.top, greaterThan(presetRect.bottom));
+        expect(tempRect.left, greaterThan(permRect.right));
 
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(milliseconds: 200));
@@ -344,7 +335,7 @@ void main() {
     );
 
     testWidgets(
-      'workspace, preset, permission sheets, plan mode toggle, and temporary chat toggle all work cleanly',
+      'workspace, preset, permission sheets and temporary chat toggle all work cleanly',
       (tester) async {
         tester.view.physicalSize = const Size(393, 852);
         tester.view.devicePixelRatio = 1.0;
@@ -367,44 +358,28 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // Tap workspace Bento card -> opens workspace sheet
+        // Tap workspace capsule -> opens workspace sheet
         await tester.tap(find.byKey(const ValueKey('empty-workspace-anchor')));
         await tester.pumpAndSettle();
         expect(find.text('选择工作区'), findsWidgets);
         Navigator.of(tester.element(find.byType(ChatEmptyState))).pop();
         await tester.pumpAndSettle();
 
-        // Tap preset Bento tile -> opens preset sheet
+        // Tap preset segment -> opens preset sheet
         await tester.tap(find.byKey(const ValueKey('empty-chat-preset')));
         await tester.pumpAndSettle();
         expect(find.text('标准模式'), findsWidgets);
         Navigator.of(tester.element(find.byType(ChatEmptyState))).pop();
         await tester.pumpAndSettle();
 
-        // Tap permission Bento tile -> opens permission sheet
+        // Tap permission segment -> opens permission sheet
         await tester.tap(find.byKey(const ValueKey('empty-chat-permission')));
         await tester.pumpAndSettle();
         expect(find.text('只读模式'), findsWidgets);
         Navigator.of(tester.element(find.byType(ChatEmptyState))).pop();
         await tester.pumpAndSettle();
 
-        // Tap plan mode Bento tile -> toggles plan mode on and off
-        expect(container.read(appProvider).selectedPlanMode, isFalse);
-        await tester.tap(find.byKey(const ValueKey('empty-plan-mode-toggle')));
-        await tester.pumpAndSettle();
-        expect(container.read(appProvider).selectedPlanMode, isTrue);
-        expect(
-          find.descendant(
-            of: find.byKey(const ValueKey('empty-plan-mode-toggle')),
-            matching: find.text('已开启'),
-          ),
-          findsOneWidget,
-        );
-        await tester.tap(find.byKey(const ValueKey('empty-plan-mode-toggle')));
-        await tester.pumpAndSettle();
-        expect(container.read(appProvider).selectedPlanMode, isFalse);
-
-        // Tap temporary chat Bento tile -> activates incognito state + illuminated glass tile
+        // Tap temporary chat segment -> activates incognito state + concentric lit pill
         await tester.tap(find.byKey(const ValueKey('empty-temp-chat-toggle')));
         await tester.pumpAndSettle();
         expect(container.read(appProvider).isTemporaryChat, isTrue);

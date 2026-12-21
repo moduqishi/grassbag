@@ -231,41 +231,39 @@ void main() {
         final heroHeadlineRect = tester.getRect(find.text('今天想做点什么？'));
         expect(heroHeadlineRect.center.dx, closeTo(midX, 1.0));
 
-        // 2. Full-width Workspace Bento card sits cleanly below hero & symmetrically centered
+        // 2. Content-hugging Workspace crystal pill sits cleanly centered below hero
         final wsAnchor = find.byKey(const ValueKey('empty-workspace-anchor'));
         expect(wsAnchor, findsOneWidget);
         expect(find.descendant(of: wsAnchor, matching: find.text('demo')), findsOneWidget);
         final wsRect = tester.getRect(wsAnchor);
         expect(wsRect.center.dx, closeTo(midX, 1.0));
+        expect(wsRect.width, lessThan(200.0));
         expect(wsRect.top, greaterThan(heroHeadlineRect.bottom));
 
-        // 3. Symmetric 2x2 Bento control grid (Row 2: Preset | Permission, Row 3: Plan Mode | Temporary Chat)
+        // 3. Unified Segmented Liquid Glass Capsule keeps Preset, Permission & Temporary Chat on ONE row below Workspace pill
         final presetRect = tester.getRect(find.byKey(const ValueKey('empty-chat-preset')));
         final permRect = tester.getRect(find.byKey(const ValueKey('empty-chat-permission')));
-        final planRect = tester.getRect(find.byKey(const ValueKey('empty-plan-mode-toggle')));
         final tempToggleRect =
             tester.getRect(find.byKey(const ValueKey('empty-temp-chat-toggle')));
+        expect(presetRect.top, greaterThan(wsRect.bottom));
         expect((presetRect.center.dy - permRect.center.dy).abs(), lessThan(1.5));
-        expect((presetRect.width - permRect.width).abs(), lessThan(1.5));
-        expect((planRect.center.dy - tempToggleRect.center.dy).abs(), lessThan(1.5));
-        expect((planRect.width - tempToggleRect.width).abs(), lessThan(1.5));
-        expect(planRect.top, greaterThan(presetRect.bottom));
+        expect((permRect.center.dy - tempToggleRect.center.dy).abs(), lessThan(1.5));
 
         // 4. Zero suggestion cards and zero rotating tip bar
         expect(find.text('看看工作区'), findsNothing);
         expect(find.text('跑一遍测试'), findsNothing);
         expect(find.byTooltip('轻点切换使用提示'), findsNothing);
 
-        // 5. Toggling Temporary Chat on narrow 360dp phone keeps Bento deck symmetric with zero overflow
+        // 5. Toggling Temporary Chat on narrow 360dp phone keeps segmented capsule aligned with zero overflow
         await tester.tap(find.byKey(const ValueKey('empty-temp-chat-toggle')));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
         expect(tester.takeException(), isNull);
         expect(find.text('退出临时聊天'), findsWidgets);
 
-        final planAfter = tester.getRect(find.byKey(const ValueKey('empty-plan-mode-toggle')));
+        final presetAfter = tester.getRect(find.byKey(const ValueKey('empty-chat-preset')));
         final tempAfter = tester.getRect(find.byKey(const ValueKey('empty-temp-chat-toggle')));
-        expect((planAfter.center.dy - tempAfter.center.dy).abs(), lessThan(1.5));
+        expect((presetAfter.center.dy - tempAfter.center.dy).abs(), lessThan(1.5));
 
         // Drain auto-dismiss toast timer cleanly
         await tester.pump(const Duration(seconds: 4));

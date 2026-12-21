@@ -22,12 +22,17 @@ import dns from 'node:dns';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import * as nodeModule from 'node:module';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import { guestPathToHost } from './ios-path-map.mjs';
+import {
+  installDualStackAndKeepAliveHardening,
+  installResilientFetch,
+  resetTransportPools,
+  sanitizeProcessProxyEnv,
+} from './transport-resilience.mjs';
 
 let lazySpawnIshCommandPromise = null;
 async function loadSpawnIshCommand() {
@@ -39,52 +44,40 @@ async function loadSpawnIshCommand() {
 
 const { registerHooks, syncBuiltinESMExports } = nodeModule;
 
-// 1. Mobile network & DNS hardening
-try {
-  dns.setDefaultResultOrder?.('ipv4first');
-} catch {}
-try {
-  net.setDefaultAutoSelectFamily?.(true);
-  net.setDefaultAutoSelectFamilyAttemptTimeout?.(500);
-} catch {}
-try {
-  const servers = dns.getServers();
-  if (!servers || servers.length === 0 || (servers.length === 1 && servers[0] === '127.0.0.1')) {
-    dns.setServers(['223.5.5.5', '119.29.29.29', '8.8.8.8', '1.1.1.1']);
-  }
-} catch {
+// 1. Mobile network, proxy normalization, DNS, TLS pre-handshake resilience & TCP keep-alive hardening
+sanitizeProcessProxyEnv();
+installDualStackAndKeepAliveHardening({ enableSocketKeepAlive: true });
+
+function ensureIosFallbackDnsServers() {
   try {
-    dns.setServers(['223.5.5.5', '8.8.8.8', '1.1.1.1']);
-  } catch {}
+    const servers = dns.getServers();
+    if (!servers || servers.length === 0 || (servers.length === 1 && servers[0] === '127.0.0.1')) {
+      dns.setServers(['223.5.5.5', '119.29.29.29', '8.8.8.8', '1.1.1.1']);
+    }
+  } catch {
+    try {
+      dns.setServers(['223.5.5.5', '8.8.8.8', '1.1.1.1']);
+    } catch {}
+  }
 }
 
-if (typeof net.Socket?.prototype?.connect === 'function') {
-  const origConnect = net.Socket.prototype.connect;
-  net.Socket.prototype.connect = function grassbagIosKeepAliveConnect(...args) {
-    const first = args[0];
-    const isUnix =
-      typeof first === 'string' ||
-      (first && typeof first === 'object' && typeof first.path === 'string' && first.path.length > 0);
-    if (!isUnix) {
-      const host =
-        typeof first === 'object' && first !== null
-          ? first.host
-          : typeof args[1] === 'string'
-            ? args[1]
-            : undefined;
-      const isLoopback =
-        host === '127.0.0.1' || host === '::1' || host === 'localhost' || host === '::ffff:127.0.0.1';
-      if (!isLoopback) {
-        this.once('connect', () => {
-          try {
-            this.setKeepAlive(true, 15_000);
-            this.setNoDelay(true);
-          } catch {}
-        });
-      }
-    }
-    return origConnect.apply(this, args);
-  };
+ensureIosFallbackDnsServers();
+
+installResilientFetch({
+  platform: 'ios',
+  onTransportFaultSync: ensureIosFallbackDnsServers,
+});
+
+export function handleNetworkChanged(info = {}) {
+  ensureIosFallbackDnsServers();
+  const proxyInfo =
+    info && typeof info === 'object' && typeof info.proxyUrl === 'string'
+      ? {
+          proxyUrl: info.proxyUrl,
+          noProxy: typeof info.noProxy === 'string' ? info.noProxy : '',
+        }
+      : null;
+  return resetTransportPools(proxyInfo, { force: true });
 }
 
 // 2. OS & filesystem sandbox stabilization

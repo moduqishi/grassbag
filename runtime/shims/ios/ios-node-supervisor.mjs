@@ -16,6 +16,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import v8 from 'node:v8';
 import { Worker } from 'node:worker_threads';
+import { ensureNoProxyHasLoopback, normalizeProxyUrl } from './transport-resilience.mjs';
 
 const supervisorBootStartMs = Date.now();
 let lazyInstallDshIntoSlotPromise = null;
@@ -380,6 +381,9 @@ export async function startEngineWorker(cfg, { WorkerCtor = Worker, killTimeoutM
         ? '1'
         : '0';
 
+  const normalizedProxyUrl = normalizeProxyUrl(cfg.proxyUrl || '');
+  const effectiveNoProxy = ensureNoProxyHasLoopback(cfg.noProxy || '');
+
   const workerEnv = {
     ...process.env,
     HOME: cfg.homeDir,
@@ -402,15 +406,25 @@ export async function startEngineWorker(cfg, { WorkerCtor = Worker, killTimeoutM
     GBRIDGE_LOCAL_ANDROID: '1',
     IOS_NATIVE_RPC_PORT: String(nativeRpcPort),
     IOS_NATIVE_RPC_TOKEN: nativeRpcToken,
-    ...(cfg.proxyUrl
-      ? {
-          HTTP_PROXY: cfg.proxyUrl,
-          HTTPS_PROXY: cfg.proxyUrl,
-          ALL_PROXY: cfg.proxyUrl,
-          NODE_USE_ENV_PROXY: '1',
-        }
-      : {}),
+    NODE_USE_ENV_PROXY: '1',
   };
+  if (normalizedProxyUrl) {
+    workerEnv.HTTP_PROXY = normalizedProxyUrl;
+    workerEnv.HTTPS_PROXY = normalizedProxyUrl;
+    workerEnv.http_proxy = normalizedProxyUrl;
+    workerEnv.https_proxy = normalizedProxyUrl;
+    workerEnv.NO_PROXY = effectiveNoProxy;
+    workerEnv.no_proxy = effectiveNoProxy;
+  } else {
+    delete workerEnv.HTTP_PROXY;
+    delete workerEnv.HTTPS_PROXY;
+    delete workerEnv.http_proxy;
+    delete workerEnv.https_proxy;
+    delete workerEnv.ALL_PROXY;
+    delete workerEnv.all_proxy;
+    delete workerEnv.NO_PROXY;
+    delete workerEnv.no_proxy;
+  }
   delete workerEnv.GRASSBAG_IOS_SUPERVISOR_PORT;
   delete workerEnv.GRASSBAG_IOS_SUPERVISOR_TOKEN;
 
@@ -973,6 +987,32 @@ export function createSupervisorServer(
           ok: true,
           level,
           throttled: level >= 2,
+          workerNotified,
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && req.url === '/v1/worker/network-changed') {
+        const body = await readJsonBody(req);
+        const reason = typeof body?.reason === 'string' && body.reason.trim() ? body.reason.trim() : 'network_changed';
+        const proxyUrl = typeof body?.proxyUrl === 'string' ? normalizeProxyUrl(body.proxyUrl) : undefined;
+        const noProxy = typeof body?.noProxy === 'string' ? ensureNoProxyHasLoopback(body.noProxy) : undefined;
+        let workerNotified = false;
+        const worker = getActiveWorker();
+        if (worker && typeof worker.postMessage === 'function') {
+          try {
+            worker.postMessage({
+              type: 'network_changed',
+              reason,
+              ...(proxyUrl !== undefined ? { proxyUrl } : {}),
+              ...(noProxy !== undefined ? { noProxy } : {}),
+            });
+            workerNotified = true;
+          } catch {}
+        }
+        sendJson(200, {
+          ok: true,
+          reason,
           workerNotified,
         });
         return;

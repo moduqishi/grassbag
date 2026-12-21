@@ -423,6 +423,10 @@ class RuntimeController private constructor(
     @Volatile
     private var lastObservedNetHandle: Long? = null
     @Volatile
+    private var lastObservedLinkFingerprint: String? = null
+    @Volatile
+    private var lastBackgroundedAtMs: Long = 0L
+    @Volatile
     private var lastEngineBootMs: Long = 0L
     @Volatile
     private var lastEngineEndpointsCount: Int = 0
@@ -604,8 +608,20 @@ class RuntimeController private constructor(
     }
 
     fun ensureForegroundServiceIfRunning() {
+        val prevBgMs = lastBackgroundedAtMs
+        val elapsedSinceBg = if (prevBgMs > 0L) SystemClock.elapsedRealtime() - prevBgMs else 0L
+        if (prevBgMs > 0L) {
+            lastBackgroundedAtMs = 0L
+        }
         worker.execute {
             runCatching {
+                if (isEngineAliveFast() && elapsedSinceBg >= 5_000L) {
+                    // Android OEM firewalls & mobile NATs frequently reap idle TLS keep-alive sockets
+                    // while the app is backgrounded/dozing without firing ConnectivityManager callbacks.
+                    // Refresh container DNS and bump net-gen so the very next LLM turn uses fresh sockets.
+                    refreshContainerDns(forceFresh = true)
+                    writeNetGenFile("foreground_resume")
+                }
                 if (ownsForegroundService() && !GrassBagEngineService.isServiceActive()) {
                     val ver = lastCapabilitiesDshVersion ?: readMeta().optString("dshVersion", "0.2.2-rc.5")
                     val (heading, detail) = when {
@@ -636,6 +652,7 @@ class RuntimeController private constructor(
      * active Flutter banner so pulling down the notification shade never causes banner ping-pong.
      */
     fun onActivityBackgrounded() {
+        lastBackgroundedAtMs = SystemClock.elapsedRealtime()
         val alive = isEngineAliveFast()
         val starting = engineState == "starting"
         val isBootstrapOrUpgrade = upgradeInProgress.get() || bootstrapRunning.get()
@@ -851,11 +868,38 @@ class RuntimeController private constructor(
                     val prevHandle = lastObservedNetHandle
                     val switched = prevHandle != null && prevHandle != handle
                     lastObservedNetHandle = handle
+                    val linkFingerprint = buildString {
+                        append(linkProperties.interfaceName ?: "")
+                        append('|')
+                        append(
+                            linkProperties.linkAddresses
+                                .mapNotNull { it.address?.hostAddress }
+                                .sorted()
+                                .joinToString(",")
+                        )
+                        append('|')
+                        val lp = linkProperties.httpProxy
+                        if (lp != null) {
+                            append(lp.host ?: "")
+                            append(':')
+                            append(lp.port)
+                            append(':')
+                            append(lp.exclusionList?.joinToString(",") ?: "")
+                        }
+                    }
+                    val prevFingerprint = lastObservedLinkFingerprint
+                    lastObservedLinkFingerprint = linkFingerprint
+                    val linkChanged = prevFingerprint != null && prevFingerprint != linkFingerprint
                     worker.execute {
                         // Reuse the `linkProperties` argument directly (0 extra ConnectivityManager Binder IPC!).
                         val dnsChanged = refreshContainerDnsFromLinkProperties(linkProperties)
-                        if (switched || dnsChanged) {
-                            notifyNetworkChanged(if (switched) "link_switched" else "dns_or_proxy_changed")
+                        if (switched || dnsChanged || linkChanged) {
+                            val reason = when {
+                                switched -> "link_switched"
+                                linkChanged && !dnsChanged -> "proxy_or_ip_changed"
+                                else -> "dns_or_proxy_changed"
+                            }
+                            notifyNetworkChanged(reason)
                         }
                     }
                 }
@@ -984,10 +1028,7 @@ class RuntimeController private constructor(
         return runCatching {
             val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
             val proxy = cm.defaultProxy ?: return null
-            val host = proxy.host?.trim()
-            val port = proxy.port
-            if (host.isNullOrEmpty() || port <= 0) return null
-            val formattedHost = if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
+            val proxyUrl = normalizeSystemProxyUrl(proxy.host, proxy.port) ?: return null
             val exclusions = LinkedHashSet<String>().apply {
                 add("127.0.0.1")
                 add("localhost")
@@ -997,7 +1038,7 @@ class RuntimeController private constructor(
                     if (cleaned.isNotEmpty()) add(cleaned)
                 }
             }
-            "http://$formattedHost:$port" to exclusions.joinToString(",")
+            proxyUrl to exclusions.joinToString(",")
         }.getOrNull()
     }
 
@@ -7829,6 +7870,19 @@ class RuntimeController private constructor(
             return (pinnedUrl.openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
                 setRequestProperty("Host", hostHeader)
             }
+        }
+
+        internal fun normalizeSystemProxyUrl(rawHost: String?, port: Int): String? {
+            if (port !in 1..65535) return null
+            var host = rawHost?.trim().orEmpty()
+            if (host.isEmpty()) return null
+            // Strip accidental `http://` or `https://` scheme prefixes and trailing slashes so
+            // local HTTP CONNECT proxies never produce malformed `http://https://...` or TLS-to-HTTP-proxy URLs.
+            host = host.replace(Regex("^(?i)https?://"), "").trimEnd('/')
+            if (host.isEmpty()) return null
+            if (host.any { it.isWhitespace() || it.code < 0x20 || it == '/' || it == '@' }) return null
+            val formattedHost = if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
+            return "http://$formattedHost:$port"
         }
 
         internal fun openLocalLoopbackBearerConnection(

@@ -15,57 +15,31 @@
 import dns from 'node:dns';
 import fs from 'node:fs';
 import * as nodeModule from 'node:module';
-import net from 'node:net';
 import os from 'node:os';
 import { basename as pathBasename, dirname as pathDirname, join as pathJoin, resolve as pathResolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isMainThread } from 'node:worker_threads';
+import {
+  getLastAppliedProxyUrl,
+  installDualStackAndKeepAliveHardening,
+  installResilientFetch,
+  normalizeProxyUrl,
+  resetTransportPools,
+  sanitizeProcessProxyEnv,
+} from './ios/transport-resilience.mjs';
 
 const { syncBuiltinESMExports } = nodeModule;
 
-// 0. Android mobile dual-stack & TCP keep-alive hardening:
-// - Prefer IPv4 first so glibc `getaddrinfo()` never stalls on blackholed mobile/Wi-Fi AAAA routes.
-// - Enable Happy Eyeballs (`autoSelectFamily`) with a brisk 500ms fallback timeout.
-// - Enable 15s TCP keep-alive probes on outbound non-loopback sockets so mobile carrier NATs
-//   and Android OEM background firewalls (OriginOS / HyperOS / ColorOS) never silently reap
-//   long-lived DeepSeek reasoning/SSE connections while operating other apps!
-try {
-  dns.setDefaultResultOrder?.('ipv4first');
-} catch {}
-try {
-  net.setDefaultAutoSelectFamily?.(true);
-  net.setDefaultAutoSelectFamilyAttemptTimeout?.(500);
-} catch {}
-
 const isLocalAndroid = process.env.GBRIDGE_LOCAL_ANDROID === '1';
 
-if (isLocalAndroid && typeof net.Socket?.prototype?.connect === 'function') {
-  const origSocketConnect = net.Socket.prototype.connect;
-  net.Socket.prototype.connect = function grassbagKeepAliveConnect(...args) {
-    const first = args[0];
-    const isUnix =
-      typeof first === 'string' ||
-      (first && typeof first === 'object' && typeof first.path === 'string' && first.path.length > 0) ||
-      (Array.isArray(first) && first[0] && typeof first[0].path === 'string');
-    if (!isUnix) {
-      const host =
-        typeof first === 'object' && first !== null
-          ? (Array.isArray(first) ? first[0]?.host : first.host)
-          : (typeof args[1] === 'string' ? args[1] : undefined);
-      const isLoopback =
-        host === '127.0.0.1' || host === '::1' || host === 'localhost' || host === '::ffff:127.0.0.1';
-      if (!isLoopback) {
-        this.once('connect', () => {
-          try {
-            this.setKeepAlive(true, 15_000);
-            this.setNoDelay(true);
-          } catch {}
-        });
-      }
-    }
-    return Reflect.apply(origSocketConnect, this, args);
-  };
-}
+// 0. Android mobile dual-stack, proxy normalization, TLS pre-handshake tagging & TCP keep-alive hardening:
+// - Sanitize any malformed / loopback-HTTPS proxy env vars and guarantee loopback NO_PROXY entries.
+// - Prefer IPv4 first with tuned Happy Eyeballs timeout (1000ms) so mobile/campus networks do not
+//   prematurely race broken IPv6 routes that RST TLS handshakes.
+// - Enable 15s TCP keep-alive probes on outbound non-loopback sockets and tag pre-secureConnect
+//   TLS errors so pre-handshake ECONNRESET can be retried safely even on POST LLM turns.
+sanitizeProcessProxyEnv();
+installDualStackAndKeepAliveHardening({ enableSocketKeepAlive: isLocalAndroid });
 
 // Schedule V8 compile-cache flushes for long-running DSH daemons that never exit cleanly
 // (force-stop / kill bypasses Node's default exit-only compile-cache flush).
@@ -106,271 +80,6 @@ if (isMainThread && process.env.NODE_COMPILE_CACHE) {
 let lastResolvKey = '';
 let lastNetGenKey = '';
 const NET_GEN_FILE = process.env.GBRIDGE_NET_GEN_FILE || '/run/grassbag/net-gen';
-// Node 24 (Undici v7) stores its live Agent on `undici.globalDispatcher.2` while keeping a v6
-// `Dispatcher1Wrapper` on `undici.globalDispatcher.1`; Node 20/22 (Undici v6) uses `.1` directly.
-const UNDICI_DISPATCHER_V7_SYM = Symbol.for('undici.globalDispatcher.2');
-const UNDICI_DISPATCHER_V6_SYM = Symbol.for('undici.globalDispatcher.1');
-let lastDispatcherResetAtMs = 0;
-let lastAppliedProxyUrl = String(
-  process.env.HTTPS_PROXY ||
-    process.env.HTTP_PROXY ||
-    process.env.https_proxy ||
-    process.env.http_proxy ||
-    '',
-).trim();
-
-const UNDICI_POOL_CONTAINER_SYM_NAMES = new Set([
-  'Symbol(clients)',
-  'Symbol(no proxy agent)',
-  'Symbol(http proxy agent)',
-  'Symbol(https proxy agent)',
-  'Symbol(proxy agent)',
-  'Symbol(proxy client)',
-]);
-
-function hasUndiciPoolInternals(dispatcher) {
-  if (!dispatcher || typeof dispatcher !== 'object') return false;
-  try {
-    for (const sym of Reflect.ownKeys(dispatcher)) {
-      if (typeof sym === 'symbol' && UNDICI_POOL_CONTAINER_SYM_NAMES.has(String(sym))) {
-        return true;
-      }
-    }
-  } catch {}
-  return false;
-}
-
-function findOwnSymbolValue(obj, symbolDesc) {
-  if (!obj || typeof obj !== 'object') return undefined;
-  try {
-    for (const sym of Reflect.ownKeys(obj)) {
-      if (typeof sym === 'symbol' && String(sym) === symbolDesc) {
-        return obj[sym];
-      }
-    }
-  } catch {}
-  return undefined;
-}
-
-/**
- * Gracefully drains per-origin keep-alive `Pool` / `Client` entries inside an Undici
- * `Agent`, `EnvHttpProxyAgent`, or `ProxyAgent` WITHOUT calling `agent.close()` / `agent.destroy()`.
- *
- * CRITICAL: Calling `.close()` on a real Undici `Agent` marks the `Agent` itself as
- * `closed = true` / `destroyed = true`, causing any cached SDK dispatcher reference or
- * unsynchronized `Dispatcher1Wrapper` to fail permanently with `UND_ERR_DESTROYED`!
- * Evicting and closing only the inner `Symbol(clients)` / `Symbol(proxy client)` entries
- * recycles 100% of poisoned sockets while keeping the previous `Agent` alive (`destroyed === false`).
- */
-function drainUndiciDispatcherPools(dispatcher, visited = new Set()) {
-  if (!dispatcher || typeof dispatcher !== 'object' || visited.has(dispatcher)) {
-    return 0;
-  }
-  visited.add(dispatcher);
-  let drained = 0;
-  try {
-    for (const sym of Reflect.ownKeys(dispatcher)) {
-      if (typeof sym !== 'symbol') continue;
-      const desc = String(sym);
-      if (desc === 'Symbol(clients)') {
-        const clientsMap = dispatcher[sym];
-        if (clientsMap instanceof Map && clientsMap.size > 0) {
-          const entries = [...clientsMap.entries()];
-          for (const [origin, pool] of entries) {
-            clientsMap.delete(origin);
-            drained++;
-            try {
-              if (pool && typeof pool.close === 'function') {
-                Promise.resolve(pool.close()).catch(() => {});
-              }
-            } catch {}
-          }
-        }
-      } else if (desc === 'Symbol(proxy client)') {
-        const proxyClient = dispatcher[sym];
-        if (proxyClient && typeof proxyClient.close === 'function') {
-          drained++;
-          try {
-            Promise.resolve(proxyClient.close()).catch(() => {});
-          } catch {}
-        }
-      } else if (
-        desc === 'Symbol(no proxy agent)' ||
-        desc === 'Symbol(http proxy agent)' ||
-        desc === 'Symbol(https proxy agent)' ||
-        desc === 'Symbol(proxy agent)'
-      ) {
-        drained += drainUndiciDispatcherPools(dispatcher[sym], visited);
-      }
-    }
-  } catch {}
-  return drained;
-}
-
-function instantiateFreshDispatcher(cur) {
-  if (!cur || typeof cur !== 'object') return null;
-  const Ctor = cur.constructor;
-  if (typeof Ctor !== 'function' || Ctor === Object) return null;
-  const origOpts = findOwnSymbolValue(cur, 'Symbol(options)');
-  const baseOpts =
-    origOpts && typeof origOpts === 'object' && !Array.isArray(origOpts)
-      ? origOpts
-      : {};
-  const baseConnect =
-    baseOpts.connect && typeof baseOpts.connect === 'object'
-      ? baseOpts.connect
-      : {};
-  const mergedOpts = {
-    ...baseOpts,
-    keepAliveTimeout: 15_000,
-    keepAliveMaxTimeout: 30_000,
-    connect: { timeout: 15_000, ...baseConnect },
-  };
-  let next = null;
-  try {
-    next = new Ctor(mergedOpts);
-  } catch {
-    try {
-      next = new Ctor();
-    } catch {}
-  }
-  return next && next !== cur ? next : null;
-}
-
-function retirePreviousDispatcher(prev, visited = new Set()) {
-  if (!prev || typeof prev !== 'object') return;
-  if (hasUndiciPoolInternals(prev)) {
-    // Real Undici Agent / EnvHttpProxyAgent: drain only inner per-origin Pools so any SDK
-    // holding a cached reference to `prev` NEVER hits `UND_ERR_DESTROYED`!
-    drainUndiciDispatcherPools(prev, visited);
-  } else {
-    // Non-Undici custom/mock dispatcher without `Symbol(clients)` internals: close gracefully.
-    try {
-      if (typeof prev.close === 'function') {
-        Promise.resolve(prev.close()).catch(() => {});
-      }
-    } catch {}
-  }
-}
-
-function healDestroyedGlobalDispatcherSync() {
-  try {
-    const s2 = globalThis[UNDICI_DISPATCHER_V7_SYM];
-    const s1 = globalThis[UNDICI_DISPATCHER_V6_SYM];
-    const s2Dead = Boolean(s2 && (s2.destroyed === true || s2.closed === true));
-    const s1IsWrapper = s1?.constructor?.name === 'Dispatcher1Wrapper';
-    const s1Dead = Boolean(s1 && !s1IsWrapper && (s1.destroyed === true || s1.closed === true));
-    let healed = false;
-    if (s2Dead) {
-      const next = instantiateFreshDispatcher(s2);
-      if (next) {
-        globalThis[UNDICI_DISPATCHER_V7_SYM] = next;
-        if (s1IsWrapper && typeof s1.constructor === 'function') {
-          try {
-            globalThis[UNDICI_DISPATCHER_V6_SYM] = new s1.constructor(next);
-          } catch {}
-        } else if (s1 === s2) {
-          globalThis[UNDICI_DISPATCHER_V6_SYM] = next;
-        }
-        drainUndiciDispatcherPools(s2);
-        healed = true;
-      }
-    }
-    if (s1Dead) {
-      const nextS1 = instantiateFreshDispatcher(s1);
-      if (nextS1) {
-        globalThis[UNDICI_DISPATCHER_V6_SYM] = nextS1;
-        drainUndiciDispatcherPools(s1);
-        healed = true;
-      }
-    }
-    return healed;
-  } catch {}
-  return false;
-}
-
-function resetUndiciGlobalDispatcher(proxyInfo = null) {
-  const now = Date.now();
-  if (!proxyInfo && now - lastDispatcherResetAtMs < 400) return false;
-  lastDispatcherResetAtMs = now;
-  try {
-    let proxyChanged = false;
-    if (proxyInfo && typeof proxyInfo === 'object' && typeof proxyInfo.proxyUrl === 'string') {
-      const proxyUrl = proxyInfo.proxyUrl.trim();
-      const noProxy = typeof proxyInfo.noProxy === 'string' ? proxyInfo.noProxy.trim() : '';
-      proxyChanged = proxyUrl !== lastAppliedProxyUrl;
-      lastAppliedProxyUrl = proxyUrl;
-      if (proxyUrl) {
-        process.env.HTTP_PROXY = proxyUrl;
-        process.env.HTTPS_PROXY = proxyUrl;
-        process.env.http_proxy = proxyUrl;
-        process.env.https_proxy = proxyUrl;
-        process.env.NO_PROXY = noProxy || '127.0.0.1,localhost,::1';
-        process.env.no_proxy = process.env.NO_PROXY;
-        process.env.NODE_USE_ENV_PROXY = '1';
-      } else {
-        delete process.env.HTTP_PROXY;
-        delete process.env.HTTPS_PROXY;
-        delete process.env.http_proxy;
-        delete process.env.https_proxy;
-        delete process.env.NO_PROXY;
-        delete process.env.no_proxy;
-        if (globalThis[UNDICI_DISPATCHER_V7_SYM]?.constructor?.name !== 'EnvHttpProxyAgent') {
-          delete process.env.NODE_USE_ENV_PROXY;
-        }
-      }
-    }
-
-    const visited = new Set();
-    let recycled = false;
-    let drained = 0;
-    const s2 = globalThis[UNDICI_DISPATCHER_V7_SYM];
-    const s1 = globalThis[UNDICI_DISPATCHER_V6_SYM];
-    const s1IsWrapper = s1?.constructor?.name === 'Dispatcher1Wrapper';
-
-    if (s2 && typeof s2 === 'object') {
-      const next = instantiateFreshDispatcher(s2);
-      if (next) {
-        globalThis[UNDICI_DISPATCHER_V7_SYM] = next;
-        if (s1IsWrapper && typeof s1.constructor === 'function') {
-          try {
-            globalThis[UNDICI_DISPATCHER_V6_SYM] = new s1.constructor(next);
-          } catch {}
-        } else if (s1 === s2) {
-          globalThis[UNDICI_DISPATCHER_V6_SYM] = next;
-        }
-        retirePreviousDispatcher(s2, visited);
-        recycled = true;
-      } else {
-        drained += drainUndiciDispatcherPools(s2, visited);
-      }
-      // If DSH installed a separate non-wrapper v6 policy Agent on `.1`, preserve its custom
-      // policy (unless already destroyed) and drain only its stale per-origin pools.
-      if (s1 && typeof s1 === 'object' && !s1IsWrapper && s1 !== s2) {
-        if (s1.destroyed === true || s1.closed === true) {
-          const nextS1 = instantiateFreshDispatcher(s1);
-          if (nextS1) {
-            globalThis[UNDICI_DISPATCHER_V6_SYM] = nextS1;
-            recycled = true;
-          }
-        }
-        drained += drainUndiciDispatcherPools(s1, visited);
-      }
-    } else if (s1 && typeof s1 === 'object') {
-      const nextS1 = instantiateFreshDispatcher(s1);
-      if (nextS1) {
-        globalThis[UNDICI_DISPATCHER_V6_SYM] = nextS1;
-        retirePreviousDispatcher(s1, visited);
-        recycled = true;
-      } else {
-        drained += drainUndiciDispatcherPools(s1, visited);
-      }
-    }
-
-    return recycled || drained > 0 || proxyChanged;
-  } catch {}
-  return false;
-}
 
 function parseNetGenContent(raw) {
   const text = String(raw || '').trim();
@@ -391,7 +100,7 @@ function parseNetGenContent(raw) {
 function shouldApplyNetGenReset(hadPrev, force, info) {
   if (hadPrev || force) return true;
   if (info && typeof info.proxyUrl === 'string') {
-    return info.proxyUrl.trim() !== lastAppliedProxyUrl;
+    return normalizeProxyUrl(info.proxyUrl) !== getLastAppliedProxyUrl();
   }
   return false;
 }
@@ -408,7 +117,7 @@ function syncNetGenSync(force = false) {
     const info = parseNetGenContent(raw);
     if (shouldApplyNetGenReset(hadPrev, force, info)) {
       syncDnsFromResolvConf(true);
-      return resetUndiciGlobalDispatcher(info);
+      return resetTransportPools(info, { force: true });
     }
   } catch {}
   return false;
@@ -429,7 +138,7 @@ function syncNetGenAsync(force = false) {
       const info = parseNetGenContent(res.raw);
       if (shouldApplyNetGenReset(hadPrev, force, info)) {
         syncDnsFromResolvConfAsync(true);
-        resetUndiciGlobalDispatcher(info);
+        resetTransportPools(info, { force: true });
       }
     })
     .catch(() => {});
@@ -517,233 +226,16 @@ if (isMainThread) {
 }
 
 // 1b. Resilient `globalThis.fetch` wrapper on Android local runtime:
-// When GrassBag moves to the background (e.g. controlling another app via Accessibility or
-// user switching apps on OriginOS/HyperOS/ColorOS), OEM firewalls and NATs often drop or
-// half-close pooled undici keep-alive TLS sockets, causing `fetch()` to reject BEFORE headers
-// arrive (`UND_ERR_SOCKET` / `ECONNRESET` / `other side closed` -> `[TRANSPORT] DeepSeek Messages transport failed`).
-// Retrying pre-response socket failures on a FRESH connection (`connection: close`) with DNS
-// refresh transparently recovers without duplicating responses or corrupting streams.
-if (isLocalAndroid && typeof globalThis.fetch === 'function' && process.env.GBRIDGE_FETCH_RESILIENCE !== '0') {
-  const origFetch = globalThis.fetch.bind(globalThis);
-  const RETRYABLE_CODES = new Set([
-    'UND_ERR_SOCKET',
-    'UND_ERR_CONNECT_TIMEOUT',
-    'UND_ERR_HEADERS_TIMEOUT',
-    'UND_ERR_CLOSED',
-    'UND_ERR_DESTROYED',
-    'ECONNRESET',
-    'EPIPE',
-    'ETIMEDOUT',
-    'EAI_AGAIN',
-    'ENOTFOUND',
-    'EHOSTUNREACH',
-    'ENETUNREACH',
-    'ECONNABORTED',
-    'ECONNREFUSED',
-    'ERR_SOCKET_CLOSED',
-    'ERR_SSL_DECRYPTION_FAILED_OR_BAD_RECORD_MAC',
-    'ERR_SSL_UNEXPECTED_EOF_WHILE_READING',
-  ]);
-
-  const extractUrlString = (input) => {
-    if (typeof input === 'string') return input;
-    if (input instanceof URL) return input.href;
-    if (input && typeof input === 'object' && typeof input.url === 'string') return input.url;
-    return '';
-  };
-
-  const isLoopbackUrl = (urlStr) => {
-    try {
-      const u = new URL(urlStr);
-      const h = u.hostname.toLowerCase();
-      return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
-    } catch {
-      return false;
-    }
-  };
-
-  const isBodyReplayable = (input, init) => {
-    const body = init?.body;
-    if (body !== undefined && body !== null) {
-      if (
-        typeof body === 'string' ||
-        body instanceof ArrayBuffer ||
-        ArrayBuffer.isView(body) ||
-        body instanceof URLSearchParams ||
-        (typeof Blob !== 'undefined' && body instanceof Blob)
-      ) {
-        return true;
-      }
-      return false;
-    }
-    // If caller passed a Request object with a body stream, avoid replaying consumed Request.
-    if (input && typeof input === 'object' && !(input instanceof URL) && input.body !== undefined && input.body !== null) {
-      return false;
-    }
-    return true;
-  };
-
-  const PERMANENT_TLS_CODES = new Set([
-    'CERT_HAS_EXPIRED',
-    'CERT_NOT_YET_VALID',
-    'DEPTH_ZERO_SELF_SIGNED_CERT',
-    'SELF_SIGNED_CERT_IN_CHAIN',
-    'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
-    'ERR_TLS_CERT_ALTNAME_INVALID',
-    'ERR_SSL_WRONG_VERSION_NUMBER',
-    'HOSTNAME_MISMATCH',
-  ]);
-
-  const isRetryableTransportError = (err) => {
-    if (!err || typeof err !== 'object') return false;
-    if (err.name === 'AbortError' || err.name === 'TimeoutError') return false;
-    let sawGenericFetchFailed = false;
-    let cur = err;
-    for (let depth = 0; cur && depth < 5; depth++) {
-      const code = typeof cur.code === 'string' ? cur.code : '';
-      if (code && PERMANENT_TLS_CODES.has(code)) return false;
-      if (code && RETRYABLE_CODES.has(code)) return true;
-      const msg = typeof cur.message === 'string' ? cur.message.toLowerCase() : '';
-      if (
-        msg.includes('certificate') ||
-        msg.includes('self signed') ||
-        msg.includes('altname') ||
-        msg.includes('wrong version number')
-      ) {
-        return false;
-      }
-      if (
-        msg.includes('other side closed') ||
-        msg.includes('socket hang up') ||
-        msg.includes('econnreset') ||
-        msg.includes('etimedout') ||
-        msg.includes('eai_again') ||
-        msg.includes('enotfound') ||
-        msg.includes('ehostunreach') ||
-        msg.includes('enetunreach') ||
-        msg.includes('connect timeout') ||
-        msg.includes('unexpected eof') ||
-        msg.includes('tls connection was disconnected') ||
-        msg.includes('before secure tls connection was established')
-      ) {
-        return true;
-      }
-      if (msg === 'fetch failed') {
-        sawGenericFetchFailed = true;
-      }
-      cur = cur.cause;
-    }
-    return sawGenericFetchFailed;
-  };
-
-  const sleepWithSignal = (ms, signal) => new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }));
-      return;
-    }
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }));
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener?.('abort', onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener?.('abort', onAbort, { once: true });
+// Transparently recovers from pre-connect / pre-TLS-handshake disconnects (including
+// `Client network socket disconnected before secure TLS connection was established (ECONNRESET)`
+// on POST LLM turns where zero HTTP bytes ever reached the server) while recycling stale Undici
+// and `http(s).globalAgent` keep-alive sockets and preserving strict non-idempotent POST safety.
+if (isLocalAndroid) {
+  installResilientFetch({
+    platform: 'android',
+    beforeRequestSync: () => syncNetGenSync(false),
+    onTransportFaultSync: () => syncDnsFromResolvConf(true),
   });
-
-  const SAFE_RETRY_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
-
-  // Strictly pre-connect transport codes where zero request bytes could have reached the server.
-  // Post-connect errors (`ECONNRESET`, `UND_ERR_SOCKET`, `UND_ERR_HEADERS_TIMEOUT`, etc.) are
-  // intentionally EXCLUDED here so non-idempotent POST requests never risk duplicate execution.
-  const PRE_CONNECT_ONLY_CODES = new Set([
-    'EAI_AGAIN',
-    'ENETUNREACH',
-    'EHOSTUNREACH',
-    'UND_ERR_CONNECT_TIMEOUT',
-  ]);
-
-  const isPreConnectOnlyError = (err) => {
-    if (!err || typeof err !== 'object') return false;
-    if (err.name === 'AbortError' || err.name === 'TimeoutError') return false;
-    let sawPreConnectCode = false;
-    let cur = err;
-    for (let depth = 0; cur && depth < 5; depth++) {
-      const code = typeof cur.code === 'string' ? cur.code : '';
-      if (code && PERMANENT_TLS_CODES.has(code)) return false;
-      if (code && PRE_CONNECT_ONLY_CODES.has(code)) {
-        sawPreConnectCode = true;
-      }
-      cur = cur.cause;
-    }
-    return sawPreConnectCode;
-  };
-
-  const extractMethod = (input, init) => {
-    const raw = init?.method ?? (input && typeof input === 'object' && !(input instanceof URL) ? input.method : undefined) ?? 'GET';
-    return String(raw).trim().toUpperCase() || 'GET';
-  };
-
-  const withFreshConnectionHeader = (input, init) => {
-    // Follow the Fetch spec: when `init.headers` is omitted for `fetch(Request)`, preserve all
-    // headers carried on the original Request object instead of replacing them with an empty set.
-    const sourceHeaders = init?.headers !== undefined
-      ? init.headers
-      : (input && typeof input === 'object' && !(input instanceof URL) ? input.headers : undefined);
-    const headers = new Headers(sourceHeaders || undefined);
-    // Force a clean non-pooled TCP/TLS handshake on retry so a poisoned undici pool slot is bypassed!
-    headers.set('connection', 'close');
-    return { ...(init || {}), headers };
-  };
-
-  globalThis.fetch = async function grassbagResilientFetch(input, init) {
-    const urlStr = extractUrlString(input);
-    const method = extractMethod(input, init);
-    const signal = init?.signal ?? (input && typeof input === 'object' ? input.signal : undefined);
-    // Automatic transport retries:
-    // 1. Read-only RFC-safe methods (GET/HEAD/OPTIONS) retry up to 3 times on any pre-response transport fault.
-    // 2. Non-idempotent methods with replayable bodies (e.g. POST LLM turns during Wi-Fi <-> 5G handoff)
-    //    retry up to 2 times STRICTLY on pre-connect errors (`EAI_AGAIN`, `ENETUNREACH`, `EHOSTUNREACH`,
-    //    `UND_ERR_CONNECT_TIMEOUT`) where no TCP connection was established and zero bytes reached the server.
-    const isSafeMethod = SAFE_RETRY_METHODS.has(method);
-    const eligibleTarget = Boolean(urlStr) && !isLoopbackUrl(urlStr) && isBodyReplayable(input, init);
-    const delaysMs = isSafeMethod ? [350, 900, 1800] : [350, 900];
-    // Before initiating an outbound non-loopback request (including POST LLM turns), check whether
-    // Android signalled a Wi-Fi/5G/VPN/proxy transition so we never pick a poisoned pooled socket!
-    if (urlStr && !isLoopbackUrl(urlStr)) {
-      healDestroyedGlobalDispatcherSync();
-      syncNetGenSync(false);
-    }
-    let attempt = 0;
-    while (true) {
-      try {
-        const effectiveInit = attempt === 0 ? init : withFreshConnectionHeader(input, init);
-        return await origFetch(input, effectiveInit);
-      } catch (err) {
-        const retryableTransport = isRetryableTransportError(err);
-        if (retryableTransport) {
-          // Refresh DNS AND recycle the stale undici pool immediately after a transport fault
-          // so either the immediate retry or the caller's next turn uses fresh sockets!
-          syncDnsFromResolvConf(true);
-          resetUndiciGlobalDispatcher();
-        }
-        const canRetryThisError =
-          eligibleTarget &&
-          (isSafeMethod ? retryableTransport : isPreConnectOnlyError(err));
-        if (
-          !canRetryThisError ||
-          attempt >= delaysMs.length ||
-          signal?.aborted
-        ) {
-          throw err;
-        }
-        const baseDelay = delaysMs[attempt++];
-        const jittered = Math.round(baseDelay * (0.85 + Math.random() * 0.3));
-        await sleepWithSignal(jittered, signal);
-      }
-    }
-  };
 }
 
 // 2. Patch fs.promises.rename, fs.rename & fs.renameSync to fall back cleanly & atomically on EXDEV across bind mounts.

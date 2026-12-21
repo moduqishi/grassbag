@@ -729,4 +729,35 @@ class RuntimeControllerHttpHardeningTest {
             runCatching { tcpServer.close() }
         }
     }
+
+    @Test
+    fun `normalizeSystemProxyUrl strips accidental schemes brackets IPv6 and rejects invalid hosts or ports`() {
+        assertEquals(
+            "http://127.0.0.1:7890",
+            RuntimeController.normalizeSystemProxyUrl("127.0.0.1", 7890),
+        )
+        assertEquals(
+            "http://127.0.0.1:7890",
+            RuntimeController.normalizeSystemProxyUrl("https://127.0.0.1/", 7890),
+        )
+        assertEquals(
+            "http://127.0.0.1:7890",
+            RuntimeController.normalizeSystemProxyUrl("HTTP://127.0.0.1", 7890),
+        )
+        assertEquals(
+            "http://[::1]:7890",
+            RuntimeController.normalizeSystemProxyUrl("::1", 7890),
+        )
+        assertEquals(
+            "http://[::1]:7890",
+            RuntimeController.normalizeSystemProxyUrl("[::1]", 7890),
+        )
+        assertEquals(null, RuntimeController.normalizeSystemProxyUrl("127.0.0.1", 0))
+        assertEquals(null, RuntimeController.normalizeSystemProxyUrl("127.0.0.1", -1))
+        assertEquals(null, RuntimeController.normalizeSystemProxyUrl("127.0.0.1", 65536))
+        assertEquals(null, RuntimeController.normalizeSystemProxyUrl("", 7890))
+        assertEquals(null, RuntimeController.normalizeSystemProxyUrl("127.0.0.1/evil", 7890))
+        assertEquals(null, RuntimeController.normalizeSystemProxyUrl("user@127.0.0.1", 7890))
+        assertEquals(null, RuntimeController.normalizeSystemProxyUrl("127.0.0.1 8080", 7890))
+    }
 }

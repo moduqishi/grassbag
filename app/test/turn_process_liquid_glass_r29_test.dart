@@ -332,58 +332,20 @@ void main() {
             expect(fileRim!.frosted, isFrosted);
           }
 
-          // 3. Expanded thinking card
+          // 3. Expanded thinking flow: frameless editorial prose with zero boxed Container/Fresnel rim
           final thinkCard = find.byKey(const ValueKey('thinking-expanded-card'));
           expect(thinkCard, findsOneWidget);
-          final thinkContainer = tester.widget<Container>(
-            find.descendant(of: thinkCard, matching: find.byType(Container)).first,
+          expect(
+            find.descendant(of: thinkCard, matching: find.byType(Container)),
+            findsNothing,
           );
-          final thinkDeco = thinkContainer.decoration! as ShapeDecoration;
-          final thinkShape = thinkDeco.shape as RoundedSuperellipseBorder;
-          final thinkRim = _findNearestFresnelPainter(
-            tester,
-            find.descendant(of: thinkCard, matching: find.byType(Container)).first,
-          );
-          if (isSolid) {
-            expect(thinkDeco.gradient, isNull);
-            expect(thinkDeco.color, t.cardSolid);
-            expect(thinkShape.side.color, t.sep);
-            expect(thinkRim, isNull);
-          } else {
-            expect(thinkDeco.gradient, isA<LinearGradient>());
-            final grad = thinkDeco.gradient! as LinearGradient;
-            expect(grad.begin, Alignment.topCenter);
-            expect(grad.end, Alignment.bottomCenter);
-            for (final c in grad.colors) {
-              expect(c.r, closeTo(1.0, 0.01));
-              expect(c.g, closeTo(1.0, 0.01));
-              expect(c.b, closeTo(1.0, 0.01));
-            }
-            expect(thinkShape.side, BorderSide.none);
-            expect(thinkRim, isNotNull);
-            expect(thinkRim!.frosted, isFrosted);
-          }
+          expect(_findNearestFresnelPainter(tester, thinkCard), isNull);
 
-          // 4. Thinking mini action capsule ('全屏') & bottom collapse ('收起思考')
+          // 4. Thinking frameless inline actions ('全屏' & '收起思考'): zero pill box/border
           for (final label in ['全屏', '收起思考']) {
             final btnText = find.text(label);
             expect(btnText, findsOneWidget, reason: 'Expected $label button');
-            final btnContainer = _findNearestShapeContainer(tester, btnText)!;
-            final btnDeco = btnContainer.decoration! as ShapeDecoration;
-            final btnShape = btnDeco.shape as RoundedSuperellipseBorder;
-            final btnRim = _findNearestFresnelPainter(tester, btnText);
-            if (isSolid) {
-              expect(btnDeco.color, t.fill1);
-              expect(btnShape.side.color, t.sep);
-            } else {
-              expect(btnDeco.color!.r, closeTo(1.0, 0.01));
-              expect(btnDeco.color!.g, closeTo(1.0, 0.01));
-              expect(btnDeco.color!.b, closeTo(1.0, 0.01));
-              expect(btnShape.side, BorderSide.none);
-              expect(btnRim, isNotNull);
-              expect(btnRim!.isPill, isTrue);
-              expect(btnRim.frosted, isFrosted);
-            }
+            expect(_findNearestShapeContainer(tester, btnText), isNull);
           }
 
           // 5. _InlineSubagentLivePeekRow
@@ -476,8 +438,8 @@ void main() {
         expect(_findNearestFresnelPainter(tester, thumbImg), isNull);
         expect(_findNearestForegroundDecoratedBox(tester, thumbImg), isNotNull);
 
-        // File chip & subagent peek & collapse restore high-contrast border.
-        for (final label in ['glass-spec.md', '全屏', '收起思考', '查看子代理']) {
+        // File chip & subagent peek restore high-contrast border.
+        for (final label in ['glass-spec.md', '查看子代理']) {
           final f = find.text(label);
           final c = _findNearestShapeContainer(tester, f)!;
           final deco = c.decoration! as ShapeDecoration;
@@ -486,14 +448,11 @@ void main() {
           expect(shape.side.width, greaterThanOrEqualTo(0.75));
         }
 
-        // Thinking expanded card uses solid cardSolid + crisp border.
+        // Expanded thinking flow stays frameless with accessible text & inline controls.
         final thinkCard = find.byKey(const ValueKey('thinking-expanded-card'));
-        final thinkContainer = tester.widget<Container>(
-          find.descendant(of: thinkCard, matching: find.byType(Container)).first,
-        );
-        final thinkDeco = thinkContainer.decoration! as ShapeDecoration;
-        expect(thinkDeco.gradient, isNull);
-        expect((thinkDeco.shape as RoundedSuperellipseBorder).side.width, closeTo(0.9, 0.01));
+        expect(thinkCard, findsOneWidget);
+        expect(find.text('全屏'), findsOneWidget);
+        expect(find.text('收起思考'), findsOneWidget);
 
         // Code language badge removes dot shadow and raises hairline width.
         final pillFinder = find.byKey(const ValueKey('code-lang-pill-dart'));

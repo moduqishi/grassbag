@@ -45,7 +45,9 @@ import javax.net.ssl.SSLParameters
 import javax.net.ssl.SSLSession
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Collections
@@ -6284,15 +6286,11 @@ class RuntimeController private constructor(
                 if (entryCount > MAX_BACKUP_ENTRIES) {
                     throw IllegalStateException("备份归档条目数超过安全上限（$MAX_BACKUP_ENTRIES）")
                 }
-                val name = entry.name.replace('\\', '/')
-                if (name.isEmpty() ||
-                    name.indexOf('\u0000') >= 0 ||
-                    name.startsWith("/") ||
-                    name.split('/').any { it == ".." }
-                ) {
-                    throw SecurityException("备份包含非法路径条目：$name")
-                }
+                val name = validateBackupArchiveEntryName(entry.name, isDirectory = entry.isDirectory)
                 if (!entry.isDirectory) {
+                    if (name != "backup-manifest.json" && entries.containsKey(name)) {
+                        throw SecurityException("备份包含重复路径条目：$name")
+                    }
                     val out = ByteArrayOutputStream()
                     val buf = ByteArray(8192)
                     var entryDecoded = 0L
@@ -6393,6 +6391,11 @@ class RuntimeController private constructor(
                     done(mapOf("ok" to false, "error" to "备份归档中没有任何可恢复的文件"))
                     return@execute
                 }
+                val restorePlan = validateBackupRestorePlan(
+                    entries = entries,
+                    homeDir = homeDir,
+                    aptFile = aptFile,
+                )
                 val wasRunning = isEngineAlive() && engineState == "running"
                 if (wasRunning) {
                     stopEngineSync(keepForegroundService = true, emitStoppedEvent = false)
@@ -6400,73 +6403,34 @@ class RuntimeController private constructor(
                 val ts = System.currentTimeMillis()
                 val dshDir = File(homeDir, ".dsh")
                 val dshPreRestore = File(homeDir, ".dsh.pre-restore-$ts")
-                val hasHomeEntries = entries.keys.any { it.startsWith("home/.dsh/") }
-                var restoredCount = 0
-                var movedPreRestore = false
-                try {
-                    if (hasHomeEntries && dshDir.exists()) {
-                        TarGzExtractor.deleteTreeNoFollow(dshPreRestore)
-                        movedPreRestore = dshDir.renameTo(dshPreRestore)
-                        if (!movedPreRestore) {
-                            // Fallback if cross-filesystem rename failed: remove via symlink-safe deleteTreeNoFollow.
-                            TarGzExtractor.deleteTreeNoFollow(dshDir)
-                        }
-                    }
-                    val canonicalHome = homeDir.canonicalFile
-                    for ((rel, bytes) in entries) {
-                        if (rel == "runtime-state.json") {
-                            runCatching {
-                                val backedUpMeta = JSONObject(String(bytes, Charsets.UTF_8))
-                                updateMeta { cur ->
-                                    if (backedUpMeta.has("sdcardMounted")) cur.put("sdcardMounted", backedUpMeta.optBoolean("sdcardMounted"))
-                                    if (backedUpMeta.has("useSystemProxy")) cur.put("useSystemProxy", backedUpMeta.optBoolean("useSystemProxy"))
-                                    val mirror = backedUpMeta.optString("customRuntimeMirrorUrl", "")
-                                    if (mirror.isNotEmpty()) {
-                                        val safeMirror = validateRestoredRuntimeMirrorUrl(mirror)
-                                        if (safeMirror != null) {
-                                            cur.put("customRuntimeMirrorUrl", safeMirror)
-                                        } else {
-                                            Log.w(TAG, "restoreEncryptedBackup: ignored unsafe customRuntimeMirrorUrl from backup")
-                                        }
-                                    }
-                                    val execMode = backedUpMeta.optString("executorMode", "")
-                                    if (execMode == "tawcroot" || execMode == "proot") {
-                                        cur.put("executorMode", execMode)
-                                        cur.put("executorModePinned", backedUpMeta.optBoolean("executorModePinned", false))
-                                    }
-                                }
-                            }
-                            restoredCount++
-                            continue
-                        }
-                        val dest: File = when {
-                            rel == "apt-manifest.json" -> aptFile
-                            rel.startsWith("home/.dsh/") -> {
-                                val sub = rel.removePrefix("home/")
-                                val candidate = File(homeDir, sub).canonicalFile
-                                if (!candidate.path.startsWith(canonicalHome.path + File.separator)) {
-                                    throw SecurityException("越界路径已被拦截：$rel")
-                                }
-                                candidate
-                            }
-                            else -> continue
-                        }
-                        dest.parentFile?.mkdirs()
-                        FileOutputStream(dest).use { it.write(bytes) }
-                        restoredCount++
-                    }
-                    if (movedPreRestore && dshPreRestore.exists()) {
-                        runCatching { TarGzExtractor.deleteTreeNoFollow(dshPreRestore) }
-                    }
-                } catch (t: Throwable) {
-                    if (movedPreRestore && dshPreRestore.exists()) {
+                val restoredCount = executeBackupRestorePlan(
+                    plan = restorePlan,
+                    dshDir = dshDir,
+                    dshPreRestore = dshPreRestore,
+                    onRuntimeState = { bytes ->
                         runCatching {
-                            TarGzExtractor.deleteTreeNoFollow(dshDir)
-                            dshPreRestore.renameTo(dshDir)
+                            val backedUpMeta = JSONObject(String(bytes, Charsets.UTF_8))
+                            updateMeta { cur ->
+                                if (backedUpMeta.has("sdcardMounted")) cur.put("sdcardMounted", backedUpMeta.optBoolean("sdcardMounted"))
+                                if (backedUpMeta.has("useSystemProxy")) cur.put("useSystemProxy", backedUpMeta.optBoolean("useSystemProxy"))
+                                val mirror = backedUpMeta.optString("customRuntimeMirrorUrl", "")
+                                if (mirror.isNotEmpty()) {
+                                    val safeMirror = validateRestoredRuntimeMirrorUrl(mirror)
+                                    if (safeMirror != null) {
+                                        cur.put("customRuntimeMirrorUrl", safeMirror)
+                                    } else {
+                                        Log.w(TAG, "restoreEncryptedBackup: ignored unsafe customRuntimeMirrorUrl from backup")
+                                    }
+                                }
+                                val execMode = backedUpMeta.optString("executorMode", "")
+                                if (execMode == "tawcroot" || execMode == "proot") {
+                                    cur.put("executorMode", execMode)
+                                    cur.put("executorModePinned", backedUpMeta.optBoolean("executorModePinned", false))
+                                }
+                            }
                         }
                     }
-                    throw t
-                }
+                )
                 if (wasRunning) {
                     startEngineSync()
                 }
@@ -7954,6 +7918,374 @@ class RuntimeController private constructor(
                 return conn
             }
             throw java.io.IOException("下载重定向次数过多")
+        }
+
+        internal sealed class BackupRestoreEntry {
+            data class RuntimeState(
+                val entryName: String,
+                val bytes: ByteArray,
+            ) : BackupRestoreEntry()
+
+            data class FileWrite(
+                val entryName: String,
+                val ancestorCheckBase: File,
+                val allowedRoot: File,
+                val relativePath: String,
+                val targetFile: File,
+                val bytes: ByteArray,
+            ) : BackupRestoreEntry()
+        }
+
+        internal data class BackupRestorePlan(
+            val entries: List<BackupRestoreEntry>,
+            val hasHomeEntries: Boolean,
+        )
+
+        internal fun validateBackupArchiveEntryName(rawName: String, isDirectory: Boolean = false): String {
+            if (rawName.isEmpty()) {
+                throw SecurityException("备份包含非法路径条目：$rawName")
+            }
+            for (ch in rawName) {
+                if (ch == '\u0000' || ch == '\\' || ch.code < 0x20 || ch.code == 0x7F) {
+                    throw SecurityException("备份包含非法路径条目：$rawName")
+                }
+            }
+            if (rawName.startsWith("/")) {
+                throw SecurityException("备份包含非法路径条目：$rawName")
+            }
+            val normalized = if (isDirectory && rawName.endsWith("/")) {
+                rawName.dropLast(1)
+            } else {
+                rawName
+            }
+            if (normalized.isEmpty() || normalized.endsWith("/")) {
+                throw SecurityException("备份包含非法路径条目：$rawName")
+            }
+            val segments = normalized.split('/')
+            for (seg in segments) {
+                if (seg.isEmpty() || seg == "." || seg == "..") {
+                    throw SecurityException("备份包含非法路径条目：$rawName")
+                }
+            }
+            return normalized
+        }
+
+        internal fun validateBackupRestorePlan(
+            entries: Map<String, ByteArray>,
+            homeDir: File,
+            aptFile: File,
+        ): BackupRestorePlan {
+            if (Files.isSymbolicLink(homeDir.toPath())) {
+                throw SecurityException("恢复根目录不能为符号链接：${homeDir.path}")
+            }
+            val canonicalHome = homeDir.canonicalFile
+            val canonicalHomePath = canonicalHome.toPath().normalize()
+            val expectedDshRootPath = canonicalHomePath.resolve(".dsh").normalize()
+            if (!expectedDshRootPath.startsWith(canonicalHomePath) || expectedDshRootPath == canonicalHomePath) {
+                throw SecurityException("无效的 .dsh 恢复目标根目录")
+            }
+            val expectedDshRoot = expectedDshRootPath.toFile()
+
+            val rawHomePath = homeDir.toPath().toAbsolutePath().normalize()
+            val rawAptPath = aptFile.toPath().toAbsolutePath().normalize()
+            val aptFileName = rawAptPath.fileName?.toString()
+                ?: throw SecurityException("无效的 apt-manifest 目标路径")
+            validateBackupArchiveEntryName(aptFileName, isDirectory = false)
+
+            val aptAncestorBase: File
+            val aptAllowedRoot: File
+            val aptTargetFile: File
+            if (rawAptPath.startsWith(rawHomePath) && rawAptPath != rawHomePath) {
+                val relApt = rawHomePath.relativize(rawAptPath)
+                val normalizedAptPath = canonicalHomePath.resolve(relApt).normalize()
+                val normalizedAptParent = normalizedAptPath.parent
+                    ?: throw SecurityException("无效的 apt-manifest 目标路径")
+                if (!normalizedAptPath.startsWith(canonicalHomePath) ||
+                    normalizedAptPath == canonicalHomePath ||
+                    !normalizedAptParent.startsWith(canonicalHomePath) ||
+                    !normalizedAptPath.startsWith(normalizedAptParent) ||
+                    normalizedAptPath == normalizedAptParent
+                ) {
+                    throw SecurityException("apt-manifest 越界路径已被拦截")
+                }
+                aptAncestorBase = canonicalHome
+                aptAllowedRoot = normalizedAptParent.toFile()
+                aptTargetFile = normalizedAptPath.toFile()
+            } else {
+                val aptParent = aptFile.parentFile
+                    ?: throw SecurityException("无效的 apt-manifest 父目录")
+                if (Files.isSymbolicLink(aptParent.toPath())) {
+                    throw SecurityException("apt-manifest 父目录不能为符号链接：${aptParent.path}")
+                }
+                val canonicalAptParent = aptParent.canonicalFile
+                val canonicalAptParentPath = canonicalAptParent.toPath().normalize()
+                val normalizedAptPath = canonicalAptParentPath.resolve(aptFileName).normalize()
+                if (!normalizedAptPath.startsWith(canonicalAptParentPath) || normalizedAptPath == canonicalAptParentPath) {
+                    throw SecurityException("apt-manifest 越界路径已被拦截")
+                }
+                aptAncestorBase = canonicalAptParent
+                aptAllowedRoot = canonicalAptParent
+                aptTargetFile = normalizedAptPath.toFile()
+            }
+
+            val planned = ArrayList<BackupRestoreEntry>(entries.size)
+            val seenDshFiles = HashSet<String>()
+            val seenDshDirs = HashSet<String>()
+            var hasHomeEntries = false
+
+            for ((rawName, bytes) in entries) {
+                val rel = validateBackupArchiveEntryName(rawName, isDirectory = false)
+                when {
+                    rel == "runtime-state.json" -> {
+                        planned.add(BackupRestoreEntry.RuntimeState(entryName = rel, bytes = bytes))
+                    }
+                    rel == "apt-manifest.json" -> {
+                        planned.add(
+                            BackupRestoreEntry.FileWrite(
+                                entryName = rel,
+                                ancestorCheckBase = aptAncestorBase,
+                                allowedRoot = aptAllowedRoot,
+                                relativePath = aptFileName,
+                                targetFile = aptTargetFile,
+                                bytes = bytes,
+                            )
+                        )
+                    }
+                    rel == "home/.dsh" -> {
+                        throw SecurityException("备份包含非法路径条目：$rawName")
+                    }
+                    rel.startsWith("home/.dsh/") -> {
+                        val relUnderDsh = rel.removePrefix("home/.dsh/")
+                        if (relUnderDsh.isEmpty()) {
+                            throw SecurityException("备份包含非法路径条目：$rawName")
+                        }
+                        val normalizedTarget = expectedDshRootPath.resolve(relUnderDsh).normalize()
+                        if (!normalizedTarget.startsWith(expectedDshRootPath) ||
+                            normalizedTarget == expectedDshRootPath ||
+                            !normalizedTarget.startsWith(canonicalHomePath)
+                        ) {
+                            throw SecurityException("越界路径已被拦截：$rawName")
+                        }
+                        if (!seenDshFiles.add(relUnderDsh) || seenDshDirs.contains(relUnderDsh)) {
+                            throw SecurityException("备份包含重复或冲突路径条目：$rawName")
+                        }
+                        val segments = relUnderDsh.split('/')
+                        var prefix = ""
+                        for (i in 0 until segments.size - 1) {
+                            prefix = if (prefix.isEmpty()) segments[i] else "$prefix/${segments[i]}"
+                            if (seenDshFiles.contains(prefix)) {
+                                throw SecurityException("备份包含文件与目录路径冲突：$rawName")
+                            }
+                            seenDshDirs.add(prefix)
+                        }
+                        hasHomeEntries = true
+                        planned.add(
+                            BackupRestoreEntry.FileWrite(
+                                entryName = rel,
+                                ancestorCheckBase = canonicalHome,
+                                allowedRoot = expectedDshRoot,
+                                relativePath = relUnderDsh,
+                                targetFile = normalizedTarget.toFile(),
+                                bytes = bytes,
+                            )
+                        )
+                    }
+                    else -> continue
+                }
+            }
+            return BackupRestorePlan(entries = planned, hasHomeEntries = hasHomeEntries)
+        }
+
+        internal fun prepareDshDirForRestore(dshDir: File, dshPreRestore: File): Boolean {
+            val dshPath = dshDir.toPath()
+            if (!Files.exists(dshPath, LinkOption.NOFOLLOW_LINKS)) {
+                return false
+            }
+            if (Files.isSymbolicLink(dshPath)) {
+                Files.deleteIfExists(dshPath)
+                return false
+            }
+            TarGzExtractor.deleteTreeNoFollow(dshPreRestore)
+            val movedPreRestore = dshDir.renameTo(dshPreRestore)
+            if (!movedPreRestore) {
+                // Fallback if cross-filesystem rename failed: remove via symlink-safe deleteTreeNoFollow.
+                TarGzExtractor.deleteTreeNoFollow(dshDir)
+            }
+            return movedPreRestore
+        }
+
+        internal fun writeBackupEntryAtomically(
+            allowedRoot: File,
+            relativePath: String,
+            bytes: ByteArray,
+            ancestorCheckBase: File = allowedRoot,
+        ): File {
+            val normalizedRel = validateBackupArchiveEntryName(relativePath, isDirectory = false)
+            val basePathRaw = ancestorCheckBase.toPath()
+            if (Files.isSymbolicLink(basePathRaw)) {
+                throw SecurityException("恢复基础目录不能为符号链接：${ancestorCheckBase.path}")
+            }
+            if (!Files.exists(basePathRaw, LinkOption.NOFOLLOW_LINKS)) {
+                Files.createDirectories(basePathRaw)
+            } else if (!Files.isDirectory(basePathRaw, LinkOption.NOFOLLOW_LINKS)) {
+                throw SecurityException("恢复基础路径不是目录：${ancestorCheckBase.path}")
+            }
+            val canonicalBase = ancestorCheckBase.canonicalFile
+            val canonicalBasePath = canonicalBase.toPath().normalize()
+
+            val rawBaseAbs = ancestorCheckBase.toPath().toAbsolutePath().normalize()
+            val rawAllowedAbs = allowedRoot.toPath().toAbsolutePath().normalize()
+            val targetAllowedRootPath = when {
+                rawAllowedAbs == rawBaseAbs -> canonicalBasePath
+                rawAllowedAbs.startsWith(rawBaseAbs) -> {
+                    val relRoot = rawBaseAbs.relativize(rawAllowedAbs)
+                    var cur = canonicalBase
+                    for (idx in 0 until relRoot.nameCount) {
+                        val seg = relRoot.getName(idx).toString()
+                        cur = File(cur, seg)
+                        val curPath = cur.toPath()
+                        if (Files.isSymbolicLink(curPath)) {
+                            throw SecurityException("禁止通过符号链接目录写入备份：${cur.path}")
+                        }
+                        if (Files.exists(curPath, LinkOption.NOFOLLOW_LINKS)) {
+                            if (!Files.isDirectory(curPath, LinkOption.NOFOLLOW_LINKS)) {
+                                throw SecurityException("备份目标祖先路径不是目录：${cur.path}")
+                            }
+                        } else {
+                            Files.createDirectory(curPath)
+                        }
+                        val curCanonical = cur.canonicalFile.toPath().normalize()
+                        if (!curCanonical.startsWith(canonicalBasePath) || curCanonical == canonicalBasePath) {
+                            throw SecurityException("越界目录路径已被拦截：${cur.path}")
+                        }
+                    }
+                    cur.canonicalFile.toPath().normalize()
+                }
+                else -> {
+                    throw SecurityException("允许根目录超出基础目录边界：${allowedRoot.path}")
+                }
+            }
+
+            if (Files.isSymbolicLink(targetAllowedRootPath) ||
+                !Files.isDirectory(targetAllowedRootPath, LinkOption.NOFOLLOW_LINKS)
+            ) {
+                throw SecurityException("备份目标根目录无效或为符号链接：$targetAllowedRootPath")
+            }
+            val canonicalAllowedRoot = targetAllowedRootPath.toFile().canonicalFile
+            val canonicalAllowedRootPath = canonicalAllowedRoot.toPath().normalize()
+
+            val segments = normalizedRel.split('/')
+            var currentDir = canonicalAllowedRoot
+            for (i in 0 until segments.size - 1) {
+                currentDir = File(currentDir, segments[i])
+                val dirPath = currentDir.toPath()
+                if (Files.isSymbolicLink(dirPath)) {
+                    throw SecurityException("禁止通过符号链接目录写入备份：$normalizedRel")
+                }
+                if (Files.exists(dirPath, LinkOption.NOFOLLOW_LINKS)) {
+                    if (!Files.isDirectory(dirPath, LinkOption.NOFOLLOW_LINKS)) {
+                        throw SecurityException("备份目标祖先路径不是目录：$normalizedRel")
+                    }
+                } else {
+                    Files.createDirectory(dirPath)
+                }
+                val canonicalCur = currentDir.canonicalFile.toPath().normalize()
+                if (!canonicalCur.startsWith(canonicalAllowedRootPath) || canonicalCur == canonicalAllowedRootPath) {
+                    throw SecurityException("越界目录路径已被拦截：$normalizedRel")
+                }
+            }
+
+            val targetFile = File(currentDir, segments.last())
+            val targetPath = targetFile.toPath()
+            if (Files.isSymbolicLink(targetPath)) {
+                throw SecurityException("禁止覆盖符号链接目标文件：$normalizedRel")
+            }
+            if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS) &&
+                Files.isDirectory(targetPath, LinkOption.NOFOLLOW_LINKS)
+            ) {
+                throw SecurityException("备份目标路径是目录而非文件：$normalizedRel")
+            }
+            val canonicalTargetPath = targetFile.canonicalFile.toPath().normalize()
+            if (!canonicalTargetPath.startsWith(canonicalAllowedRootPath) ||
+                canonicalTargetPath == canonicalAllowedRootPath ||
+                canonicalTargetPath.parent != currentDir.canonicalFile.toPath().normalize()
+            ) {
+                throw SecurityException("越界路径已被拦截：$normalizedRel")
+            }
+
+            val tmpPath = Files.createTempFile(currentDir.toPath(), ".grassbag-restore-", ".tmp")
+            try {
+                FileOutputStream(tmpPath.toFile()).use { fos ->
+                    fos.write(bytes)
+                    fos.flush()
+                    runCatching { fos.fd.sync() }
+                }
+                if (Files.isSymbolicLink(targetPath)) {
+                    throw SecurityException("禁止覆盖符号链接目标文件：$normalizedRel")
+                }
+                try {
+                    Files.move(
+                        tmpPath,
+                        targetPath,
+                        StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING,
+                    )
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(
+                        tmpPath,
+                        targetPath,
+                        StandardCopyOption.REPLACE_EXISTING,
+                    )
+                }
+            } catch (t: Throwable) {
+                runCatching { Files.deleteIfExists(tmpPath) }
+                throw t
+            }
+            return targetFile
+        }
+
+        internal fun executeBackupRestorePlan(
+            plan: BackupRestorePlan,
+            dshDir: File,
+            dshPreRestore: File,
+            onRuntimeState: (ByteArray) -> Unit,
+        ): Int {
+            var restoredCount = 0
+            var movedPreRestore = false
+            try {
+                if (plan.hasHomeEntries) {
+                    movedPreRestore = prepareDshDirForRestore(dshDir, dshPreRestore)
+                }
+                for (entry in plan.entries) {
+                    when (entry) {
+                        is BackupRestoreEntry.RuntimeState -> {
+                            onRuntimeState(entry.bytes)
+                            restoredCount++
+                        }
+                        is BackupRestoreEntry.FileWrite -> {
+                            writeBackupEntryAtomically(
+                                allowedRoot = entry.allowedRoot,
+                                relativePath = entry.relativePath,
+                                bytes = entry.bytes,
+                                ancestorCheckBase = entry.ancestorCheckBase,
+                            )
+                            restoredCount++
+                        }
+                    }
+                }
+                if (movedPreRestore && Files.exists(dshPreRestore.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                    runCatching { TarGzExtractor.deleteTreeNoFollow(dshPreRestore) }
+                }
+                return restoredCount
+            } catch (t: Throwable) {
+                if (movedPreRestore && Files.exists(dshPreRestore.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                    runCatching {
+                        TarGzExtractor.deleteTreeNoFollow(dshDir)
+                        dshPreRestore.renameTo(dshDir)
+                    }
+                }
+                throw t
+            }
         }
     }
 }

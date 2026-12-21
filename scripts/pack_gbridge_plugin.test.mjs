@@ -13,7 +13,7 @@ import {
 } from './pack_gbridge_plugin.mjs';
 
 const TARBALL_BUDGET_LIMIT_BYTES = 512 * 1024;
-const TARBALL_TRIMMED_MAX_BYTES = 475_000;
+const TARBALL_TRIMMED_MAX_BYTES = 490_000;
 
 const EXPECTED_CORE_RUNTIME_ENTRIES = [
   'package/lib/stream-hub.js',

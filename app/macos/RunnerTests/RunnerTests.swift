@@ -774,6 +774,138 @@ final class RunnerTests: XCTestCase {
     XCTAssertGreaterThanOrEqual(recordedLatency, 1)
     XCTAssertLessThan(recordedLatency, 120, "latencyMs should use min(stage2Ms, stage1LatencyMs) rather than discarding stage 1 latency")
   }
+
+  // MARK: - 6. WebView Cookie Bridge Security Policy (R45-A3)
+
+  func testWebViewCookieBridgeAllowsValidHttpAndPreservesUppercaseHttpsSecureFlag() {
+    let validUrls = [
+      ("https://example.com/app", "example.com", true),
+      ("http://127.0.0.1:8080/preview", "127.0.0.1", false),
+      ("HTTPS://SSO.EXAMPLE.COM/callback?code=1", "SSO.EXAMPLE.COM", true),
+      ("HtTpS://secure.example.com/login", "secure.example.com", true),
+      ("  http://localhost:3000/  ", "localhost", false),
+    ]
+    for (rawUrl, expectedHost, expectedSecure) in validUrls {
+      let validated = gbValidateWebViewCookieUrl(rawUrl)
+      XCTAssertNotNil(validated, "Expected valid cookie URL: \(rawUrl)")
+      XCTAssertEqual(validated?.host, expectedHost)
+      let req = gbValidateWebViewCookieSetRequest(
+        url: rawUrl,
+        cookieHeader: "session=abc123; token=base64==; cleared=; \t theme = dark "
+      )
+      XCTAssertNotNil(req, "Expected valid cookie set request for \(rawUrl)")
+      XCTAssertEqual(req?.host, expectedHost)
+      XCTAssertEqual(req?.isSecure, expectedSecure, "Expected isSecure=\(expectedSecure) for \(rawUrl)")
+      XCTAssertEqual(req?.pairs, [
+        GbWebViewCookiePair(name: "session", value: "abc123"),
+        GbWebViewCookiePair(name: "token", value: "base64=="),
+        GbWebViewCookiePair(name: "cleared", value: ""),
+        GbWebViewCookiePair(name: "theme", value: "dark"),
+      ])
+    }
+  }
+
+  func testWebViewCookieBridgeFiltersRfc6265AttributesAndEmptyNames() {
+    let header = [
+      "sid=real_value",
+      "Path=/admin",
+      "path=/",
+      "Domain=.evil.example",
+      "DOMAIN=example.com",
+      "Expires=Wed, 21 Oct 2026 07:28:00 GMT",
+      "Max-Age=3600",
+      "SameSite=None",
+      "Priority=High",
+      "HttpOnly",
+      "HttpOnly=true",
+      "Secure",
+      "secure=1",
+      "Partitioned",
+      "PARTITIONED=true",
+      "=empty_name_1",
+      "   =empty_name_2",
+      "malformed_no_equals",
+      "prefs=compact",
+    ].joined(separator: "; ")
+
+    let pairs = gbParseWebViewCookieHeader(header)
+    XCTAssertEqual(pairs, [
+      GbWebViewCookiePair(name: "sid", value: "real_value"),
+      GbWebViewCookiePair(name: "prefs", value: "compact"),
+    ])
+
+    let req = gbValidateWebViewCookieSetRequest(url: "https://example.com/", cookieHeader: header)
+    XCTAssertEqual(req?.pairs, pairs)
+  }
+
+  func testWebViewCookieBridgeRejectsDisallowedSchemesEmptyHostAndControlChars() {
+    let blockedUrls: [String?] = [
+      nil,
+      "",
+      "   ",
+      "file:///etc/passwd",
+      "javascript:alert(1)",
+      "data:text/html,<h1>x</h1>",
+      "ftp://example.com/a",
+      "mailto:test@example.com",
+      "ws://example.com/socket",
+      "https:///missing-host",
+      "http://",
+      "https://:8443/path",
+      "https://example.com/\r\nSet-Cookie: evil=1",
+      "https://example.com/\nfoo",
+      "https://example.com/\rfoo",
+      "https://example.com/\u{0}null",
+      "https://example.com/\u{7F}del",
+      "https://example.com/a b",
+      "https://example.com/a\\b",
+    ]
+    for raw in blockedUrls {
+      XCTAssertNil(gbValidateWebViewCookieUrl(raw), "Expected URL to be rejected: \(String(describing: raw))")
+      XCTAssertNil(
+        gbValidateWebViewCookieSetRequest(url: raw, cookieHeader: "session=ok"),
+        "Expected cookie set request to reject URL: \(String(describing: raw))"
+      )
+    }
+
+    let blockedHeaders: [String?] = [
+      nil,
+      "",
+      "   ",
+      "session=ok\r\nSet-Cookie: admin=1",
+      "session=ok\nadmin=1",
+      "session=ok\radmin=1",
+      "session=ok\u{0}admin=1",
+      "session=ok\u{7F}bad",
+    ]
+    for header in blockedHeaders {
+      XCTAssertTrue(
+        gbParseWebViewCookieHeader(header).isEmpty,
+        "Expected header to produce empty pairs: \(String(describing: header))"
+      )
+      XCTAssertNil(
+        gbValidateWebViewCookieSetRequest(url: "https://example.com/", cookieHeader: header),
+        "Expected cookie set request to reject header: \(String(describing: header))"
+      )
+    }
+  }
+
+  func testWebViewCookieBridgeReturnsNilWhenNoEffectiveCookiePairs() {
+    let emptyEffectiveHeaders = [
+      "Path=/; Domain=example.com; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Max-Age=60; SameSite=Lax; Priority=Medium; HttpOnly=true; Secure=true; Partitioned=1",
+      "HttpOnly; Secure; Partitioned",
+      "=missing_name;   =another_missing",
+      ";;;   ;;",
+      "no_equals_token",
+    ]
+    for header in emptyEffectiveHeaders {
+      XCTAssertTrue(gbParseWebViewCookieHeader(header).isEmpty, "Expected no valid pairs for: \(header)")
+      XCTAssertNil(
+        gbValidateWebViewCookieSetRequest(url: "https://example.com/", cookieHeader: header),
+        "Expected nil request (false result) when no effective cookie pairs remain: \(header)"
+      )
+    }
+  }
 }
 
 private enum GbProbeMockAction {

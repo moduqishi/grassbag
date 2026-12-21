@@ -1,7 +1,7 @@
-import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { createHash, randomBytes } from 'node:crypto';
+import { constants as fsConstants, lstatSync } from 'node:fs';
+import { lstat, open, readdir, realpath, rename, unlink } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { promisify } from 'node:util';
 import * as zlib from 'node:zlib';
 import {
@@ -255,26 +255,103 @@ async function repairJsonlChunk(text, filePath, { attachments, logger, onAttachm
   };
 }
 
+function isPathInsideRoot(candidatePath, rootPath) {
+  const rel = relative(rootPath, candidatePath);
+  if (rel === '') return true;
+  if (rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../')) return false;
+  return !isAbsolute(rel);
+}
+
+async function writeFileExclusiveNoFollow(tmpPath, data, { encoding, mode = 0o600 } = {}) {
+  const openFlags =
+    fsConstants.O_WRONLY |
+    fsConstants.O_CREAT |
+    fsConstants.O_EXCL |
+    (fsConstants.O_NOFOLLOW || 0);
+  let fh = null;
+  try {
+    fh = await open(tmpPath, openFlags, mode);
+    if (encoding) {
+      await fh.writeFile(data, encoding);
+    } else {
+      await fh.writeFile(data);
+    }
+    await fh.close();
+    fh = null;
+  } catch (err) {
+    const created = fh !== null;
+    if (fh) {
+      await fh.close().catch(ignoreCleanupError);
+    }
+    if (created) {
+      await unlink(tmpPath).catch(ignoreCleanupError);
+    }
+    throw err;
+  }
+}
+
 /**
  * Repair a single DSH session file (`session.v4.jsonl.zstd` or `.jsonl`) in place,
  * migrating legacy `{ type: 'image', data, mimeType }` blocks into durable
  * `{ type: 'image', attachment: ImageAttachmentRef }` references via `attachments.saveImage()`.
  * Preserves multi-frame Zstandard boundaries and checksums bit-for-bit on unaffected frames.
  */
-export async function repairSessionFile(filePath, { attachments, logger, onAttachmentWriteFailed } = {}) {
+export async function repairSessionFile(
+  filePath,
+  { attachments, logger, onAttachmentWriteFailed, expectedRootDir } = {},
+) {
   if (!filePath) {
     return { changed: false, repairedBlocks: 0, fallbackBlocks: 0 };
   }
   let initialStat;
-  let rawBytes;
   try {
-    initialStat = await stat(filePath);
-    rawBytes = await readFile(filePath);
+    initialStat = await lstat(filePath);
   } catch (err) {
     if (err?.code === 'ENOENT') {
       return { changed: false, repairedBlocks: 0, fallbackBlocks: 0 };
     }
     throw err;
+  }
+  if (initialStat.isSymbolicLink() || !initialStat.isFile()) {
+    throw new Error(`refusing to repair symlink or non-regular session file: ${filePath}`);
+  }
+
+  let realExpectedRoot = null;
+  if (expectedRootDir) {
+    const rootLstat = await lstat(expectedRootDir);
+    if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
+      throw new Error(`refusing to repair session file under symlink or non-directory root: ${expectedRootDir}`);
+    }
+    realExpectedRoot = await realpath(expectedRootDir);
+    const realParent = await realpath(dirname(filePath));
+    const realFile = await realpath(filePath);
+    if (!isPathInsideRoot(realParent, realExpectedRoot) || !isPathInsideRoot(realFile, realExpectedRoot)) {
+      throw new Error(`refusing to repair session file outside expected root: ${filePath}`);
+    }
+  }
+
+  let rawBytes;
+  let readFh = null;
+  try {
+    const readFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0);
+    readFh = await open(filePath, readFlags);
+    const fdStat = await readFh.stat();
+    if (!fdStat.isFile() || fdStat.ino !== initialStat.ino || fdStat.dev !== initialStat.dev) {
+      throw new Error(`session file ${filePath} changed identity during open; aborting repair`);
+    }
+    rawBytes = await readFh.readFile();
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      return { changed: false, repairedBlocks: 0, fallbackBlocks: 0 };
+    }
+    if (err?.code === 'ELOOP') {
+      throw new Error(`refusing to repair symlink session file: ${filePath}`);
+    }
+    throw err;
+  } finally {
+    if (readFh) {
+      await readFh.close().catch(ignoreCleanupError);
+    }
   }
   const isZstd = filePath.endsWith('.zstd');
   if (rawBytes.length === 0) {
@@ -347,17 +424,43 @@ export async function repairSessionFile(filePath, { attachments, logger, onAttac
     outBytes = Buffer.from(res.text, 'utf8');
   }
 
-  const tmpPath = `${filePath}.gbridge-repair.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`;
+  if (realExpectedRoot) {
+    const preWriteRealParent = await realpath(dirname(filePath));
+    if (!isPathInsideRoot(preWriteRealParent, realExpectedRoot)) {
+      throw new Error(`session file parent directory escaped expected root during repair: ${filePath}`);
+    }
+  }
+
+  const tmpPath = `${filePath}.gbridge-repair.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+  let tmpCreated = false;
   try {
-    await writeFile(tmpPath, outBytes);
-    const currentStat = await stat(filePath);
-    if (currentStat.size !== initialStat.size || currentStat.mtimeMs !== initialStat.mtimeMs) {
-      await unlink(tmpPath).catch(ignoreCleanupError);
+    await writeFileExclusiveNoFollow(tmpPath, outBytes, { mode: 0o600 });
+    tmpCreated = true;
+
+    if (realExpectedRoot) {
+      const currentRealParent = await realpath(dirname(filePath));
+      if (!isPathInsideRoot(currentRealParent, realExpectedRoot)) {
+        throw new Error(`session file parent directory escaped expected root during repair: ${filePath}`);
+      }
+    }
+
+    const currentStat = await lstat(filePath);
+    if (currentStat.isSymbolicLink() || !currentStat.isFile()) {
+      throw new Error(`session file ${filePath} became a symlink or non-regular file during repair; aborting atomic replace`);
+    }
+    if (
+      currentStat.ino !== initialStat.ino ||
+      currentStat.size !== initialStat.size ||
+      currentStat.mtimeMs !== initialStat.mtimeMs
+    ) {
       throw new Error(`session file ${filePath} was modified concurrently during repair; aborting atomic replace`);
     }
     await rename(tmpPath, filePath);
+    tmpCreated = false;
   } catch (err) {
-    await unlink(tmpPath).catch(ignoreCleanupError);
+    if (tmpCreated) {
+      await unlink(tmpPath).catch(ignoreCleanupError);
+    }
     throw err;
   }
 
@@ -367,11 +470,59 @@ export async function repairSessionFile(filePath, { attachments, logger, onAttac
   return { changed: true, repairedBlocks, fallbackBlocks };
 }
 
-async function collectSessionLogFiles(rootDir, maxDepth = 3) {
+export async function collectSessionLogFiles(rootDir, maxDepth = 3, { dshHome } = {}) {
   const found = [];
   if (!rootDir) return found;
+
+  let realDshHome = null;
+  if (dshHome) {
+    let dshHomeStat;
+    try {
+      dshHomeStat = await lstat(dshHome);
+    } catch {
+      return found;
+    }
+    if (dshHomeStat.isSymbolicLink() || !dshHomeStat.isDirectory()) {
+      return found;
+    }
+    try {
+      realDshHome = await realpath(dshHome);
+    } catch {
+      return found;
+    }
+  }
+
+  let rootStat;
+  try {
+    rootStat = await lstat(rootDir);
+  } catch {
+    return found;
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    return found;
+  }
+  let realRootDir;
+  try {
+    realRootDir = await realpath(rootDir);
+  } catch {
+    return found;
+  }
+  if (realDshHome && !isPathInsideRoot(realRootDir, realDshHome)) {
+    return found;
+  }
+
   const walk = async (dir, depth) => {
     if (depth > maxDepth) return;
+    if (depth > 0) {
+      try {
+        const dirStat = await lstat(dir);
+        if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return;
+        const realDir = await realpath(dir);
+        if (!isPathInsideRoot(realDir, realRootDir)) return;
+      } catch {
+        return;
+      }
+    }
     let entries;
     try {
       entries = await readdir(dir, { withFileTypes: true });
@@ -379,6 +530,7 @@ async function collectSessionLogFiles(rootDir, maxDepth = 3) {
       return;
     }
     for (const ent of entries) {
+      if (ent.isSymbolicLink()) continue;
       const full = join(dir, ent.name);
       if (ent.isDirectory()) {
         await walk(full, depth + 1);
@@ -388,6 +540,12 @@ async function collectSessionLogFiles(rootDir, maxDepth = 3) {
           ent.name === 'session.v4.jsonl' ||
           ent.name === 'session.jsonl')
       ) {
+        try {
+          const st = await lstat(full);
+          if (st.isSymbolicLink() || !st.isFile()) continue;
+        } catch {
+          continue;
+        }
         found.push(full);
       }
     }
@@ -405,9 +563,71 @@ export function legacyInlineImageRepairStampPath(dshHome) {
 export function hasLegacyInlineImageRepairCompleted(dshHome) {
   if (!dshHome || process.env.GBRIDGE_FORCE_LEGACY_IMAGE_SCAN === '1') return false;
   try {
-    return existsSync(legacyInlineImageRepairStampPath(dshHome));
+    const homeStat = lstatSync(dshHome);
+    if (homeStat.isSymbolicLink() || !homeStat.isDirectory()) return false;
+    const stampStat = lstatSync(legacyInlineImageRepairStampPath(dshHome));
+    return stampStat.isFile() && !stampStat.isSymbolicLink();
   } catch {
     return false;
+  }
+}
+
+async function writeLegacyRepairStamp(dshHome, payload) {
+  const homeStat = await lstat(dshHome);
+  if (homeStat.isSymbolicLink() || !homeStat.isDirectory()) {
+    throw new Error(`refusing to write legacy repair stamp into symlink or non-directory dshHome: ${dshHome}`);
+  }
+  const realDshHome = await realpath(dshHome);
+  const stamp = legacyInlineImageRepairStampPath(dshHome);
+  const realStampParent = await realpath(dirname(stamp));
+  if (realStampParent !== realDshHome) {
+    throw new Error(`legacy repair stamp parent escaped dshHome: ${stamp}`);
+  }
+
+  let existingStampStat = null;
+  try {
+    existingStampStat = await lstat(stamp);
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+  if (existingStampStat && (existingStampStat.isSymbolicLink() || !existingStampStat.isFile())) {
+    throw new Error(`refusing to overwrite symlink or non-regular legacy repair stamp: ${stamp}`);
+  }
+
+  const tmpStamp = join(
+    realDshHome,
+    `${LEGACY_REPAIR_STAMP_NAME}.tmp.${process.pid}.${randomBytes(8).toString('hex')}`,
+  );
+  let tmpCreated = false;
+  try {
+    await writeFileExclusiveNoFollow(tmpStamp, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 });
+    tmpCreated = true;
+
+    const recheckHomeStat = await lstat(dshHome);
+    if (recheckHomeStat.isSymbolicLink() || !recheckHomeStat.isDirectory()) {
+      throw new Error(`dshHome became a symlink or non-directory before stamp rename: ${dshHome}`);
+    }
+    const recheckRealHome = await realpath(dshHome);
+    if (recheckRealHome !== realDshHome) {
+      throw new Error(`dshHome realpath changed before stamp rename: ${dshHome}`);
+    }
+    let recheckStampStat = null;
+    try {
+      recheckStampStat = await lstat(stamp);
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+    if (recheckStampStat && (recheckStampStat.isSymbolicLink() || !recheckStampStat.isFile())) {
+      throw new Error(`refusing to overwrite symlink or non-regular legacy repair stamp: ${stamp}`);
+    }
+
+    await rename(tmpStamp, join(realDshHome, LEGACY_REPAIR_STAMP_NAME));
+    tmpCreated = false;
+  } catch (err) {
+    if (tmpCreated) {
+      await unlink(tmpStamp).catch(ignoreCleanupError);
+    }
+    throw err;
   }
 }
 
@@ -428,7 +648,7 @@ export async function repairLegacyInlineImageSessions({
     return { scannedFiles: 0, filesRepaired: 0, repairedBlocks: 0, fallbackBlocks: 0, skipped: true };
   }
   const sessionsRoot = dshHome ? join(dshHome, 'sessions') : '';
-  const files = await collectSessionLogFiles(sessionsRoot, 3);
+  const files = await collectSessionLogFiles(sessionsRoot, 3, { dshHome });
   let filesRepaired = 0;
   let repairedBlocks = 0;
   let fallbackBlocks = 0;
@@ -440,7 +660,12 @@ export async function repairLegacyInlineImageSessions({
       await new Promise((resolve) => setImmediate(resolve));
     }
     try {
-      const res = await repairSessionFile(filePath, { attachments, logger, onAttachmentWriteFailed });
+      const res = await repairSessionFile(filePath, {
+        attachments,
+        logger,
+        onAttachmentWriteFailed,
+        expectedRootDir: sessionsRoot,
+      });
       if (res.changed) {
         filesRepaired++;
         repairedBlocks += res.repairedBlocks;
@@ -453,18 +678,14 @@ export async function repairLegacyInlineImageSessions({
   }
   if (dshHome && failedFiles === 0) {
     try {
-      const stamp = legacyInlineImageRepairStampPath(dshHome);
-      await writeFile(
-        stamp,
-        JSON.stringify({
-          version: 1,
-          completedAt: Date.now(),
-          scannedFiles: files.length,
-          filesRepaired,
-        }),
-        'utf8',
-      );
+      await writeLegacyRepairStamp(dshHome, {
+        version: 1,
+        completedAt: Date.now(),
+        scannedFiles: files.length,
+        filesRepaired,
+      });
     } catch (err) {
+      logger?.warn?.(`[gbridge] failed to write legacy image repair stamp in ${dshHome}:`, err?.message || err);
       ignoreCleanupError(err);
     }
   }

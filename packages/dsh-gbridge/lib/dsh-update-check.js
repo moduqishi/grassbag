@@ -1,6 +1,9 @@
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { request as httpsRequestDefault } from 'node:https';
 import { isIP } from 'node:net';
+import { isBlockedIpOrLocalHost } from './plugin-auto-update.js';
+
+export { isBlockedIpOrLocalHost };
 
 /** Registry metadata only: no arbitrary URLs, package downloads, or installs. */
 export const DSH_DIST_TAG_SOURCES = Object.freeze([
@@ -9,88 +12,6 @@ export const DSH_DIST_TAG_SOURCES = Object.freeze([
 ]);
 
 const MAX_RESPONSE_BYTES = 65536;
-
-function isBlockedIpv4Octets(a, b, c, d) {
-  if ([a, b, c, d].some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
-  return (
-    a === 0 || a === 10 || a === 127 || a >= 224 ||
-    (a === 100 && b >= 64 && b <= 127) ||
-    (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && ((b === 0 && (c === 0 || c === 2)) || (b === 88 && c === 99) || b === 168)) ||
-    (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
-    (a === 203 && b === 0 && c === 113)
-  );
-}
-
-function parseIpv6Hextets(rawAddr) {
-  let addr = rawAddr.toLowerCase();
-  if (addr.includes('.')) {
-    const lastColon = addr.lastIndexOf(':');
-    if (lastColon === -1) return null;
-    const v4Part = addr.slice(lastColon + 1);
-    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(v4Part);
-    if (!m) return null;
-    const octets = m.slice(1).map(Number);
-    if (octets.some((n) => n < 0 || n > 255)) return null;
-    const hi = ((octets[0] << 8) | octets[1]).toString(16);
-    const lo = ((octets[2] << 8) | octets[3]).toString(16);
-    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
-  }
-  const doubleColonParts = addr.split('::');
-  if (doubleColonParts.length > 2) return null;
-  let groups;
-  if (doubleColonParts.length === 2) {
-    const left = doubleColonParts[0] ? doubleColonParts[0].split(':') : [];
-    const right = doubleColonParts[1] ? doubleColonParts[1].split(':') : [];
-    const missing = 8 - (left.length + right.length);
-    if (missing < 1) return null;
-    groups = [...left, ...Array(missing).fill('0'), ...right];
-  } else {
-    groups = addr.split(':');
-    if (groups.length !== 8) return null;
-  }
-  const hextets = [];
-  for (const g of groups) {
-    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
-    hextets.push(parseInt(g, 16));
-  }
-  return hextets;
-}
-
-export function isBlockedIpOrLocalHost(hostname) {
-  const normalized = String(hostname || '').trim().toLowerCase().replace(/\.+$/, '');
-  if (!normalized) return true;
-  if (normalized === 'localhost' || normalized.endsWith('.localhost')) return true;
-
-  const v4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(normalized);
-  if (v4Match) {
-    const o = v4Match.slice(1).map(Number);
-    return o.some((n) => n > 255) || isBlockedIpv4Octets(o[0], o[1], o[2], o[3]);
-  }
-
-  const unbracketed = normalized.startsWith('[') && normalized.endsWith(']')
-    ? normalized.slice(1, -1)
-    : normalized;
-  if (unbracketed.includes(':')) {
-    const hextets = parseIpv6Hextets(unbracketed.split('%')[0]);
-    if (!hextets) return true;
-    const [g0, g1, g2, g3, g4, g5, g6, g7] = hextets;
-    const allZeroPrefix6 = !g0 && !g1 && !g2 && !g3 && !g4 && !g5;
-    if (allZeroPrefix6 && !g6 && (g7 === 0 || g7 === 1)) return true;
-    if ((g0 & 0xffc0) === 0xfe80 || (g0 & 0xffc0) === 0xfec0 || (g0 & 0xfe00) === 0xfc00 || (g0 & 0xff00) === 0xff00) return true;
-    if (g0 === 0x0100 && !g1 && !g2 && !g3) return true;
-    if (g0 === 0x0064 && g1 === 0xff9b && ((!g2 && !g3 && !g4 && !g5) || g2 === 0x0001)) return true;
-    if (g0 === 0x2002) return true;
-    if (g0 === 0x2001 && (!g1 || (g1 === 2 && !g2) || (g1 & 0xfff0) === 0x0010 || (g1 & 0xfff0) === 0x0020 || g1 === 0x0db8)) return true;
-    const isIpv4Mapped = !g0 && !g1 && !g2 && !g3 && !g4 && g5 === 0xffff;
-    const isIpv4Translated = !g0 && !g1 && !g2 && !g3 && g4 === 0xffff && !g5;
-    if (isIpv4Mapped || isIpv4Translated || allZeroPrefix6) {
-      if (isBlockedIpv4Octets((g6 >> 8) & 0xff, g6 & 0xff, (g7 >> 8) & 0xff, g7 & 0xff)) return true;
-    }
-  }
-  return false;
-}
 
 export function parseDshReleaseVersion(value) {
   if (typeof value !== 'string' || value.length > 96) return null;

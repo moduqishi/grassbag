@@ -199,14 +199,17 @@ void main() {
       expect(userShape.side, BorderSide.none);
       expect(find.ancestor(of: userTextFinder, matching: find.byType(CustomPaint)), findsWidgets);
 
-      // 2. Thinking expanded flow: frameless directly along the optical hairline timeline (zero boxed card or Fresnel rim).
+      // 2. Thinking expanded card: vertical micro-gradient + Fresnel rim.
       final thinkCardFinder = find.byKey(const ValueKey('thinking-expanded-card'));
       expect(thinkCardFinder, findsOneWidget);
-      expect(
-        find.descendant(of: thinkCardFinder, matching: find.byType(Container)),
-        findsNothing,
+      final thinkContainer = tester.widget<Container>(
+        find.descendant(of: thinkCardFinder, matching: find.byType(Container)).first,
       );
-      expect(_hasFresnelRimPainter(thinkCardFinder), isFalse);
+      final thinkDeco = thinkContainer.decoration! as ShapeDecoration;
+      final thinkGrad = thinkDeco.gradient! as LinearGradient;
+      expect(thinkGrad.begin, Alignment.topCenter);
+      expect(thinkGrad.end, Alignment.bottomCenter);
+      expect(_hasFresnelRimPainter(thinkCardFinder), isTrue);
 
       // 3. Tool status badges ('已中断' / '失败') use recessed GrassBagFresnelGlassSurface capsules.
       for (final label in ['已中断', '失败']) {
@@ -294,13 +297,14 @@ void main() {
       expect(userDeco.color, tokens.userBubble);
       expect(userDeco.shadows, isEmpty);
 
-      // Thinking expanded flow stays frameless in solid fallback as well.
+      // Thinking expanded card solid fallback.
       final thinkCardFinder = find.byKey(const ValueKey('thinking-expanded-card'));
-      expect(thinkCardFinder, findsOneWidget);
-      expect(
-        find.descendant(of: thinkCardFinder, matching: find.byType(Container)),
-        findsNothing,
+      final thinkContainer = tester.widget<Container>(
+        find.descendant(of: thinkCardFinder, matching: find.byType(Container)).first,
       );
+      final thinkDeco = thinkContainer.decoration! as ShapeDecoration;
+      expect(thinkDeco.gradient, isNull);
+      expect(thinkDeco.color, tokens.cardSolid);
       expect(_hasFresnelRimPainter(thinkCardFinder), isFalse);
 
       // Error card solid fallback.

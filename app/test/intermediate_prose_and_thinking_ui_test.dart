@@ -126,7 +126,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.byKey(const ValueKey('thinking-expanded-card')), findsOneWidget);
+      expect(find.text('思考详情'), findsOneWidget);
       expect(find.textContaining('定位崩溃点', findRichText: true), findsOneWidget);
       expect(find.textContaining('确认旧会话修复策略', findRichText: true), findsOneWidget);
 

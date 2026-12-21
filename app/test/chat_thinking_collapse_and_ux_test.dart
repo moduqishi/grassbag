@@ -65,14 +65,14 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // 1. In clipped (>18 lines) preview mode, "展开完整思考" is present with zero redundant footer spam.
+      // 1. In clipped (>38 lines) preview mode, BOTH "展开剩余思考" and bottom "收起思考" are present.
       final expandRestFinder = find.byKey(const ValueKey('thinking-expand-rest-reason-long-1'));
       final bottomCollapseFinder =
           find.byKey(const ValueKey('thinking-bottom-collapse-reason-long-1'));
       expect(expandRestFinder, findsOneWidget);
-      expect(bottomCollapseFinder, findsNothing);
+      expect(bottomCollapseFinder, findsOneWidget);
 
-      // 2. Expand the full 72-line thinking content -> quiet "收起长思考" appears at bottom.
+      // 2. Expand the full 72-line thinking content.
       await tester.ensureVisible(expandRestFinder);
       await tester.pumpAndSettle();
       await tester.tap(expandRestFinder);
@@ -81,19 +81,20 @@ void main() {
       expect(expandRestFinder, findsNothing);
       expect(bottomCollapseFinder, findsOneWidget);
 
-      // 3. Scroll down to the bottom of the expanded long thinking trace so its top header
+      // 3. Scroll down to the bottom of the expanded thinking card so its top header
       //    is hundreds of pixels off-screen above the viewport.
       await tester.ensureVisible(bottomCollapseFinder);
       await tester.pumpAndSettle();
-      final preCollapseHeaderY = tester.getTopLeft(find.textContaining('已思考 4.2s')).dy;
+      final preCollapseHeaderY = tester.getTopLeft(find.textContaining('深度思考')).dy;
       expect(preCollapseHeaderY, lessThan(-120.0));
 
-      // 4. Tap "收起长思考": folds long trace back to clipped preview AND viewport anchors cleanly!
+      // 4. Tap the bottom "收起思考" button: card collapses AND viewport smoothly compensates
+      //    so the collapsed "深度思考" summary row lands right back inside the upper viewport!
       await tester.tap(bottomCollapseFinder);
       await tester.pumpAndSettle();
 
-      expect(expandRestFinder, findsOneWidget);
-      final postCollapseHeaderY = tester.getTopLeft(find.textContaining('已思考 4.2s')).dy;
+      expect(find.byKey(const ValueKey('thinking-expanded-card')), findsNothing);
+      final postCollapseHeaderY = tester.getTopLeft(find.textContaining('深度思考')).dy;
       expect(postCollapseHeaderY, greaterThanOrEqualTo(0.0));
       expect(postCollapseHeaderY, lessThanOrEqualTo(240.0));
     },
@@ -158,12 +159,15 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byKey(const ValueKey('thinking-expanded-card')), findsOneWidget);
-      final topHeaderFinder = find.text('已思考 1.8s · 2 步');
-      expect(topHeaderFinder, findsOneWidget);
-      expect(find.text('收起思考与过程'), findsNothing);
+      final procBottomCollapse =
+          find.byKey(ValueKey('process-bottom-collapse-${turn.stableKey}'));
+      expect(procBottomCollapse, findsOneWidget);
+      expect(find.text('收起思考与过程'), findsOneWidget);
 
-      // Single tap on the top-level header must clear expanded child step IDs and fold the whole timeline!
-      await tester.tap(topHeaderFinder);
+      // Single tap on "收起思考与过程" must clear expanded child step IDs and fold the whole timeline!
+      await tester.ensureVisible(procBottomCollapse);
+      await tester.pumpAndSettle();
+      await tester.tap(procBottomCollapse);
       await tester.pumpAndSettle();
 
       expect(container.read(appProvider).expandedStepIds.contains('r-multi-1'), isFalse);
@@ -200,27 +204,6 @@ void main() {
             status: 'ok',
             summary: '50 lines',
           ),
-          ToolStep(
-            callId: 'b4',
-            name: 'read_file',
-            title: 'read_file · c.dart',
-            status: 'ok',
-            summary: '40 lines',
-          ),
-          ToolStep(
-            callId: 'b5',
-            name: 'grep',
-            title: 'grep · build',
-            status: 'ok',
-            summary: '8 matches',
-          ),
-          ToolStep(
-            callId: 'b6',
-            name: 'read_file',
-            title: 'read_file · d.dart',
-            status: 'ok',
-            summary: '20 lines',
-          ),
         ],
         assistantText: '检索完毕。',
       );
@@ -248,23 +231,23 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Expand the 6-step overflow burst toggle and expand child tool step b4.
-      await tester.tap(find.text('展开其余 4 项只读探索'));
+      // Expand the 3-step burst group and expand child tool step b2.
+      await tester.tap(find.textContaining('已连续探索 3 处'));
       await tester.pumpAndSettle();
-      ctrl.toggleStepExpanded('b4');
-      await tester.pumpAndSettle();
-
-      expect(container.read(appProvider).expandedStepIds.contains('b4'), isTrue);
-      final burstToggleBtn = find.byKey(const ValueKey('burst-toggle-b1'));
-      expect(burstToggleBtn, findsOneWidget);
-
-      await tester.ensureVisible(burstToggleBtn);
-      await tester.pumpAndSettle();
-      await tester.tap(burstToggleBtn);
+      ctrl.toggleStepExpanded('b2');
       await tester.pumpAndSettle();
 
-      expect(container.read(appProvider).expandedStepIds.contains('b4'), isFalse);
-      expect(find.byKey(const ValueKey('tool-b4')), findsNothing);
+      expect(container.read(appProvider).expandedStepIds.contains('b2'), isTrue);
+      final burstBottomBtn = find.byKey(const ValueKey('burst-bottom-collapse-b1'));
+      expect(burstBottomBtn, findsOneWidget);
+
+      await tester.ensureVisible(burstBottomBtn);
+      await tester.pumpAndSettle();
+      await tester.tap(burstBottomBtn);
+      await tester.pumpAndSettle();
+
+      expect(container.read(appProvider).expandedStepIds.contains('b2'), isFalse);
+      expect(find.byKey(const ValueKey('tool-b2')), findsNothing);
     },
   );
 

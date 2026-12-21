@@ -1022,7 +1022,9 @@ void main() {
         // Expand process timeline and verify Thinking & Tool rows sit compactly without 44px bloat.
         await tester.tap(find.byIcon(CupertinoIcons.sparkles).first);
         await tester.pumpAndSettle();
-        final thinkRect = tester.getRect(find.textContaining('深度思考'));
+        final thinkRect = tester.getRect(
+          find.textContaining('检查思考步骤与工具步骤垂直中心', findRichText: true),
+        );
         final toolRect = tester.getRect(find.textContaining('grassbag_glass.dart'));
         expect((toolRect.center.dy - thinkRect.center.dy), lessThanOrEqualTo(42.0));
         expect(tester.takeException(), isNull);

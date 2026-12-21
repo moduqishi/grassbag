@@ -5,6 +5,8 @@ import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:meta/meta.dart';
+
 import 'models.dart';
 import 'raw_ws.dart';
 import 'reconnect_backoff.dart';
@@ -72,43 +74,182 @@ class GbridgeHttpTransport {
     }
   }
 
+  static final RegExp _kHexDigitsPattern = RegExp(r'^[0-9a-f]+$');
+  static final RegExp _kOctalDigitsPattern = RegExp(r'^[0-7]+$');
+  static final RegExp _kDecimalDigitsPattern = RegExp(r'^[0-9]+$');
+
+  @visibleForTesting
+  static bool isLoopbackHost(String host) => _isLoopbackHost(host);
+
   static bool _isLoopbackHost(String host) {
-    var normalized = host.trim().toLowerCase();
-    if (normalized.isEmpty) return false;
-    if (normalized.startsWith('[') && normalized.endsWith(']') && normalized.length > 2) {
-      normalized = normalized.substring(1, normalized.length - 1).trim();
+    final trimmed = host.trim().toLowerCase();
+    if (trimmed.isEmpty) return false;
+    final hasBrackets = trimmed.startsWith('[') || trimmed.endsWith(']');
+    if (hasBrackets &&
+        !(trimmed.startsWith('[') &&
+            trimmed.endsWith(']') &&
+            trimmed.length > 2)) {
+      return false;
     }
+    var normalized = hasBrackets
+        ? trimmed.substring(1, trimmed.length - 1).trim()
+        : trimmed;
     while (normalized.endsWith('.')) {
       normalized = normalized.substring(0, normalized.length - 1);
     }
     if (normalized.isEmpty) return false;
-    if (normalized == 'localhost' ||
-        (normalized.endsWith('.localhost') && normalized.length > '.localhost'.length)) {
-      return true;
-    }
-    final zoneIdx = normalized.indexOf('%');
-    final addrCandidate = zoneIdx == -1 ? normalized : normalized.substring(0, zoneIdx);
-    final addr = InternetAddress.tryParse(addrCandidate);
-    if (addr == null) return false;
-    if (addr.isLoopback) return true;
-    final raw = addr.rawAddress;
-    if (addr.type == InternetAddressType.IPv4 && raw.length == 4) {
-      return raw[0] == 127 || (raw[0] == 0 && raw[1] == 0 && raw[2] == 0 && raw[3] == 0);
-    }
-    if (addr.type == InternetAddressType.IPv6 && raw.length == 16) {
-      var isIpv4Mapped = raw[10] == 0xff && raw[11] == 0xff;
-      if (isIpv4Mapped) {
-        for (var i = 0; i < 10; i++) {
-          if (raw[i] != 0) {
-            isIpv4Mapped = false;
-            break;
-          }
-        }
-      }
-      if (isIpv4Mapped && raw[12] == 127) {
+
+    if (!hasBrackets) {
+      if (normalized == 'localhost' ||
+          (normalized.endsWith('.localhost') &&
+              normalized.length > '.localhost'.length &&
+              !normalized.startsWith('.')) ||
+          normalized == 'ip6-localhost' ||
+          normalized == 'ip6-loopback') {
         return true;
       }
+      final ipv4 = _tryParseLegacyIpv4(normalized);
+      if (ipv4 != null) {
+        return _isLoopbackOrUnspecifiedIpv4Bytes(ipv4);
+      }
     }
+
+    if (hasBrackets || normalized.contains(':')) {
+      final zoneIdx = normalized.indexOf('%');
+      final addrCandidate =
+          zoneIdx == -1 ? normalized : normalized.substring(0, zoneIdx);
+      if (addrCandidate.isEmpty) return false;
+      final List<int> ipv6;
+      try {
+        ipv6 = Uri.parseIPv6Address(addrCandidate);
+      } on FormatException {
+        return false;
+      }
+      if (ipv6.length != 16) return false;
+      return _isLoopbackOrUnspecifiedIpv6Bytes(ipv6);
+    }
+
+    return false;
+  }
+
+  static Uint8List? _tryParseLegacyIpv4(String normalized) {
+    if (normalized.isEmpty) return null;
+    final parts = normalized.split('.');
+    if (parts.isEmpty || parts.length > 4) return null;
+    final values = <int>[];
+    for (final part in parts) {
+      if (part.isEmpty) return null;
+      int? parsed;
+      if (part.startsWith('0x')) {
+        if (part.length <= 2) return null;
+        final hex = part.substring(2);
+        if (!_kHexDigitsPattern.hasMatch(hex)) return null;
+        parsed = int.tryParse(hex, radix: 16);
+      } else if (part.length > 1 && part.startsWith('0')) {
+        if (!_kOctalDigitsPattern.hasMatch(part)) return null;
+        parsed = int.tryParse(part, radix: 8);
+      } else {
+        if (!_kDecimalDigitsPattern.hasMatch(part)) return null;
+        parsed = int.tryParse(part, radix: 10);
+      }
+      if (parsed == null || parsed < 0) return null;
+      values.add(parsed);
+    }
+    for (var i = 0; i < values.length - 1; i++) {
+      if (values[i] > 255) return null;
+    }
+    switch (values.length) {
+      case 1:
+        final v = values[0];
+        if (v > 0xFFFFFFFF) return null;
+        return Uint8List.fromList(<int>[
+          (v >>> 24) & 0xFF,
+          (v >>> 16) & 0xFF,
+          (v >>> 8) & 0xFF,
+          v & 0xFF,
+        ]);
+      case 2:
+        final last = values[1];
+        if (last > 0xFFFFFF) return null;
+        return Uint8List.fromList(<int>[
+          values[0],
+          (last >>> 16) & 0xFF,
+          (last >>> 8) & 0xFF,
+          last & 0xFF,
+        ]);
+      case 3:
+        final last = values[2];
+        if (last > 0xFFFF) return null;
+        return Uint8List.fromList(<int>[
+          values[0],
+          values[1],
+          (last >>> 8) & 0xFF,
+          last & 0xFF,
+        ]);
+      case 4:
+        final last = values[3];
+        if (last > 0xFF) return null;
+        return Uint8List.fromList(<int>[
+          values[0],
+          values[1],
+          values[2],
+          last,
+        ]);
+      default:
+        return null;
+    }
+  }
+
+  static bool _isLoopbackOrUnspecifiedIpv4Bytes(List<int> bytes) =>
+      bytes.length == 4 && (bytes[0] == 127 || bytes[0] == 0);
+
+  static bool _isLoopbackOrUnspecifiedIpv6Bytes(List<int> raw) {
+    if (raw.length != 16) return false;
+
+    var first8Zero = true;
+    for (var i = 0; i < 8; i++) {
+      if (raw[i] != 0) {
+        first8Zero = false;
+        break;
+      }
+    }
+    if (first8Zero) {
+      if (raw[8] == 0 && raw[9] == 0) {
+        // IPv6 loopback (::1), unspecified (::), and IPv4-compatible (::/96)
+        if (raw[10] == 0 && raw[11] == 0) {
+          if (raw[12] == 0 && raw[13] == 0 && raw[14] == 0 && raw[15] <= 1) {
+            return true;
+          }
+          return _isLoopbackOrUnspecifiedIpv4Bytes(raw.sublist(12, 16));
+        }
+        // IPv4-mapped IPv6 (::ffff:0:0/96, RFC 4291)
+        if (raw[10] == 0xFF && raw[11] == 0xFF) {
+          return _isLoopbackOrUnspecifiedIpv4Bytes(raw.sublist(12, 16));
+        }
+      }
+      // IPv4-translated IPv6 (::ffff:0:0:0/96, RFC 2765 / SIIT)
+      if (raw[8] == 0xFF && raw[9] == 0xFF && raw[10] == 0 && raw[11] == 0) {
+        return _isLoopbackOrUnspecifiedIpv4Bytes(raw.sublist(12, 16));
+      }
+    }
+
+    // NAT64 well-known prefix (64:ff9b::/96, RFC 6052) and local-use prefix (64:ff9b:1::/48, RFC 8215)
+    if (raw[0] == 0x00 && raw[1] == 0x64 && raw[2] == 0xFF && raw[3] == 0x9B) {
+      if (raw[4] == 0x00 && raw[5] == 0x01) {
+        return _isLoopbackOrUnspecifiedIpv4Bytes(raw.sublist(12, 16));
+      }
+      var midZero = true;
+      for (var i = 4; i < 12; i++) {
+        if (raw[i] != 0) {
+          midZero = false;
+          break;
+        }
+      }
+      if (midZero) {
+        return _isLoopbackOrUnspecifiedIpv4Bytes(raw.sublist(12, 16));
+      }
+    }
+
     return false;
   }
 

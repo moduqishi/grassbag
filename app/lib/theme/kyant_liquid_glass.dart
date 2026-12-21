@@ -1,8 +1,9 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show kIsWeb, listEquals;
+import 'package:flutter/foundation.dart' show kIsWeb, listEquals, visibleForTesting;
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 import 'package:flutter/rendering.dart';
@@ -764,6 +765,77 @@ class KyantLiquidGlass extends StatefulWidget {
   final Clip clipBehavior;
   final bool markAsGlassAncestor;
 
+  /// Resolves the logical view-space transform for [target] using the exact
+  /// path executed by `_RenderKyantLiquidGlass` (`RenderObject.getTransformTo(null)`).
+  ///
+  /// Importantly, Flutter's `getTransformTo(null)` stops before `RenderView`
+  /// so `RenderView._rootTransform` (`devicePixelRatio` scaling) is NEVER
+  /// applied twice when uniforms multiply logical coordinates by `_dpr`.
+  @visibleForTesting
+  static Matrix4 debugResolveLogicalTransform(RenderObject target) =>
+      _RenderKyantLiquidGlass._resolveLogicalTransform(target);
+
+  /// Resolves the enclosing Impeller offscreen subpass bounds (or root physical
+  /// viewport bounds) using the exact path executed by `_RenderKyantLiquidGlass`.
+  @visibleForTesting
+  static Rect debugResolvePassPhysical(
+    RenderObject target, {
+    required double devicePixelRatio,
+    required Size rootPhysicalSize,
+  }) =>
+      _RenderKyantLiquidGlass._resolvePassPhysicalFor(
+        target,
+        devicePixelRatio,
+        rootPhysicalSize,
+      );
+
+  /// Computes the exact 48 physical-pixel fragment shader uniforms that
+  /// `_RenderKyantLiquidGlass` writes for [renderBox] at [devicePixelRatio].
+  @visibleForTesting
+  static Float64List debugComputeShaderUniforms({
+    required RenderBox renderBox,
+    required KyantLiquidGlassStyle style,
+    required BorderRadius borderRadius,
+    bool isCapsule = false,
+    bool isCircle = false,
+    bool isDark = false,
+    required double devicePixelRatio,
+    required Size rootPhysicalSize,
+    double visibility = 1.0,
+    Offset pressPos = Offset.zero,
+    double pressIntensity = 0.0,
+  }) {
+    final transform = _RenderKyantLiquidGlass._resolveLogicalTransform(renderBox);
+    final passPhysical = _RenderKyantLiquidGlass._resolvePassPhysicalFor(
+      renderBox,
+      devicePixelRatio,
+      rootPhysicalSize,
+    );
+    final clampedVis = visibility.clamp(0.0, 1.0);
+    final blur = style.blurRadius * clampedVis;
+    final hasExternalBlur = blur > _RenderKyantLiquidGlass._externalBlurThreshold;
+    final out = Float64List(48);
+    _RenderKyantLiquidGlass._populateUniforms(
+      out,
+      transform: transform,
+      passPhysical: passPhysical,
+      size: renderBox.size,
+      dpr: devicePixelRatio,
+      rootPhysicalSize: rootPhysicalSize,
+      style: style,
+      borderRadius: borderRadius,
+      isCircle: isCircle,
+      isCapsule: isCapsule,
+      isDark: isDark,
+      visibility: clampedVis,
+      pressPos: pressPos,
+      pressIntensity: pressIntensity.clamp(0.0, 1.0),
+      hasExternalBlur: hasExternalBlur,
+      inShaderBlurLogical: hasExternalBlur ? 0.0 : blur,
+    );
+    return out;
+  }
+
   @override
   State<KyantLiquidGlass> createState() => _KyantLiquidGlassState();
 }
@@ -1243,17 +1315,15 @@ class _RenderKyantLiquidGlass extends RenderProxyBox {
   ui.ImageFilter? _cachedBlurFilter;
   double _cachedBlurSigma = -1.0;
   ui.ImageFilter? _cachedShaderFilter;
-  final Matrix4 _lastWrittenTransform = Matrix4.identity();
-  final Matrix4 _scratchTransform = Matrix4.identity();
-  final List<RenderObject> _scratchAncestors = <RenderObject>[];
-  bool _hasWrittenTransform = false;
+  Matrix4? _lastWrittenTransform;
   Rect? _lastPassPhysical;
   Size? _lastWrittenSize;
   bool _uniformsDirty = true;
+  final Float64List _uniformBuf = Float64List(48);
 
   // Type-keyed classification for dynamic ImageFilter/ColorFilter render objects
   // (0 = no subpass, 1 = subpass if isRepaintBoundary, 2 = always subpass) so
-  // `node.runtimeType.toString()` runs at most once per class instead of per frame!
+  // `node.runtimeType.toString()` runs at most once per class instead of per frame.
   static final Map<Type, int> _subpassTypeCache = <Type, int>{};
 
   KyantLiquidGlassStyle _style;
@@ -1416,33 +1486,26 @@ class _RenderKyantLiquidGlass extends RenderProxyBox {
     return kind == 2;
   }
 
-  void _computeTransformToRootInto(RenderObject target, Matrix4 out) {
-    final chain = _scratchAncestors;
-    chain.clear();
-    for (RenderObject? cur = target; cur != null; cur = cur.parent) {
-      chain.add(cur);
-    }
-    out.setIdentity();
-    for (var i = chain.length - 1; i > 0; i--) {
-      chain[i].applyPaintTransform(chain[i - 1], out);
-    }
-    chain.clear();
-  }
+  /// Always delegate to Flutter's canonical `RenderObject.getTransformTo(null)`.
+  ///
+  /// Do NOT hand-roll ancestor walks up to `cur == null`: `RenderView` is the
+  /// root node and its `applyPaintTransform` multiplies by `_rootTransform`
+  /// (`devicePixelRatio` scaling). Flutter's `getTransformTo(null)` explicitly
+  /// stops at `fromPath.length - 2` (before `RenderView`) so the returned
+  /// matrix is guaranteed to stay in logical view coordinates rather than
+  /// physical pixels (which would cause `dpr^2` offset/size/radius corruption).
+  static Matrix4 _resolveLogicalTransform(RenderObject target) =>
+      target.getTransformTo(null);
 
-  static bool _matrixStorageEquals(Matrix4 a, Matrix4 b) {
-    final sa = a.storage;
-    final sb = b.storage;
-    for (var i = 0; i < 16; i++) {
-      if (sa[i] != sb[i]) return false;
-    }
-    return true;
-  }
-
-  Rect _resolvePassPhysical() {
+  static Rect _resolvePassPhysicalFor(
+    RenderObject target,
+    double dpr,
+    Size rootPhysicalSize,
+  ) {
     // Check if an ancestor Impeller offscreen EntityPass (`BackdropFilter`, `ShaderMask`,
     // fractional `OpacityLayer`, `ImageFiltered`, or `antiAliasWithSaveLayer`) wraps this
     // subtree so `uPassSize` and `uBoxBounds` stay 0.00px locked to `FlutterFragCoord()`!
-    RenderObject? node = parent;
+    RenderObject? node = target.parent;
     while (node != null) {
       if (node is RenderBox &&
           node.attached &&
@@ -1450,20 +1513,142 @@ class _RenderKyantLiquidGlass extends RenderProxyBox {
           _opensOffscreenSubpass(node)) {
         final local = Offset.zero & node.size;
         final global = MatrixUtils.transformRect(node.getTransformTo(null), local);
-        final rootLogical = Offset.zero & (_rootPhysicalSize / _dpr);
+        final rootLogical = Offset.zero & (rootPhysicalSize / dpr);
         final clipped = global.intersect(rootLogical);
         if (!clipped.isEmpty) {
           return Rect.fromLTRB(
-            (clipped.left * _dpr).floorToDouble(),
-            (clipped.top * _dpr).floorToDouble(),
-            (clipped.right * _dpr).ceilToDouble(),
-            (clipped.bottom * _dpr).ceilToDouble(),
+            (clipped.left * dpr).floorToDouble(),
+            (clipped.top * dpr).floorToDouble(),
+            (clipped.right * dpr).ceilToDouble(),
+            (clipped.bottom * dpr).ceilToDouble(),
           );
         }
       }
       node = node.parent;
     }
-    return Offset.zero & _rootPhysicalSize;
+    return Offset.zero & rootPhysicalSize;
+  }
+
+  Rect _resolvePassPhysical() =>
+      _resolvePassPhysicalFor(this, _dpr, _rootPhysicalSize);
+
+  static void _populateUniforms(
+    Float64List out, {
+    required Matrix4 transform,
+    required Rect passPhysical,
+    required Size size,
+    required double dpr,
+    required Size rootPhysicalSize,
+    required KyantLiquidGlassStyle style,
+    required BorderRadius borderRadius,
+    required bool isCircle,
+    required bool isCapsule,
+    required bool isDark,
+    required double visibility,
+    required Offset pressPos,
+    required double pressIntensity,
+    required bool hasExternalBlur,
+    required double inShaderBlurLogical,
+  }) {
+    final boxGlobal = MatrixUtils.transformRect(transform, Offset.zero & size);
+    final boxPhysOriginX = boxGlobal.left * dpr - passPhysical.left;
+    final boxPhysOriginY = boxGlobal.top * dpr - passPhysical.top;
+    final boxPhysW = math.max(1.0, boxGlobal.width * dpr);
+    final boxPhysH = math.max(1.0, boxGlobal.height * dpr);
+
+    final scaleFactor = size.shortestSide > 0
+        ? (boxGlobal.shortestSide / size.shortestSide).clamp(0.1, 4.0)
+        : 1.0;
+    final maxPhysR = math.min(boxPhysW, boxPhysH) * 0.5;
+    final double rTL;
+    final double rTR;
+    final double rBR;
+    final double rBL;
+    if (isCircle || isCapsule) {
+      rTL = maxPhysR;
+      rTR = maxPhysR;
+      rBR = maxPhysR;
+      rBL = maxPhysR;
+    } else {
+      final k = scaleFactor * dpr;
+      rTL = (borderRadius.topLeft.x * k).clamp(0.0, maxPhysR);
+      rTR = (borderRadius.topRight.x * k).clamp(0.0, maxPhysR);
+      rBR = (borderRadius.bottomRight.x * k).clamp(0.0, maxPhysR);
+      rBL = (borderRadius.bottomLeft.x * k).clamp(0.0, maxPhysR);
+    }
+
+    final sx = size.width > 0 ? boxGlobal.width / size.width : 1.0;
+    final sy = size.height > 0 ? boxGlobal.height / size.height : 1.0;
+    final effScaleDpr = scaleFactor * dpr;
+
+    final s = style;
+    final angleRad = s.highlightAngleDeg * (math.pi / 180.0);
+
+    // 0..1: uPassSize
+    out[0] = math.max(1.0, passPhysical.width);
+    out[1] = math.max(1.0, passPhysical.height);
+    // 2..5: uBoxBounds
+    out[2] = boxPhysOriginX;
+    out[3] = boxPhysOriginY;
+    out[4] = boxPhysW;
+    out[5] = boxPhysH;
+    // 6..9: uCornerRadii
+    out[6] = rTL;
+    out[7] = rTR;
+    out[8] = rBR;
+    out[9] = rBL;
+    // 10..13: uLensParams
+    out[10] = s.refractionHeight * effScaleDpr * visibility;
+    out[11] = s.refractionAmount * effScaleDpr * visibility;
+    out[12] = s.depthEffect ? 1.0 : 0.0;
+    out[13] = s.chromaticAberration * visibility;
+    // 14..17: uColorControls
+    out[14] = s.brightness;
+    out[15] = s.contrast;
+    out[16] = s.saturation;
+    out[17] = visibility;
+    // 18..21: uSurfaceColor (straight RGBA)
+    out[18] = s.surfaceColor.r;
+    out[19] = s.surfaceColor.g;
+    out[20] = s.surfaceColor.b;
+    out[21] = s.surfaceColor.a;
+    // 22..25: uTintColor (straight RGBA)
+    out[22] = s.tintColor.r;
+    out[23] = s.tintColor.g;
+    out[24] = s.tintColor.b;
+    out[25] = s.tintColor.a;
+    // 26..29: uHighlightParams
+    out[26] = s.highlightKind.shaderValue;
+    out[27] = s.highlightAlpha;
+    out[28] = angleRad;
+    out[29] = s.highlightFalloff;
+    // 30..33: uEdgeParams
+    out[30] = s.highlightWidth * dpr;
+    out[31] = s.highlightBlur * dpr;
+    out[32] = s.innerShadowRadius * effScaleDpr;
+    out[33] = s.innerShadowAlpha;
+    // 34..37: uInteractiveParams
+    out[34] = pressPos.dx * sx * dpr;
+    out[35] = pressPos.dy * sy * dpr;
+    out[36] = pressIntensity;
+    out[37] = hasExternalBlur ? 1.0 : 0.0;
+    // 38..41: uExtraParams
+    out[38] = s.ambientEdgeDarken;
+    out[39] = isDark ? 1.0 : 0.0;
+    // Regular uses a dimensionless control, never the fallback blur in px.
+    out[40] = s.regularSamples > 0
+        ? (s.diffusion ?? 0.5)
+        : (hasExternalBlur ? 0.0 : inShaderBlurLogical * effScaleDpr);
+    out[41] = s.specularSheen;
+    // 42..43: Regular field radius and total flat-body texture reads.
+    out[42] = s.regularFieldRadius(size.shortestSide * 0.5) * effScaleDpr;
+    out[43] = s.regularBodyReads.toDouble();
+    // Impeller may elide an ancestor saveLayer. Pass both origins so the
+    // shader can use the actual backdrop size to recognize the root pass.
+    out[44] = rootPhysicalSize.width;
+    out[45] = rootPhysicalSize.height;
+    out[46] = passPhysical.left;
+    out[47] = passPhysical.top;
   }
 
   void _writeUniforms(
@@ -1475,108 +1660,29 @@ class _RenderKyantLiquidGlass extends RenderProxyBox {
     final shader = _shader;
     if (shader == null || size.isEmpty) return;
 
-    final boxGlobal = MatrixUtils.transformRect(transform, Offset.zero & size);
-    final boxPhysOriginX = boxGlobal.left * _dpr - passPhysical.left;
-    final boxPhysOriginY = boxGlobal.top * _dpr - passPhysical.top;
-    final boxPhysW = math.max(1.0, boxGlobal.width * _dpr);
-    final boxPhysH = math.max(1.0, boxGlobal.height * _dpr);
-
-    final scaleFactor = size.shortestSide > 0
-        ? (boxGlobal.shortestSide / size.shortestSide).clamp(0.1, 4.0)
-        : 1.0;
-    final maxPhysR = math.min(boxPhysW, boxPhysH) * 0.5;
-    final double rTL;
-    final double rTR;
-    final double rBR;
-    final double rBL;
-    if (_isCircle || _isCapsule) {
-      rTL = maxPhysR;
-      rTR = maxPhysR;
-      rBR = maxPhysR;
-      rBL = maxPhysR;
-    } else {
-      final k = scaleFactor * _dpr;
-      rTL = (_borderRadius.topLeft.x * k).clamp(0.0, maxPhysR);
-      rTR = (_borderRadius.topRight.x * k).clamp(0.0, maxPhysR);
-      rBR = (_borderRadius.bottomRight.x * k).clamp(0.0, maxPhysR);
-      rBL = (_borderRadius.bottomLeft.x * k).clamp(0.0, maxPhysR);
+    _populateUniforms(
+      _uniformBuf,
+      transform: transform,
+      passPhysical: passPhysical,
+      size: size,
+      dpr: _dpr,
+      rootPhysicalSize: _rootPhysicalSize,
+      style: _style,
+      borderRadius: _borderRadius,
+      isCircle: _isCircle,
+      isCapsule: _isCapsule,
+      isDark: _isDark,
+      visibility: _visibility,
+      pressPos: _pressPos,
+      pressIntensity: _pressIntensity,
+      hasExternalBlur: hasExternalBlur,
+      inShaderBlurLogical: inShaderBlurLogical,
+    );
+    for (var i = 0; i < 48; i++) {
+      shader.setFloat(i, _uniformBuf[i]);
     }
 
-    final sx = size.width > 0 ? boxGlobal.width / size.width : 1.0;
-    final sy = size.height > 0 ? boxGlobal.height / size.height : 1.0;
-    final effScaleDpr = scaleFactor * _dpr;
-
-    final s = _style;
-    final angleRad = s.highlightAngleDeg * (math.pi / 180.0);
-
-    // 0..1: uPassSize
-    shader.setFloat(0, math.max(1.0, passPhysical.width));
-    shader.setFloat(1, math.max(1.0, passPhysical.height));
-    // 2..5: uBoxBounds
-    shader.setFloat(2, boxPhysOriginX);
-    shader.setFloat(3, boxPhysOriginY);
-    shader.setFloat(4, boxPhysW);
-    shader.setFloat(5, boxPhysH);
-    // 6..9: uCornerRadii
-    shader.setFloat(6, rTL);
-    shader.setFloat(7, rTR);
-    shader.setFloat(8, rBR);
-    shader.setFloat(9, rBL);
-    // 10..13: uLensParams
-    shader.setFloat(10, s.refractionHeight * effScaleDpr * _visibility);
-    shader.setFloat(11, s.refractionAmount * effScaleDpr * _visibility);
-    shader.setFloat(12, s.depthEffect ? 1.0 : 0.0);
-    shader.setFloat(13, s.chromaticAberration * _visibility);
-    // 14..17: uColorControls
-    shader.setFloat(14, s.brightness);
-    shader.setFloat(15, s.contrast);
-    shader.setFloat(16, s.saturation);
-    shader.setFloat(17, _visibility);
-    // 18..21: uSurfaceColor (straight RGBA)
-    shader.setFloat(18, s.surfaceColor.r);
-    shader.setFloat(19, s.surfaceColor.g);
-    shader.setFloat(20, s.surfaceColor.b);
-    shader.setFloat(21, s.surfaceColor.a);
-    // 22..25: uTintColor (straight RGBA)
-    shader.setFloat(22, s.tintColor.r);
-    shader.setFloat(23, s.tintColor.g);
-    shader.setFloat(24, s.tintColor.b);
-    shader.setFloat(25, s.tintColor.a);
-    // 26..29: uHighlightParams
-    shader.setFloat(26, s.highlightKind.shaderValue);
-    shader.setFloat(27, s.highlightAlpha);
-    shader.setFloat(28, angleRad);
-    shader.setFloat(29, s.highlightFalloff);
-    // 30..33: uEdgeParams
-    shader.setFloat(30, s.highlightWidth * _dpr);
-    shader.setFloat(31, s.highlightBlur * _dpr);
-    shader.setFloat(32, s.innerShadowRadius * effScaleDpr);
-    shader.setFloat(33, s.innerShadowAlpha);
-    // 34..37: uInteractiveParams
-    shader.setFloat(34, _pressPos.dx * sx * _dpr);
-    shader.setFloat(35, _pressPos.dy * sy * _dpr);
-    shader.setFloat(36, _pressIntensity);
-    shader.setFloat(37, hasExternalBlur ? 1.0 : 0.0);
-    // 38..41: uExtraParams
-    shader.setFloat(38, s.ambientEdgeDarken);
-    shader.setFloat(39, _isDark ? 1.0 : 0.0);
-    // Regular uses a dimensionless control, never the fallback blur in px.
-    shader.setFloat(40, s.regularSamples > 0
-        ? (s.diffusion ?? 0.5)
-        : (hasExternalBlur ? 0.0 : inShaderBlurLogical * effScaleDpr));
-    shader.setFloat(41, s.specularSheen);
-    // 42..43: Regular field radius and total flat-body texture reads.
-    shader.setFloat(42, s.regularFieldRadius(size.shortestSide * 0.5) * effScaleDpr);
-    shader.setFloat(43, s.regularBodyReads.toDouble());
-    // Impeller may elide an ancestor saveLayer. Pass both origins so the
-    // shader can use the actual backdrop size to recognize the root pass.
-    shader.setFloat(44, _rootPhysicalSize.width);
-    shader.setFloat(45, _rootPhysicalSize.height);
-    shader.setFloat(46, passPhysical.left);
-    shader.setFloat(47, passPhysical.top);
-
-    _lastWrittenTransform.setFrom(transform);
-    _hasWrittenTransform = true;
+    _lastWrittenTransform = transform;
     _lastPassPhysical = passPhysical;
     _lastWrittenSize = size;
     _uniformsDirty = false;
@@ -1585,13 +1691,13 @@ class _RenderKyantLiquidGlass extends RenderProxyBox {
   void _syncFilterForComposite(_KyantBackdropFilterLayer layer) {
     final shader = _shader;
     if (!attached || shader == null || !hasSize || size.isEmpty) return;
+    Matrix4 currentTransform;
     try {
-      _computeTransformToRootInto(this, _scratchTransform);
+      currentTransform = _resolveLogicalTransform(this);
     } catch (_) {
-      _scratchAncestors.clear();
       return;
     }
-    final filter = _lensFilter(_scratchTransform, _resolvePassPhysical());
+    final filter = _lensFilter(currentTransform, _resolvePassPhysical());
     if (layer.filter != filter) layer.filter = filter;
   }
 
@@ -1601,10 +1707,9 @@ class _RenderKyantLiquidGlass extends RenderProxyBox {
     final cached = _cachedShaderFilter;
     if (cached != null &&
         !_uniformsDirty &&
-        _hasWrittenTransform &&
         _lastWrittenSize == size &&
         passPhysical == _lastPassPhysical &&
-        _matrixStorageEquals(transform, _lastWrittenTransform)) {
+        MatrixUtils.matrixEquals(transform, _lastWrittenTransform)) {
       return cached;
     }
     final blur = _style.blurRadius * _visibility;
@@ -1701,11 +1806,11 @@ class _RenderKyantLiquidGlass extends RenderProxyBox {
 
     // 2. Write exact physical-pixel uniforms for this frame (and re-sync automatically
     //    at composite time inside `_KyantBackdropFilterLayer.addToScene` if scrolled/moved!)
-    _computeTransformToRootInto(this, _scratchTransform);
+    final transform = _resolveLogicalTransform(this);
     final passPhysical = _resolvePassPhysical();
     final effectiveBlur = _style.blurRadius * _visibility;
     final hasExternalBlur = effectiveBlur > _externalBlurThreshold;
-    final lensFilter = _lensFilter(_scratchTransform, passPhysical);
+    final lensFilter = _lensFilter(transform, passPhysical);
 
     if (hasExternalBlur) {
       if (_cachedBlurFilter == null || (_cachedBlurSigma - effectiveBlur).abs() > 0.01) {

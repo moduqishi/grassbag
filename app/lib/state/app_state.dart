@@ -3047,7 +3047,47 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   bool _launchSplashCompleted = false;
   bool _deferredPostFirstFrameStarted = false;
   Timer? _postFirstFrameFallbackTimer;
+  final Set<Timer> _startupHydrationTimers = <Timer>{};
   List<String> _deferredInactiveHostIds = const <String>[];
+
+  Future<T> _awaitStartupIoBounded<T>(
+    Future<T> Function() run, {
+    required T fallback,
+    Duration timeout = const Duration(milliseconds: 1200),
+  }) {
+    if (!GrassBagStorage.isLiveNativeRuntime) {
+      try {
+        return run().catchError((_) => fallback);
+      } catch (_) {
+        return Future<T>.value(fallback);
+      }
+    }
+    final completer = Completer<T>();
+    Timer? timer;
+    void finish(T value) {
+      final active = timer;
+      if (active != null) {
+        active.cancel();
+        _startupHydrationTimers.remove(active);
+        timer = null;
+      }
+      if (!completer.isCompleted) {
+        completer.complete(value);
+      }
+    }
+
+    timer = Timer(timeout, () => finish(fallback));
+    _startupHydrationTimers.add(timer!);
+    try {
+      run().then(
+        finish,
+        onError: (_) => finish(fallback),
+      );
+    } catch (_) {
+      finish(fallback);
+    }
+    return completer.future;
+  }
 
   @visibleForTesting
   bool get deferredPostFirstFrameTasksStarted => _deferredPostFirstFrameStarted;
@@ -6617,10 +6657,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     );
     final preSnapRaw = preloadedInitialStartupSnapshot?[initialActiveHostId];
     final preSnap = preSnapRaw is Map
-        ? _parseStartupSnapshotMap(
-            Map<String, dynamic>.from(preSnapRaw),
-            _hostOriginKeyForHost(initialActiveHost),
-          )
+        ? (() {
+            try {
+              return _parseStartupSnapshotMap(
+                Map<String, dynamic>.from(preSnapRaw),
+                _hostOriginKeyForHost(initialActiveHost),
+              );
+            } catch (_) {
+              return null;
+            }
+          })()
         : null;
     final initialSessions = preSnap?.sessions ?? const <ChatSessionItem>[];
     final initialWorkspaces = preSnap?.workspaces ?? const <WorkspaceItem>[];
@@ -6634,9 +6680,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             'state': {'status': 'signed-in', 'phase': 'signed-in'},
           }
         : null;
-    final initialSessionBranches = _parseSessionBranchesFromContext(
-      preloadedInitialHostContexts?[initialActiveHostId],
-    );
+    final initialSessionBranches = (() {
+      try {
+        return _parseSessionBranchesFromContext(
+          preloadedInitialHostContexts?[initialActiveHostId],
+        );
+      } catch (_) {
+        return const <String, SessionBranchNode>{};
+      }
+    })();
 
     final initialActivePermissionId =
         (preSnap != null && preSnap.activePermissionId.isNotEmpty)
@@ -7097,6 +7149,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         _hostOriginKey(hostId),
       );
 
+  static int? _safeIntOrNull(Object? raw) {
+    if (raw is int) return raw;
+    if (raw is num) return raw.isFinite ? raw.toInt() : null;
+    if (raw is String) return int.tryParse(raw.trim());
+    return null;
+  }
+
   static ({
     List<ChatSessionItem> sessions,
     List<WorkspaceItem> workspaces,
@@ -7118,6 +7177,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     List<PermissionTier> permissionTiers,
   })? _parseStartupSnapshotMap(Map<String, dynamic>? raw, String curOrigin) {
     if (raw == null || raw.isEmpty) return null;
+    try {
     final savedOrigin = raw['origin']?.toString().trim().toLowerCase() ?? '';
     if (savedOrigin.isNotEmpty && curOrigin.isNotEmpty && savedOrigin != curOrigin) {
       return null;
@@ -7129,7 +7189,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         if (item is! Map) continue;
         final id = item['id']?.toString() ?? '';
         if (id.isEmpty) continue;
-        final updatedAt = (item['updatedAt'] as num?)?.toInt();
+        final updatedAt = _safeIntOrNull(item['updatedAt']);
         sessions.add(
           ChatSessionItem(
             id: id,
@@ -7162,7 +7222,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             path: path,
             branch: item['branch']?.toString() ?? '',
             explicit: item['explicit'] == true,
-            sessionCount: (item['sessionCount'] as num?)?.toInt() ?? 0,
+            sessionCount: _safeIntOrNull(item['sessionCount']) ?? 0,
           ),
         );
       }
@@ -7186,7 +7246,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             if (m['efforts'] is List) {
               for (final ef in m['efforts'] as List) {
                 if (ef is Map) {
-                  efforts.add(ModelEffortOption.fromJson(Map<String, dynamic>.from(ef)));
+                  try {
+                    efforts.add(
+                      ModelEffortOption.fromJson(
+                        <String, dynamic>{
+                          for (final e in ef.entries) e.key.toString(): e.value,
+                        },
+                      ),
+                    );
+                  } catch (_) {}
                 }
               }
             }
@@ -7203,8 +7271,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 description: m['description']?.toString() ?? '',
                 efforts: efforts,
                 defaultEffort: m['defaultEffort']?.toString() ?? '',
-                contextWindow: (m['contextWindow'] as num?)?.toInt(),
-                maxTokens: (m['maxTokens'] as num?)?.toInt(),
+                contextWindow: _safeIntOrNull(m['contextWindow']),
+                maxTokens: _safeIntOrNull(m['maxTokens']),
                 inputModalities: mods,
               ),
             );
@@ -7222,11 +7290,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         }
       }
     }
-    final routableProviders = (raw['routableProviders'] as List<dynamic>?)
-            ?.map((e) => e.toString())
+    final rawRoutable = raw['routableProviders'];
+    final routableProviders = rawRoutable is List
+        ? rawRoutable
+            .map((e) => e.toString())
             .where((e) => e.isNotEmpty)
-            .toList(growable: false) ??
-        const <String>[];
+            .toList(growable: false)
+        : const <String>[];
     final activeWs = raw['activeWorkspace']?.toString() ?? '';
     final activeModelId = raw['activeModelId']?.toString() ?? '';
     final rawPermId = raw['activePermissionId']?.toString().trim() ?? '';
@@ -7258,10 +7328,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             removable: item['removable'] == true,
             enabled: item['enabled'] != false,
             pendingRestart: item['pendingRestart'] == true,
-            pluginCount: item['pluginCount'] is num ? (item['pluginCount'] as num).toInt() : null,
+            pluginCount: _safeIntOrNull(item['pluginCount']),
             hasPersona: item['hasPersona'] is bool ? item['hasPersona'] as bool : null,
             bundled: item['bundled'] == true,
-            bundledRev: item['bundledRev'] is num ? (item['bundledRev'] as num).toInt() : null,
+            bundledRev: _safeIntOrNull(item['bundledRev']),
           ),
         );
       }
@@ -7316,6 +7386,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       teamMode: teamMode,
       permissionTiers: permissionTiers,
     );
+    } catch (_) {
+      return null;
+    }
   }
 
   void _attachAndroidNativeEventStream() {
@@ -7835,19 +7908,53 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         : null;
 
     final storage = GrassBagStorage.instance;
+    const ioTimeout = Duration(milliseconds: 1200);
+    var userSwitchedDuringHydrate = _hostConnectGen != initialGen;
+    var bootGen = _hostConnectGen;
+    ManagedHost? webUpdatedLocal;
+    final inactiveRemoteHostIdsToHydrate = <String>[];
+    try {
     final loaded = await Future.wait<Object?>([
-      preloadedInitialPrefs != null ? Future.value(preloadedInitialPrefs) : storage.loadPrefs(),
+      preloadedInitialPrefs != null
+          ? Future<Map<String, dynamic>?>.value(preloadedInitialPrefs)
+          : _awaitStartupIoBounded<Map<String, dynamic>?>(
+              storage.loadPrefs,
+              fallback: null,
+              timeout: ioTimeout,
+            ),
       preloadedInitialHosts != null
-          ? Future.value(preloadedInitialHosts)
-          : storage.loadSavedHosts(),
+          ? Future<List<Map<String, dynamic>>?>.value(preloadedInitialHosts)
+          : _awaitStartupIoBounded<List<Map<String, dynamic>>?>(
+              storage.loadSavedHosts,
+              fallback: null,
+              timeout: ioTimeout,
+            ),
       preloadedInitialHostContexts != null
-          ? Future.value(preloadedInitialHostContexts)
-          : _hydrateHostContexts(),
+          ? Future<Map<String, Map<String, dynamic>>?>.value(preloadedInitialHostContexts)
+          : _awaitStartupIoBounded<Map<String, Map<String, dynamic>>?>(
+              _hydrateHostContexts,
+              fallback: null,
+              timeout: ioTimeout,
+            ),
       preloadedInitialStartupSnapshot != null
-          ? Future.value(preloadedInitialStartupSnapshot)
-          : storage.loadStartupSnapshot(),
-      storage.loadOfflineHistory(),
-      earlyThermalLevelFuture ?? Future<int?>.value(null),
+          ? Future<Map<String, dynamic>?>.value(preloadedInitialStartupSnapshot)
+          : _awaitStartupIoBounded<Map<String, dynamic>>(
+              storage.loadStartupSnapshot,
+              fallback: const <String, dynamic>{},
+              timeout: ioTimeout,
+            ),
+      _awaitStartupIoBounded<Map<String, dynamic>>(
+        storage.loadOfflineHistory,
+        fallback: const <String, dynamic>{},
+        timeout: ioTimeout,
+      ),
+      earlyThermalLevelFuture != null
+          ? _awaitStartupIoBounded<int?>(
+              () => earlyThermalLevelFuture,
+              fallback: null,
+              timeout: ioTimeout,
+            )
+          : Future<int?>.value(null),
     ]);
     final prefs = loaded[0] as Map<String, dynamic>?;
     final savedHosts = loaded[1] as List<Map<String, dynamic>>?;
@@ -7882,7 +7989,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
     List<ManagedHost>? restoredHosts;
     String? restoredActiveHostId;
-    final inactiveRemoteHostIdsToHydrate = <String>[];
     if (savedHosts != null && savedHosts.isNotEmpty) {
       const legacyDemoAddresses = {'https://dsh.myhost.dev', 'http://192.168.1.24:3080'};
       final localUri = Uri.tryParse(state.localHost.address);
@@ -7933,12 +8039,20 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         if (earlyActiveSecretsFuture != null &&
             activeSecretCandidate.id == preloadedRemoteActiveId &&
             !activeSecretCandidate.isLocal) {
-          activeSecrets = await earlyActiveSecretsFuture;
+          activeSecrets = await _awaitStartupIoBounded<Map<String, String?>>(
+            () => earlyActiveSecretsFuture,
+            fallback: const <String, String?>{},
+            timeout: ioTimeout,
+          );
         } else {
-          activeSecrets = await native.getSecretsBatch([
-            'host_token_${activeSecretCandidate.id}',
-            'host_cookie_${activeSecretCandidate.id}',
-          ]);
+          activeSecrets = await _awaitStartupIoBounded<Map<String, String?>>(
+            () => native.getSecretsBatch([
+              'host_token_${activeSecretCandidate.id}',
+              'host_cookie_${activeSecretCandidate.id}',
+            ]),
+            fallback: const <String, String?>{},
+            timeout: ioTimeout,
+          );
         }
       }
       if (!mounted) return;
@@ -7974,7 +8088,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     // 4. SINGLE ATOMIC HYDRATION COMMIT: merge prefs, hosts, thermal relief, warm startup
     //    snapshot, cached last-session turns, and initial connect phase into ONE `state` emit
     //    so cold startup NEVER triggers cascading full-shell rebuilds or glass-tier flashes!
-    final userSwitchedDuringHydrate = _hostConnectGen != initialGen;
+    userSwitchedDuringHydrate = _hostConnectGen != initialGen;
     final hasNewSavedContexts =
         preloadedInitialHostContexts == null && savedContexts != null && savedContexts.isNotEmpty;
     var nextState = state;
@@ -8255,8 +8369,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
 
     // Fold initial platform connect/loading phase into the SAME single atomic commit!
-    final bootGen = _hostConnectGen;
-    ManagedHost? webUpdatedLocal;
+    bootGen = _hostConnectGen;
     if (!userSwitchedDuringHydrate) {
       if (isAndroid) {
         if (nextState.activeHost.isLocal) {
@@ -8310,6 +8423,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
     // Commit ALL cold-start storage/snapshot/thermal/connect-phase hydration ATOMICALLY in ONE shot!
     state = nextState.copyWith(startupStorageHydrated: true);
+    } catch (e) {
+      debugPrint('[GrassBag] _hydrateFromStorageAndNative recovered from error: $e');
+    } finally {
+      if (mounted && !state.startupStorageHydrated) {
+        state = state.copyWith(startupStorageHydrated: true);
+      }
+    }
 
     // Defer inactive remote hosts' Keystore secrets until post-splash / post-first-frame!
     if (inactiveRemoteHostIdsToHydrate.isNotEmpty) {
@@ -10538,6 +10658,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _lastToastAt = now;
     _postFirstFrameFallbackTimer?.cancel();
     _postFirstFrameFallbackTimer = null;
+    for (final timer in _startupHydrationTimers) {
+      timer.cancel();
+    }
+    _startupHydrationTimers.clear();
     _toastTimer?.cancel();
     final id = ++_toastSeq;
     state = state.copyWith(
@@ -10557,6 +10681,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (!mounted) return;
     _postFirstFrameFallbackTimer?.cancel();
     _postFirstFrameFallbackTimer = null;
+    for (final timer in _startupHydrationTimers) {
+      timer.cancel();
+    }
+    _startupHydrationTimers.clear();
     _toastTimer?.cancel();
     if (state.toast == null) return;
     state = state.copyWith(clearToast: true);
@@ -34110,6 +34238,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _appUpdateMirrorProbeAbort = null;
     _postFirstFrameFallbackTimer?.cancel();
     _postFirstFrameFallbackTimer = null;
+    for (final timer in _startupHydrationTimers) {
+      timer.cancel();
+    }
+    _startupHydrationTimers.clear();
     _toastTimer?.cancel();
     _streamCoalesceTimer?.cancel();
     _streamWatchdogTimer?.cancel();

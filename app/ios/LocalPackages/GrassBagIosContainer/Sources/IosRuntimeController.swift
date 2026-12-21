@@ -53,6 +53,8 @@ public final class IosRuntimeController {
 
   private var pathMonitor: NWPathMonitor?
   private var isMeteredNetwork = false
+  private var lastNetworkPathFingerprint: String? = nil
+  private var lastWorkerNetworkNotifyAt: Date = .distantPast
 
   private var engineState: String = "stopped"
   private var engineRunning: Bool = false
@@ -625,19 +627,73 @@ public final class IosRuntimeController {
     monitor.pathUpdateHandler = { [weak self] path in
       guard let self else { return }
       let metered = path.isExpensive || path.isConstrained
+      let ifaceSummary = [
+        path.usesInterfaceType(.wifi) ? "wifi" : "",
+        path.usesInterfaceType(.cellular) ? "cell" : "",
+        path.usesInterfaceType(.wiredEthernet) ? "wired" : "",
+        path.usesInterfaceType(.other) ? "other" : "",
+      ].filter { !$0.isEmpty }.joined(separator: ",")
+      let proxyInfo = self.currentEffectiveProxyInfo()
+      let fingerprint = "\(path.status)|\(ifaceSummary)|m=\(metered)|v4=\(path.supportsIPv4)|v6=\(path.supportsIPv6)|p=\(proxyInfo.proxyUrl)"
+
       self.stateLock.lock()
-      let changed = (metered != self.isMeteredNetwork)
+      let meteredChanged = (metered != self.isMeteredNetwork)
       self.isMeteredNetwork = metered
+      let prevFingerprint = self.lastNetworkPathFingerprint
+      self.lastNetworkPathFingerprint = fingerprint
+      let pathChanged = (prevFingerprint != nil && prevFingerprint != fingerprint)
       self.stateLock.unlock()
+
       if GbIshBridge.shared.isBooted {
         GbIshBridge.shared.refreshSystemDns()
       }
-      if changed {
+      if pathChanged {
+        self.notifyWorkerNetworkChanged(reason: "network_path_changed")
+      }
+      if meteredChanged || pathChanged {
         self.emit("network_changed", [:])
       }
     }
     monitor.start(queue: DispatchQueue(label: "dev.grassbag.ios.net-monitor", qos: .utility))
     self.pathMonitor = monitor
+  }
+
+  private func currentEffectiveProxyInfo() -> (proxyUrl: String, noProxy: String) {
+    stateLock.lock()
+    let proxyEnabled = useSystemProxy
+    stateLock.unlock()
+    if !proxyEnabled {
+      return ("", Self.buildNoProxyList(nil))
+    }
+    return resolveSystemProxyInfo()
+  }
+
+  private func notifyWorkerNetworkChanged(reason: String, force: Bool = false) {
+    stateLock.lock()
+    let running = engineRunning
+    let now = Date()
+    let withinDebounce = !force && now.timeIntervalSince(lastWorkerNetworkNotifyAt) < 0.4
+    if running && !withinDebounce {
+      lastWorkerNetworkNotifyAt = now
+    }
+    stateLock.unlock()
+    guard running, !withinDebounce, GbNodeMobileBridge.shared.isStarted, currentSupervisorPort() > 0 else {
+      return
+    }
+    let proxyInfo = currentEffectiveProxyInfo()
+    workerQueue.async { [weak self] in
+      guard let self else { return }
+      _ = self.callSupervisor(
+        method: "POST",
+        path: "/v1/worker/network-changed",
+        body: [
+          "reason": reason,
+          "proxyUrl": proxyInfo.proxyUrl,
+          "noProxy": proxyInfo.noProxy,
+        ],
+        timeoutSec: 3.0
+      )
+    }
   }
 
   private func endBackgroundKeepAliveWindow(onlyIfMatching expectedBox: BackgroundTaskBox? = nil) {
@@ -712,7 +768,11 @@ public final class IosRuntimeController {
     stateLock.unlock()
     if wasRunning {
       workerQueue.async { [weak self] in
-        _ = self?.ensureLocalEngineHealthy(trigger: "foreground", allowRestart: true)
+        guard let self else { return }
+        _ = self.ensureLocalEngineHealthy(trigger: "foreground", allowRestart: true)
+        // iOS silently reclaims background TCP/TLS sockets (NECP) without triggering NWPathMonitor;
+        // purge idle Undici / http(s).globalAgent sockets immediately on foreground resume.
+        self.notifyWorkerNetworkChanged(reason: "foreground_resume", force: true)
       }
     }
   }
@@ -2283,7 +2343,9 @@ public final class IosRuntimeController {
 
     // 3. Ask supervisor to launch `@deepseek-ai/dsh` + `dsh-gbridge` Worker
     let workerRpcStart = ProcessInfo.processInfo.systemUptime
-    let proxyUrl = proxyEnabled ? resolveSystemHttpProxyUrl() : ""
+    let proxyInfo: (proxyUrl: String, noProxy: String) = proxyEnabled
+      ? resolveSystemProxyInfo()
+      : (proxyUrl: "", noProxy: Self.buildNoProxyList(nil))
     let startBody: [String: Any] = [
       "engineDir": slotDirectory(curSlot).path,
       "gbridgeDir": gbridgeDir.path,
@@ -2296,7 +2358,8 @@ public final class IosRuntimeController {
       "bridgePort": 13180,
       "bridgeSocketPath": "",
       "bridgeToken": tok,
-      "proxyUrl": proxyUrl,
+      "proxyUrl": proxyInfo.proxyUrl,
+      "noProxy": proxyInfo.noProxy,
       "thermalReliefLevel": thermalLevel,
       "fullWebUi": fullWebUi,
     ]
@@ -2431,15 +2494,69 @@ public final class IosRuntimeController {
     return true
   }
 
-  private func resolveSystemHttpProxyUrl() -> String {
-    guard let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any],
-          (settings[kCFNetworkProxiesHTTPEnable as String] as? NSNumber)?.boolValue == true,
-          let host = settings[kCFNetworkProxiesHTTPProxy as String] as? String,
-          let port = settings[kCFNetworkProxiesHTTPPort as String] as? NSNumber,
-          !host.isEmpty && port.intValue > 0 else {
+  internal static func normalizeSystemProxyUrl(rawHost: String?, port: Int) -> String {
+    guard port >= 1 && port <= 65535 else { return "" }
+    var host = (rawHost ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !host.isEmpty else { return "" }
+    if let range = host.range(of: "^https?://", options: [.regularExpression, .caseInsensitive]) {
+      host.removeSubrange(range)
+    }
+    while host.hasSuffix("/") {
+      host.removeLast()
+    }
+    guard !host.isEmpty else { return "" }
+    if host.contains("/") || host.contains("@") || host.rangeOfCharacter(from: .whitespacesAndNewlines) != nil {
       return ""
     }
-    return "http://\(host):\(port.intValue)"
+    let formattedHost = (host.contains(":") && !host.hasPrefix("[")) ? "[\(host)]" : host
+    return "http://\(formattedHost):\(port)"
+  }
+
+  internal static func buildNoProxyList(_ exceptions: [String]?) -> String {
+    var result: [String] = []
+    var seen = Set<String>()
+    func add(_ entry: String) {
+      let clean = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !clean.isEmpty else { return }
+      let key = clean.lowercased()
+      if seen.insert(key).inserted {
+        result.append(clean)
+      }
+    }
+    add("127.0.0.1")
+    add("localhost")
+    add("::1")
+    exceptions?.forEach { add($0) }
+    return result.joined(separator: ",")
+  }
+
+  private func resolveSystemProxyInfo() -> (proxyUrl: String, noProxy: String) {
+    guard let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else {
+      return ("", Self.buildNoProxyList(nil))
+    }
+    let exceptions = settings["ExceptionsList"] as? [String]
+    let noProxy = Self.buildNoProxyList(exceptions)
+    if (settings[kCFNetworkProxiesHTTPEnable as String] as? NSNumber)?.boolValue == true,
+       let host = settings[kCFNetworkProxiesHTTPProxy as String] as? String,
+       let port = settings[kCFNetworkProxiesHTTPPort as String] as? NSNumber {
+      let url = Self.normalizeSystemProxyUrl(rawHost: host, port: port.intValue)
+      if !url.isEmpty {
+        return (url, noProxy)
+      }
+    }
+    if (settings["HTTPSEnable"] as? NSNumber)?.boolValue == true,
+       let host = settings["HTTPSProxy"] as? String,
+       let port = settings["HTTPSPort"] as? NSNumber {
+      let url = Self.normalizeSystemProxyUrl(rawHost: host, port: port.intValue)
+      if !url.isEmpty {
+        return (url, noProxy)
+      }
+    }
+    return ("", noProxy)
+  }
+
+  private func resolveSystemHttpProxyUrl() -> String {
+    return resolveSystemProxyInfo().proxyUrl
   }
 
   private func waitForSupervisorHealth(timeoutSec: TimeInterval) -> Bool {
@@ -3019,6 +3136,7 @@ public final class IosRuntimeController {
     savePersistedState()
     stateLock.unlock()
     emitRuntimeState()
+    notifyWorkerNetworkChanged(reason: "proxy_toggle", force: true)
     return ["ok": true, "status": getStatus()]
   }
 

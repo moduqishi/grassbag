@@ -200,6 +200,7 @@ export function handleWorkerControlMessage(
     postMessage = (payload) => parentPort?.postMessage(payload),
     gcFn = () => globalThis.gc,
     setIshMaxConcurrencyFn = null,
+    onNetworkChangedFn = null,
     exitFn = (code) => process.exit(code),
     memoryUsageFn = () => process.memoryUsage(),
     env = process.env,
@@ -253,6 +254,23 @@ export function handleWorkerControlMessage(
     } catch {}
     return true;
   }
+  if (msg.type === 'network_changed') {
+    const reason = typeof msg.reason === 'string' && msg.reason ? msg.reason : 'network_changed';
+    let recycled = false;
+    if (typeof onNetworkChangedFn === 'function') {
+      try {
+        recycled = Boolean(onNetworkChangedFn(msg));
+      } catch {}
+    }
+    try {
+      postMessage({
+        type: 'network_changed_result',
+        reason,
+        recycled,
+      });
+    } catch {}
+    return true;
+  }
   return false;
 }
 
@@ -284,13 +302,15 @@ async function bootIosEngineWorker() {
 
   const setIshMaxConcurrencyFn =
     typeof shimMod?.setIshMaxConcurrency === 'function' ? shimMod.setIshMaxConcurrency : null;
+  const onNetworkChangedFn =
+    typeof shimMod?.handleNetworkChanged === 'function' ? shimMod.handleNetworkChanged : null;
 
   process.on('unhandledRejection', (reason) => {
     console.error(`[grassbag-ios-worker] Unhandled rejection: ${reason?.stack || reason?.message || reason}`);
   });
 
   parentPort?.on('message', (msg) => {
-    handleWorkerControlMessage(msg, { setIshMaxConcurrencyFn });
+    handleWorkerControlMessage(msg, { setIshMaxConcurrencyFn, onNetworkChangedFn });
   });
 
   const bridgePort =

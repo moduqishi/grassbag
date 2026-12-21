@@ -250,6 +250,370 @@ private func gbExtractLeadingUrlScheme(_ value: String) -> String? {
   return String(prefix).lowercased()
 }
 
+private func gbNormalizeAudioHostLiteral(_ rawHost: String, stripTrailingDots: Bool = true) -> String {
+  var h = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  if h.hasPrefix("[") && h.hasSuffix("]") && h.count >= 2 {
+    h = String(h.dropFirst().dropLast())
+  }
+  if let pctIdx = h.firstIndex(of: "%") {
+    h = String(h[..<pctIdx])
+  }
+  if stripTrailingDots {
+    while h.hasSuffix(".") {
+      h.removeLast()
+    }
+  }
+  return h
+}
+
+private func gbIsAsciiHexDigit(_ scalar: UnicodeScalar) -> Bool {
+  let v = scalar.value
+  return (v >= 0x30 && v <= 0x39) || (v >= 0x61 && v <= 0x66)
+}
+
+private func gbIsAsciiOctalDigit(_ scalar: UnicodeScalar) -> Bool {
+  let v = scalar.value
+  return v >= 0x30 && v <= 0x37
+}
+
+private func gbIsAsciiDecimalDigit(_ scalar: UnicodeScalar) -> Bool {
+  let v = scalar.value
+  return v >= 0x30 && v <= 0x39
+}
+
+private func gbTryParseAudioLegacyIpv4(_ normalizedHost: String) -> [UInt8]? {
+  guard !normalizedHost.isEmpty else { return nil }
+  let parts = normalizedHost.split(separator: ".", omittingEmptySubsequences: false)
+  guard !parts.isEmpty && parts.count <= 4 else { return nil }
+  var values: [UInt64] = []
+  values.reserveCapacity(parts.count)
+  for part in parts {
+    guard !part.isEmpty else { return nil }
+    let parsed: UInt64?
+    if part.hasPrefix("0x") {
+      let hex = part.dropFirst(2)
+      guard !hex.isEmpty, hex.unicodeScalars.allSatisfy(gbIsAsciiHexDigit) else { return nil }
+      parsed = UInt64(hex, radix: 16)
+    } else if part.count > 1 && part.hasPrefix("0") {
+      guard part.unicodeScalars.allSatisfy(gbIsAsciiOctalDigit) else { return nil }
+      parsed = UInt64(part, radix: 8)
+    } else {
+      guard part.unicodeScalars.allSatisfy(gbIsAsciiDecimalDigit) else { return nil }
+      parsed = UInt64(part, radix: 10)
+    }
+    guard let value = parsed else { return nil }
+    values.append(value)
+  }
+
+  for i in 0..<(values.count - 1) {
+    if values[i] > 255 { return nil }
+  }
+
+  switch values.count {
+  case 1:
+    let v = values[0]
+    guard v <= 0xFFFF_FFFF else { return nil }
+    return [
+      UInt8((v >> 24) & 0xFF),
+      UInt8((v >> 16) & 0xFF),
+      UInt8((v >> 8) & 0xFF),
+      UInt8(v & 0xFF),
+    ]
+  case 2:
+    let last = values[1]
+    guard last <= 0xFF_FFFF else { return nil }
+    return [
+      UInt8(values[0]),
+      UInt8((last >> 16) & 0xFF),
+      UInt8((last >> 8) & 0xFF),
+      UInt8(last & 0xFF),
+    ]
+  case 3:
+    let last = values[2]
+    guard last <= 0xFFFF else { return nil }
+    return [
+      UInt8(values[0]),
+      UInt8(values[1]),
+      UInt8((last >> 8) & 0xFF),
+      UInt8(last & 0xFF),
+    ]
+  case 4:
+    let last = values[3]
+    guard last <= 0xFF else { return nil }
+    return [
+      UInt8(values[0]),
+      UInt8(values[1]),
+      UInt8(values[2]),
+      UInt8(last),
+    ]
+  default:
+    return nil
+  }
+}
+
+private func gbIsMalformedNumericAudioHost(_ normalizedHost: String) -> Bool {
+  guard !normalizedHost.isEmpty else { return true }
+  let parts = normalizedHost.split(separator: ".", omittingEmptySubsequences: false)
+  guard let last = parts.last, !last.isEmpty else { return true }
+  if parts.contains(where: { $0.isEmpty }) {
+    return true
+  }
+  if last.unicodeScalars.allSatisfy(gbIsAsciiDecimalDigit) {
+    return true
+  }
+  if last.hasPrefix("0x") {
+    let hex = last.dropFirst(2)
+    if hex.isEmpty || hex.unicodeScalars.allSatisfy(gbIsAsciiHexDigit) {
+      return true
+    }
+  }
+  return false
+}
+
+private func gbParseAudioIpv6Bytes(_ normalizedHost: String) -> [UInt8]? {
+  guard !normalizedHost.isEmpty else { return nil }
+  var addr6 = in6_addr()
+  guard normalizedHost.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1 else {
+    return nil
+  }
+  let bytes = withUnsafeBytes(of: &addr6) { Array($0) }
+  return bytes.count == 16 ? bytes : nil
+}
+
+private func gbExtractAudioEmbeddedIpv4FromIpv6(_ raw: [UInt8]) -> [UInt8]? {
+  guard raw.count == 16 else { return nil }
+  let first8Zero = raw[0..<8].allSatisfy { $0 == 0 }
+  if first8Zero {
+    // IPv4-translated IPv6 (SIIT, RFC 2765): ::ffff:0:a.b.c.d
+    if raw[8] == 0xFF && raw[9] == 0xFF && raw[10] == 0x00 && raw[11] == 0x00 {
+      return Array(raw[12..<16])
+    }
+    if raw[8] == 0x00 && raw[9] == 0x00 {
+      // IPv4-mapped IPv6 (RFC 4291): ::ffff:a.b.c.d
+      if raw[10] == 0xFF && raw[11] == 0xFF {
+        return Array(raw[12..<16])
+      }
+      // IPv4-compatible IPv6: ::a.b.c.d (excluding :: and ::1)
+      if raw[10] == 0x00 && raw[11] == 0x00
+          && (raw[12] != 0 || raw[13] != 0 || raw[14] != 0 || raw[15] > 1) {
+        return Array(raw[12..<16])
+      }
+    }
+  }
+  // NAT64 well-known prefix (RFC 6052): 64:ff9b::/96
+  if raw[0] == 0x00 && raw[1] == 0x64 && raw[2] == 0xFF && raw[3] == 0x9B
+      && raw[4..<12].allSatisfy({ $0 == 0 }) {
+    return Array(raw[12..<16])
+  }
+  // NAT64 local-use prefix (RFC 8215): 64:ff9b:1::/48
+  if raw[0] == 0x00 && raw[1] == 0x64 && raw[2] == 0xFF && raw[3] == 0x9B
+      && raw[4] == 0x00 && raw[5] == 0x01 {
+    return Array(raw[12..<16])
+  }
+  // 6to4 (RFC 3056): 2002::/16 (bytes 2..5)
+  if raw[0] == 0x20 && raw[1] == 0x02 {
+    return Array(raw[2..<6])
+  }
+  // Teredo (RFC 4380): 2001:0000::/32 (bytes 12..15 bitwise-inverted)
+  if raw[0] == 0x20 && raw[1] == 0x01 && raw[2] == 0x00 && raw[3] == 0x00 {
+    return [
+      raw[12] ^ 0xFF,
+      raw[13] ^ 0xFF,
+      raw[14] ^ 0xFF,
+      raw[15] ^ 0xFF,
+    ]
+  }
+  return nil
+}
+
+private func gbIsRestrictedAudioIpv4Bytes(_ v4: [UInt8]) -> Bool {
+  guard v4.count == 4 else { return true }
+  // 0.0.0.0/8 (unspecified)
+  if v4[0] == 0 { return true }
+  // 10.0.0.0/8 (RFC 1918 private)
+  if v4[0] == 10 { return true }
+  // 100.64.0.0/10 (RFC 6598 CGNAT, includes Alibaba Cloud IMDS 100.100.100.200)
+  if v4[0] == 100 && (64...127).contains(v4[1]) { return true }
+  // 127.0.0.0/8 (loopback)
+  if v4[0] == 127 { return true }
+  // 169.254.0.0/16 (link-local & AWS/GCP/Azure IMDS 169.254.169.254)
+  if v4[0] == 169 && v4[1] == 254 { return true }
+  // 172.16.0.0/12 (RFC 1918 private)
+  if v4[0] == 172 && (16...31).contains(v4[1]) { return true }
+  // 192.0.0.0/24 (IETF protocol assignments) & 192.0.2.0/24 (TEST-NET-1)
+  if v4[0] == 192 && v4[1] == 0 && (v4[2] == 0 || v4[2] == 2) { return true }
+  // 192.88.99.0/24 (6to4 relay anycast)
+  if v4[0] == 192 && v4[1] == 88 && v4[2] == 99 { return true }
+  // 192.168.0.0/16 (RFC 1918 private)
+  if v4[0] == 192 && v4[1] == 168 { return true }
+  // 198.18.0.0/15 (benchmarking)
+  if v4[0] == 198 && (v4[1] == 18 || v4[1] == 19) { return true }
+  // 198.51.100.0/24 (TEST-NET-2)
+  if v4[0] == 198 && v4[1] == 51 && v4[2] == 100 { return true }
+  // 203.0.113.0/24 (TEST-NET-3)
+  if v4[0] == 203 && v4[1] == 0 && v4[2] == 113 { return true }
+  // 224.0.0.0/4 (multicast) & 240.0.0.0/4 (reserved / broadcast)
+  if v4[0] >= 224 { return true }
+  return false
+}
+
+private func gbIsRestrictedAudioIpv6Bytes(_ v6: [UInt8]) -> Bool {
+  guard v6.count == 16 else { return true }
+  // :: (unspecified)
+  if v6.allSatisfy({ $0 == 0 }) { return true }
+  // ::1 (loopback)
+  if v6[0..<15].allSatisfy({ $0 == 0 }) && v6[15] == 1 { return true }
+  // fc00::/7 (ULA, includes AWS IPv6 IMDS fd00:ec2::254)
+  if (v6[0] & 0xFE) == 0xFC { return true }
+  // fe80::/10 (link-local) & fec0::/10 (deprecated site-local, RFC 3879)
+  if v6[0] == 0xFE && ((v6[1] & 0xC0) == 0x80 || (v6[1] & 0xC0) == 0xC0) { return true }
+  // ff00::/8 (multicast)
+  if v6[0] == 0xFF { return true }
+  // 100::/64 (discard-only, RFC 6666)
+  if v6[0] == 0x01 && v6[1] == 0x00 && v6[2..<8].allSatisfy({ $0 == 0 }) { return true }
+  // 2001:db8::/32 (documentation, RFC 3849)
+  if v6[0] == 0x20 && v6[1] == 0x01 && v6[2] == 0x0D && v6[3] == 0xB8 { return true }
+  // 2001:2::/48 (benchmarking, RFC 5180)
+  if v6[0] == 0x20 && v6[1] == 0x01 && v6[2] == 0x00 && v6[3] == 0x02
+      && v6[4] == 0x00 && v6[5] == 0x00 {
+    return true
+  }
+  // 2001:10::/28 & 2001:20::/28 (ORCHID / ORCHIDv2)
+  if v6[0] == 0x20 && v6[1] == 0x01 && v6[2] == 0x00
+      && ((v6[3] & 0xF0) == 0x10 || (v6[3] & 0xF0) == 0x20) {
+    return true
+  }
+  // Fail closed on NAT64 local-use (64:ff9b:1::/48), 6to4 (2002::/16), and Teredo (2001:0000::/32).
+  if (v6[0] == 0x00 && v6[1] == 0x64 && v6[2] == 0xFF && v6[3] == 0x9B && v6[4] == 0x00 && v6[5] == 0x01)
+      || (v6[0] == 0x20 && v6[1] == 0x02)
+      || (v6[0] == 0x20 && v6[1] == 0x01 && v6[2] == 0x00 && v6[3] == 0x00) {
+    return true
+  }
+  if let embeddedV4 = gbExtractAudioEmbeddedIpv4FromIpv6(v6) {
+    return gbIsRestrictedAudioIpv4Bytes(embeddedV4)
+  }
+  return false
+}
+
+func gbIsRestrictedAudioRemoteHost(_ rawHost: String) -> Bool {
+  let trimmed = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !trimmed.isEmpty else { return true }
+
+  let hasBrackets = trimmed.contains("[") || trimmed.contains("]")
+  if hasBrackets {
+    guard trimmed.hasPrefix("[") && trimmed.hasSuffix("]") && trimmed.count >= 2 else {
+      return true
+    }
+    let inner = trimmed.dropFirst().dropLast()
+    if inner.contains("[") || inner.contains("]") {
+      return true
+    }
+  }
+
+  let isIpv6Candidate = hasBrackets || trimmed.contains(":")
+  let h = gbNormalizeAudioHostLiteral(trimmed, stripTrailingDots: !isIpv6Candidate)
+  guard !h.isEmpty else { return true }
+
+  if h.contains("/") || h.contains("\\") || h.contains("@")
+      || h.unicodeScalars.contains(where: {
+        $0.value < 0x20 || $0.value == 0x7F
+          || CharacterSet.controlCharacters.contains($0)
+          || CharacterSet.whitespacesAndNewlines.contains($0)
+      }) {
+    return true
+  }
+
+  if isIpv6Candidate {
+    guard let v6 = gbParseAudioIpv6Bytes(h) else {
+      return true
+    }
+    return gbIsRestrictedAudioIpv6Bytes(v6)
+  }
+
+  if h == "localhost"
+      || h == "ip6-localhost"
+      || h == "ip6-loopback"
+      || h == "local"
+      || (h.hasSuffix(".localhost") && h.count > ".localhost".count)
+      || (h.hasSuffix(".local") && h.count > ".local".count) {
+    return true
+  }
+
+  let metadataDomains = [
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.azure.internal",
+    "instance-data",
+    "instance-data.ec2.internal",
+    "metadata.tencentyun.com",
+  ]
+  for domain in metadataDomains {
+    if h == domain || h.hasSuffix(".\(domain)") {
+      return true
+    }
+  }
+
+  if let v4 = gbTryParseAudioLegacyIpv4(h) {
+    return gbIsRestrictedAudioIpv4Bytes(v4)
+  }
+
+  if gbIsMalformedNumericAudioHost(h) {
+    return true
+  }
+
+  return false
+}
+
+private func gbHasAuthorityUserInfo(_ rawUrl: String) -> Bool {
+  guard let schemeRange = rawUrl.range(of: "://") else { return false }
+  let authStart = schemeRange.upperBound
+  var authEnd = rawUrl.endIndex
+  var idx = authStart
+  while idx < rawUrl.endIndex {
+    let ch = rawUrl[idx]
+    if ch == "/" || ch == "?" || ch == "#" {
+      authEnd = idx
+      break
+    }
+    idx = rawUrl.index(after: idx)
+  }
+  return rawUrl[authStart..<authEnd].contains("@")
+}
+
+private func gbExtractRawAuthorityHost(_ rawUrl: String) -> String? {
+  guard let schemeRange = rawUrl.range(of: "://") else { return nil }
+  let authStart = schemeRange.upperBound
+  var authEnd = rawUrl.endIndex
+  var idx = authStart
+  while idx < rawUrl.endIndex {
+    let ch = rawUrl[idx]
+    if ch == "/" || ch == "?" || ch == "#" {
+      authEnd = idx
+      break
+    }
+    idx = rawUrl.index(after: idx)
+  }
+  let authority = String(rawUrl[authStart..<authEnd])
+  guard !authority.isEmpty, !authority.contains("@") else { return nil }
+  if authority.hasPrefix("[") {
+    guard let closeIdx = authority.firstIndex(of: "]") else {
+      return authority
+    }
+    let afterClose = authority.index(after: closeIdx)
+    if afterClose < authority.endIndex, authority[afterClose] != ":" {
+      return authority
+    }
+    return String(authority[...closeIdx])
+  }
+  if let colonIdx = authority.firstIndex(of: ":") {
+    if authority[authority.index(after: colonIdx)...].contains(":") {
+      return authority
+    }
+    return String(authority[..<colonIdx])
+  }
+  return authority
+}
+
 func gbValidatePlayAudioSource(
   _ rawInput: String?,
   allowedLocalRoots: [URL] = gbDefaultPlayAudioAllowedLocalRoots()
@@ -267,13 +631,58 @@ func gbValidatePlayAudioSource(
     return .rejected(reason: "音频路径或 URL 为空")
   }
 
+  let validateLocalFile: (URL) -> GbAudioSourceValidationResult = { candidate in
+    let resolved = candidate.standardizedFileURL.resolvingSymlinksInPath()
+    guard allowedLocalRoots.contains(where: {
+      gbIsPathStrictlyInsideDirectory(candidateURL: resolved, rootDirectoryURL: $0)
+    }) else {
+      return .rejected(reason: "本地音频路径超出允许的沙盒目录")
+    }
+    guard let values = try? resolved.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey]),
+          values.isRegularFile == true,
+          values.isDirectory != true else {
+      return .rejected(reason: "本地音频路径不是有效的常规文件")
+    }
+    return .allowed(resolved)
+  }
+
   if let scheme = gbExtractLeadingUrlScheme(trimmed) {
     if scheme == "http" || scheme == "https" {
+      if trimmed.contains("\\")
+          || trimmed.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) }) {
+        return .rejected(reason: "远程音频 URL 包含非法空白或反斜杠")
+      }
+      guard trimmed.range(of: "://") != nil else {
+        return .rejected(reason: "远程音频 URL 格式无效")
+      }
+      if gbHasAuthorityUserInfo(trimmed) {
+        return .rejected(reason: "远程音频 URL 禁止包含内嵌账号密码或 @ 凭据")
+      }
       switch gbValidateExternalOpenUrl(trimmed) {
       case .allowed(let url):
         guard let validatedScheme = url.scheme?.lowercased(),
               validatedScheme == "http" || validatedScheme == "https" else {
           return .rejected(reason: "不支持的音频协议: \(scheme)")
+        }
+        guard let comps = URLComponents(string: trimmed),
+              comps.user == nil,
+              comps.password == nil,
+              url.user == nil,
+              url.password == nil else {
+          return .rejected(reason: "远程音频 URL 禁止包含内嵌账号密码或 @ 凭据")
+        }
+        guard let compHost = comps.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !compHost.isEmpty,
+              let urlHost = url.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !urlHost.isEmpty,
+              let rawHost = gbExtractRawAuthorityHost(trimmed),
+              !rawHost.isEmpty else {
+          return .rejected(reason: "远程音频 URL 主机为空或无效")
+        }
+        if gbIsRestrictedAudioRemoteHost(rawHost)
+            || gbIsRestrictedAudioRemoteHost(compHost)
+            || gbIsRestrictedAudioRemoteHost(urlHost) {
+          return .rejected(reason: "远程音频 URL 主机受 SSRF 策略限制")
         }
         return .allowed(url)
       case .rejected(let reason):
@@ -284,16 +693,13 @@ func gbValidatePlayAudioSource(
       guard let fileUrl = URL(string: trimmed), fileUrl.isFileURL else {
         return .rejected(reason: "无效的本地音频 URL")
       }
+      if fileUrl.user != nil || fileUrl.password != nil {
+        return .rejected(reason: "不支持包含凭据的 file URL")
+      }
       if let host = fileUrl.host, !host.isEmpty, host.lowercased() != "localhost" {
         return .rejected(reason: "不支持包含远程主机的 file URL")
       }
-      let standardized = fileUrl.standardizedFileURL
-      guard allowedLocalRoots.contains(where: {
-        gbIsPathStrictlyInsideDirectory(candidateURL: standardized, rootDirectoryURL: $0)
-      }) else {
-        return .rejected(reason: "本地音频路径超出允许的沙盒目录")
-      }
-      return .allowed(standardized)
+      return validateLocalFile(fileUrl)
     }
     return .rejected(reason: "不支持的音频协议: \(scheme)")
   }
@@ -301,13 +707,7 @@ func gbValidatePlayAudioSource(
   guard trimmed.hasPrefix("/") else {
     return .rejected(reason: "本地音频路径必须为绝对路径")
   }
-  let candidate = URL(fileURLWithPath: trimmed).standardizedFileURL
-  guard allowedLocalRoots.contains(where: {
-    gbIsPathStrictlyInsideDirectory(candidateURL: candidate, rootDirectoryURL: $0)
-  }) else {
-    return .rejected(reason: "本地音频路径超出允许的沙盒目录")
-  }
-  return .allowed(candidate)
+  return validateLocalFile(URL(fileURLWithPath: trimmed))
 }
 
 private func gbSanitizeStoreKey(_ raw: String) -> String {

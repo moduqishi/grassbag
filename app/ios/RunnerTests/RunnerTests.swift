@@ -298,8 +298,8 @@ final class RunnerTests: XCTestCase {
 
     let roots = [appTempRoot, miniAppRoot]
 
-    // Allowed remote http/https URLs
-    for remote in ["https://cdn.example.com/audio.mp3", "http://127.0.0.1:8080/a.wav", "HTTPS://EXAMPLE.COM/x.m4a"] {
+    // Allowed remote http/https URLs (public hosts only)
+    for remote in ["https://cdn.example.com/audio.mp3", "http://93.184.216.34:8080/a.wav", "HTTPS://EXAMPLE.COM/x.m4a"] {
       if case .allowed = gbValidatePlayAudioSource(remote, allowedLocalRoots: roots) {
         // expected
       } else {
@@ -352,6 +352,214 @@ final class RunnerTests: XCTestCase {
 
     // Verify stopAudioPlayerIos cleanly clears state and deactivates audio session
     GrassBagIosBridge.shared.stopAudioPlayerIos()
+  }
+
+  // MARK: - R44-A2: playAudioIos Remote SSRF Host Policy & Local Regular File Boundary
+
+  func testPlayAudioSourceRemoteSsrfHostPolicyRejectsRestrictedAndAllowsPublic() {
+    let allowedRemoteUrls = [
+      "https://cdn.example.com/audio.mp3",
+      "https://93.184.216.34/audio.mp3",
+      "http://1.1.1.1:8080/track.wav",
+      "HTTPS://EXAMPLE.COM/UPPER.m4a",
+      "https://metadata.example.com/a.mp3",
+      "https://instance-data.example.com/a.mp3",
+      "https://123.example.com/a.mp3",
+      "https://[2606:2800:220:1:248:1893:25c8:1946]/audio.mp3",
+      "https://[::ffff:93.184.216.34]/audio.mp3",
+      "https://[64:ff9b::93.184.216.34]/audio.mp3",
+    ]
+    for raw in allowedRemoteUrls {
+      if case .allowed = gbValidatePlayAudioSource(raw, allowedLocalRoots: []) {
+        // expected
+      } else {
+        XCTFail("Expected public remote audio URL to be allowed: \(raw)")
+      }
+    }
+
+    let blockedRemoteUrls = [
+      // UserInfo / @ credentials
+      "https://user:pass@cdn.example.com/a.mp3",
+      "https://user@cdn.example.com/a.mp3",
+      "https://@cdn.example.com/a.mp3",
+      "https://cdn.example.com@127.0.0.1/a.mp3",
+      // Whitespace & backslashes
+      "https://cdn.example.com/a b.mp3",
+      "https://cdn.example.com/a\\b.mp3",
+      "https://cdn.example.com\\@127.0.0.1/a.mp3",
+      "https://cdn.example.com\t/a.mp3",
+      // Loopback hostnames & IPv4/IPv6/legacy forms
+      "http://localhost/a.mp3",
+      "http://localhost./a.mp3",
+      "http://sub.localhost/a.mp3",
+      "http://ip6-localhost/a.mp3",
+      "http://ip6-loopback/a.mp3",
+      "http://127.0.0.1:8080/a.wav",
+      "http://127.1/a.mp3",
+      "http://0177.0.0.1/a.mp3",
+      "http://0x7f000001/a.mp3",
+      "http://2130706433/a.mp3",
+      "http://[::1]/a.mp3",
+      // Unspecified
+      "http://0.0.0.0/a.mp3",
+      "http://0/a.mp3",
+      "http://[::]/a.mp3",
+      // Link-local & cloud IMDS (IPv4, legacy IPv4, IPv6, domains)
+      "http://169.254.169.254/latest/meta-data/",
+      "http://169.254.43518/latest/meta-data/",
+      "http://0xa9fea9fe/latest/meta-data/",
+      "http://100.100.100.200/latest/meta-data/",
+      "http://0144.0144.0144.0310/latest/meta-data/",
+      "http://0x646464c8/latest/meta-data/",
+      "http://1684301000/latest/meta-data/",
+      "http://[fd00:ec2::254]/latest/meta-data/",
+      "http://[fe80::1]/a.mp3",
+      "http://[fe80::1%25en0]/a.mp3",
+      "http://metadata.google.internal/computeMetadata/v1/",
+      "http://sub.metadata.google.internal/computeMetadata/v1/",
+      "http://metadata.goog/computeMetadata/v1/",
+      "http://metadata.azure.internal/metadata/instance",
+      "http://instance-data/latest/meta-data/",
+      "http://instance-data.ec2.internal/latest/meta-data/",
+      "http://metadata.tencentyun.com/latest/meta-data/",
+      "http://printer.local/a.mp3",
+      // Private / CGNAT / reserved IPv4
+      "http://10.0.0.1/a.mp3",
+      "http://10.1/a.mp3",
+      "http://012.0.0.1/a.mp3",
+      "http://172.16.0.1/a.mp3",
+      "http://172.31.255.254/a.mp3",
+      "http://192.168.1.1/a.mp3",
+      "http://100.64.0.1/a.mp3",
+      "http://224.0.0.1/a.mp3",
+      "http://255.255.255.255/a.mp3",
+      // IPv6 ULA / site-local / multicast / reserved / embedded / transition prefixes
+      "http://[fc00::1]/a.mp3",
+      "http://[fd12:3456:789a::1]/a.mp3",
+      "http://[fec0::1]/a.mp3",
+      "http://[ff02::1]/a.mp3",
+      "http://[2001:db8::1]/a.mp3",
+      "http://[::ffff:127.0.0.1]/a.mp3",
+      "http://[::ffff:169.254.169.254]/a.mp3",
+      "http://[::ffff:100.100.100.200]/a.mp3",
+      "http://[::ffff:10.0.0.1]/a.mp3",
+      "http://[::ffff:192.168.1.1]/a.mp3",
+      "http://[::ffff:0:127.0.0.1]/a.mp3",
+      "http://[::ffff:0:169.254.169.254]/a.mp3",
+      "http://[::127.0.0.1]/a.mp3",
+      "http://[64:ff9b::127.0.0.1]/a.mp3",
+      "http://[64:ff9b::169.254.169.254]/a.mp3",
+      "http://[64:ff9b::10.0.0.1]/a.mp3",
+      "http://[64:ff9b:1:abcd::93.184.216.34]/a.mp3",
+      "http://[2002:5db8:d822::1]/a.mp3",
+      "http://[2002:7f00:0001::1]/a.mp3",
+      "http://[2001:0000:4136:e378:8000:63bf:80ff:fffe]/a.mp3",
+      "http://[2001:0000:4136:e378:8000:63bf:a247:27dd]/a.mp3",
+      // Malformed IPv6 & all-numeric malformed hosts (fail-closed)
+      "http://[2001:db8::1::2]/a.mp3",
+      "http://[::ffff:999.0.0.1]/a.mp3",
+      "http://[::1/a.mp3",
+      "http://999.999.999.999/a.mp3",
+      "http://127.0.0.256/a.mp3",
+      "http://08.0.0.1/a.mp3",
+      "http://1.2.3.4.5/a.mp3",
+      "http://4294967296/a.mp3",
+      "http://0x100000000/a.mp3",
+    ]
+    for raw in blockedRemoteUrls {
+      if case .rejected = gbValidatePlayAudioSource(raw, allowedLocalRoots: []) {
+        // expected
+      } else {
+        XCTFail("Expected restricted/malformed remote audio URL to be rejected: \(raw)")
+      }
+    }
+
+    // Direct host-level fail-closed assertions for malformed IPv6 and all-numeric malformed hosts
+    let failClosedHosts = [
+      "",
+      "[::1",
+      "::1]",
+      "[not-ipv6]",
+      "2001:db8::1::2",
+      "[2606:2800::1.]",
+      "999.999.999.999",
+      "08.0.0.1",
+      "127.0.0.256",
+      "1.2.3.4.5",
+      "4294967296",
+      "0x100000000",
+      "0x",
+    ]
+    for host in failClosedHosts {
+      XCTAssertTrue(
+        gbIsRestrictedAudioRemoteHost(host),
+        "Expected malformed host to fail closed: \(host)"
+      )
+    }
+  }
+
+  func testPlayAudioSourceLocalRegularFileBoundary() throws {
+    let fm = FileManager.default
+    let testRoot = fm.temporaryDirectory.appendingPathComponent("r44_a2_audio_\(UUID().uuidString)", isDirectory: true)
+    let sandboxRoot = testRoot.appendingPathComponent("sandbox", isDirectory: true)
+    let nestedDir = sandboxRoot.appendingPathComponent("nested_dir", isDirectory: true)
+    try fm.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: testRoot) }
+
+    let regularAudio = nestedDir.appendingPathComponent("ok.wav")
+    try Data("RIFF".utf8).write(to: regularAudio)
+
+    let validSymlinkToRegular = sandboxRoot.appendingPathComponent("link_ok.wav")
+    try fm.createSymbolicLink(at: validSymlinkToRegular, withDestinationURL: regularAudio)
+
+    let symlinkToDir = sandboxRoot.appendingPathComponent("link_dir")
+    try fm.createSymbolicLink(at: symlinkToDir, withDestinationURL: nestedDir)
+
+    let missingFile = sandboxRoot.appendingPathComponent("does_not_exist.wav")
+    let brokenSymlink = sandboxRoot.appendingPathComponent("broken_link.wav")
+    try fm.createSymbolicLink(at: brokenSymlink, withDestinationURL: missingFile)
+
+    let fifoPath = sandboxRoot.appendingPathComponent("audio.fifo")
+    let fifoRc = fifoPath.path.withCString { mkfifo($0, 0o600) }
+    XCTAssertEqual(fifoRc, 0, "Expected mkfifo to succeed in temp sandbox")
+
+    let roots = [sandboxRoot]
+    let expectedCanonical = regularAudio.standardizedFileURL.resolvingSymlinksInPath()
+
+    // Regular file and in-sandbox symlink to regular file are allowed and resolve to canonical URL
+    for validInput in [
+      regularAudio.path,
+      regularAudio.absoluteString,
+      validSymlinkToRegular.path,
+      validSymlinkToRegular.absoluteString,
+    ] {
+      if case .allowed(let resolvedUrl) = gbValidatePlayAudioSource(validInput, allowedLocalRoots: roots) {
+        XCTAssertEqual(resolvedUrl.path, expectedCanonical.path)
+      } else {
+        XCTFail("Expected regular file audio source to be allowed: \(validInput)")
+      }
+    }
+
+    // Directories, symlinks to directories, non-existent files, broken symlinks, and FIFOs must be rejected
+    let rejectedLocalInputs = [
+      nestedDir.path,
+      nestedDir.absoluteString,
+      symlinkToDir.path,
+      symlinkToDir.absoluteString,
+      missingFile.path,
+      missingFile.absoluteString,
+      brokenSymlink.path,
+      brokenSymlink.absoluteString,
+      fifoPath.path,
+      fifoPath.absoluteString,
+    ]
+    for badInput in rejectedLocalInputs {
+      if case .rejected = gbValidatePlayAudioSource(badInput, allowedLocalRoots: roots) {
+        // expected
+      } else {
+        XCTFail("Expected non-regular local audio source to be rejected: \(badInput)")
+      }
+    }
   }
 
   // MARK: - R33-A3: WebView Cookie Bridge Policy Validation & Attribute Filtering

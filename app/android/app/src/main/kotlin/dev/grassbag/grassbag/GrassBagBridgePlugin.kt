@@ -78,6 +78,7 @@ import java.io.InputStream
 import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Proxy
@@ -4700,21 +4701,68 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             return out
         }
 
+        private val BLOCKED_CLOUD_METADATA_HOSTS = setOf(
+            "metadata.google.internal",
+            "metadata.goog",
+            "metadata.azure.internal",
+            "instance-data",
+            "instance-data.ec2.internal",
+            "metadata.tencentyun.com",
+        )
+
+        private fun isBlockedAudioHostname(normalizedHost: String): Boolean {
+            if (normalizedHost == "localhost" || normalizedHost.endsWith(".localhost")) return true
+            if (normalizedHost == "ip6-localhost" || normalizedHost == "ip6-loopback") return true
+            if (normalizedHost.endsWith(".local")) return true
+            for (meta in BLOCKED_CLOUD_METADATA_HOSTS) {
+                if (normalizedHost == meta || normalizedHost.endsWith(".$meta")) return true
+            }
+            return false
+        }
+
         private fun isBlockedIpv4Bytes(v4: ByteArray): Boolean {
+            if (v4.size != 4) return true
             val b0 = v4[0].toInt() and 0xFF
             val b1 = v4[1].toInt() and 0xFF
-            return b0 == 127 || b0 == 0 || (b0 == 169 && b1 == 254)
+            val b2 = v4[2].toInt() and 0xFF
+            val b3 = v4[3].toInt() and 0xFF
+            // Loopback 127.0.0.0/8, unspecified 0.0.0.0/8, link-local / IMDS 169.254.0.0/16
+            if (b0 == 127 || b0 == 0 || (b0 == 169 && b1 == 254)) return true
+            // Alibaba Cloud IMDS 100.100.100.200
+            if (b0 == 100 && b1 == 100 && b2 == 100 && b3 == 200) return true
+            return false
         }
 
         private fun isBlockedIpv6Bytes(v6: ByteArray): Boolean {
+            if (v6.size != 16) return true
             // Unspecified ::
             if (v6.all { it == 0.toByte() }) return true
             // Loopback ::1
             if ((0 until 15).all { v6[it] == 0.toByte() } && v6[15] == 1.toByte()) return true
-            // Link-local fe80::/10
             val b0 = v6[0].toInt() and 0xFF
             val b1 = v6[1].toInt() and 0xFF
-            if (b0 == 0xFE && (b1 and 0xC0) == 0x80) return true
+            val b2 = v6[2].toInt() and 0xFF
+            val b3 = v6[3].toInt() and 0xFF
+            val b4 = v6[4].toInt() and 0xFF
+            val b5 = v6[5].toInt() and 0xFF
+            // Link-local fe80::/10 and deprecated site-local fec0::/10 (RFC 3879)
+            if (b0 == 0xFE && ((b1 and 0xC0) == 0x80 || (b1 and 0xC0) == 0xC0)) return true
+            // Unique Local Address (ULA) fc00::/7 (includes AWS IPv6 IMDS fd00:ec2::254)
+            if ((b0 and 0xFE) == 0xFC) return true
+            // NAT64 Well-Known Prefix 64:ff9b::/96 (RFC 6052) - fail closed
+            if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B &&
+                (4 until 12).all { v6[it] == 0.toByte() }
+            ) {
+                return true
+            }
+            // NAT64 Local-Use Prefix 64:ff9b:1::/48 (RFC 8215) - fail closed
+            if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B && b4 == 0x00 && b5 == 0x01) {
+                return true
+            }
+            // 6to4 2002::/16 (RFC 3056) - fail closed
+            if (b0 == 0x20 && b1 == 0x02) return true
+            // Teredo 2001:0000::/32 (RFC 4380) - fail closed
+            if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00) return true
             // IPv4-mapped IPv6 ::ffff:0:0/96
             if ((0 until 10).all { v6[it] == 0.toByte() } && v6[10] == 0xFF.toByte() && v6[11] == 0xFF.toByte()) {
                 return isBlockedIpv4Bytes(v6.copyOfRange(12, 16))
@@ -4733,9 +4781,19 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             return false
         }
 
+        private fun isBlockedInetAddress(addr: InetAddress): Boolean {
+            val bytes = addr.address ?: return true
+            return when (bytes.size) {
+                4 -> isBlockedIpv4Bytes(bytes)
+                16 -> isBlockedIpv6Bytes(bytes)
+                else -> true
+            }
+        }
+
         internal fun validateAndroidAudioSource(
             rawSource: String?,
             allowedLocalRoots: List<File>,
+            hostResolver: ((String) -> Array<InetAddress>)? = InetAddress::getAllByName,
         ): ValidatedAudioSource? {
             if (rawSource == null || containsControlChar(rawSource)) return null
             val trimmed = rawSource.trim()
@@ -4749,16 +4807,18 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 if (scheme != "http" && scheme != "https") return null
                 val rawAuthority = uri.rawAuthority?.trim() ?: return null
                 if (rawAuthority.isEmpty() || rawAuthority.contains('/') || rawAuthority.contains('\\')) return null
+                if (uri.rawUserInfo != null || rawAuthority.contains('@')) return null
                 val rawHost = uri.host?.trim()
                 if (rawHost.isNullOrEmpty() || rawHost.contains('/') || rawHost.contains('\\')) return null
                 if (rawHost.any { it.isWhitespace() } || containsControlChar(rawHost)) return null
 
                 val isBracketed = rawHost.startsWith('[') && rawHost.endsWith(']')
                 val unbracketed = if (isBracketed) rawHost.substring(1, rawHost.length - 1) else rawHost
+                if (unbracketed.contains('[') || unbracketed.contains(']')) return null
                 val normalizedHost = unbracketed.trimEnd('.').lowercase(Locale.ROOT)
                 if (normalizedHost.isEmpty()) return null
 
-                if (normalizedHost == "localhost" || normalizedHost.endsWith(".localhost")) {
+                if (isBlockedAudioHostname(normalizedHost)) {
                     return null
                 }
 
@@ -4772,6 +4832,12 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     } else if (normalizedHost.split('.').all { it.isNotEmpty() && it.all { c -> c in '0'..'9' } }) {
                         // Malformed all-numeric host literal
                         return null
+                    } else {
+                        val resolver = hostResolver ?: return null
+                        val resolved = runCatching { resolver(normalizedHost) }.getOrNull() ?: return null
+                        if (resolved.isEmpty() || resolved.any { isBlockedInetAddress(it) }) {
+                            return null
+                        }
                     }
                 }
                 return ValidatedAudioSource(dataSource = trimmed, isRemote = true)

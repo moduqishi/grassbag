@@ -3214,7 +3214,9 @@ class ScriptingEngine extends ChangeNotifier {
         return [for (final k in _enumerableKeysOf(target)) <Object?>[k, _getProperty(target, k)]];
       }),
       'assign': ScriptingHostFunction.sync((a) {
-        if (a.isEmpty || a.first == null) return <String, Object?>{};
+        if (a.isEmpty || a.first == null) {
+          _throwJsTypeError('Cannot convert undefined or null to object');
+        }
         final target = a.first!;
         for (var i = 1; i < a.length; i++) {
           final src = a[i];
@@ -3377,22 +3379,38 @@ class ScriptingEngine extends ChangeNotifier {
       'isArray': ScriptingHostFunction.sync((a) => a.isNotEmpty && a.first is List),
       'of': ScriptingHostFunction.sync((a) => List<Object?>.from(a)),
       'from': ScriptingHostFunction.sync((a) {
-        if (a.isEmpty) return <Object?>[];
-        final src = a.first;
-        final mapper = a.length > 1 ? _asCallable(a[1]) : null;
+        if (a.isEmpty || a.first == null) {
+          _throwJsTypeError('Cannot convert undefined or null to object');
+        }
+        final src = a.first!;
+        ScriptingCallable? mapper;
+        if (a.length > 1 && a[1] != null) {
+          mapper = _asCallable(a[1]);
+          if (mapper == null) {
+            _throwJsTypeError('${_toJsString(a[1])} is not a function');
+          }
+        }
+        final thisArg = a.length > 2 ? a[2] : null;
         List<Object?> list;
         final extracted = _extractIterable(src);
         if (extracted != null) {
           list = List<Object?>.from(extracted);
         } else if (src is String) {
-          list = src.split('');
-        } else if (src is Map && src['length'] is num) {
-          list = List<Object?>.filled(_toSafeInt(src['length'], min: 0, max: 10000), null);
+          list = <Object?>[for (final r in src.runes) String.fromCharCode(r)];
+        } else if (src is Map || src is _ScProxy || src is ScriptingCallable) {
+          final rawLength = _getProperty(src, 'length');
+          final len = _toSafeInt(rawLength, fallback: 0, min: 0, max: 10000);
+          list = <Object?>[
+            for (var i = 0; i < len; i++) _getProperty(src, '$i'),
+          ];
         } else {
           list = <Object?>[];
         }
         if (mapper != null) {
-          return [for (var i = 0; i < list.length; i++) mapper.callSync([list[i], i])];
+          return <Object?>[
+            for (var i = 0; i < list.length; i++)
+              mapper.callSync(<Object?>[list[i], i], thisObj: thisArg),
+          ];
         }
         return list;
       }),
@@ -3796,15 +3814,38 @@ class ScriptingEngine extends ChangeNotifier {
         return String.fromCharCodes(codePoints);
       }),
       'raw': ScriptingHostFunction.sync((a) {
-        if (a.isEmpty) return '';
-        final first = a[0];
-        final rawList = first is List
-            ? first
-            : (first is Map && first['raw'] is List ? first['raw'] as List : const <Object?>[]);
+        if (a.isEmpty || a[0] == null) {
+          _throwJsTypeError('Cannot convert undefined or null to object');
+        }
+        final first = a[0]!;
+        final List<Object?> rawList;
+        if (first is List) {
+          rawList = first;
+        } else if (first is Map || first is _ScProxy) {
+          final rawProp = _getProperty(first, 'raw');
+          if (rawProp == null) {
+            _throwJsTypeError('Cannot convert undefined or null to object');
+          } else if (rawProp is List) {
+            rawList = rawProp;
+          } else if (rawProp is String) {
+            rawList = rawProp.split('');
+          } else if (rawProp is Map || rawProp is _ScProxy) {
+            final rawLen = _toSafeInt(_getProperty(rawProp, 'length'), fallback: 0, min: 0, max: 10000);
+            rawList = <Object?>[
+              for (var i = 0; i < rawLen; i++) _getProperty(rawProp, '$i'),
+            ];
+          } else {
+            _throwJsTypeError('String.raw requires an array-like raw property');
+          }
+        } else {
+          _throwJsTypeError('String.raw requires an object template argument');
+        }
         final sb = StringBuffer();
         for (var i = 0; i < rawList.length; i++) {
           sb.write(_toJsString(rawList[i]));
-          if (i + 1 < a.length) sb.write(_toJsString(a[i + 1]));
+          if (i + 1 < rawList.length && i + 1 < a.length) {
+            sb.write(_toJsString(a[i + 1]));
+          }
         }
         return sb.toString();
       }),

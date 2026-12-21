@@ -5837,6 +5837,56 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
         (s) {
           final host = s.activeHost;
           final model = s.selectedModelEntry;
+          PendingInteraction? approval;
+          final approvalId = s.pendingApprovalInteractionId;
+          if (approvalId != null) {
+            for (final item in s.pendingInteractions) {
+              if (item.id == approvalId) {
+                approval = item;
+                break;
+              }
+            }
+          }
+          PendingInteraction? questionRequest;
+          final activeQ = s.activeQuestion;
+          if (activeQ != null) {
+            final qId = activeQ.interactionId;
+            for (final item in s.pendingInteractions) {
+              if (item.id == qId) {
+                questionRequest = item;
+                break;
+              }
+            }
+          }
+          var activeEffortDepth = -1;
+          var fallbackModelEffort = '';
+          if (model != null) {
+            final selEffort = s.selectedModelEffort;
+            if (model.efforts.isNotEmpty) {
+              final rawCurId = s.selectedModelEffortId;
+              final curId = (rawCurId.isNotEmpty ? rawCurId : model.defaultEffort)
+                  .trim()
+                  .toLowerCase();
+              activeEffortDepth = 2;
+              for (final e in model.efforts) {
+                if (e.id.trim().toLowerCase() == curId ||
+                    (curId.isEmpty && e.zhLabel == selEffort)) {
+                  activeEffortDepth = e.depthLevel;
+                  break;
+                }
+              }
+            }
+            if (selEffort.isNotEmpty) {
+              fallbackModelEffort = selEffort;
+            } else {
+              for (final e in model.efforts) {
+                if (e.id == model.defaultEffort) {
+                  fallbackModelEffort = e.zhLabel;
+                  break;
+                }
+              }
+            }
+          }
           return (
             glassTier: s.glassTier,
             editorScope: _editorScope(s),
@@ -5854,18 +5904,14 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                 : '',
             speechConfigured: s.speechConfigured,
             pendingApprovalCommand: s.pendingApprovalCommand,
-            pendingApprovalInteractionId: s.pendingApprovalInteractionId,
-            approval: s.pendingApprovalInteractionId == null
-                ? null
-                : s.pendingInteractions.where((i) => i.id == s.pendingApprovalInteractionId).firstOrNull,
+            pendingApprovalInteractionId: approvalId,
+            approval: approval,
             pendingApprovalToolName: s.pendingApprovalToolName,
             pendingApprovalSubagentLabel: s.pendingApprovalSubagentLabel,
             activePendingInteractionCount: s.activePendingInteractionCount,
             activePendingInteractionIndex: s.activePendingInteractionIndex,
-            activeQuestion: s.activeQuestion,
-            questionRequest: s.activeQuestion == null
-                ? null
-                : s.pendingInteractions.where((i) => i.id == s.activeQuestion!.interactionId).firstOrNull,
+            activeQuestion: activeQ,
+            questionRequest: questionRequest,
             pendingRequests: s.pendingInteractions,
             activeCordisRequest: s.activeCordisRequest,
             contextPctHigh: s.contextPct >= 80 ? s.contextPct : 0,
@@ -5888,31 +5934,10 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
             activeModelId: s.selectedModelId,
             modelShort: s.selectedModelShort,
             modelEffort: s.selectedModelEffort,
-            activeEffortDepth: () {
-              if (model == null || model.efforts.isEmpty) return -1;
-              final curId = (s.selectedModelEffortId.isNotEmpty
-                      ? s.selectedModelEffortId
-                      : model.defaultEffort)
-                  .trim()
-                  .toLowerCase();
-              final matched = model.efforts
-                  .where((e) =>
-                      e.id.trim().toLowerCase() == curId ||
-                      (curId.isEmpty && e.zhLabel == s.selectedModelEffort))
-                  .firstOrNull;
-              return matched?.depthLevel ?? 2;
-            }(),
+            activeEffortDepth: activeEffortDepth,
             hasAvailableModels: s.hasAvailableModels,
             fallbackModelShort: model?.shortLabel ?? '',
-            fallbackModelEffort: model != null
-                ? (s.selectedModelEffort.isNotEmpty
-                    ? s.selectedModelEffort
-                    : (model.efforts
-                            .where((e) => e.id == model.defaultEffort)
-                            .firstOrNull
-                            ?.zhLabel ??
-                        ''))
-                : '',
+            fallbackModelEffort: fallbackModelEffort,
             connectionPhase: s.connectionPhase,
             isDshConnected: s.isDshConnected,
             hydratingDomains: s.hydratingDomains,

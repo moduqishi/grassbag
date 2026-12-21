@@ -1922,20 +1922,26 @@ class GrassBagAppState {
 
   bool get showAppUpdateBanner => hasUnignoredAppUpdate && !appUpdateBannerDismissed;
 
-  ManagedHost get activeHost => hosts.firstWhere(
-        (h) => h.id == activeHostId,
-        orElse: () => hosts.first,
-      );
+  ManagedHost get activeHost {
+    for (final h in hosts) {
+      if (h.id == activeHostId) return h;
+    }
+    return hosts.first;
+  }
 
-  ManagedHost get localHost => hosts.firstWhere(
-        (h) => h.isLocal,
-        orElse: () => hosts.first,
-      );
+  ManagedHost get localHost {
+    for (final h in hosts) {
+      if (h.isLocal) return h;
+    }
+    return hosts.first;
+  }
 
-  PresetOption get activePreset => presets.firstWhere(
-        (p) => p.id == activePresetId,
-        orElse: () => presets.isNotEmpty ? presets.first : kPresetOptions.first,
-      );
+  PresetOption get activePreset {
+    for (final p in presets) {
+      if (p.id == activePresetId) return p;
+    }
+    return presets.isNotEmpty ? presets.first : kPresetOptions.first;
+  }
 
   /// DSH is the single source of truth for all DSH configuration namespaces.
   /// Never fabricate offline fallback namespaces when disconnected from DSH.
@@ -1952,10 +1958,13 @@ class GrassBagAppState {
   List<PermissionTier> get effectivePermissionTiers =>
       permissionTiers.isNotEmpty ? permissionTiers : kPermissionTiers;
 
-  PermissionTier get activePermission => effectivePermissionTiers.firstWhere(
-        (p) => p.id == activePermissionId,
-        orElse: () => effectivePermissionTiers.first,
-      );
+  PermissionTier get activePermission {
+    final tiers = effectivePermissionTiers;
+    for (final p in tiers) {
+      if (p.id == activePermissionId) return p;
+    }
+    return tiers.first;
+  }
 
   // Labels may describe a draft request; authorizing decisions still use
   // activePermissionId and, for native actions, the acknowledged session.
@@ -5777,15 +5786,28 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final trimmedTurns = turns.length > _maxOfflineTurnsPerSession
         ? turns.sublist(turns.length - _maxOfflineTurnsPerSession)
         : turns;
+    final nextTitle = sessMeta?.title ?? '未命名对话';
+    final nextGroup = sessMeta?.group ?? '离线缓存';
+    final nextWsId = sessMeta?.workspaceId;
+    final nextWsName = sessMeta?.workspaceName;
+    final nextCwd = sessMeta?.cwd;
+    final lastTurn = trimmedTurns.last;
+    final contentSig =
+        '${trimmedTurns.length}|${lastTurn.turnId}|${lastTurn.status}|${lastTurn.assistantText.length}|${lastTurn.steps.length}|${lastTurn.deliverables.length}|$nextTitle|$nextWsId';
+    final existingEntry = sessionsMap[sessionId];
+    if (existingEntry is Map && existingEntry['_sig'] == contentSig) {
+      return;
+    }
     sessionsMap.remove(sessionId);
     sessionsMap[sessionId] = {
       'id': sessionId,
-      'title': sessMeta?.title ?? '未命名对话',
-      'group': sessMeta?.group ?? '离线缓存',
-      if (sessMeta?.workspaceId != null) 'workspaceId': sessMeta!.workspaceId,
-      if (sessMeta?.workspaceName != null) 'workspaceName': sessMeta!.workspaceName,
-      if (sessMeta?.cwd != null) 'cwd': sessMeta!.cwd,
+      'title': nextTitle,
+      'group': nextGroup,
+      if (nextWsId != null) 'workspaceId': nextWsId,
+      if (nextWsName != null) 'workspaceName': nextWsName,
+      if (nextCwd != null) 'cwd': nextCwd,
       'updatedAt': sessMeta?.updatedAt ?? DateTime.now().millisecondsSinceEpoch,
+      '_sig': contentSig,
       'turns': [for (final t in trimmedTurns) _encodeOfflineTurn(t)],
     };
     while (sessionsMap.length > _maxOfflineSessionsPerHost) {
@@ -6624,11 +6646,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         (preSnap != null && preSnap.activePresetId.isNotEmpty)
             ? preSnap.activePresetId
             : 'standard';
+    final initialPresets =
+        (preSnap != null && preSnap.presets.isNotEmpty)
+            ? preSnap.presets
+            : kPresetOptions;
     final initialPermissionTiers =
         (preSnap != null && preSnap.permissionTiers.isNotEmpty)
             ? preSnap.permissionTiers
             : kPermissionTiers;
     final initialPlanMode = preSnap?.planMode ?? false;
+    final initialTeamMode = preSnap?.teamMode ?? false;
 
     return GrassBagAppState(
       isDark: initialDark,
@@ -6658,9 +6685,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       workspaces: initialWorkspaces,
       activeWorkspace: initialActiveWorkspace,
       activePresetId: initialActivePresetId,
+      presets: initialPresets,
       activePermissionId: initialActivePermissionId,
       permissionTiers: initialPermissionTiers,
       planMode: initialPlanMode,
+      teamMode: initialTeamMode,
       modelGroups: initialModelGroups,
       routableProviders: initialRoutableProviders,
       activeModelProvider: preSnap?.activeModelProvider ?? '',
@@ -6832,9 +6861,24 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       accountSignedIn: state.isAccountSignedIn,
       activePermissionId: state.activePermissionId == 'auto' ? null : state.activePermissionId,
       activePresetId: state.activePresetId,
+      presets: state.presets,
       planMode: state.planMode,
+      teamMode: state.teamMode,
       permissionTiers: state.permissionTiers,
     );
+  }
+
+  static bool _startupSnapshotContentEquals(
+    Map<String, dynamic>? prev,
+    Map<String, dynamic> next,
+  ) {
+    if (prev == null) return false;
+    if (prev.length != next.length) return false;
+    for (final entry in next.entries) {
+      if (entry.key == 'updatedAtMs') continue;
+      if (!_deepEquals(prev[entry.key], entry.value)) return false;
+    }
+    return true;
   }
 
   void _scheduleSaveStartupSnapshot({
@@ -6854,7 +6898,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     bool? accountSignedIn,
     String? activePermissionId,
     String? activePresetId,
+    List<PresetOption>? presets,
     bool? planMode,
+    bool? teamMode,
     List<PermissionTier>? permissionTiers,
   }) {
     if (hostId.isEmpty) return;
@@ -6933,6 +6979,35 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return prevPerm.isNotEmpty && prevPerm != 'auto' ? prevPerm : '';
     }();
     final resolvedPresetId = (activePresetId ?? state.activePresetId).trim();
+    final effPresets = presets ?? state.presets;
+    final hasRichPresets =
+        effPresets.isNotEmpty && !identical(effPresets, kPresetOptions);
+    final trimmedPresets = hasRichPresets
+        ? effPresets
+            .take(64)
+            .map(
+              (p) => <String, dynamic>{
+                'id': p.id,
+                'name': p.name,
+                'desc': p.desc,
+                if (p.isDefault) 'isDefault': true,
+                if (p.broken != null && p.broken!.isNotEmpty) 'broken': p.broken,
+                if (p.source != 'builtin') 'source': p.source,
+                if (p.bundleName != null && p.bundleName!.isNotEmpty)
+                  'bundleName': p.bundleName,
+                if (p.managedByGrassbag) 'managedByGrassbag': true,
+                if (p.editable) 'editable': true,
+                if (p.removable) 'removable': true,
+                if (!p.enabled) 'enabled': false,
+                if (p.pendingRestart) 'pendingRestart': true,
+                if (p.pluginCount != null) 'pluginCount': p.pluginCount,
+                if (p.hasPersona != null) 'hasPersona': p.hasPersona,
+                if (p.bundled) 'bundled': true,
+                if (p.bundledRev != null) 'bundledRev': p.bundledRev,
+              },
+            )
+            .toList(growable: false)
+        : const <Map<String, dynamic>>[];
     final effPermissionTiers = permissionTiers ?? state.permissionTiers;
     final trimmedPermissionTiers = effPermissionTiers
         .take(12)
@@ -6946,9 +7021,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           },
         )
         .toList(growable: false);
-    _startupSnapshotByHost.remove(hostId);
-    _startupSnapshotByHost[hostId] = <String, dynamic>{
-      'v': 3,
+    final nextEntry = <String, dynamic>{
+      'v': 4,
       'origin': hostOrigin,
       'updatedAtMs': DateTime.now().millisecondsSinceEpoch,
       'activeWorkspace': activeWorkspace,
@@ -6965,17 +7039,27 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       'accountSignedIn': accountSignedIn ?? state.isAccountSignedIn,
       if (resolvedPermissionId.isNotEmpty) 'activePermissionId': resolvedPermissionId,
       if (resolvedPresetId.isNotEmpty) 'activePresetId': resolvedPresetId,
+      if (trimmedPresets.isNotEmpty)
+        'presets': trimmedPresets
+      else if (prev?['presets'] != null)
+        'presets': prev!['presets'],
       'planMode': planMode ?? state.planMode,
+      'teamMode': teamMode ?? state.teamMode,
       if (trimmedPermissionTiers.isNotEmpty)
         'permissionTiers': trimmedPermissionTiers
       else if (prev?['permissionTiers'] != null)
         'permissionTiers': prev!['permissionTiers'],
     };
+    if (_startupSnapshotContentEquals(prev, nextEntry)) {
+      return;
+    }
+    _startupSnapshotByHost.remove(hostId);
+    _startupSnapshotByHost[hostId] = nextEntry;
     while (_startupSnapshotByHost.length > _maxStartupSnapshotHosts) {
       _startupSnapshotByHost.remove(_startupSnapshotByHost.keys.first);
     }
     _startupSnapshotSaveTimer?.cancel();
-    _startupSnapshotSaveTimer = Timer(const Duration(milliseconds: 500), _flushStartupSnapshotNow);
+    _startupSnapshotSaveTimer = Timer(const Duration(milliseconds: 750), _flushStartupSnapshotNow);
   }
 
   void _flushStartupSnapshotNow() {
@@ -7004,7 +7088,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     bool accountSignedIn,
     String activePermissionId,
     String activePresetId,
+    List<PresetOption> presets,
     bool planMode,
+    bool teamMode,
     List<PermissionTier> permissionTiers,
   })? _readStartupSnapshotForHost(String hostId) => _parseStartupSnapshotMap(
         _startupSnapshotByHost[hostId],
@@ -7026,7 +7112,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     bool accountSignedIn,
     String activePermissionId,
     String activePresetId,
+    List<PresetOption> presets,
     bool planMode,
+    bool teamMode,
     List<PermissionTier> permissionTiers,
   })? _parseStartupSnapshotMap(Map<String, dynamic>? raw, String curOrigin) {
     if (raw == null || raw.isEmpty) return null;
@@ -7144,7 +7232,42 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final rawPermId = raw['activePermissionId']?.toString().trim() ?? '';
     final activePermissionId = rawPermId == 'auto' ? '' : rawPermId;
     final activePresetId = raw['activePresetId']?.toString().trim() ?? '';
+    final presets = <PresetOption>[];
+    final rawPresets = raw['presets'];
+    if (rawPresets is List) {
+      for (final item in rawPresets) {
+        if (item is! Map) continue;
+        final id = item['id']?.toString().trim() ?? '';
+        if (id.isEmpty) continue;
+        final fallbackMeta = kPresetOptions.where((p) => p.id == id).firstOrNull;
+        final rawBroken = item['broken']?.toString().trim();
+        presets.add(
+          PresetOption(
+            id: id,
+            name: (item['name']?.toString().trim().isNotEmpty == true)
+                ? item['name'].toString().trim()
+                : (fallbackMeta?.name ?? id),
+            desc: item['desc']?.toString() ?? fallbackMeta?.desc ?? '',
+            isDefault: item['isDefault'] == true,
+            broken: (rawBroken != null && rawBroken.isNotEmpty) ? rawBroken : null,
+            source: item['source']?.toString() ??
+                (item['managedByGrassbag'] == true ? 'local' : 'builtin'),
+            bundleName: item['bundleName']?.toString(),
+            managedByGrassbag: item['managedByGrassbag'] == true,
+            editable: item['editable'] == true,
+            removable: item['removable'] == true,
+            enabled: item['enabled'] != false,
+            pendingRestart: item['pendingRestart'] == true,
+            pluginCount: item['pluginCount'] is num ? (item['pluginCount'] as num).toInt() : null,
+            hasPersona: item['hasPersona'] is bool ? item['hasPersona'] as bool : null,
+            bundled: item['bundled'] == true,
+            bundledRev: item['bundledRev'] is num ? (item['bundledRev'] as num).toInt() : null,
+          ),
+        );
+      }
+    }
     final planMode = raw['planMode'] == true;
+    final teamMode = raw['teamMode'] == true;
     final permissionTiers = <PermissionTier>[];
     final rawPermTiers = raw['permissionTiers'];
     if (rawPermTiers is List) {
@@ -7169,7 +7292,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         modelGroups.isEmpty &&
         activeModelId.isEmpty &&
         activePermissionId.isEmpty &&
-        activePresetId.isEmpty) {
+        activePresetId.isEmpty &&
+        presets.isEmpty) {
       return null;
     }
     return (
@@ -7187,7 +7311,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       accountSignedIn: raw['accountSignedIn'] == true,
       activePermissionId: activePermissionId,
       activePresetId: activePresetId,
+      presets: presets,
       planMode: planMode,
+      teamMode: teamMode,
       permissionTiers: permissionTiers,
     );
   }
@@ -8096,12 +8222,20 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                   snap.activePresetId.isNotEmpty)
               ? snap.activePresetId
               : nextState.activePresetId,
+          presets: (identical(nextState.presets, kPresetOptions) &&
+                  snap != null &&
+                  snap.presets.isNotEmpty)
+              ? snap.presets
+              : nextState.presets,
           permissionTiers: (snap != null && snap.permissionTiers.isNotEmpty)
               ? snap.permissionTiers
               : nextState.permissionTiers,
           planMode: (_planSelectionGen == 0 && !nextState.isTemporaryChat && snap != null)
               ? snap.planMode
               : nextState.planMode,
+          teamMode: (_teamSelectionGen == 0 && !nextState.isTemporaryChat && snap != null)
+              ? snap.teamMode
+              : nextState.teamMode,
           accountSnapshot: (snap != null && snap.accountSignedIn && nextState.accountSnapshot == null)
               ? const <String, dynamic>{
                   'fast': true,
@@ -15110,6 +15244,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         for (final p in state.presets) p.copyWith(isDefault: p.id == presetId),
       ],
     );
+    _scheduleSaveStartupSnapshotForCurrentState();
     showToast('已将「${preset.name}」设为默认预设');
     return true;
   }
@@ -15210,10 +15345,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 pool.where((p) => p.id == 'standard').firstOrNull?.id ??
                 pool.first.id)
             : state.activePresetId;
-        state = state.copyWith(
-          presets: parsed,
-          activePresetId: nextActiveId,
-        );
+        final presetsChanged =
+            identical(state.presets, kPresetOptions) || !listEquals(parsed, state.presets);
+        final activeChanged = nextActiveId != state.activePresetId;
+        if (presetsChanged || activeChanged) {
+          state = state.copyWith(
+            presets: presetsChanged ? parsed : state.presets,
+            activePresetId: nextActiveId,
+          );
+          _scheduleSaveStartupSnapshotForCurrentState();
+        }
       }
       if (!silent) showToast('已刷新预设列表', tone: ToastTone.info);
     } catch (e) {
@@ -15460,6 +15601,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (_isStillLive(client) && state.activePresetId == id) {
         final def = state.presets.where((p) => p.isDefault).firstOrNull;
         state = state.copyWith(activePresetId: def?.id ?? 'standard');
+        _scheduleSaveStartupSnapshotForCurrentState();
       }
       final restartRequired = resp['restartRequired'] == true;
       showToast(
@@ -16045,6 +16187,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     if (isTempScope) {
       _saveTemporaryChatConfig(state.activeHostId, teamMode: enabled);
+    } else if (sid == null) {
+      _scheduleSaveStartupSnapshotForCurrentState();
     }
     showToast(
       enabled ? '已开启 Agent Team 并行协作模式' : '已关闭 Agent Team 协作模式',
@@ -25981,6 +26125,33 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       _temporaryModelFromPersisted = reconnectTempOpts.model != null;
     }
 
+    final restoredPresets = (snap != null && snap.presets.isNotEmpty)
+        ? snap.presets
+        : (isSameHostReconnect && !identical(state.presets, kPresetOptions)
+            ? state.presets
+            : kPresetOptions);
+    final restoredPermTiers = (snap != null && snap.permissionTiers.isNotEmpty)
+        ? snap.permissionTiers
+        : (isSameHostReconnect && !identical(state.permissionTiers, kPermissionTiers)
+            ? state.permissionTiers
+            : kPermissionTiers);
+    final restoredOrdinaryPreset =
+        (snap != null && snap.activePresetId.isNotEmpty)
+            ? snap.activePresetId
+            : (isSameHostReconnect && !outgoingWasTemp && state.activePresetId.isNotEmpty
+                ? state.activePresetId
+                : 'standard');
+    final restoredOrdinaryPerm =
+        (snap != null && snap.activePermissionId.isNotEmpty)
+            ? snap.activePermissionId
+            : (outgoingWasTemp
+                ? 'read-only'
+                : (isSameHostReconnect &&
+                        state.activePermissionId.isNotEmpty &&
+                        state.activePermissionId != 'auto'
+                    ? state.activePermissionId
+                    : 'workspace-write'));
+
     state = state.copyWith(
       activeHostId: hostId,
       hosts: effectiveTarget == target
@@ -26030,12 +26201,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       accountSigningIn: false,
       turnProcessOpen: !state.autoFoldSteps,
       activeWorkspace: snap?.activeWorkspace ?? '',
-      activePresetId: stayInTemporary ? (reconnectTempOpts?.preset ?? 'standard') : 'standard',
+      activePresetId: stayInTemporary
+          ? (reconnectTempOpts?.preset ?? restoredOrdinaryPreset)
+          : restoredOrdinaryPreset,
       activePermissionId: stayInTemporary
           ? (reconnectTempOpts?.permission ?? 'read-only')
-          : (outgoingWasTemp ? 'read-only' : 'workspace-write'),
-      teamMode: stayInTemporary ? (reconnectTempOpts?.teamMode ?? false) : false,
-      planMode: stayInTemporary ? (reconnectTempOpts?.planMode ?? false) : false,
+          : restoredOrdinaryPerm,
+      teamMode: stayInTemporary
+          ? (reconnectTempOpts?.teamMode ?? false)
+          : (snap?.teamMode ?? false),
+      planMode: stayInTemporary
+          ? (reconnectTempOpts?.planMode ?? false)
+          : (snap?.planMode ?? false),
       slashCommands: kDefaultSlashCommands,
       activeModelProvider: snap?.activeModelProvider ?? '',
       activeModelId: snap?.activeModelId ?? '',
@@ -26043,8 +26220,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       modelShort: (snap != null && snap.modelShort.isNotEmpty) ? snap.modelShort : '未连接',
       modelEffort: snap?.modelEffort ?? '',
       modelEffortId: snap?.modelEffortId ?? '',
-      presets: kPresetOptions,
-      permissionTiers: kPermissionTiers,
+      presets: restoredPresets,
+      permissionTiers: restoredPermTiers,
       searchQuery: '',
       searchSnippets: const {},
       filter: SessionFilter.all,
@@ -27143,6 +27320,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _detachLiveClientsSync();
 
     final mappedSessions = _mapSessionSummaries(preloadedSessions);
+    final commitSnap = _parseStartupSnapshotMap(
+      _startupSnapshotByHost[hostId],
+      _hostOriginKeyForHost(target),
+    );
     final stayInTemporary = isSameHostReconnect && state.isTemporaryChat;
     final reconnectTempOpts = stayInTemporary
         ? _resolveRestoredTemporaryOptions(
@@ -27158,6 +27339,32 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       _temporaryPresetOverride = reconnectTempOpts.hasPresetOverride;
       _temporaryModelFromPersisted = reconnectTempOpts.model != null;
     }
+    final commitPresets = (commitSnap != null && commitSnap.presets.isNotEmpty)
+        ? commitSnap.presets
+        : (isSameHostReconnect && !identical(state.presets, kPresetOptions)
+            ? state.presets
+            : kPresetOptions);
+    final commitPermTiers = (commitSnap != null && commitSnap.permissionTiers.isNotEmpty)
+        ? commitSnap.permissionTiers
+        : (isSameHostReconnect && !identical(state.permissionTiers, kPermissionTiers)
+            ? state.permissionTiers
+            : kPermissionTiers);
+    final commitOrdinaryPreset =
+        (commitSnap != null && commitSnap.activePresetId.isNotEmpty)
+            ? commitSnap.activePresetId
+            : (isSameHostReconnect && !outgoingWasTemp && state.activePresetId.isNotEmpty
+                ? state.activePresetId
+                : 'standard');
+    final commitOrdinaryPerm =
+        (commitSnap != null && commitSnap.activePermissionId.isNotEmpty)
+            ? commitSnap.activePermissionId
+            : (outgoingWasTemp
+                ? 'read-only'
+                : (isSameHostReconnect &&
+                        state.activePermissionId.isNotEmpty &&
+                        state.activePermissionId != 'auto'
+                    ? state.activePermissionId
+                    : 'workspace-write'));
     state = state.copyWith(
       activeHostId: hostId,
       clearActiveSession: true,
@@ -27176,7 +27383,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       clearOfflineUnsentNotice: recovery?.interrupted != true,
       offlineUnsentNotice: recovery?.interrupted == true ? _temporaryInterruptedNotice : null,
       pendingInteractions: const [],
-      clearAccountSnapshot: true,
+      accountSnapshot: (commitSnap != null && commitSnap.accountSignedIn)
+          ? const <String, dynamic>{
+              'fast': true,
+              'cached': true,
+              'state': {'status': 'signed-in', 'phase': 'signed-in'},
+            }
+          : null,
+      clearAccountSnapshot: commitSnap == null || !commitSnap.accountSignedIn,
       clearUpdateCheck: true,
       clearTurnsNextCursor: true,
       clearSessionLoadError: true,
@@ -27195,22 +27409,32 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       speechConfigured: false,
       accountSigningIn: false,
       turnProcessOpen: !state.autoFoldSteps,
-      activeWorkspace: '',
-      activePresetId: stayInTemporary ? (reconnectTempOpts?.preset ?? 'standard') : 'standard',
+      activeWorkspace: commitSnap?.activeWorkspace ?? '',
+      activePresetId: stayInTemporary
+          ? (reconnectTempOpts?.preset ?? commitOrdinaryPreset)
+          : commitOrdinaryPreset,
       activePermissionId: stayInTemporary
           ? (reconnectTempOpts?.permission ?? 'read-only')
-          : (outgoingWasTemp ? 'read-only' : 'workspace-write'),
-      teamMode: stayInTemporary ? (reconnectTempOpts?.teamMode ?? false) : false,
-      planMode: stayInTemporary ? (reconnectTempOpts?.planMode ?? false) : false,
+          : commitOrdinaryPerm,
+      teamMode: stayInTemporary
+          ? (reconnectTempOpts?.teamMode ?? false)
+          : (commitSnap?.teamMode ?? false),
+      planMode: stayInTemporary
+          ? (reconnectTempOpts?.planMode ?? false)
+          : (commitSnap?.planMode ?? false),
       slashCommands: kDefaultSlashCommands,
-      activeModelProvider: '',
-      activeModelId: '',
-      modelName: '未连接模型',
-      modelShort: '未连接',
-      modelEffort: '',
-      modelEffortId: '',
-      presets: kPresetOptions,
-      permissionTiers: kPermissionTiers,
+      activeModelProvider: commitSnap?.activeModelProvider ?? '',
+      activeModelId: commitSnap?.activeModelId ?? '',
+      modelName: (commitSnap != null && commitSnap.modelName.isNotEmpty)
+          ? commitSnap.modelName
+          : '未连接模型',
+      modelShort: (commitSnap != null && commitSnap.modelShort.isNotEmpty)
+          ? commitSnap.modelShort
+          : '未连接',
+      modelEffort: commitSnap?.modelEffort ?? '',
+      modelEffortId: commitSnap?.modelEffortId ?? '',
+      presets: commitPresets,
+      permissionTiers: commitPermTiers,
       searchQuery: '',
       searchSnippets: const {},
       filter: SessionFilter.all,
@@ -27218,7 +27442,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       loadingSessions: false,
       hydratingDomains: true,
       initialDomainsHydrated: false,
-      workspaces: const [],
+      workspaces: commitSnap?.workspaces ?? const [],
       turns: const [],
       turnFeedback: const {},
       expandedTurnProcessIds: const {},
@@ -27241,8 +27465,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       schedules: const [],
       marketPlugins: const [],
       dynamicCordis: const [],
-      modelGroups: const [],
-      routableProviders: const [],
+      modelGroups: commitSnap?.modelGroups ?? const [],
+      routableProviders: commitSnap?.routableProviders ?? const [],
       providerCredentials: const [],
       dshNamespaces: const [],
       dshSettingsSections: const [],
@@ -28376,6 +28600,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             hasBootstrapModels && rawModels is Map && rawModels['cached'] == true;
         final rawAccount = preloadedBootstrap['account'];
         final hasBootstrapAccount = rawAccount is Map;
+        final rawBootstrapPresets = preloadedBootstrap['presets'];
+        final hasBootstrapPresets = rawBootstrapPresets is Map &&
+            (rawBootstrapPresets['presets'] is List || rawBootstrapPresets['presets'] is Map);
+        final rawBootstrapPerms = preloadedBootstrap['permissions'];
+        final hasBootstrapPerms =
+            rawBootstrapPerms is Map && rawBootstrapPerms['catalog'] is Map;
         stage0bFuture = Future.wait<Map<String, dynamic>>([
           hasBootstrapModels
               ? Future.value(Map<String, dynamic>.from(rawModels as Map))
@@ -28386,6 +28616,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           hasBootstrapAccount
               ? Future.value(Map<String, dynamic>.from(rawAccount))
               : client.getAccount(fast: true).catchError((_) => const <String, dynamic>{}),
+          hasBootstrapPresets
+              ? Future.value(Map<String, dynamic>.from(rawBootstrapPresets))
+              : client
+                  .listPresets()
+                  .timeout(const Duration(seconds: 3), onTimeout: () => const <String, dynamic>{})
+                  .catchError((_) => const <String, dynamic>{}),
+          hasBootstrapPerms
+              ? Future.value(Map<String, dynamic>.from(rawBootstrapPerms))
+              : client
+                  .getPermissionsCatalog()
+                  .timeout(const Duration(seconds: 3), onTimeout: () => const <String, dynamic>{})
+                  .catchError((_) => const <String, dynamic>{}),
         ]);
         if (bootstrapModelsCached) {
           Future<void>.delayed(const Duration(milliseconds: 420), () {
@@ -28401,6 +28643,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             return const <String, dynamic>{};
           }),
           client.getAccount(fast: true).catchError((_) => const <String, dynamic>{}),
+          client
+              .listPresets()
+              .timeout(const Duration(seconds: 3), onTimeout: () => const <String, dynamic>{})
+              .catchError((_) => const <String, dynamic>{}),
+          client
+              .getPermissionsCatalog()
+              .timeout(const Duration(seconds: 3), onTimeout: () => const <String, dynamic>{})
+              .catchError((_) => const <String, dynamic>{}),
         ]);
         final fastResults = await Future.wait<Object?>([
           client.listSessions(includeArchived: true).catchError((_) {
@@ -28536,20 +28786,21 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         });
       }
 
-      // Stage 0b (Models + fast local Account — already unpacked or running in parallel!)
+      // Stage 0b (Models + fast local Account + Presets + Permissions — all running in parallel
+      // so presets & permissions are 100% ready BEFORE splash exits!)
       final stage0bResults = await stage0bFuture;
       if (!mounted || !identical(_liveClient, client) || myHydrateGen != _hydrationGen) return;
 
       final modelsResp = stage0bResults[0];
       final accountResp = stage0bResults[1];
+      final presetsResp = stage0bResults[2];
+      final permsResp = stage0bResults[3];
 
-      // Kick off Wave 1 (Settings schema, manifest, presets, permissions) AFTER Stage 0 settles
-      // so heavy schemastery payloads never starve sessions or models on single-threaded Node!
+      // Kick off Wave 1 (heavy Settings schema & manifest) AFTER Stage 0 settles
+      // so large schemastery payloads never starve sessions, models, or presets on single-threaded Node!
       final wave1Future = Future.wait<Map<String, dynamic>>([
         client.getSettingsSchema().catchError((_) => const <String, dynamic>{}),
         client.getSettingsManifest().catchError((_) => const <String, dynamic>{}),
-        client.listPresets().catchError((_) => const <String, dynamic>{}),
-        client.getPermissionsCatalog().catchError((_) => const <String, dynamic>{}),
       ]);
 
       var wave0Next = state;
@@ -28742,6 +28993,97 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         wave0Next = wave0Next.copyWith(accountSnapshot: accountResp);
       }
 
+      // 4. REAL Permissions Catalog (hydrated in Stage 0b so splash never exits before permissions!)
+      final blank0 = wave0Next.activeSessionId == null;
+      final ordinary0 = blank0 && !wave0Next.isTemporaryChat;
+      final applyPermission0 = ordinary0 && _permissionSelectionGen == hydratePermissionGen &&
+          wave0Next.pendingChatPermission == null && _unconfirmedOrdinaryPermission == null;
+      final applyPreset0 = ordinary0 && _presetSelectionGen == hydratePresetGen;
+      final seedPermission0 = blank0 && !applyPermission0 && !_temporaryPermissionOverride &&
+          _lastOrdinaryPermissionPick <= hydratePermissionGen &&
+          identical(wave0Next.permissionTiers, kPermissionTiers);
+      final seedPreset0 = blank0 && !applyPreset0 && !_temporaryPresetOverride &&
+          _lastOrdinaryPresetPick <= hydratePresetGen &&
+          identical(wave0Next.presets, kPresetOptions);
+      final rawPermCat0 = permsResp['catalog'];
+      if (rawPermCat0 is Map) {
+        final rawOpts = rawPermCat0['options'];
+        final tiers = <PermissionTier>[];
+        if (rawOpts is List) {
+          for (final o in rawOpts) {
+            if (o is! Map) continue;
+            final val = o['value']?.toString() ?? '';
+            if (val.isEmpty) continue;
+            final known = kPermissionTiers.where((k) => k.id == val).firstOrNull;
+            tiers.add(
+              PermissionTier(
+                id: val,
+                name: known?.name ?? o['name']?.toString() ?? val,
+                desc: known?.desc ?? '$_kernelName 权限预设 ($val)',
+                risky: val.contains('danger') || val.contains('full') || val == 'auto',
+                isDefault: val == rawPermCat0['defaultPreset']?.toString(),
+              ),
+            );
+          }
+        }
+        final defPreset = rawPermCat0['defaultPreset']?.toString();
+        String? inherited;
+        if (seedPermission0 && tiers.isNotEmpty) {
+          final prior = _ordinaryBeforeTemporary?.permission ??
+              _unconfirmedOrdinaryPermission ?? wave0Next.activePermissionId;
+          inherited = _boundedOrdinaryPermission(prior, tiers.map((t) => t.id).toSet(), defPreset);
+          _unconfirmedOrdinaryPermission = inherited == null ? prior : null;
+          inherited ??= 'read-only';
+          _syncNativeChatPermissionPreset(inherited);
+        } else if (wave0Next.isTemporaryChat &&
+            _temporaryPermissionOverride &&
+            tiers.isNotEmpty &&
+            wave0Next.activePermissionId != 'auto' &&
+            !tiers.any((t) => t.id == wave0Next.activePermissionId)) {
+          inherited = defPreset != null && defPreset.isNotEmpty && tiers.any((t) => t.id == defPreset)
+              ? defPreset
+              : tiers.first.id;
+        }
+        final nextTiers = tiers.isNotEmpty
+            ? (!identical(wave0Next.permissionTiers, kPermissionTiers) &&
+                    listEquals(tiers, wave0Next.permissionTiers)
+                ? wave0Next.permissionTiers
+                : tiers)
+            : wave0Next.permissionTiers;
+        wave0Next = wave0Next.copyWith(
+          permissionTiers: nextTiers,
+          activePermissionId: applyPermission0 && defPreset != null && defPreset.isNotEmpty
+              ? defPreset
+              : inherited ?? wave0Next.activePermissionId,
+        );
+      }
+
+      // 6. REAL Presets (hydrated in Stage 0b so user presets are 100% ready BEFORE splash exits!)
+      final mappedPresets0 = _parsePresetsResp(presetsResp);
+      if (mappedPresets0.isNotEmpty) {
+        bool isUsablePreset(PresetOption p) =>
+            p.enabled && !p.pendingRestart && (p.broken == null || p.broken!.isEmpty);
+        final usablePresets = mappedPresets0.where(isUsablePreset).toList(growable: false);
+        final pool = usablePresets.isNotEmpty ? usablePresets : mappedPresets0;
+        final defPreset = pool.where((p) => p.isDefault).firstOrNull;
+        final currentStillUsable = pool.any((p) => p.id == wave0Next.activePresetId);
+        final resolvedPresetId = ((applyPreset0 || seedPreset0) && defPreset != null)
+            ? defPreset.id
+            : (currentStillUsable
+                ? wave0Next.activePresetId
+                : (defPreset?.id ??
+                    pool.where((p) => p.id == 'standard').firstOrNull?.id ??
+                    pool.first.id));
+        final nextPresets = !identical(wave0Next.presets, kPresetOptions) &&
+                listEquals(mappedPresets0, wave0Next.presets)
+            ? wave0Next.presets
+            : mappedPresets0;
+        wave0Next = wave0Next.copyWith(
+          presets: nextPresets,
+          activePresetId: blank0 ? resolvedPresetId : wave0Next.activePresetId,
+        );
+      }
+
       final modelsDeferredFromBootstrap = preloadedBootstrap?['modelsDeferred'] == true ||
           modelsResp['modelsDeferred'] == true;
       final needsModelWarmupRetry = attempt == 0 &&
@@ -28749,17 +29091,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           identical(_liveClient, client);
       final keepHydratingForModels = needsModelWarmupRetry && wave0Next.modelGroups.isEmpty;
 
-      // Commit Stage 0b IMMEDIATELY: never trap the splash behind Wave 1 / Stage 2 RPCs,
-      // while keeping `hydratingDomains: true` during bounded model warmup retries when
-      // `modelGroups` is still empty so UI never flashes a false "尚未配置可用模型" state!
+      // Commit Stage 0b IMMEDIATELY (sessions + workspaces + models + account + presets + permissions):
+      // never trap the splash behind heavy Wave 1 / Stage 2 RPCs, while keeping `hydratingDomains: true`
+      // during bounded model warmup retries when `modelGroups` is still empty!
       state = wave0Next.copyWith(
         hydratingDomains: keepHydratingForModels,
         initialDomainsHydrated: true,
       );
 
-      // Persist full Startup Snapshot v2 (sessions + workspaces + live model catalog + signed-in state)
-      // so the next cold launch renders 100% real UI on Frame 1!
-      if (!sessionsFailed || state.modelGroups.isNotEmpty) {
+      // Persist full Startup Snapshot v4 (sessions + workspaces + models + presets + permissions + signed-in)
+      // so the next cold launch renders 100% real UI on Frame 0!
+      if (!sessionsFailed || state.modelGroups.isNotEmpty || !identical(state.presets, kPresetOptions)) {
         _scheduleSaveStartupSnapshot(
           hostId: state.activeHostId,
           hostOrigin: currentOrigin,
@@ -28775,6 +29117,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           modelEffortId: state.modelEffortId,
           modelEffort: state.modelEffort,
           accountSignedIn: state.isAccountSignedIn,
+          activePermissionId: state.activePermissionId == 'auto' ? null : state.activePermissionId,
+          activePresetId: state.activePresetId,
+          presets: state.presets,
+          planMode: state.planMode,
+          teamMode: state.teamMode,
+          permissionTiers: state.permissionTiers,
         );
       }
       _flushBootDeferredSendsIfReady();
@@ -28835,16 +29183,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       // Workbench loads directory & git diffs on demand when opened!
       assert(shouldDeferWorkspaceScan || !shouldDeferWorkspaceScan);
 
-      // Wave 1 (Settings schema, manifest, presets, permissions — zero contention with Wave 0!)
+      // Wave 1 (heavy Settings schema & manifest — zero contention with Wave 0!)
       final coreResults = await wave1Future;
       if (!mounted || !identical(_liveClient, client) || myHydrateGen != _hydrationGen) return;
 
       final schemaResp = coreResults[0];
       final manifestResp = coreResults[1];
-      final presetsResp = coreResults[2];
-      final permsResp = coreResults[3];
 
-      var next = state;
+      final prevWave1State = state;
+      var next = prevWave1State;
+      var wave1Changed = false;
 
       // 0. Dynamic Settings Manifest directly from connected DSH host!
       final rawManifestSections = manifestResp['sections'];
@@ -28872,69 +29220,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           dshSettingsSections: parsedSections,
           dshDynamicOptions: parsedDynOpts,
         );
+        wave1Changed = true;
       }
 
-      // 4. REAL Permissions Catalog
-      // Catalogs describe the host, not the current session. If this read
-      // crossed a temporary boundary, only seed an untouched placeholder.
-      // A live session's effective values come from its own projection.
       final blank = next.activeSessionId == null;
       final ordinary = blank && !next.isTemporaryChat;
       final applyPermission = ordinary && _permissionSelectionGen == hydratePermissionGen &&
           next.pendingChatPermission == null && _unconfirmedOrdinaryPermission == null;
       final applyPreset = ordinary && _presetSelectionGen == hydratePresetGen;
-      final seedPermission = blank && !applyPermission && !_temporaryPermissionOverride &&
-          _lastOrdinaryPermissionPick <= hydratePermissionGen &&
-          identical(next.permissionTiers, kPermissionTiers);
-      final seedPreset = blank && !applyPreset && !_temporaryPresetOverride &&
-          _lastOrdinaryPresetPick <= hydratePresetGen &&
-          identical(next.presets, kPresetOptions);
-      final rawPermCat = permsResp['catalog'];
-      if (rawPermCat is Map) {
-        final rawOpts = rawPermCat['options'];
-        final tiers = <PermissionTier>[];
-        if (rawOpts is List) {
-          for (final o in rawOpts) {
-            if (o is! Map) continue;
-            final val = o['value']?.toString() ?? '';
-            if (val.isEmpty) continue;
-            final known = kPermissionTiers.where((k) => k.id == val).firstOrNull;
-            tiers.add(
-              PermissionTier(
-                id: val,
-                name: known?.name ?? o['name']?.toString() ?? val,
-                desc: known?.desc ?? '$_kernelName 权限预设 ($val)',
-                risky: val.contains('danger') || val.contains('full') || val == 'auto',
-                isDefault: val == rawPermCat['defaultPreset']?.toString(),
-              ),
-            );
-          }
-        }
-        final defPreset = rawPermCat['defaultPreset']?.toString();
-        String? inherited;
-        if (seedPermission && tiers.isNotEmpty) {
-          final prior = _ordinaryBeforeTemporary?.permission ??
-              _unconfirmedOrdinaryPermission ?? next.activePermissionId;
-          inherited = _boundedOrdinaryPermission(prior, tiers.map((t) => t.id).toSet(), defPreset);
-          _unconfirmedOrdinaryPermission = inherited == null ? prior : null;
-          inherited ??= 'read-only';
-          _syncNativeChatPermissionPreset(inherited);
-        } else if (next.isTemporaryChat &&
-            _temporaryPermissionOverride &&
-            tiers.isNotEmpty &&
-            next.activePermissionId != 'auto' &&
-            !tiers.any((t) => t.id == next.activePermissionId)) {
-          inherited = defPreset != null && defPreset.isNotEmpty && tiers.any((t) => t.id == defPreset)
-              ? defPreset
-              : tiers.first.id;
-        }
-        next = next.copyWith(
-          permissionTiers: tiers.isNotEmpty ? tiers : next.permissionTiers,
-          activePermissionId: applyPermission && defPreset != null && defPreset.isNotEmpty
-              ? defPreset
-              : inherited ?? next.activePermissionId,
-        );
-      }
 
       // 5. REAL 22+ DSH Schemastery Settings Namespaces
       final rawDesc = schemaResp['description'];
@@ -28943,6 +29236,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         final parsedNamespaces = parseDshSettingsNamespaces(desc);
         if (parsedNamespaces.isNotEmpty) {
           next = next.copyWith(dshNamespaces: parsedNamespaces);
+          wave1Changed = true;
           final settingsPort = next.kernel.settingsPort;
           final presetRegistryNs =
               settingsPort.namespaceFor(SettingsDomain.presetRegistry);
@@ -28951,13 +29245,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             if (ns.ns == presetRegistryNs && applyPreset) {
               final selectedPreset =
                   settingsPort.readSelectedDefaultPreset(ns.value);
-              if (selectedPreset != null) {
+              if (selectedPreset != null && selectedPreset != next.activePresetId) {
                 next = next.copyWith(activePresetId: selectedPreset);
               }
             } else if (ns.ns == permNs && applyPermission) {
               final defaultPerm =
                   settingsPort.readDefaultPermissionPreset(ns.value);
-              if (defaultPerm != null) {
+              if (defaultPerm != null && defaultPerm != next.activePermissionId) {
                 next = next.copyWith(activePermissionId: defaultPerm);
               }
             }
@@ -28970,29 +29264,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 ? Map<String, dynamic>.from(desc['values'] as Map)
                 : next.engineValues,
           );
+          wave1Changed = true;
         }
-      }
-
-      // 6. REAL Presets
-      final mappedPresets = _parsePresetsResp(presetsResp);
-      if (mappedPresets.isNotEmpty) {
-        bool isUsablePreset(PresetOption p) =>
-            p.enabled && !p.pendingRestart && (p.broken == null || p.broken!.isEmpty);
-        final usablePresets = mappedPresets.where(isUsablePreset).toList(growable: false);
-        final pool = usablePresets.isNotEmpty ? usablePresets : mappedPresets;
-        final defPreset = pool.where((p) => p.isDefault).firstOrNull;
-        final currentStillUsable = pool.any((p) => p.id == next.activePresetId);
-        final resolvedPresetId = ((applyPreset || seedPreset) && defPreset != null)
-            ? defPreset.id
-            : (currentStillUsable
-                ? next.activePresetId
-                : (defPreset?.id ??
-                    pool.where((p) => p.id == 'standard').firstOrNull?.id ??
-                    pool.first.id));
-        next = next.copyWith(
-          presets: mappedPresets,
-          activePresetId: blank ? resolvedPresetId : next.activePresetId,
-        );
       }
 
       final needsManifestWarmupRetry =
@@ -29005,11 +29278,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           !_supportsTemporaryModel) {
         _temporaryModelFromPersisted = false;
         next = next.copyWith(clearTemporarySessionModel: true);
+        wave1Changed = true;
       }
 
-      // Commit Wave 1 (settings schema, manifest, presets, permissions)
-      state = next;
-      _scheduleSaveStartupSnapshotForCurrentState();
+      // Silent incremental Wave 1 commit: emit ONLY when schema/manifest/defaults actually changed!
+      if (wave1Changed) {
+        state = next;
+        _scheduleSaveStartupSnapshotForCurrentState();
+      }
 
       // Yield briefly on initial cold boot before firing non-critical Stage 2 RPCs so active
       // session turns & WebSocket `hello` never contend with background catalog requests!
@@ -29923,37 +30199,58 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
       nextQueued = remaining;
     }
-    state = state.copyWith(
-      turns: updated,
-      isStreaming: streaming,
-      sendStage: nextSendStage,
-      isStopping: endedStreaming ? false : state.isStopping,
-      streamStalled: false,
-      contextUsedK: nextCtxUsedK,
-      contextMaxK: nextCtxMaxK,
-      contextPct: nextCtxPct,
-      contextBreakdown: nextCtxBreakdown,
-      sessionTelemetry: finalTelemetry,
-      planMode: nextPlanMode,
-      todos: nextTodos,
-      subagents: nextSubagents,
-      goals: nextGoals,
-      queuedMessages: nextQueued,
-      sessions: needsSessionUpdate
-          ? [
-              for (final s in state.sessions)
-                s.id == sid
-                    ? s.copyWith(
-                        running: endedStreaming ? false : s.running,
-                        title: (pendingTitle != null && pendingTitle.isNotEmpty)
-                            ? pendingTitle
-                            : s.title,
-                      )
-                    : s,
-            ]
-          : state.sessions,
-      streamTick: (reduced && streaming) ? state.streamTick + 1 : state.streamTick,
-    );
+    final nextIsStopping = endedStreaming ? false : state.isStopping;
+    final nextStreamTick = (reduced && streaming) ? state.streamTick + 1 : state.streamTick;
+    final streamChanged = !identical(updated, state.turns) ||
+        streaming != state.isStreaming ||
+        nextSendStage != state.sendStage ||
+        nextIsStopping != state.isStopping ||
+        state.streamStalled ||
+        nextCtxUsedK != state.contextUsedK ||
+        nextCtxMaxK != state.contextMaxK ||
+        nextCtxPct != state.contextPct ||
+        !identical(nextCtxBreakdown, state.contextBreakdown) ||
+        finalTelemetry != state.sessionTelemetry ||
+        nextPlanMode != state.planMode ||
+        !identical(nextTodos, state.todos) ||
+        !identical(nextSubagents, state.subagents) ||
+        !identical(nextGoals, state.goals) ||
+        !identical(nextQueued, state.queuedMessages) ||
+        needsSessionUpdate ||
+        nextStreamTick != state.streamTick;
+    if (streamChanged) {
+      state = state.copyWith(
+        turns: updated,
+        isStreaming: streaming,
+        sendStage: nextSendStage,
+        isStopping: nextIsStopping,
+        streamStalled: false,
+        contextUsedK: nextCtxUsedK,
+        contextMaxK: nextCtxMaxK,
+        contextPct: nextCtxPct,
+        contextBreakdown: nextCtxBreakdown,
+        sessionTelemetry: finalTelemetry,
+        planMode: nextPlanMode,
+        todos: nextTodos,
+        subagents: nextSubagents,
+        goals: nextGoals,
+        queuedMessages: nextQueued,
+        sessions: needsSessionUpdate
+            ? [
+                for (final s in state.sessions)
+                  s.id == sid
+                      ? s.copyWith(
+                          running: endedStreaming ? false : s.running,
+                          title: (pendingTitle != null && pendingTitle.isNotEmpty)
+                              ? pendingTitle
+                              : s.title,
+                        )
+                      : s,
+              ]
+            : state.sessions,
+        streamTick: nextStreamTick,
+      );
+    }
     if (endedStreaming && sid != null && _liveClient != null) {
       // If an older remote DSH failed asynchronously with `WORKING_DIRECTORY_UNAVAILABLE` for an
       // ephemeral scratch dir, immediately detach the poisoned ephemeral session ID (keeping
@@ -30581,10 +30878,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           if (state.streamStalled) {
             state = state.copyWith(streamStalled: false);
           }
-          // Adaptive Riverpod stream batching: 16ms (60Hz) when cool, widening to 32ms / 48ms
-          // under thermal relief so the UI thread & GPU cool down smoothly during long streams.
+          // Adaptive Riverpod stream batching: 28ms (~36Hz) when cool (cuts full-tree selector
+          // passes nearly in half while keeping smooth typewriter interpolation & 0ms TTFT!),
+          // widening to 40ms / 56ms under thermal relief.
           final thermalLevel = state.effectiveThermalReliefLevel;
-          final coalesceMs = thermalLevel >= 2 ? 48 : (thermalLevel >= 1 ? 32 : 16);
+          final coalesceMs = thermalLevel >= 2 ? 56 : (thermalLevel >= 1 ? 40 : 28);
           _streamCoalesceTimer ??= Timer(
             Duration(milliseconds: coalesceMs),
             _flushCoalescedStreamFrame,

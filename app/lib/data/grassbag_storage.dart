@@ -116,28 +116,51 @@ Object? _decodeJsonTopLevel(String raw) => jsonDecode(raw);
 
 String _encodeJsonTopLevel(Object? value) => jsonEncode(value);
 
-Object? _deepCopyJsonValue(Object? value) {
-  if (value == null || value is num || value is bool || value is String) {
+Object? _cloneJsonForIsolate(Object? value) {
+  if (value == null || value is String || value is num || value is bool) {
     return value;
   }
-  if (value is Map) {
-    final copy = <String, dynamic>{};
-    for (final entry in value.entries) {
-      copy[entry.key.toString()] = _deepCopyJsonValue(entry.value);
-    }
-    return Map<String, dynamic>.unmodifiable(copy);
-  }
   if (value is List) {
-    return List<dynamic>.unmodifiable(
-      value.map<Object?>(_deepCopyJsonValue),
-    );
+    final len = value.length;
+    if (len == 0) return const <dynamic>[];
+    final out = List<dynamic>.filled(len, null);
+    for (var i = 0; i < len; i++) {
+      final item = value[i];
+      out[i] = (item == null || item is String || item is num || item is bool)
+          ? item
+          : _cloneJsonForIsolate(item);
+    }
+    return out;
+  }
+  if (value is Map) {
+    if (value.isEmpty) return const <String, dynamic>{};
+    final out = <String, dynamic>{};
+    value.forEach((k, v) {
+      out[k is String ? k : k.toString()] =
+          (v == null || v is String || v is num || v is bool)
+              ? v
+              : _cloneJsonForIsolate(v);
+    });
+    return out;
   }
   if (value is Set) {
-    return List<dynamic>.unmodifiable(
-      value.map<Object?>(_deepCopyJsonValue),
-    );
+    if (value.isEmpty) return const <dynamic>[];
+    return <dynamic>[
+      for (final item in value) _cloneJsonForIsolate(item),
+    ];
   }
   return value;
+}
+
+Map<String, dynamic> _cloneJsonMapForIsolate(Map<String, dynamic> source) {
+  if (source.isEmpty) return <String, dynamic>{};
+  final copy = <String, dynamic>{};
+  source.forEach((k, v) {
+    copy[k] = (v == null || v is String || v is num || v is bool)
+        ? v
+        : _cloneJsonForIsolate(v);
+  });
+  return copy;
 }
 
 Object? _deepCopyMutableJsonValue(Object? value) {
@@ -170,14 +193,6 @@ Map<String, dynamic> _deepCopyMutableJsonMap(Map<String, dynamic> source) {
     copy[entry.key] = _deepCopyMutableJsonValue(entry.value);
   }
   return copy;
-}
-
-Map<String, dynamic> _deepCopyJsonMap(Map<String, dynamic> source) {
-  final copy = <String, dynamic>{};
-  for (final entry in source.entries) {
-    copy[entry.key] = _deepCopyJsonValue(entry.value);
-  }
-  return Map<String, dynamic>.unmodifiable(copy);
 }
 
 int _estimateNestedComplexity(Map<String, dynamic> map) {
@@ -487,6 +502,26 @@ String _trimStartupSnapshotToBudget(Map<String, dynamic> source, String initialE
       }
       if (_utf8Len(encoded) <= maxBytes) return encoded;
     }
+
+    final presets = hostVal['presets'];
+    if (presets is List && presets.length > 1) {
+      final activePresetId = hostVal['activePresetId']?.toString().trim() ?? '';
+      while (presets.length > 1 && _utf8Len(encoded) > maxBytes) {
+        var dropIdx = presets.length - 1;
+        for (var i = presets.length - 1; i >= 0; i--) {
+          final item = presets[i];
+          final id = item is Map ? (item['id']?.toString().trim() ?? '') : '';
+          final isDef = item is Map && item['isDefault'] == true;
+          if (id != activePresetId && !isDef) {
+            dropIdx = i;
+            break;
+          }
+        }
+        presets.removeAt(dropIdx);
+        encoded = encodeNow();
+      }
+      if (_utf8Len(encoded) <= maxBytes) return encoded;
+    }
   }
 
   // 3) Progressively shorten oversized string values.
@@ -606,8 +641,8 @@ class GrassBagStorage {
     Map<String, Map<String, dynamic>>? hostContexts,
     Map<String, dynamic>? startupSnapshot,
   })> preloadStartupBundle({
-    Duration snapshotTimeout = const Duration(milliseconds: 180),
-    Duration overallTimeout = const Duration(milliseconds: 350),
+    Duration snapshotTimeout = const Duration(milliseconds: 450),
+    Duration overallTimeout = const Duration(milliseconds: 650),
   }) async {
     final snapshotFuture = loadStartupSnapshot()
         .timeout(snapshotTimeout, onTimeout: () => const <String, dynamic>{})
@@ -902,6 +937,16 @@ class GrassBagStorage {
   static Future<void> _startupSnapshotLock = Future<void>.value();
   static Zone? _startupLockZone;
   static int _activeStartupOps = 0;
+  ({int len, String hash})? _lastPersistedOfflineHistorySig;
+  ({int len, String hash})? _lastPersistedStartupSnapshotSig;
+  int _debugOfflineHistoryWriteCount = 0;
+  int _debugStartupSnapshotWriteCount = 0;
+
+  @visibleForTesting
+  int get debugOfflineHistoryWriteCountForTest => _debugOfflineHistoryWriteCount;
+
+  @visibleForTesting
+  int get debugStartupSnapshotWriteCountForTest => _debugStartupSnapshotWriteCount;
 
   static Future<T> _serializeOfflineHistoryWrite<T>(Future<T> Function() op) {
     if (!identical(_offlineLockZone, Zone.current)) {
@@ -1000,15 +1045,21 @@ class GrassBagStorage {
 
   Future<void> saveOfflineHistory(Map<String, dynamic> history) {
     final myEpoch = _resetEpoch;
-    final snapshotCopy = _deepCopyJsonMap(history);
+    final snapshotCopy = _cloneJsonMapForIsolate(history);
     return _serializeOfflineHistoryWrite(() async {
       if (myEpoch != _resetEpoch) return;
       final encoded = await _encodeJsonOffUiIfLarge(snapshotCopy);
       if (myEpoch != _resetEpoch) return;
+      final sig = (len: encoded.length, hash: _fingerprint64Hex(encoded));
+      if (_lastPersistedOfflineHistorySig == sig) return;
       final native = GrassBagNativeBridge.instance;
       if (native.hasNativeChannel) {
         final ok = await native.writeCacheJson(_kOfflineHistoryFile, encoded);
         if (ok) {
+          if (myEpoch == _resetEpoch) {
+            _lastPersistedOfflineHistorySig = sig;
+            _debugOfflineHistoryWriteCount++;
+          }
           final p = await _prefs();
           if (myEpoch == _resetEpoch && p != null && p.containsKey(_kOfflineHistoryKey)) {
             await p.remove(_kOfflineHistoryKey);
@@ -1026,7 +1077,11 @@ class GrassBagStorage {
       if (p == null || myEpoch != _resetEpoch) return;
       try {
         final bounded = _trimOfflineHistoryToBudget(snapshotCopy, encoded, kWebCacheMaxBytes);
-        await p.setString(_kOfflineHistoryKey, bounded);
+        final ok = await p.setString(_kOfflineHistoryKey, bounded);
+        if (ok && myEpoch == _resetEpoch) {
+          _lastPersistedOfflineHistorySig = sig;
+          _debugOfflineHistoryWriteCount++;
+        }
       } catch (_) {}
     });
   }
@@ -1087,15 +1142,21 @@ class GrassBagStorage {
 
   Future<void> saveStartupSnapshot(Map<String, dynamic> snapshot) {
     final myEpoch = _resetEpoch;
-    final snapshotCopy = _deepCopyJsonMap(snapshot);
+    final snapshotCopy = _cloneJsonMapForIsolate(snapshot);
     return _serializeStartupSnapshotWrite(() async {
       if (myEpoch != _resetEpoch) return;
       final encoded = await _encodeJsonOffUiIfLarge(snapshotCopy);
       if (myEpoch != _resetEpoch) return;
+      final sig = (len: encoded.length, hash: _fingerprint64Hex(encoded));
+      if (_lastPersistedStartupSnapshotSig == sig) return;
       final native = GrassBagNativeBridge.instance;
       if (native.hasNativeChannel) {
         final ok = await native.writeCacheJson(_kStartupSnapshotFile, encoded);
         if (ok) {
+          if (myEpoch == _resetEpoch) {
+            _lastPersistedStartupSnapshotSig = sig;
+            _debugStartupSnapshotWriteCount++;
+          }
           final p = await _prefs();
           if (myEpoch == _resetEpoch && p != null && p.containsKey(_kStartupSnapshotKey)) {
             await p.remove(_kStartupSnapshotKey);
@@ -1113,7 +1174,11 @@ class GrassBagStorage {
       if (p == null || myEpoch != _resetEpoch) return;
       try {
         final bounded = _trimStartupSnapshotToBudget(snapshotCopy, encoded, kWebCacheMaxBytes);
-        await p.setString(_kStartupSnapshotKey, bounded);
+        final ok = await p.setString(_kStartupSnapshotKey, bounded);
+        if (ok && myEpoch == _resetEpoch) {
+          _lastPersistedStartupSnapshotSig = sig;
+          _debugStartupSnapshotWriteCount++;
+        }
       } catch (_) {}
     });
   }
@@ -2153,6 +2218,10 @@ class GrassBagStorage {
     _startupSnapshotLock = Future<void>.value();
     _startupLockZone = null;
     _activeStartupOps = 0;
+    _lastPersistedOfflineHistorySig = null;
+    _lastPersistedStartupSnapshotSig = null;
+    _debugOfflineHistoryWriteCount = 0;
+    _debugStartupSnapshotWriteCount = 0;
     _miniAppsLock = Future<void>.value();
     _miniAppsLockZone = null;
     _persistedMiniAppShards.clear();

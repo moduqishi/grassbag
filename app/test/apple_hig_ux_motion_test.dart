@@ -665,13 +665,18 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // Workspace micro-capsule must tightly hug its content instead of stretching across the 360dp phone!
+        // Workspace Bento hero card spans cleanly with generous thumb height, and 2x2 Bento tiles stay 2 columns on 360dp phones!
         final wsAnchor = find.byKey(const ValueKey('empty-workspace-anchor'));
         expect(wsAnchor, findsOneWidget);
         expect(find.descendant(of: wsAnchor, matching: find.text('demo')), findsOneWidget);
         final wsRect = tester.getRect(wsAnchor);
-        expect(wsRect.width, lessThan(180.0));
-        expect(wsRect.height, lessThanOrEqualTo(44.0));
+        expect(wsRect.width, greaterThan(260.0));
+        expect(wsRect.height, inInclusiveRange(54.0, 74.0));
+
+        final presetRect = tester.getRect(find.byKey(const ValueKey('empty-chat-preset')));
+        final permRect = tester.getRect(find.byKey(const ValueKey('empty-chat-permission')));
+        expect((presetRect.center.dy - permRect.center.dy).abs(), lessThan(2.0));
+        expect(permRect.left, greaterThan(presetRect.right));
 
         // Suggestion cards & rotating tip are completely removed
         expect(find.text('看看工作区'), findsNothing);

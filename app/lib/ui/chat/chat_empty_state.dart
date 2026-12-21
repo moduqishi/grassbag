@@ -1,3 +1,4 @@
+import 'dart:async' show unawaited;
 import 'dart:math' as math;
 
 import 'package:flutter/cupertino.dart';
@@ -16,13 +17,17 @@ import '../common/android_runtime_action.dart';
 import '../common/grassbag_sheets.dart';
 import '../web/deepseek_signin_page.dart';
 
-/// Apple-inspired serene New Chat welcome canvas (Deference · Clarity · Optical Depth):
-/// - 70%+ open gallery whitespace layered with an understated multi-stop optical atmosphere
-/// - Frameless floating [GrassBagMascot] silhouette at the 38%–42% golden optical anchor
-///   with a whisper-soft dual-layer ambient halo and gentle sinusoidal breathing
-/// - Restrained Apple typography (tracked-out micro greeting without noisy dots + light-medium title)
-/// - Zero suggestion cards, zero mis-tap tiles, zero floating tip tickers, zero central form boxes
-/// - Quiet frameless context micro-bar docked cleanly just above the bottom composer
+/// Apple iOS 27 Control Center × Native Precision New Chat Welcome Screen:
+/// - Balanced golden-ratio composition (~24% open sky above the mascot, cohesive
+///   brand hero + Liquid Glass Bento Control Deck centered in the visual sweet spot,
+///   comfortable air above the untouched bottom composer — zero central void and
+///   zero Toast overlay collision!)
+/// - Frameless floating [GrassBagMascot] with whisper-soft dual-layer optical halo
+///   and serene sinusoidal breath (respecting Reduce Motion & thermal relief)
+/// - First-class modular iOS 27 Liquid Glass Bento Control Deck for high-frequency
+///   new-chat controls (Workspace/Project hero card + symmetric 2×2 control tiles:
+///   Role Preset · Operation Permission · Plan Mode · Temporary Chat)
+/// - Zero AI suggestion cards, zero rotating tip tickers, zero accidental prompt taps
 class ChatEmptyState extends ConsumerWidget {
   const ChatEmptyState({
     super.key,
@@ -39,10 +44,10 @@ class ChatEmptyState extends ConsumerWidget {
     this.onDeckHeightChanged,
   });
 
-  /// Kept for caller compatibility; suggestion cards are intentionally removed.
+  /// Kept for caller compatibility; AI suggestion cards are intentionally removed.
   final ValueChanged<String> onSuggestionTap;
 
-  /// Kept for caller compatibility; suggestion cards are intentionally removed.
+  /// Kept for caller compatibility; AI suggestion cards are intentionally removed.
   final ValueChanged<String>? onPrefillSuggestion;
   final VoidCallback? onOpenModelSettings;
   final VoidCallback? onOpenHostSettings;
@@ -54,18 +59,17 @@ class ChatEmptyState extends ConsumerWidget {
   final double keyboardProgress;
 
   /// Optional 120Hz spring-driven progress listenable so IME choreography updates
-  /// pure GPU transforms & opacities with zero full-widget rebuilds or layout jitter.
+  /// pure GPU transforms & offsets with zero full-widget rebuilds or layout jitter.
   final ValueListenable<double>? keyboardProgressListenable;
 
   /// Optional visible stage height between top floating chrome and bottom composer.
-  /// Lets the welcome canvas span the gallery cleanly so the hero anchors at ~39%
-  /// optical center and the quiet context micro-bar sits just above the composer.
+  /// Enables exact Frame-0 golden-ratio vertical centering without dead voids.
   final double? availableHeight;
 
   /// Reports resting hero section height to the parent stage for monotonic IME glide.
   final ValueChanged<double>? onHeroHeightChanged;
 
-  /// Kept for caller compatibility (reports 0 when no deck exists).
+  /// Kept for caller compatibility (reports 0 when no suggestion deck exists).
   final ValueChanged<double>? onDeckHeightChanged;
 
   String _timeGreeting() {
@@ -108,6 +112,7 @@ class ChatEmptyState extends ConsumerWidget {
           hostLastErrorCode: s.activeHost.lastErrorCode,
           activePreset: s.activePreset,
           activeWorkspace: s.activeWorkspaceDisplayName,
+          selectedPlanMode: s.selectedPlanMode,
           connectionPhase: s.connectionPhase,
           isDshConnected: s.isDshConnected,
           hydratingDomains: s.hydratingDomains,
@@ -171,20 +176,21 @@ class ChatEmptyState extends ConsumerWidget {
     final compactStage = effectiveAvailH < 520.0;
     final ultraCompactStage = effectiveAvailH < 400.0;
 
-    final mascotSize = ultraCompactStage ? 48.0 : (compactStage ? 54.0 : 60.0);
-    final heroTitleSize = ultraCompactStage ? 21.5 : (compactStage ? 23.0 : 25.0);
-    final afterMascotGap = ultraCompactStage ? 11.0 : (compactStage ? 14.0 : 17.0);
+    final mascotSize = ultraCompactStage ? 46.0 : (compactStage ? 54.0 : 62.0);
+    final heroTitleSize = ultraCompactStage ? 21.5 : (compactStage ? 23.5 : 26.0);
+    final afterMascotGap = ultraCompactStage ? 10.0 : (compactStage ? 12.0 : 13.5);
+    final heroToDeckGap = ultraCompactStage ? 18.0 : (compactStage ? 24.0 : 30.0);
 
     final greetingColor = highContrast
         ? t.text2
         : (state.isTemporaryChat
-            ? t.dusk.withValues(alpha: t.isDark ? 0.88 : 0.84)
-            : t.text.withValues(alpha: t.isDark ? 0.50 : 0.48));
+            ? t.dusk.withValues(alpha: t.isDark ? 0.90 : 0.86)
+            : t.text.withValues(alpha: t.isDark ? 0.56 : 0.52));
     final headlineColor = highContrast
         ? t.text
         : (t.isDark
-            ? t.text.withValues(alpha: 0.95)
-            : Color.lerp(t.text, const Color(0xFF101822), 0.30)!);
+            ? Colors.white.withValues(alpha: 0.96)
+            : Color.lerp(t.text, const Color(0xFF0A1420), 0.40)!);
 
     // Frameless floating mascot with whisper-soft dual-layer optical halo
     final mascotHero = RepaintBoundary(
@@ -196,7 +202,7 @@ class ChatEmptyState extends ConsumerWidget {
       ),
     );
 
-    // Restrained Apple typography block (zero status dot, refined weight & tracking)
+    // Crisp Apple display typography (balanced contrast in both Light & Dark)
     final greetingBlock = RepaintBoundary(
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -207,28 +213,27 @@ class ChatEmptyState extends ConsumerWidget {
             textAlign: TextAlign.center,
             style: TextStyle(
               fontSize: 12.5,
-              fontWeight:
-                  state.isTemporaryChat ? FontWeight.w500 : FontWeight.w400,
-              letterSpacing: state.isTemporaryChat ? 0.9 : 1.5,
+              fontWeight: FontWeight.w500,
+              letterSpacing: state.isTemporaryChat ? 0.8 : 1.4,
               height: 1.3,
               color: greetingColor,
             ),
           ),
-          SizedBox(height: ultraCompactStage ? 5.0 : 7.0),
+          SizedBox(height: ultraCompactStage ? 4.0 : 6.0),
           Text(
             state.isTemporaryChat ? '临时聊天' : '今天想做点什么？',
             textAlign: TextAlign.center,
             style: TextStyle(
               fontSize: heroTitleSize,
-              fontWeight: FontWeight.w400,
-              letterSpacing: -0.45,
-              height: 1.24,
+              fontWeight: FontWeight.w500,
+              letterSpacing: -0.5,
+              height: 1.22,
               color: headlineColor,
             ),
           ),
           if (state.isTemporaryChat)
             Padding(
-              padding: const EdgeInsets.only(top: 8.0),
+              padding: const EdgeInsets.only(top: 7.0),
               child: Text(
                 '退出时清理聊天、附件和临时工作区。\n原件不删，工作区外的修改不撤回。',
                 textAlign: TextAlign.center,
@@ -238,7 +243,7 @@ class ChatEmptyState extends ConsumerWidget {
                   letterSpacing: 0.05,
                   color: highContrast
                       ? t.dusk
-                      : t.dusk.withValues(alpha: t.isDark ? 0.86 : 0.82),
+                      : t.dusk.withValues(alpha: t.isDark ? 0.88 : 0.84),
                   fontWeight: FontWeight.w400,
                 ),
               ),
@@ -251,7 +256,7 @@ class ChatEmptyState extends ConsumerWidget {
     Widget buildOptionalBanners() {
       if (showRemoteStatusBanner) {
         return Padding(
-          padding: const EdgeInsets.only(top: 20),
+          padding: const EdgeInsets.only(top: 18),
           child: _RemoteEmptyStatusBanner(
             hostName: state.hostName,
             needsAuth: state.hostNeedsAuth ||
@@ -292,7 +297,7 @@ class ChatEmptyState extends ConsumerWidget {
             (state.hostNeedsAuth ||
                 state.connectionPhase == ConnectionPhase.needsAuth);
         return Padding(
-          padding: const EdgeInsets.only(top: 20),
+          padding: const EdgeInsets.only(top: 18),
           child: GrassBagCard(
             borderRadius: 22,
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
@@ -375,7 +380,7 @@ class ChatEmptyState extends ConsumerWidget {
       }
       if (showNoModelOnboarding) {
         return Padding(
-          padding: const EdgeInsets.only(top: 20),
+          padding: const EdgeInsets.only(top: 18),
           child: GrassBagCard(
             borderRadius: 22,
             padding: const EdgeInsets.all(14),
@@ -463,31 +468,36 @@ class ChatEmptyState extends ConsumerWidget {
       return const SizedBox.shrink();
     }
 
-    // Quiet Dock Above Composer — frameless horizontal optical micro-row:
-    // [ Workspace micro-capsule ]  |  标准模式  |  工作区内修改  |  临时聊天
-    final workspaceLabel = state.isTemporaryChat
+    // ─── iOS 27 Liquid Glass Bento Control Deck ─────────────────────────────
+    // Row 1: Full-width Workspace / Project Hero Selector Card
+    // Row 2: Role Preset  |  Operation Permission
+    // Row 3: Plan Mode    |  Temporary Chat
+    final workspaceConnecting = !state.isTemporaryChat &&
+        (isLocalTransientBooting ||
+            isHostTransientConnecting ||
+            state.hydratingDomains);
+    final workspaceValue = state.isTemporaryChat
         ? '退出临时聊天'
         : (state.activeWorkspace.isEmpty
-            ? ((isLocalTransientBooting ||
-                    isHostTransientConnecting ||
-                    state.hydratingDomains)
-                ? (state.hostIsLocal
-                    ? '连接本机…'
-                    : '连接 ${state.hostName}…')
+            ? (workspaceConnecting
+                ? (state.hostIsLocal ? '连接本机…' : '连接 ${state.hostName}…')
                 : '选择工作区')
-            : (state.hostIsLocal
-                ? state.activeWorkspace
-                : '${state.activeWorkspace} · ${state.hostName}'));
+            : state.activeWorkspace);
+    final workspaceOverline = state.isTemporaryChat
+        ? '隐私沙箱会话'
+        : (state.hostIsLocal
+            ? '当前工作区'
+            : '当前工作区 · ${state.hostName}');
 
-    final workspaceAnchor = _WorkspaceMicroCapsule(
+    final workspaceHeroCard = _WorkspaceBentoCard(
       key: const ValueKey('empty-workspace-anchor'),
-      label: workspaceLabel,
+      overline: workspaceOverline,
+      title: workspaceValue,
       tier: effectiveTier,
       highContrast: highContrast,
       isTemporaryChat: state.isTemporaryChat,
-      isConnecting: !state.isTemporaryChat &&
-          (isLocalTransientBooting ||
-              (isHostTransientConnecting && state.activeWorkspace.isNotEmpty)),
+      isConnecting: workspaceConnecting && state.activeWorkspace.isNotEmpty,
+      compact: ultraCompactStage,
       tooltip: state.isTemporaryChat ? '退出临时聊天并清理临时内容' : '切换当前工作区',
       onTap: state.isTemporaryChat
           ? () => ctrl.exitTemporaryChat()
@@ -497,80 +507,125 @@ class ChatEmptyState extends ConsumerWidget {
               : showWorkspaceSheet(context, ref),
     );
 
-    final dockTextScale = MediaQuery.textScalerOf(context).scale(12.0) / 12.0;
-    final dockItems = <Widget>[
-      workspaceAnchor,
-      _QuietTick(
-        color: t.sep,
-        highContrast: highContrast,
-        margin: const EdgeInsets.only(left: 7.0, right: 3.0),
-      ),
-      _QuietContextTrigger(
-        key: const ValueKey('empty-chat-preset'),
-        label: state.activePreset.name,
-        tooltip: '切换对话模式',
-        highContrast: highContrast,
-        onTap: () => showPresetSheet(context, ref),
-      ),
-      _QuietTick(color: t.sep, highContrast: highContrast),
-      Consumer(
-        builder: (context, ref, _) {
-          final permission = ref.watch(
-            appProvider.select(
-              (s) => (
-                label: s.composerPermissionLabel,
-                risky: s.composerPermission.risky,
-              ),
-            ),
-          );
-          return _QuietContextTrigger(
-            key: const ValueKey('empty-chat-permission'),
-            icon: permission.risky
-                ? CupertinoIcons.exclamationmark_shield_fill
-                : null,
-            label: permission.label,
-            tooltip: '调整操作权限',
-            warnTone: permission.risky,
-            highContrast: highContrast,
-            onTap: () => showPermissionSheet(context, ref),
-          );
-        },
-      ),
-      _QuietTick(color: t.sep, highContrast: highContrast),
-      _QuietContextTrigger(
-        key: const ValueKey('empty-temp-chat-toggle'),
-        icon: state.isTemporaryChat ? CupertinoIcons.eye_slash_fill : null,
-        label: '临时聊天',
-        tooltip: state.isTemporaryChat ? '关闭临时聊天' : '开启临时聊天（不写入历史）',
-        activeTone: state.isTemporaryChat,
-        highContrast: highContrast,
-        onTap: () => ctrl.toggleTemporaryChatMode(),
-      ),
-    ];
+    final narrowTiles = mediaSize.width < 380.0;
+    final presetTile = _BentoControlTile(
+      key: const ValueKey('empty-chat-preset'),
+      icon: CupertinoIcons.compass,
+      overline: '角色预设',
+      value: state.activePreset.name,
+      tooltip: '切换角色预设',
+      tier: effectiveTier,
+      highContrast: highContrast,
+      compact: ultraCompactStage,
+      narrow: narrowTiles,
+      onTap: () => showPresetSheet(context, ref),
+    );
 
-    final quietContextDock = RepaintBoundary(
+    final permissionTile = Consumer(
+      builder: (context, ref, _) {
+        final permission = ref.watch(
+          appProvider.select(
+            (s) => (
+              label: s.composerPermissionLabel,
+              risky: s.composerPermission.risky,
+            ),
+          ),
+        );
+        return _BentoControlTile(
+          key: const ValueKey('empty-chat-permission'),
+          icon: permission.risky
+              ? CupertinoIcons.exclamationmark_shield_fill
+              : CupertinoIcons.lock_shield,
+          overline: '操作权限',
+          value: permission.label,
+          tooltip: '调整操作权限',
+          tier: effectiveTier,
+          highContrast: highContrast,
+          compact: ultraCompactStage,
+          narrow: narrowTiles,
+          warnTone: permission.risky,
+          onTap: () => showPermissionSheet(context, ref),
+        );
+      },
+    );
+
+    final planModeTile = _BentoControlTile(
+      key: const ValueKey('empty-plan-mode-toggle'),
+      icon: CupertinoIcons.list_bullet_indent,
+      overline: '计划模式',
+      value: state.selectedPlanMode ? '已开启' : '已关闭',
+      tooltip: state.selectedPlanMode ? '关闭计划模式' : '开启计划模式（先规划后执行）',
+      tier: effectiveTier,
+      highContrast: highContrast,
+      compact: ultraCompactStage,
+      narrow: narrowTiles,
+      isToggle: true,
+      active: state.selectedPlanMode,
+      activeColor: t.primary,
+      onTap: () => unawaited(
+        ctrl.setPlanMode(!ref.read(appProvider).selectedPlanMode),
+      ),
+    );
+
+    final tempChatTile = _BentoControlTile(
+      key: const ValueKey('empty-temp-chat-toggle'),
+      icon: state.isTemporaryChat
+          ? CupertinoIcons.eye_slash_fill
+          : CupertinoIcons.eye_slash,
+      overline: '临时聊天',
+      value: state.isTemporaryChat ? '已开启' : '已关闭',
+      tooltip: state.isTemporaryChat ? '关闭临时聊天' : '开启临时聊天（不写入历史）',
+      tier: effectiveTier,
+      highContrast: highContrast,
+      compact: ultraCompactStage,
+      narrow: narrowTiles,
+      isToggle: true,
+      active: state.isTemporaryChat,
+      activeColor: t.dusk,
+      onTap: () => ctrl.toggleTemporaryChatMode(),
+    );
+
+    final textScale = MediaQuery.textScalerOf(context).scale(14.0) / 14.0;
+    final stackTilesVertically = textScale > 1.65;
+    final tileGap = ultraCompactStage ? 8.0 : 10.0;
+
+    Widget buildTilePair(Widget left, Widget right) {
+      if (stackTilesVertically) {
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            left,
+            SizedBox(height: tileGap),
+            right,
+          ],
+        );
+      }
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(child: left),
+          SizedBox(width: tileGap),
+          Expanded(child: right),
+        ],
+      );
+    }
+
+    final bentoControlDeck = RepaintBoundary(
       key: const ValueKey('empty-quiet-context-dock'),
-      child: Center(
-        child: dockTextScale > 1.25
-            ? Wrap(
-                alignment: WrapAlignment.center,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                spacing: 1.0,
-                runSpacing: 6.0,
-                children: dockItems,
-              )
-            : SizedBox(
-                height: 40.0,
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  alignment: Alignment.center,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.center,
-                    children: dockItems,
-                  ),
-                ),
-              ),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 440.0),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            workspaceHeroCard,
+            SizedBox(height: tileGap),
+            buildTilePair(presetTile, permissionTile),
+            SizedBox(height: tileGap),
+            buildTilePair(planModeTile, tempChatTile),
+          ],
+        ),
       ),
     );
 
@@ -592,7 +647,7 @@ class ChatEmptyState extends ConsumerWidget {
                 onOpenDiagnostics: onOpenDiagnostics,
               ),
             ),
-            const SizedBox(height: 20),
+            const SizedBox(height: 18),
           ],
           mascotHero,
           SizedBox(height: afterMascotGap),
@@ -621,7 +676,7 @@ class ChatEmptyState extends ConsumerWidget {
           wrapInScrollView = false;
         }
 
-        // Report empty deck height (0) to keep parent telemetry consistent.
+        // Report empty suggestion-deck height (0) to keep parent telemetry consistent.
         final deckSentinel = _MeasureBoxHeight(
           onHeightChanged: onDeckHeightChanged,
           child: const SizedBox.shrink(),
@@ -629,10 +684,10 @@ class ChatEmptyState extends ConsumerWidget {
 
         Widget buildStageBody() {
           if (fullStageHeight == null) {
-            // Compact / keyboard-open / unbounded scroll layout: natural airy rhythm.
+            // Compact / keyboard-open / unbounded scroll layout: cohesive rhythm.
             return Center(
               child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 560),
+                constraints: const BoxConstraints(maxWidth: 500),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
@@ -646,8 +701,8 @@ class ChatEmptyState extends ConsumerWidget {
                         child: child,
                       ),
                     ),
-                    SizedBox(height: ultraCompactStage ? 20.0 : 28.0),
-                    quietContextDock,
+                    SizedBox(height: ultraCompactStage ? 16.0 : 22.0),
+                    bentoControlDeck,
                     deckSentinel,
                   ],
                 ),
@@ -655,21 +710,21 @@ class ChatEmptyState extends ConsumerWidget {
             );
           }
 
-          // Full-stage Apple gallery composition measured synchronously from real child heights:
-          // - Exact Hero + Dock layout on Frame 0 (zero estimated-height guesswork, zero 2× font clip!)
-          // - Top ratio 0.24 puts the mascot+title optical center right at ~38%–40% of the full screen
-          // - Quiet Context Micro-Bar anchors cleanly ~12–16px above the bottom composer
-          final topRatio = hasAnyBanner ? 0.18 : 0.24;
+          // Full-stage golden-ratio composition measured synchronously on Frame 0:
+          // - Places [Hero + Gap + Bento Control Deck] as ONE unified focal composition
+          //   with ~24% open sky above the mascot and generous air above the bottom composer
+          //   (completely eliminating the empty middle void AND avoiding Toast collisions!)
+          final topRatio = hasAnyBanner ? 0.22 : 0.50;
           final stageContent = Center(
             child: ConstrainedBox(
               constraints: BoxConstraints(
-                maxWidth: 560,
+                maxWidth: 500,
                 minHeight: fullStageHeight,
               ),
               child: _EmptyGalleryLayout(
                 minHeight: fullStageHeight,
                 topRatio: topRatio,
-                minGap: 24.0,
+                heroToDockGap: heroToDeckGap,
                 kbProgress: fallbackProgress,
                 kbProgressListenable: listenable,
                 atmosphere: (!isSolid && !highContrast)
@@ -680,7 +735,7 @@ class ChatEmptyState extends ConsumerWidget {
                             accent: state.isTemporaryChat ? t.dusk : t.primaryHi,
                             secondaryAccent:
                                 state.isTemporaryChat ? t.dusk : t.glowBottomLeft,
-                            heroFocalY: (hasAnyBanner ? 0.24 : 0.29),
+                            heroFocalY: hasAnyBanner ? 0.24 : 0.30,
                           ),
                         ),
                       )
@@ -698,7 +753,7 @@ class ChatEmptyState extends ConsumerWidget {
                 dock: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    quietContextDock,
+                    bentoControlDeck,
                     deckSentinel,
                   ],
                 ),
@@ -719,16 +774,16 @@ class ChatEmptyState extends ConsumerWidget {
   }
 }
 
-/// Single-pass synchronous Apple gallery stage layout:
-/// measures exact [hero] and [dock] heights on Frame 0 so [hero] sits at the golden
-/// optical anchor (`freeSpace * topRatio`), [dock] anchors cleanly just above the composer,
-/// 2× accessibility text never pushes the dock off-screen unexpectedly, and 120Hz IME
-/// choreography smoothly glides both layers via pure offset interpolation!
+/// Single-pass synchronous golden-ratio layout for the welcome stage:
+/// composes [hero] + [heroToDockGap] + [dock] as ONE balanced sculptural group
+/// centered slightly below screen midline (`freeSpace * topRatio`) so there is
+/// neither an empty central void nor Toast/Composer crowding, while gliding
+/// monotonically upward at 120Hz when the soft keyboard opens!
 class _EmptyGalleryLayout extends MultiChildRenderObjectWidget {
   _EmptyGalleryLayout({
     required this.minHeight,
     required this.topRatio,
-    required this.minGap,
+    required this.heroToDockGap,
     required this.kbProgress,
     required this.kbProgressListenable,
     required Widget atmosphere,
@@ -738,7 +793,7 @@ class _EmptyGalleryLayout extends MultiChildRenderObjectWidget {
 
   final double minHeight;
   final double topRatio;
-  final double minGap;
+  final double heroToDockGap;
   final double kbProgress;
   final ValueListenable<double>? kbProgressListenable;
 
@@ -747,7 +802,7 @@ class _EmptyGalleryLayout extends MultiChildRenderObjectWidget {
       _RenderEmptyGalleryLayout(
         minHeight: minHeight,
         topRatio: topRatio,
-        minGap: minGap,
+        heroToDockGap: heroToDockGap,
         kbProgress: kbProgress,
         kbProgressListenable: kbProgressListenable,
       );
@@ -760,7 +815,7 @@ class _EmptyGalleryLayout extends MultiChildRenderObjectWidget {
     renderObject
       ..minHeight = minHeight
       ..topRatio = topRatio
-      ..minGap = minGap
+      ..heroToDockGap = heroToDockGap
       ..kbProgress = kbProgress
       ..kbProgressListenable = kbProgressListenable;
   }
@@ -775,12 +830,12 @@ class _RenderEmptyGalleryLayout extends RenderBox
   _RenderEmptyGalleryLayout({
     required double minHeight,
     required double topRatio,
-    required double minGap,
+    required double heroToDockGap,
     required double kbProgress,
     required ValueListenable<double>? kbProgressListenable,
   })  : _minHeight = minHeight,
         _topRatio = topRatio,
-        _minGap = minGap,
+        _heroToDockGap = heroToDockGap,
         _kbProgress = kbProgress.clamp(0.0, 1.0),
         _kbProgressListenable = kbProgressListenable;
 
@@ -798,10 +853,10 @@ class _RenderEmptyGalleryLayout extends RenderBox
     markNeedsLayout();
   }
 
-  double _minGap;
-  set minGap(double v) {
-    if ((_minGap - v).abs() <= 0.1) return;
-    _minGap = v;
+  double _heroToDockGap;
+  set heroToDockGap(double v) {
+    if ((_heroToDockGap - v).abs() <= 0.1) return;
+    _heroToDockGap = v;
     markNeedsLayout();
   }
 
@@ -871,13 +926,18 @@ class _RenderEmptyGalleryLayout extends RenderBox
 
     final heroH = hero.size.height;
     final dockH = dock.size.height;
-    final freeSpace = math.max(0.0, _minHeight - heroH - dockH - _minGap);
+    final contentH = heroH + _heroToDockGap + dockH;
+    final freeSpace = math.max(0.0, _minHeight - contentH);
+
+    // Unified sculptural focal group: keeps ~24% open sky above the hero while
+    // anchoring the Bento Control Deck cleanly above the bottom Toast/Composer band.
     final restHeroY = freeSpace * _topRatio;
-    final restDockY = math.max(restHeroY + heroH + _minGap, _minHeight - dockH);
+    final restDockY = restHeroY + heroH + _heroToDockGap;
     final totalH = math.max(_minHeight, restDockY + dockH);
 
     final p = (_kbProgressListenable?.value ?? _kbProgress).clamp(0.0, 1.0);
-    final openDockY = heroH + 20.0;
+    final openGap = math.max(14.0, _heroToDockGap * 0.65);
+    final openDockY = heroH * 0.91 + openGap;
     final heroY = restHeroY * (1.0 - p);
     final dockY = restDockY + (openDockY - restDockY) * p;
 
@@ -910,9 +970,9 @@ class _RenderEmptyGalleryLayout extends RenderBox
   }
 }
 
-/// Whisper-delicate optical light field behind the welcome hero.
-/// Purely radial gradients that fade to alpha 0 well before canvas edges so
-/// they merge seamlessly into [GrassBagCanvasBackground] with zero hard seams.
+/// Whisper-delicate optical light field behind the welcome hero & Bento deck.
+/// Purely radial gradients that fade to same-color alpha 0 well before canvas edges
+/// so they merge seamlessly into [GrassBagCanvasBackground] with zero grey rings.
 class _EmptyOpticalAtmosphere extends StatelessWidget {
   const _EmptyOpticalAtmosphere({
     required this.isDark,
@@ -959,14 +1019,11 @@ class _OpticalAtmospherePainter extends CustomPainter {
     if (size.isEmpty) return;
     final cx = size.width * 0.5;
     final cy = size.height * heroFocalY;
-    // Keep every radial field comfortably contained inside the stage so it reaches
-    // exact alpha=0.0 before any edge (zero rectangular seam!), and ALWAYS fade to
-    // `sameColor.withValues(alpha: 0.0)` (never `Colors.transparent` / black-0) to
-    // prevent muddy grey sRGB gradient rings on light porcelain canvases!
     final edgeLimit = math.min(cx, math.max(cy, 120.0));
-    final primaryRadius = math.min(size.width * 0.62, edgeLimit * 1.18).clamp(110.0, 240.0);
+    final primaryRadius =
+        math.min(size.width * 0.62, edgeLimit * 1.18).clamp(110.0, 240.0);
 
-    // 1. Primary zenith porcelain skylight / midnight cool-silver atmospheric bloom
+    // 1. Primary zenith porcelain skylight / midnight cool-silver bloom
     final primaryCenter = Offset(cx, cy + 4.0);
     final primaryRect =
         Rect.fromCircle(center: primaryCenter, radius: primaryRadius);
@@ -993,9 +1050,10 @@ class _OpticalAtmospherePainter extends CustomPainter {
         ).createShader(primaryRect),
     );
 
-    // 2. Subtle off-axis sky-tint pool (adds sculptural depth without muddying whitespace)
+    // 2. Subtle off-axis sky-tint pool
     final accentCenter = Offset(cx + size.width * 0.14, cy - 12.0);
-    final accentRadius = math.min(primaryRadius * 0.82, edgeLimit * 1.02).clamp(90.0, 190.0);
+    final accentRadius =
+        math.min(primaryRadius * 0.82, edgeLimit * 1.02).clamp(90.0, 190.0);
     final accentRect =
         Rect.fromCircle(center: accentCenter, radius: accentRadius);
     canvas.drawCircle(
@@ -1012,9 +1070,10 @@ class _OpticalAtmospherePainter extends CustomPainter {
         ).createShader(accentRect),
     );
 
-    // 3. Soft counter-balance pearl mist on the opposite lower-left side
-    final balanceCenter = Offset(cx - size.width * 0.16, cy + 36.0);
-    final balanceRadius = math.min(primaryRadius * 0.76, cx * 0.92).clamp(85.0, 175.0);
+    // 3. Soft counter-balance pearl mist supporting the Bento Control Deck below
+    final balanceCenter = Offset(cx - size.width * 0.12, cy + size.height * 0.22);
+    final balanceRadius =
+        math.min(primaryRadius * 0.86, cx * 0.96).clamp(90.0, 190.0);
     final balanceRect =
         Rect.fromCircle(center: balanceCenter, radius: balanceRadius);
     final balanceTint = isDark
@@ -1026,7 +1085,7 @@ class _OpticalAtmospherePainter extends CustomPainter {
       Paint()
         ..shader = RadialGradient(
           colors: [
-            balanceTint.withValues(alpha: isDark ? 0.042 : 0.058),
+            balanceTint.withValues(alpha: isDark ? 0.048 : 0.062),
             balanceTint.withValues(alpha: 0.0),
           ],
           stops: const [0.0, 1.0],
@@ -1089,8 +1148,6 @@ class _AmbientMascotEmblemState extends State<_AmbientMascotEmblem>
 
   void _syncBreathController() {
     final thermalPaused = GrassBagGlassConfig.thermalReliefLevel >= 2;
-    // Only spin the infinite 4.8s breath ticker on real app bindings when animations
-    // are enabled and surfaces are not solid/high-contrast — keeps `pumpAndSettle()` instant!
     final canBreathe = !widget.isSolid &&
         !widget.highContrast &&
         !thermalPaused &&
@@ -1164,24 +1221,21 @@ class _AmbientMascotEmblemState extends State<_AmbientMascotEmblem>
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final haloAccent = widget.isTemporaryChat ? t.dusk : t.primaryHi;
-    final outerHaloSize = widget.size * 2.45;
-    final innerHaloSize = widget.size * 1.48;
+    final outerHaloSize = widget.size * 2.4;
+    final innerHaloSize = widget.size * 1.46;
 
     Widget buildMascotAndHalo(double breathWave) {
-      // breathWave in [0.0, 1.0]: smooth sine oscillation
       final haloScale = 0.96 + 0.08 * breathWave;
       final haloOpacityFactor = 0.86 + 0.14 * breathWave;
-      final floatDy = (0.5 - breathWave) * 2.6;
+      final floatDy = (0.5 - breathWave) * 2.4;
 
       return SizedBox(
         width: widget.size + 28,
-        height: widget.size + 12,
+        height: widget.size + 10,
         child: Stack(
           clipBehavior: Clip.none,
           alignment: Alignment.center,
           children: [
-            // Dual-layer whisper ambient halo (completely omitted in solid / high-contrast;
-            // fades to same-hue alpha=0.0 to avoid dark-grey premultiplication rings in Light Mode!)
             if (!widget.isSolid && !widget.highContrast) ...[
               OverflowBox(
                 maxWidth: outerHaloSize,
@@ -1196,10 +1250,10 @@ class _AmbientMascotEmblemState extends State<_AmbientMascotEmblem>
                       gradient: RadialGradient(
                         colors: [
                           (t.isDark ? haloAccent : Colors.white).withValues(
-                            alpha: (t.isDark ? 0.14 : 0.76) * haloOpacityFactor,
+                            alpha: (t.isDark ? 0.14 : 0.78) * haloOpacityFactor,
                           ),
                           (t.isDark ? haloAccent : Colors.white).withValues(
-                            alpha: (t.isDark ? 0.045 : 0.30) * haloOpacityFactor,
+                            alpha: (t.isDark ? 0.045 : 0.32) * haloOpacityFactor,
                           ),
                           (t.isDark ? haloAccent : Colors.white)
                               .withValues(alpha: 0.0),
@@ -1223,7 +1277,7 @@ class _AmbientMascotEmblemState extends State<_AmbientMascotEmblem>
                       gradient: RadialGradient(
                         colors: [
                           haloAccent.withValues(
-                            alpha: (t.isDark ? 0.17 : 0.10) * haloOpacityFactor,
+                            alpha: (t.isDark ? 0.17 : 0.11) * haloOpacityFactor,
                           ),
                           haloAccent.withValues(alpha: 0.0),
                         ],
@@ -1234,7 +1288,6 @@ class _AmbientMascotEmblemState extends State<_AmbientMascotEmblem>
                 ),
               ),
             ],
-            // Frameless GrassBag silhouette mascot (zero box!)
             Transform.translate(
               offset: Offset(0, floatDy),
               child: GestureDetector(
@@ -1265,8 +1318,8 @@ class _AmbientMascotEmblemState extends State<_AmbientMascotEmblem>
                 right: 10,
                 bottom: 2,
                 child: Container(
-                  width: 19,
-                  height: 19,
+                  width: 20,
+                  height: 20,
                   decoration: BoxDecoration(
                     color: t.dusk,
                     shape: BoxShape.circle,
@@ -1275,7 +1328,7 @@ class _AmbientMascotEmblemState extends State<_AmbientMascotEmblem>
                   alignment: Alignment.center,
                   child: const Icon(
                     CupertinoIcons.eye_slash_fill,
-                    size: 10.0,
+                    size: 10.5,
                     color: Colors.white,
                   ),
                 ),
@@ -1299,143 +1352,209 @@ class _AmbientMascotEmblemState extends State<_AmbientMascotEmblem>
   }
 }
 
-/// Refined Apple-precision workspace micro-capsule acting as the primary left anchor
-/// of the quiet context micro-bar above the composer.
-class _WorkspaceMicroCapsule extends StatelessWidget {
-  const _WorkspaceMicroCapsule({
+/// Shared neutral/semantic Liquid Glass fill resolver so all Bento Control Deck
+/// modules share one coherent Apple iOS 27 optical language across Liquid,
+/// Frosted, Solid, and High Contrast modes.
+Color _resolveBentoSurfaceFill(
+  GrassBagTokens t, {
+  required GrassBagGlassTier tier,
+  required bool highContrast,
+  Color? activeTint,
+}) {
+  final isSolid = tier == GrassBagGlassTier.solid;
+  final isFrosted = tier == GrassBagGlassTier.frosted;
+
+  if (highContrast || isSolid) {
+    if (activeTint != null) {
+      return Color.alphaBlend(
+        activeTint.withValues(alpha: t.isDark ? 0.22 : 0.12),
+        t.cardSolid,
+      );
+    }
+    return t.cardSolid;
+  }
+
+  if (activeTint != null) {
+    return activeTint.withValues(
+      alpha: t.isDark
+          ? (isFrosted ? 0.24 : 0.18)
+          : (isFrosted ? 0.16 : 0.11),
+    );
+  }
+
+  if (t.isDark) {
+    return Colors.white.withValues(alpha: isFrosted ? 0.125 : 0.074);
+  }
+  return Colors.white.withValues(alpha: isFrosted ? 0.88 : 0.76);
+}
+
+/// Row 1 full-width Liquid Glass Hero Workspace / Project Selector Card.
+/// Feels like a first-class iOS 27 Control Center module with effortless thumb reach.
+class _WorkspaceBentoCard extends StatelessWidget {
+  const _WorkspaceBentoCard({
     super.key,
-    required this.label,
+    required this.overline,
+    required this.title,
     required this.tier,
     required this.highContrast,
     required this.isTemporaryChat,
     required this.isConnecting,
+    required this.compact,
     required this.tooltip,
     required this.onTap,
   });
 
-  final String label;
+  final String overline;
+  final String title;
   final GrassBagGlassTier tier;
   final bool highContrast;
   final bool isTemporaryChat;
   final bool isConnecting;
+  final bool compact;
   final String tooltip;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final isSolid = tier == GrassBagGlassTier.solid;
-    final isFrosted = tier == GrassBagGlassTier.frosted;
+    final activeTint = isTemporaryChat ? t.dusk : null;
+    final fill = _resolveBentoSurfaceFill(
+      t,
+      tier: tier,
+      highContrast: highContrast,
+      activeTint: activeTint,
+    );
 
-    final Color fill;
-    if (highContrast || isSolid) {
-      fill = t.cardSolid;
-    } else if (isTemporaryChat) {
-      fill = t.dusk.withValues(
-        alpha: t.isDark
-            ? (isFrosted ? 0.20 : 0.14)
-            : (isFrosted ? 0.14 : 0.09),
-      );
-    } else if (t.isDark) {
-      fill = Colors.white.withValues(alpha: isFrosted ? 0.12 : 0.078);
-    } else {
-      fill = Colors.white.withValues(alpha: isFrosted ? 0.84 : 0.72);
-    }
-
-    final Color fg = isTemporaryChat
+    final accentColor = isTemporaryChat ? t.dusk : t.primary;
+    final iconBg = isTemporaryChat
         ? t.dusk
+        : (highContrast
+            ? t.primary.withValues(alpha: t.isDark ? 0.24 : 0.15)
+            : t.primary.withValues(alpha: t.isDark ? 0.18 : 0.11));
+    final iconFg = isTemporaryChat
+        ? Colors.white
+        : (highContrast ? t.primary : t.primary);
+
+    final overlineColor = isTemporaryChat
+        ? t.dusk.withValues(alpha: t.isDark ? 0.86 : 0.82)
+        : (highContrast
+            ? t.text2
+            : t.text.withValues(alpha: t.isDark ? 0.50 : 0.48));
+    final titleColor = isTemporaryChat
+        ? (t.isDark ? Colors.white.withValues(alpha: 0.96) : t.dusk)
         : (highContrast
             ? t.text
-            : t.text.withValues(alpha: t.isDark ? 0.86 : 0.84));
-    final Color iconColor = isTemporaryChat
-        ? t.dusk
-        : (highContrast
-            ? t.primary
-            : t.primary.withValues(alpha: t.isDark ? 0.90 : 0.86));
-    final Color chevronColor = isTemporaryChat
-        ? t.dusk.withValues(alpha: 0.72)
-        : (highContrast ? t.text2 : t.text3.withValues(alpha: 0.65));
+            : (t.isDark ? Colors.white.withValues(alpha: 0.95) : t.text));
 
-    final innerRow = Row(
-      mainAxisSize: MainAxisSize.min,
+    final trailingWellBg = isTemporaryChat
+        ? t.dusk.withValues(alpha: t.isDark ? 0.26 : 0.14)
+        : (t.isDark
+            ? Colors.white.withValues(alpha: 0.08)
+            : const Color(0x0B0E223A));
+    final trailingIconColor = isTemporaryChat
+        ? (t.isDark ? Colors.white.withValues(alpha: 0.92) : t.dusk)
+        : (highContrast
+            ? t.text2
+            : t.text.withValues(alpha: t.isDark ? 0.56 : 0.52));
+
+    final iconWellSize = compact ? 34.0 : 38.0;
+    final cardContent = Row(
       children: [
-        if (isTemporaryChat) ...[
-          Icon(CupertinoIcons.eye_slash, size: 12.5, color: iconColor),
-          const SizedBox(width: 4.5),
-        ] else if (isConnecting) ...[
-          GrassBagStatusDot(color: t.primary, pulsing: true, size: 6.0),
-          const SizedBox(width: 5.5),
-        ] else ...[
-          Icon(CupertinoIcons.folder, size: 12.8, color: iconColor),
-          const SizedBox(width: 5.0),
-        ],
-        ConstrainedBox(
-          constraints: BoxConstraints(
-            maxWidth: isTemporaryChat
-                ? 220.0
-                : (112.0 * (MediaQuery.textScalerOf(context).scale(12.0) / 12.0))
-                    .clamp(112.0, 200.0),
+        Container(
+          width: iconWellSize,
+          height: iconWellSize,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: iconBg,
           ),
-          child: Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 12.0,
-              fontWeight: FontWeight.w500,
-              letterSpacing: -0.1,
-              height: 1.2,
-              color: fg,
-            ),
+          alignment: Alignment.center,
+          child: isTemporaryChat
+              ? Icon(CupertinoIcons.eye_slash_fill, size: 16.5, color: iconFg)
+              : (isConnecting
+                  ? GrassBagStatusDot(color: accentColor, pulsing: true, size: 7.5)
+                  : Icon(CupertinoIcons.folder_fill, size: 17.0, color: iconFg)),
+        ),
+        const SizedBox(width: 12.0),
+        Expanded(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                overline,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11.0,
+                  fontWeight: FontWeight.w500,
+                  letterSpacing: 0.1,
+                  height: 1.2,
+                  color: overlineColor,
+                ),
+              ),
+              const SizedBox(height: 2.0),
+              Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: compact ? 14.5 : 15.5,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: -0.2,
+                  height: 1.22,
+                  color: titleColor,
+                ),
+              ),
+            ],
           ),
         ),
-        const SizedBox(width: 3.5),
-        Icon(
-          isTemporaryChat ? CupertinoIcons.xmark : CupertinoIcons.chevron_down,
-          size: isTemporaryChat ? 10.5 : 9.5,
-          color: chevronColor,
+        const SizedBox(width: 10.0),
+        Container(
+          width: 28.0,
+          height: 28.0,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: trailingWellBg,
+          ),
+          alignment: Alignment.center,
+          child: Icon(
+            isTemporaryChat
+                ? CupertinoIcons.xmark
+                : CupertinoIcons.chevron_up_chevron_down,
+            size: isTemporaryChat ? 12.0 : 12.5,
+            color: trailingIconColor,
+          ),
         ),
       ],
     );
 
-    final Widget surface;
-    if (highContrast) {
-      surface = Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10.0, vertical: 5.5),
-        decoration: ShapeDecoration(
-          color: fill,
-          shape: StadiumBorder(
-            side: BorderSide(color: t.sepStrong, width: 1.0),
-          ),
+    final surface = GrassBagGlassTierScope(
+      tier: tier,
+      child: GrassBagFresnelGlassSurface(
+        borderRadius: 20.0,
+        elevated: false,
+        paintTopSheen: false,
+        padding: EdgeInsets.symmetric(
+          horizontal: 14.0,
+          vertical: compact ? 10.0 : 12.5,
         ),
-        child: innerRow,
-      );
-    } else {
-      surface = GrassBagGlassTierScope(
-        tier: tier,
-        child: GrassBagFresnelGlassSurface(
-          isPill: true,
-          elevated: false,
-          paintTopSheen: false,
-          padding: const EdgeInsets.symmetric(horizontal: 10.0, vertical: 5.5),
-          tintColor: fill,
-          clipBehavior: Clip.antiAlias,
-          child: innerRow,
-        ),
-      );
-    }
+        tintColor: fill,
+        clipBehavior: Clip.antiAlias,
+        child: cardContent,
+      ),
+    );
 
     return Semantics(
       button: true,
-      label: tooltip,
+      label: '$overline，$title，$tooltip',
       child: Tooltip(
         message: tooltip,
         child: GrassBagSpringTap(
           onTap: onTap,
-          pressedScale: 0.95,
+          pressedScale: 0.972,
+          borderRadius: 20.0,
           enablePointerGlow: false,
           haptic: true,
-          minHitHeight: 40,
           child: surface,
         ),
       ),
@@ -1443,149 +1562,253 @@ class _WorkspaceMicroCapsule extends StatelessWidget {
   }
 }
 
-/// Borderless quiet context trigger sitting beside the workspace micro-capsule.
-/// Inactive state stays whisper-quiet with zero box clutter; active temporary chat
-/// or risky permission elevates gracefully into a soft semantic micro-pill.
-class _QuietContextTrigger extends StatelessWidget {
-  const _QuietContextTrigger({
+/// iOS 27 Control Center modular Liquid Glass control tile for the 2×2 Bento grid.
+/// Supports both picker selectors (Role Preset, Operation Permission) and
+/// direct luminous toggles (Plan Mode, Temporary Chat).
+class _BentoControlTile extends StatelessWidget {
+  const _BentoControlTile({
     super.key,
-    required this.label,
+    required this.icon,
+    required this.overline,
+    required this.value,
     required this.tooltip,
+    required this.tier,
+    required this.highContrast,
+    required this.compact,
     required this.onTap,
-    this.icon,
+    this.narrow = false,
+    this.isToggle = false,
+    this.active = false,
     this.warnTone = false,
-    this.activeTone = false,
-    this.highContrast = false,
+    this.activeColor,
   });
 
-  final IconData? icon;
-  final String label;
+  final IconData icon;
+  final String overline;
+  final String value;
   final String tooltip;
-  final VoidCallback onTap;
-  final bool warnTone;
-  final bool activeTone;
+  final GrassBagGlassTier tier;
   final bool highContrast;
+  final bool compact;
+  final bool narrow;
+  final VoidCallback onTap;
+  final bool isToggle;
+  final bool active;
+  final bool warnTone;
+  final Color? activeColor;
 
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final Color fgColor;
-    if (warnTone) {
-      fgColor = t.warn;
-    } else if (activeTone) {
-      fgColor = t.dusk;
-    } else if (highContrast) {
-      fgColor = t.text;
+    final isLit = active || warnTone;
+    final semanticAccent = warnTone
+        ? t.warn
+        : (activeColor ?? t.primary);
+
+    final fill = _resolveBentoSurfaceFill(
+      t,
+      tier: tier,
+      highContrast: highContrast,
+      activeTint: isLit ? semanticAccent : null,
+    );
+
+    // Icon medallion: calm translucent disc at rest; crisp illuminated solid disc when active/risky
+    final Color iconBg;
+    final Color iconFg;
+    if (isLit) {
+      iconBg = semanticAccent;
+      iconFg = Colors.white;
+    } else if (t.isDark) {
+      iconBg = Colors.white.withValues(alpha: highContrast ? 0.16 : 0.095);
+      iconFg = Colors.white.withValues(alpha: highContrast ? 0.96 : 0.84);
     } else {
-      fgColor = t.text.withValues(alpha: t.isDark ? 0.62 : 0.62);
+      iconBg = const Color(0x0E0E223A);
+      iconFg = Color.lerp(t.text, semanticAccent, 0.35)!
+          .withValues(alpha: highContrast ? 1.0 : 0.88);
     }
 
-    final Color bgColor;
-    final BorderSide side;
-    if (activeTone) {
-      bgColor = t.dusk.withValues(alpha: t.isDark ? 0.22 : 0.13);
-      side = highContrast
-          ? BorderSide(color: t.dusk, width: 1.0)
-          : BorderSide(
-              color: t.dusk.withValues(alpha: t.isDark ? 0.34 : 0.24),
-              width: 0.5,
-            );
-    } else if (warnTone) {
-      bgColor = t.warnSoft;
-      side = highContrast
-          ? BorderSide(color: t.warn, width: 1.0)
-          : BorderSide(
-              color: t.warn.withValues(alpha: t.isDark ? 0.34 : 0.24),
-              width: 0.5,
-            );
-    } else {
-      bgColor = Colors.transparent;
-      side = BorderSide.none;
-    }
+    final Color overlineColor = isLit
+        ? (t.isDark
+            ? Colors.white.withValues(alpha: 0.72)
+            : semanticAccent.withValues(alpha: 0.82))
+        : (highContrast
+            ? t.text2
+            : t.text.withValues(alpha: t.isDark ? 0.50 : 0.48));
+    final Color valueColor = isLit
+        ? (t.isDark ? Colors.white.withValues(alpha: 0.97) : semanticAccent)
+        : (highContrast
+            ? t.text
+            : (t.isDark ? Colors.white.withValues(alpha: 0.93) : t.text));
 
-    final bool hasPill = activeTone || warnTone;
+    final iconWellSize = (compact || narrow) ? 30.0 : 34.0;
+    final tileContent = Row(
+      children: [
+        AnimatedContainer(
+          duration: GrassBagMotion.duration(
+            context,
+            const Duration(milliseconds: 200),
+          ),
+          curve: Curves.easeOutCubic,
+          width: iconWellSize,
+          height: iconWellSize,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: iconBg,
+          ),
+          alignment: Alignment.center,
+          child: Icon(
+            icon,
+            size: (compact || narrow) ? 14.5 : 15.8,
+            color: iconFg,
+          ),
+        ),
+        SizedBox(width: narrow ? 8.0 : 9.5),
+        Expanded(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                overline,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 10.8,
+                  fontWeight: FontWeight.w500,
+                  letterSpacing: 0.05,
+                  height: 1.2,
+                  color: overlineColor,
+                ),
+              ),
+              const SizedBox(height: 2.0),
+              Text(
+                value,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: (compact || narrow) ? 12.8 : 13.5,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: -0.2,
+                  height: 1.22,
+                  color: valueColor,
+                ),
+              ),
+            ],
+          ),
+        ),
+        SizedBox(width: narrow ? 4.0 : 6.0),
+        if (isToggle)
+          _MicroTogglePill(
+            active: active,
+            activeColor: semanticAccent,
+            highContrast: highContrast,
+          )
+        else
+          Icon(
+            CupertinoIcons.chevron_up_chevron_down,
+            size: 11.2,
+            color: isLit
+                ? (t.isDark
+                    ? Colors.white.withValues(alpha: 0.78)
+                    : semanticAccent.withValues(alpha: 0.78))
+                : (highContrast
+                    ? t.text2
+                    : t.text.withValues(alpha: t.isDark ? 0.42 : 0.38)),
+          ),
+      ],
+    );
+
+    final surface = GrassBagGlassTierScope(
+      tier: tier,
+      child: GrassBagFresnelGlassSurface(
+        borderRadius: 18.0,
+        elevated: false,
+        paintTopSheen: false,
+        padding: EdgeInsets.symmetric(
+          horizontal: narrow ? 10.0 : 12.0,
+          vertical: compact ? 10.5 : 13.5,
+        ),
+        tintColor: fill,
+        clipBehavior: Clip.antiAlias,
+        child: tileContent,
+      ),
+    );
+
     return Semantics(
       button: true,
-      selected: activeTone,
-      label: tooltip,
+      toggled: isToggle ? active : null,
+      selected: isToggle ? active : null,
+      label: '$overline，$value，$tooltip',
       child: Tooltip(
         message: tooltip,
         child: GrassBagSpringTap(
           onTap: onTap,
-          pressedScale: 0.94,
+          pressedScale: 0.96,
+          borderRadius: 18.0,
           enablePointerGlow: false,
           haptic: true,
-          minHitHeight: 40,
-          child: AnimatedContainer(
-            duration: GrassBagMotion.duration(
-              context,
-              const Duration(milliseconds: 180),
-            ),
-            curve: Curves.easeOutCubic,
-            padding: EdgeInsets.symmetric(
-              horizontal: hasPill ? 8.5 : 5.5,
-              vertical: 5.0,
-            ),
-            decoration: ShapeDecoration(
-              color: bgColor,
-              shape: StadiumBorder(side: side),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (icon != null) ...[
-                  Icon(icon, size: 11.8, color: fgColor),
-                  const SizedBox(width: 4.0),
-                ],
-                ConstrainedBox(
-                  constraints: BoxConstraints(
-                    maxWidth: (116.0 *
-                            (MediaQuery.textScalerOf(context).scale(12.0) / 12.0))
-                        .clamp(116.0, 220.0),
-                  ),
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 11.8,
-                      fontWeight: (activeTone || warnTone)
-                          ? FontWeight.w500
-                          : FontWeight.w400,
-                      letterSpacing: -0.05,
-                      height: 1.2,
-                      color: fgColor,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
+          child: surface,
         ),
       ),
     );
   }
 }
 
-/// Hairline 0.5px vertical micro-tick separating items on the quiet context bar.
-class _QuietTick extends StatelessWidget {
-  const _QuietTick({
-    required this.color,
-    this.highContrast = false,
-    this.margin = const EdgeInsets.symmetric(horizontal: 4.0),
+/// Precision Apple-inspired micro toggle capsule (`28×16`) inside toggle Bento tiles.
+class _MicroTogglePill extends StatelessWidget {
+  const _MicroTogglePill({
+    required this.active,
+    required this.activeColor,
+    required this.highContrast,
   });
 
-  final Color color;
+  final bool active;
+  final Color activeColor;
   final bool highContrast;
-  final EdgeInsetsGeometry margin;
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      width: highContrast ? 0.85 : 0.5,
-      height: 10.5,
-      margin: margin,
-      color: color.withValues(alpha: highContrast ? 0.85 : 0.68),
+    final t = GrassBagTokens.of(context);
+    final duration = GrassBagMotion.duration(
+      context,
+      const Duration(milliseconds: 200),
+    );
+    final trackColor = active
+        ? activeColor
+        : (t.isDark
+            ? Colors.white.withValues(alpha: highContrast ? 0.28 : 0.16)
+            : Colors.black.withValues(alpha: highContrast ? 0.22 : 0.11));
+
+    return AnimatedContainer(
+      duration: duration,
+      curve: Curves.easeOutCubic,
+      width: 28.0,
+      height: 16.0,
+      padding: const EdgeInsets.all(2.0),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(999.0),
+        color: trackColor,
+      ),
+      child: AnimatedAlign(
+        duration: duration,
+        curve: Curves.easeOutCubic,
+        alignment: active ? Alignment.centerRight : Alignment.centerLeft,
+        child: Container(
+          width: 12.0,
+          height: 12.0,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: Colors.white.withValues(alpha: active ? 0.98 : 0.90),
+            boxShadow: const [
+              BoxShadow(
+                color: Color(0x24000000),
+                blurRadius: 2.0,
+                offset: Offset(0, 0.8),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

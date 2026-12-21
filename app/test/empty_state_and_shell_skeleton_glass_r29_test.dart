@@ -669,7 +669,7 @@ void main() {
 
             if (tier == GrassBagGlassTier.solid) {
               expect(anchorDec.color, equals(t.cardSolid));
-              expect((anchorDec.shape as StadiumBorder).side.width, closeTo(0.65, 0.01));
+              expect((anchorDec.shape as RoundedSuperellipseBorder).side.width, closeTo(0.65, 0.01));
               expect(_fresnelRimPaints(tester, anchorSurface), isEmpty);
             } else {
               final c = anchorDec.color!;
@@ -708,15 +708,14 @@ void main() {
           );
           await tester.pump(const Duration(milliseconds: 600));
           expect(tester.takeException(), isNull);
-          final hcAnchorContainer = tester.widget<Container>(
-            find.descendant(
-              of: find.byKey(const ValueKey('empty-workspace-anchor')),
-              matching: find.byType(Container),
-            ).first,
-          );
-          final hcAnchorDec = hcAnchorContainer.decoration! as ShapeDecoration;
+          final hcAnchorSurface = find.descendant(
+            of: find.byKey(const ValueKey('empty-workspace-anchor')),
+            matching: find.byType(GrassBagFresnelGlassSurface),
+          ).first;
+          final hcAnchorDec = _surfaceDecoratedBox(tester, hcAnchorSurface).decoration as ShapeDecoration;
           expect(hcAnchorDec.color, equals(t.cardSolid));
-          expect((hcAnchorDec.shape as StadiumBorder).side.width, greaterThanOrEqualTo(1.0));
+          expect((hcAnchorDec.shape as RoundedSuperellipseBorder).side.width, greaterThanOrEqualTo(1.0));
+          expect(_fresnelRimPaints(tester, hcAnchorSurface), isEmpty);
         },
       );
 

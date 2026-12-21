@@ -604,6 +604,10 @@ class GrassBagAppGate extends ConsumerStatefulWidget {
 
   final bool skipLaunchAnimation;
 
+  /// Maximum duration the splash gate may wait specifically for `startupStorageHydrated`
+  /// before releasing that gate automatically so a stalled/failing cache can NEVER deadlock launch.
+  static const Duration kStartupStorageHydrationMaxWait = Duration(milliseconds: 1500);
+
   /// Pure readiness predicate shared by splash choreography and unit tests.
   /// Ensures returning Android local-host launches complete container boot, DSH connection,
   /// sessions list, and model/account hydration INSIDE the splash before revealing Home!
@@ -612,8 +616,10 @@ class GrassBagAppGate extends ConsumerStatefulWidget {
     GrassBagAppState s, {
     bool? isAndroidOverride,
     bool userStoppedLocalEngine = false,
+    bool storageHydrationTimedOut = false,
   }) {
-    if ((GrassBagController.preloadedInitialPrefs != null ||
+    if (!storageHydrationTimedOut &&
+        (GrassBagController.preloadedInitialPrefs != null ||
             GrassBagStorage.isLiveNativeRuntime) &&
         !s.startupStorageHydrated) {
       return false;
@@ -705,7 +711,7 @@ enum _GateStage {
 }
 
 class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late _GateStage _stage;
   late final AnimationController _exitCtrl;
   late final CurvedAnimation _exitCurve;
@@ -717,6 +723,7 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
   bool _logoAssembled = false;
   bool _allowManualSkip = false;
   bool _initialHasWarmSnapshot = false;
+  bool _storageHydrationTimedOut = false;
   Duration? _armedHoldBudget;
   final Stopwatch _splashWatch = Stopwatch();
   Timer? _shellMountTimer;
@@ -724,6 +731,8 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
   Timer? _maxHoldTimer;
   Timer? _dismissTimer;
   Timer? _deferredExitWatchdogTimer;
+  Timer? _storageHydrationGuardTimer;
+  Timer? _exitAnimationWatchdogTimer;
 
   static bool _hasWarmSnapshot(GrassBagAppState s) =>
       s.sessions.isNotEmpty ||
@@ -740,9 +749,14 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
   /// On real launches (or when `main()` preloaded prefs), also wait for the single atomic
   /// `startupStorageHydrated` commit (offline last-session turns, presets, + thermal glass tier) so
   /// the revealed shell never jumps from Empty Home -> Chat or loads presets post-splash!
-  static bool _canUseWarmSnapshotFastExit(GrassBagAppState s) {
+  /// Bounded by [storageHydrationTimedOut] so a stuck storage read can NEVER wedge the splash.
+  static bool _canUseWarmSnapshotFastExit(
+    GrassBagAppState s, {
+    bool storageHydrationTimedOut = false,
+  }) {
     if (!_hasWarmSnapshot(s)) return false;
-    if ((GrassBagController.preloadedInitialPrefs != null ||
+    if (!storageHydrationTimedOut &&
+        (GrassBagController.preloadedInitialPrefs != null ||
             GrassBagStorage.isLiveNativeRuntime) &&
         !s.startupStorageHydrated) {
       return false;
@@ -781,6 +795,7 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     final initial = ref.read(appProvider);
     final isReturning = initial.onboardingCompleted ||
         initial.nativeRuntimeStatus.initialized ||
@@ -791,15 +806,7 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
       duration: Duration(milliseconds: _initialHasWarmSnapshot ? 120 : 140),
     )..addStatusListener((status) {
         if (status == AnimationStatus.completed && mounted && _exitingSplash) {
-          final target = _pendingExitStage ?? _GateStage.ready;
-          _pendingExitStage = null;
-          if (target == _GateStage.ready) {
-            ref.read(appProvider.notifier).markLaunchSplashCompleted();
-          }
-          setState(() {
-            _stage = target;
-            _exitingSplash = false;
-          });
+          _completeSplashExitNow();
         }
       });
     _exitCurve = CurvedAnimation(
@@ -826,6 +833,24 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
 
     _stage = _GateStage.splash;
     _splashWatch.start();
+    // Bounded fallback for the `startupStorageHydrated` gate: even if a platform channel or
+    // storage read stalls unexpectedly, force-release the storage hold after 1.5s so the splash
+    // can NEVER wedge on launch or icon reopen.
+    _storageHydrationGuardTimer = Timer(GrassBagAppGate.kStartupStorageHydrationMaxWait, () {
+      if (!mounted || _stage != _GateStage.splash || _exitingSplash || _pendingDeferredExit) {
+        return;
+      }
+      _storageHydrationTimedOut = true;
+      final current = ref.read(appProvider);
+      _armMaxHoldTimer(current);
+      if (_logoAssembled &&
+          !_isOnboardingDecisionPending() &&
+          !_shouldShowOnboarding() &&
+          (_isStartupHydrationSettled(current) ||
+              _canUseWarmSnapshotFastExit(current, storageHydrationTimedOut: true))) {
+        _beginSplashExit();
+      }
+    });
     // CRITICAL COLD-START 120FPS & ZERO-FLASH CHOREOGRAPHY:
     // On Android, `GrassBagApplication.onCreate` ALREADY started booting the local Ubuntu + DSH
     // engine on a native background thread BEFORE `MainActivity` & Flutter even started!
@@ -873,10 +898,15 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
     // Cap splash at 450ms ONLY once the warm snapshot AND local storage hydration are ready to
     // reveal cleanly (`_canUseWarmSnapshotFastExit`). If local storage is still hydrating on cold
     // start, allow a bounded 1600ms ceiling so splash never reveals half-hydrated presets/sessions.
-    if (_canUseWarmSnapshotFastExit(s) && budget > const Duration(milliseconds: 450)) {
+    if (_canUseWarmSnapshotFastExit(
+          s,
+          storageHydrationTimedOut: _storageHydrationTimedOut,
+        ) &&
+        budget > const Duration(milliseconds: 450)) {
       budget = const Duration(milliseconds: 450);
     } else if (_hasWarmSnapshot(s) &&
         !s.startupStorageHydrated &&
+        !_storageHydrationTimedOut &&
         budget > const Duration(milliseconds: 1600)) {
       budget = const Duration(milliseconds: 1600);
     }
@@ -897,14 +927,85 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
     });
   }
 
+  void _completeSplashExitNow() {
+    _exitAnimationWatchdogTimer?.cancel();
+    _exitAnimationWatchdogTimer = null;
+    _storageHydrationGuardTimer?.cancel();
+    _storageHydrationGuardTimer = null;
+    if (!mounted) return;
+    final target = _pendingExitStage ?? _GateStage.ready;
+    _pendingExitStage = null;
+    if (target == _GateStage.ready) {
+      ref.read(appProvider.notifier).markLaunchSplashCompleted();
+    }
+    setState(() {
+      if (target == _GateStage.ready) {
+        _shellMounted = true;
+        _shellPrewarmedFrame = true;
+      }
+      _stage = target;
+      _exitingSplash = false;
+      _pendingDeferredExit = false;
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed || !mounted) return;
+    // Never re-enter splash once ready/onboarding has been reached.
+    if (_stage != _GateStage.splash && !_exitingSplash) return;
+    // If the app was backgrounded during splash exit/warmup and resumed from the desktop icon,
+    // immediately settle any paused exit animation or elapsed hold budget so tapping the icon
+    // always opens cleanly into the live workspace.
+    if (_exitingSplash) {
+      if (!_exitCtrl.isAnimating || _exitCtrl.value >= 0.99) {
+        _completeSplashExitNow();
+      } else {
+        WidgetsBinding.instance.ensureVisualUpdate();
+      }
+      return;
+    }
+    if (_pendingDeferredExit) {
+      _shellPrewarmedFrame = true;
+      _pendingDeferredExit = false;
+      _startExitAnimation(_pendingExitStage ?? _GateStage.ready);
+      return;
+    }
+    final elapsed = _splashWatch.elapsed;
+    if (elapsed >= GrassBagAppGate.kStartupStorageHydrationMaxWait) {
+      _storageHydrationTimedOut = true;
+    }
+    final budget = _armedHoldBudget;
+    if (budget != null && elapsed >= budget) {
+      _beginSplashExit();
+      return;
+    }
+    final current = ref.read(appProvider);
+    if (_logoAssembled &&
+        !_isOnboardingDecisionPending() &&
+        !_shouldShowOnboarding() &&
+        (_isStartupHydrationSettled(current) ||
+            _canUseWarmSnapshotFastExit(
+              current,
+              storageHydrationTimedOut: _storageHydrationTimedOut,
+            ))) {
+      _beginSplashExit();
+    } else {
+      WidgetsBinding.instance.ensureVisualUpdate();
+    }
+  }
+
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _splashWatch.stop();
     _shellMountTimer?.cancel();
     _skipUnlockTimer?.cancel();
     _maxHoldTimer?.cancel();
     _dismissTimer?.cancel();
     _deferredExitWatchdogTimer?.cancel();
+    _storageHydrationGuardTimer?.cancel();
+    _exitAnimationWatchdogTimer?.cancel();
     _exitCurve.dispose();
     _exitCtrl.dispose();
     super.dispose();
@@ -930,6 +1031,7 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
       GrassBagAppGate.isStartupHydrationSettled(
         s,
         userStoppedLocalEngine: ref.read(appProvider.notifier).userStoppedLocalEngine,
+        storageHydrationTimedOut: _storageHydrationTimedOut,
       );
 
   void _onLogoAssembled() {
@@ -962,7 +1064,8 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
     }
     final s = ref.read(appProvider);
     _armMaxHoldTimer(s);
-    if (_isStartupHydrationSettled(s) || _canUseWarmSnapshotFastExit(s)) {
+    if (_isStartupHydrationSettled(s) ||
+        _canUseWarmSnapshotFastExit(s, storageHydrationTimedOut: _storageHydrationTimedOut)) {
       _dismissTimer?.cancel();
       _beginSplashExit();
     }
@@ -972,6 +1075,8 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
     if (!mounted || _stage != _GateStage.splash || _exitingSplash) return;
     _deferredExitWatchdogTimer?.cancel();
     _deferredExitWatchdogTimer = null;
+    _storageHydrationGuardTimer?.cancel();
+    _storageHydrationGuardTimer = null;
     _pendingExitStage = targetStage;
     setState(() {
       if (targetStage == _GateStage.onboarding) {
@@ -982,6 +1087,15 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
       _exitingSplash = true;
     });
     _exitCtrl.forward(from: 0.0);
+    // Bounded safety net: if the app is backgrounded mid-dissolve and the exit ticker pauses,
+    // force-complete the exit so `GrassBagShell` is never stuck behind `IgnorePointer(ignoring: true)`.
+    _exitAnimationWatchdogTimer?.cancel();
+    _exitAnimationWatchdogTimer = Timer(const Duration(milliseconds: 450), () {
+      _exitAnimationWatchdogTimer = null;
+      if (mounted && _exitingSplash) {
+        _completeSplashExitNow();
+      }
+    });
   }
 
   void _beginSplashExit() {
@@ -1081,7 +1195,11 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
           if (!_shellMounted) {
             _mountShellForWarmup();
           }
-          if (_isStartupHydrationSettled(currentState) || _canUseWarmSnapshotFastExit(currentState)) {
+          if (_isStartupHydrationSettled(currentState) ||
+              _canUseWarmSnapshotFastExit(
+                currentState,
+                storageHydrationTimedOut: _storageHydrationTimedOut,
+              )) {
             _beginSplashExit();
           }
         },

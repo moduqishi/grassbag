@@ -641,30 +641,43 @@ class GrassBagStorage {
     Map<String, Map<String, dynamic>>? hostContexts,
     Map<String, dynamic>? startupSnapshot,
   })> preloadStartupBundle({
-    Duration snapshotTimeout = const Duration(milliseconds: 450),
-    Duration overallTimeout = const Duration(milliseconds: 650),
+    Duration snapshotTimeout = const Duration(milliseconds: 220),
+    Duration overallTimeout = const Duration(milliseconds: 360),
   }) async {
-    final snapshotFuture = loadStartupSnapshot()
-        .timeout(snapshotTimeout, onTimeout: () => const <String, dynamic>{})
-        .catchError((_) => const <String, dynamic>{});
-    final allFuture = Future.wait<Object?>([
-      loadPrefs().catchError((_) => null),
-      loadSavedHosts().catchError((_) => null),
-      tryLoadHostContexts().catchError((_) => null),
-      snapshotFuture,
-    ]);
-    final results = await allFuture.timeout(
-      overallTimeout,
-      onTimeout: () => const <Object?>[null, null, null, <String, dynamic>{}],
-    );
-    final snap = results[3];
-    return (
-      prefs: results[0] as Map<String, dynamic>?,
-      savedHosts: results[1] as List<Map<String, dynamic>>?,
-      hostContexts: results[2] as Map<String, Map<String, dynamic>>?,
-      startupSnapshot:
-          (snap is Map<String, dynamic> && snap.isNotEmpty) ? snap : null,
-    );
+    try {
+      final snapshotFuture = Future<Map<String, dynamic>>.sync(loadStartupSnapshot)
+          .timeout(snapshotTimeout, onTimeout: () => const <String, dynamic>{})
+          .catchError((_) => const <String, dynamic>{});
+      final allFuture = Future.wait<Object?>([
+        Future<Map<String, dynamic>?>.sync(loadPrefs).catchError((_) => null),
+        Future<List<Map<String, dynamic>>?>.sync(loadSavedHosts).catchError((_) => null),
+        Future<Map<String, Map<String, dynamic>>?>.sync(tryLoadHostContexts)
+            .catchError((_) => null),
+        snapshotFuture,
+      ]);
+      final results = await allFuture.timeout(
+        overallTimeout,
+        onTimeout: () => const <Object?>[null, null, null, <String, dynamic>{}],
+      );
+      final rawPrefs = results[0];
+      final rawHosts = results[1];
+      final rawContexts = results[2];
+      final snap = results[3];
+      return (
+        prefs: rawPrefs is Map<String, dynamic> ? rawPrefs : null,
+        savedHosts: rawHosts is List<Map<String, dynamic>> ? rawHosts : null,
+        hostContexts: rawContexts is Map<String, Map<String, dynamic>> ? rawContexts : null,
+        startupSnapshot:
+            (snap is Map<String, dynamic> && snap.isNotEmpty) ? snap : null,
+      );
+    } catch (_) {
+      return (
+        prefs: null,
+        savedHosts: null,
+        hostContexts: null,
+        startupSnapshot: null,
+      );
+    }
   }
 
   /// Writes a critical key (prefs / hosts / web secrets / mini-apps) to `SharedPreferences`.

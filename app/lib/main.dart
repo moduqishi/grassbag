@@ -96,74 +96,79 @@ Future<void> main() async {
   // Preload lightweight SharedPreferences + warm Startup Snapshot in ONE parallel pass
   // before Frame 0 so the OS splash lifts directly into the user's exact theme/accent/glassTier
   // AND warm sessions/models snapshot with zero post-splash flash!
-  final startupBundle = await GrassBagStorage.instance.preloadStartupBundle();
+  // Guard the entire pre-runApp bootstrap with try/catch so a malformed cache or transient
+  // platform-channel failure can NEVER prevent `runApp()` from rendering Frame 0.
   final platformDark =
       ui.PlatformDispatcher.instance.platformBrightness == Brightness.dark;
-  final preloaded = startupBundle.prefs;
-  final bool initialDark;
+  bool initialDark = platformDark;
   GrassBagGlassTier initialGlassTier = GrassBagGlassTier.liquid;
-  if (preloaded != null) {
-    if (preloaded['useAppleNativeUi'] is bool) {
-      GrassBagAppleNativeUi.enabled.value = preloaded['useAppleNativeUi'] as bool;
-    }
-    GrassBagController.preloadedInitialPrefs = preloaded;
-    final hasExplicitDark = preloaded['isDark'] is bool;
-    initialDark = hasExplicitDark ? preloaded['isDark'] as bool : platformDark;
-    final accentName = preloaded['accent']?.toString();
-    final savedAccent = GrassBagAccent.values.firstWhere(
-      (a) => a.name == accentName,
-      orElse: () => GrassBagAccent.teal,
-    );
-    final tierName = preloaded['glassTier']?.toString();
-    if (tierName != null) {
-      initialGlassTier = GrassBagGlassTier.values.firstWhere(
-        (g) => g.name == tierName,
-        orElse: () => GrassBagGlassTier.liquid,
+  try {
+    final startupBundle = await GrassBagStorage.instance.preloadStartupBundle();
+    final preloaded = startupBundle.prefs;
+    if (preloaded != null) {
+      if (preloaded['useAppleNativeUi'] is bool) {
+        GrassBagAppleNativeUi.enabled.value = preloaded['useAppleNativeUi'] as bool;
+      }
+      GrassBagController.preloadedInitialPrefs = preloaded;
+      final hasExplicitDark = preloaded['isDark'] is bool;
+      initialDark = hasExplicitDark ? preloaded['isDark'] as bool : platformDark;
+      final accentName = preloaded['accent']?.toString();
+      final savedAccent = GrassBagAccent.values.firstWhere(
+        (a) => a.name == accentName,
+        orElse: () => GrassBagAccent.teal,
+      );
+      final tierName = preloaded['glassTier']?.toString();
+      if (tierName != null) {
+        initialGlassTier = GrassBagGlassTier.values.firstWhere(
+          (g) => g.name == tierName,
+          orElse: () => GrassBagGlassTier.liquid,
+        );
+      }
+      final resolved = GrassBagTokens.resolve(
+        savedAccent,
+        initialDark ? Brightness.dark : Brightness.light,
+      );
+      unawaited(
+        GrassBagNativeBridge.instance.syncThemeMode(
+          initialDark,
+          accentPrimary: resolved.primary.toARGB32(),
+          accentHi: resolved.primaryHi.toARGB32(),
+          bgSolid: resolved.bgSolid.toARGB32(),
+          followSystemTheme: !hasExplicitDark,
+          activeHostId: preloaded['activeHostId']?.toString(),
+        ),
+      );
+    } else {
+      final resolved = GrassBagTokens.resolve(
+        GrassBagAccent.teal,
+        initialDark ? Brightness.dark : Brightness.light,
+      );
+      unawaited(
+        GrassBagNativeBridge.instance.syncThemeMode(
+          initialDark,
+          accentPrimary: resolved.primary.toARGB32(),
+          accentHi: resolved.primaryHi.toARGB32(),
+          bgSolid: resolved.bgSolid.toARGB32(),
+          followSystemTheme: true,
+        ),
       );
     }
-    final resolved = GrassBagTokens.resolve(
-      savedAccent,
-      initialDark ? Brightness.dark : Brightness.light,
-    );
-    unawaited(
-      GrassBagNativeBridge.instance.syncThemeMode(
-        initialDark,
-        accentPrimary: resolved.primary.toARGB32(),
-        accentHi: resolved.primaryHi.toARGB32(),
-        bgSolid: resolved.bgSolid.toARGB32(),
-        followSystemTheme: !hasExplicitDark,
-        activeHostId: preloaded['activeHostId']?.toString(),
-      ),
-    );
-  } else {
-    initialDark = platformDark;
-    final resolved = GrassBagTokens.resolve(
-      GrassBagAccent.teal,
-      initialDark ? Brightness.dark : Brightness.light,
-    );
-    unawaited(
-      GrassBagNativeBridge.instance.syncThemeMode(
-        initialDark,
-        accentPrimary: resolved.primary.toARGB32(),
-        accentHi: resolved.primaryHi.toARGB32(),
-        bgSolid: resolved.bgSolid.toARGB32(),
-        followSystemTheme: true,
-      ),
-    );
+    final preloadedHosts = startupBundle.savedHosts;
+    if (preloadedHosts != null) {
+      GrassBagController.preloadedInitialHosts = preloadedHosts;
+    }
+    final preloadedContexts = startupBundle.hostContexts;
+    if (preloadedContexts != null) {
+      GrassBagController.preloadedInitialHostContexts = preloadedContexts;
+    }
+    final preloadedSnapshot = startupBundle.startupSnapshot;
+    if (preloadedSnapshot != null) {
+      GrassBagController.preloadedInitialStartupSnapshot = preloadedSnapshot;
+    }
+  } catch (e) {
+    debugPrint('[GrassBag] preloadStartupBundle fallback: $e');
   }
   SystemChrome.setSystemUIOverlayStyle(_systemOverlayStyleFor(initialDark));
-  final preloadedHosts = startupBundle.savedHosts;
-  if (preloadedHosts != null) {
-    GrassBagController.preloadedInitialHosts = preloadedHosts;
-  }
-  final preloadedContexts = startupBundle.hostContexts;
-  if (preloadedContexts != null) {
-    GrassBagController.preloadedInitialHostContexts = preloadedContexts;
-  }
-  final preloadedSnapshot = startupBundle.startupSnapshot;
-  if (preloadedSnapshot != null) {
-    GrassBagController.preloadedInitialStartupSnapshot = preloadedSnapshot;
-  }
 
   // Start async FragmentProgram asset loading immediately (pure non-blocking disk I/O, zero
   // GPU stall) so shaders are already ready by the time GrassBagShell mounts!

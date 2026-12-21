@@ -5703,7 +5703,10 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                     !WidgetsBinding.instance.runtimeType.toString().contains('Test');
                 if (isLiveAndroidBinding) {
                   unawaited(() async {
-                    final moved = await GrassBagNativeBridge.instance.moveTaskToBack();
+                    final moved = await GrassBagNativeBridge.instance
+                        .moveTaskToBack()
+                        .timeout(const Duration(milliseconds: 800), onTimeout: () => false)
+                        .catchError((_) => false);
                     if (!moved) {
                       await SystemNavigator.pop();
                     }

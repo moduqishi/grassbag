@@ -294,20 +294,6 @@ void main() {
             status: 'ok',
             summary: '18 files',
           ),
-          ToolStep(
-            callId: 'c-5',
-            name: 'read_file',
-            title: 'read_file · theme.dart',
-            status: 'ok',
-            summary: '64 lines',
-          ),
-          ToolStep(
-            callId: 'c-6',
-            name: 'read_file',
-            title: 'read_file · router.dart',
-            status: 'ok',
-            summary: '92 lines',
-          ),
         ],
         assistantText: '已在 *关键配置* 中定位到两处 *关键配置* 参数异常。',
       );
@@ -350,16 +336,16 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Expand the settled process header -> 6 consecutive read/grep/glob steps show 2 flat + 4 overflow!
-      await tester.tap(find.textContaining('6 步'));
+      // Expand the settled process header -> 4 consecutive read/grep/glob steps collapse into 1 burst row!
+      await tester.tap(find.textContaining('4 项操作'));
       await tester.pumpAndSettle();
-      expect(find.text('展开其余 4 项只读探索'), findsOneWidget);
+      expect(find.textContaining('已连续探索 4 处'), findsOneWidget);
       expect(find.textContaining('secret_Needle_target.dart'), findsNothing);
 
       // Re-collapse the process header so we verify search auto-expands BOTH outer process AND inner burst!
-      await tester.tap(find.textContaining('6 步'));
+      await tester.tap(find.textContaining('4 项操作'));
       await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('tool-c-3')), findsNothing);
+      expect(find.textContaining('secret_Needle_target.dart'), findsNothing);
 
       // 2. With active search matching a collapsed read tool AND italic span: auto-expands burst & renders cleanly
       await tester.pumpWidget(

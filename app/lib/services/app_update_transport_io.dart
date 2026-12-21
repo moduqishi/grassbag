@@ -4,6 +4,8 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
+
 import 'sha256_util.dart';
 
 class AppUpdateHttpResponse {
@@ -380,6 +382,26 @@ bool isRestrictedAppUpdateTargetIp(
 
 typedef AppUpdateHostLookup = Future<List<InternetAddress>> Function(String host);
 
+/// Optional test-only override for the default DNS resolver used by
+/// [_assertSafeResolvedHost] when callers do not pass an explicit `hostLookup`
+/// (such as calls going through cross-platform `app_update_transport.dart`).
+///
+/// Active only in debug/test builds (`assert` enabled); release builds always
+/// ignore this hook and call [InternetAddress.lookup] directly. Tests must
+/// reset this back to `null` in `tearDown` to avoid cross-test state pollution.
+@visibleForTesting
+AppUpdateHostLookup? debugAppUpdateHostLookupOverride;
+
+AppUpdateHostLookup? _resolveCustomHostLookup(AppUpdateHostLookup? hostLookup) {
+  if (hostLookup != null) return hostLookup;
+  AppUpdateHostLookup? testOverride;
+  assert(() {
+    testOverride = debugAppUpdateHostLookupOverride;
+    return true;
+  }());
+  return testOverride;
+}
+
 typedef AppUpdatePinnedSocketConnector = Future<ConnectionTask<Socket>> Function(
   InternetAddress address,
   int port,
@@ -469,7 +491,8 @@ Future<List<InternetAddress>> _assertSafeResolvedHost(
     ]);
   }
 
-  final lookup = hostLookup ?? InternetAddress.lookup;
+  final customLookup = _resolveCustomHostLookup(hostLookup);
+  final lookup = customLookup ?? InternetAddress.lookup;
   final List<InternetAddress> addresses;
   try {
     final future = lookup(host);
@@ -481,7 +504,7 @@ Future<List<InternetAddress>> _assertSafeResolvedHost(
     // for synthetic `.test` / `.example.org` domains) without injecting a custom
     // hostLookup, defer NXDOMAIN handling to the overridden HttpClient while
     // keeping production (HttpOverrides.current == null) strictly fail-closed.
-    if (hostLookup == null && HttpOverrides.current != null) {
+    if (customLookup == null && HttpOverrides.current != null) {
       return const <InternetAddress>[];
     }
     throw HttpException('更新请求域名解析失败（$host）', uri: uri);

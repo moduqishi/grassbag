@@ -15,6 +15,7 @@ import java.io.File
 import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.UnknownHostException
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
@@ -100,20 +101,212 @@ class AndroidAudioSourceAndLanProbeHardeningTest {
     fun `validateAndroidAudioSource allows legitimate http and https audio URLs`() {
         val cacheDir = tempFolder.newFolder("cache_remote_allow")
         val roots = listOf(cacheDir)
+        val publicAddr = InetAddress.getByAddress(byteArrayOf(93, 184.toByte(), 216.toByte(), 34))
+        val dnsCalls = AtomicInteger(0)
+        val offlineResolver: (String) -> Array<InetAddress> = { _ ->
+            dnsCalls.incrementAndGet()
+            arrayOf(publicAddr)
+        }
 
-        val allowedUrls = listOf(
+        val allowedDomainUrls = listOf(
             "https://cdn.example.com/audio/track.mp3",
             "http://media.example.org:8080/sound.wav?v=1",
-            "http://192.168.1.50:8080/audio.mp3",
-            "https://[2001:4860:4860::8888]/audio.mp3",
-            "http://[::ffff:93.184.216.34]/audio.mp3",
         )
-        for (url in allowedUrls) {
-            val validated = GrassBagBridgePlugin.validateAndroidAudioSource(url, roots)
+        for (url in allowedDomainUrls) {
+            val validated = GrassBagBridgePlugin.validateAndroidAudioSource(url, roots, hostResolver = offlineResolver)
             assertNotNull("Expected allow for: $url", validated)
             assertTrue(validated!!.isRemote)
             assertEquals(url, validated.dataSource)
         }
+        assertEquals(allowedDomainUrls.size, dnsCalls.get())
+
+        val literalDnsCalls = AtomicInteger(0)
+        val literalGuardResolver: (String) -> Array<InetAddress> = { host ->
+            literalDnsCalls.incrementAndGet()
+            throw AssertionError("IP literal should not invoke hostResolver: $host")
+        }
+        val allowedIpLiteralUrls = listOf(
+            "http://192.168.1.50:8080/audio.mp3",
+            "https://[2001:4860:4860::8888]/audio.mp3",
+            "http://[::ffff:93.184.216.34]/audio.mp3",
+        )
+        for (url in allowedIpLiteralUrls) {
+            val validated = GrassBagBridgePlugin.validateAndroidAudioSource(url, roots, hostResolver = literalGuardResolver)
+            assertNotNull("Expected allow for: $url", validated)
+            assertTrue(validated!!.isRemote)
+            assertEquals(url, validated.dataSource)
+        }
+        assertEquals(0, literalDnsCalls.get())
+    }
+
+    @Test
+    fun `validateAndroidAudioSource blocks userInfo cloud metadata local hostnames and IPv6 transition prefixes`() {
+        val cacheDir = tempFolder.newFolder("cache_ssrf_policy")
+        val roots = listOf(cacheDir)
+        val dnsCalls = AtomicInteger(0)
+        val shouldNotResolve: (String) -> Array<InetAddress> = { host ->
+            dnsCalls.incrementAndGet()
+            throw AssertionError("Blocked URL should be rejected before DNS resolution: $host")
+        }
+
+        val blockedUrls = listOf(
+            // Authority userInfo credentials
+            "https://user:pass@cdn.example.com/a.mp3",
+            "http://user@cdn.example.com/a.mp3",
+            "https://@cdn.example.com/a.mp3",
+            "http://127.0.0.1@cdn.example.com/a.mp3",
+            "http://cdn.example.com@127.0.0.1/a.mp3",
+            // Cloud metadata & local hostnames
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "https://METADATA.GOOGLE.INTERNAL./a.mp3",
+            "http://sub.metadata.google.internal/a.mp3",
+            "http://metadata.goog/a.mp3",
+            "http://sub.metadata.goog/a.mp3",
+            "http://metadata.azure.internal/a.mp3",
+            "http://instance-data/latest/meta-data",
+            "http://instance-data.ec2.internal/latest/meta-data",
+            "http://metadata.tencentyun.com/latest/meta-data",
+            "http://myhost.local/a.mp3",
+            "http://printer.lan.local./a.mp3",
+            "http://ip6-localhost/a.mp3",
+            "http://IP6-LOOPBACK:8080/a.mp3",
+            // Alibaba Cloud IMDS (100.100.100.200) & legacy / IPv6-embedded forms
+            "http://100.100.100.200/latest/meta-data",
+            "http://0x646464c8/a.mp3",
+            "http://[::ffff:100.100.100.200]/a.mp3",
+            "http://[::ffff:0:100.100.100.200]/a.mp3",
+            "http://[::100.100.100.200]/a.mp3",
+            // AWS IPv6 IMDS & ULA fc00::/7
+            "http://[fd00:ec2::254]/latest/meta-data",
+            "http://[fc00::1]/a.mp3",
+            "http://[fd12:3456:789a::1]/a.mp3",
+            // Deprecated site-local fec0::/10
+            "http://[fec0::1]/a.mp3",
+            "http://[feff::1]/a.mp3",
+            // NAT64 well-known 64:ff9b::/96 & local-use 64:ff9b:1::/48
+            "http://[64:ff9b::169.254.169.254]/a.mp3",
+            "http://[64:ff9b::127.0.0.1]/a.mp3",
+            "http://[64:ff9b::93.184.216.34]/a.mp3",
+            "http://[64:ff9b:1::169.254.169.254]/a.mp3",
+            "http://[64:ff9b:1:2::1]/a.mp3",
+            // 6to4 2002::/16
+            "http://[2002:7f00:0001::1]/a.mp3",
+            "http://[2002:a9fe:a9fe::1]/a.mp3",
+            "http://[2002:5db8:d822::1]/a.mp3",
+            // Teredo 2001:0000::/32
+            "http://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/a.mp3",
+            "http://[2001::1]/a.mp3",
+        )
+        for (url in blockedUrls) {
+            assertNull(
+                "Expected SSRF policy block for: $url",
+                GrassBagBridgePlugin.validateAndroidAudioSource(url, roots, hostResolver = shouldNotResolve),
+            )
+        }
+        assertEquals(0, dnsCalls.get())
+    }
+
+    @Test
+    fun `validateAndroidAudioSource enforces fail-closed DNS resolution via injectable hostResolver`() {
+        val cacheDir = tempFolder.newFolder("cache_dns_policy")
+        val roots = listOf(cacheDir)
+
+        fun ipv4(a: Int, b: Int, c: Int, d: Int): InetAddress =
+            InetAddress.getByAddress(byteArrayOf(a.toByte(), b.toByte(), c.toByte(), d.toByte()))
+
+        fun ipv6(vararg bytes: Int): InetAddress {
+            assertEquals(16, bytes.size)
+            return InetAddress.getByAddress(ByteArray(16) { bytes[it].toByte() })
+        }
+
+        val publicV4 = ipv4(93, 184, 216, 34)
+        val lanV4 = ipv4(192, 168, 1, 50)
+        val publicV6 = ipv6(0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0x88)
+
+        // Normalizes host before DNS lookup and allows public / LAN / public IPv6 resolutions
+        var lastQueriedHost: String? = null
+        val okRes = GrassBagBridgePlugin.validateAndroidAudioSource(
+            "https://CDN.Example.COM./track.mp3",
+            roots,
+            hostResolver = { host ->
+                lastQueriedHost = host
+                arrayOf(publicV4, lanV4, publicV6)
+            },
+        )
+        assertNotNull(okRes)
+        assertEquals("cdn.example.com", lastQueriedHost)
+
+        // Any blocked IP in DNS resolution (single or mixed with public IP) is rejected
+        val blockedResolvedIps = listOf(
+            "loopback-v4" to ipv4(127, 0, 0, 1),
+            "unspecified-v4" to ipv4(0, 0, 0, 0),
+            "imds-v4" to ipv4(169, 254, 169, 254),
+            "alibaba-imds-v4" to ipv4(100, 100, 100, 200),
+            "loopback-v6" to ipv6(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1),
+            "unspecified-v6" to ipv6(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+            "link-local-v6" to ipv6(0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1),
+            "site-local-v6" to ipv6(0xFE, 0xC0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1),
+            "ula-v6" to ipv6(0xFC, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1),
+            "aws-imds-v6" to ipv6(0xFD, 0x00, 0x0E, 0xC2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54),
+            "nat64-well-known" to ipv6(0x00, 0x64, 0xFF, 0x9B, 0, 0, 0, 0, 0, 0, 0, 0, 169, 254, 169, 254),
+            "nat64-local-use" to ipv6(0x00, 0x64, 0xFF, 0x9B, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 93, 184, 216, 34),
+            "6to4" to ipv6(0x20, 0x02, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1),
+            "teredo" to ipv6(0x20, 0x01, 0x00, 0x00, 0x41, 0x36, 0xE3, 0x78, 0x80, 0x00, 0x63, 0xBF, 0x3F, 0xFF, 0xFD, 0xD2),
+            "ipv4-mapped-loopback" to ipv6(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 127, 0, 0, 1),
+            "ipv4-mapped-alibaba" to ipv6(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 100, 100, 100, 200),
+        )
+        for ((label, badIp) in blockedResolvedIps) {
+            assertNull(
+                "Expected DNS block for single $label",
+                GrassBagBridgePlugin.validateAndroidAudioSource(
+                    "https://rebind.example.com/a.mp3",
+                    roots,
+                    hostResolver = { arrayOf(badIp) },
+                ),
+            )
+            assertNull(
+                "Expected DNS block for mixed public + $label",
+                GrassBagBridgePlugin.validateAndroidAudioSource(
+                    "https://dualstack.example.com/a.mp3",
+                    roots,
+                    hostResolver = { arrayOf(publicV4, badIp) },
+                ),
+            )
+        }
+
+        // Empty DNS result -> fail-closed
+        assertNull(
+            GrassBagBridgePlugin.validateAndroidAudioSource(
+                "https://empty.example.com/a.mp3",
+                roots,
+                hostResolver = { emptyArray() },
+            ),
+        )
+
+        // DNS resolver throws UnknownHostException or RuntimeException -> fail-closed
+        assertNull(
+            GrassBagBridgePlugin.validateAndroidAudioSource(
+                "https://nxdomain.example.com/a.mp3",
+                roots,
+                hostResolver = { throw UnknownHostException("NXDOMAIN") },
+            ),
+        )
+        assertNull(
+            GrassBagBridgePlugin.validateAndroidAudioSource(
+                "https://error.example.com/a.mp3",
+                roots,
+                hostResolver = { throw SecurityException("DNS denied") },
+            ),
+        )
+
+        // Null hostResolver for a non-literal domain -> fail-closed
+        assertNull(
+            GrassBagBridgePlugin.validateAndroidAudioSource(
+                "https://null-resolver.example.com/a.mp3",
+                roots,
+                hostResolver = null,
+            ),
+        )
     }
 
     @Test

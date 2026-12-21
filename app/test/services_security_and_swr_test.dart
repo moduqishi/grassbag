@@ -9,7 +9,11 @@ import 'package:grassbag/data/grassbag_storage.dart';
 import 'package:grassbag/services/app_update_service.dart';
 import 'package:grassbag/services/app_update_transport.dart';
 import 'package:grassbag/services/app_update_transport_io.dart'
-    show isAppUpdateGitHubHost, resolveSafeAppUpdateRedirectUri;
+    show
+        assertSafeAppUpdateResolvedHost,
+        debugAppUpdateHostLookupOverride,
+        isAppUpdateGitHubHost,
+        resolveSafeAppUpdateRedirectUri;
 import 'package:grassbag/services/models_dev_service.dart';
 import 'package:grassbag/services/native_bridge.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -341,6 +345,24 @@ void main() {
 
   group('P0 Update supply-chain: HTTPS downgrade guard, redirect limit & cross-origin checksum anchor',
       () {
+    setUp(() {
+      debugAppUpdateHostLookupOverride = (String host) async {
+        switch (host) {
+          case 'api.github.com':
+            return <InternetAddress>[InternetAddress('140.82.112.6')];
+          case 'evil.test':
+          case 'mirror.example.org':
+            return <InternetAddress>[InternetAddress('93.184.216.34')];
+          default:
+            throw StateError('Unexpected unmocked DNS lookup in unit test: $host');
+        }
+      };
+    });
+
+    tearDown(() {
+      debugAppUpdateHostLookupOverride = null;
+    });
+
     test('resolveSafeAppUpdateRedirectUri blocks https->http downgrade and non-http schemes', () {
       final base = Uri.parse('https://api.github.com/repos/moduqishi/grassbag/releases/latest');
 
@@ -521,6 +543,81 @@ void main() {
       expect(requested, [
         Uri.parse('https://api.github.com/repos/moduqishi/grassbag/releases/latest'),
       ]);
+    });
+
+    test('assertSafeAppUpdateResolvedHost and fetchAppUpdateJson deterministically block restricted DNS answers (127.0.0.2, private, metadata) before HTTP contact',
+        () async {
+      final apiUri = Uri.parse('https://api.github.com/repos/moduqishi/grassbag/releases/latest');
+      final restrictedIps = <String>[
+        '127.0.0.2',
+        '10.0.0.1',
+        '192.168.1.1',
+        '169.254.169.254',
+        '100.100.100.200',
+      ];
+
+      for (final ip in restrictedIps) {
+        final requested = <Uri>[];
+        debugAppUpdateHostLookupOverride = (_) async => <InternetAddress>[InternetAddress(ip)];
+
+        await expectLater(
+          assertSafeAppUpdateResolvedHost(apiUri, allowLoopback: false),
+          throwsA(
+            isA<HttpException>()
+                .having((e) => e.message, 'message', contains('受限地址'))
+                .having((e) => e.message, 'message', contains(ip)),
+          ),
+          reason: 'assertSafeAppUpdateResolvedHost must reject $ip',
+        );
+
+        await HttpOverrides.runWithHttpOverrides(() async {
+          await expectLater(
+            fetchAppUpdateJson(apiUri),
+            throwsA(
+              isA<HttpException>()
+                  .having((e) => e.message, 'message', contains('受限地址'))
+                  .having((e) => e.message, 'message', contains(ip)),
+            ),
+            reason: 'fetchAppUpdateJson must reject $ip before HTTP request',
+          );
+        }, _DowngradeHttpOverrides(requested, 'http://downgraded.evil.test/release.json'));
+
+        expect(
+          requested,
+          isEmpty,
+          reason: 'Must abort before opening HTTP request when DNS returns restricted IP $ip',
+        );
+      }
+
+      // Injected override throwing SocketException must fail closed even under HttpOverrides.
+      debugAppUpdateHostLookupOverride = (_) async => throw const SocketException('NXDOMAIN');
+      await expectLater(
+        assertSafeAppUpdateResolvedHost(apiUri, allowLoopback: false),
+        throwsA(
+          isA<HttpException>().having((e) => e.message, 'message', contains('域名解析失败')),
+        ),
+      );
+
+      // Explicit hostLookup parameter takes precedence over debugAppUpdateHostLookupOverride.
+      final explicitResolved = await assertSafeAppUpdateResolvedHost(
+        apiUri,
+        allowLoopback: false,
+        hostLookup: (_) async => <InternetAddress>[InternetAddress('140.82.112.6')],
+      );
+      expect(explicitResolved.map((a) => a.address).toList(), ['140.82.112.6']);
+
+      // When DNS resolves to a valid public IP, subsequent HTTPS downgrade guard runs as expected.
+      final allowedRequested = <Uri>[];
+      debugAppUpdateHostLookupOverride = (_) async => <InternetAddress>[InternetAddress('140.82.112.6')];
+      await HttpOverrides.runWithHttpOverrides(() async {
+        await expectLater(
+          fetchAppUpdateJson(apiUri),
+          throwsA(
+            isA<HttpException>().having((e) => e.message, 'message', contains('HTTPS 降级重定向')),
+          ),
+        );
+      }, _DowngradeHttpOverrides(allowedRequested, 'http://downgraded.evil.test/release.json'));
+      expect(allowedRequested, [apiUri]);
     });
 
     test('fetchAppUpdateJson supports relative redirects up to 8 hops and rejects 9+ hops', () async {

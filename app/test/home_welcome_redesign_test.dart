@@ -1,0 +1,537 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:ui' as ui;
+
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:grassbag/data/grassbag_storage.dart';
+import 'package:grassbag/services/native_bridge.dart';
+import 'package:grassbag/state/app_state.dart';
+import 'package:grassbag/theme/grassbag_glass.dart';
+import 'package:grassbag/theme/grassbag_mascot.dart';
+import 'package:grassbag/theme/grassbag_theme.dart';
+import 'package:grassbag/ui/chat/chat_empty_state.dart';
+import 'package:grassbag/ui/shell/grassbag_shell.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+bool _realFontsLoaded = false;
+
+Future<void> _loadRealChineseFonts() async {
+  if (_realFontsLoaded) return;
+  _realFontsLoaded = true;
+
+  Future<void> tryLoad(String family, List<String> paths) async {
+    final loader = FontLoader(family);
+    var added = false;
+    for (final p in paths) {
+      final f = File(p);
+      if (f.existsSync()) {
+        try {
+          final bytes = await f.readAsBytes();
+          loader.addFont(Future<ByteData>.value(ByteData.sublistView(bytes)));
+          added = true;
+        } catch (_) {}
+      }
+    }
+    if (added) {
+      try {
+        await loader.load();
+      } catch (_) {}
+    }
+  }
+
+  final cjk = <String>[
+    '/System/Library/Fonts/Hiragino Sans GB.ttc',
+    '/System/Library/Fonts/STHeiti Medium.ttc',
+    '/System/Library/Fonts/STHeiti Light.ttc',
+  ];
+  await tryLoad('SFPro', ['/System/Library/Fonts/SFNS.ttf']);
+  await tryLoad('Hiragino Sans GB', cjk);
+  await tryLoad('HiraginoSansGB', cjk);
+  await tryLoad('PingFang SC', cjk);
+  await tryLoad('FlutterTest', cjk);
+  await tryLoad('Roboto', cjk);
+  await tryLoad('SF Mono', ['/System/Library/Fonts/SFNSMono.ttf', ...cjk]);
+
+  final pkgConfig = File('.dart_tool/package_config.json');
+  if (pkgConfig.existsSync()) {
+    try {
+      final raw = jsonDecode(await pkgConfig.readAsString());
+      if (raw is Map && raw['packages'] is List) {
+        for (final entry in raw['packages'] as List) {
+          if (entry is Map && entry['name'] == 'cupertino_icons') {
+            final rootUri = entry['rootUri']?.toString();
+            if (rootUri != null && rootUri.isNotEmpty) {
+              final uri = Uri.parse(rootUri);
+              final pkgDir = uri.scheme == 'file'
+                  ? Directory.fromUri(uri)
+                  : Directory(pkgConfig.parent.uri.resolve(rootUri).toFilePath());
+              final ttf = '${pkgDir.path}/assets/CupertinoIcons.ttf';
+              if (File(ttf).existsSync()) {
+                await tryLoad('packages/cupertino_icons/CupertinoIcons', [ttf]);
+                await tryLoad('CupertinoIcons', [ttf]);
+              }
+            }
+            break;
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  final materialCandidates = <String>[
+    if (Platform.environment['FLUTTER_ROOT'] != null)
+      '${Platform.environment['FLUTTER_ROOT']}/bin/cache/artifacts/material_fonts/MaterialIcons-Regular.otf',
+    '/Users/cake/flutter/bin/cache/artifacts/material_fonts/MaterialIcons-Regular.otf',
+  ];
+  for (final p in materialCandidates) {
+    if (File(p).existsSync()) {
+      await tryLoad('MaterialIcons', [p]);
+      break;
+    }
+  }
+}
+
+GrassBagAppState _seedHomeState(
+  GrassBagAppState base, {
+  GrassBagGlassTier tier = GrassBagGlassTier.liquid,
+  GrassBagAccent accent = GrassBagAccent.teal,
+  bool isTemporaryChat = false,
+}) {
+  return base.copyWith(
+    onboardingCompleted: true,
+    glassTier: tier,
+    accent: accent,
+    isTemporaryChat: isTemporaryChat,
+    connectionPhase: ConnectionPhase.connected,
+    hydratingDomains: false,
+    initialDomainsHydrated: true,
+    activeWorkspace: 'grassbag',
+    workspaces: const [
+      WorkspaceItem(id: 'grassbag', name: 'grassbag', path: '/workspace/grassbag'),
+    ],
+    turns: const [],
+    clearActiveSession: true,
+    hosts: [
+      base.localHost.copyWith(online: true, bridged: true),
+    ],
+    nativeRuntimeStatus: const NativeRuntimeStatus(
+      initialized: true,
+      engineRunning: true,
+      engineState: 'running',
+    ),
+    activeModelProvider: 'deepseek-official',
+    activeModelId: 'deepseek-chat',
+    modelName: 'DeepSeek Chat',
+    modelShort: 'DeepSeek Chat',
+    routableProviders: const ['deepseek-official'],
+    modelGroups: const [
+      ModelCatalogGroup(
+        id: 'deepseek-official',
+        name: 'DeepSeek',
+        routable: true,
+        models: [
+          ModelCatalogEntry(
+            id: 'deepseek-chat',
+            name: 'DeepSeek Chat',
+            providerId: 'deepseek-official',
+            providerName: 'DeepSeek',
+          ),
+        ],
+      ),
+    ],
+  );
+}
+
+Future<void> _saveRepaintPng(
+  WidgetTester tester,
+  GlobalKey key,
+  String outPath, {
+  double pixelRatio = 2.0,
+}) async {
+  await tester.runAsync(() async {
+    final boundary =
+        key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+    final img = await boundary.toImage(pixelRatio: pixelRatio);
+    final bytes = await img.toByteData(format: ui.ImageByteFormat.png);
+    img.dispose();
+    final f = File(outPath);
+    f.parent.createSync(recursive: true);
+    await f.writeAsBytes(bytes!.buffer.asUint8List());
+  });
+}
+
+Widget _wrapEmptyState({
+  required ProviderContainer container,
+  required Widget child,
+  Brightness brightness = Brightness.light,
+  GrassBagAccent accent = GrassBagAccent.teal,
+  GrassBagGlassTier tier = GrassBagGlassTier.liquid,
+  bool highContrast = false,
+  bool disableAnimations = false,
+}) {
+  final tokens = GrassBagTokens.resolve(
+    accent,
+    brightness,
+    highContrast: highContrast,
+  );
+  return UncontrolledProviderScope(
+    container: container,
+    child: MaterialApp(
+      debugShowCheckedModeBanner: false,
+      theme: tokens.toMaterialTheme(),
+      home: Builder(
+        builder: (context) {
+          final mq = MediaQuery.of(context);
+          return GrassBagGlassTierScope(
+            tier: tier,
+            child: MediaQuery(
+              data: mq.copyWith(
+                highContrast: highContrast,
+                disableAnimations: disableAnimations,
+              ),
+              child: Scaffold(
+                body: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    const GrassBagCanvasBackground(),
+                    child,
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    ),
+  );
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  setUp(() {
+    SharedPreferences.setMockInitialValues({});
+    GrassBagStorage.instance.resetCacheForTest();
+    GrassBagController.disableAutoAppUpdateCheck = true;
+    const events = MethodChannel('dev.grassbag/native_events');
+    const native = MethodChannel('dev.grassbag/native');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(events, (_) async => null);
+    messenger.setMockMethodCallHandler(native, (_) async => null);
+  });
+
+  tearDown(() {
+    GrassBagController.disableAutoAppUpdateCheck = false;
+  });
+
+  group('Apple Minimal Home Welcome Redesign', () {
+    testWidgets(
+      'renders frameless mascot, restrained typography, quiet bottom context dock, and zero suggestion cards',
+      (tester) async {
+        tester.view.physicalSize = const Size(393, 852);
+        tester.view.devicePixelRatio = 1.0;
+        tester.view.viewPadding = const FakeViewPadding(top: 59, bottom: 34);
+        tester.view.padding = const FakeViewPadding(top: 59, bottom: 34);
+        addTearDown(tester.view.reset);
+
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        final ctrl = container.read(appProvider.notifier);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              debugShowCheckedModeBanner: false,
+              theme: GrassBagTokens.resolve(
+                GrassBagAccent.teal,
+                Brightness.light,
+              ).toMaterialTheme(),
+              home: const GrassBagShell(),
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 120));
+        ctrl.state = _seedHomeState(container.read(appProvider));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 600));
+        expect(tester.takeException(), isNull);
+
+        // 1. Zero suggestion cards, suggestion chips, or rotating tip bar
+        for (final removedCopy in const [
+          '看看工作区',
+          '跑一遍测试',
+          '梳理 Git 改动',
+          '整理项目文档',
+          '整理手机文件',
+          '操控手机',
+          '临时草拟文案',
+          '快速验证代码',
+        ]) {
+          expect(find.text(removedCopy), findsNothing);
+        }
+        expect(find.byTooltip('轻点切换使用提示'), findsNothing);
+
+        // 2. Frameless mascot (no Fresnel box wrapping GrassBagMascot!)
+        final mascotFinder = find.descendant(
+          of: find.byType(ChatEmptyState),
+          matching: find.byType(GrassBagMascot),
+        );
+        expect(mascotFinder, findsOneWidget);
+        expect(
+          find.ancestor(
+            of: mascotFinder,
+            matching: find.byType(GrassBagFresnelGlassSurface),
+          ),
+          findsNothing,
+        );
+
+        // 3. Restrained Apple typography (light/regular headline weight)
+        final headlineFinder = find.text('今天想做点什么？');
+        expect(headlineFinder, findsOneWidget);
+        final headlineWidget = tester.widget<Text>(headlineFinder);
+        expect(headlineWidget.style?.fontWeight, FontWeight.w400);
+
+        // 4. Hero visual anchor sits in the upper-middle gallery (~32%–48% of screen)
+        //    with generous open gallery whitespace above the quiet context dock
+        final mascotRect = tester.getRect(mascotFinder);
+        final headlineRect = tester.getRect(headlineFinder);
+        final dockRect = tester.getRect(
+          find.byKey(const ValueKey('empty-quiet-context-dock')),
+        );
+        final composerRect = tester.getRect(
+          find.byKey(const ValueKey('composer-pill')),
+        );
+        expect(mascotRect.center.dy, inInclusiveRange(220.0, 380.0));
+        expect(dockRect.top - headlineRect.bottom, greaterThan(140.0));
+        expect(dockRect.bottom, lessThan(composerRect.top));
+        expect(composerRect.top - dockRect.bottom, lessThan(36.0));
+
+        // 5. All 4 quiet context triggers align cleanly on ONE horizontal row
+        final wsRect =
+            tester.getRect(find.byKey(const ValueKey('empty-workspace-anchor')));
+        final presetRect =
+            tester.getRect(find.byKey(const ValueKey('empty-chat-preset')));
+        final permRect =
+            tester.getRect(find.byKey(const ValueKey('empty-chat-permission')));
+        final tempRect =
+            tester.getRect(find.byKey(const ValueKey('empty-temp-chat-toggle')));
+        expect((wsRect.center.dy - presetRect.center.dy).abs(), lessThan(2.0));
+        expect((presetRect.center.dy - permRect.center.dy).abs(), lessThan(2.0));
+        expect((permRect.center.dy - tempRect.center.dy).abs(), lessThan(2.0));
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 200));
+      },
+    );
+
+    testWidgets(
+      'workspace, preset, permission sheets and temporary chat toggle all work cleanly',
+      (tester) async {
+        tester.view.physicalSize = const Size(393, 852);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        final ctrl = container.read(appProvider.notifier);
+        ctrl.state = _seedHomeState(container.read(appProvider));
+
+        var suggestionCalls = 0;
+        await tester.pumpWidget(
+          _wrapEmptyState(
+            container: container,
+            child: ChatEmptyState(
+              availableHeight: 580,
+              onSuggestionTap: (_) => suggestionCalls++,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Tap workspace micro-capsule -> opens workspace sheet
+        await tester.tap(find.byKey(const ValueKey('empty-workspace-anchor')));
+        await tester.pumpAndSettle();
+        expect(find.text('选择工作区'), findsWidgets);
+        Navigator.of(tester.element(find.byType(ChatEmptyState))).pop();
+        await tester.pumpAndSettle();
+
+        // Tap preset trigger -> opens preset sheet
+        await tester.tap(find.byKey(const ValueKey('empty-chat-preset')));
+        await tester.pumpAndSettle();
+        expect(find.text('标准模式'), findsWidgets);
+        Navigator.of(tester.element(find.byType(ChatEmptyState))).pop();
+        await tester.pumpAndSettle();
+
+        // Tap permission trigger -> opens permission sheet
+        await tester.tap(find.byKey(const ValueKey('empty-chat-permission')));
+        await tester.pumpAndSettle();
+        expect(find.text('只读模式'), findsWidgets);
+        Navigator.of(tester.element(find.byType(ChatEmptyState))).pop();
+        await tester.pumpAndSettle();
+
+        // Tap temporary chat toggle -> activates incognito state + tinted pill
+        await tester.tap(find.byKey(const ValueKey('empty-temp-chat-toggle')));
+        await tester.pumpAndSettle();
+        expect(container.read(appProvider).isTemporaryChat, isTrue);
+        expect(find.text('临时聊天'), findsWidgets);
+        expect(find.text('退出临时聊天'), findsOneWidget);
+        expect(find.textContaining('原件不删，工作区外的修改不撤回'), findsOneWidget);
+
+        // Tap workspace anchor ('退出临时聊天') -> exits temporary chat
+        await tester.tap(find.byKey(const ValueKey('empty-workspace-anchor')));
+        await tester.pumpAndSettle();
+        expect(container.read(appProvider).isTemporaryChat, isFalse);
+        expect(find.text('今天想做点什么？'), findsOneWidget);
+        expect(suggestionCalls, 0);
+        expect(tester.takeException(), isNull);
+        // Drain exit-temporary-chat toast dismiss timer cleanly
+        await tester.pump(const Duration(seconds: 6));
+      },
+    );
+
+    testWidgets(
+      'adapts cleanly across 3 glass tiers, highContrast, reduceMotion, 6 accents, 375x667, keyboard-open, and iPad wide screen with zero overflow',
+      (tester) async {
+        final viewports = <Size>[
+          const Size(375, 667),
+          const Size(393, 852),
+          const Size(1024, 768),
+        ];
+
+        for (final size in viewports) {
+          tester.view.physicalSize = size;
+          tester.view.devicePixelRatio = 1.0;
+
+          for (final brightness in Brightness.values) {
+            for (final tier in GrassBagGlassTier.values) {
+              final container = ProviderContainer();
+              container.read(appProvider.notifier).state = _seedHomeState(
+                container.read(appProvider),
+                tier: tier,
+              );
+              await tester.pumpWidget(
+                _wrapEmptyState(
+                  container: container,
+                  brightness: brightness,
+                  tier: tier,
+                  disableAnimations: tier == GrassBagGlassTier.solid,
+                  child: ChatEmptyState(
+                    availableHeight: size.height - 220,
+                    onSuggestionTap: (_) {},
+                  ),
+                ),
+              );
+              await tester.pumpAndSettle();
+              expect(tester.takeException(), isNull);
+              expect(find.byKey(const ValueKey('empty-quiet-context-dock')), findsOneWidget);
+              await tester.pumpWidget(const SizedBox.shrink());
+              container.dispose();
+            }
+          }
+        }
+
+        // High contrast + all 6 accents + keyboard-compressed height on compact 375x667
+        tester.view.physicalSize = const Size(375, 667);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        for (final accent in GrassBagAccent.values) {
+          final container = ProviderContainer();
+          container.read(appProvider.notifier).state = _seedHomeState(
+            container.read(appProvider),
+            accent: accent,
+          );
+          await tester.pumpWidget(
+            _wrapEmptyState(
+              container: container,
+              accent: accent,
+              highContrast: accent == GrassBagAccent.graphite,
+              disableAnimations: true,
+              child: ChatEmptyState(
+                keyboardOpen: true,
+                keyboardProgress: 1.0,
+                availableHeight: 260,
+                onSuggestionTap: (_) {},
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull);
+          expect(find.text('今天想做点什么？'), findsOneWidget);
+          expect(find.byKey(const ValueKey('empty-workspace-anchor')), findsOneWidget);
+          await tester.pumpWidget(const SizedBox.shrink());
+          container.dispose();
+        }
+      },
+    );
+  });
+
+  testWidgets('capture 2x home shell screenshots when GB_HOME_SHOT_PHASE is set',
+      (tester) async {
+    final phase = Platform.environment['GB_HOME_SHOT_PHASE'] ?? '';
+    if (phase.isEmpty) return;
+    final outDir =
+        Platform.environment['GB_HOME_SHOT_DIR'] ?? '/tmp/home_redesign_2x';
+
+    await tester.runAsync(_loadRealChineseFonts);
+
+    // Real iPhone 16 Pro / 15 Pro logical viewport (393x852) at 2x DPR
+    tester.view.physicalSize = const Size(393 * 2, 852 * 2);
+    tester.view.devicePixelRatio = 2.0;
+    tester.view.viewPadding = const FakeViewPadding(top: 59 * 2, bottom: 34 * 2);
+    tester.view.padding = const FakeViewPadding(top: 59 * 2, bottom: 34 * 2);
+    addTearDown(tester.view.reset);
+
+    for (final brightness in [Brightness.light, Brightness.dark]) {
+      final mode = brightness == Brightness.dark ? 'dark' : 'light';
+      final container = ProviderContainer();
+      final ctrl = container.read(appProvider.notifier);
+      ctrl.state = _seedHomeState(container.read(appProvider));
+
+      final tokens = GrassBagTokens.resolve(GrassBagAccent.teal, brightness);
+      final baseTheme = tokens.toMaterialTheme();
+      final theme = baseTheme.copyWith(
+        textTheme: baseTheme.textTheme.apply(fontFamily: 'Hiragino Sans GB'),
+        primaryTextTheme:
+            baseTheme.primaryTextTheme.apply(fontFamily: 'Hiragino Sans GB'),
+      );
+
+      final key = GlobalKey();
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            debugShowCheckedModeBanner: false,
+            theme: theme,
+            home: RepaintBoundary(
+              key: key,
+              child: const GrassBagShell(),
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 120));
+      ctrl.state = _seedHomeState(container.read(appProvider));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 620));
+      expect(tester.takeException(), isNull);
+
+      await _saveRepaintPng(
+        tester,
+        key,
+        '$outDir/${phase}_${mode}_2x.png',
+        pixelRatio: 2.0,
+      );
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      container.dispose();
+      await tester.pump(const Duration(milliseconds: 200));
+    }
+  });
+}

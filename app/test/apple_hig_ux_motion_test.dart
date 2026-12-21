@@ -616,7 +616,7 @@ void main() {
     });
 
     testWidgets(
-      'Home ChatEmptyState keeps 2x2 starter grid & compact workspace capsule on 360dp phones',
+      'Home ChatEmptyState keeps compact workspace micro-capsule & zero suggestion cards on 360dp phones',
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(360, 800));
         addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -665,21 +665,17 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // Workspace capsule must tightly hug its content instead of stretching across the 360dp phone!
-        final wsPill = find.ancestor(
-          of: find.textContaining('在「demo」中'),
-          matching: find.byType(GrassBagGlassPillButton),
-        );
-        expect(wsPill, findsOneWidget);
-        final wsRect = tester.getRect(wsPill);
-        expect(wsRect.width, lessThan(220.0));
-        expect(wsRect.height, closeTo(34.0, 2.0));
+        // Workspace micro-capsule must tightly hug its content instead of stretching across the 360dp phone!
+        final wsAnchor = find.byKey(const ValueKey('empty-workspace-anchor'));
+        expect(wsAnchor, findsOneWidget);
+        expect(find.descendant(of: wsAnchor, matching: find.text('demo')), findsOneWidget);
+        final wsRect = tester.getRect(wsAnchor);
+        expect(wsRect.width, lessThan(180.0));
+        expect(wsRect.height, lessThanOrEqualTo(44.0));
 
-        // 2x2 starter cards must stay 2 columns side-by-side on 360dp phones (inner width 320dp >= 300dp)!
-        final card0 = tester.getRect(find.text('看看工作区'));
-        final card1 = tester.getRect(find.text('跑一遍测试'));
-        expect((card0.center.dy - card1.center.dy).abs(), lessThan(4.0));
-        expect(card1.left, greaterThan(card0.right));
+        // Suggestion cards & rotating tip are completely removed
+        expect(find.text('看看工作区'), findsNothing);
+        expect(find.text('跑一遍测试'), findsNothing);
         expect(tester.takeException(), isNull);
       },
     );

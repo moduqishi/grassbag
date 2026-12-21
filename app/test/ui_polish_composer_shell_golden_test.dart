@@ -363,14 +363,15 @@ void main() {
       expect(find.byKey(const ValueKey('composer-plus-btn')), findsOneWidget);
       expect(find.text('Mac Studio'), findsWidgets);
       expect(find.text('liquid-glass-spec.md'), findsOneWidget);
-      expect(find.text('梳理 Git 改动'), findsOneWidget);
-      expect(find.text('整理项目文档'), findsOneWidget);
+      expect(find.text('梳理 Git 改动'), findsNothing);
+      expect(find.text('整理项目文档'), findsNothing);
       if (!isBeforeCapture) {
         expect(find.text('增强'), findsOneWidget);
-        // Verify bottom suggestion cards never collide with or hide under the floating composer!
+        // Verify quiet context dock sits cleanly above the floating composer with zero overlap!
         final composerTop = tester.getTopLeft(find.byKey(const ValueKey('composer-pill'))).dy;
-        final bottomCardBottom = tester.getBottomLeft(find.text('总结未提交变更风险')).dy;
-        expect(bottomCardBottom, lessThan(composerTop));
+        final quietDockBottom =
+            tester.getBottomLeft(find.byKey(const ValueKey('empty-quiet-context-dock'))).dy;
+        expect(quietDockBottom, lessThan(composerTop));
       }
 
       await _maybeSaveScreenshot(tester, boundaryKey, 'u5-chat-shell-light.png');
@@ -410,8 +411,9 @@ void main() {
       if (!isBeforeCapture) {
         expect(find.text('增强'), findsOneWidget);
         final composerTop = tester.getTopLeft(find.byKey(const ValueKey('composer-pill'))).dy;
-        final bottomCardBottom = tester.getBottomLeft(find.text('总结未提交变更风险')).dy;
-        expect(bottomCardBottom, lessThan(composerTop));
+        final quietDockBottom =
+            tester.getBottomLeft(find.byKey(const ValueKey('empty-quiet-context-dock'))).dy;
+        expect(quietDockBottom, lessThan(composerTop));
       }
 
       await _maybeSaveScreenshot(tester, boundaryKey, 'u5-chat-shell-dark.png');

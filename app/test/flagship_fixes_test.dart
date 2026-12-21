@@ -221,7 +221,7 @@ void main() {
   });
 
   group('Empty-state keyboard morph, right-edge alignment & Liquid Glass controls', () {
-    testWidgets('ChatEmptyState smoothly hides 4 starter cards when keyboard rises while keeping greeting', (tester) async {
+    testWidgets('ChatEmptyState renders zero starter cards and glides cleanly when keyboard rises', (tester) async {
       await tester.binding.setSurfaceSize(const Size(412, 915));
       addTearDown(() => tester.binding.setSurfaceSize(null));
 
@@ -245,21 +245,22 @@ void main() {
 
       await tester.pumpWidget(buildStage(0.0));
       await tester.pump(const Duration(milliseconds: 200));
-      expect(find.text('看看工作区'), findsOneWidget);
+      expect(find.text('今天想做点什么？'), findsOneWidget);
+      expect(find.text('看看工作区'), findsNothing);
+      final restingHeroDy = tester.getTopLeft(find.text('今天想做点什么？')).dy;
+      final restingDockDy =
+          tester.getTopLeft(find.byKey(const ValueKey('empty-quiet-context-dock'))).dy;
+      expect(restingDockDy, greaterThan(restingHeroDy));
 
       await tester.pumpWidget(buildStage(1.0));
       await tester.pump(const Duration(milliseconds: 200));
-      // Starter cards & rotating tip skip painting via Visibility(visible: false, maintainSize: true)
-      // + FadeTransition(0.0) when keyboard is open, while keeping greeting visible.
       expect(find.text('今天想做点什么？'), findsOneWidget);
-      final cardVisibilities = tester.widgetList<Visibility>(
-        find.ancestor(of: find.text('看看工作区'), matching: find.byType(Visibility)),
-      );
-      expect(cardVisibilities.any((v) => !v.visible), isTrue);
-      final controlledOpacities = tester.widgetList<GrassBagControlledOpacity>(
-        find.byType(GrassBagControlledOpacity),
-      );
-      expect(controlledOpacities.any((c) => c.opacity == 0.0), isTrue);
+      expect(find.byKey(const ValueKey('empty-quiet-context-dock')), findsOneWidget);
+      final openHeroDy = tester.getTopLeft(find.text('今天想做点什么？')).dy;
+      final openDockDy =
+          tester.getTopLeft(find.byKey(const ValueKey('empty-quiet-context-dock'))).dy;
+      expect(openHeroDy, lessThan(restingHeroDy));
+      expect(openDockDy, lessThan(restingDockDy));
       expect(tester.takeException(), isNull);
     });
 

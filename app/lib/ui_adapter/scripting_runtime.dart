@@ -11812,32 +11812,9 @@ class ScriptingEngine extends ChangeNotifier {
           if (target is _ScRegExp) {
             if (target.global && target.sticky) {
               target.lastIndex = 0;
-              final unicode = target.unicode || target.unicodeSets;
-              final matches = <RegExpMatch>[];
-              var pos = 0;
-              while (pos <= s.length) {
-                final m = target.regex.matchAsPrefix(s, pos) as RegExpMatch?;
-                if (m == null) break;
-                matches.add(m);
-                if (m.end == m.start) {
-                  pos = _advanceRegExpIndex(s, pos, unicode);
-                } else {
-                  pos = m.end;
-                }
-              }
+              final matches = _collectStickyMatches(target, s);
               target.lastIndex = 0;
-              if (matches.isEmpty) return s;
-              final sb = StringBuffer();
-              var nextSourcePos = 0;
-              for (final m in matches) {
-                if (m.start >= nextSourcePos) {
-                  sb.write(s.substring(nextSourcePos, m.start));
-                  sb.write(evalRep(m));
-                  nextSourcePos = m.end;
-                }
-              }
-              sb.write(s.substring(nextSourcePos));
-              return sb.toString();
+              return _applyRegExpMatchesReplacement(s, matches, evalRep);
             }
             if (target.sticky) {
               final startIndex = target.lastIndex < 0 ? 0 : target.lastIndex;
@@ -11899,6 +11876,11 @@ class ScriptingEngine extends ChangeNotifier {
 
           if (target is _ScRegExp) {
             target.lastIndex = 0;
+            if (target.sticky) {
+              final matches = _collectStickyMatches(target, s);
+              target.lastIndex = 0;
+              return _applyRegExpMatchesReplacement(s, matches, evalRep);
+            }
             return s.replaceAllMapped(target.regex, evalRep);
           }
           if (target is RegExp) return s.replaceAllMapped(target, evalRep);
@@ -11955,7 +11937,20 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'search':
         return ScriptingHostFunction.sync((a) {
-          final re = _coerceToDartRegExp(a.firstOrNull);
+          final arg = a.firstOrNull;
+          if (arg is _ScRegExp) {
+            final prevLastIndex = arg.lastIndex;
+            arg.lastIndex = 0;
+            try {
+              final m = arg.sticky
+                  ? arg.regex.matchAsPrefix(s, 0)
+                  : arg.regex.firstMatch(s);
+              return m?.start ?? -1;
+            } finally {
+              arg.lastIndex = prevLastIndex;
+            }
+          }
+          final re = _coerceToDartRegExp(arg);
           final m = re.firstMatch(s);
           return m?.start ?? -1;
         });
@@ -11964,8 +11959,19 @@ class ScriptingEngine extends ChangeNotifier {
           final arg = a.firstOrNull;
           if (arg is _ScRegExp && arg.global) {
             arg.lastIndex = 0;
+            if (arg.sticky) {
+              final matches = _collectStickyMatches(arg, s);
+              arg.lastIndex = 0;
+              if (matches.isEmpty) return null;
+              return <Object?>[for (final m in matches) m.group(0)];
+            }
             final all = arg.regex.allMatches(s).map((m) => m.group(0)).toList();
             return all.isEmpty ? null : all;
+          }
+          if (arg is _ScRegExp && arg.sticky) {
+            final m = arg.execMatch(s);
+            if (m == null) return null;
+            return _ScRegExpMatch.fromDartMatch(m, s);
           }
           final re = _coerceToDartRegExp(arg);
           final m = re.firstMatch(s);
@@ -11989,20 +11995,10 @@ class ScriptingEngine extends ChangeNotifier {
             }
             final startIndex = rawLastIndex < 0 ? 0 : rawLastIndex;
             if (arg.sticky) {
-              final matches = <Object?>[];
-              final unicode = arg.unicode || arg.unicodeSets;
-              var pos = startIndex;
-              while (pos <= s.length) {
-                final m = arg.regex.matchAsPrefix(s, pos) as RegExpMatch?;
-                if (m == null) break;
-                matches.add(_ScRegExpMatch.fromDartMatch(m, s));
-                if (m.end == m.start) {
-                  pos = _advanceRegExpIndex(s, pos, unicode);
-                } else {
-                  pos = m.end;
-                }
-              }
-              return matches;
+              final matches = _collectStickyMatches(arg, s, startIndex: startIndex);
+              return <Object?>[
+                for (final m in matches) _ScRegExpMatch.fromDartMatch(m, s),
+              ];
             }
             return [
               for (final m in arg.regex.allMatches(s, startIndex))
@@ -13280,6 +13276,46 @@ class ScriptingEngine extends ChangeNotifier {
       }
     }
     return result;
+  }
+
+  static List<RegExpMatch> _collectStickyMatches(
+    _ScRegExp re,
+    String s, {
+    int startIndex = 0,
+  }) {
+    final matches = <RegExpMatch>[];
+    final unicode = re.unicode || re.unicodeSets;
+    var pos = startIndex;
+    while (pos <= s.length) {
+      final m = re.regex.matchAsPrefix(s, pos) as RegExpMatch?;
+      if (m == null) break;
+      matches.add(m);
+      if (m.end == m.start) {
+        pos = _advanceRegExpIndex(s, pos, unicode);
+      } else {
+        pos = m.end;
+      }
+    }
+    return matches;
+  }
+
+  static String _applyRegExpMatchesReplacement(
+    String s,
+    List<RegExpMatch> matches,
+    String Function(Match) evalRep,
+  ) {
+    if (matches.isEmpty) return s;
+    final sb = StringBuffer();
+    var nextSourcePos = 0;
+    for (final m in matches) {
+      if (m.start >= nextSourcePos) {
+        sb.write(s.substring(nextSourcePos, m.start));
+        sb.write(evalRep(m));
+        nextSourcePos = m.end;
+      }
+    }
+    sb.write(s.substring(nextSourcePos));
+    return sb.toString();
   }
 
   static int _advanceRegExpIndex(String s, int index, bool unicode) {

@@ -2,6 +2,7 @@ import { lookup as dnsLookup } from 'node:dns/promises';
 import { request as httpsRequestDefault } from 'node:https';
 import { isIP } from 'node:net';
 import { isBlockedIpOrLocalHost } from './plugin-auto-update.js';
+import { ignoreCleanupError } from './diagnostics.js';
 
 export { isBlockedIpOrLocalHost };
 
@@ -116,7 +117,7 @@ async function pinnedHttpsFetch(targetUrl, { headers: reqHeaders, signal, dnsInf
         const off = () => signal?.removeEventListener?.('abort', onAbort);
         const onAbort = () => {
           const e = abortErr();
-          try { res?.destroy?.(e); req?.destroy?.(e); } catch {}
+          try { res?.destroy?.(e); req?.destroy?.(e); } catch (ce) { ignoreCleanupError(ce); }
           if (!done) { done = true; reject(e); }
         };
         if (signal?.aborted) return onAbort();
@@ -135,7 +136,7 @@ async function pinnedHttpsFetch(targetUrl, { headers: reqHeaders, signal, dnsInf
           });
         } catch (e) { off(); done = true; reject(e); return; }
         req.on('response', (r) => {
-          if (done || signal?.aborted) { off(); try { r.destroy?.(); req.destroy?.(); } catch {} return; }
+          if (done || signal?.aborted) { off(); try { r.destroy?.(); req.destroy?.(); } catch (ce) { ignoreCleanupError(ce); } return; }
           done = true;
           res = r;
           r.once('close', off);
@@ -159,7 +160,7 @@ async function pinnedHttpsFetch(targetUrl, { headers: reqHeaders, signal, dnsInf
               r.on('close', () => fin(r.complete === false ? new Error('aborted') : null));
             },
             pull() { r.resume?.(); },
-            cancel() { try { r.destroy?.(); req.destroy?.(); } catch {} },
+            cancel() { try { r.destroy?.(); req.destroy?.(); } catch (ce) { ignoreCleanupError(ce); } },
           });
           resolve({
             ok: status >= 200 && status < 300,

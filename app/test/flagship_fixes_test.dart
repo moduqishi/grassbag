@@ -635,7 +635,7 @@ void main() {
         await tester.pumpAndSettle();
 
         // Expand collapsed process summary (autoFoldSteps defaults to true)
-        await tester.tap(find.textContaining('4 项操作'));
+        await tester.tap(find.textContaining('4 步'));
         await tester.pumpAndSettle();
 
         expect(find.text('打开'), findsOneWidget);
@@ -747,7 +747,7 @@ void main() {
         expect(find.textContaining('DeepSeek Messages transport failed'), findsOneWidget);
 
         // Expand tool polish turn: no raw `phone_open` or `{"ok":true...}`, todo_write is 待办, cancelled is 已中断!
-        await tester.tap(find.textContaining('3 项操作'));
+        await tester.tap(find.textContaining('3 步'));
         await tester.pumpAndSettle();
         expect(find.text('phone_open'), findsNothing);
         expect(find.textContaining('{"ok":true'), findsNothing);

@@ -8,7 +8,7 @@ import { packageMiniAppFiles } from './miniapp-packager.js';
 import { SCAFFOLD_TEMPLATES, scaffoldMiniAppProject } from './miniapp-scaffold.js';
 import { validateMiniAppProject } from './miniapp-validator.js';
 import { randomUUID } from 'node:crypto';
-import { mkdir, realpath, rename, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, realpath, rename, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
@@ -241,6 +241,7 @@ const MINIAPP_TOOL_DEFS = [
 ];
 
 const UNSAFE_OUTPUT_PATH_RE = /[:\\\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/;
+const UNSAFE_DSH_HOME_RE = /[\x00-\x1f\x7f]/;
 const CATALOG_CTRL_BIDI_RE = /[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 const CATALOG_LINEBREAK_RE = /[\r\n\u2028\u2029]+/g;
 const CATALOG_LEADING_MD_RE = /^(#{1,6}|---+|\*\*\*+|___+|>+)/;
@@ -369,6 +370,59 @@ export async function resolveSafeOutputTarget(baseDir, outputPath) {
     }
   }
   return { ok: true, rootReal, targetAbs, relPath: rel.replace(/\\/g, '/') };
+}
+
+export async function resolveSafeDynamicSkillTarget(rawBase) {
+  if (typeof rawBase !== 'string' || !rawBase.trim() || UNSAFE_DSH_HOME_RE.test(rawBase)) {
+    throw new Error('invalid dshHome: must be a non-empty path without NUL or control characters');
+  }
+  const base = resolve(rawBase.trim());
+  await mkdir(base, { recursive: true });
+  const baseReal = await realpath(base);
+
+  let currentDir = baseReal;
+  for (const seg of ['skills', 'grassbag-miniapp-skills']) {
+    const nextDir = join(currentDir, seg);
+    let exists = false;
+    try {
+      const st = await lstat(nextDir);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`refusing to sync SKILL.md through unsafe directory: ${seg}`);
+      }
+      exists = true;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+    if (!exists) {
+      try {
+        await mkdir(nextDir);
+      } catch (err) {
+        if (err?.code !== 'EEXIST') throw err;
+        const st = await lstat(nextDir);
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          throw new Error(`refusing to sync SKILL.md through unsafe directory: ${seg}`);
+        }
+      }
+    }
+    const nextReal = await realpath(nextDir);
+    const rel = relative(baseReal, nextReal);
+    if (!rel || rel === '.' || rel.startsWith('..') || isAbsolute(rel)) {
+      throw new Error(`refusing to sync SKILL.md outside dshHome: ${seg}`);
+    }
+    currentDir = nextReal;
+  }
+
+  const targetPath = join(currentDir, 'SKILL.md');
+  try {
+    const st = await lstat(targetPath);
+    if (st.isSymbolicLink() || st.isDirectory() || !st.isFile()) {
+      throw new Error('refusing to overwrite unsafe SKILL.md target');
+    }
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+
+  return { baseReal, dirReal: currentDir, targetPath };
 }
 
 // ToolExecutionPipeline owns the complete, lossless JSON value returned by
@@ -584,21 +638,23 @@ export function mountMiniAppTools(
     }
   };
 
-  const resolveDshSkillsDir = () => {
-    const base = dshHome || ctx?.config?.dshHome || ctx?.dshHome || process.env.DSH_HOME || join(homedir(), '.dsh');
-    return join(base, 'skills');
+  const resolveDshHome = () => {
+    if (dshHome !== null && dshHome !== undefined) return dshHome;
+    if (ctx?.config?.dshHome !== null && ctx?.config?.dshHome !== undefined) return ctx.config.dshHome;
+    if (ctx?.dshHome !== null && ctx?.dshHome !== undefined) return ctx.dshHome;
+    if (process.env.DSH_HOME !== undefined && process.env.DSH_HOME !== '') return process.env.DSH_HOME;
+    return join(homedir(), '.dsh');
   };
 
   function syncDynamicSkillFile(nextCatalog) {
     const markdown = buildDynamicSkillFileMarkdown(nextCatalog);
     const task = skillFileSyncQueue.then(async () => {
       if (disposed) return;
-      const dir = join(resolveDshSkillsDir(), 'grassbag-miniapp-skills');
-      await mkdir(dir, { recursive: true });
-      const targetPath = join(dir, 'SKILL.md');
-      const tmpPath = join(dir, `.SKILL.md.${process.pid}.${++skillTmpSeq}.${randomUUID()}.tmp`);
+      const { dirReal, targetPath } = await resolveSafeDynamicSkillTarget(resolveDshHome());
+      if (disposed) return;
+      const tmpPath = join(dirReal, `.SKILL.md.${process.pid}.${++skillTmpSeq}.${randomUUID()}.tmp`);
       try {
-        await writeFile(tmpPath, markdown, 'utf8');
+        await writeFile(tmpPath, markdown, { encoding: 'utf8', flag: 'wx' });
         await rename(tmpPath, targetPath);
       } catch (err) {
         await unlink(tmpPath).catch(() => {});

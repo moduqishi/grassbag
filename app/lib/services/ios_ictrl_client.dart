@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import '../ui_adapter/mini_app_host_policy.dart';
+
 /// Orientation reported by iOS native `deviceInfo()` for coordinate mapping.
 enum IosScreenOrientation {
   portrait,
@@ -944,6 +946,12 @@ class IosIctrlResponse<T> {
   final IosSafetyDecision? safetyDecision;
 }
 
+/// Hostname resolver used for fail-closed DNS SSRF checks when connecting to
+/// non-loopback domain endpoints.
+typedef IosIctrlHostResolver = Future<List<InternetAddress>> Function(
+  String host,
+);
+
 /// OpenMinis/iCTRL & WDA JSON-RPC 2.0 over HTTP client for iOS cross-app phone control.
 ///
 /// Default endpoint: `http://127.0.0.1:8200/rpc`.
@@ -953,15 +961,19 @@ class IosIctrlClient {
     IosIctrlConfig config = const IosIctrlConfig(),
     IosPhoneSafetyGate? safetyGate,
     HttpClient? httpClient,
+    IosIctrlHostResolver? hostResolver,
   })  : _config = config,
         safetyGate = safetyGate ?? IosPhoneSafetyGate(),
         _httpClient = httpClient ?? HttpClient(),
-        _ownsHttpClient = httpClient == null {
+        _ownsHttpClient = httpClient == null,
+        _hostResolver = hostResolver ?? InternetAddress.lookup {
     if (_ownsHttpClient) {
       _httpClient.connectionTimeout = config.timeout;
       _httpClient.findProxy = _resolveProxyForUri;
     }
   }
+
+  static final RegExp _whitespaceRegex = RegExp(r'\s');
 
   static const String notRunningGuidance =
       '未检测到本机 iCTRL 服务（默认 http://127.0.0.1:8200）。'
@@ -976,6 +988,7 @@ class IosIctrlClient {
   final IosPhoneSafetyGate safetyGate;
   final HttpClient _httpClient;
   final bool _ownsHttpClient;
+  final IosIctrlHostResolver _hostResolver;
   int _nextRpcId = 1;
 
   IosIctrlConfig get config => _config;
@@ -1001,67 +1014,117 @@ class IosIctrlClient {
   }
 
   static bool _isLoopbackProxyHost(String rawHost) {
-    var host = rawHost.trim().toLowerCase();
-    if (host.isEmpty) {
-      return false;
-    }
-    if (host.startsWith('[') && host.endsWith(']') && host.length >= 2) {
-      host = host.substring(1, host.length - 1).trim();
-    }
-    while (host.endsWith('.')) {
-      host = host.substring(0, host.length - 1);
-    }
-    if (host.isEmpty) {
-      return false;
-    }
-    if (host == 'localhost' || host.endsWith('.localhost')) {
+    if (isMiniAppLoopbackHostPolicy(rawHost)) {
       return true;
     }
-
-    final zoneIndex = host.indexOf('%');
-    final addrCandidate = zoneIndex >= 0 ? host.substring(0, zoneIndex) : host;
-    final parsed = InternetAddress.tryParse(addrCandidate);
-    if (parsed == null) {
+    final ip = tryParseMiniAppIpLiteral(rawHost);
+    if (ip == null) {
       return false;
     }
+    return ip.isIpv6
+        ? isMiniAppUnspecifiedIpv6Bytes(ip.bytes)
+        : isMiniAppUnspecifiedIpv4Bytes(ip.bytes);
+  }
 
-    final raw = parsed.rawAddress;
-    if (parsed.type == InternetAddressType.IPv4 && raw.length == 4) {
-      return raw[0] == 127 ||
-          (raw[0] == 0 && raw[1] == 0 && raw[2] == 0 && raw[3] == 0);
+  static bool _isBlockedResolvedAddress(InternetAddress address) {
+    final raw = address.rawAddress;
+    if (address.type == InternetAddressType.IPv4 && raw.length == 4) {
+      return isMiniAppLinkLocalIpv4Bytes(raw);
     }
-    if (parsed.type == InternetAddressType.IPv6 && raw.length == 16) {
-      if (parsed.isLoopback) {
-        return true;
-      }
-      var isIpv4Mapped = raw[10] == 0xFF && raw[11] == 0xFF;
-      for (var i = 0; i < 10 && isIpv4Mapped; i++) {
-        if (raw[i] != 0) {
-          isIpv4Mapped = false;
-        }
-      }
-      if (isIpv4Mapped && raw[12] == 127) {
-        return true;
-      }
+    if (address.type == InternetAddressType.IPv6 && raw.length == 16) {
+      return isMiniAppLinkLocalIpv6Bytes(raw);
     }
-    return false;
+    // Fail closed on unexpected/malformed address lengths or types.
+    return true;
   }
 
   Uri? _resolveEndpointUri(String path) {
-    final base = Uri.tryParse(_config.baseUrl.trim());
+    final rawBase = _config.baseUrl;
+    if (hasMiniAppUnsafeUrlCharacters(rawBase) ||
+        hasMiniAppUnsafeUrlCharacters(path) ||
+        _whitespaceRegex.hasMatch(path)) {
+      return null;
+    }
+    final trimmedBase = rawBase.trim();
+    if (trimmedBase.isEmpty ||
+        _whitespaceRegex.hasMatch(trimmedBase) ||
+        hasMiniAppAuthorityUserInfo(trimmedBase)) {
+      return null;
+    }
+    final base = Uri.tryParse(trimmedBase);
     if (base == null || (base.scheme != 'http' && base.scheme != 'https')) {
       return null;
     }
-    if (base.host.trim().isEmpty || base.userInfo.isNotEmpty) {
+    final rawHost = base.host.trim();
+    if (rawHost.isEmpty || base.userInfo.isNotEmpty) {
       return null;
     }
-    final host = base.host.trim().toLowerCase();
-    final isLoopback = host == '127.0.0.1' || host == 'localhost' || host == '::1';
+    if (isMiniAppCloudMetadataOrLinkLocalHost(rawHost)) {
+      return null;
+    }
+    final isLoopback = isMiniAppLoopbackHostPolicy(rawHost);
     if (!isLoopback && !_config.allowNonLoopback) {
       return null;
     }
     final normalizedPath = path.startsWith('/') ? path : '/$path';
     return base.replace(path: normalizedPath, query: null, fragment: null);
+  }
+
+  Future<IosIctrlResponse<Map<String, dynamic>>?> _validateRemoteDomainDns(
+    String rawHost, {
+    required Duration Function() remainingTimeout,
+    required String rpcId,
+  }) async {
+    if (!_config.allowNonLoopback ||
+        isMiniAppLoopbackHostPolicy(rawHost) ||
+        tryParseMiniAppIpLiteral(rawHost) != null) {
+      return null;
+    }
+
+    final lookupHost = normalizeMiniAppHostLiteral(rawHost);
+    if (lookupHost.isEmpty) {
+      return IosIctrlResponse<Map<String, dynamic>>.failure(
+        errorCode: 'ictrl_blocked_host',
+        errorMessage: 'iCTRL 远程域名无效，已按 fail-closed 原则拦截',
+        guidance: '请检查 iCTRL 远程地址，避免使用无效或指向链路本地/云元数据服务的域名。',
+        rpcId: rpcId,
+      );
+    }
+
+    final List<InternetAddress> addresses;
+    try {
+      addresses = await _hostResolver(lookupHost).timeout(remainingTimeout());
+    } catch (_) {
+      return IosIctrlResponse<Map<String, dynamic>>.failure(
+        errorCode: 'ictrl_blocked_host',
+        errorMessage: 'iCTRL 远程域名 DNS 解析失败，已按 fail-closed 原则拦截：$lookupHost',
+        guidance: '请确认远程 iCTRL 域名可正常解析，且未指向云元数据或链路本地网段。',
+        rpcId: rpcId,
+      );
+    }
+
+    if (addresses.isEmpty) {
+      return IosIctrlResponse<Map<String, dynamic>>.failure(
+        errorCode: 'ictrl_blocked_host',
+        errorMessage: 'iCTRL 远程域名 DNS 解析结果为空，已按 fail-closed 原则拦截：$lookupHost',
+        guidance: '请确认远程 iCTRL 域名可解析到可信局域网或业务地址。',
+        rpcId: rpcId,
+      );
+    }
+
+    for (final addr in addresses) {
+      if (_isBlockedResolvedAddress(addr)) {
+        return IosIctrlResponse<Map<String, dynamic>>.failure(
+          errorCode: 'ictrl_blocked_host',
+          errorMessage:
+              'iCTRL 远程域名解析命中链路本地或云元数据保留地址（$lookupHost -> ${addr.address}），已按 fail-closed 原则拦截',
+          guidance: '为防止 SSRF 与配对令牌外泄，禁止连接解析至链路本地或云元数据网段的远程域名。',
+          rpcId: rpcId,
+        );
+      }
+    }
+
+    return null;
   }
 
   Future<String> _readResponseBodyWithLimit(
@@ -1175,6 +1238,15 @@ class IosIctrlClient {
     }
 
     try {
+      final dnsBlocked = await _validateRemoteDomainDns(
+        uri.host,
+        remainingTimeout: remainingTimeout,
+        rpcId: rpcId,
+      );
+      if (dnsBlocked != null) {
+        return dnsBlocked;
+      }
+
       final openFuture = _httpClient.postUrl(uri);
       try {
         request = await openFuture.timeout(remainingTimeout());

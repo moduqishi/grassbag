@@ -11,7 +11,14 @@ class _SpyHttpClient implements HttpClient {
   int connectionTimeoutSetCount = 0;
   int findProxySetCount = 0;
   int closeCount = 0;
+  int postUrlCallCount = 0;
   String Function(Uri url)? capturedFindProxy;
+
+  @override
+  Future<HttpClientRequest> postUrl(Uri url) {
+    postUrlCallCount++;
+    return _inner.postUrl(url);
+  }
 
   @override
   Duration? get connectionTimeout => _inner.connectionTimeout;
@@ -664,13 +671,26 @@ void main() {
       for (final loopbackUri in <Uri>[
         Uri.parse('http://127.0.0.1:8200/rpc'),
         Uri.parse('http://127.42.1.9:8200/rpc'),
+        Uri.parse('http://127.1:8200/rpc'),
+        Uri.parse('http://0x7f000001:8200/rpc'),
+        Uri.parse('http://2130706433:8200/rpc'),
+        Uri.parse('http://0177.0.0.1:8200/rpc'),
         Uri.parse('http://localhost:8200/rpc'),
         Uri.parse('http://ictrl.localhost:8200/rpc'),
         Uri.parse('http://sub.ictrl.localhost.:8200/rpc'),
+        Uri.parse('http://ip6-localhost:8200/rpc'),
+        Uri.parse('http://ip6-loopback:8200/rpc'),
+        Uri.parse('http://ip6-localhost.:8200/rpc'),
         Uri.parse('http://[::1]:8200/rpc'),
+        Uri.parse('http://[::]:8200/rpc'),
         Uri.parse('http://0.0.0.0:8200/rpc'),
+        Uri.parse('http://0:8200/rpc'),
         Uri.parse('http://[::ffff:127.0.0.1]:8200/rpc'),
         Uri.parse('http://[::ffff:127.2.3.4]:8200/rpc'),
+        Uri.parse('http://[::127.0.0.1]:8200/rpc'),
+        Uri.parse('http://[::ffff:0:127.0.0.1]:8200/rpc'),
+        Uri.parse('http://[64:ff9b::127.0.0.1]:8200/rpc'),
+        Uri.parse('http://[::ffff:0.0.0.0]:8200/rpc'),
       ]) {
         expect(
           findProxy!(loopbackUri),
@@ -718,6 +738,225 @@ void main() {
 
       client.close(force: true);
       expect(externalSpy.closeCount, 0);
+    });
+  });
+
+  group('IosIctrlClient SSRF, cloud metadata, URL safety & DNS fail-closed hardening', () {
+    test('blocks cloud metadata and link-local endpoints regardless of allowNonLoopback', () async {
+      final blockedUrls = <String>[
+        'http://169.254.169.254:8200',
+        'http://169.254.0.1:8200',
+        'http://169.254.43518:8200',
+        'http://0xa9fea9fe:8200',
+        'http://2852039166:8200',
+        'http://100.100.100.200:8200',
+        'http://[fe80::1]:8200',
+        'http://[fec0::1]:8200',
+        'http://[fd00:ec2::254]:8200',
+        'http://[::ffff:169.254.169.254]:8200',
+        'http://[::169.254.169.254]:8200',
+        'http://[::ffff:0:169.254.169.254]:8200',
+        'http://[64:ff9b::169.254.169.254]:8200',
+        'http://[64:ff9b:1::169.254.169.254]:8200',
+        'http://metadata.google.internal:8200',
+        'http://sub.metadata.google.internal:8200',
+        'http://metadata.goog:8200',
+        'http://metadata.goog.:8200',
+        'http://metadata.azure.internal:8200',
+        'http://instance-data:8200',
+        'http://instance-data.ec2.internal:8200',
+        'http://metadata.tencentyun.com:8200',
+        'http://device.local:8200',
+      ];
+
+      final rawHttp = HttpClient();
+      addTearDown(() => rawHttp.close(force: true));
+      final spy = _SpyHttpClient(rawHttp);
+
+      for (final allowNonLoopback in <bool>[false, true]) {
+        for (final url in blockedUrls) {
+          var resolverCalls = 0;
+          final client = IosIctrlClient(
+            config: IosIctrlConfig(
+              baseUrl: url,
+              pairingToken: 'secret-token',
+              allowNonLoopback: allowNonLoopback,
+            ),
+            httpClient: spy,
+            hostResolver: (_) async {
+              resolverCalls++;
+              return <InternetAddress>[InternetAddress('192.168.1.50')];
+            },
+          );
+
+          final res = await client.health();
+          expect(
+            res.ok,
+            isFalse,
+            reason: 'Expected $url (allowNonLoopback=$allowNonLoopback) to be blocked',
+          );
+          expect(
+            res.errorCode,
+            'invalid_endpoint',
+            reason: 'Expected invalid_endpoint for $url',
+          );
+          expect(resolverCalls, 0);
+        }
+      }
+      expect(spy.postUrlCallCount, 0);
+    });
+
+    test('blocks backslashes, control chars, internal whitespace, and empty-userinfo @host', () async {
+      final rawHttp = HttpClient();
+      addTearDown(() => rawHttp.close(force: true));
+      final spy = _SpyHttpClient(rawHttp);
+
+      final invalidConfigs = <IosIctrlConfig>[
+        const IosIctrlConfig(baseUrl: r'http://127.0.0.1\@evil.com:8200'),
+        const IosIctrlConfig(
+          baseUrl: r'https://example.com\@169.254.169.254:8200',
+          allowNonLoopback: true,
+        ),
+        const IosIctrlConfig(baseUrl: 'http://127.0.0.1:8200\r\nX-Injected: 1'),
+        const IosIctrlConfig(baseUrl: 'http://127.0.0.1:8200\x00'),
+        const IosIctrlConfig(baseUrl: '\thttp://127.0.0.1:8200'),
+        const IosIctrlConfig(baseUrl: 'http://127.0.0.1 :8200'),
+        const IosIctrlConfig(baseUrl: 'http://127.0.0.1:8200/rpc extra'),
+        const IosIctrlConfig(baseUrl: 'http://@127.0.0.1:8200'),
+        const IosIctrlConfig(
+          baseUrl: 'https://@remote.example.com:8200',
+          allowNonLoopback: true,
+        ),
+        const IosIctrlConfig(
+          baseUrl: 'http://127.0.0.1:8200',
+          rpcPath: '/rpc\r\nInjected',
+        ),
+        const IosIctrlConfig(
+          baseUrl: 'http://127.0.0.1:8200',
+          rpcPath: r'/rpc\evil',
+        ),
+        const IosIctrlConfig(
+          baseUrl: 'http://127.0.0.1:8200',
+          rpcPath: '/rpc path',
+        ),
+      ];
+
+      for (final cfg in invalidConfigs) {
+        final client = IosIctrlClient(config: cfg, httpClient: spy);
+        final res = await client.health();
+        expect(
+          res.ok,
+          isFalse,
+          reason: 'Expected ${cfg.baseUrl} (${cfg.rpcPath}) to be rejected',
+        );
+        expect(res.errorCode, 'invalid_endpoint');
+      }
+      expect(spy.postUrlCallCount, 0);
+    });
+
+    test('fails closed with ictrl_blocked_host when remote domain DNS resolves to link-local/metadata or fails', () async {
+      final rawHttp = HttpClient();
+      addTearDown(() => rawHttp.close(force: true));
+      final spy = _SpyHttpClient(rawHttp);
+
+      final blockedResolutions = <String, List<InternetAddress>>{
+        'ipv4-imds': <InternetAddress>[InternetAddress('169.254.169.254')],
+        'ipv4-alibaba-imds': <InternetAddress>[InternetAddress('100.100.100.200')],
+        'ipv6-link-local': <InternetAddress>[InternetAddress('fe80::1')],
+        'ipv6-aws-imds': <InternetAddress>[InternetAddress('fd00:ec2::254')],
+        'ipv6-mapped-imds': <InternetAddress>[InternetAddress('::ffff:169.254.169.254')],
+        'ipv6-nat64-imds': <InternetAddress>[InternetAddress('64:ff9b::169.254.169.254')],
+        'mixed-lan-and-imds': <InternetAddress>[
+          InternetAddress('192.168.1.50'),
+          InternetAddress('169.254.169.254'),
+        ],
+        'empty-dns': <InternetAddress>[],
+      };
+
+      for (final entry in blockedResolutions.entries) {
+        String? lookedUpHost;
+        final client = IosIctrlClient(
+          config: const IosIctrlConfig(
+            baseUrl: 'https://ictrl-remote.example.com:8200',
+            pairingToken: 'top-secret-token',
+            allowNonLoopback: true,
+          ),
+          httpClient: spy,
+          hostResolver: (host) async {
+            lookedUpHost = host;
+            return entry.value;
+          },
+        );
+
+        final res = await client.health();
+        expect(res.ok, isFalse, reason: 'Case ${entry.key} must be blocked');
+        expect(
+          res.errorCode,
+          'ictrl_blocked_host',
+          reason: 'Case ${entry.key} must return ictrl_blocked_host',
+        );
+        expect(lookedUpHost, 'ictrl-remote.example.com');
+      }
+
+      // DNS lookup throwing exception must also fail closed with ictrl_blocked_host.
+      final throwingClient = IosIctrlClient(
+        config: const IosIctrlConfig(
+          baseUrl: 'https://nxdomain.example.com:8200',
+          pairingToken: 'top-secret-token',
+          allowNonLoopback: true,
+        ),
+        httpClient: spy,
+        hostResolver: (_) async => throw const SocketException('Failed host lookup'),
+      );
+      final throwRes = await throwingClient.health();
+      expect(throwRes.ok, isFalse);
+      expect(throwRes.errorCode, 'ictrl_blocked_host');
+      expect(spy.postUrlCallCount, 0);
+    });
+
+    test('skips DNS hostResolver for loopback and IP literal endpoints, and allows safe resolved remote domain', () async {
+      final server = await _MockIctrlServer.start();
+      addTearDown(() => server.close());
+
+      // Loopback hostname with allowNonLoopback: true should not invoke hostResolver.
+      var loopbackResolverCalls = 0;
+      final loopbackClient = IosIctrlClient(
+        config: IosIctrlConfig(
+          baseUrl: 'http://localhost:${server.server.port}',
+          allowNonLoopback: true,
+        ),
+        hostResolver: (_) async {
+          loopbackResolverCalls++;
+          return const <InternetAddress>[];
+        },
+      );
+      addTearDown(() => loopbackClient.close(force: true));
+      final loopbackRes = await loopbackClient.health();
+      expect(loopbackRes.ok, isTrue);
+      expect(loopbackResolverCalls, 0);
+
+      // Safe remote domain resolution passes DNS check and proceeds to HTTP transport.
+      final rawHttp = HttpClient();
+      addTearDown(() => rawHttp.close(force: true));
+      final spy = _SpyHttpClient(rawHttp);
+      var remoteResolverCalls = 0;
+      final safeRemoteClient = IosIctrlClient(
+        config: const IosIctrlConfig(
+          baseUrl: 'http://safe-remote.invalid:8200',
+          allowNonLoopback: true,
+          timeout: Duration(milliseconds: 200),
+        ),
+        httpClient: spy,
+        hostResolver: (host) async {
+          remoteResolverCalls++;
+          expect(host, 'safe-remote.invalid');
+          return <InternetAddress>[InternetAddress('192.168.1.50')];
+        },
+      );
+      final safeRes = await safeRemoteClient.health();
+      expect(remoteResolverCalls, 1);
+      expect(spy.postUrlCallCount, 1);
+      expect(safeRes.errorCode, isNot('ictrl_blocked_host'));
     });
   });
 

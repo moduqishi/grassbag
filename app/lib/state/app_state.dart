@@ -2351,6 +2351,7 @@ class GrassBagAppState {
     bool clearChatPlanRequest = false,
     DeferredChatControls? deferredChatControls,
     DeferredChatModel? temporarySessionModel,
+    bool clearTemporarySessionModel = false,
     bool clearDeferredChatControls = false,
     List<PermissionTier>? permissionTiers,
     bool? planMode,
@@ -2616,9 +2617,11 @@ class GrassBagAppState {
       deferredChatControls: clearDeferredChatControls || queueScopeChanged
           ? deferredChatControls
           : deferredChatControls ?? this.deferredChatControls,
-      temporarySessionModel: queueScopeChanged
-          ? temporarySessionModel
-          : temporarySessionModel ?? this.temporarySessionModel,
+      temporarySessionModel: clearTemporarySessionModel
+          ? null
+          : (queueScopeChanged
+              ? temporarySessionModel
+              : temporarySessionModel ?? this.temporarySessionModel),
       permissionTiers: permissionTiers ?? this.permissionTiers,
       planMode: planMode ?? this.planMode,
       teamMode: teamMode ?? this.teamMode,
@@ -2895,8 +2898,118 @@ class SessionScrollAnchor {
   final int savedAtMs;
 }
 
+/// Persisted per-host UI/control preferences for Temporary Chat.
+///
+/// Stores ONLY non-sensitive control selections (model/effort, preset, permission,
+/// plan mode, team mode) — never chat content, drafts, ephemeral session IDs, or
+/// temporary sandbox paths. Kept completely isolated from ordinary host defaults.
+class TemporaryChatConfig {
+  const TemporaryChatConfig({
+    this.model,
+    this.presetId,
+    this.permissionId,
+    this.planMode,
+    this.teamMode,
+  });
+
+  final DeferredChatModel? model;
+  final String? presetId;
+  final String? permissionId;
+  final bool? planMode;
+  final bool? teamMode;
+
+  bool get isEmpty =>
+      model == null &&
+      (presetId == null || presetId!.isEmpty) &&
+      (permissionId == null || permissionId!.isEmpty) &&
+      planMode == null &&
+      teamMode == null;
+
+  TemporaryChatConfig copyWith({
+    DeferredChatModel? model,
+    String? presetId,
+    String? permissionId,
+    bool? planMode,
+    bool? teamMode,
+  }) {
+    return TemporaryChatConfig(
+      model: model ?? this.model,
+      presetId: presetId ?? this.presetId,
+      permissionId: permissionId ?? this.permissionId,
+      planMode: planMode ?? this.planMode,
+      teamMode: teamMode ?? this.teamMode,
+    );
+  }
+
+  Map<String, dynamic> toJson() {
+    final out = <String, dynamic>{};
+    final m = model;
+    if (m != null && m.provider.isNotEmpty && m.id.isNotEmpty) {
+      out['model'] = <String, dynamic>{
+        'provider': m.provider,
+        'id': m.id,
+        'name': m.name,
+        'short': m.short,
+        'effort': m.effort,
+        'effortId': m.effortId,
+      };
+    }
+    if (presetId != null && presetId!.isNotEmpty) {
+      out['presetId'] = presetId;
+    }
+    if (permissionId != null && permissionId!.isNotEmpty) {
+      out['permissionId'] = permissionId;
+    }
+    if (planMode != null) {
+      out['planMode'] = planMode;
+    }
+    if (teamMode != null) {
+      out['teamMode'] = teamMode;
+    }
+    return out;
+  }
+
+  static TemporaryChatConfig? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    DeferredChatModel? parsedModel;
+    final rawModel = raw['model'];
+    if (rawModel is Map) {
+      final provider = rawModel['provider']?.toString().trim() ?? '';
+      final id = rawModel['id']?.toString().trim() ?? '';
+      if (provider.isNotEmpty && id.isNotEmpty) {
+        final name = rawModel['name']?.toString().trim() ?? '';
+        final short = rawModel['short']?.toString().trim() ?? '';
+        final effort = rawModel['effort']?.toString().trim() ?? '';
+        final effortId = rawModel['effortId']?.toString().trim() ?? '';
+        parsedModel = (
+          provider: provider,
+          id: id,
+          name: name.isNotEmpty ? name : id,
+          short: short.isNotEmpty ? short : (name.isNotEmpty ? name : id),
+          effort: effort,
+          effortId: effortId,
+        );
+      }
+    }
+    final rawPreset = raw['presetId']?.toString().trim();
+    final rawPermission = raw['permissionId']?.toString().trim();
+    final rawPlan = raw['planMode'];
+    final rawTeam = raw['teamMode'];
+    final cfg = TemporaryChatConfig(
+      model: parsedModel,
+      presetId: (rawPreset != null && rawPreset.isNotEmpty) ? rawPreset : null,
+      permissionId: (rawPermission != null && rawPermission.isNotEmpty) ? rawPermission : null,
+      planMode: rawPlan is bool ? rawPlan : null,
+      teamMode: rawTeam is bool ? rawTeam : null,
+    );
+    return cfg.isEmpty ? null : cfg;
+  }
+}
+
 class GrassBagController extends StateNotifier<GrassBagAppState> {
   GrassBagController() : super(_initialState()) {
+    final prePrefs = preloadedInitialPrefs;
+    if (prePrefs != null) _mergeTemporaryChatConfigsFromPrefs(prePrefs);
     final preCtx = preloadedInitialHostContexts;
     if (preCtx != null) _mergeInitialHostContexts(preCtx);
     final preSnap = preloadedInitialStartupSnapshot;
@@ -3247,6 +3360,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   ({String host, String permission, String preset, bool team})? _ordinaryBeforeTemporary;
   bool _temporaryPermissionOverride = false;
   bool _temporaryPresetOverride = false;
+  bool _temporaryModelFromPersisted = false;
+  static const int _maxTemporaryConfigHosts = 24;
+  final Map<String, TemporaryChatConfig> _temporaryChatConfigByHost = <String, TemporaryChatConfig>{};
+  final Set<String> _dirtyTemporaryConfigHosts = <String>{};
   // Session boundaries invalidate mutations. A first host catalog may
   // still seed a blank composer unless a person has made a newer choice.
   int _lastOrdinaryPermissionPick = 0;
@@ -7613,6 +7730,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final savedOfflineHistory = loaded[4] as Map<String, dynamic>?;
     final startupThermalLevel = loaded[5] as int?;
     if (!mounted) return;
+    if (prefs != null) {
+      _mergeTemporaryChatConfigsFromPrefs(prefs);
+    }
     if (savedOfflineHistory != null && savedOfflineHistory.isNotEmpty) {
       for (final entry in savedOfflineHistory.entries) {
         if (entry.value is Map) {
@@ -7965,11 +8085,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               ? snap.modelEffort
               : nextState.modelEffort,
           activePermissionId: (_permissionSelectionGen == 0 &&
+                  !nextState.isTemporaryChat &&
                   snap != null &&
                   snap.activePermissionId.isNotEmpty)
               ? snap.activePermissionId
               : nextState.activePermissionId,
           activePresetId: (_presetSelectionGen == 0 &&
+                  !nextState.isTemporaryChat &&
                   snap != null &&
                   snap.activePresetId.isNotEmpty)
               ? snap.activePresetId
@@ -7977,7 +8099,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           permissionTiers: (snap != null && snap.permissionTiers.isNotEmpty)
               ? snap.permissionTiers
               : nextState.permissionTiers,
-          planMode: (_planSelectionGen == 0 && snap != null)
+          planMode: (_planSelectionGen == 0 && !nextState.isTemporaryChat && snap != null)
               ? snap.planMode
               : nextState.planMode,
           accountSnapshot: (snap != null && snap.accountSignedIn && nextState.accountSnapshot == null)
@@ -7993,6 +8115,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         nextState,
         fallbackSessions: offlineSessions,
       );
+    }
+    if (nextState.isTemporaryChat && nextState.activeSessionId == null) {
+      nextState = _applyHydratedTemporaryChatConfig(nextState);
     }
 
     // Fold initial platform connect/loading phase into the SAME single atomic commit!
@@ -8482,6 +8607,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           'autoUpdatePlugins': state.autoUpdatePlugins,
           'sessionGroupMode': state.sessionGroupMode.name,
           'activeHostId': state.activeHostId,
+          if (_temporaryChatConfigByHost.isNotEmpty)
+            'temporaryChatConfigs': <String, dynamic>{
+              for (final entry in _temporaryChatConfigByHost.entries)
+                if (!entry.value.isEmpty) entry.key: entry.value.toJson(),
+            },
           if (state.skippedAppUpdateVersion != null && state.skippedAppUpdateVersion!.isNotEmpty)
             'skippedAppUpdateVersion': state.skippedAppUpdateVersion,
           if (state.lastAppUpdateCheckedAt != null)
@@ -10809,8 +10939,185 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         (sameHost && usable.any((p) => p.id == saved.preset) ? saved.preset : 'standard');
     _temporaryPermissionOverride = false;
     _temporaryPresetOverride = false;
+    _temporaryModelFromPersisted = false;
     _syncNativeChatPermissionPreset(permission);
     return (permission: permission, preset: preset, team: sameHost && saved.team);
+  }
+
+  void _mergeTemporaryChatConfigsFromPrefs(Map<String, dynamic> prefs) {
+    final rawMap = prefs['temporaryChatConfigs'];
+    if (rawMap is! Map) return;
+    for (final entry in rawMap.entries) {
+      final hostId = entry.key.toString().trim();
+      if (hostId.isEmpty || _dirtyTemporaryConfigHosts.contains(hostId)) continue;
+      final parsed = TemporaryChatConfig.fromJson(entry.value);
+      if (parsed != null) {
+        _temporaryChatConfigByHost[hostId] = parsed;
+      }
+    }
+  }
+
+  void _saveTemporaryChatConfig(
+    String hostId, {
+    DeferredChatModel? model,
+    String? presetId,
+    String? permissionId,
+    bool? planMode,
+    bool? teamMode,
+  }) {
+    final cleanHost = hostId.trim();
+    if (cleanHost.isEmpty) return;
+    final prev = _temporaryChatConfigByHost.remove(cleanHost) ?? const TemporaryChatConfig();
+    final next = prev.copyWith(
+      model: model,
+      presetId: presetId,
+      permissionId: permissionId,
+      planMode: planMode,
+      teamMode: teamMode,
+    );
+    if (next.isEmpty) return;
+    _temporaryChatConfigByHost[cleanHost] = next;
+    while (_temporaryChatConfigByHost.length > _maxTemporaryConfigHosts) {
+      _temporaryChatConfigByHost.remove(_temporaryChatConfigByHost.keys.first);
+    }
+    _dirtyTemporaryConfigHosts.add(cleanHost);
+    _persistPrefs(immediate: true);
+  }
+
+  DeferredChatModel? _resolvePersistedTemporaryModel(
+    DeferredChatModel? saved,
+    GrassBagAppState baseState, {
+    required bool allowPersistedModel,
+  }) {
+    if (!allowPersistedModel || saved == null || saved.provider.isEmpty || saved.id.isEmpty) {
+      return null;
+    }
+    if (baseState.modelGroups.isEmpty) return saved;
+    final entry = baseState.modelGroups
+        .where((g) => g.id == saved.provider)
+        .expand((g) => g.models)
+        .where((m) => m.id == saved.id)
+        .firstOrNull;
+    if (entry == null) return saved;
+    var effortId = '';
+    var effortLabel = '';
+    if (entry.efforts.isNotEmpty) {
+      final matched = saved.effortId.isNotEmpty
+          ? entry.efforts
+              .where((e) => e.id.toLowerCase() == saved.effortId.toLowerCase())
+              .firstOrNull
+          : null;
+      final fallback = matched ??
+          entry.efforts
+              .where((e) => e.id.toLowerCase() == entry.defaultEffort.toLowerCase())
+              .firstOrNull ??
+          entry.efforts.first;
+      effortId = fallback.id;
+      effortLabel = fallback.zhLabel;
+    }
+    return (
+      provider: entry.providerId.isNotEmpty ? entry.providerId : saved.provider,
+      id: entry.id,
+      name: entry.name.isNotEmpty ? entry.name : saved.name,
+      short: entry.shortLabel.isNotEmpty ? entry.shortLabel : saved.short,
+      effort: effortLabel,
+      effortId: effortId,
+    );
+  }
+
+  ({
+    String permission,
+    String preset,
+    DeferredChatModel? model,
+    bool planMode,
+    bool teamMode,
+    bool hasPermissionOverride,
+    bool hasPresetOverride,
+  }) _resolveRestoredTemporaryOptions({
+    required String hostId,
+    required String fallbackPermission,
+    required String fallbackPreset,
+    required GrassBagAppState baseState,
+    required bool allowPersistedModel,
+  }) {
+    final saved = _temporaryChatConfigByHost[hostId];
+    var permission = fallbackPermission;
+    var hasPermissionOverride = false;
+    final savedPerm = saved?.permissionId;
+    if (savedPerm != null && savedPerm.isNotEmpty) {
+      final catalogPending = identical(baseState.permissionTiers, kPermissionTiers);
+      final supported = catalogPending ||
+          savedPerm == 'auto' ||
+          baseState.effectivePermissionTiers.any((t) => t.id == savedPerm);
+      if (supported) {
+        permission = savedPerm;
+        hasPermissionOverride = true;
+      }
+    }
+
+    var preset = fallbackPreset;
+    var hasPresetOverride = false;
+    final savedPreset = saved?.presetId;
+    if (savedPreset != null && savedPreset.isNotEmpty) {
+      final catalogPending = identical(baseState.presets, kPresetOptions);
+      final supported = catalogPending ||
+          baseState.presets.any(
+            (p) => p.id == savedPreset && p.enabled && !p.isBroken && !p.pendingRestart,
+          );
+      if (supported) {
+        preset = savedPreset;
+        hasPresetOverride = true;
+      }
+    }
+
+    final model = _resolvePersistedTemporaryModel(
+      saved?.model,
+      baseState,
+      allowPersistedModel: allowPersistedModel,
+    );
+
+    return (
+      permission: permission,
+      preset: preset,
+      model: model,
+      planMode: saved?.planMode ?? false,
+      teamMode: saved?.teamMode ?? false,
+      hasPermissionOverride: hasPermissionOverride,
+      hasPresetOverride: hasPresetOverride,
+    );
+  }
+
+  GrassBagAppState _applyHydratedTemporaryChatConfig(GrassBagAppState nextState) {
+    final saved = _temporaryChatConfigByHost[nextState.activeHostId];
+    if (saved == null || saved.isEmpty) return nextState;
+    final allowModel = nextState.liveCapabilities == null || _supportsTemporaryModel;
+    final resolved = _resolveRestoredTemporaryOptions(
+      hostId: nextState.activeHostId,
+      fallbackPermission: nextState.activePermissionId,
+      fallbackPreset: nextState.activePresetId,
+      baseState: nextState,
+      allowPersistedModel: allowModel,
+    );
+    var updated = nextState;
+    if (!_temporaryPermissionOverride && resolved.hasPermissionOverride) {
+      _temporaryPermissionOverride = true;
+      updated = updated.copyWith(activePermissionId: resolved.permission);
+    }
+    if (!_temporaryPresetOverride && resolved.hasPresetOverride) {
+      _temporaryPresetOverride = true;
+      updated = updated.copyWith(activePresetId: resolved.preset);
+    }
+    if (updated.temporarySessionModel == null && resolved.model != null) {
+      _temporaryModelFromPersisted = true;
+      updated = updated.copyWith(temporarySessionModel: resolved.model);
+    }
+    if (_planSelectionGen == 0 && saved.planMode != null) {
+      updated = updated.copyWith(planMode: resolved.planMode);
+    }
+    if (_teamSelectionGen == 0 && saved.teamMode != null) {
+      updated = updated.copyWith(teamMode: resolved.teamMode);
+    }
+    return updated;
   }
 
   void _startingHostOptions(bool sameHost) {
@@ -10820,6 +11127,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       _unconfirmedOrdinaryPermission = null;
       _temporaryPermissionOverride = false;
       _temporaryPresetOverride = false;
+      _temporaryModelFromPersisted = false;
     }
   }
 
@@ -10861,13 +11169,25 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
     }
     final restored = wasTemp ? _leaveTemporaryOptions() : null;
+    final ordinaryPermission = restored?.permission ?? state.activePermissionId;
+    final ordinaryPreset = restored?.preset ?? state.activePresetId;
     _ordinaryBeforeTemporary = (
       host: state.activeHostId,
-      permission: restored?.permission ?? state.activePermissionId,
-      preset: restored?.preset ?? state.activePresetId,
+      permission: ordinaryPermission,
+      preset: ordinaryPreset,
       team: restored?.team ?? state.teamMode,
     );
     _invalidateChatSelections();
+    final tempOpts = _resolveRestoredTemporaryOptions(
+      hostId: state.activeHostId,
+      fallbackPermission: ordinaryPermission,
+      fallbackPreset: ordinaryPreset,
+      baseState: state,
+      allowPersistedModel: state.liveCapabilities == null || _supportsTemporaryModel,
+    );
+    _temporaryPermissionOverride = tempOpts.hasPermissionOverride;
+    _temporaryPresetOverride = tempOpts.hasPresetOverride;
+    _temporaryModelFromPersisted = tempOpts.model != null;
     _temporaryLifetime++;
     _miniAppReviews.clear();
     _ephemeralDraftByHost.remove(state.activeHostId);
@@ -10875,15 +11195,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _userNavigatedSinceHostBind = true;
     state = state.copyWith(
       isTemporaryChat: true,
-      activePermissionId: restored?.permission,
-      activePresetId: restored?.preset,
-      teamMode: false,
+      activePermissionId: tempOpts.permission,
+      activePresetId: tempOpts.preset,
+      temporarySessionModel: tempOpts.model,
+      clearTemporarySessionModel: tempOpts.model == null,
+      teamMode: tempOpts.teamMode,
       pendingMiniAppImports: const [],
       clearTemporaryChatCwd: true,
       clearActiveSession: true,
       clearParentSession: true,
       sessionAllowedCommandPrefixes: const {},
-      planMode: false,
+      planMode: tempOpts.planMode,
       turns: const [],
       turnFeedback: const {},
       toolOutputCache: const {},
@@ -14679,6 +15001,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       ++_presetSelectionGen;
       _temporaryPresetOverride = true;
       state = state.copyWith(activePresetId: presetId);
+      _saveTemporaryChatConfig(state.activeHostId, presetId: presetId);
       showToast('已切换本次临时对话预设：${preset.name}');
       return;
     }
@@ -15216,6 +15539,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       permission: permission ?? existing?.permission,
       plan: plan ?? existing?.plan,
     ));
+    if (state.isTemporaryChat) {
+      if (model != null) _temporaryModelFromPersisted = false;
+      _saveTemporaryChatConfig(
+        state.activeHostId,
+        model: model,
+        permissionId: permission,
+        planMode: plan,
+      );
+    }
   }
 
   Future<void> setPermission(String permId) => _setPermission(permId);
@@ -15317,6 +15649,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       // durable session merely because its controls were used.
       state = state.copyWith(activePermissionId: permId,
           chatPermissionRequest: (scope: scope, preset: permId, draft: true));
+      _saveTemporaryChatConfig(state.activeHostId, permissionId: permId);
       return;
     }
     if (sid == null && permId == 'auto') {
@@ -15375,7 +15708,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           ] : null);
       if (!isTempScope) _unconfirmedOrdinaryPermission = null;
       if (sid == null && !isTempScope) _syncNativeChatPermissionPreset(permId);
-      if (!isTempScope && permId != 'auto') _scheduleSaveStartupSnapshotForCurrentState();
+      if (isTempScope) {
+        _saveTemporaryChatConfig(state.activeHostId, permissionId: permId);
+      } else if (permId != 'auto') {
+        _scheduleSaveStartupSnapshotForCurrentState();
+      }
       showToast('操作权限：${perm.name}', tone: perm.risky ? ToastTone.warn : ToastTone.ok);
       if (!locallyScoped && !conversationOnly && !isTempScope && permId != 'auto') {
         unawaited(_hydrateLiveDomains(client, skipAutoDefaultSync: true));
@@ -15417,7 +15754,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         // session-only choice or a lost receipt may have changed the writer.
         await client.selectTemporaryModel(sid, lease: lease, choice: _temporaryChoice(model));
         if (!current()) return false;
+        _temporaryModelFromPersisted = false;
         state = state.copyWith(temporarySessionModel: model);
+        _saveTemporaryChatConfig(state.activeHostId, model: model);
       } else if (model != null && (state.activeModelProvider != model.provider ||
           state.activeModelId != model.id || state.modelEffortId != model.effortId)) {
         if (isEphemeralSessionId(sid) || model.provider.isEmpty) {
@@ -15454,6 +15793,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           if (!current()) return false;
           _permissionSelectionGen++;
           state = state.copyWith(activePermissionId: permission);
+          _saveTemporaryChatConfig(state.activeHostId, permissionId: permission);
           if (state.activeHost.isLocal) _syncNativeChatPermissionPreset(permission);
         } else {
           final applied = await _serializeNamespaceWrite(
@@ -15486,6 +15826,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         _planSelectionGen++;
         _pendingStreamPlanMode = null;
         state = state.copyWith(planMode: plan);
+        if (scope.temporary) {
+          _saveTemporaryChatConfig(state.activeHostId, planMode: plan);
+        }
       }
       if (!await idle()) return false;
       state = state.copyWith(clearDeferredChatControls: true);
@@ -15635,7 +15978,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final selectionGen = ++_planSelectionGen;
     if (sid == null) {
       state = state.copyWith(planMode: enabled, clearChatPlanRequest: true);
-      _scheduleSaveStartupSnapshotForCurrentState();
+      if (state.isTemporaryChat) {
+        _saveTemporaryChatConfig(state.activeHostId, planMode: enabled);
+      } else {
+        _scheduleSaveStartupSnapshotForCurrentState();
+      }
       showToast(enabled ? '已开启计划模式' : '已关闭计划模式', tone: ToastTone.info);
       return true;
     }
@@ -15663,6 +16010,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       _planSelectionGen++;
       _pendingStreamPlanMode = null;
       state = state.copyWith(clearChatPlanRequest: true);
+      if (scope.temporary) {
+        _saveTemporaryChatConfig(state.activeHostId, planMode: enabled);
+      }
     } catch (e) {
       if (!current()) return false;
       _planSelectionGen++;
@@ -15681,6 +16031,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final prev = state.teamMode;
     state = state.copyWith(teamMode: enabled);
     final sid = state.activeSessionId;
+    final isTempScope = state.isTemporaryChat || isEphemeralSessionId(sid);
     if (client != null && sid != null && !sid.startsWith('pending-session-')) {
       try {
         await client.setTeamMode(sid, enabled);
@@ -15691,6 +16042,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         showError('切换 Agent Team 协作模式失败', error: e);
         return false;
       }
+    }
+    if (isTempScope) {
+      _saveTemporaryChatConfig(state.activeHostId, teamMode: enabled);
     }
     showToast(
       enabled ? '已开启 Agent Team 并行协作模式' : '已关闭 Agent Team 协作模式',
@@ -16455,9 +16809,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         short: resolvedShort, effort: nextEffortLabel, effortId: nextEffortId,
       );
       _temporaryModelChoiceRevision++;
+      _temporaryModelFromPersisted = false;
       if (sid == null) {
         // Opening selection stays local until a leased session exists.
         state = state.copyWith(temporarySessionModel: choice);
+        _saveTemporaryChatConfig(state.activeHostId, model: choice);
         if (!silent) {
           showToast(
             nextEffortLabel.isNotEmpty
@@ -22457,6 +22813,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     try {
       final liveTurnsBeforeSend = _turnReducer.turns.isNotEmpty ? _turnReducer.turns : state.turns;
       final initialPlanMode = state.planMode;
+      final initialTeamMode = state.teamMode;
       _clearPendingStreamCoalesce();
       _cancelSuppressUntilMs = 0;
       _lastLiveTpsEmitAt = null;
@@ -22746,6 +23103,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                     message: '原会话已切换');
               }
               provisionalSessionForPlan = null;
+            }
+            if (initialTeamMode && created.id.isNotEmpty) {
+              try {
+                await sendClient.setTeamMode(created.id, true);
+              } catch (_) {
+                // Best-effort: older bridges/kernels without agentTeams/setEnabled shouldn't block sending.
+              }
+              if (!_isStillLive(sendClient, gen: sendGen)) {
+                if (isEphemeralSend) _destroyEphemeralSessionOnServer(created.id, clientOverride: sendClient);
+                throw const GbridgeException(status: 409, code: 'gbridge/permission_context_retired',
+                    message: '原会话已切换');
+              }
             }
             if (created.setupWarnings.isNotEmpty) {
               final stepLabels = created.setupWarnings
@@ -25596,6 +25965,22 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         ? snap.sessions
         : offlineCachedSessions;
 
+    final stayInTemporary = isSameHostReconnect && state.isTemporaryChat;
+    final reconnectTempOpts = stayInTemporary
+        ? _resolveRestoredTemporaryOptions(
+            hostId: hostId,
+            fallbackPermission: 'read-only',
+            fallbackPreset: 'standard',
+            baseState: state,
+            allowPersistedModel: true,
+          )
+        : null;
+    if (stayInTemporary && reconnectTempOpts != null) {
+      _temporaryPermissionOverride = reconnectTempOpts.hasPermissionOverride;
+      _temporaryPresetOverride = reconnectTempOpts.hasPresetOverride;
+      _temporaryModelFromPersisted = reconnectTempOpts.model != null;
+    }
+
     state = state.copyWith(
       activeHostId: hostId,
       hosts: effectiveTarget == target
@@ -25603,7 +25988,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           : [for (final h in state.hosts) h.id == hostId ? effectiveTarget : h],
       clearActiveSession: true,
       clearParentSession: true,
-      isTemporaryChat: isSameHostReconnect ? state.isTemporaryChat : false,
+      isTemporaryChat: stayInTemporary,
+      temporarySessionModel: stayInTemporary ? reconnectTempOpts?.model : null,
+      clearTemporarySessionModel: !stayInTemporary || reconnectTempOpts?.model == null,
       clearTemporaryChatCwd: true,
       sessionBranches: _readSessionBranchesForHost(hostId),
       sessionAllowedCommandPrefixes: const {},
@@ -25643,10 +26030,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       accountSigningIn: false,
       turnProcessOpen: !state.autoFoldSteps,
       activeWorkspace: snap?.activeWorkspace ?? '',
-      activePresetId: 'standard',
-      activePermissionId: outgoingWasTemp ? 'read-only' : 'workspace-write',
-      teamMode: false,
-      planMode: false,
+      activePresetId: stayInTemporary ? (reconnectTempOpts?.preset ?? 'standard') : 'standard',
+      activePermissionId: stayInTemporary
+          ? (reconnectTempOpts?.permission ?? 'read-only')
+          : (outgoingWasTemp ? 'read-only' : 'workspace-write'),
+      teamMode: stayInTemporary ? (reconnectTempOpts?.teamMode ?? false) : false,
+      planMode: stayInTemporary ? (reconnectTempOpts?.planMode ?? false) : false,
       slashCommands: kDefaultSlashCommands,
       activeModelProvider: snap?.activeModelProvider ?? '',
       activeModelId: snap?.activeModelId ?? '',
@@ -26754,11 +27143,28 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _detachLiveClientsSync();
 
     final mappedSessions = _mapSessionSummaries(preloadedSessions);
+    final stayInTemporary = isSameHostReconnect && state.isTemporaryChat;
+    final reconnectTempOpts = stayInTemporary
+        ? _resolveRestoredTemporaryOptions(
+            hostId: hostId,
+            fallbackPermission: 'read-only',
+            fallbackPreset: 'standard',
+            baseState: state,
+            allowPersistedModel: true,
+          )
+        : null;
+    if (stayInTemporary && reconnectTempOpts != null) {
+      _temporaryPermissionOverride = reconnectTempOpts.hasPermissionOverride;
+      _temporaryPresetOverride = reconnectTempOpts.hasPresetOverride;
+      _temporaryModelFromPersisted = reconnectTempOpts.model != null;
+    }
     state = state.copyWith(
       activeHostId: hostId,
       clearActiveSession: true,
       clearParentSession: true,
-      isTemporaryChat: isSameHostReconnect ? state.isTemporaryChat : false,
+      isTemporaryChat: stayInTemporary,
+      temporarySessionModel: stayInTemporary ? reconnectTempOpts?.model : null,
+      clearTemporarySessionModel: !stayInTemporary || reconnectTempOpts?.model == null,
       clearTemporaryChatCwd: true,
       sessionBranches: _readSessionBranchesForHost(hostId),
       sessionAllowedCommandPrefixes:
@@ -26790,10 +27196,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       accountSigningIn: false,
       turnProcessOpen: !state.autoFoldSteps,
       activeWorkspace: '',
-      activePresetId: 'standard',
-      activePermissionId: outgoingWasTemp ? 'read-only' : 'workspace-write',
-      teamMode: false,
-      planMode: false,
+      activePresetId: stayInTemporary ? (reconnectTempOpts?.preset ?? 'standard') : 'standard',
+      activePermissionId: stayInTemporary
+          ? (reconnectTempOpts?.permission ?? 'read-only')
+          : (outgoingWasTemp ? 'read-only' : 'workspace-write'),
+      teamMode: stayInTemporary ? (reconnectTempOpts?.teamMode ?? false) : false,
+      planMode: stayInTemporary ? (reconnectTempOpts?.planMode ?? false) : false,
       slashCommands: kDefaultSlashCommands,
       activeModelProvider: '',
       activeModelId: '',
@@ -28511,6 +28919,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           _unconfirmedOrdinaryPermission = inherited == null ? prior : null;
           inherited ??= 'read-only';
           _syncNativeChatPermissionPreset(inherited);
+        } else if (next.isTemporaryChat &&
+            _temporaryPermissionOverride &&
+            tiers.isNotEmpty &&
+            next.activePermissionId != 'auto' &&
+            !tiers.any((t) => t.id == next.activePermissionId)) {
+          inherited = defPreset != null && defPreset.isNotEmpty && tiers.any((t) => t.id == defPreset)
+              ? defPreset
+              : tiers.first.id;
         }
         next = next.copyWith(
           permissionTiers: tiers.isNotEmpty ? tiers : next.permissionTiers,
@@ -28581,6 +28997,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
       final needsManifestWarmupRetry =
           attempt == 0 && next.dshSettingsSections.isEmpty && identical(_liveClient, client);
+
+      if (next.isTemporaryChat &&
+          _temporaryModelFromPersisted &&
+          next.temporarySessionModel != null &&
+          next.liveCapabilities != null &&
+          !_supportsTemporaryModel) {
+        _temporaryModelFromPersisted = false;
+        next = next.copyWith(clearTemporarySessionModel: true);
+      }
 
       // Commit Wave 1 (settings schema, manifest, presets, permissions)
       state = next;

@@ -606,11 +606,37 @@ class GrassBagEngineService : Service() {
             preserveExistingBannerIfActive: Boolean = false,
             callerIsForeground: Boolean = false
         ) {
-            synchronized(stateLock) {
-                registerChannels(ctx)
+            // Lock-free fast path when the foreground service is ALREADY active: avoids acquiring
+            // `stateLock` or issuing Binder IPCs on the Android main thread during `MainActivity.onPause()`!
+            val liveFast = activeInstance
+            if (serviceActive.get() && liveFast != null && !pendingStop.get()) {
+                startRequested.set(true)
+                liveFast.updateInProcess(
+                    heading = heading,
+                    detail = detail,
+                    holdWakeLockMs = wakeLockMs,
+                    holdWifiLock = holdWifiLock,
+                    releaseWakeLock = releaseWakeLock,
+                    nativeGraceLock = nativeGraceLock,
+                    forceReleaseWakeLock = forceReleaseWakeLock,
+                    preserveExistingBannerIfActive = preserveExistingBannerIfActive
+                )
+                return
+            }
+
+            // Perform thread-safe channel registration and foreground/exemption Binder checks
+            // OUTSIDE `stateLock` so background workers never block the UI thread on monitor entry.
+            registerChannels(ctx)
+            val fg = callerIsForeground || isProcessForeground(ctx)
+            val bgExempt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !serviceActive.get() && !fg) {
+                canStartForegroundServiceFromBackground(ctx)
+            } else {
+                true
+            }
+
+            val dispatchIntent: Pair<Intent, Boolean>? = synchronized(stateLock) {
                 val live = activeInstance
-                // Fast, zero-IPC in-process update when the foreground service is ALREADY active!
-                // Eliminates BackgroundServiceStartNotAllowedException races while operating other apps.
+                // Re-check inside lock in case service became active concurrently.
                 if (serviceActive.get() && live != null && !pendingStop.get()) {
                     pendingStop.set(false)
                     startRequested.set(true)
@@ -624,7 +650,7 @@ class GrassBagEngineService : Service() {
                         forceReleaseWakeLock = forceReleaseWakeLock,
                         preserveExistingBannerIfActive = preserveExistingBannerIfActive
                     )
-                    return
+                    return@synchronized null
                 }
                 val nowElapsed = SystemClock.elapsedRealtime()
                 val inFlight = pendingStartSnapshot
@@ -643,13 +669,12 @@ class GrassBagEngineService : Service() {
                         nativeGraceLock = inFlight.nativeGraceLock || nativeGraceLock,
                         forceReleaseWakeLock = forceReleaseWakeLock
                     )
-                    return
+                    return@synchronized null
                 }
-                val fg = callerIsForeground || isProcessForeground(ctx)
                 // On Android 12+, only start a brand-new FGS from background when an official OS exemption holds.
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !serviceActive.get() && !fg && !canStartForegroundServiceFromBackground(ctx)) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !serviceActive.get() && !fg && !bgExempt) {
                     Log.i(TAG, "Skipping startForegroundService while app is backgrounded without FGS exemption")
-                    return
+                    return@synchronized null
                 }
                 val gen = intentGen.incrementAndGet()
                 pendingStop.set(false)
@@ -677,6 +702,11 @@ class GrassBagEngineService : Service() {
                     putExtra(KEY_REQUIRE_FOREGROUND, useFgsStart)
                 }
                 startRequested.set(true)
+                svcIntent to useFgsStart
+            }
+
+            if (dispatchIntent != null) {
+                val (svcIntent, useFgsStart) = dispatchIntent
                 runCatching {
                     if (useFgsStart) {
                         ctx.startForegroundService(svcIntent)
@@ -684,10 +714,12 @@ class GrassBagEngineService : Service() {
                         ctx.startService(svcIntent)
                     }
                 }.onFailure { err ->
-                    if (!serviceActive.get()) {
-                        startRequested.set(false)
-                        pendingStop.set(false)
-                        pendingStartSnapshot = null
+                    synchronized(stateLock) {
+                        if (!serviceActive.get()) {
+                            startRequested.set(false)
+                            pendingStop.set(false)
+                            pendingStartSnapshot = null
+                        }
                     }
                     Log.w(TAG, "startOrUpdate failed: ${err.message}")
                 }

@@ -1,12 +1,14 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:grassbag/data/grassbag_storage.dart';
 import 'package:grassbag/main.dart';
 import 'package:grassbag/state/app_state.dart';
 import 'package:grassbag/ui/onboarding/launch_splash_overlay.dart';
+import 'package:grassbag/ui/onboarding/onboarding_page.dart';
 import 'package:grassbag/ui/shell/grassbag_shell.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -318,4 +320,105 @@ void main() {
     await tester.pump(const Duration(milliseconds: 50));
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+      'Repeated Android background/reopen cycles keep GrassBagShell responsive with zero exceptions',
+      (tester) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      'grassbag_app_prefs_v2': jsonEncode(<String, dynamic>{
+        'isDark': true,
+        'accent': 'teal',
+        'glassTier': 'solid',
+        'onboardingCompleted': true,
+        'activeHostId': 'local',
+      }),
+    });
+    GrassBagStorage.instance.resetCacheForTest();
+
+    GrassBagController.preloadedInitialPrefs = <String, dynamic>{
+      'isDark': true,
+      'accent': 'teal',
+      'glassTier': 'solid',
+      'onboardingCompleted': true,
+      'activeHostId': 'local',
+    };
+
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: const GrassBagApp(skipLaunchGate: true),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 180));
+    expect(find.byType(GrassBagShell), findsOneWidget);
+
+    for (var i = 0; i < 12; i++) {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump(const Duration(milliseconds: 40));
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump(const Duration(milliseconds: 40));
+    }
+
+    expect(find.byType(GrassBagShell), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets(
+      'Android onboarding first-launch double-back shows exit toast then exits cleanly',
+      (tester) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    GrassBagStorage.instance.resetCacheForTest();
+
+    var platformExitCalls = 0;
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'SystemNavigator.pop') platformExitCalls++;
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    final ctrl = container.read(appProvider.notifier);
+    ctrl.state = ctrl.state.copyWith(onboardingCompleted: false);
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          home: OnboardingPage(
+            isFirstLaunch: true,
+            onFinished: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 180));
+
+    await tester.binding.handlePopRoute();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(ctrl.state.toast?.text, '再按一次返回退出 GrassBag');
+    expect(platformExitCalls, 0);
+
+    await tester.binding.handlePopRoute();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(platformExitCalls, 1);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 3));
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 }

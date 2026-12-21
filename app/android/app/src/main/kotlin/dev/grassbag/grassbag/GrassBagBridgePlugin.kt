@@ -557,9 +557,9 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         if (detached) return
         cachedShizukuInstalled = null
         emitAccessibilityStateIfChanged(force = false)
-        emitPowerThermalState()
         runBg {
             if (!detached) {
+                emitPowerThermalState()
                 sendEvent("adb_privilege_state", AdbPrivilegeController.getStatusSync())
                 enqueueVirtualDisplayState()
             }
@@ -596,7 +596,11 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             intent.action = Intent.ACTION_MAIN
             val appCtx = activity.applicationContext
             if (moveBack) {
-                activity.moveTaskToBack(true)
+                (activity as? MainActivity)?.navigateToHomeSafely() ?: runCatching {
+                    activity.startActivity(LaunchLifecyclePolicy.buildNavigateHomeIntent())
+                }.onFailure {
+                    runCatching { activity.moveTaskToBack(true) }
+                }
                 mainHandler.postDelayed({
                     PhoneOverlayController.getInstance(appCtx)
                         .showDebugShowcase(demoMode, actionLabel, prefill)
@@ -1322,10 +1326,20 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 }
                 replySafe(result) { it.success(true) }
             }
-            "app.moveTaskToBack" -> {
-                val moved = runCatching {
-                    !activity.isFinishing && !activity.isDestroyed && activity.moveTaskToBack(true)
-                }.getOrDefault(false)
+            "app.moveTaskToBack", "app.navigateHome" -> {
+                val moved = (activity as? MainActivity)?.navigateToHomeSafely()
+                    ?: runCatching {
+                        if (activity.isFinishing || activity.isDestroyed) {
+                            false
+                        } else {
+                            activity.startActivity(LaunchLifecyclePolicy.buildNavigateHomeIntent())
+                            true
+                        }
+                    }.getOrElse {
+                        runCatching {
+                            !activity.isFinishing && !activity.isDestroyed && activity.moveTaskToBack(true)
+                        }.getOrDefault(false)
+                    }
                 replySafe(result) { it.success(moved) }
             }
             "app.syncThemeMode" -> {
@@ -1378,9 +1392,11 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             "app.syncActiveHost" -> {
                 val activeHostId = call.argument<String>("activeHostId")?.trim().orEmpty()
                 if (activeHostId.isNotEmpty()) {
-                    activity.applicationContext
-                        .getSharedPreferences("gb_native_ui_v1", Context.MODE_PRIVATE)
-                        .edit { putString("activeHostId", activeHostId) }
+                    runBg {
+                        activity.applicationContext
+                            .getSharedPreferences("gb_native_ui_v1", Context.MODE_PRIVATE)
+                            .edit { putString("activeHostId", activeHostId) }
+                    }
                 }
                 replySafe(result) { it.success(true) }
             }

@@ -330,17 +330,177 @@ final class RunnerTests: XCTestCase {
   // MARK: - 4. playAudioMac Source Validation
 
   func testValidateMacAudioSourceAllowsValidHttpAndHttps() {
-    if case .allowed(let url) = gbValidateMacAudioSource("https://cdn.example.com/audio/beep.mp3", allowedLocalRoots: []) {
-      XCTAssertEqual(url.absoluteString, "https://cdn.example.com/audio/beep.mp3")
-    } else {
-      XCTFail("Expected valid https URL to be allowed")
+    let validUrls = [
+      "https://cdn.example.com/audio/beep.mp3",
+      "https://cdn.example.com/audio/beep@2x.mp3",
+      "http://media.example.com:8080/sound.wav",
+      "https://1.1.1.1/audio/sample.mp3",
+      "https://[2606:4700:4700::1111]/audio/sample.mp3",
+      "https://12345.example.com/audio/sample.mp3",
+    ]
+    for raw in validUrls {
+      if case .allowed(let url) = gbValidateMacAudioSource(raw, allowedLocalRoots: []) {
+        XCTAssertEqual(url.absoluteString, raw)
+      } else {
+        XCTFail("Expected valid public URL to be allowed: \(raw)")
+      }
+    }
+  }
+
+  func testValidateMacAudioSourceRejectsCredentialUrlsWhitespaceAndBackslash() {
+    let badInputs = [
+      "https://user:pass@cdn.example.com/a.mp3",
+      "https://user@cdn.example.com/a.mp3",
+      "https://@cdn.example.com/a.mp3",
+      "http://:@cdn.example.com/a.mp3",
+      "https://cdn.example.com@127.0.0.1/a.mp3",
+      "https://cdn.example.com/my audio.mp3",
+      "https://cdn.example.com/a.mp3\u{00A0}",
+      "https://cdn.example.com\\@127.0.0.1/a.mp3",
+      "https://cdn.example.com/a\\b.mp3",
+    ]
+    for input in badInputs {
+      switch gbValidateMacAudioSource(input, allowedLocalRoots: []) {
+      case .allowed(let url):
+        XCTFail("Expected credential/whitespace/backslash URL \(input) to be rejected, but allowed \(url)")
+      case .rejected:
+        break
+      }
+    }
+  }
+
+  func testValidateMacAudioSourceRejectsSsrfLoopbackPrivateMetadataAndNonStandardIpv4() {
+    let ssrfUrls = [
+      // Restricted hostnames (loopback, mDNS .local, cloud metadata)
+      "http://localhost/sound.wav",
+      "https://localhost:8080/sound.wav",
+      "https://localhost./sound.wav",
+      "https://api.localhost/sound.wav",
+      "https://sub.api.localhost./sound.wav",
+      "http://my-mac.local/sound.wav",
+      "https://printer.local./sound.wav",
+      "http://ip6-localhost/sound.wav",
+      "http://ip6-loopback/sound.wav",
+      "http://metadata.google.internal/computeMetadata/v1/",
+      "https://metadata.google.internal./computeMetadata/v1/",
+      "https://sub.metadata.google.internal/a.mp3",
+      "https://metadata.goog/a.mp3",
+      "https://metadata.azure.internal/a.mp3",
+      "http://instance-data/latest/meta-data/",
+      "http://instance-data.ec2.internal/latest/meta-data/",
+      "http://metadata.tencentyun.com/latest/meta-data/",
+      // Standard IPv4 loopback, unspecified, private, CGNAT, IMDS, link-local, reserved
+      "http://127.0.0.1:8080/sound.wav",
+      "https://127.0.0.1/a.mp3",
+      "http://127.1.2.3/a.mp3",
+      "http://0.0.0.0/a.mp3",
+      "http://0.1.2.3/a.mp3",
+      "http://10.0.0.1/a.mp3",
+      "http://172.16.0.1/a.mp3",
+      "http://172.31.255.254/a.mp3",
+      "http://192.168.1.1/a.mp3",
+      "http://100.64.0.1/a.mp3",
+      "http://100.100.100.200/latest/meta-data",
+      "http://169.254.169.254/latest/meta-data",
+      "https://169.254.0.1/a.mp3",
+      "http://224.0.0.1/a.mp3",
+      "http://255.255.255.255/a.mp3",
+      // Non-standard octal, hex, shorthand, and single-integer IPv4 literals
+      "http://0177.0.0.1/a.mp3",
+      "http://0x7f.0.0.1/a.mp3",
+      "http://0x7f000001/a.mp3",
+      "http://2130706433/a.mp3",
+      "http://127.1/a.mp3",
+      "http://0/a.mp3",
+      "http://0251.0376.0251.0376/latest/meta-data",
+      "http://0xa9fea9fe/latest/meta-data",
+      "http://2852039166/latest/meta-data",
+      "http://169.254.43518/latest/meta-data",
+      "http://1684301000/latest/meta-data",
+      "http://0x646464c8/latest/meta-data",
+      "http://012.0.0.1/a.mp3",
+      "http://3232235777/a.mp3",
+      // Malformed / overflowing all-numeric hosts (fail-closed)
+      "http://999999999999/a.mp3",
+      "http://0178.0.0.1/a.mp3",
+      "http://127.0.0.256/a.mp3",
+      "http://0x100000000/a.mp3",
+    ]
+    for input in ssrfUrls {
+      switch gbValidateMacAudioSource(input, allowedLocalRoots: []) {
+      case .allowed(let url):
+        XCTFail("Expected SSRF URL \(input) to be rejected, but allowed \(url)")
+      case .rejected:
+        break
+      }
+    }
+  }
+
+  func testValidateMacAudioSourceRejectsRestrictedIpv6AndMalformedHosts() {
+    let ipv6SsrfUrls = [
+      // Loopback & unspecified
+      "http://[::1]:8080/a.mp3",
+      "https://[::]/a.mp3",
+      // Link-local (with and without zone ID) & deprecated site-local
+      "http://[fe80::1]/a.mp3",
+      "http://[fe80::1%25en0]/a.mp3",
+      "http://[fec0::1]/a.mp3",
+      // ULA & AWS IPv6 IMDS
+      "http://[fc00::1]/a.mp3",
+      "http://[fd00::1]/a.mp3",
+      "http://[fd00:ec2::254]/latest/meta-data",
+      // IPv4-mapped IPv6
+      "http://[::ffff:127.0.0.1]/a.mp3",
+      "http://[::ffff:7f00:1]/a.mp3",
+      "http://[::ffff:169.254.169.254]/latest/meta-data",
+      "http://[::ffff:10.0.0.1]/a.mp3",
+      "http://[::ffff:100.100.100.200]/latest/meta-data",
+      // IPv4-compatible & IPv4-translated (SIIT)
+      "http://[::127.0.0.1]/a.mp3",
+      "http://[::ffff:0:169.254.169.254]/a.mp3",
+      // NAT64 well-known (64:ff9b::/96) & local-use (64:ff9b:1::/48)
+      "http://[64:ff9b::127.0.0.1]/a.mp3",
+      "http://[64:ff9b::169.254.169.254]/a.mp3",
+      "http://[64:ff9b::10.0.0.1]/a.mp3",
+      "http://[64:ff9b:1::1.1.1.1]/a.mp3",
+      // 6to4 (2002::/16) & Teredo (2001:0000::/32) fail-closed
+      "http://[2002:7f00:0001::1]/a.mp3",
+      "http://[2002:0101:0101::1]/a.mp3",
+      "http://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/a.mp3",
+    ]
+    for input in ipv6SsrfUrls {
+      switch gbValidateMacAudioSource(input, allowedLocalRoots: []) {
+      case .allowed(let url):
+        XCTFail("Expected IPv6 SSRF URL \(input) to be rejected, but allowed \(url)")
+      case .rejected:
+        break
+      }
     }
 
-    if case .allowed(let url) = gbValidateMacAudioSource("http://127.0.0.1:8080/sound.wav", allowedLocalRoots: []) {
-      XCTAssertEqual(url.absoluteString, "http://127.0.0.1:8080/sound.wav")
-    } else {
-      XCTFail("Expected valid http URL to be allowed")
+    // Direct host policy fail-closed checks for malformed IPv6 & numeric literals
+    let malformedHosts = [
+      "",
+      "[::1",
+      "::1]",
+      "[invalid::ipv6]",
+      "fe80::zzzz",
+      ":::1",
+      "99999999999999",
+      "0178.0.0.1",
+      "127.0.0.256",
+      "1.2.3.4.5",
+      "0x100000000",
+    ]
+    for host in malformedHosts {
+      XCTAssertTrue(
+        gbIsRestrictedMacAudioHost(host),
+        "Expected malformed host '\(host)' to fail closed as restricted"
+      )
     }
+
+    XCTAssertFalse(gbIsRestrictedMacAudioHost("cdn.example.com"))
+    XCTAssertFalse(gbIsRestrictedMacAudioHost("1.1.1.1"))
+    XCTAssertFalse(gbIsRestrictedMacAudioHost("[2606:4700:4700::1111]"))
   }
 
   func testValidateMacAudioSourceRejectsIllegalSchemesControlCharsAndInvalidHosts() {

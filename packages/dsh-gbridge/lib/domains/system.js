@@ -1,6 +1,7 @@
 import { lookup as dnsLookupAsync } from 'node:dns/promises';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { mkdir, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { request as httpsRequestDefault } from 'node:https';
 import { isIP } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, extname, join, resolve, sep } from 'node:path';
@@ -227,6 +228,7 @@ function collectNodeModulesRoots(ctx) {
 
 const ASCII_CONTROL_OR_NUL_RE = /[\x00-\x1f\x7f]/;
 const MAX_NPM_SEARCH_BYTES = 1024 * 1024; // 1 MiB
+const NATIVE_FETCH = globalThis.fetch;
 
 function hasControlChars(value) {
   return typeof value === 'string' && ASCII_CONTROL_OR_NUL_RE.test(value);
@@ -285,7 +287,12 @@ function isBlockedMarketIpv4(a, b, c, d) {
   if (a === 127) return true; // 127.0.0.0/8 (loopback)
   if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / cloud metadata)
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC 1918 private)
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 (IANA IETF Protocol Assignments)
+  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 (TEST-NET-1, RFC 5737)
   if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC 1918 private)
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 (Benchmarking, RFC 2544)
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 (TEST-NET-2, RFC 5737)
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 (TEST-NET-3, RFC 5737)
   if (a >= 224) return true; // 224.0.0.0/4 (multicast) & 240.0.0.0/4 (reserved / broadcast)
   return false;
 }
@@ -442,6 +449,189 @@ export async function validateHttpMarketUrlWithDns(raw, { lookup = dnsLookupAsyn
     }
   }
   return trimmed;
+}
+
+function getHeaderValue(respHeaders, name) {
+  if (!respHeaders) return null;
+  if (typeof respHeaders.get === 'function') return respHeaders.get(name);
+  const lower = name.toLowerCase();
+  for (const [k, v] of Object.entries(respHeaders)) {
+    if (k.toLowerCase() === lower) {
+      return Array.isArray(v) ? v.join(', ') : (v == null ? null : String(v));
+    }
+  }
+  return null;
+}
+
+function raceAbortSignal(promise, signal) {
+  const p = Promise.resolve(promise);
+  p.catch(() => {});
+  if (!signal) return p;
+  const makeAbortError = () => (
+    signal.reason instanceof Error
+      ? signal.reason
+      : Object.assign(new Error('搜索插件市场超时'), { name: 'AbortError' })
+  );
+  if (signal.aborted) return Promise.reject(makeAbortError());
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(makeAbortError());
+    signal.addEventListener('abort', onAbort, { once: true });
+    p.then(
+      (val) => { signal.removeEventListener('abort', onAbort); resolve(val); },
+      (err) => { signal.removeEventListener('abort', onAbort); reject(err); },
+    );
+  });
+}
+
+async function resolvePinnedMarketNpmAddresses(targetUrl, { dnsLookupImpl = dnsLookupAsync, signal } = {}) {
+  let parsed;
+  try {
+    parsed = new URL(targetUrl);
+  } catch {
+    throw new Error('插件仓库地址无效');
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    throw new Error('插件仓库地址被安全策略拦截');
+  }
+  const rawHost = parsed.hostname.trim().toLowerCase().replace(/\.+$/, '');
+  const hostname = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+  if (!hostname || isBlockedMarketOrRegistryHost(hostname)) {
+    throw new Error('插件仓库地址被安全策略拦截');
+  }
+  const literalFamily = isIP(hostname);
+  if (literalFamily) {
+    return { hostname, addresses: [{ address: hostname, family: literalFamily }] };
+  }
+  if (typeof dnsLookupImpl !== 'function') {
+    throw new Error('插件仓库 DNS 解析校验不可用');
+  }
+  let records;
+  try {
+    records = await raceAbortSignal(dnsLookupImpl(hostname, { all: true, verbatim: true }), signal);
+  } catch (err) {
+    if (signal?.aborted || err?.name === 'AbortError') throw err;
+    throw new Error(`插件仓库 DNS 解析失败: ${err?.message || err}`);
+  }
+  const list = Array.isArray(records) ? records : (records ? [records] : []);
+  if (!list.length) {
+    throw new Error('插件仓库 DNS 解析未返回有效地址');
+  }
+  const addresses = [];
+  const seen = new Set();
+  for (const rec of list) {
+    const addr = String((typeof rec === 'string' ? rec : rec?.address) || '').trim();
+    const v = isIP(addr);
+    if (!addr || !v || isBlockedMarketOrRegistryHost(addr)) {
+      throw new Error('插件仓库地址解析到受限内网、回环、保留或元数据地址');
+    }
+    const family = rec?.family === 6 || v === 6 ? 6 : 4;
+    if (!seen.has(addr)) {
+      seen.add(addr);
+      addresses.push({ address: addr, family });
+    }
+  }
+  return { hostname, addresses };
+}
+
+async function pinnedHttpsGet(targetUrl, { headers: reqHeaders, signal, dnsInfo, httpsRequestImpl = httpsRequestDefault }) {
+  if (typeof httpsRequestImpl !== 'function') {
+    throw new Error('插件仓库 HTTPS 请求实现不可用');
+  }
+  const u = new URL(targetUrl);
+  const host = dnsInfo?.hostname || u.hostname.trim().toLowerCase().replace(/\.+$|^\[|\]$/g, '');
+  const addrs = dnsInfo?.addresses || [];
+  if (!addrs.length) throw new Error('插件仓库 DNS 解析未返回有效地址');
+  const abortErr = () => (
+    signal?.reason instanceof Error
+      ? signal.reason
+      : Object.assign(new Error('搜索插件市场超时'), { name: 'AbortError' })
+  );
+  const hdrs = {
+    ...Object.fromEntries(Object.entries(reqHeaders || {}).filter(([k]) => k.toLowerCase() !== 'host')),
+    host: u.host,
+  };
+  let lastErr = null;
+  for (const { address, family } of addrs) {
+    if (signal?.aborted) throw abortErr();
+    try {
+      return await new Promise((resolve, reject) => {
+        let done = false;
+        let req;
+        let res;
+        let abortStream = null;
+        const off = () => signal?.removeEventListener?.('abort', onAbort);
+        const onAbort = () => {
+          const e = abortErr();
+          abortStream?.(e);
+          try { res?.destroy?.(e); req?.destroy?.(e); } catch (ce) { ignoreCleanupError(ce); }
+          if (!done) { done = true; reject(e); }
+        };
+        if (signal?.aborted) return onAbort();
+        signal?.addEventListener?.('abort', onAbort, { once: true });
+        try {
+          req = httpsRequestImpl({
+            protocol: 'https:',
+            hostname: address,
+            port: u.port ? Number(u.port) : 443,
+            family,
+            path: `${u.pathname}${u.search}`,
+            method: 'GET',
+            headers: hdrs,
+            ...(isIP(host) ? {} : { servername: host }),
+            lookup: (_h, o, cb) => (typeof o === 'function' ? o : cb)(null, o?.all ? [{ address, family }] : address, o?.all ? undefined : family),
+          });
+        } catch (e) { off(); done = true; reject(e); return; }
+        req.on('response', (r) => {
+          if (done || signal?.aborted) {
+            off();
+            try { r.destroy?.(); req.destroy?.(); } catch (ce) { ignoreCleanupError(ce); }
+            return;
+          }
+          done = true;
+          res = r;
+          r.once('close', off);
+          r.once('end', off);
+          r.once('error', off);
+          const status = Number(r.statusCode || 0);
+          const rawHeaders = r.headers || {};
+          const body = new ReadableStream({
+            start(c) {
+              let cDone = false;
+              const fin = (e) => { if (!cDone) { cDone = true; off(); e ? c.error(e) : c.close(); } };
+              abortStream = fin;
+              r.on('data', (d) => {
+                if (!cDone) {
+                  c.enqueue(d instanceof Uint8Array ? d : Buffer.from(d));
+                  if (c.desiredSize <= 0) r.pause?.();
+                }
+              });
+              r.on('end', () => fin());
+              r.on('error', fin);
+              r.on('aborted', () => fin(new Error('aborted')));
+              r.on('close', () => fin(r.complete === false ? new Error('aborted') : null));
+            },
+            pull() { r.resume?.(); },
+            cancel() {
+              off();
+              try { r.destroy?.(); req.destroy?.(); } catch (ce) { ignoreCleanupError(ce); }
+            },
+          });
+          resolve({
+            ok: status >= 200 && status < 300,
+            status,
+            headers: { get: (name) => getHeaderValue(rawHeaders, name) },
+            body,
+          });
+        });
+        req.on('error', (e) => { off(); if (!done) { done = true; reject(e); } });
+        req.end();
+      });
+    } catch (e) {
+      lastErr = e;
+      if (signal?.aborted) throw e;
+    }
+  }
+  throw lastErr || new Error('无法连接插件仓库');
 }
 
 async function readJsonResponseWithLimit(resp, maxBytes) {
@@ -823,12 +1013,29 @@ export async function fetchAccountPayload({ gateway, peer, fast = false } = {}) 
   };
 }
 
-export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = null, isLocalAndroid = false, ephemeralSessions = null, pluginAutoUpdater = null, dnsLookup = undefined }) {
-  const effectiveDnsLookup = typeof dnsLookup === 'function'
-    ? dnsLookup
-    : (dnsLookup === null
+export function registerSystemDomain(router, {
+  ctx,
+  gateway,
+  hub = null,
+  sdui = null,
+  isLocalAndroid = false,
+  ephemeralSessions = null,
+  pluginAutoUpdater = null,
+  dnsLookup = undefined,
+  dnsLookupImpl = undefined,
+  httpsRequestImpl = undefined,
+}) {
+  const resolvedDnsOption = dnsLookup !== undefined ? dnsLookup : dnsLookupImpl;
+  const effectiveDnsLookup = typeof resolvedDnsOption === 'function'
+    ? resolvedDnsOption
+    : (resolvedDnsOption === null
       ? null
       : (gateway instanceof GatewayAdapter ? dnsLookupAsync : null));
+  const npmDnsLookup = dnsLookupImpl !== undefined
+    ? dnsLookupImpl
+    : (dnsLookup !== undefined ? dnsLookup : dnsLookupAsync);
+  const npmHttpsRequest = httpsRequestImpl !== undefined ? httpsRequestImpl : httpsRequestDefault;
+  const hasExplicitNpmTransport = dnsLookupImpl !== undefined || httpsRequestImpl !== undefined || dnsLookup !== undefined;
   const validateMarketUrl = (raw) => validateHttpMarketUrlWithDns(raw, { lookup: effectiveDnsLookup });
   const validatePluginTargetBody = async (body) => {
     if (!isPlainObject(body)) return body;
@@ -1784,31 +1991,55 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
       'https://registry.npmmirror.com',
       'https://registry.npmjs.org',
     ];
+    const useLegacyPatchedFetch = !hasExplicitNpmTransport && globalThis.fetch !== NATIVE_FETCH;
     let lastSearchError = null;
     try {
       let data = null;
       for (const regBase of searchRegistries) {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 5000);
+        const timer = setTimeout(() => {
+          controller.abort(Object.assign(new Error('搜索插件市场超时'), { name: 'AbortError' }));
+        }, 5000);
+        timer.unref?.();
         try {
           const npmUrl = `${regBase}/-/v1/search?text=${encodeURIComponent(searchTerm)}&size=${limit}`;
-          const resp = await fetch(npmUrl, {
-            headers: { accept: 'application/json' },
-            redirect: 'error',
-            signal: controller.signal,
-          });
+          let resp;
+          if (useLegacyPatchedFetch) {
+            resp = await fetch(npmUrl, {
+              headers: { accept: 'application/json' },
+              redirect: 'error',
+              signal: controller.signal,
+            });
+          } else {
+            const dnsInfo = await resolvePinnedMarketNpmAddresses(npmUrl, {
+              dnsLookupImpl: npmDnsLookup,
+              signal: controller.signal,
+            });
+            resp = await pinnedHttpsGet(npmUrl, {
+              headers: { accept: 'application/json' },
+              signal: controller.signal,
+              dnsInfo,
+              httpsRequestImpl: npmHttpsRequest,
+            });
+          }
+          if (resp.status >= 300 && resp.status < 400) {
+            await resp.body?.cancel?.().catch(() => {});
+            lastSearchError = `插件仓库返回非法重定向: HTTP ${resp.status}`;
+            continue;
+          }
           if (!resp.ok) {
             await resp.body?.cancel?.().catch(() => {});
             lastSearchError = `HTTP ${resp.status}`;
             continue;
           }
           const contentType = String(resp.headers?.get?.('content-type') || '').toLowerCase();
-          if (!contentType.includes('application/json') && !/\bapplication\/[a-z0-9.+-]+\+json\b/.test(contentType)) {
+          if (!/^application\/(?:json|[a-z0-9.+-]+\+json)(?:\s*;|$)/i.test(contentType.trim())) {
             await resp.body?.cancel?.().catch(() => {});
             lastSearchError = `非预期的响应类型: ${contentType || 'unknown'}`;
             continue;
           }
-          const contentLength = Number(resp.headers?.get?.('content-length'));
+          const rawCl = resp.headers?.get?.('content-length');
+          const contentLength = rawCl != null && String(rawCl).trim() !== '' ? Number(rawCl) : NaN;
           if (Number.isFinite(contentLength) && contentLength > MAX_NPM_SEARCH_BYTES) {
             await resp.body?.cancel?.().catch(() => {});
             lastSearchError = `插件市场响应体超过 ${MAX_NPM_SEARCH_BYTES} 字节上限`;
@@ -1817,7 +2048,9 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
           data = await readJsonResponseWithLimit(resp, MAX_NPM_SEARCH_BYTES);
           break;
         } catch (err) {
-          lastSearchError = err?.name === 'AbortError' ? '搜索插件市场超时' : String(err?.message || err);
+          lastSearchError = (controller.signal.aborted || err?.name === 'AbortError')
+            ? '搜索插件市场超时'
+            : String(err?.message || err);
         } finally {
           clearTimeout(timer);
         }

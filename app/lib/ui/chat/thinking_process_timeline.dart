@@ -400,87 +400,61 @@ String compactTimelineFileTarget(String rawPath) {
   return segs.last;
 }
 
-/// Builds a concise 1–2 line PC-style micro-preview for the collapsed thinking state.
-/// Returns `null` if no meaningful preview exists.
-({String text, bool isError})? buildCollapsedProcessPreview(
+/// Builds a concise 1–2 line live micro-preview while a turn is STILL streaming
+/// (`segStreaming && !effectiveOpen`), showing the active tool or the latest
+/// tail of the live reasoning stream. Completed turns intentionally return no
+/// preview so finished responses collapse cleanly to a single quiet line.
+({String text, bool isError})? buildLiveStreamingPreview(
   List<NormalizedStep> steps, {
   required String Function(ToolStep step) displayTitleFor,
   required String Function(String name) verbFor,
 }) {
-  // 1. Prioritize error summary if a tool failed so issues are immediately visible.
+  // 1. If a tool is actively running, surface its live target concisely.
   for (final s in steps.reversed) {
-    if (s is ToolStep && s.status == 'error') {
+    if (s is ToolStep && s.status == 'running') {
       final target = compactTimelineFileTarget(displayTitleFor(s));
-      final detail = s.summary.trim().replaceAll(RegExp(r'\s+'), ' ');
-      final line = detail.isNotEmpty && !detail.startsWith('{')
-          ? '${verbFor(s.name)} $target · $detail'
-          : '${verbFor(s.name)} $target 执行失败';
-      return (text: line, isError: true);
+      final verb = verbFor(s.name);
+      final line = target.isNotEmpty && target != verb ? '正在$verb $target…' : '正在$verb…';
+      return (text: line, isError: false);
     }
   }
 
-  // 2. Clean leading reasoning thought excerpt (strip markdown syntax & collapse whitespace).
-  final reasoningChunks = <String>[];
-  for (final s in steps) {
+  // 2. Surface the latest tail of the active reasoning trace.
+  for (final s in steps.reversed) {
     if (s is ReasoningStep && !s.isIntermediateProse) {
-      final src = s.text.trim().isNotEmpty ? s.text.trim() : s.collapsedPreview.trim();
-      if (src.isNotEmpty) reasoningChunks.add(src);
-    }
-  }
-  if (reasoningChunks.isNotEmpty) {
-    var cleaned = reasoningChunks.first
-        .replaceAll(RegExp(r'^#{1,4}\s+', multiLine: true), '')
-        .replaceAll(RegExp(r'^[\s]*[-*•]\s+', multiLine: true), '')
-        .replaceAll('**', '')
-        .replaceAll('`', '')
-        .replaceAll(RegExp(r'\s+'), ' ')
-        .trim();
-    if (cleaned.length < 44) {
-      // Enrich short thought excerpts with the key touched target so collapsed preview
-      // communicates both reasoning and action at a glance (like Cursor / Claude Desktop).
-      final toolSteps = steps.whereType<ToolStep>().toList();
-      if (toolSteps.isNotEmpty) {
-        final highlight = toolSteps.firstWhere(
-          (st) {
-            final low = st.name.toLowerCase();
-            return low.contains('edit') || low.contains('write') || low.contains('bash');
-          },
-          orElse: () => toolSteps.first,
-        );
-        final target = compactTimelineFileTarget(displayTitleFor(highlight));
-        final verb = verbFor(highlight.name);
-        if (target.isNotEmpty && target != verb) {
-          final suffix = toolSteps.length > 1
-              ? '$verb $target 等 ${toolSteps.length} 步'
-              : '$verb $target';
-          final base = cleaned.replaceFirst(RegExp(r'[。．.!！；;]+$'), '').trimRight();
-          cleaned = base.isNotEmpty ? '$base · $suffix' : suffix;
-        }
+      final raw = s.text.trim();
+      if (raw.isEmpty) continue;
+      var cleaned = raw
+          .replaceAll(RegExp(r'^#{1,4}\s+', multiLine: true), '')
+          .replaceAll(RegExp(r'^[\s]*[-*•]\s+', multiLine: true), '')
+          .replaceAll('**', '')
+          .replaceAll('`', '')
+          .replaceAll(RegExp(r'\s+'), ' ')
+          .trim();
+      if (cleaned.length > 110) {
+        cleaned = '…${cleaned.substring(cleaned.length - 108).trimLeft()}';
+      }
+      if (cleaned.isNotEmpty) {
+        return (text: cleaned, isError: false);
       }
     }
-    if (cleaned.length > 140) {
-      cleaned = '${cleaned.substring(0, 139)}…';
-    }
-    if (cleaned.isNotEmpty) {
-      return (text: cleaned, isError: false);
-    }
   }
 
-  // 3. Tool-only turns: build a sleek compact digest of key files / commands touched.
+  // 3. Fallback to latest completed tool digest while awaiting next model token.
   final items = <String>[];
-  for (final s in steps) {
+  for (final s in steps.reversed) {
     if (s is ToolStep) {
       final verb = verbFor(s.name);
       final target = compactTimelineFileTarget(displayTitleFor(s));
       final item = target.isNotEmpty && target != verb ? '$verb $target' : verb;
       if (!items.contains(item)) {
         items.add(item);
-        if (items.length >= 3) break;
+        if (items.length >= 2) break;
       }
     }
   }
   if (items.isNotEmpty) {
-    return (text: items.join(' · '), isError: false);
+    return (text: items.reversed.join(' · '), isError: false);
   }
   return null;
 }

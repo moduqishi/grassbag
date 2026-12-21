@@ -4805,8 +4805,8 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
     final showFullscreenBtn = effectiveOpen &&
         !segStreaming &&
         (combinedReasoning.length > 220 || '\n'.allMatches(combinedReasoning).length >= 7);
-    final collapsedPreview = (!effectiveOpen && !segStreaming)
-        ? buildCollapsedProcessPreview(
+    final liveCollapsedPreview = (!effectiveOpen && segStreaming)
+        ? buildLiveStreamingPreview(
             visibleSteps,
             displayTitleFor: _humanizeToolDisplayTitle,
             verbFor: _shortVerbForTool,
@@ -4826,7 +4826,7 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Padding(
-                padding: const EdgeInsets.symmetric(vertical: 3.5),
+                padding: const EdgeInsets.symmetric(vertical: 4.0),
                 child: Row(
                   children: [
                     SizedBox(
@@ -4975,10 +4975,10 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
                   ],
                 ),
               ),
-              if (collapsedPreview != null)
+              if (liveCollapsedPreview != null)
                 SelectionContainer.disabled(
                   child: Padding(
-                    key: ValueKey('process-collapsed-preview-${widget.segmentKey}'),
+                    key: ValueKey('process-live-preview-${widget.segmentKey}'),
                     padding: const EdgeInsets.only(top: 1, bottom: 2),
                     child: CustomPaint(
                       painter: ThinkingTimelineRailPainter(
@@ -4992,20 +4992,20 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
                         padding: const EdgeInsets.only(left: 21.5, right: 6, top: 0.5, bottom: 2),
                         child: () {
                           final previewTextWidget = Text(
-                            collapsedPreview.text,
+                            liveCollapsedPreview.text,
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               fontSize: 12.0,
                               height: 1.46,
-                              color: collapsedPreview.isError
+                              color: liveCollapsedPreview.isError
                                   ? t.err.withValues(alpha: 0.80)
                                   : ink.previewProse,
                             ),
                           );
                           if (ink.highContrast ||
                               GrassBagGlassConfig.thermalReliefLevel >= 2 ||
-                              collapsedPreview.text.length < 34) {
+                              liveCollapsedPreview.text.length < 28) {
                             return previewTextWidget;
                           }
                           return ShaderMask(
@@ -5017,7 +5017,7 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
                               colors: [
                                 Color(0xFFFFFFFF),
                                 Color(0xEBFFFFFF),
-                                Color(0x8AFFFFFF),
+                                Color(0x88FFFFFF),
                               ],
                             ).createShader(bounds),
                             child: previewTextWidget,

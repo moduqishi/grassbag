@@ -566,16 +566,15 @@ void main() {
             expect(find.byKey(const ValueKey('tool-rail-tp-exec-1')), findsOneWidget);
             expect(find.textContaining('flutter test'), findsOneWidget);
 
-            // 6. Completed collapsed state: clean single summary header + PC-style 1-2 line micro-preview + final answer
+            // 6. Completed collapsed state: FULL COLLAPSE to clean single line (zero preview lines underneath!)
             expect(find.text('已思考 4.8s · 5 步'), findsOneWidget);
-            final collapsedPreview = find.byKey(ValueKey('process-collapsed-preview-tp-col-${tier.name}-$mode'));
-            expect(collapsedPreview, findsOneWidget);
             expect(
-              find.descendant(
-                of: collapsedPreview,
-                matching: find.textContaining('核对浅色、深色与三档材质下的对比度与可读性'),
-              ),
-              findsOneWidget,
+              find.byKey(ValueKey('process-live-preview-tp-col-${tier.name}-$mode')),
+              findsNothing,
+            );
+            expect(
+              find.textContaining('核对浅色、深色与三档材质下的对比度与可读性'),
+              findsNothing,
             );
             expect(
               find.textContaining('已将思考过程升级为无框光学发丝时间轴', findRichText: true),
@@ -587,7 +586,7 @@ void main() {
     }
 
     testWidgets(
-      'highContrast restores crisp borders & solid rail, tapping collapsed preview expands timeline, and tapping tool steps works cleanly',
+      'V3 lifecycle: collapsing mid-stream shows 1-2 line live micro-preview, completed turn stays fully collapsed to 1 line and expands on tap, highContrast & tool taps work cleanly',
       (tester) async {
         await _pumpThinkingShowcase(
           tester,
@@ -609,17 +608,32 @@ void main() {
         expect(railPainters, isNotEmpty);
         expect(railPainters.every((p) => !p.fadeEnds), isTrue);
 
-        // Tap collapsed micro-preview in State 3 to verify 1-tap expansion
-        final collapsedPreview = find.byKey(const ValueKey('process-collapsed-preview-tp-col-hc-tap'));
-        expect(collapsedPreview, findsOneWidget);
-        await tester.ensureVisible(collapsedPreview);
+        // 1. Collapse State 1 mid-stream -> reveals compact 1-2 line live micro-preview!
+        final liveHeader = find.text('正在深度思考…');
+        expect(liveHeader, findsOneWidget);
+        await tester.tap(liveHeader);
         await tester.pump();
-        await tester.tap(collapsedPreview);
+        final livePreview = find.byKey(const ValueKey('process-live-preview-tp-live-hc-tap'));
+        expect(livePreview, findsOneWidget);
+        expect(
+          find.descendant(
+            of: livePreview,
+            matching: find.textContaining('光学发丝时间轴'),
+          ),
+          findsOneWidget,
+        );
+
+        // 2. State 3 completed turn is completely collapsed to 1 clean line -> 1 tap expands full timeline!
+        final completedHeader = find.text('已思考 4.8s · 5 步');
+        expect(completedHeader, findsOneWidget);
+        expect(find.byKey(const ValueKey('tool-frameless-tp-col-1')), findsNothing);
+        await tester.ensureVisible(completedHeader);
         await tester.pump();
-        expect(find.byKey(const ValueKey('process-collapsed-preview-tp-col-hc-tap')), findsNothing);
+        await tester.tap(completedHeader);
+        await tester.pump();
         expect(find.byKey(const ValueKey('tool-frameless-tp-col-1')), findsOneWidget);
 
-        // Tap edit step in State 2 to expand detail well and verify crisp highContrast outline + diff preview
+        // 3. Tap edit step in State 2 to expand detail well and verify crisp highContrast outline + diff preview
         final editRow = find.byKey(const ValueKey('tool-frameless-tp-edit-1'));
         expect(editRow, findsOneWidget);
         await tester.ensureVisible(editRow);
@@ -639,7 +653,7 @@ void main() {
         expect(wellShape.side.width, closeTo(0.85, 0.01));
         expect(find.text('改动预览'), findsOneWidget);
 
-        // Tap PR #499 bash card to verify interactive expansion still works cleanly
+        // 4. Tap PR #499 bash card to verify interactive expansion still works cleanly
         final execRow = find.textContaining('flutter test').first;
         await tester.ensureVisible(execRow);
         await tester.pump();

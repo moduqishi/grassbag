@@ -4606,6 +4606,7 @@ class _TurnProcessBlock extends StatefulWidget {
 
 class _TurnProcessBlockState extends State<_TurnProcessBlock> {
   final GlobalKey _headerKey = GlobalKey();
+  bool _copiedReasoning = false;
 
   NormalizedTurn get turn => widget.turn;
   List<NormalizedStep> get visibleSteps => widget.visibleSteps;
@@ -4621,9 +4622,104 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
   FutureOr<String?> Function(String viewId, String actionId, Map<String, dynamic>? payload)
       get onSduiAction => widget.onSduiAction;
 
+  void _copyReasoningText(String text) {
+    Clipboard.setData(ClipboardData(text: text));
+    if (!_copiedReasoning) {
+      setState(() => _copiedReasoning = true);
+      Future<void>.delayed(const Duration(milliseconds: 1400), () {
+        if (mounted) setState(() => _copiedReasoning = false);
+      });
+    }
+  }
+
+  void _openFullscreenThinkingSheet(BuildContext context, String text) {
+    final charCount = text.trim().length;
+    showGrassBagSheet<void>(
+      context,
+      title: '思考过程',
+      subtitle: '约 $charCount 字 · 可长按选取或一键复制',
+      icon: CupertinoIcons.sparkles,
+      expandable: true,
+      initialExpanded: true,
+      scrollableBody: false,
+      bodyBuilder: (ctx) {
+        final st = GrassBagTokens.of(ctx);
+        final sheetTier = ProviderScope.containerOf(ctx, listen: false).read(appProvider).glassTier;
+        var copiedAll = false;
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) => Column(
+            mainAxisSize: MainAxisSize.max,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(
+                child: GrassBagFresnelGlassSurface(
+                  borderRadius: 18,
+                  innerWell: true,
+                  tintColor: st.isDark
+                      ? const Color(0xFF101926).withValues(alpha: 0.42)
+                      : Colors.white.withValues(alpha: 0.62),
+                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+                  child: _AutoScrollSelectableTextSheetBody(
+                    child: _ThinkingRichProse(
+                      text: text,
+                      fontSize: 13.5,
+                      lineHeight: 1.68,
+                      bodyColor: st.text2,
+                      headingColor: st.text,
+                      mutedColor: st.text3,
+                      codeBg: st.isDark
+                          ? Colors.white.withValues(alpha: 0.08)
+                          : st.primary.withValues(alpha: 0.08),
+                      codeFg: st.isDark ? st.primaryHi : st.primary,
+                      accentColor: st.primary,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              GrassBagSecondaryGlassButton(
+                label: copiedAll ? '已复制全部思考内容' : '复制全部思考内容',
+                icon: copiedAll ? CupertinoIcons.checkmark : CupertinoIcons.doc_on_doc,
+                height: 40,
+                tier: sheetTier,
+                insideGlass: true,
+                accentForeground: copiedAll,
+                onTap: () {
+                  Clipboard.setData(ClipboardData(text: text));
+                  setSheetState(() => copiedAll = true);
+                  ProviderScope.containerOf(ctx, listen: false)
+                      .read(appProvider.notifier)
+                      .showToast('已复制全部思考内容', tone: ToastTone.ok);
+                },
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  static String _shortVerbForTool(String name) {
+    final n = name.toLowerCase().trim();
+    if (n.startsWith('phone_')) return '操控';
+    if (n.contains('todo')) return '待办';
+    if (n == 'read' || n == 'read_file' || n.contains('read_file')) return '读取';
+    if (n == 'write' || n == 'write_file' || n == 'create_file' || n == 'create') return '写入';
+    if (n == 'edit' || n == 'edit_file' || n == 'patch' || n == 'apply_patch' || n.contains('edit')) {
+      return '编辑';
+    }
+    if (n == 'delete' || n == 'delete_file' || n == 'remove_file' || n == 'rm') return '删除';
+    if (n == 'ls' || n == 'list_dir' || n == 'list_directory' || n == 'listdir') return '目录';
+    if (_isCodeExecToolName(n)) return '执行';
+    if (n.contains('web') || n.contains('fetch') || n.contains('http')) return '联网';
+    if (n == 'task' || n.contains('subagent') || n.contains('delegate')) return '委派';
+    return '检索';
+  }
+
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ink = ThinkingInkPalette.resolve(context, t);
     final segStreaming = turn.isStreaming && isLiveSegment;
     var toolCount = 0;
     var reasonCount = 0;
@@ -4633,6 +4729,7 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
     var sumReasonMs = 0;
     var hasReasonMs = false;
     ToolStep? runningTool;
+    final reasoningTexts = <String>[];
     for (final s in visibleSteps) {
       if (s is ToolStep) {
         toolCount++;
@@ -4644,12 +4741,15 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
         if (s.status == 'cancelled') cancelledTools++;
       } else if (s is ReasoningStep) {
         reasonCount++;
+        final trimmed = s.text.trim();
+        if (trimmed.isNotEmpty) reasoningTexts.add(trimmed);
         if (s.durationMs != null && s.durationMs! > 0) {
           sumReasonMs += s.durationMs!;
           hasReasonMs = true;
         }
       }
     }
+    final combinedReasoning = reasoningTexts.join('\n\n');
     final isCancelledTurn = !segStreaming &&
         (turn.status == 'cancelled' || turn.status == 'interrupted') &&
         !turn.hasError;
@@ -4668,8 +4768,6 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
         bits.add('已停止');
       }
       if (reasonCount > 0 && !isCancelledTurn) {
-        // Reserve `已思考 Xs` strictly for actual thinking duration; never mislabel total
-        // tool+answer wall-clock time as pure thinking!
         bits.add(reasonSec != null ? '已思考 $reasonSec' : '已思考');
         if (reasonSec == null && totalSec != null && toolCount > 0) {
           bits.add('耗时 $totalSec');
@@ -4680,7 +4778,7 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
         bits.add('思考已中断');
       }
       if (toolCount > 0) {
-        bits.add('$toolCount 项操作');
+        bits.add('$toolCount 步');
       }
       if (cancelledTools > 0 && errTools == 0 && !isCancelledTurn) bits.add('已中断');
       if (bits.isEmpty) {
@@ -4704,12 +4802,16 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
           return false;
         });
     final effectiveOpen = open || hasProcessSearchHit;
-    final showBottomCollapse = !hasProcessSearchHit &&
-        visibleSteps.length >= 2 &&
-        (!segStreaming || visibleSteps.length >= 3 || widget.hasExpandedChild);
-
-    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
-    final railColor = resolveThinkingTimelineRailColor(context, t);
+    final showFullscreenBtn = effectiveOpen &&
+        !segStreaming &&
+        (combinedReasoning.length > 220 || '\n'.allMatches(combinedReasoning).length >= 7);
+    final collapsedPreview = (!effectiveOpen && !segStreaming)
+        ? buildCollapsedProcessPreview(
+            visibleSteps,
+            displayTitleFor: _humanizeToolDisplayTitle,
+            verbFor: _shortVerbForTool,
+          )
+        : null;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -4717,108 +4819,215 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
         GrassBagSpringTap(
           key: _headerKey,
           onTap: onToggleOpen,
-          pressedScale: 0.988,
+          pressedScale: 0.99,
           enablePointerGlow: false,
           haptic: true,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 4.5, horizontal: 0),
-            child: Row(
-              children: [
-                SizedBox(
-                  width: 16,
-                  height: 18,
-                  child: Center(
-                    child: segStreaming
-                        ? _BreathingStatusDot(
-                            size: 16,
-                            color: widget.waitingInteractionLabel != null ? t.warn : t.primary,
-                          )
-                        : Icon(
-                            hasSegmentError
-                                ? CupertinoIcons.exclamationmark_circle_fill
-                                : (isCancelledTurn
-                                    ? CupertinoIcons.stop_circle
-                                    : CupertinoIcons.sparkles),
-                            size: 13.5,
-                            color: hasSegmentError
-                                ? t.err
-                                : (isCancelledTurn
-                                    ? t.text3
-                                    : (effectiveOpen
-                                        ? (t.isDark ? t.primaryHi : t.primary)
-                                        : t.text3.withValues(alpha: t.isDark ? 0.85 : 0.78))),
-                          ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: SelectionContainer.disabled(
-                    child: segStreaming
-                        ? (widget.waitingInteractionLabel != null
-                            ? Text(
-                                widget.waitingInteractionLabel!,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 3.5),
+                child: Row(
+                  children: [
+                    SizedBox(
+                      width: 14,
+                      height: 16,
+                      child: Center(
+                        child: segStreaming
+                            ? _BreathingStatusDot(
+                                size: 14,
+                                color: widget.waitingInteractionLabel != null ? t.warn : ink.accent,
+                              )
+                            : Icon(
+                                hasSegmentError
+                                    ? CupertinoIcons.exclamationmark_circle_fill
+                                    : (isCancelledTurn
+                                        ? CupertinoIcons.stop_circle
+                                        : CupertinoIcons.sparkles),
+                                size: 13.0,
+                                color: hasSegmentError
+                                    ? t.err
+                                    : (isCancelledTurn
+                                        ? ink.iconQuiet
+                                        : (effectiveOpen ? ink.accent : ink.iconQuiet)),
+                              ),
+                      ),
+                    ),
+                    const SizedBox(width: 7.5),
+                    Expanded(
+                      child: SelectionContainer.disabled(
+                        child: segStreaming
+                            ? (widget.waitingInteractionLabel != null
+                                ? Text(
+                                    widget.waitingInteractionLabel!,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12.6,
+                                      fontWeight: FontWeight.w600,
+                                      color: t.warn,
+                                    ),
+                                  )
+                                : _LiveProcessSummaryText(
+                                    runningTool: runningTool,
+                                    runningToolCount: runningToolCount,
+                                    hasAssistantText: turn.assistantText.isNotEmpty,
+                                    hasReasoning: reasonCount > 0,
+                                  ))
+                            : Text(
+                                settledSummaryText,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
-                                  fontSize: 12.8,
-                                  fontWeight: FontWeight.w600,
-                                  color: t.warn,
+                                  fontSize: 12.6,
+                                  fontWeight: FontWeight.w500,
+                                  fontFeatures: const [FontFeature.tabularFigures()],
+                                  color: effectiveOpen ? ink.primaryAction : ink.thoughtProse,
                                 ),
-                              )
-                            : _LiveProcessSummaryText(
-                                runningTool: runningTool,
-                                runningToolCount: runningToolCount,
-                                hasAssistantText: turn.assistantText.isNotEmpty,
-                                hasReasoning: reasonCount > 0,
-                              ))
-                        : Text(
-                            settledSummaryText,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 12.6,
-                              fontWeight: FontWeight.w500,
-                              fontFeatures: const [FontFeature.tabularFigures()],
-                              color: effectiveOpen ? t.text2 : t.text3,
+                              ),
+                      ),
+                    ),
+                    if (segStreaming) ...[
+                      const SizedBox(width: 6),
+                      _LiveElapsedClock(
+                        startedAtMs: turn.userMessage?.createdAt,
+                        paused: widget.waitingInteractionLabel != null,
+                        style: TextStyle(
+                          fontFamily: 'monospace',
+                          fontSize: 11.0,
+                          fontWeight: FontWeight.w500,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                          color: ink.metaQuiet,
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                    ] else ...[
+                      if (errTools > 0) ...[
+                        const SizedBox(width: 6),
+                        Text(
+                          '$errTools 项异常',
+                          style: TextStyle(
+                            fontSize: 11.0,
+                            fontWeight: FontWeight.w600,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                            color: t.err,
+                          ),
+                        ),
+                      ],
+                      if (effectiveOpen && combinedReasoning.isNotEmpty) ...[
+                        const SizedBox(width: 4),
+                        Semantics(
+                          button: true,
+                          label: _copiedReasoning ? '已复制思考' : '复制思考',
+                          child: GrassBagSpringTap(
+                            key: ValueKey('process-copy-${widget.segmentKey}'),
+                            onTap: () => _copyReasoningText(combinedReasoning),
+                            pressedScale: 0.92,
+                            enablePointerGlow: false,
+                            haptic: true,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+                              child: GrassBagCopyMorphIcon(
+                                copied: _copiedReasoning,
+                                color: ink.iconQuiet,
+                                copiedColor: t.ok,
+                                size: 11.8,
+                              ),
                             ),
                           ),
-                  ),
+                        ),
+                      ],
+                      if (showFullscreenBtn)
+                        Semantics(
+                          button: true,
+                          label: '全屏查看思考',
+                          child: GrassBagSpringTap(
+                            key: ValueKey('process-fullscreen-${widget.segmentKey}'),
+                            onTap: () => _openFullscreenThinkingSheet(context, combinedReasoning),
+                            pressedScale: 0.92,
+                            enablePointerGlow: false,
+                            haptic: true,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+                              child: Icon(
+                                CupertinoIcons.arrow_up_left_arrow_down_right,
+                                size: 11.2,
+                                color: ink.iconQuiet,
+                              ),
+                            ),
+                          ),
+                        ),
+                      const SizedBox(width: 3),
+                    ],
+                    AnimatedRotation(
+                      turns: effectiveOpen ? 0.25 : 0.0,
+                      duration: GrassBagMotion.duration(
+                        context,
+                        GrassBagMotion.disclosureDuration,
+                      ),
+                      curve: Curves.easeOutCubic,
+                      child: Icon(
+                        CupertinoIcons.chevron_right,
+                        size: 11.0,
+                        color: effectiveOpen ? ink.thoughtProse : ink.chevronQuiet,
+                      ),
+                    ),
+                  ],
                 ),
-                if (segStreaming) ...[
-                  const SizedBox(width: 6),
-                  _LiveElapsedClock(
-                    startedAtMs: turn.userMessage?.createdAt,
-                    paused: widget.waitingInteractionLabel != null,
-                  ),
-                  const SizedBox(width: 5),
-                ] else if (errTools > 0) ...[
-                  const SizedBox(width: 6),
-                  Text(
-                    '$errTools 项异常',
-                    style: TextStyle(
-                      fontSize: 11.2,
-                      fontWeight: FontWeight.w600,
-                      fontFeatures: const [FontFeature.tabularFigures()],
-                      color: t.err,
+              ),
+              if (collapsedPreview != null)
+                SelectionContainer.disabled(
+                  child: Padding(
+                    key: ValueKey('process-collapsed-preview-${widget.segmentKey}'),
+                    padding: const EdgeInsets.only(top: 1, bottom: 2),
+                    child: CustomPaint(
+                      painter: ThinkingTimelineRailPainter(
+                        color: ink.railColor,
+                        axisX: 7.0,
+                        strokeWidth: ink.highContrast ? 1.3 : 1.0,
+                        fadeEnds: !ink.highContrast,
+                        fadeBottomOnly: true,
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.only(left: 21.5, right: 6, top: 0.5, bottom: 2),
+                        child: () {
+                          final previewTextWidget = Text(
+                            collapsedPreview.text,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12.0,
+                              height: 1.46,
+                              color: collapsedPreview.isError
+                                  ? t.err.withValues(alpha: 0.80)
+                                  : ink.previewProse,
+                            ),
+                          );
+                          if (ink.highContrast ||
+                              GrassBagGlassConfig.thermalReliefLevel >= 2 ||
+                              collapsedPreview.text.length < 34) {
+                            return previewTextWidget;
+                          }
+                          return ShaderMask(
+                            blendMode: BlendMode.dstIn,
+                            shaderCallback: (bounds) => const LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              stops: [0.0, 0.55, 1.0],
+                              colors: [
+                                Color(0xFFFFFFFF),
+                                Color(0xEBFFFFFF),
+                                Color(0x8AFFFFFF),
+                              ],
+                            ).createShader(bounds),
+                            child: previewTextWidget,
+                          );
+                        }(),
+                      ),
                     ),
                   ),
-                  const SizedBox(width: 6),
-                ],
-                AnimatedRotation(
-                  turns: effectiveOpen ? 0.5 : 0.0,
-                  duration: GrassBagMotion.duration(
-                    context,
-                    GrassBagMotion.disclosureDuration,
-                  ),
-                  curve: Curves.easeOutCubic,
-                  child: Icon(
-                    CupertinoIcons.chevron_down,
-                    size: 12,
-                    color: t.text3.withValues(alpha: effectiveOpen ? 0.82 : 0.58),
-                  ),
                 ),
-              ],
-            ),
+            ],
           ),
         ),
         _SmoothDisclosure(
@@ -4826,19 +5035,20 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
           animateOnMount: segStreaming,
           builder: () => CustomPaint(
             painter: ThinkingTimelineRailPainter(
-              color: railColor,
-              axisX: 8.0,
-              strokeWidth: highContrast ? 1.35 : 1.1,
-              fadeEnds: !highContrast,
+              color: ink.railColor,
+              axisX: 7.0,
+              strokeWidth: ink.highContrast ? 1.3 : 1.0,
+              fadeEnds: !ink.highContrast,
             ),
             child: Padding(
-              padding: const EdgeInsets.only(left: 20, top: 3, bottom: 2),
+              padding: const EdgeInsets.only(left: 21.5, top: 3, bottom: 2),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   ..._buildGroupedProcessStepWidgets(
                     context: context,
                     t: t,
+                    ink: ink,
                     visibleSteps: visibleSteps,
                     lastVisibleStep: lastVisibleStep,
                     runningTool: runningTool,
@@ -4851,20 +5061,17 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
                       !(lastVisibleStep is ReasoningStep &&
                           !lastVisibleStep.isIntermediateProse))
                     Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 2),
+                      padding: const EdgeInsets.symmetric(vertical: 4),
                       child: Row(
                         children: [
                           SizedBox(
                             width: 14,
                             height: 14,
                             child: Center(
-                              child: Container(
-                                width: 4.5,
-                                height: 4.5,
-                                decoration: BoxDecoration(
-                                  color: t.primary.withValues(alpha: 0.72),
-                                  shape: BoxShape.circle,
-                                ),
+                              child: Icon(
+                                CupertinoIcons.sparkles,
+                                size: 11.5,
+                                color: ink.accent.withValues(alpha: 0.78),
                               ),
                             ),
                           ),
@@ -4875,35 +5082,11 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
                               style: TextStyle(
                                 fontSize: 12.0,
                                 fontWeight: FontWeight.w500,
-                                color: t.text3,
+                                color: ink.thoughtProse,
                               ),
                             ),
                           ),
                         ],
-                      ),
-                    ),
-                  if (showBottomCollapse)
-                    SelectionContainer.disabled(
-                      child: Padding(
-                        padding: const EdgeInsets.only(top: 4, bottom: 2),
-                        child: Align(
-                          alignment: Alignment.centerLeft,
-                          child: ThinkingFramelessAction(
-                            tapKey: ValueKey('process-bottom-collapse-${widget.segmentKey}'),
-                            semanticsLabel: reasonCount > 0 ? '收起思考与过程' : '收起执行过程',
-                            icon: CupertinoIcons.chevron_up,
-                            label: reasonCount > 0 ? '收起思考与过程' : '收起执行过程',
-                            color: t.text3.withValues(alpha: 0.85),
-                            fontSize: 11.4,
-                            fontWeight: FontWeight.w500,
-                            padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 5),
-                            onTap: () => _collapseWithViewportAnchor(
-                              context: context,
-                              headerKey: _headerKey,
-                              onCollapse: onToggleOpen,
-                            ),
-                          ),
-                        ),
                       ),
                     ),
                 ],
@@ -4941,6 +5124,7 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
   List<Widget> _buildGroupedProcessStepWidgets({
     required BuildContext context,
     required GrassBagTokens t,
+    required ThinkingInkPalette ink,
     required List<NormalizedStep> visibleSteps,
     required NormalizedStep? lastVisibleStep,
     required ToolStep? runningTool,
@@ -4948,16 +5132,73 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
     required GrassBagGlassTier tier,
   }) {
     final out = <Widget>[];
-    var i = 0;
+
+    // During active streaming, keep vertical footprint razor-compact: if >= 2 settled steps
+    // already finished ahead of the active step, condense earlier settled steps into one quiet
+    // inline digest line while keeping the active thinking/tool step front and center.
+    var startIndex = 0;
+    if (segStreaming && visibleSteps.length >= 3) {
+      final settledPrefix = <ToolStep>[];
+      while (startIndex < visibleSteps.length - 1) {
+        final st = visibleSteps[startIndex];
+        if (st is ToolStep && st.status != 'running') {
+          settledPrefix.add(st);
+          startIndex++;
+        } else {
+          break;
+        }
+      }
+      if (settledPrefix.length >= 2) {
+        final lastSettled = settledPrefix.last;
+        final target = compactTimelineFileTarget(_humanizeToolDisplayTitle(lastSettled));
+        out.add(
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 3.5),
+            child: Row(
+              children: [
+                SizedBox(
+                  width: 14,
+                  height: 16,
+                  child: Center(
+                    child: Icon(
+                      CupertinoIcons.checkmark_alt,
+                      size: 12,
+                      color: ink.iconQuiet,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 7),
+                Expanded(
+                  child: Text(
+                    '已完成 ${settledPrefix.length} 步 · ${_shortVerbForTool(lastSettled.name)} $target',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11.8,
+                      color: ink.metaQuiet,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      } else {
+        startIndex = 0;
+      }
+    }
+
+    var i = startIndex;
     while (i < visibleSteps.length) {
       final step = visibleSteps[i];
-      // Group >= 3 consecutive settled read/search/glob tool steps into a collapsible burst pill!
+      // Render <= 5 consecutive read/search steps flat as ultra-compact 26px micro-index rows
+      // (ZERO nested Matryoshka folders!). Only condense overflow when >= 6 consecutive reads occur.
       if (_isBurstGroupableReadStep(step)) {
         var j = i + 1;
         while (j < visibleSteps.length && _isBurstGroupableReadStep(visibleSteps[j])) {
           j++;
         }
-        if (j - i >= 3) {
+        if (j - i >= 6) {
           final burstSteps = visibleSteps.sublist(i, j).cast<ToolStep>();
           out.add(
             _ToolBurstGroupRow(
@@ -5004,7 +5245,7 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
       } else if (step is ActionCardStep) {
         out.add(
           Padding(
-            padding: const EdgeInsets.symmetric(vertical: 6),
+            padding: const EdgeInsets.symmetric(vertical: 5),
             child: SduiNodeRenderer(
               node: step.sdui,
               tier: tier,
@@ -5017,22 +5258,22 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
         if (step.level == 'compaction') {
           out.add(
             Padding(
-              padding: const EdgeInsets.symmetric(vertical: 6),
+              padding: const EdgeInsets.symmetric(vertical: 4),
               child: Row(
                 children: [
                   Icon(
                     CupertinoIcons.arrow_down_right_arrow_up_left,
                     size: 12,
-                    color: t.primary,
+                    color: ink.accent,
                   ),
-                  const SizedBox(width: 6),
+                  const SizedBox(width: 7),
                   Expanded(
                     child: Text(
                       step.text,
                       style: TextStyle(
-                        fontSize: 11.8,
+                        fontSize: 11.6,
                         fontWeight: FontWeight.w500,
-                        color: t.text3,
+                        color: ink.metaQuiet,
                       ),
                     ),
                   ),
@@ -5043,20 +5284,17 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
         } else {
           out.add(
             Padding(
-              padding: const EdgeInsets.symmetric(vertical: 4),
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-                decoration: buildThinkingDetailWellDecoration(
-                  context: context,
-                  t: t,
-                  isError: false,
-                  borderRadius: 10,
-                ),
+              padding: const EdgeInsets.symmetric(vertical: 3.5),
+              child: ThinkingDetailWellSurface(
+                tokens: t,
+                isError: false,
+                borderRadius: 10,
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6.5),
                 child: Text(
                   step.text,
                   style: TextStyle(
-                    fontSize: 12,
-                    color: step.level == 'warn' ? t.warn : t.text2,
+                    fontSize: 11.8,
+                    color: step.level == 'warn' ? t.warn : ink.thoughtProse,
                   ),
                 ),
               ),
@@ -5070,8 +5308,9 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
   }
 }
 
-/// Collapsible group row condensing >= 3 consecutive read/grep/glob exploration steps into
-/// a calm 1-line summary (`已连续探索 N 处 · 读取 X · 检索 Y`) while preserving 1-tap full inspection!
+/// Flat inline overflow expander for massive (>= 6) consecutive read/search bursts.
+/// Shows the first 2 steps flat and folds the remainder behind a single calm inline row
+/// with ZERO nested sub-rail and ZERO redundant bottom collapse bar.
 class _ToolBurstGroupRow extends ConsumerStatefulWidget {
   const _ToolBurstGroupRow({
     super.key,
@@ -5093,33 +5332,12 @@ class _ToolBurstGroupRow extends ConsumerStatefulWidget {
 }
 
 class _ToolBurstGroupRowState extends ConsumerState<_ToolBurstGroupRow> {
-  final GlobalKey _headerKey = GlobalKey();
   bool _open = false;
-
-  void _collapseBurstGroup({bool anchorViewport = false}) {
-    void doCollapse() {
-      if (_open && mounted) {
-        setState(() => _open = false);
-      }
-      ref
-          .read(appProvider.notifier)
-          .collapseSteps(widget.steps.map((st) => st.callId));
-    }
-
-    if (anchorViewport) {
-      _collapseWithViewportAnchor(
-        context: context,
-        headerKey: _headerKey,
-        onCollapse: doCollapse,
-      );
-    } else {
-      doCollapse();
-    }
-  }
 
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final ink = ThinkingInkPalette.resolve(context, t);
     final anyChildExpanded = ref.watch(
       appProvider.select(
         (s) => widget.steps.any((st) => s.expandedStepIds.contains(st.callId)),
@@ -5135,191 +5353,67 @@ class _ToolBurstGroupRowState extends ConsumerState<_ToolBurstGroupRow> {
         );
     final effectiveOpen = _open || anyChildExpanded || hasSearchHit;
 
-    var reads = 0;
-    var searches = 0;
-    var totalMs = 0;
-    final sampleTargets = <String>[];
-    for (final st in widget.steps) {
-      final low = st.name.toLowerCase();
-      if (low.contains('grep') || low.contains('search') || low.contains('find') || low.contains('glob')) {
-        searches++;
-      } else {
-        reads++;
-      }
-      if (st.durationMs != null && st.durationMs! > 0) totalMs += st.durationMs!;
-      if (sampleTargets.length < 2) {
-        final disp = _humanizeToolDisplayTitle(st);
-        if (disp.isNotEmpty) {
-          final shortName = disp.contains('/') ? disp.split('/').last : disp;
-          if (!sampleTargets.contains(shortName)) sampleTargets.add(shortName);
-        }
-      }
-    }
-    final detailParts = <String>[
-      if (reads > 0) '读取 $reads',
-      if (searches > 0) '检索 $searches',
-    ];
-    final summaryLabel = '已连续探索 ${widget.steps.length} 处'
-        '${detailParts.isNotEmpty ? '（${detailParts.join(' · ')}）' : ''}';
-    final sampleSuffix = sampleTargets.isNotEmpty ? sampleTargets.join(', ') : '';
+    final headSteps = effectiveOpen ? widget.steps : widget.steps.take(2).toList();
+    final hiddenCount = widget.steps.length - 2;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        SelectionContainer.disabled(
-          child: GrassBagSpringTap(
-            key: _headerKey,
-            pressedScale: 0.985,
-            enablePointerGlow: false,
-            haptic: true,
-            onTap: () {
-              if (effectiveOpen) {
-                _collapseBurstGroup();
-              } else {
-                setState(() => _open = true);
-              }
-            },
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 4.5, horizontal: 2),
-              child: Row(
-                children: [
-                  SizedBox(
-                    width: 14,
-                    height: 16,
-                    child: Center(
-                      child: Icon(
-                        CupertinoIcons.layers_alt,
-                        size: 12,
-                        color: effectiveOpen
-                            ? (t.isDark ? t.primaryHi : t.primary)
-                            : t.text3.withValues(alpha: 0.78),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 7),
-                  if (!effectiveOpen && sampleSuffix.isNotEmpty) ...[
-                    Flexible(
-                      flex: 0,
-                      child: Text(
-                        summaryLabel,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 12.3,
-                          fontWeight: FontWeight.w500,
-                          color: t.text2,
-                        ),
-                      ),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 5.5),
-                      child: Text(
-                        '·',
-                        style: TextStyle(fontSize: 11.5, color: t.text3.withValues(alpha: 0.65)),
-                      ),
-                    ),
-                    Expanded(
-                      child: Text(
-                        sampleSuffix,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontFamily: 'monospace',
-                          fontSize: 11.2,
-                          color: t.text3.withValues(alpha: 0.85),
-                        ),
-                      ),
-                    ),
-                  ] else
-                    Expanded(
-                      child: Text(
-                        summaryLabel,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 12.3,
-                          fontWeight: FontWeight.w500,
-                          color: effectiveOpen ? t.text : t.text2,
-                        ),
-                      ),
-                    ),
-                  if (totalMs >= 100) ...[
-                    const SizedBox(width: 6),
-                    Text(
-                      totalMs < 1000 ? '${totalMs}ms' : '${(totalMs / 1000).toStringAsFixed(1)}s',
-                      style: TextStyle(
-                        fontSize: 10.6,
-                        fontFeatures: const [FontFeature.tabularFigures()],
-                        color: t.text3.withValues(alpha: 0.74),
-                      ),
-                    ),
-                  ],
-                  const SizedBox(width: 5),
-                  AnimatedRotation(
-                    turns: effectiveOpen ? 0.5 : 0.0,
-                    duration: GrassBagMotion.duration(context, GrassBagMotion.disclosureDuration),
-                    curve: Curves.easeOutCubic,
-                    child: Icon(
-                      CupertinoIcons.chevron_down,
-                      size: 11,
-                      color: t.text3.withValues(alpha: 0.60),
-                    ),
-                  ),
-                ],
-              ),
-            ),
+        for (final st in headSteps)
+          _ToolStepRow(
+            key: ValueKey('tool-${st.callId}'),
+            step: st,
+            isStreaming: widget.isStreaming,
+            onToggleExpand: () => widget.onToggleStep(st.callId),
+            onOpenTerminal: widget.onOpenTerminal,
+            onLoadToolDetail: widget.onLoadToolDetail,
           ),
-        ),
-        _SmoothDisclosure(
-          expanded: effectiveOpen,
-          builder: () {
-            final nestedHighContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
-            return CustomPaint(
-              painter: ThinkingTimelineRailPainter(
-                color: resolveThinkingTimelineRailColor(context, t, nested: true),
-                axisX: 9.0,
-                strokeWidth: nestedHighContrast ? 1.2 : 1.0,
-                fadeEnds: !nestedHighContrast,
-              ),
+        if (!hasSearchHit && hiddenCount > 0)
+          SelectionContainer.disabled(
+            child: GrassBagSpringTap(
+              key: ValueKey('burst-toggle-${widget.steps.first.callId}'),
+              pressedScale: 0.985,
+              enablePointerGlow: false,
+              haptic: true,
+              onTap: () {
+                if (effectiveOpen) {
+                  setState(() => _open = false);
+                  ref
+                      .read(appProvider.notifier)
+                      .collapseSteps(widget.steps.skip(2).map((st) => st.callId));
+                } else {
+                  setState(() => _open = true);
+                }
+              },
               child: Padding(
-                padding: const EdgeInsets.only(left: 19, top: 2, bottom: 2),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                padding: const EdgeInsets.symmetric(vertical: 3.5),
+                child: Row(
                   children: [
-                    for (final st in widget.steps)
-                      _ToolStepRow(
-                        key: ValueKey('tool-${st.callId}'),
-                        step: st,
-                        isStreaming: widget.isStreaming,
-                        onToggleExpand: () => widget.onToggleStep(st.callId),
-                        onOpenTerminal: widget.onOpenTerminal,
-                        onLoadToolDetail: widget.onLoadToolDetail,
-                      ),
-                    if (!hasSearchHit && widget.steps.length >= 3)
-                      SelectionContainer.disabled(
-                        child: Padding(
-                          padding: const EdgeInsets.only(top: 2, bottom: 3),
-                          child: Align(
-                            alignment: Alignment.centerLeft,
-                            child: ThinkingFramelessAction(
-                              tapKey: ValueKey('burst-bottom-collapse-${widget.steps.first.callId}'),
-                              icon: CupertinoIcons.chevron_up,
-                              label: '收起连续探索（${widget.steps.length} 处）',
-                              color: t.text3.withValues(alpha: 0.80),
-                              fontSize: 11.2,
-                              fontWeight: FontWeight.w500,
-                              padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 4),
-                              onTap: () => _collapseBurstGroup(anchorViewport: true),
-                            ),
-                          ),
+                    SizedBox(
+                      width: 14,
+                      height: 16,
+                      child: Center(
+                        child: Icon(
+                          effectiveOpen ? CupertinoIcons.chevron_up : CupertinoIcons.ellipsis,
+                          size: 11.5,
+                          color: ink.iconQuiet,
                         ),
                       ),
+                    ),
+                    const SizedBox(width: 7),
+                    Text(
+                      effectiveOpen ? '收起其余 $hiddenCount 项探索' : '展开其余 $hiddenCount 项只读探索',
+                      style: TextStyle(
+                        fontSize: 11.6,
+                        fontWeight: FontWeight.w500,
+                        color: ink.metaQuiet,
+                      ),
+                    ),
                   ],
                 ),
               ),
-            );
-          },
-        ),
+            ),
+          ),
       ],
     );
   }
@@ -5781,25 +5875,12 @@ class _ThinkingStepRow extends ConsumerStatefulWidget {
 }
 
 class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
-  final GlobalKey _headerKey = GlobalKey();
+  final GlobalKey _anchorKey = GlobalKey();
   final ScrollController _thinkScrollCtrl = ScrollController();
   bool _scrollScheduled = false;
   int _lastLiveTextLen = 0;
   bool _inlineFullExpanded = false;
   String _selectedPlainText = '';
-
-  void _handleBottomCollapse() {
-    _collapseWithViewportAnchor(
-      context: context,
-      headerKey: _headerKey,
-      onCollapse: () {
-        if (_inlineFullExpanded && mounted) {
-          setState(() => _inlineFullExpanded = false);
-        }
-        widget.onToggleExpand();
-      },
-    );
-  }
 
   @override
   void didUpdateWidget(covariant _ThinkingStepRow oldWidget) {
@@ -5814,85 +5895,6 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
   void dispose() {
     _thinkScrollCtrl.dispose();
     super.dispose();
-  }
-
-  void _openFullscreenThinking(BuildContext context, String text) {
-    final charCount = text.trim().length;
-    showGrassBagSheet<void>(
-      context,
-      title: '思考详情',
-      subtitle: '约 $charCount 字 · 可长按选取或一键复制',
-      icon: CupertinoIcons.sparkles,
-      expandable: true,
-      initialExpanded: true,
-      scrollableBody: false,
-      bodyBuilder: (ctx) {
-        final st = GrassBagTokens.of(ctx);
-        final tier = ProviderScope.containerOf(ctx, listen: false).read(appProvider).glassTier;
-        var copiedAll = false;
-        return StatefulBuilder(
-          builder: (ctx, setSheetState) => Column(
-            mainAxisSize: MainAxisSize.max,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Expanded(
-                child: GrassBagFresnelGlassSurface(
-                  borderRadius: 18,
-                  innerWell: true,
-                  tintColor: st.isDark
-                      ? const Color(0xFF101926).withValues(alpha: 0.42)
-                      : Colors.white.withValues(alpha: 0.62),
-                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
-                  child: _AutoScrollSelectableTextSheetBody(
-                    child: _ThinkingRichProse(
-                      text: text,
-                      fontSize: 13.5,
-                      lineHeight: 1.7,
-                      bodyColor: st.text2,
-                      headingColor: st.text,
-                      mutedColor: st.text3,
-                      codeBg: st.isDark
-                          ? Colors.white.withValues(alpha: 0.08)
-                          : st.primary.withValues(alpha: 0.08),
-                      codeFg: st.isDark ? st.primaryHi : st.primary,
-                      accentColor: st.primary,
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 12),
-              GrassBagSecondaryGlassButton(
-                label: copiedAll ? '已复制全部思考内容' : '复制全部思考内容',
-                icon: copiedAll ? CupertinoIcons.checkmark : CupertinoIcons.doc_on_doc,
-                height: 40,
-                tier: tier,
-                insideGlass: true,
-                accentForeground: copiedAll,
-                onTap: () {
-                  Clipboard.setData(ClipboardData(text: text));
-                  setSheetState(() => copiedAll = true);
-                  ProviderScope.containerOf(ctx, listen: false)
-                      .read(appProvider.notifier)
-                      .showToast('已复制全部思考内容', tone: ToastTone.ok);
-                },
-              ),
-            ],
-          ),
-        );
-      },
-    );
-  }
-
-  bool _copied = false;
-
-  void _handleCopyThinking(String text) {
-    Clipboard.setData(ClipboardData(text: text));
-    if (!_copied) {
-      setState(() => _copied = true);
-      Future<void>.delayed(const Duration(milliseconds: 1400), () {
-        if (mounted) setState(() => _copied = false);
-      });
-    }
   }
 
   int _lastAutoFollowMs = 0;
@@ -5915,8 +5917,6 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
           final max = _thinkScrollCtrl.position.maxScrollExtent;
           final delta = max - _thinkScrollCtrl.offset;
           if (max > 0 && delta > 1.5) {
-            // Avoid spawning a brand-new 120Hz ScrollPosition AnimationController on every
-            // reasoning token during 60s DeepSeek R1 traces: jump cleanly when warm or fast!
             if (GrassBagGlassConfig.thermalReliefLevel == 0 &&
                 !GrassBagMotion.reduceMotion(context) &&
                 delta < 48.0) {
@@ -5941,407 +5941,178 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
   @override
   Widget build(BuildContext context) {
     final step = widget.step;
-    final expanded = ref.watch(
-      appProvider.select((s) => s.expandedStepIds.contains(step.id)),
-    );
-    if (!expanded && _inlineFullExpanded) {
-      _inlineFullExpanded = false;
-    }
     final t = GrassBagTokens.of(context);
+    final ink = ThinkingInkPalette.resolve(context, t);
     final bodyText = step.text;
     final cleanBody = bodyText.trim();
+    if (cleanBody.isEmpty) return const SizedBox.shrink();
+
     final charCount = cleanBody.length;
     final isLiveThinking = widget.isActivelyThinking && step.durationMs == null;
-    final showLiveTicker = isLiveThinking && !expanded && cleanBody.isNotEmpty;
-    final dur = step.durationMs != null
-        ? (step.durationMs! < 1000
-            ? '${step.durationMs}ms'
-            : '${(step.durationMs! / 1000).toStringAsFixed(1)}s')
-        : null;
+    final userExpandedLive = isLiveThinking &&
+        ref.watch(appProvider.select((s) => s.expandedStepIds.contains(step.id)));
+    final showLiveTicker = isLiveThinking && !userExpandedLive;
     _maybeAutoFollowLiveTicker(showLiveTicker, bodyText.length);
 
-    final accentColor = t.isDark ? t.primaryHi : t.primary;
-    final showFullscreenAction =
-        expanded && (charCount > 220 || '\n'.allMatches(cleanBody).length >= 7);
+    if (showLiveTicker) {
+      // State 1 · Streaming compact 2-3 line living ticker directly on the optical rail
+      // (ZERO nested "思考中" sub-header, ZERO box, pure Alpha ShaderMask fade when >3 lines).
+      String tickerText = bodyText.trimRight();
+      if (tickerText.length > 280) {
+        var cut = tickerText.length - 240;
+        final nl = tickerText.indexOf('\n', cut);
+        if (nl >= 0 && nl < tickerText.length - 40) {
+          cut = nl + 1;
+        }
+        tickerText = '…${tickerText.substring(cut)}';
+      }
+      final lineCount = '\n'.allMatches(tickerText).length + 1;
+      final needsAlphaFade =
+          (lineCount > 3 || tickerText.length > 95) &&
+          GrassBagGlassConfig.thermalReliefLevel < 2;
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        GrassBagSpringTap(
-          key: _headerKey,
-          onTap: widget.onToggleExpand,
-          pressedScale: 0.988,
-          enablePointerGlow: false,
-          haptic: true,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 4.5, horizontal: 2),
-            child: Row(
-              children: [
-                SizedBox(
-                  width: 14,
-                  height: 16,
-                  child: Center(
-                    child: Icon(
-                      CupertinoIcons.sparkles,
-                      size: 11.5,
-                      color: (isLiveThinking || expanded)
-                          ? accentColor
-                          : t.text3.withValues(alpha: t.isDark ? 0.78 : 0.72),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 7),
-                if (isLiveThinking)
-                  Text(
-                    '思考中',
-                    style: TextStyle(
-                      fontSize: 12.3,
-                      fontWeight: FontWeight.w600,
-                      color: accentColor,
-                    ),
-                  )
-                else
-                  SelectionContainer.disabled(
-                    child: Text(
-                      dur != null ? '深度思考 · $dur' : '深度思考',
-                      style: TextStyle(
-                        fontSize: 12.3,
-                        fontWeight: FontWeight.w500,
-                        fontFeatures: const [FontFeature.tabularFigures()],
-                        color: expanded ? t.text : t.text2,
-                      ),
-                    ),
-                  ),
-                if (!expanded && !showLiveTicker && step.collapsedPreview.trim().isNotEmpty) ...[
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 5.5),
-                    child: Text(
-                      '·',
-                      style: TextStyle(fontSize: 11.5, color: t.text3.withValues(alpha: 0.62)),
-                    ),
-                  ),
-                  Expanded(
-                    child: SelectionContainer.disabled(
-                      child: Text(
-                        step.collapsedPreview,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 12.0,
-                          color: t.text3.withValues(alpha: 0.88),
-                        ),
-                      ),
-                    ),
-                  ),
-                ] else
-                  const Spacer(),
-                if (expanded && cleanBody.isNotEmpty) ...[
-                  SelectionContainer.disabled(
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        ThinkingFramelessAction(
-                          iconWidget: GrassBagCopyMorphIcon(
-                            copied: _copied,
-                            color: t.text3,
-                            copiedColor: t.ok,
-                            size: 11,
-                          ),
-                          label: _copied ? '已复制' : '复制',
-                          color: _copied ? t.ok : t.text3,
-                          fontSize: 11.0,
-                          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
-                          onTap: () => _handleCopyThinking(cleanBody),
-                        ),
-                        if (showFullscreenAction)
-                          ThinkingFramelessAction(
-                            icon: CupertinoIcons.arrow_up_left_arrow_down_right,
-                            label: '全屏',
-                            color: accentColor,
-                            fontSize: 11.0,
-                            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
-                            onTap: () => _openFullscreenThinking(context, cleanBody),
-                          ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 2),
-                ],
-                const SizedBox(width: 3),
-                AnimatedRotation(
-                  turns: expanded ? 0.5 : 0.0,
-                  duration: GrassBagMotion.duration(
-                    context,
-                    GrassBagMotion.disclosureDuration,
-                  ),
-                  curve: Curves.easeOutCubic,
-                  child: Icon(
-                    CupertinoIcons.chevron_down,
-                    size: 11,
-                    color: expanded ? accentColor : t.text3.withValues(alpha: 0.58),
-                  ),
-                ),
-              ],
+      Widget proseWindow = ConstrainedBox(
+        constraints: const BoxConstraints(maxHeight: 56),
+        child: IgnorePointer(
+          child: SingleChildScrollView(
+            controller: _thinkScrollCtrl,
+            physics: const NeverScrollableScrollPhysics(),
+            child: Text(
+              tickerText,
+              style: TextStyle(
+                fontSize: 12.4,
+                height: 1.50,
+                color: ink.thoughtProse,
+              ),
             ),
           ),
         ),
-        _SmoothDisclosure(
-          expanded: expanded || showLiveTicker,
-          animateOnMount: isLiveThinking,
-          builder: () {
-            Widget buildLiveTickerView() {
-              String tickerText = bodyText.trimRight();
-              if (tickerText.length > 320) {
-                var cut = tickerText.length - 280;
-                final nl = tickerText.indexOf('\n', cut);
-                if (nl >= 0 && nl < tickerText.length - 40) {
-                  cut = nl + 1;
-                }
-                tickerText = '…${tickerText.substring(cut)}';
-              }
-              final lineCount = '\n'.allMatches(tickerText).length + 1;
-              final needsTopAlphaFade =
-                  (lineCount > 3 || tickerText.length > 110) &&
-                  GrassBagGlassConfig.thermalReliefLevel < 2;
+      );
 
-              Widget proseWindow = ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 74),
-                child: IgnorePointer(
-                  child: SingleChildScrollView(
-                    controller: _thinkScrollCtrl,
-                    physics: const NeverScrollableScrollPhysics(),
-                    child: Text(
-                      tickerText,
-                      style: TextStyle(
-                        fontSize: 12.4,
-                        height: 1.56,
-                        color: t.text2.withValues(alpha: t.isDark ? 0.80 : 0.84),
-                      ),
-                    ),
-                  ),
-                ),
-              );
+      if (needsAlphaFade) {
+        proseWindow = RepaintBoundary(
+          child: ShaderMask(
+            blendMode: BlendMode.dstIn,
+            shaderCallback: (bounds) => const LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              stops: [0.0, 0.34, 1.0],
+              colors: [
+                Color(0x00FFFFFF),
+                Color(0xFFFFFFFF),
+                Color(0xFFFFFFFF),
+              ],
+            ).createShader(bounds),
+            child: proseWindow,
+          ),
+        );
+      } else {
+        proseWindow = RepaintBoundary(child: proseWindow);
+      }
 
-              if (needsTopAlphaFade) {
-                proseWindow = RepaintBoundary(
-                  child: ShaderMask(
-                    blendMode: BlendMode.dstIn,
-                    shaderCallback: (bounds) => const LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      stops: [0.0, 0.28, 1.0],
-                      colors: [
-                        Color(0x00FFFFFF),
-                        Color(0xFFFFFFFF),
-                        Color(0xFFFFFFFF),
-                      ],
-                    ).createShader(bounds),
-                    child: proseWindow,
-                  ),
-                );
-              } else {
-                proseWindow = RepaintBoundary(child: proseWindow);
-              }
-
-              return Padding(
-                key: const ValueKey('thinking-live-ticker'),
-                padding: const EdgeInsets.only(left: 23, top: 2, right: 2, bottom: 6),
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: widget.onToggleExpand,
-                  child: proseWindow,
-                ),
-              );
-            }
-
-            Widget buildExpandedThinkingFlow() {
-              // Frameless editorial thinking prose: flows directly beside the outer optical
-              // hairline timeline rail with ZERO boxed container, ZERO borders, ZERO dividers,
-              // and ZERO nested vertical SingleChildScrollView traps.
-              final clipped = _inlineFullExpanded
-                  ? (text: cleanBody, clipped: false, totalLines: 0)
-                  : _clipInlinePreview(cleanBody, maxLines: 38, maxChars: 2400);
-              final displayBody = clipped.text;
-              final showQuoteAction =
-                  cleanBody.isNotEmpty && (charCount >= 160 || '\n'.allMatches(cleanBody).length >= 5);
-
-              return Padding(
-                key: const ValueKey('thinking-expanded-card'),
-                padding: const EdgeInsets.only(left: 23, top: 2, right: 2, bottom: 8),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (charCount > 0)
-                      SelectionContainer.disabled(
-                        child: Padding(
-                          padding: const EdgeInsets.only(bottom: 5),
-                          child: Row(
-                            children: [
-                              Text(
-                                '思考详情',
-                                style: TextStyle(
-                                  fontSize: 10.6,
-                                  fontWeight: FontWeight.w500,
-                                  color: t.text3.withValues(alpha: 0.72),
-                                ),
-                              ),
-                              Padding(
-                                padding: const EdgeInsets.symmetric(horizontal: 5),
-                                child: Text(
-                                  '·',
-                                  style: TextStyle(
-                                    fontSize: 10.6,
-                                    color: t.text3.withValues(alpha: 0.50),
-                                  ),
-                                ),
-                              ),
-                              Text(
-                                '约 $charCount 字',
-                                style: TextStyle(
-                                  fontSize: 10.6,
-                                  fontFeatures: const [FontFeature.tabularFigures()],
-                                  color: t.text3.withValues(alpha: 0.72),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    GrassBagSelectableScope(
-                      onSelectionChanged: (content) {
-                        _selectedPlainText = content?.plainText ?? '';
-                      },
-                      contextMenuBuilder: buildGrassBagSelectableContextMenuWithQuote(
-                        onQuoteSelectedText: (excerpt) {
-                          ref.read(appProvider.notifier).insertComposerQuote(
-                                excerpt,
-                                sourceLabel: '思考过程',
-                                turnId: widget.turnId,
-                              );
-                        },
-                        getSelectedText: () => _selectedPlainText,
-                      ),
-                      key: ValueKey('think-body-${step.id}'),
-                      child: _ThinkingRichProse(
-                        text: displayBody,
-                        turnId: widget.turnId,
-                        fontSize: 12.6,
-                        lineHeight: 1.66,
-                        bodyColor: t.text2.withValues(alpha: t.isDark ? 0.88 : 0.90),
-                        headingColor: t.text.withValues(alpha: t.isDark ? 0.94 : 0.92),
-                        mutedColor: t.text3,
-                        codeBg: t.isDark
-                            ? Colors.white.withValues(alpha: 0.065)
-                            : t.text.withValues(alpha: 0.055),
-                        codeFg: accentColor,
-                        accentColor: accentColor,
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    if (clipped.clipped)
-                      SelectionContainer.disabled(
-                        child: Wrap(
-                          spacing: 12,
-                          runSpacing: 4,
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          children: [
-                            ThinkingFramelessAction(
-                              tapKey: ValueKey('thinking-expand-rest-${step.id}'),
-                              icon: CupertinoIcons.chevron_down,
-                              label: '展开剩余思考（共 $charCount 字）',
-                              color: accentColor,
-                              fontSize: 11.4,
-                              fontWeight: FontWeight.w600,
-                              padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 4),
-                              onTap: () => setState(() => _inlineFullExpanded = true),
-                            ),
-                            ThinkingFramelessAction(
-                              tapKey: ValueKey('thinking-bottom-collapse-${step.id}'),
-                              semanticsLabel: '收起思考',
-                              icon: CupertinoIcons.chevron_up,
-                              label: '收起思考',
-                              color: t.text3,
-                              fontSize: 11.4,
-                              fontWeight: FontWeight.w500,
-                              padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 4),
-                              onTap: _handleBottomCollapse,
-                            ),
-                          ],
-                        ),
-                      )
-                    else
-                      SelectionContainer.disabled(
-                        child: Row(
-                          children: [
-                            if (showQuoteAction)
-                              ThinkingFramelessAction(
-                                icon: CupertinoIcons.quote_bubble,
-                                label: '引用',
-                                color: t.text3,
-                                fontSize: 11.2,
-                                padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 4),
-                                onTap: () {
-                                  final selected = _selectedPlainText.trim();
-                                  final excerpt = selected.isNotEmpty ? selected : cleanBody;
-                                  ref.read(appProvider.notifier).insertComposerQuote(
-                                        excerpt,
-                                        sourceLabel: '思考过程',
-                                        turnId: widget.turnId,
-                                      );
-                                },
-                              ),
-                            if (showQuoteAction) const SizedBox(width: 12),
-                            ThinkingFramelessAction(
-                              tapKey: ValueKey('thinking-bottom-collapse-${step.id}'),
-                              semanticsLabel: '收起思考',
-                              icon: CupertinoIcons.chevron_up,
-                              label: '收起思考',
-                              color: t.text3,
-                              fontSize: 11.2,
-                              fontWeight: FontWeight.w500,
-                              padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 4),
-                              onTap: _handleBottomCollapse,
-                            ),
-                          ],
-                        ),
-                      ),
-                  ],
-                ),
-              );
-            }
-
-            final contentChild = !expanded ? buildLiveTickerView() : buildExpandedThinkingFlow();
-            if (GrassBagMotion.reduceMotion(context)) {
-              return contentChild;
-            }
-
-            // Unified AnimatedSize + single AnimatedSwitcher so tapping live thinking flow
-            // morphs fluidly into the full editorial flow with ZERO 1-frame snap!
-            return AnimatedSize(
-              duration: GrassBagMotion.duration(context, const Duration(milliseconds: 220)),
-              curve: Curves.easeOutCubic,
-              alignment: Alignment.topCenter,
-              child: AnimatedSwitcher(
-                duration: GrassBagMotion.duration(context, const Duration(milliseconds: 200)),
-                switchInCurve: GrassBagMotion.nonOverlappingInCurve,
-                switchOutCurve: GrassBagMotion.nonOverlappingOutCurve,
-                layoutBuilder: (currentChild, previousChildren) => Stack(
-                  alignment: Alignment.topCenter,
-                  children: [
-                    ...previousChildren,
-                    if (currentChild != null) currentChild,
-                  ],
-                ),
-                // Keep rendering the compact live ticker while `!expanded` (including during
-                // collapse right after thinking finishes!) so collapse NEVER mounts the full
-                // multi-hundred-pixel expanded thinking flow on frame 0!
-                child: contentChild,
-              ),
-            );
-          },
+      return Padding(
+        key: const ValueKey('thinking-live-ticker'),
+        padding: const EdgeInsets.only(top: 3, bottom: 4),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onToggleExpand,
+          child: proseWindow,
         ),
-      ],
+      );
+    }
+
+    // State 2 · Expanded review: direct frameless editorial prose right along the optical rail!
+    // ZERO nested "深度思考" sub-header, ZERO "思考详情 · 约 X 字" filler, ZERO bottom noise bar!
+    final clipped = _inlineFullExpanded
+        ? (text: cleanBody, clipped: false, totalLines: 0)
+        : _clipInlinePreview(cleanBody, maxLines: 18, maxChars: 1400);
+    final displayBody = clipped.text;
+
+    return Padding(
+      key: const ValueKey('thinking-expanded-card'),
+      padding: const EdgeInsets.only(top: 2, bottom: 9),
+      child: Column(
+        key: _anchorKey,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          GrassBagSelectableScope(
+            onSelectionChanged: (content) {
+              _selectedPlainText = content?.plainText ?? '';
+            },
+            contextMenuBuilder: buildGrassBagSelectableContextMenuWithQuote(
+              onQuoteSelectedText: (excerpt) {
+                ref.read(appProvider.notifier).insertComposerQuote(
+                      excerpt,
+                      sourceLabel: '思考过程',
+                      turnId: widget.turnId,
+                    );
+              },
+              getSelectedText: () => _selectedPlainText,
+            ),
+            key: ValueKey('think-body-${step.id}'),
+            child: _ThinkingRichProse(
+              text: displayBody,
+              turnId: widget.turnId,
+              fontSize: 12.6,
+              lineHeight: 1.54,
+              bodyColor: ink.thoughtProse,
+              headingColor: ink.primaryAction,
+              mutedColor: ink.metaQuiet,
+              codeBg: t.isDark
+                  ? Colors.white.withValues(alpha: 0.065)
+                  : t.text.withValues(alpha: 0.055),
+              codeFg: ink.accent,
+              accentColor: ink.accent,
+            ),
+          ),
+          if (clipped.clipped)
+            SelectionContainer.disabled(
+              child: Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: ThinkingFramelessAction(
+                    tapKey: ValueKey('thinking-expand-rest-${step.id}'),
+                    icon: CupertinoIcons.chevron_down,
+                    label: '展开完整思考（共 $charCount 字）',
+                    color: ink.accent,
+                    fontSize: 11.2,
+                    fontWeight: FontWeight.w500,
+                    padding: const EdgeInsets.symmetric(horizontal: 0, vertical: 3),
+                    onTap: () => setState(() => _inlineFullExpanded = true),
+                  ),
+                ),
+              ),
+            )
+          else if (_inlineFullExpanded)
+            SelectionContainer.disabled(
+              child: Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: ThinkingFramelessAction(
+                    tapKey: ValueKey('thinking-bottom-collapse-${step.id}'),
+                    semanticsLabel: '收起长思考',
+                    icon: CupertinoIcons.chevron_up,
+                    label: '收起长思考',
+                    color: ink.metaQuiet,
+                    fontSize: 11.2,
+                    fontWeight: FontWeight.w500,
+                    padding: const EdgeInsets.symmetric(horizontal: 0, vertical: 3),
+                    onTap: () => _collapseWithViewportAnchor(
+                      context: context,
+                      headerKey: _anchorKey,
+                      onCollapse: () {
+                        if (mounted) setState(() => _inlineFullExpanded = false);
+                      },
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
     );
   }
 }
@@ -6842,68 +6613,105 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
     final isRunning = widget.isStreaming && step.status == 'running';
     _syncLivePollTimer(expanded, isRunning);
 
+    final ink = ThinkingInkPalette.resolve(context, t);
+    final IconData stepIcon;
     final String verb;
     if (isPhone) {
       switch (n) {
         case 'phone_batch':
+          stepIcon = CupertinoIcons.bolt_horizontal_circle;
           verb = '批控';
           break;
         case 'phone_scroll':
+          stepIcon = CupertinoIcons.arrow_up_arrow_down;
           verb = '滚动';
           break;
         case 'phone_virtual_display':
+          stepIcon = CupertinoIcons.rectangle_on_rectangle;
           verb = '虚屏';
           break;
         case 'phone_tap':
+          stepIcon = CupertinoIcons.hand_point_right;
           verb = '点按';
           break;
         case 'phone_long_press':
+          stepIcon = CupertinoIcons.hand_draw;
           verb = '长按';
           break;
         case 'phone_swipe':
+          stepIcon = CupertinoIcons.arrow_up_arrow_down;
           verb = '滑动';
           break;
         case 'phone_type':
+          stepIcon = CupertinoIcons.keyboard;
           verb = '输入';
           break;
         case 'phone_open':
+          stepIcon = CupertinoIcons.app_badge;
           verb = '打开';
           break;
         case 'phone_screen':
+          stepIcon = CupertinoIcons.viewfinder;
           verb = '识屏';
           break;
         case 'phone_screenshot':
+          stepIcon = CupertinoIcons.camera_viewfinder;
           verb = '截屏';
           break;
         case 'phone_apps':
+          stepIcon = CupertinoIcons.square_grid_2x2;
           verb = '应用';
           break;
         case 'phone_key':
+          stepIcon = CupertinoIcons.return_icon;
           verb = '按键';
           break;
         case 'phone_intent':
+          stepIcon = CupertinoIcons.bolt;
           verb = '快捷';
           break;
         case 'phone_wait':
+          stepIcon = CupertinoIcons.clock;
           verb = '等待';
           break;
         case 'phone_handoff':
+          stepIcon = CupertinoIcons.person_crop_circle_badge_checkmark;
           verb = '接管';
           break;
         case 'phone_return_app':
+          stepIcon = CupertinoIcons.arrow_uturn_left;
           verb = '返回';
           break;
         default:
+          stepIcon = CupertinoIcons.device_phone_portrait;
           verb = '操控';
           break;
       }
     } else if (isTodo) {
+      stepIcon = CupertinoIcons.checkmark_circle;
       verb = '待办';
     } else {
       final isRead = n == 'read' || n == 'read_file' || n.contains('read_file');
       final isDir = n == 'ls' || n == 'list_dir' || n == 'list_directory' || n == 'listdir';
       final isDel = n == 'delete' || n == 'delete_file' || n == 'remove_file' || n == 'rm';
       final isMcp = n.startsWith('mcp__') || n.startsWith('mcp.');
+      stepIcon = isDel
+          ? CupertinoIcons.trash
+          : isEdit
+              ? CupertinoIcons.pencil
+              : isCmd
+                  ? CupertinoIcons.chevron_left_slash_chevron_right
+                  : isWeb
+                      ? CupertinoIcons.globe
+                      : isSubagent
+                          ? CupertinoIcons.arrow_branch
+                          : isRead
+                              ? CupertinoIcons.doc_text
+                              : isDir
+                                  ? CupertinoIcons.folder
+                                  : isMcp
+                                      ? CupertinoIcons.cube_box
+                                      : CupertinoIcons.search;
       verb = isDel
           ? '删除'
           : isWrite
@@ -7115,42 +6923,26 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
               )
             : null);
 
-    final Widget? quickDiffLink = (quickFilePath != null && !expanded && !isErr && isEdit)
-        ? GestureDetector(
-            key: ValueKey('tool-quick-diff-${quickFilePath.path}'),
-            behavior: HitTestBehavior.opaque,
-            onTap: () {
-              GrassBagHaptics.selection();
-              final hasWsDiff = ref.read(appProvider).workspaceDiffs.any(
-                    (d) =>
-                        d.path == quickFilePath.path ||
-                        quickFilePath.path.endsWith('/${d.path}') ||
-                        d.path.endsWith('/${quickFilePath.path}'),
-                  );
-              if (hasWsDiff) {
-                showDiffSheet(context, quickFilePath.path);
-              } else {
-                showWorkspaceFilePreviewSheet(
-                  context,
-                  path: quickFilePath.path,
-                  initialLine: quickFilePath.startLine,
-                  highlightEndLine: quickFilePath.endLine,
-                );
-              }
-            },
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 1),
-              child: Text(
-                'Diff',
-                style: TextStyle(
-                  fontSize: 10.6,
-                  fontWeight: FontWeight.w600,
-                  color: (t.isDark ? t.primaryHi : t.primary).withValues(alpha: 0.86),
-                ),
-              ),
-            ),
-          )
-        : null;
+    void openQuickDiffForFile() {
+      if (quickFilePath == null) return;
+      GrassBagHaptics.selection();
+      final hasWsDiff = ref.read(appProvider).workspaceDiffs.any(
+            (d) =>
+                d.path == quickFilePath.path ||
+                quickFilePath.path.endsWith('/${d.path}') ||
+                d.path.endsWith('/${quickFilePath.path}'),
+          );
+      if (hasWsDiff) {
+        showDiffSheet(context, quickFilePath.path);
+      } else {
+        showWorkspaceFilePreviewSheet(
+          context,
+          path: quickFilePath.path,
+          initialLine: quickFilePath.startLine,
+          highlightEndLine: quickFilePath.endLine,
+        );
+      }
+    }
 
     final Widget? summaryBadge = (isCmd &&
             summaryPill.isNotEmpty &&
@@ -7205,7 +6997,7 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
 
     Widget buildUnifiedCard({required Widget header, required Widget expandedBody}) {
       final surface = Container(
-        margin: const EdgeInsets.symmetric(vertical: 4.0),
+        margin: const EdgeInsets.symmetric(vertical: 3.5),
         decoration: ShapeDecoration(
           color: outerBg,
           shape: RoundedSuperellipseBorder(
@@ -7636,13 +7428,15 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
               );
             }
 
-            // === Frameless single-line timeline entry for lightweight / non-code tools ===
+            // === V2 Ultra-Compact 26px Precision Micro-Index Row (13px bespoke icon + 4-tier ink) ===
             final isRedundantTitle = displayTitle.trim().isEmpty ||
                 displayTitle.trim() == _humanizeToolName(step.name).trim() ||
                 displayTitle.trim().toLowerCase() == step.name.trim().toLowerCase();
             var shownTitle = isRedundantTitle
                 ? (isRunning ? '准备参数…' : _humanizeToolName(step.name))
-                : displayTitle;
+                : ((isFileTool || isDirTool || isWeb)
+                    ? compactTimelineFileTarget(rawDisplayTitle)
+                    : displayTitle);
             if (verb == 'MCP' && shownTitle.startsWith('MCP · ')) {
               shownTitle = shownTitle.substring('MCP · '.length);
             }
@@ -7659,40 +7453,33 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                     n.contains('search'));
             final titleStyle = TextStyle(
               fontFamily: isMonoTarget ? 'monospace' : null,
-              fontSize: isMonoTarget ? 11.7 : 12.2,
-              fontWeight: FontWeight.w400,
+              fontSize: isMonoTarget ? 11.7 : 12.1,
+              fontWeight: FontWeight.w500,
               color: isErr
                   ? t.err
-                  : (isRedundantTitle && isRunning
-                      ? t.text3
-                      : (isEdit
-                          ? t.text
-                          : t.text2.withValues(alpha: t.isDark ? 0.88 : 0.90))),
+                  : (isRedundantTitle && isRunning ? ink.metaQuiet : ink.primaryAction),
             );
-            final nodeDotColor = isRunning
-                ? (t.isDark ? t.primaryHi : t.primary)
+            final iconColor = isRunning
+                ? ink.accent
                 : isErr
                     ? t.err
                     : isCancelled
-                        ? t.text3.withValues(alpha: 0.45)
+                        ? ink.metaQuiet
                         : (isEdit || isWrite)
-                            ? (t.isDark
-                                ? t.primaryHi.withValues(alpha: 0.80)
-                                : t.primary.withValues(alpha: 0.72))
-                            : (t.isDark
-                                ? Colors.white.withValues(alpha: 0.34)
-                                : t.text.withValues(alpha: 0.28));
+                            ? ink.accent.withValues(alpha: t.isDark ? 0.88 : 0.84)
+                            : (expanded ? ink.primaryAction : ink.iconQuiet);
             final showInlineDiffDelta =
                 !expanded && !isErr && !isCancelled && isEdit && ThinkingDiffDeltaText.matches(summaryPill);
-            final showInlineQuietMeta = !expanded &&
-                !isErr &&
-                !isCancelled &&
-                !showInlineDiffDelta &&
-                summaryPill.isNotEmpty &&
-                summaryPill.length <= 16;
+            final compactMeta = (!expanded && !isErr && !isCancelled && !showInlineDiffDelta)
+                ? formatCompactStepMeta(summaryPill)
+                : '';
+            final quietMetaParts = <String>[
+              if (compactMeta.isNotEmpty) compactMeta,
+              if (!isRunning && durLabel != null) durLabel,
+            ];
 
             return Padding(
-              padding: const EdgeInsets.symmetric(vertical: 4.5, horizontal: 2),
+              padding: const EdgeInsets.symmetric(vertical: 3.5),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -7711,30 +7498,29 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                                 child: DecoratedBox(
                                   key: ValueKey('tool-rail-${step.callId}'),
                                   decoration: BoxDecoration(
-                                    color: nodeDotColor,
+                                    color: iconColor,
                                     shape: BoxShape.circle,
                                   ),
                                 ),
                               ),
-                              _BreathingStatusDot(size: 14, color: nodeDotColor),
+                              _BreathingStatusDot(size: 13, color: iconColor),
                             ],
                           ),
                         )
                       else
-                        ThinkingTimelineNodeDot(
+                        ThinkingStepIconNode(
                           railKey: ValueKey('tool-rail-${step.callId}'),
-                          color: nodeDotColor,
-                          size: isErr ? 5.6 : 4.6,
+                          icon: stepIcon,
+                          color: iconColor,
+                          size: 12.8,
                         ),
                       const SizedBox(width: 7),
                       Text(
                         verb,
                         style: TextStyle(
-                          fontSize: 12.2,
+                          fontSize: 12.0,
                           fontWeight: FontWeight.w500,
-                          color: isErr
-                              ? t.err
-                              : (expanded ? t.text : t.text2.withValues(alpha: 0.92)),
+                          color: isErr ? t.err : ink.thoughtProse,
                         ),
                       ),
                       const SizedBox(width: 5.5),
@@ -7763,26 +7549,43 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                       ),
                       if (showInlineDiffDelta) ...[
                         const SizedBox(width: 6),
-                        ThinkingDiffDeltaText(summary: summaryPill, tokens: t),
-                      ] else if (showInlineQuietMeta) ...[
+                        if (quickFilePath != null)
+                          GestureDetector(
+                            key: ValueKey('tool-quick-diff-${quickFilePath.path}'),
+                            behavior: HitTestBehavior.opaque,
+                            onTap: openQuickDiffForFile,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 1),
+                              child: ThinkingDiffDeltaText(
+                                summary: summaryPill,
+                                palette: ink,
+                              ),
+                            ),
+                          )
+                        else
+                          ThinkingDiffDeltaText(
+                            summary: summaryPill,
+                            palette: ink,
+                          ),
+                      ] else if (quickFilePath != null && !expanded && !isErr && isEdit) ...[
                         const SizedBox(width: 6),
-                        ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 84),
-                          child: Text(
-                            summaryPill,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 10.6,
-                              fontFeatures: const [FontFeature.tabularFigures()],
-                              color: t.text3.withValues(alpha: 0.72),
+                        GestureDetector(
+                          key: ValueKey('tool-quick-diff-${quickFilePath.path}'),
+                          behavior: HitTestBehavior.opaque,
+                          onTap: openQuickDiffForFile,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 1),
+                            child: Text(
+                              'Diff',
+                              style: TextStyle(
+                                fontFamily: 'monospace',
+                                fontSize: 10.6,
+                                fontWeight: FontWeight.w600,
+                                color: ink.accent.withValues(alpha: 0.85),
+                              ),
                             ),
                           ),
                         ),
-                      ],
-                      if (quickDiffLink != null) ...[
-                        const SizedBox(width: 5),
-                        quickDiffLink,
                       ],
                       if (isErr) ...[
                         const SizedBox(width: 6),
@@ -7801,26 +7604,59 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                           style: TextStyle(
                             fontSize: 10.6,
                             fontWeight: FontWeight.w500,
-                            color: t.text3,
+                            color: ink.metaQuiet,
                           ),
                         ),
                       ],
-                      if (durWidget != null) ...[
+                      if (isRunning) ...[
                         const SizedBox(width: 6),
-                        durWidget,
+                        _LiveElapsedClock(
+                          startedAtMs: _startedMsForTool(step.callId),
+                          minTenths: 5,
+                          style: TextStyle(
+                            fontFamily: 'monospace',
+                            fontSize: 10.4,
+                            fontWeight: FontWeight.w500,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                            color: ink.accent,
+                          ),
+                        ),
+                      ] else if (quietMetaParts.isNotEmpty) ...[
+                        if (showInlineDiffDelta) ...[
+                          const SizedBox(width: 4),
+                          Text(
+                            '·',
+                            style: TextStyle(
+                              fontFamily: 'monospace',
+                              fontSize: 10.4,
+                              color: ink.metaQuiet.withValues(alpha: ink.metaQuiet.a * 0.72),
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                        ] else
+                          const SizedBox(width: 6),
+                        Text(
+                          quietMetaParts.join(' · '),
+                          style: TextStyle(
+                            fontFamily: 'monospace',
+                            fontSize: 10.4,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                            color: isErr ? t.err.withValues(alpha: 0.78) : ink.metaQuiet,
+                          ),
+                        ),
                       ],
                       const SizedBox(width: 4),
                       AnimatedRotation(
-                        turns: expanded ? 0.5 : 0.0,
+                        turns: expanded ? 0.25 : 0.0,
                         duration: GrassBagMotion.duration(
                           context,
                           GrassBagMotion.disclosureDuration,
                         ),
                         curve: Curves.easeOutCubic,
                         child: Icon(
-                          CupertinoIcons.chevron_down,
-                          size: 10.5,
-                          color: t.text3.withValues(alpha: expanded ? 0.80 : 0.48),
+                          CupertinoIcons.chevron_right,
+                          size: 10.0,
+                          color: expanded ? ink.thoughtProse : ink.chevronQuiet,
                         ),
                       ),
                     ],
@@ -7835,7 +7671,7 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           fontFamily: 'monospace',
-                          fontSize: 11.2,
+                          fontSize: 11.0,
                           height: 1.38,
                           color: t.err,
                         ),
@@ -7844,7 +7680,7 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                   ),
                   if (step.images.isNotEmpty)
                     Padding(
-                      padding: const EdgeInsets.only(left: 21, top: 6, bottom: 2),
+                      padding: const EdgeInsets.only(left: 21, top: 5, bottom: 2),
                       child: _ToolResultImageStrip(
                         images: step.images,
                         toolTitle: _humanizeToolName(step.name),
@@ -8521,17 +8357,29 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
               )
             : null;
 
+        final isSimpleFileRead =
+            (n == 'read' || n == 'read_file' || n.contains('read_file')) && synthDiff == null;
+        final compactPathCaption = () {
+          if (resolvedFilePath.isEmpty) return '';
+          final sLine = argsMap['start_line'] ?? argsMap['startLine'] ?? argsMap['offset'];
+          final eLine = argsMap['end_line'] ?? argsMap['endLine'];
+          if (sLine != null && eLine != null) {
+            return '$resolvedFilePath · L$sLine-$eLine';
+          }
+          if (step.summary.trim().startsWith('L')) {
+            return '$resolvedFilePath · ${step.summary.trim()}';
+          }
+          return resolvedFilePath;
+        }();
+
         return Padding(
           key: ValueKey('tool-detail-well-${step.callId}'),
-          padding: const EdgeInsets.only(left: 21, top: 3, bottom: 7),
-          child: Container(
-            padding: const EdgeInsets.fromLTRB(11, 9, 11, 5),
-            decoration: buildThinkingDetailWellDecoration(
-              context: context,
-              t: t,
-              isError: isErr,
-              borderRadius: 10.5,
-            ),
+          padding: const EdgeInsets.only(left: 21, top: 4, bottom: 7),
+          child: ThinkingDetailWellSurface(
+            tokens: t,
+            isError: isErr,
+            borderRadius: 11.0,
+            padding: const EdgeInsets.fromLTRB(11, 8.5, 11, 5.5),
             child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -8539,11 +8387,11 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                 Row(
                   children: [
                     GrassBagActivityIndicator(
-                        radius: 7, color: t.isDark ? t.primaryHi : t.primary),
+                        radius: 6.5, color: ink.accent),
                     const SizedBox(width: 7),
                     Text(
-                      '正在加载操作参数与输出…',
-                      style: TextStyle(fontSize: 11.5, color: mutedInk),
+                      '正在加载详情…',
+                      style: TextStyle(fontSize: 11.2, color: ink.metaQuiet),
                     ),
                   ],
                 )
@@ -8555,9 +8403,9 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                         Text(
                           '改动预览',
                           style: TextStyle(
-                            fontSize: 10.5,
+                            fontSize: 10.4,
                             fontWeight: FontWeight.w600,
-                            color: mutedInk,
+                            color: ink.metaQuiet,
                           ),
                         ),
                         const SizedBox(width: 8),
@@ -8566,9 +8414,9 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                             '+${synthDiff.added}',
                             style: TextStyle(
                               fontFamily: 'monospace',
-                              fontSize: 10.5,
+                              fontSize: 10.4,
                               fontWeight: FontWeight.w600,
-                              color: okInk,
+                              color: ink.diffAdd,
                             ),
                           ),
                         if (synthDiff.added > 0 && synthDiff.removed > 0) const SizedBox(width: 5),
@@ -8577,9 +8425,9 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                             '-${synthDiff.removed}',
                             style: TextStyle(
                               fontFamily: 'monospace',
-                              fontSize: 10.5,
+                              fontSize: 10.4,
                               fontWeight: FontWeight.w600,
-                              color: errInk,
+                              color: ink.diffRemove,
                             ),
                           ),
                       ],
@@ -8589,8 +8437,8 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                   () {
                     final diffClip = _clipInlinePreview(
                       synthDiff.unified,
-                      maxLines: 14,
-                      maxChars: 1400,
+                      maxLines: 10,
+                      maxChars: 1100,
                     );
                     final span = diffClip.clipped
                         ? _highlightDiffSpan('${diffClip.text}\n…', isDark: t.isDark)
@@ -8606,21 +8454,35 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                       ),
                     );
                   }(),
-                  const SizedBox(height: 8),
-                ] else if (argsText.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                ] else if (isSimpleFileRead && compactPathCaption.isNotEmpty) ...[
                   SelectionContainer.disabled(
                     child: Text(
-                      '调用参数 (${step.name})',
+                      compactPathCaption,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        fontSize: 10.5,
-                        fontWeight: FontWeight.w600,
-                        color: mutedInk,
+                        fontFamily: 'monospace',
+                        fontSize: 10.2,
+                        color: ink.metaQuiet,
                       ),
                     ),
                   ),
-                  const SizedBox(height: 4),
+                  const SizedBox(height: 5),
+                ] else if (argsText.isNotEmpty) ...[
+                  SelectionContainer.disabled(
+                    child: Text(
+                      '参数',
+                      style: TextStyle(
+                        fontSize: 10.2,
+                        fontWeight: FontWeight.w600,
+                        color: ink.metaQuiet,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 3),
                   () {
-                    final argsClip = _clipInlinePreview(argsText, maxLines: 8, maxChars: 720);
+                    final argsClip = _clipInlinePreview(argsText, maxLines: 5, maxChars: 480);
                     return GrassBagSelectableScope(
                       onSelectionChanged: (c) => _selectedPlainText = c?.plainText ?? '',
                       contextMenuBuilder: _quoteContextMenuBuilder(),
@@ -8628,85 +8490,88 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                         argsClip.clipped ? '${argsClip.text}\n…' : argsClip.text,
                         style: TextStyle(
                           fontFamily: 'monospace',
-                          fontSize: 11.4,
-                          height: 1.44,
-                          color: t.isDark ? const Color(0xFF93C5FD) : const Color(0xFF1B56B5),
+                          fontSize: 11.2,
+                          height: 1.42,
+                          color: ink.accent,
                         ),
                       ),
                     );
                   }(),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 6),
                 ],
-                SelectionContainer.disabled(
-                  child: Text(
-                    isErr ? '错误输出' : '执行结果',
-                    style: TextStyle(
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w600,
-                      color: isErr ? errInk : mutedInk,
+                if (!isSimpleFileRead && synthDiff == null) ...[
+                  SelectionContainer.disabled(
+                    child: Text(
+                      isErr ? '错误输出' : '执行结果',
+                      style: TextStyle(
+                        fontSize: 10.2,
+                        fontWeight: FontWeight.w600,
+                        color: isErr ? errInk : ink.metaQuiet,
+                      ),
                     ),
                   ),
-                ),
-                const SizedBox(height: 4),
-                GrassBagSelectableScope(
-                  onSelectionChanged: (c) => _selectedPlainText = c?.plainText ?? '',
-                  contextMenuBuilder: _quoteContextMenuBuilder(),
-                  child: () {
-                    final searchScope = GrassBagChatSearchScope.maybeOf(context);
-                    final searchQ = searchScope?.query.trim() ?? '';
-                    final isActiveTurn = searchScope?.activeTurnId != null &&
-                        widget.turnId != null &&
-                        searchScope!.activeTurnId == widget.turnId;
-                    final memoOut = _resolveMemoizedOutput(
-                      effectiveOutput,
-                      isErr: isErr,
-                      isDark: t.isDark,
-                    );
-                    final outClip = _clipInlinePreview(
-                      memoOut.clean,
-                      maxLines: 16,
-                      maxChars: 1600,
-                    );
-                    if (!outClip.clipped && memoOut.jsonSpan != null && searchQ.isEmpty) {
-                      return Text.rich(
-                        memoOut.jsonSpan!,
-                        style: TextStyle(
-                          fontFamily: 'monospace',
-                          fontSize: 11.8,
-                          height: 1.48,
-                          color: t.codeFg,
-                        ),
+                  const SizedBox(height: 3),
+                ],
+                if (synthDiff == null || isErr)
+                  GrassBagSelectableScope(
+                    onSelectionChanged: (c) => _selectedPlainText = c?.plainText ?? '',
+                    contextMenuBuilder: _quoteContextMenuBuilder(),
+                    child: () {
+                      final searchScope = GrassBagChatSearchScope.maybeOf(context);
+                      final searchQ = searchScope?.query.trim() ?? '';
+                      final isActiveTurn = searchScope?.activeTurnId != null &&
+                          widget.turnId != null &&
+                          searchScope!.activeTurnId == widget.turnId;
+                      final memoOut = _resolveMemoizedOutput(
+                        effectiveOutput,
+                        isErr: isErr,
+                        isDark: t.isDark,
                       );
-                    }
-                    final displayOut = outClip.clipped
-                        ? '${outClip.text}\n…（共 ${outClip.totalLines} 行，点击下方「全屏查看」阅读完整输出）'
-                        : outClip.text;
-                    final outStyle = TextStyle(
-                      fontFamily: 'monospace',
-                      fontSize: 11.8,
-                      height: 1.48,
-                      color: isErr ? errInk : t.codeFg,
-                    );
-                    if (searchQ.isNotEmpty) {
-                      return Text.rich(
-                        TextSpan(
-                          style: outStyle,
-                          children: _buildHighlightedTextSpans(
-                            displayOut,
-                            searchQ,
-                            t,
-                            isActiveTurn: isActiveTurn,
-                            baseStyle: outStyle,
+                      final outClip = _clipInlinePreview(
+                        memoOut.clean,
+                        maxLines: 10,
+                        maxChars: 1100,
+                      );
+                      if (!outClip.clipped && memoOut.jsonSpan != null && searchQ.isEmpty) {
+                        return Text.rich(
+                          memoOut.jsonSpan!,
+                          style: TextStyle(
+                            fontFamily: 'monospace',
+                            fontSize: 11.5,
+                            height: 1.46,
+                            color: t.codeFg,
                           ),
-                        ),
+                        );
+                      }
+                      final displayOut = outClip.clipped
+                          ? '${outClip.text}\n…（共 ${outClip.totalLines} 行）'
+                          : outClip.text;
+                      final outStyle = TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 11.5,
+                        height: 1.46,
+                        color: isErr ? errInk : t.codeFg,
                       );
-                    }
-                    return Text(displayOut, style: outStyle);
-                  }(),
-                ),
-                const SizedBox(height: 6),
+                      if (searchQ.isNotEmpty) {
+                        return Text.rich(
+                          TextSpan(
+                            style: outStyle,
+                            children: _buildHighlightedTextSpans(
+                              displayOut,
+                              searchQ,
+                              t,
+                              isActiveTurn: isActiveTurn,
+                              baseStyle: outStyle,
+                            ),
+                          ),
+                        );
+                      }
+                      return Text(displayOut, style: outStyle);
+                    }(),
+                  ),
+                const SizedBox(height: 5),
                 Wrap(
-                  spacing: 4,
+                  spacing: 6,
                   runSpacing: 2,
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
@@ -8715,23 +8580,23 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                       enablePointerGlow: false,
                       onTap: () => copyText(effectiveOutput),
                       child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6.5),
+                        padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 4),
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             GrassBagCopyMorphIcon(
                               copied: _copied,
-                              color: mutedInk,
+                              color: ink.iconQuiet,
                               copiedColor: okInk,
-                              size: 12,
+                              size: 11.2,
                             ),
                             const SizedBox(width: 4),
                             Text(
-                              _copied ? '已复制' : '复制输出',
+                              _copied ? '已复制' : '复制',
                               style: TextStyle(
-                                fontSize: 11.3,
+                                fontSize: 10.8,
                                 fontWeight: FontWeight.w500,
-                                color: _copied ? okInk : subtleActionInk,
+                                color: _copied ? okInk : ink.thoughtProse,
                               ),
                             ),
                           ],
@@ -8746,16 +8611,16 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                         enablePointerGlow: false,
                         onTap: () => _ensureLoaded(forceRefresh: true),
                         child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6.5),
+                          padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 4),
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              Icon(CupertinoIcons.refresh, size: 11.5, color: linkBlue),
+                              Icon(CupertinoIcons.refresh, size: 11.0, color: linkBlue),
                               const SizedBox(width: 4),
                               Text(
-                                '重试加载',
+                                '重试',
                                 style: TextStyle(
-                                  fontSize: 11.3,
+                                  fontSize: 10.8,
                                   fontWeight: FontWeight.w600,
                                   color: linkBlue,
                                 ),
@@ -8775,21 +8640,21 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                           fullOut: effectiveOutput,
                         ),
                         child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6.5),
+                          padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 4),
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Icon(
                                 CupertinoIcons.arrow_up_left_arrow_down_right,
-                                size: 11.2,
+                                size: 10.6,
                                 color: linkBlue,
                               ),
                               const SizedBox(width: 4),
                               Text(
-                                '全屏查看',
+                                '全屏',
                                 style: TextStyle(
-                                  fontSize: 11.3,
-                                  fontWeight: FontWeight.w600,
+                                  fontSize: 10.8,
+                                  fontWeight: FontWeight.w500,
                                   color: linkBlue,
                                 ),
                               ),
@@ -8804,17 +8669,17 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                           path: resolvedFilePath,
                         ),
                         child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6.5),
+                          padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 4),
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              Icon(CupertinoIcons.doc_text, size: 12, color: linkSky),
+                              Icon(CupertinoIcons.doc_text, size: 11.2, color: linkSky),
                               const SizedBox(width: 4),
                               Text(
                                 '查看文件',
                                 style: TextStyle(
-                                  fontSize: 11.3,
-                                  fontWeight: FontWeight.w600,
+                                  fontSize: 10.8,
+                                  fontWeight: FontWeight.w500,
                                   color: linkSky,
                                 ),
                               ),
@@ -8830,17 +8695,17 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                           record: synthDiffRecord,
                         ),
                         child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6.5),
+                          padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 4),
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              Icon(CupertinoIcons.doc_text_search, size: 12, color: linkBlue),
+                              Icon(CupertinoIcons.doc_text_search, size: 11.2, color: linkBlue),
                               const SizedBox(width: 4),
                               Text(
                                 '查看 Diff',
                                 style: TextStyle(
-                                  fontSize: 11.3,
-                                  fontWeight: FontWeight.w600,
+                                  fontSize: 10.8,
+                                  fontWeight: FontWeight.w500,
                                   color: linkBlue,
                                 ),
                               ),
@@ -8855,17 +8720,17 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                               childTitle: step.title,
                             ),
                         child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6.5),
+                          padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 4),
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              Icon(CupertinoIcons.arrow_branch, size: 12, color: linkViolet),
+                              Icon(CupertinoIcons.arrow_branch, size: 11.2, color: linkViolet),
                               const SizedBox(width: 4),
                               Text(
                                 '查看子代理',
                                 style: TextStyle(
-                                  fontSize: 11.3,
-                                  fontWeight: FontWeight.w600,
+                                  fontSize: 10.8,
+                                  fontWeight: FontWeight.w500,
                                   color: linkViolet,
                                 ),
                               ),
@@ -8888,17 +8753,17 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                             externalUrl: target.originalUrl,
                           ),
                           child: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6.5),
+                            padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 4),
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                Icon(CupertinoIcons.globe, size: 11.5, color: linkBlue),
+                                Icon(CupertinoIcons.globe, size: 11.0, color: linkBlue),
                                 const SizedBox(width: 4),
                                 Text(
                                   '预览 :${target.port}',
                                   style: TextStyle(
-                                    fontSize: 11.3,
-                                    fontWeight: FontWeight.w600,
+                                    fontSize: 10.8,
+                                    fontWeight: FontWeight.w500,
                                     fontFeatures: const [FontFeature.tabularFigures()],
                                     color: linkBlue,
                                   ),
@@ -8908,38 +8773,6 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                           ),
                         ),
                       ),
-                    Semantics(
-                      button: true,
-                      label: '收起工具输出',
-                      child: GrassBagSpringTap(
-                        key: ValueKey('tool-bottom-collapse-${step.callId}'),
-                        haptic: true,
-                        enablePointerGlow: false,
-                        onTap: () => _collapseWithViewportAnchor(
-                          context: context,
-                          headerKey: _headerKey,
-                          onCollapse: widget.onToggleExpand,
-                        ),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6.5),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(CupertinoIcons.chevron_up, size: 11.5, color: mutedInk),
-                              const SizedBox(width: 3.5),
-                              Text(
-                                '收起',
-                                style: TextStyle(
-                                  fontSize: 11.3,
-                                  fontWeight: FontWeight.w600,
-                                  color: subtleActionInk,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
                   ],
                 ),
               ],

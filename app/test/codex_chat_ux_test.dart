@@ -227,8 +227,8 @@ void main() {
       expect(find.text('请进一步展开说明'), findsOneWidget);
       expect(find.textContaining('> 这是被引用的原话'), findsNothing);
 
-      // 2. Completed process block displays real thinking duration (`已思考 2.4s · 1 项操作`)!
-      expect(find.text('已思考 2.4s · 1 项操作'), findsOneWidget);
+      // 2. Completed process block displays real thinking duration (`已思考 2.4s · 1 步`)!
+      expect(find.text('已思考 2.4s · 1 步'), findsOneWidget);
 
       // 3. Tapping the 1-tap Quote button on assistant reply invokes onQuoteExcerpt!
       final quoteIcons = find.byIcon(CupertinoIcons.quote_bubble);

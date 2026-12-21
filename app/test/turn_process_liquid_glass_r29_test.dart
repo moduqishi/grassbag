@@ -341,12 +341,10 @@ void main() {
           );
           expect(_findNearestFresnelPainter(tester, thinkCard), isNull);
 
-          // 4. Thinking frameless inline actions ('全屏' & '收起思考'): zero pill box/border
-          for (final label in ['全屏', '收起思考']) {
-            final btnText = find.text(label);
-            expect(btnText, findsOneWidget, reason: 'Expected $label button');
-            expect(_findNearestShapeContainer(tester, btnText), isNull);
-          }
+          // 4. Thinking header frameless icon controls (copy + fullscreen) replace nested text pills
+          expect(find.byKey(ValueKey('process-copy-r29-turn-$mode-${tier.name}')), findsOneWidget);
+          expect(find.byKey(ValueKey('process-fullscreen-r29-turn-$mode-${tier.name}')), findsOneWidget);
+          expect(find.text('收起思考'), findsNothing);
 
           // 5. _InlineSubagentLivePeekRow
           final subPeekText = find.text('查看子代理');
@@ -448,11 +446,11 @@ void main() {
           expect(shape.side.width, greaterThanOrEqualTo(0.75));
         }
 
-        // Expanded thinking flow stays frameless with accessible text & inline controls.
+        // Expanded thinking flow stays frameless with accessible text & top-level icon controls.
         final thinkCard = find.byKey(const ValueKey('thinking-expanded-card'));
         expect(thinkCard, findsOneWidget);
-        expect(find.text('全屏'), findsOneWidget);
-        expect(find.text('收起思考'), findsOneWidget);
+        expect(find.byKey(ValueKey('process-copy-r29-turn-hc-$mode')), findsOneWidget);
+        expect(find.byKey(ValueKey('process-fullscreen-r29-turn-hc-$mode')), findsOneWidget);
 
         // Code language badge removes dot shadow and raises hairline width.
         final pillFinder = find.byKey(const ValueKey('code-lang-pill-dart'));

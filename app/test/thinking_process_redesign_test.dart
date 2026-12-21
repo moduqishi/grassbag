@@ -207,9 +207,10 @@ Future<void> _pumpThinkingShowcase(
   final streamingTurn = NormalizedTurn(
     turnId: 'tp-live-$suffix',
     status: 'streaming',
-    userMessage: const NormalizedUserMessage(
+    userMessage: NormalizedUserMessage(
       id: 'u-live',
       text: '帮我诊断一下思考过程卡片为什么看着又密又乱，并给出重构方案。',
+      createdAt: DateTime.now().millisecondsSinceEpoch - 3200,
     ),
     steps: const [
       ToolStep(
@@ -463,19 +464,27 @@ void main() {
   }
 
   if (verifyRedesign) {
-    test('ThinkingDiffDeltaText matches compact diff summaries accurately', () {
+    test('ThinkingDiffDeltaText, formatCompactStepMeta, compactTimelineFileTarget & collapsed preview helpers', () {
       expect(ThinkingDiffDeltaText.matches('+18 -6'), isTrue);
       expect(ThinkingDiffDeltaText.matches('+12'), isTrue);
       expect(ThinkingDiffDeltaText.matches('-4'), isTrue);
       expect(ThinkingDiffDeltaText.matches('240 lines'), isFalse);
       expect(ThinkingDiffDeltaText.matches(''), isFalse);
+
+      expect(formatCompactStepMeta('240 lines'), '240L');
+      expect(formatCompactStepMeta('12 处引用'), '12 处');
+      expect(formatCompactStepMeta('L4566-4620'), 'L4566');
+      expect(
+        compactTimelineFileTarget('app/lib/ui/chat/turn_process_widget.dart'),
+        'turn_process_widget.dart',
+      );
     });
 
     for (final tier in GrassBagGlassTier.values) {
       for (final brightness in Brightness.values) {
         final mode = brightness == Brightness.dark ? 'dark' : 'light';
         testWidgets(
-          'frameless thinking timeline (${tier.name} / $mode) renders live fade, expanded timeline, borderless detail well, PR #499 bash card, and collapsed summary',
+          'V2 frameless thinking timeline (${tier.name} / $mode): single header, zero nesting, 13px icons, detail sheen, PR #499 harmony & PC collapsed preview',
           (tester) async {
             await _pumpThinkingShowcase(
               tester,
@@ -487,8 +496,9 @@ void main() {
             );
             expect(tester.takeException(), isNull);
 
-            // 1. Live streaming state: breathing header + pure Alpha ShaderMask fade on long prose
+            // 1. Live streaming state: breathing header + pure Alpha ShaderMask fade + NO nested "思考中"
             expect(find.text('正在深度思考…'), findsOneWidget);
+            expect(find.text('思考中'), findsNothing);
             final liveTicker = find.byKey(const ValueKey('thinking-live-ticker'));
             expect(liveTicker, findsOneWidget);
             final shaderMasks = find.descendant(
@@ -506,51 +516,67 @@ void main() {
                 .toList();
             expect(railPaints, isNotEmpty);
 
-            // 3. Expanded thinking prose is 100% frameless (no outer Container box or Divider)
+            // 3. Expanded review: single top header, ZERO nested "深度思考" / "思考详情" / "收起思考" / "已连续探索" / "收起思考与过程"
+            expect(find.text('已思考 3.2s · 5 步'), findsOneWidget);
+            expect(find.textContaining('深度思考 ·'), findsNothing);
+            expect(find.text('深度思考'), findsNothing);
+            expect(find.text('思考详情'), findsNothing);
+            expect(find.text('收起思考'), findsNothing);
+            expect(find.text('收起思考与过程'), findsNothing);
+            expect(find.textContaining('已连续探索'), findsNothing);
+
             final expandedThink = find.byKey(const ValueKey('thinking-expanded-card'));
             expect(expandedThink, findsOneWidget);
             expect(
               find.descendant(of: expandedThink, matching: find.byType(Divider)),
               findsNothing,
             );
-            expect(find.text('思考详情'), findsOneWidget);
-            expect(find.text('深度思考 · 3.2s'), findsOneWidget);
 
-            // 4. Lightweight tools are completely de-boxed with zero-shadow timeline dots
+            // 4. Lightweight tools: flat 26px micro-index rows with bespoke 13px icons + zero-shadow rail keys
             for (final id in ['tp-live-read', 'tp-read-1', 'tp-grep-1', 'tp-read-detail', 'tp-edit-1']) {
               expect(find.byKey(ValueKey('tool-frameless-$id')), findsOneWidget);
-              final railDot = find.byKey(ValueKey('tool-rail-$id'));
-              expect(railDot, findsOneWidget);
-              final deco = tester.widget<DecoratedBox>(railDot).decoration as BoxDecoration;
+              final railNode = find.byKey(ValueKey('tool-rail-$id'));
+              expect(railNode, findsOneWidget);
+              final deco = tester.widget<DecoratedBox>(railNode).decoration as BoxDecoration;
               expect(deco.boxShadow, isNull);
             }
+            expect(find.byType(ThinkingStepIconNode), findsAtLeastNWidgets(5));
 
-            // Inline diff delta (+18 -6) & frameless Diff link on edit step
+            // Clean basenames & compact metadata + emerald/coral diff delta
+            expect(find.text('grassbag_theme.dart'), findsOneWidget);
+            expect(find.text('240L · 18ms'), findsOneWidget);
+            expect(find.text('12 处 · 36ms'), findsOneWidget);
             expect(find.text('+18'), findsOneWidget);
             expect(find.text('-6'), findsOneWidget);
-            expect(find.text('Diff'), findsOneWidget);
 
-            // Expanded lightweight tool detail well: borderless in liquid/frosted, subtle hairline in solid
+            // Expanded lightweight detail well: ThinkingDetailWellSurface with concentric rounded superellipse
             final detailWell = find.byKey(const ValueKey('tool-detail-well-tp-read-detail'));
             expect(detailWell, findsOneWidget);
-            final wellContainer = tester.widget<Container>(
-              find.descendant(of: detailWell, matching: find.byType(Container)).first,
+            expect(
+              find.descendant(of: detailWell, matching: find.byType(ThinkingDetailWellSurface)),
+              findsOneWidget,
             );
-            final wellShape = (wellContainer.decoration! as ShapeDecoration).shape
-                as RoundedSuperellipseBorder;
-            if (tier == GrassBagGlassTier.solid) {
-              expect(wellShape.side, isNot(BorderSide.none));
-            } else {
-              expect(wellShape.side, BorderSide.none);
-            }
+            expect(
+              find.text('app/lib/ui/chat/turn_process_widget.dart · L4566-4620'),
+              findsOneWidget,
+            );
 
             // 5. PR #499 code execution card harmonizes on timeline without double-box nesting
             expect(find.byKey(const ValueKey('tool-frameless-tp-exec-1')), findsNothing);
             expect(find.byKey(const ValueKey('tool-rail-tp-exec-1')), findsOneWidget);
             expect(find.textContaining('flutter test'), findsOneWidget);
 
-            // 6. Completed collapsed state renders calm single-line summary + visible final answer
-            expect(find.text('已思考 4.8s · 5 项操作'), findsOneWidget);
+            // 6. Completed collapsed state: clean single summary header + PC-style 1-2 line micro-preview + final answer
+            expect(find.text('已思考 4.8s · 5 步'), findsOneWidget);
+            final collapsedPreview = find.byKey(ValueKey('process-collapsed-preview-tp-col-${tier.name}-$mode'));
+            expect(collapsedPreview, findsOneWidget);
+            expect(
+              find.descendant(
+                of: collapsedPreview,
+                matching: find.textContaining('核对浅色、深色与三档材质下的对比度与可读性'),
+              ),
+              findsOneWidget,
+            );
             expect(
               find.textContaining('已将思考过程升级为无框光学发丝时间轴', findRichText: true),
               findsOneWidget,
@@ -561,7 +587,7 @@ void main() {
     }
 
     testWidgets(
-      'highContrast restores crisp borders on detail well & solid rail, and tapping a tool step expands detail cleanly',
+      'highContrast restores crisp borders & solid rail, tapping collapsed preview expands timeline, and tapping tool steps works cleanly',
       (tester) async {
         await _pumpThinkingShowcase(
           tester,
@@ -583,7 +609,17 @@ void main() {
         expect(railPainters, isNotEmpty);
         expect(railPainters.every((p) => !p.fadeEnds), isTrue);
 
-        // Tap edit step to expand detail well and verify crisp highContrast outline + diff preview
+        // Tap collapsed micro-preview in State 3 to verify 1-tap expansion
+        final collapsedPreview = find.byKey(const ValueKey('process-collapsed-preview-tp-col-hc-tap'));
+        expect(collapsedPreview, findsOneWidget);
+        await tester.ensureVisible(collapsedPreview);
+        await tester.pump();
+        await tester.tap(collapsedPreview);
+        await tester.pump();
+        expect(find.byKey(const ValueKey('process-collapsed-preview-tp-col-hc-tap')), findsNothing);
+        expect(find.byKey(const ValueKey('tool-frameless-tp-col-1')), findsOneWidget);
+
+        // Tap edit step in State 2 to expand detail well and verify crisp highContrast outline + diff preview
         final editRow = find.byKey(const ValueKey('tool-frameless-tp-edit-1'));
         expect(editRow, findsOneWidget);
         await tester.ensureVisible(editRow);
@@ -604,7 +640,7 @@ void main() {
         expect(find.text('改动预览'), findsOneWidget);
 
         // Tap PR #499 bash card to verify interactive expansion still works cleanly
-        final execRow = find.textContaining('flutter test');
+        final execRow = find.textContaining('flutter test').first;
         await tester.ensureVisible(execRow);
         await tester.pump();
         await tester.tap(execRow);

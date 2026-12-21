@@ -1070,7 +1070,7 @@ void main() {
     await tester.pumpAndSettle();
 
     // Expand the process summary first
-    await tester.tap(find.textContaining('2 项操作'));
+    await tester.tap(find.textContaining('2 步'));
     await tester.pumpAndSettle();
     expect(find.text('git status -sb'), findsOneWidget);
     expect(find.text('pubspec.yaml'), findsOneWidget);

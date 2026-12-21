@@ -1243,10 +1243,18 @@ class _RenderKyantLiquidGlass extends RenderProxyBox {
   ui.ImageFilter? _cachedBlurFilter;
   double _cachedBlurSigma = -1.0;
   ui.ImageFilter? _cachedShaderFilter;
-  Matrix4? _lastWrittenTransform;
+  final Matrix4 _lastWrittenTransform = Matrix4.identity();
+  final Matrix4 _scratchTransform = Matrix4.identity();
+  final List<RenderObject> _scratchAncestors = <RenderObject>[];
+  bool _hasWrittenTransform = false;
   Rect? _lastPassPhysical;
   Size? _lastWrittenSize;
   bool _uniformsDirty = true;
+
+  // Type-keyed classification for dynamic ImageFilter/ColorFilter render objects
+  // (0 = no subpass, 1 = subpass if isRepaintBoundary, 2 = always subpass) so
+  // `node.runtimeType.toString()` runs at most once per class instead of per frame!
+  static final Map<Type, int> _subpassTypeCache = <Type, int>{};
 
   KyantLiquidGlassStyle _style;
   set style(KyantLiquidGlassStyle value) {
@@ -1390,12 +1398,44 @@ class _RenderKyantLiquidGlass extends RenderProxyBox {
       return node.clipBehavior == Clip.antiAliasWithSaveLayer;
     }
     // Any ImageFilter / ColorFilter saveLayer render box in Flutter's rendering library:
-    final rt = node.runtimeType.toString();
-    if (rt.contains('ImageFilter')) return node.isRepaintBoundary;
-    if (rt.contains('ColorFilter')) {
-      return true;
+    // classify each RenderObject Type once and cache to avoid per-frame String allocations!
+    final rt = node.runtimeType;
+    var kind = _subpassTypeCache[rt];
+    if (kind == null) {
+      final name = rt.toString();
+      if (name.contains('ImageFilter')) {
+        kind = 1;
+      } else if (name.contains('ColorFilter')) {
+        kind = 2;
+      } else {
+        kind = 0;
+      }
+      _subpassTypeCache[rt] = kind;
     }
-    return false;
+    if (kind == 1) return node.isRepaintBoundary;
+    return kind == 2;
+  }
+
+  void _computeTransformToRootInto(RenderObject target, Matrix4 out) {
+    final chain = _scratchAncestors;
+    chain.clear();
+    for (RenderObject? cur = target; cur != null; cur = cur.parent) {
+      chain.add(cur);
+    }
+    out.setIdentity();
+    for (var i = chain.length - 1; i > 0; i--) {
+      chain[i].applyPaintTransform(chain[i - 1], out);
+    }
+    chain.clear();
+  }
+
+  static bool _matrixStorageEquals(Matrix4 a, Matrix4 b) {
+    final sa = a.storage;
+    final sb = b.storage;
+    for (var i = 0; i < 16; i++) {
+      if (sa[i] != sb[i]) return false;
+    }
+    return true;
   }
 
   Rect _resolvePassPhysical() {
@@ -1535,7 +1575,8 @@ class _RenderKyantLiquidGlass extends RenderProxyBox {
     shader.setFloat(46, passPhysical.left);
     shader.setFloat(47, passPhysical.top);
 
-    _lastWrittenTransform = transform;
+    _lastWrittenTransform.setFrom(transform);
+    _hasWrittenTransform = true;
     _lastPassPhysical = passPhysical;
     _lastWrittenSize = size;
     _uniformsDirty = false;
@@ -1544,13 +1585,13 @@ class _RenderKyantLiquidGlass extends RenderProxyBox {
   void _syncFilterForComposite(_KyantBackdropFilterLayer layer) {
     final shader = _shader;
     if (!attached || shader == null || !hasSize || size.isEmpty) return;
-    Matrix4 currentTransform;
     try {
-      currentTransform = getTransformTo(null);
+      _computeTransformToRootInto(this, _scratchTransform);
     } catch (_) {
+      _scratchAncestors.clear();
       return;
     }
-    final filter = _lensFilter(currentTransform, _resolvePassPhysical());
+    final filter = _lensFilter(_scratchTransform, _resolvePassPhysical());
     if (layer.filter != filter) layer.filter = filter;
   }
 
@@ -1560,9 +1601,10 @@ class _RenderKyantLiquidGlass extends RenderProxyBox {
     final cached = _cachedShaderFilter;
     if (cached != null &&
         !_uniformsDirty &&
+        _hasWrittenTransform &&
         _lastWrittenSize == size &&
         passPhysical == _lastPassPhysical &&
-        MatrixUtils.matrixEquals(transform, _lastWrittenTransform)) {
+        _matrixStorageEquals(transform, _lastWrittenTransform)) {
       return cached;
     }
     final blur = _style.blurRadius * _visibility;
@@ -1659,11 +1701,11 @@ class _RenderKyantLiquidGlass extends RenderProxyBox {
 
     // 2. Write exact physical-pixel uniforms for this frame (and re-sync automatically
     //    at composite time inside `_KyantBackdropFilterLayer.addToScene` if scrolled/moved!)
-    final transform = getTransformTo(null);
+    _computeTransformToRootInto(this, _scratchTransform);
     final passPhysical = _resolvePassPhysical();
     final effectiveBlur = _style.blurRadius * _visibility;
     final hasExternalBlur = effectiveBlur > _externalBlurThreshold;
-    final lensFilter = _lensFilter(transform, passPhysical);
+    final lensFilter = _lensFilter(_scratchTransform, passPhysical);
 
     if (hasExternalBlur) {
       if (_cachedBlurFilter == null || (_cachedBlurSigma - effectiveBlur).abs() > 0.01) {

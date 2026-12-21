@@ -2297,8 +2297,17 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       }
       return;
     }
+    // O(1) fast path while pinned to bottom during streaming/auto-follow: skip iterating
+    // every turn GlobalKey and invoking `localToGlobal` matrix allocations!
+    if (!force && !_userScrolledAway && _scrollCtrl.stickToBottom) {
+      final last = turns.length - 1;
+      if (_visibleTurnIndexNotifier.value != last) {
+        _visibleTurnIndexNotifier.value = last;
+      }
+      return;
+    }
     final nowMs = DateTime.now().millisecondsSinceEpoch;
-    if (!force && nowMs - _lastVisibleTurnMeasureMs < 120) return;
+    if (!force && nowMs - _lastVisibleTurnMeasureMs < 160) return;
     _lastVisibleTurnMeasureMs = nowMs;
 
     if (metrics.maxScrollExtent <= metrics.minScrollExtent + 1.0) {
@@ -7783,25 +7792,11 @@ class _TurnListItem extends ConsumerWidget {
           return Center(
             child: ConstrainedBox(
               constraints: BoxConstraints(maxWidth: turnMaxW),
-              child: AnimatedContainer(
-                key: anchorKey,
-                duration: GrassBagMotion.duration(context, const Duration(milliseconds: 220)),
-                curve: Curves.easeOutCubic,
-                padding: const EdgeInsets.fromLTRB(6, 6, 6, 0),
-                decoration: ShapeDecoration(
-                  color: isHighlighted
-                      ? t.primary.withValues(alpha: t.isDark ? 0.14 : 0.08)
-                      : t.primary.withValues(alpha: 0.0),
-                  shape: RoundedSuperellipseBorder(
-                    borderRadius: BorderRadius.circular(20),
-                    side: BorderSide(
-                      color: isHighlighted
-                          ? t.primary.withValues(alpha: t.isDark ? 0.28 : 0.18)
-                          : t.primary.withValues(alpha: 0.0),
-                      width: 0.65,
-                    ),
-                  ),
-                ),
+              child: _TurnHighlightBox(
+                anchorKey: anchorKey,
+                highlighted: isHighlighted,
+                primaryColor: t.primary,
+                isDark: t.isDark,
                 child: turnView,
               ),
             ),
@@ -7818,6 +7813,79 @@ class _TurnListItem extends ConsumerWidget {
       builder: (_, editCtx, __) => wrapHighlight(
         highlighted || (editCtx != null && editCtx.turnId == turn.turnId),
       ),
+    );
+  }
+}
+
+/// Zero-overhead highlight wrapper for chat turns: renders a plain [Padding] on the 99.9%
+/// unhighlighted path (zero [AnimatedContainer], [ShapeDecoration], or [RoundedSuperellipseBorder]
+/// allocations during 36–120Hz streaming & scrolling!), and activates smooth fade transitions
+/// only once a turn is highlighted for search or editing.
+class _TurnHighlightBox extends StatefulWidget {
+  const _TurnHighlightBox({
+    required this.anchorKey,
+    required this.highlighted,
+    required this.primaryColor,
+    required this.isDark,
+    required this.child,
+  });
+
+  final GlobalKey? anchorKey;
+  final bool highlighted;
+  final Color primaryColor;
+  final bool isDark;
+  final Widget child;
+
+  @override
+  State<_TurnHighlightBox> createState() => _TurnHighlightBoxState();
+}
+
+class _TurnHighlightBoxState extends State<_TurnHighlightBox> {
+  bool _everHighlighted = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _everHighlighted = widget.highlighted;
+  }
+
+  @override
+  void didUpdateWidget(covariant _TurnHighlightBox oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.highlighted && !_everHighlighted) {
+      _everHighlighted = true;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_everHighlighted && !widget.highlighted) {
+      return Padding(
+        key: widget.anchorKey,
+        padding: const EdgeInsets.fromLTRB(6, 6, 6, 0),
+        child: widget.child,
+      );
+    }
+    return AnimatedContainer(
+      key: widget.anchorKey,
+      duration: GrassBagMotion.duration(context, const Duration(milliseconds: 220)),
+      curve: Curves.easeOutCubic,
+      padding: const EdgeInsets.fromLTRB(6, 6, 6, 0),
+      decoration: ShapeDecoration(
+        color: widget.highlighted
+            ? widget.primaryColor.withValues(alpha: widget.isDark ? 0.14 : 0.08)
+            : widget.primaryColor.withValues(alpha: 0.0),
+        shape: RoundedSuperellipseBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: BorderSide(
+            color: widget.highlighted
+                ? widget.primaryColor.withValues(alpha: widget.isDark ? 0.28 : 0.18)
+                : widget.primaryColor.withValues(alpha: 0.0),
+            width: 0.65,
+          ),
+        ),
+      ),
+      child: widget.child,
     );
   }
 }
@@ -9947,19 +10015,25 @@ class _PendingInboxBannerPill extends ConsumerWidget {
     final ctrl = ref.read(appProvider.notifier);
     final slice = ref.watch(
       appProvider.select(
-        (s) => (
-          pendingInteractions: s.pendingInteractions.length,
-          failedJobs: s.failedJobsCount,
-          unsentCount: s.unsentOutboxCountForActiveHost,
-          hasInlineUnsentStrip: s.offlineUnsentNotice != null && (!s.isDshConnected || s.isTemporaryChat),
-          hasActiveTakeover: s.pendingApprovalCommand != null ||
-              s.activeQuestion != null ||
-              s.activeCordisRequest != null,
-          activePendingCount: s.activePendingInteractionCount,
-          bgApprovalBannerCount: s.sessions
-              .where((sess) => !sess.archived && sess.pendingApproval && !ctrl.sessionInCurrentChat(sess.id))
-              .length,
-        ),
+        (s) {
+          var bgApprovalBannerCount = 0;
+          for (final sess in s.sessions) {
+            if (!sess.archived && sess.pendingApproval && !ctrl.sessionInCurrentChat(sess.id)) {
+              bgApprovalBannerCount++;
+            }
+          }
+          return (
+            pendingInteractions: s.pendingInteractions.length,
+            failedJobs: s.failedJobsCount,
+            unsentCount: s.unsentOutboxCountForActiveHost,
+            hasInlineUnsentStrip: s.offlineUnsentNotice != null && (!s.isDshConnected || s.isTemporaryChat),
+            hasActiveTakeover: s.pendingApprovalCommand != null ||
+                s.activeQuestion != null ||
+                s.activeCordisRequest != null,
+            activePendingCount: s.activePendingInteractionCount,
+            bgApprovalBannerCount: bgApprovalBannerCount,
+          );
+        },
       ),
     );
     // Avoid duplicating when the ONLY pending item is already displayed inline in the composer
@@ -10502,171 +10576,190 @@ class _ChatTurnScrubberRailState extends ConsumerState<_ChatTurnScrubberRail> {
       ),
     );
     if (slice.count < 6) return const SizedBox.shrink();
-    // Leaf-only keyboard avoidance: smoothly fade scrubber while IME is open instead of hard-snapping!
-    final kbBottom = MediaQuery.viewInsetsOf(context).bottom;
-    final railOpacity = (1.0 - (kbBottom / 110.0)).clamp(0.0, 1.0);
-    if (railOpacity <= 0.01) {
-      return const SizedBox.shrink();
-    }
     final t = GrassBagTokens.of(context);
     final tickCount = math.min(slice.count, 18);
+    final ime = _ImeMotionScope.of(context);
 
-    return IgnorePointer(
-      ignoring: kbBottom > 48.0,
-      child: GrassBagControlledOpacity(
-        opacity: railOpacity,
+    Widget buildRailBody() {
+      return RepaintBoundary(
         child: LayoutBuilder(
-      builder: (ctx, box) {
-        final h = box.maxHeight.isFinite ? box.maxHeight : 220.0;
-        if (h < 100) return const SizedBox.shrink();
-        Widget buildTicks(int visibleIdx) {
-          final effectiveTurnIdx = _scrubIndex ??
-              (visibleIdx >= 0 ? visibleIdx.clamp(0, slice.count - 1) : slice.count - 1);
-          final activeTick =
-              ((effectiveTurnIdx / math.max(1, slice.count - 1)) * (tickCount - 1)).round();
-          final expandedVisual = _scrubIndex != null || _pressingRail;
-          return SizedBox(
-            width: 34,
-            height: h,
-            child: Align(
-              alignment: Alignment.centerRight,
-              child: Padding(
-                padding: const EdgeInsets.only(right: 5),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    for (var i = 0; i < tickCount; i++)
-                      AnimatedContainer(
-                        duration: const Duration(milliseconds: 90),
-                        width: i == activeTick
-                            ? (expandedVisual ? 13.0 : 8.5)
-                            : (expandedVisual ? 7.0 : 4.0),
-                        height: i == activeTick ? 3.5 : 2.5,
-                        decoration: BoxDecoration(
-                          color: i == activeTick
-                              ? (expandedVisual
-                                  ? t.primary
-                                  : t.primary.withValues(alpha: 0.74))
-                              : t.text3.withValues(alpha: expandedVisual ? 0.48 : 0.24),
-                          borderRadius: BorderRadius.circular(99),
+          builder: (ctx, box) {
+            final h = box.maxHeight.isFinite ? box.maxHeight : 220.0;
+            if (h < 100) return const SizedBox.shrink();
+            Widget buildTicks(int visibleIdx) {
+              final effectiveTurnIdx = _scrubIndex ??
+                  (visibleIdx >= 0 ? visibleIdx.clamp(0, slice.count - 1) : slice.count - 1);
+              final activeTick =
+                  ((effectiveTurnIdx / math.max(1, slice.count - 1)) * (tickCount - 1)).round();
+              final expandedVisual = _scrubIndex != null || _pressingRail;
+              return SizedBox(
+                width: 34,
+                height: h,
+                child: Align(
+                  alignment: Alignment.centerRight,
+                  child: Padding(
+                    padding: const EdgeInsets.only(right: 5),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        for (var i = 0; i < tickCount; i++)
+                          AnimatedContainer(
+                            duration: const Duration(milliseconds: 90),
+                            width: i == activeTick
+                                ? (expandedVisual ? 13.0 : 8.5)
+                                : (expandedVisual ? 7.0 : 4.0),
+                            height: i == activeTick ? 3.5 : 2.5,
+                            decoration: BoxDecoration(
+                              color: i == activeTick
+                                  ? (expandedVisual
+                                      ? t.primary
+                                      : t.primary.withValues(alpha: 0.74))
+                                  : t.text3.withValues(alpha: expandedVisual ? 0.48 : 0.24),
+                              borderRadius: BorderRadius.circular(99),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            }
+
+            return Row(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                if (_scrubIndex != null)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: (MediaQuery.sizeOf(context).width - 64).clamp(140.0, 320.0),
+                      ),
+                      child: GrassBagGlass(
+                        tier: slice.tier,
+                        borderRadius: 999,
+                        height: 30,
+                        elevated: true,
+                        interactiveGlow: false,
+                        padding: const EdgeInsets.symmetric(horizontal: 11),
+                        alignment: Alignment.center,
+                        child: Text(
+                          '${_scrubIndex! + 1}/${slice.count} · $_scrubPreview',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: t.text,
+                          ),
                         ),
                       ),
-                  ],
-                ),
-              ),
-            ),
-          );
-        }
-
-        return Row(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            if (_scrubIndex != null)
-              Padding(
-                padding: const EdgeInsets.only(right: 6),
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(
-                    maxWidth: (MediaQuery.sizeOf(context).width - 64).clamp(140.0, 320.0),
-                  ),
-                  child: GrassBagGlass(
-                    tier: slice.tier,
-                    borderRadius: 999,
-                    height: 30,
-                    elevated: true,
-                    interactiveGlow: false,
-                    padding: const EdgeInsets.symmetric(horizontal: 11),
-                    alignment: Alignment.center,
-                    child: Text(
-                      '${_scrubIndex! + 1}/${slice.count} · $_scrubPreview',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w600,
-                        color: t.text,
-                      ),
                     ),
                   ),
-                ),
-              ),
-            // Responsive 220ms hold-to-scrub with 34dp ergonomic touch zone + double-tap outline:
-            // ordinary taps & immediate right-edge vertical scrolls pass straight through to chat!
-            Listener(
-              behavior: HitTestBehavior.translucent,
-              onPointerDown: (e) {
-                _downPos = e.position;
-                _pressSwellTimer?.cancel();
-                _pressSwellTimer = Timer(const Duration(milliseconds: 95), () {
-                  if (mounted && !_pressingRail) {
-                    setState(() => _pressingRail = true);
-                  }
-                });
-              },
-              onPointerMove: (e) {
-                if (_scrubIndex == null && (e.position - _downPos).distance > 12.0) {
-                  _pressSwellTimer?.cancel();
-                  if (_pressingRail && mounted) {
-                    setState(() => _pressingRail = false);
-                  }
-                }
-              },
-              onPointerUp: (_) {
-                _pressSwellTimer?.cancel();
-                if (_scrubIndex == null && _pressingRail && mounted) {
-                  setState(() => _pressingRail = false);
-                }
-              },
-              onPointerCancel: (_) {
-                _pressSwellTimer?.cancel();
-                if (_scrubIndex == null && _pressingRail && mounted) {
-                  setState(() => _pressingRail = false);
-                }
-              },
-              child: RawGestureDetector(
-                behavior: HitTestBehavior.translucent,
-                gestures: <Type, GestureRecognizerFactory>{
-                  LongPressGestureRecognizer:
-                      GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
-                    () => LongPressGestureRecognizer(
-                      duration: const Duration(milliseconds: 220),
-                      debugOwner: this,
-                    ),
-                    (instance) {
-                      instance
-                        ..onLongPressStart = (d) {
-                          GrassBagHaptics.boundary();
-                          _handleScrubOffset(d.localPosition.dy, h, slice.count);
-                        }
-                        ..onLongPressMoveUpdate = (d) {
-                          _handleScrubOffset(d.localPosition.dy, h, slice.count);
-                        }
-                        ..onLongPressEnd = (_) {
-                          _endScrub();
-                        }
-                        ..onLongPressCancel = _endScrub;
-                    },
-                  ),
-                },
-                child: GestureDetector(
+                // Responsive 220ms hold-to-scrub with 34dp ergonomic touch zone + double-tap outline:
+                // ordinary taps & immediate right-edge vertical scrolls pass straight through to chat!
+                Listener(
                   behavior: HitTestBehavior.translucent,
-                  onDoubleTap: widget.onOpenTurnOutline,
-                  child: widget.visibleTurnIndexListenable != null
-                      ? ValueListenableBuilder<int>(
-                          valueListenable: widget.visibleTurnIndexListenable!,
-                          builder: (_, visibleIdx, __) => buildTicks(visibleIdx),
-                        )
-                      : buildTicks(-1),
+                  onPointerDown: (e) {
+                    _downPos = e.position;
+                    _pressSwellTimer?.cancel();
+                    _pressSwellTimer = Timer(const Duration(milliseconds: 95), () {
+                      if (mounted && !_pressingRail) {
+                        setState(() => _pressingRail = true);
+                      }
+                    });
+                  },
+                  onPointerMove: (e) {
+                    if (_scrubIndex == null && (e.position - _downPos).distance > 12.0) {
+                      _pressSwellTimer?.cancel();
+                      if (_pressingRail && mounted) {
+                        setState(() => _pressingRail = false);
+                      }
+                    }
+                  },
+                  onPointerUp: (_) {
+                    _pressSwellTimer?.cancel();
+                    if (_scrubIndex == null && _pressingRail && mounted) {
+                      setState(() => _pressingRail = false);
+                    }
+                  },
+                  onPointerCancel: (_) {
+                    _pressSwellTimer?.cancel();
+                    if (_scrubIndex == null && _pressingRail && mounted) {
+                      setState(() => _pressingRail = false);
+                    }
+                  },
+                  child: RawGestureDetector(
+                    behavior: HitTestBehavior.translucent,
+                    gestures: <Type, GestureRecognizerFactory>{
+                      LongPressGestureRecognizer:
+                          GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
+                        () => LongPressGestureRecognizer(
+                          duration: const Duration(milliseconds: 220),
+                          debugOwner: this,
+                        ),
+                        (instance) {
+                          instance
+                            ..onLongPressStart = (d) {
+                              GrassBagHaptics.boundary();
+                              _handleScrubOffset(d.localPosition.dy, h, slice.count);
+                            }
+                            ..onLongPressMoveUpdate = (d) {
+                              _handleScrubOffset(d.localPosition.dy, h, slice.count);
+                            }
+                            ..onLongPressEnd = (_) {
+                              _endScrub();
+                            }
+                            ..onLongPressCancel = _endScrub;
+                        },
+                      ),
+                    },
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.translucent,
+                      onDoubleTap: widget.onOpenTurnOutline,
+                      child: widget.visibleTurnIndexListenable != null
+                          ? ValueListenableBuilder<int>(
+                              valueListenable: widget.visibleTurnIndexListenable!,
+                              builder: (_, visibleIdx, __) => buildTicks(visibleIdx),
+                            )
+                          : buildTicks(-1),
+                    ),
+                  ),
                 ),
-              ),
-            ),
-          ],
-        );
-      },
-      ),
-      ),
-    );
+              ],
+            );
+          },
+        ),
+      );
+    }
+
+    Widget wrapImeFade(double kbBottom, Widget railChild) {
+      final railOpacity = (1.0 - (kbBottom / 110.0)).clamp(0.0, 1.0);
+      if (railOpacity <= 0.01) {
+        return const SizedBox.shrink();
+      }
+      return IgnorePointer(
+        ignoring: kbBottom > 48.0,
+        child: GrassBagControlledOpacity(
+          opacity: railOpacity,
+          child: railChild,
+        ),
+      );
+    }
+
+    final railBody = buildRailBody();
+    if (ime != null) {
+      // Track `_ImeMotionScope` via ValueListenableBuilder(child: railBody) so 120Hz keyboard
+      // animations fade the rail without ever rebuilding the 18 scrubber ticks!
+      return ValueListenableBuilder<double>(
+        valueListenable: ime.insetNotifier,
+        child: railBody,
+        builder: (_, kbBottom, cachedChild) => wrapImeFade(kbBottom, cachedChild!),
+      );
+    }
+    return wrapImeFade(MediaQuery.viewInsetsOf(context).bottom, railBody);
   }
 }
 

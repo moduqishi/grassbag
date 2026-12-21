@@ -6,6 +6,7 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../data/grassbag_storage.dart';
 import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
@@ -612,6 +613,11 @@ class GrassBagAppGate extends ConsumerStatefulWidget {
     bool? isAndroidOverride,
     bool userStoppedLocalEngine = false,
   }) {
+    if ((GrassBagController.preloadedInitialPrefs != null ||
+            GrassBagStorage.isLiveNativeRuntime) &&
+        !s.startupStorageHydrated) {
+      return false;
+    }
     final isMobile = isAndroidOverride ?? GrassBagNativeBridge.instance.supportsMobileContainer;
     final isLocalActive = s.hosts.isEmpty || s.activeHost.isLocal;
     if (isMobile && isLocalActive && !s.nativeStatusHydrated) {
@@ -720,7 +726,9 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
   Timer? _deferredExitWatchdogTimer;
 
   static bool _hasWarmSnapshot(GrassBagAppState s) =>
-      s.sessions.isNotEmpty || s.modelGroups.isNotEmpty;
+      s.sessions.isNotEmpty ||
+      s.modelGroups.isNotEmpty ||
+      !identical(s.presets, kPresetOptions);
 
   static bool _isLiveNativeBinding() {
     final binding = WidgetsBinding.instance;
@@ -729,12 +737,14 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
   }
 
   /// True when a warm snapshot is ready to dissolve cleanly without waiting for cold container boot.
-  /// When `main()` preloaded prefs on a real launch, also wait for the single atomic
-  /// `startupStorageHydrated` commit (offline last-session turns + thermal glass tier) so
-  /// the revealed shell never jumps from Empty Home -> Chat or flips glass tier post-splash!
+  /// On real launches (or when `main()` preloaded prefs), also wait for the single atomic
+  /// `startupStorageHydrated` commit (offline last-session turns, presets, + thermal glass tier) so
+  /// the revealed shell never jumps from Empty Home -> Chat or loads presets post-splash!
   static bool _canUseWarmSnapshotFastExit(GrassBagAppState s) {
     if (!_hasWarmSnapshot(s)) return false;
-    if (GrassBagController.preloadedInitialPrefs != null && !s.startupStorageHydrated) {
+    if ((GrassBagController.preloadedInitialPrefs != null ||
+            GrassBagStorage.isLiveNativeRuntime) &&
+        !s.startupStorageHydrated) {
       return false;
     }
     return true;
@@ -860,12 +870,15 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
       s,
       userStoppedLocalEngine: ctrl.userStoppedLocalEngine,
     );
-    // When a returning user already has a warm Startup Snapshot hydrated (cached sessions OR
-    // cached model catalog), cap the splash hold at 450ms so even cold/PRoot launches reveal
-    // an immediately usable Home screen in <= 0.5s while DSH finishes seamlessly in background!
-    final hasWarmSnapshot = _hasWarmSnapshot(s);
-    if (hasWarmSnapshot && budget > const Duration(milliseconds: 450)) {
+    // Cap splash at 450ms ONLY once the warm snapshot AND local storage hydration are ready to
+    // reveal cleanly (`_canUseWarmSnapshotFastExit`). If local storage is still hydrating on cold
+    // start, allow a bounded 1600ms ceiling so splash never reveals half-hydrated presets/sessions.
+    if (_canUseWarmSnapshotFastExit(s) && budget > const Duration(milliseconds: 450)) {
       budget = const Duration(milliseconds: 450);
+    } else if (_hasWarmSnapshot(s) &&
+        !s.startupStorageHydrated &&
+        budget > const Duration(milliseconds: 1600)) {
+      budget = const Duration(milliseconds: 1600);
     }
     if (_maxHoldTimer != null && _armedHoldBudget == budget) return;
     _armedHoldBudget = budget;
@@ -1023,7 +1036,7 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
     // Watch full startup readiness while splash is visible so we dissolve right when
     // container + DSH + sessions + models + DeepSeek auth are 100% live!
     if (_stage == _GateStage.splash) {
-      ref.listen<(ConnectionPhase, String, bool, bool, bool, bool, bool, bool, bool, bool)>(
+      ref.listen<(ConnectionPhase, String, bool, bool, bool, bool, bool, bool, bool, bool, bool)>(
         appProvider.select(
           (s) => (
             s.connectionPhase,
@@ -1035,6 +1048,7 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
             s.hydratingDomains,
             s.loadingSessions,
             s.sessions.isNotEmpty,
+            !identical(s.presets, kPresetOptions),
             s.initialDomainsHydrated ||
                 s.dshNamespaces.isNotEmpty ||
                 s.modelGroups.isNotEmpty ||

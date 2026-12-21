@@ -1640,9 +1640,10 @@ class GrassBagNativeBridge {
         true;
   }
 
-  /// Moves the Android task cleanly to the background without destroying
-  /// `MainActivity` or tearing down `FlutterEngine`, avoiding cold-recreate
-  /// BLAST SurfaceView stalls on subsequent launcher icon taps.
+  /// Navigates cleanly to the Android Home screen (`ACTION_MAIN` + `CATEGORY_HOME`)
+  /// while keeping `MainActivity`, `FlutterEngine`, and the local Ubuntu/DSH engine
+  /// hot in background. Avoids `Activity.moveTaskToBack(true)` ColorOS 15/16 Launcher
+  /// transition deadlocks (where desktop icons shrink on tap but ignore clicks & long-press).
   Future<bool> moveTaskToBack() async {
     if (!isAndroidNative) return false;
     return (await _safeInvoke<bool>('app.moveTaskToBack')) == true;

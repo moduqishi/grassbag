@@ -527,7 +527,22 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
             ref.read(appProvider.notifier).showToast('再按一次返回退出 GrassBag', tone: ToastTone.info);
           } else {
             _lastBackPressedAt = null;
-            SystemNavigator.pop();
+            final isLiveAndroidBinding = GrassBagNativeBridge.instance.isAndroidNative &&
+                WidgetsBinding.instance is WidgetsFlutterBinding &&
+                !WidgetsBinding.instance.runtimeType.toString().contains('Test');
+            if (isLiveAndroidBinding) {
+              unawaited(() async {
+                final moved = await GrassBagNativeBridge.instance
+                    .moveTaskToBack()
+                    .timeout(const Duration(milliseconds: 800), onTimeout: () => false)
+                    .catchError((_) => false);
+                if (!moved) {
+                  await SystemNavigator.pop();
+                }
+              }());
+            } else {
+              SystemNavigator.pop();
+            }
           }
         }
       },

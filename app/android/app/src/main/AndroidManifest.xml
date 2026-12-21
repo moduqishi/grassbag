@@ -44,7 +44,7 @@
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="false"
         android:supportsRtl="false"
-        android:enableOnBackInvokedCallback="true"
+        android:enableOnBackInvokedCallback="false"
         tools:targetApi="tiramisu"
         android:extractNativeLibs="true"
         android:requestLegacyExternalStorage="true"

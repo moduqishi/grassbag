@@ -12,8 +12,10 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.view.Display
 import android.view.Surface
+import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
@@ -24,23 +26,30 @@ import androidx.core.graphics.toColorInt
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.FlutterSurfaceView
 import io.flutter.embedding.engine.FlutterEngine
 import java.lang.ref.WeakReference
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 class MainActivity : FlutterActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var bridgePlugin: GrassBagBridgePlugin? = null
     private var displayListener: DisplayManager.DisplayListener? = null
+    private var surfaceRedrawGuard: BoundedSurfaceRedrawCallback? = null
+    private var finishingDuplicateLaunch = false
     @Volatile
     private var flutterUiReady = false
+    @Volatile
+    private var lastForegroundTransitionAtMs = 0L
 
     private val applyRefreshRateRunnable = Runnable {
         if (LaunchLifecyclePolicy.shouldApplyDisplayRefreshRate(
                 isResumed = resumedActivityRef.get() === this,
-                isFinishing = isFinishing,
+                isFinishing = isFinishing || finishingDuplicateLaunch,
                 isDestroyed = isDestroyed,
-                hasWindowFocus = hasWindowFocus()
+                hasWindowFocus = hasWindowFocus(),
+                flutterUiReady = flutterUiReady
             )
         ) {
             applyBestDisplayRefreshRate()
@@ -50,7 +59,8 @@ class MainActivity : FlutterActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         // Guard against OEM PackageInstaller / launcher duplicate root-task launches
         // (`!isTaskRoot` + launcher intent / `FLAG_ACTIVITY_BROUGHT_TO_FRONT`) so tapping
-        // the desktop icon immediately reveals the live task instead of spawning a dead shell.
+        // the desktop icon immediately reveals the live task instead of spawning a dead shell
+        // or clobbering the live Activity's GrassBagBridgePlugin singleton reference.
         if (LaunchLifecyclePolicy.shouldFinishDuplicateLauncherInstance(
                 isTaskRoot = isTaskRoot,
                 action = intent?.action,
@@ -58,12 +68,14 @@ class MainActivity : FlutterActivity() {
                 flags = intent?.flags ?: 0
             )
         ) {
+            finishingDuplicateLaunch = true
             super.onCreate(savedInstanceState)
             clearFlutterDelegateUnboundedPreDraw()
             finish()
             return
         }
 
+        lastForegroundTransitionAtMs = SystemClock.elapsedRealtime()
         // Eagerly pre-warm Keystore, RuntimeController & local Ubuntu/DSH engine OFF the UI thread
         // before Flutter initializes its engine & first frame (zero main-thread jank!).
         RuntimeController.prewarmInBackground(applicationContext)
@@ -100,6 +112,61 @@ class MainActivity : FlutterActivity() {
         registerDisplayRefreshListener()
     }
 
+    override fun onFlutterSurfaceViewCreated(flutterSurfaceView: FlutterSurfaceView) {
+        super.onFlutterSurfaceViewCreated(flutterSurfaceView)
+        if (finishingDuplicateLaunch) return
+        installBoundedSurfaceRedrawGuard(flutterSurfaceView)
+    }
+
+    /**
+     * Wraps Flutter 3.41's `SurfaceHolderCallbackCompat` so `surfaceRedrawNeededAsync(holder, finishDrawing)`
+     * can NEVER hang Android 14-16 `ViewRootImpl` / `BLASTSyncEngine` / ColorOS `RemoteTransition`
+     * indefinitely when `flutterRenderer` is momentarily null, `surfaceDestroyed` fires mid-sync,
+     * or a warm reopen frame is delayed.
+     */
+    private fun installBoundedSurfaceRedrawGuard(flutterSurfaceView: FlutterSurfaceView) {
+        runCatching {
+            val compatField = FlutterSurfaceView::class.java
+                .getDeclaredField("surfaceHolderCallbackCompat")
+                .apply { isAccessible = true }
+            val original = compatField.get(flutterSurfaceView) as? SurfaceHolder.Callback2 ?: return
+            if (original is BoundedSurfaceRedrawCallback) return
+            val holder = flutterSurfaceView.holder ?: return
+            val wrapped = BoundedSurfaceRedrawCallback(
+                delegate = original,
+                scheduleTimeout = { delayMs, task -> mainHandler.postDelayed(task, delayMs) },
+                cancelTimeout = { task -> mainHandler.removeCallbacks(task) }
+            )
+            holder.removeCallback(original)
+            holder.addCallback(wrapped)
+            surfaceRedrawGuard?.flushPendingRedrawSync()
+            surfaceRedrawGuard = wrapped
+        }
+    }
+
+    /**
+     * Returns cleanly to the Android Home screen while keeping `MainActivity`, `FlutterEngine`,
+     * and the local Ubuntu/DSH runtime hot in background.
+     *
+     * Uses a standard `ACTION_MAIN` + `CATEGORY_HOME` intent instead of `moveTaskToBack(true)`:
+     * on ColorOS 15/16 (Android 15/16), calling `moveTaskToBack(true)` from a root-back handler
+     * on a `singleTask` Activity frequently desyncs `OplusLauncher`'s `RemoteTransition` / `Athena`
+     * state machine, locking the desktop icon so taps only play the press-shrink animation and
+     * even long-press uninstall/app-info menus fail to appear.
+     */
+    internal fun navigateToHomeSafely(): Boolean {
+        if (isFinishing || isDestroyed || finishingDuplicateLaunch) return false
+        mainHandler.removeCallbacks(applyRefreshRateRunnable)
+        clearFlutterDelegateUnboundedPreDraw()
+        surfaceRedrawGuard?.flushPendingRedrawSync()
+        val launchedHome = runCatching {
+            startActivity(LaunchLifecyclePolicy.buildNavigateHomeIntent())
+            true
+        }.getOrDefault(false)
+        if (launchedHome) return true
+        return runCatching { moveTaskToBack(true) }.getOrDefault(false)
+    }
+
     private fun clearFlutterDelegateUnboundedPreDraw() {
         runCatching {
             val flutterView = findViewById<View>(FLUTTER_VIEW_ID)
@@ -129,8 +196,30 @@ class MainActivity : FlutterActivity() {
 
     /**
      * Guards against `FlutterActivityAndFragmentDelegate.onStop()` capturing a stale `View.GONE`
-     * into `previousVisibility` across rapid background/foreground transitions, which would
-     * otherwise leave `FlutterView` / `FlutterSurfaceView` invisible when tapping the desktop icon.
+     * into `previousVisibility` across rapid background/foreground transitions before `super.onStart()`
+     * restores visibility.
+     */
+    private fun normalizeFlutterDelegatePreviousVisibility() {
+        runCatching {
+            val delegateField = FlutterActivity::class.java.getDeclaredField("delegate").apply {
+                isAccessible = true
+            }
+            val del = delegateField.get(this) ?: return
+            val prevVisField = del.javaClass.getDeclaredField("previousVisibility").apply {
+                isAccessible = true
+            }
+            val prevVis = prevVisField.get(del) as? Int ?: return
+            if (LaunchLifecyclePolicy.shouldRestoreFlutterViewVisibility(prevVis)) {
+                prevVisField.set(del, View.VISIBLE)
+            }
+        }
+    }
+
+    /**
+     * Restores `FlutterView` / `FlutterSurfaceView` to `View.VISIBLE` once the Activity is started.
+     * Never call this while stopped (e.g. from `onNewIntent()` prior to `onStart()`), because
+     * recreating `FlutterSurfaceView` while `SchedulerBinding` is still paused can trigger a
+     * `surfaceRedrawNeededAsync` sync wait before Dart can render a frame.
      */
     private fun ensureFlutterViewVisible() {
         val flutterView = findViewById<View>(FLUTTER_VIEW_ID) ?: return
@@ -144,7 +233,13 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun scheduleRefreshRateApply(delayMs: Long = LaunchLifecyclePolicy.refreshRateApplyDelayMs(flutterUiReady)) {
+    private fun scheduleRefreshRateApply(
+        delayMs: Long = LaunchLifecyclePolicy.refreshRateApplyDelayMs(
+            flutterUiReady = flutterUiReady,
+            elapsedSinceForegroundMs = SystemClock.elapsedRealtime() - lastForegroundTransitionAtMs
+        )
+    ) {
+        if (finishingDuplicateLaunch) return
         mainHandler.removeCallbacks(applyRefreshRateRunnable)
         if (delayMs <= 0L) {
             mainHandler.post(applyRefreshRateRunnable)
@@ -174,10 +269,11 @@ class MainActivity : FlutterActivity() {
 
     override fun onFlutterUiDisplayed() {
         super.onFlutterUiDisplayed()
+        if (finishingDuplicateLaunch) return
         flutterUiReady = true
         clearFlutterDelegateUnboundedPreDraw()
         ensureFlutterViewVisible()
-        scheduleRefreshRateApply(delayMs = 0L)
+        scheduleRefreshRateApply()
     }
 
     override fun onFlutterUiNoLongerDisplayed() {
@@ -186,7 +282,12 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onStart() {
+        if (!finishingDuplicateLaunch) {
+            lastForegroundTransitionAtMs = SystemClock.elapsedRealtime()
+            normalizeFlutterDelegatePreviousVisibility()
+        }
         super.onStart()
+        if (finishingDuplicateLaunch) return
         startedActivityRef = WeakReference(this)
         clearFlutterDelegateUnboundedPreDraw()
         ensureFlutterViewVisible()
@@ -194,13 +295,15 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (finishingDuplicateLaunch) return
+        lastForegroundTransitionAtMs = SystemClock.elapsedRealtime()
         startedActivityRef = WeakReference(this)
         resumedActivityRef = WeakReference(this)
         clearFlutterDelegateUnboundedPreDraw()
         ensureFlutterViewVisible()
         // Defer display mode / preferredRefreshRate window-attribute mutation until after the
-        // Activity transition & recreated FlutterSurfaceView settle so relayoutWindow never
-        // races with Android 13-16 Shell Transitions or SurfaceHolderCallbackCompat redraws.
+        // Activity Shell Transition (~350-400ms on ColorOS) and recreated FlutterSurfaceView
+        // settle so relayoutWindow never collides with Android 14-16 launcher animations.
         scheduleRefreshRateApply()
         RuntimeController.ensureForegroundServiceIfRunning(applicationContext)
         bridgePlugin?.notifyForegroundResumed()
@@ -208,6 +311,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        if (finishingDuplicateLaunch) return
         if (hasFocus) {
             clearFlutterDelegateUnboundedPreDraw()
             ensureFlutterViewVisible()
@@ -218,30 +322,38 @@ class MainActivity : FlutterActivity() {
     override fun onPause() {
         mainHandler.removeCallbacks(applyRefreshRateRunnable)
         clearFlutterDelegateUnboundedPreDraw()
-        // Reinforce foreground service + CPU/Wi-Fi locks BEFORE the Activity loses foreground
-        // importance so switching to other apps never freezes the DSH container or drops LLM sockets!
-        RuntimeController.onActivityBackgrounded(applicationContext)
-        if (resumedActivityRef.get() === this) {
-            resumedActivityRef = WeakReference(null)
+        if (!finishingDuplicateLaunch) {
+            // Reinforce foreground service + CPU/Wi-Fi locks BEFORE the Activity loses foreground
+            // importance so switching to other apps never freezes the DSH container or drops LLM sockets!
+            RuntimeController.onActivityBackgrounded(applicationContext)
+            if (resumedActivityRef.get() === this) {
+                resumedActivityRef = WeakReference(null)
+            }
         }
         super.onPause()
     }
 
     override fun onStop() {
         mainHandler.removeCallbacks(applyRefreshRateRunnable)
+        // Flush any in-flight surfaceRedrawNeededAsync sync callback before tearing down the surface
+        // so ViewRootImpl / BLASTSyncEngine never keeps a dangling sync wait across stop/start!
+        surfaceRedrawGuard?.flushPendingRedrawSync()
         // FlutterActivityAndFragmentDelegate.onStop() hides FlutterView and tears down the surface.
         flutterUiReady = false
-        bridgePlugin?.stopTemporaryCapture()
-        if (startedActivityRef.get() === this) {
-            startedActivityRef = WeakReference(null)
+        if (!finishingDuplicateLaunch) {
+            bridgePlugin?.stopTemporaryCapture()
+            if (startedActivityRef.get() === this) {
+                startedActivityRef = WeakReference(null)
+            }
         }
         super.onStop()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        if (finishingDuplicateLaunch) return
         applySavedLaunchSurfaceTheme()
-        applyBestDisplayRefreshRate()
+        scheduleRefreshRateApply()
         PhoneOverlayController.peekInstance()?.onConfigurationChanged()
     }
 
@@ -252,12 +364,15 @@ class MainActivity : FlutterActivity() {
             override fun onDisplayAdded(displayId: Int) {}
             override fun onDisplayRemoved(displayId: Int) {}
             override fun onDisplayChanged(displayId: Int) {
+                // Debounce LTPO refresh-rate notifications through scheduleRefreshRateApply()
+                // rather than mutating window.attributes synchronously during transitions!
                 if (displayId == Display.DEFAULT_DISPLAY &&
                     resumedActivityRef.get() === this@MainActivity &&
+                    !finishingDuplicateLaunch &&
                     !isFinishing &&
                     !isDestroyed
                 ) {
-                    applyBestDisplayRefreshRate()
+                    scheduleRefreshRateApply()
                 }
             }
         }
@@ -407,6 +522,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        if (finishingDuplicateLaunch) return
         super.configureFlutterEngine(flutterEngine)
         bridgePlugin?.detach()
         bridgePlugin = GrassBagBridgePlugin(this).also {
@@ -417,15 +533,28 @@ class MainActivity : FlutterActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (finishingDuplicateLaunch) return
+        lastForegroundTransitionAtMs = SystemClock.elapsedRealtime()
         setIntent(intent)
-        // Always ensure no stale Flutter OnPreDrawListener or GONE FlutterView can linger
-        // on a fresh launcher/notification intent so tapping the desktop icon enters immediately.
+        // Clear any stale Flutter OnPreDrawListener immediately, but NEVER force FlutterView to
+        // VISIBLE while the Activity is still stopped (`!isStarted`): recreating FlutterSurfaceView
+        // before `onStart()`/`onResume()` triggers `surfaceRedrawNeededAsync` while Dart's
+        // SchedulerBinding still has frames disabled. `onStart()` restores visibility right after.
         clearFlutterDelegateUnboundedPreDraw()
-        ensureFlutterViewVisible()
+        if (LaunchLifecyclePolicy.shouldRestoreVisibilityOnNewIntent(
+                isActivityStarted = startedActivityRef.get() === this
+            )
+        ) {
+            ensureFlutterViewVisible()
+        }
         bridgePlugin?.handleNotificationIntent(intent)
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        if (finishingDuplicateLaunch) {
+            super.cleanUpFlutterEngine(flutterEngine)
+            return
+        }
         bridgePlugin?.detach()
         bridgePlugin = null
         super.cleanUpFlutterEngine(flutterEngine)
@@ -452,11 +581,15 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         unregisterDisplayRefreshListener()
-        if (resumedActivityRef.get() === this) {
-            resumedActivityRef = WeakReference(null)
-        }
-        if (startedActivityRef.get() === this) {
-            startedActivityRef = WeakReference(null)
+        surfaceRedrawGuard?.flushPendingRedrawSync()
+        surfaceRedrawGuard = null
+        if (!finishingDuplicateLaunch) {
+            if (resumedActivityRef.get() === this) {
+                resumedActivityRef = WeakReference(null)
+            }
+            if (startedActivityRef.get() === this) {
+                startedActivityRef = WeakReference(null)
+            }
         }
         flutterUiReady = false
         mainHandler.removeCallbacksAndMessages(null)
@@ -480,8 +613,129 @@ class MainActivity : FlutterActivity() {
     }
 }
 
+/**
+ * Wraps Flutter's `SurfaceHolderCallbackCompat` (`SurfaceHolder.Callback2`) with a strict
+ * upper bound on `surfaceRedrawNeededAsync(holder, finishDrawing)`.
+ *
+ * In Flutter 3.41, `SurfaceHolderCallbackCompat.surfaceRedrawNeededAsync()` returns early without
+ * running `finishDrawing` if `flutterRenderer == null`, and otherwise waits indefinitely for
+ * `onFlutterUiDisplayed()` with no timeout and no `surfaceDestroyed()` cleanup. Under Android
+ * 14-16 `BLASTSyncEngine` + OEM Shell Transitions (ColorOS / OxygenOS / HyperOS), a missed or
+ * stalled `finishDrawing.run()` holds the Launcher's `RemoteTransition` open until system timeout
+ * (or wedges the icon state), preventing both icon taps and long-press menus.
+ */
+internal class BoundedSurfaceRedrawCallback(
+    private val delegate: SurfaceHolder.Callback2,
+    private val scheduleTimeout: (Long, Runnable) -> Unit,
+    private val cancelTimeout: (Runnable) -> Unit,
+    private val timeoutMs: Long = LaunchLifecyclePolicy.SURFACE_REDRAW_SYNC_TIMEOUT_MS
+) : SurfaceHolder.Callback2 {
+    private val lock = Any()
+    private var pendingFinish: Runnable? = null
+    private var pendingTimeout: Runnable? = null
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        delegate.surfaceCreated(holder)
+    }
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        delegate.surfaceChanged(holder, format, width, height)
+    }
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        try {
+            delegate.surfaceDestroyed(holder)
+        } finally {
+            flushPendingRedrawSync()
+        }
+    }
+
+    override fun surfaceRedrawNeeded(holder: SurfaceHolder) {
+        delegate.surfaceRedrawNeeded(holder)
+    }
+
+    override fun surfaceRedrawNeededAsync(holder: SurfaceHolder, drawingFinished: Runnable) {
+        // Complete any superseded sync callback first so ViewRootImpl never leaks a sync count.
+        flushPendingRedrawSync()
+
+        val completed = AtomicBoolean(false)
+        lateinit var timeoutTask: Runnable
+        val completeOnce = Runnable {
+            if (!completed.compareAndSet(false, true)) return@Runnable
+            synchronized(lock) {
+                if (pendingTimeout === timeoutTask) {
+                    pendingTimeout = null
+                }
+                if (pendingFinish === drawingFinished) {
+                    pendingFinish = null
+                }
+            }
+            cancelTimeout(timeoutTask)
+            drawingFinished.run()
+        }
+        timeoutTask = Runnable { completeOnce.run() }
+
+        synchronized(lock) {
+            pendingFinish = drawingFinished
+            pendingTimeout = timeoutTask
+        }
+        scheduleTimeout(timeoutMs.coerceAtLeast(1L), timeoutTask)
+
+        try {
+            delegate.surfaceRedrawNeededAsync(holder, completeOnce)
+        } catch (t: Throwable) {
+            completeOnce.run()
+            throw t
+        }
+    }
+
+    fun flushPendingRedrawSync() {
+        val toComplete: Runnable?
+        val toCancel: Runnable?
+        synchronized(lock) {
+            toComplete = pendingTimeout
+            toCancel = pendingTimeout
+            pendingFinish = null
+            pendingTimeout = null
+        }
+        if (toCancel != null) {
+            cancelTimeout(toCancel)
+        }
+        toComplete?.run()
+    }
+}
+
 internal object LaunchLifecyclePolicy {
-    const val DEFERRED_REFRESH_APPLY_MS = 120L
+    // Exceeds ColorOS/OxygenOS 15-16 app-open Shell Transition duration (~350-400ms) so
+    // `window.attributes = attrs` (`relayoutWindow()`) never collides with icon-launch animation.
+    const val DEFERRED_REFRESH_APPLY_MS = 450L
+    const val SURFACE_REDRAW_SYNC_TIMEOUT_MS = 450L
+
+    internal data class HomeNavigationSpec(
+        val action: String,
+        val category: String,
+        val flags: Int
+    )
+
+    fun homeNavigationIntentSpec(): HomeNavigationSpec = HomeNavigationSpec(
+        action = Intent.ACTION_MAIN,
+        category = Intent.CATEGORY_HOME,
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+    )
+
+    /**
+     * Builds the standard Android Home screen intent (`ACTION_MAIN` + `CATEGORY_HOME` +
+     * `FLAG_ACTIVITY_NEW_TASK`) used on Android root double-back exit instead of
+     * `moveTaskToBack(true)`, avoiding ColorOS `OplusLauncher`/`Athena` transition deadlocks
+     * while keeping `MainActivity` and `FlutterEngine` warm in background.
+     */
+    fun buildNavigateHomeIntent(): Intent {
+        val spec = homeNavigationIntentSpec()
+        return Intent(spec.action).apply {
+            addCategory(spec.category)
+            addFlags(spec.flags)
+        }
+    }
 
     /**
      * `MainActivity` must NEVER install a blocking `OnPreDrawListener` during `onCreate()`:
@@ -508,6 +762,13 @@ internal object LaunchLifecyclePolicy {
     }
 
     /**
+     * Only restore `FlutterView` visibility inside `onNewIntent()` when the Activity is already
+     * started. When stopped, defer visibility restoration to `onStart()` so `SurfaceView` is not
+     * recreated while `SchedulerBinding` is still paused.
+     */
+    fun shouldRestoreVisibilityOnNewIntent(isActivityStarted: Boolean): Boolean = isActivityStarted
+
+    /**
      * Returns true whenever `FlutterView` or its child `FlutterSurfaceView` was left hidden
      * (`View.INVISIBLE` / `View.GONE`) after `onStop()` and must be forced back to `View.VISIBLE`.
      */
@@ -515,19 +776,26 @@ internal object LaunchLifecyclePolicy {
         currentVisibility != View.VISIBLE
 
     /**
-     * Delays `preferredDisplayModeId` mutation briefly while a freshly created or resumed
-     * `FlutterSurfaceView` has not yet rendered its frame, avoiding a mid-transition
-     * `WindowManager.relayoutWindow()` race during desktop-icon launch animations.
+     * Delays `preferredDisplayModeId` mutation until both Flutter UI is ready AND the OS launch
+     * Shell Transition settle window ([DEFERRED_REFRESH_APPLY_MS]) has elapsed, avoiding a
+     * mid-transition `WindowManager.relayoutWindow()` race during desktop-icon launch animations.
      */
-    fun refreshRateApplyDelayMs(flutterUiReady: Boolean): Long =
-        if (flutterUiReady) 0L else DEFERRED_REFRESH_APPLY_MS
+    fun refreshRateApplyDelayMs(
+        flutterUiReady: Boolean,
+        elapsedSinceForegroundMs: Long = DEFERRED_REFRESH_APPLY_MS
+    ): Long {
+        if (!flutterUiReady) return DEFERRED_REFRESH_APPLY_MS
+        val clampedElapsed = elapsedSinceForegroundMs.coerceAtLeast(0L)
+        return (DEFERRED_REFRESH_APPLY_MS - clampedElapsed).coerceAtLeast(0L)
+    }
 
     fun shouldApplyDisplayRefreshRate(
         isResumed: Boolean,
         isFinishing: Boolean,
         isDestroyed: Boolean,
-        hasWindowFocus: Boolean
-    ): Boolean = isResumed && !isFinishing && !isDestroyed && hasWindowFocus
+        hasWindowFocus: Boolean,
+        flutterUiReady: Boolean = true
+    ): Boolean = isResumed && !isFinishing && !isDestroyed && hasWindowFocus && flutterUiReady
 }
 
 internal object MemoryTrimPolicy {

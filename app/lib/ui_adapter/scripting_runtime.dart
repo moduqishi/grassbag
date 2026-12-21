@@ -11443,13 +11443,7 @@ class ScriptingEngine extends ChangeNotifier {
           if (rawCmp != null && cmp == null) {
             _throwJsTypeError('The comparison function must be either a function or undefined');
           }
-          list.sort((x, y) {
-            if (x == null && y == null) return 0;
-            if (x == null) return 1;
-            if (y == null) return -1;
-            if (cmp != null) return _compareResultToSign(_jsToNumber(cmp.callSync([x, y])));
-            return _toJsString(x).compareTo(_toJsString(y));
-          });
+          _stableSortJsList(list, cmp);
           return list;
         });
       case 'flat':
@@ -11541,13 +11535,7 @@ class ScriptingEngine extends ChangeNotifier {
             _throwJsTypeError('The comparison function must be either a function or undefined');
           }
           final copy = List<Object?>.from(list);
-          copy.sort((x, y) {
-            if (x == null && y == null) return 0;
-            if (x == null) return 1;
-            if (y == null) return -1;
-            if (cmp != null) return _compareResultToSign(_jsToNumber(cmp.callSync([x, y])));
-            return _toJsString(x).compareTo(_toJsString(y));
-          });
+          _stableSortJsList(copy, cmp);
           return copy;
         });
       case 'toReversed':
@@ -12213,9 +12201,9 @@ class ScriptingEngine extends ChangeNotifier {
           i += 2;
           continue;
         }
-        if (next == '<' && m is RegExpMatch) {
+        if (next == '<' && m is RegExpMatch && m.groupNames.isNotEmpty) {
           final close = template.indexOf('>', i + 2);
-          if (close > i + 2) {
+          if (close >= i + 2) {
             final groupName = template.substring(i + 2, close);
             if (m.groupNames.contains(groupName)) {
               sb.write(m.namedGroup(groupName) ?? '');
@@ -13583,6 +13571,57 @@ class ScriptingEngine extends ChangeNotifier {
   static int _compareResultToSign(num v) {
     if (v.isNaN || v == 0) return 0;
     return v < 0 ? -1 : 1;
+  }
+
+  static void _stableSortJsList(List<Object?> target, ScriptingCallable? cmp) {
+    final len = target.length;
+    if (len <= 1) return;
+
+    int compare(Object? x, Object? y) {
+      if (x == null && y == null) return 0;
+      if (x == null) return 1;
+      if (y == null) return -1;
+      if (cmp != null) {
+        return _compareResultToSign(_jsToNumber(cmp.callSync([x, y])));
+      }
+      return _toJsString(x).compareTo(_toJsString(y));
+    }
+
+    final work = List<Object?>.from(target);
+    final scratch = List<Object?>.filled(len, null);
+
+    void mergeSort(int start, int end) {
+      final count = end - start;
+      if (count <= 1) return;
+      final mid = start + (count >> 1);
+      mergeSort(start, mid);
+      mergeSort(mid, end);
+
+      var i = start;
+      var j = mid;
+      var k = start;
+      while (i < mid && j < end) {
+        if (compare(work[i], work[j]) <= 0) {
+          scratch[k++] = work[i++];
+        } else {
+          scratch[k++] = work[j++];
+        }
+      }
+      while (i < mid) {
+        scratch[k++] = work[i++];
+      }
+      while (j < end) {
+        scratch[k++] = work[j++];
+      }
+      for (var idx = start; idx < end; idx++) {
+        work[idx] = scratch[idx];
+      }
+    }
+
+    mergeSort(0, len);
+    target
+      ..clear()
+      ..addAll(work);
   }
 
   static int _clampJsStringIndex(num raw, int len) {

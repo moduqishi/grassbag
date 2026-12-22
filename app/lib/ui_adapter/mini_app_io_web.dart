@@ -4,6 +4,8 @@ import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
 import 'dart:typed_data';
 
+import '../kernel/agent_kernel_port.dart';
+
 @JS('window')
 external JSObject get _window;
 
@@ -1388,14 +1390,38 @@ Future<({bool ok, String path, String? error})> miniAppInstallLocalSkill({
   );
 }
 
-Future<({bool ok, String path, String? error})> miniAppInstallLocalDshSkill({
+Future<({bool ok, String path, String? error})> miniAppInstallLocalKernelSkill({
+  AgentKernelPort? kernel,
   required String skillName,
   required String markdown,
   Map<String, String>? environment,
+  String? baseDirOverride,
+  String? Function({Map<String, String>? environment})? resolveBaseDir,
 }) async {
   return miniAppInstallLocalSkill(
     baseDir: '',
     skillName: skillName,
     markdown: markdown,
+  );
+}
+
+@Deprecated(
+  'Use miniAppInstallLocalKernelSkill with an AgentKernelPort instead.',
+)
+Future<({bool ok, String path, String? error})> miniAppInstallLocalDshSkill({
+  AgentKernelPort? kernel,
+  required String skillName,
+  required String markdown,
+  Map<String, String>? environment,
+  String? baseDirOverride,
+  String? Function({Map<String, String>? environment})? resolveBaseDir,
+}) {
+  return miniAppInstallLocalKernelSkill(
+    kernel: kernel,
+    skillName: skillName,
+    markdown: markdown,
+    environment: environment,
+    baseDirOverride: baseDirOverride,
+    resolveBaseDir: resolveBaseDir,
   );
 }

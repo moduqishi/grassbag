@@ -4,7 +4,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
-import '../kernel/dsh/dsh_runtime_descriptor.dart';
+import '../kernel/agent_kernel_port.dart';
 import 'mini_app_host_policy.dart';
 
 class MiniAppHttpResponse {
@@ -3162,13 +3162,16 @@ Future<({bool ok, String path, String? error})> miniAppInstallLocalSkill({
   }
 }
 
-/// Compatibility wrapper that resolves the local DSH base directory via
-/// [DshRuntimeDescriptor.resolveLocalBaseDir] and delegates to
-/// [miniAppInstallLocalSkill].
-Future<({bool ok, String path, String? error})> miniAppInstallLocalDshSkill({
+/// Kernel-agnostic local Skill installer that resolves the local runtime base
+/// directory via [kernel] (or an explicit [baseDirOverride] / [resolveBaseDir])
+/// and delegates to [miniAppInstallLocalSkill].
+Future<({bool ok, String path, String? error})> miniAppInstallLocalKernelSkill({
+  AgentKernelPort? kernel,
   required String skillName,
   required String markdown,
   Map<String, String>? environment,
+  String? baseDirOverride,
+  String? Function({Map<String, String>? environment})? resolveBaseDir,
 }) async {
   if (!miniAppSupportsLocalSkillInstall) {
     return miniAppInstallLocalSkill(
@@ -3177,9 +3180,17 @@ Future<({bool ok, String path, String? error})> miniAppInstallLocalDshSkill({
       markdown: markdown,
     );
   }
-  final baseDir = DshRuntimeDescriptor.resolveLocalBaseDir(
-    environment: environment ?? Platform.environment,
-  );
+  final effectiveEnv = environment ?? Platform.environment;
+  final String? baseDir;
+  if (baseDirOverride != null) {
+    baseDir = baseDirOverride;
+  } else if (resolveBaseDir != null) {
+    baseDir = resolveBaseDir(environment: effectiveEnv);
+  } else if (kernel != null) {
+    baseDir = kernel.resolveLocalBaseDir(environment: effectiveEnv);
+  } else {
+    baseDir = null;
+  }
   if (baseDir == null) {
     return (
       ok: false,
@@ -3191,5 +3202,30 @@ Future<({bool ok, String path, String? error})> miniAppInstallLocalDshSkill({
     baseDir: baseDir,
     skillName: skillName,
     markdown: markdown,
+  );
+}
+
+/// Backward-compatible wrapper delegating to [miniAppInstallLocalKernelSkill].
+///
+/// Callers must pass [kernel], [baseDirOverride], or [resolveBaseDir] so this
+/// layer remains decoupled from any concrete kernel implementation.
+@Deprecated(
+  'Use miniAppInstallLocalKernelSkill with an AgentKernelPort instead.',
+)
+Future<({bool ok, String path, String? error})> miniAppInstallLocalDshSkill({
+  AgentKernelPort? kernel,
+  required String skillName,
+  required String markdown,
+  Map<String, String>? environment,
+  String? baseDirOverride,
+  String? Function({Map<String, String>? environment})? resolveBaseDir,
+}) {
+  return miniAppInstallLocalKernelSkill(
+    kernel: kernel,
+    skillName: skillName,
+    markdown: markdown,
+    environment: environment,
+    baseDirOverride: baseDirOverride,
+    resolveBaseDir: resolveBaseDir,
   );
 }

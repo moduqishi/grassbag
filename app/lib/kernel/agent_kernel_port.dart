@@ -701,6 +701,19 @@ abstract interface class MiniAppBridgePolicyProvider {
   MiniAppKernelBridgePolicy get miniAppBridgePolicy;
 }
 
+/// Optional opt-in capability interface implemented by [AgentKernelPort]
+/// adapters that resolve a local desktop runtime base directory from host
+/// environment variables.
+///
+/// Exposed alongside [AgentKernelPortHelpers.resolveLocalBaseDir] so existing
+/// custom [AgentKernelPort] implementations and test doubles keep full
+/// source compatibility while safely defaulting to `null` (no local directory).
+abstract interface class KernelLocalBaseDirProvider {
+  /// Resolves the local runtime base directory from [environment], or returns
+  /// `null` when unavailable or invalid.
+  String? resolveLocalBaseDir({Map<String, String>? environment});
+}
+
 /// Top-level Agent Kernel adapter contract.
 ///
 /// All App UI, general state, and shared services MUST program against
@@ -903,5 +916,16 @@ extension AgentKernelPortHelpers on AgentKernelPort {
       return self.miniAppBridgePolicy;
     }
     return GenericMiniAppKernelBridgePolicy.instance;
+  }
+
+  /// Resolves the local desktop runtime base directory for this kernel from
+  /// [environment], or returns `null` when the kernel does not expose a local
+  /// directory or [environment] is missing/invalid.
+  String? resolveLocalBaseDir({Map<String, String>? environment}) {
+    final Object self = this;
+    if (self is KernelLocalBaseDirProvider) {
+      return self.resolveLocalBaseDir(environment: environment);
+    }
+    return null;
   }
 }

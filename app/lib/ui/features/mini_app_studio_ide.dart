@@ -1525,7 +1525,9 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
                         height: 40,
                         tier: tier,
                         onTap: () async {
-                          final res = await GbMiniAppAiSkill.installToLocalDsh();
+                          final res = await GbMiniAppAiSkill.installToLocalKernel(
+                            kernel: ref.read(appProvider).kernel,
+                          );
                           if (res.ok && mounted) {
                             setState(() {
                               _skillSynced = true;

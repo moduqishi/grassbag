@@ -14,7 +14,10 @@ import 'dsh_settings_port.dart';
 /// auth policy, settings routing, bundle policy, provider codec, and schema
 /// normalizer behind the kernel-agnostic port contract.
 class DshKernelAdapter
-    implements AgentKernelPort, MiniAppBridgePolicyProvider {
+    implements
+        AgentKernelPort,
+        MiniAppBridgePolicyProvider,
+        KernelLocalBaseDirProvider {
   const DshKernelAdapter({
     KernelRuntimeDescriptor descriptor = kDshRuntimeDescriptor,
     KernelCapabilities capabilities = kDshRuntimeCapabilities,
@@ -72,6 +75,10 @@ class DshKernelAdapter
 
   @override
   MiniAppKernelBridgePolicy get miniAppBridgePolicy => _miniAppBridgePolicy;
+
+  @override
+  String? resolveLocalBaseDir({Map<String, String>? environment}) =>
+      DshRuntimeDescriptor.resolveLocalBaseDir(environment: environment);
 
   @override
   InteractionKind classifyInteractionKind(String wireKind) {

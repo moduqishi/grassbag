@@ -1,9 +1,209 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:grassbag/kernel/agent_kernel_port.dart';
+import 'package:grassbag/kernel/dsh/dsh_kernel_adapter.dart';
 import 'package:grassbag/kernel/dsh/dsh_runtime_descriptor.dart';
+import 'package:grassbag/kernel/kernel_models.dart';
 import 'package:grassbag/ui_adapter/mini_app_ai_skill.dart';
 import 'package:grassbag/ui_adapter/mini_app_io_io.dart';
+
+/// Custom non-DSH kernel stub implementing [KernelLocalBaseDirProvider]
+/// (e.g. a Pi/Hermes-style runtime resolving `PI_HOME` or `HOME/.pi`).
+class _FakePiKernel implements AgentKernelPort, KernelLocalBaseDirProvider {
+  const _FakePiKernel();
+
+  static const AgentKernelPort _delegate = DshKernelAdapter.instance;
+
+  @override
+  KernelRuntimeDescriptor get descriptor => const KernelRuntimeDescriptor(
+        kernelId: 'pi',
+        displayName: 'Pi Agent Runtime',
+        shortName: 'Pi',
+        versionSpec: '@pi-agent/core',
+        configPathHint: '~/.pi/config.json',
+        installGuide: 'npm install -g @pi-agent/core && pi web',
+      );
+
+  @override
+  KernelCapabilities get capabilities => _delegate.capabilities;
+
+  @override
+  KernelAuthPolicy get authPolicy => _delegate.authPolicy;
+
+  @override
+  KernelSettingsPort get settingsPort => _delegate.settingsPort;
+
+  @override
+  KernelBundlePolicy get bundlePolicy => _delegate.bundlePolicy;
+
+  @override
+  SchemaNormalizerPort get schemaNormalizer => _delegate.schemaNormalizer;
+
+  @override
+  ProviderCodecPort get providerCodec => _delegate.providerCodec;
+
+  @override
+  InteractionKind classifyInteractionKind(String wireKind) =>
+      _delegate.classifyInteractionKind(wireKind);
+
+  @override
+  String wireKindForInteraction(InteractionKind kind) =>
+      _delegate.wireKindForInteraction(kind);
+
+  @override
+  RuntimeModuleApproval? decodeRuntimeModuleApproval({
+    required String interactionId,
+    required String wireKind,
+    required Map<String, dynamic> payload,
+    String? sessionId,
+    String? subagentLabel,
+    String? defaultModuleName,
+    String? defaultSummary,
+  }) =>
+      _delegate.decodeRuntimeModuleApproval(
+        interactionId: interactionId,
+        wireKind: wireKind,
+        payload: payload,
+        sessionId: sessionId,
+        subagentLabel: subagentLabel,
+        defaultModuleName: defaultModuleName,
+        defaultSummary: defaultSummary,
+      );
+
+  @override
+  List<RuntimeDynamicModuleEntry> decodeDynamicModules(
+    Map<String, dynamic> rawResponse,
+  ) =>
+      _delegate.decodeDynamicModules(rawResponse);
+
+  @override
+  String formatSavingLabel({
+    required bool saving,
+    required bool dirty,
+    required String submitLabel,
+  }) =>
+      _delegate.formatSavingLabel(
+        saving: saving,
+        dirty: dirty,
+        submitLabel: submitLabel,
+      );
+
+  @override
+  String formatSaveErrorTitle() => _delegate.formatSaveErrorTitle();
+
+  @override
+  String formatDeleteEntryMessage() => _delegate.formatDeleteEntryMessage();
+
+  @override
+  String? resolveLocalBaseDir({Map<String, String>? environment}) {
+    final env = environment;
+    if (env == null || env.isEmpty) return null;
+    final rawPiHome = env['PI_HOME'];
+    if (rawPiHome != null) {
+      if (rawPiHome.contains('\u0000')) return null;
+      final trimmed = rawPiHome.trim();
+      if (trimmed.isNotEmpty) {
+        return trimmed.startsWith('/') ? trimmed : null;
+      }
+    }
+    final rawHome = env['HOME']?.trim() ?? '';
+    if (rawHome.isEmpty || rawHome.contains('\u0000') || !rawHome.startsWith('/')) {
+      return null;
+    }
+    final cleanHome =
+        rawHome.length > 1 && rawHome.endsWith('/') ? rawHome.substring(0, rawHome.length - 1) : rawHome;
+    return '$cleanHome/.pi';
+  }
+}
+
+/// Minimal non-DSH kernel stub without [KernelLocalBaseDirProvider], verifying
+/// default `null` resolution and graceful degradation.
+class _NoLocalDirKernel implements AgentKernelPort {
+  const _NoLocalDirKernel();
+
+  static const AgentKernelPort _delegate = DshKernelAdapter.instance;
+
+  @override
+  KernelRuntimeDescriptor get descriptor => const KernelRuntimeDescriptor(
+        kernelId: 'hermes-remote',
+        displayName: 'Hermes Remote Runtime',
+        shortName: 'Hermes',
+        versionSpec: '@hermes/core',
+        configPathHint: 'remote-only',
+        installGuide: 'connect to remote Hermes host',
+      );
+
+  @override
+  KernelCapabilities get capabilities => _delegate.capabilities;
+
+  @override
+  KernelAuthPolicy get authPolicy => _delegate.authPolicy;
+
+  @override
+  KernelSettingsPort get settingsPort => _delegate.settingsPort;
+
+  @override
+  KernelBundlePolicy get bundlePolicy => _delegate.bundlePolicy;
+
+  @override
+  SchemaNormalizerPort get schemaNormalizer => _delegate.schemaNormalizer;
+
+  @override
+  ProviderCodecPort get providerCodec => _delegate.providerCodec;
+
+  @override
+  InteractionKind classifyInteractionKind(String wireKind) =>
+      _delegate.classifyInteractionKind(wireKind);
+
+  @override
+  String wireKindForInteraction(InteractionKind kind) =>
+      _delegate.wireKindForInteraction(kind);
+
+  @override
+  RuntimeModuleApproval? decodeRuntimeModuleApproval({
+    required String interactionId,
+    required String wireKind,
+    required Map<String, dynamic> payload,
+    String? sessionId,
+    String? subagentLabel,
+    String? defaultModuleName,
+    String? defaultSummary,
+  }) =>
+      _delegate.decodeRuntimeModuleApproval(
+        interactionId: interactionId,
+        wireKind: wireKind,
+        payload: payload,
+        sessionId: sessionId,
+        subagentLabel: subagentLabel,
+        defaultModuleName: defaultModuleName,
+        defaultSummary: defaultSummary,
+      );
+
+  @override
+  List<RuntimeDynamicModuleEntry> decodeDynamicModules(
+    Map<String, dynamic> rawResponse,
+  ) =>
+      _delegate.decodeDynamicModules(rawResponse);
+
+  @override
+  String formatSavingLabel({
+    required bool saving,
+    required bool dirty,
+    required String submitLabel,
+  }) =>
+      _delegate.formatSavingLabel(
+        saving: saving,
+        dirty: dirty,
+        submitLabel: submitLabel,
+      );
+
+  @override
+  String formatSaveErrorTitle() => _delegate.formatSaveErrorTitle();
+
+  @override
+  String formatDeleteEntryMessage() => _delegate.formatDeleteEntryMessage();
+}
 
 bool _tryCreateLink(Link link, String target) {
   try {
@@ -106,7 +306,59 @@ void main() {
     });
   });
 
-  group('miniAppInstallLocalSkill & GbMiniAppAiSkill.installToLocalDsh hardening', () {
+  group('AgentKernelPort.resolveLocalBaseDir & DshKernelAdapter delegation', () {
+    test('DshKernelAdapter delegates resolveLocalBaseDir via AgentKernelPort', () {
+      const AgentKernelPort kernel = DshKernelAdapter.instance;
+      expect(
+        kernel.resolveLocalBaseDir(
+          environment: const <String, String>{
+            'DSH_HOME': '/custom/dsh-home',
+            'HOME': '/Users/alice',
+          },
+        ),
+        '/custom/dsh-home',
+      );
+      expect(
+        kernel.resolveLocalBaseDir(
+          environment: const <String, String>{'HOME': '/Users/alice'},
+        ),
+        '/Users/alice/.dsh',
+      );
+      expect(kernel.resolveLocalBaseDir(), isNull);
+    });
+
+    test('custom non-DSH kernels resolve their own local dir or safely default to null', () {
+      const AgentKernelPort piKernel = _FakePiKernel();
+      expect(
+        piKernel.resolveLocalBaseDir(
+          environment: const <String, String>{
+            'PI_HOME': '/custom/pi-home',
+            'HOME': '/Users/alice',
+          },
+        ),
+        '/custom/pi-home',
+      );
+      expect(
+        piKernel.resolveLocalBaseDir(
+          environment: const <String, String>{'HOME': '/Users/alice/'},
+        ),
+        '/Users/alice/.pi',
+      );
+
+      const AgentKernelPort remoteKernel = _NoLocalDirKernel();
+      expect(
+        remoteKernel.resolveLocalBaseDir(
+          environment: const <String, String>{
+            'DSH_HOME': '/should/be/ignored',
+            'HOME': '/Users/alice',
+          },
+        ),
+        isNull,
+      );
+    });
+  });
+
+  group('miniAppInstallLocalSkill & GbMiniAppAiSkill.installToLocalKernel hardening', () {
     late Directory tempRoot;
 
     setUp(() {
@@ -153,11 +405,13 @@ void main() {
       );
     });
 
-    test('GbMiniAppAiSkill.installToLocalDsh and miniAppInstallLocalDshSkill honor DSH_HOME precedence and HOME fallback', () async {
+    test('GbMiniAppAiSkill.installToLocalKernel and miniAppInstallLocalKernelSkill honor DshKernelAdapter precedence and HOME fallback', () async {
       final dshHomeDir = '${tempRoot.path}/explicit_dsh_home';
       final homeDir = '${tempRoot.path}/user_home';
+      const AgentKernelPort kernel = DshKernelAdapter.instance;
 
-      final dshRes = await GbMiniAppAiSkill.installToLocalDsh(
+      final dshRes = await GbMiniAppAiSkill.installToLocalKernel(
+        kernel: kernel,
         environment: <String, String>{
           'DSH_HOME': dshHomeDir,
           'HOME': homeDir,
@@ -173,7 +427,8 @@ void main() {
         isFalse,
       );
 
-      final fallbackRes = await miniAppInstallLocalDshSkill(
+      final fallbackRes = await miniAppInstallLocalKernelSkill(
+        kernel: kernel,
         skillName: 'custom-skill_1',
         markdown: '# fallback',
         environment: <String, String>{
@@ -187,7 +442,8 @@ void main() {
         '# fallback',
       );
 
-      final invalidEnvRes = await GbMiniAppAiSkill.installToLocalDsh(
+      final invalidEnvRes = await GbMiniAppAiSkill.installToLocalKernel(
+        kernel: kernel,
         environment: const <String, String>{
           'DSH_HOME': 'relative/path',
           'HOME': '/Users/valid',
@@ -195,6 +451,92 @@ void main() {
       );
       expect(invalidEnvRes.ok, isFalse);
       expect(invalidEnvRes.error, isNotNull);
+    });
+
+    test('installs seamlessly for custom non-DSH kernels, explicit overrides, and degrades gracefully when no local dir is available', () async {
+      final piHomeDir = '${tempRoot.path}/explicit_pi_home';
+      final homeDir = '${tempRoot.path}/pi_user_home';
+      final overrideDir = '${tempRoot.path}/override_base';
+      const AgentKernelPort piKernel = _FakePiKernel();
+      const AgentKernelPort noLocalDirKernel = _NoLocalDirKernel();
+
+      final piExplicitRes = await GbMiniAppAiSkill.installToLocalKernel(
+        kernel: piKernel,
+        environment: <String, String>{
+          'PI_HOME': piHomeDir,
+          'HOME': homeDir,
+        },
+      );
+      expect(piExplicitRes.ok, isTrue, reason: piExplicitRes.error);
+      expect(
+        File('$piHomeDir/skills/${GbMiniAppAiSkill.skillName}/SKILL.md').existsSync(),
+        isTrue,
+      );
+
+      final piFallbackRes = await miniAppInstallLocalKernelSkill(
+        kernel: piKernel,
+        skillName: 'pi-skill',
+        markdown: '# pi skill',
+        environment: <String, String>{'HOME': homeDir},
+      );
+      expect(piFallbackRes.ok, isTrue, reason: piFallbackRes.error);
+      expect(
+        File('$homeDir/.pi/skills/pi-skill/SKILL.md').readAsStringSync(),
+        '# pi skill',
+      );
+
+      // Kernel with no local directory degrades gracefully with structured error.
+      final noDirRes = await GbMiniAppAiSkill.installToLocalKernel(
+        kernel: noLocalDirKernel,
+        environment: <String, String>{
+          'DSH_HOME': '${tempRoot.path}/should_not_be_used',
+          'HOME': homeDir,
+        },
+      );
+      expect(noDirRes.ok, isFalse);
+      expect(noDirRes.error, contains('无法定位本机服务核心目录'));
+      expect(
+        Directory('${tempRoot.path}/should_not_be_used').existsSync(),
+        isFalse,
+      );
+
+      // Omitting kernel/override/resolver fails closed (never falls back to DSH).
+      final noKernelRes = await GbMiniAppAiSkill.installToLocalKernel(
+        environment: <String, String>{
+          'DSH_HOME': '${tempRoot.path}/implicit_dsh_forbidden',
+          'HOME': homeDir,
+        },
+      );
+      expect(noKernelRes.ok, isFalse);
+      expect(noKernelRes.error, contains('无法定位本机服务核心目录'));
+      expect(
+        Directory('${tempRoot.path}/implicit_dsh_forbidden').existsSync(),
+        isFalse,
+      );
+
+      // Explicit baseDirOverride and resolveBaseDir callback work without any concrete kernel.
+      final overrideRes = await GbMiniAppAiSkill.installToLocalKernel(
+        kernel: noLocalDirKernel,
+        baseDirOverride: overrideDir,
+      );
+      expect(overrideRes.ok, isTrue, reason: overrideRes.error);
+      expect(
+        File('$overrideDir/skills/${GbMiniAppAiSkill.skillName}/SKILL.md').existsSync(),
+        isTrue,
+      );
+
+      final callbackDir = '${tempRoot.path}/callback_base';
+      final callbackRes = await miniAppInstallLocalKernelSkill(
+        skillName: 'cb-skill',
+        markdown: '# callback',
+        environment: <String, String>{'CUSTOM_DIR': callbackDir},
+        resolveBaseDir: ({environment}) => environment?['CUSTOM_DIR'],
+      );
+      expect(callbackRes.ok, isTrue, reason: callbackRes.error);
+      expect(
+        File('$callbackDir/skills/cb-skill/SKILL.md').readAsStringSync(),
+        '# callback',
+      );
     });
 
     test('rejects empty, relative, NUL, parent-traversal, and invalid skillName inputs', () async {
@@ -260,6 +602,16 @@ void main() {
       expect(parentRes.ok, isFalse);
       expect(parentRes.error, contains('符号链接'));
       expect(Directory('${outside.path}/nested_dsh').existsSync(), isFalse);
+
+      // Verify symlink baseDir rejection through neutral AgentKernelPort path too.
+      const AgentKernelPort piKernel = _FakePiKernel();
+      final kernelLinkRes = await GbMiniAppAiSkill.installToLocalKernel(
+        kernel: piKernel,
+        environment: <String, String>{'PI_HOME': baseLink.path},
+      );
+      expect(kernelLinkRes.ok, isFalse);
+      expect(kernelLinkRes.error, contains('符号链接'));
+      expect(Directory('${outside.path}/skills').existsSync(), isFalse);
     });
 
     test('rejects symlink skills directory', () async {

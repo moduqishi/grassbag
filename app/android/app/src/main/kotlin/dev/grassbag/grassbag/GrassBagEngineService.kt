@@ -17,10 +17,13 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
+import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.edit
 import java.io.File
+import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -363,23 +366,9 @@ class GrassBagEngineService : Service() {
             applicationContext
                 .getSharedPreferences("gb_camera_state", Context.MODE_PRIVATE)
                 .edit { remove("pending_path") }
-            val subDirs = listOf(
-                "camera",
-                "ephemeral_camera",
-                "pdf_preview",
-                "share",
-                "ephemeral_share",
-                "image_picker",
-                "file_picker",
-                "attachments"
+            sweepTransientCacheDirsNoFollow(
+                listOf(applicationContext.cacheDir, applicationContext.externalCacheDir)
             )
-            for (root in listOfNotNull(applicationContext.cacheDir, applicationContext.externalCacheDir)) {
-                for (sub in subDirs) {
-                    File(root, sub).listFiles()?.forEach { f ->
-                        runCatching { f.deleteRecursively() }
-                    }
-                }
-            }
         }
         // When the user swipes GrassBag away from Recents, stop the foreground service cleanly if
         // neither active native work nor a running local engine needs background survival; otherwise
@@ -845,6 +834,42 @@ class GrassBagEngineService : Service() {
             if (cleanTag.isEmpty()) return
             val mgr = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             runCatching { mgr.cancel(cleanTag, ALERT_TAG_NOTIF_ID) }
+        }
+
+        internal val TRANSIENT_TASK_REMOVED_CACHE_SUBDIRS = listOf(
+            "camera",
+            "ephemeral_camera",
+            "pdf_preview",
+            "share",
+            "ephemeral_share",
+            "image_picker",
+            "file_picker",
+            "attachments"
+        )
+
+        private fun isSymbolicLinkNoFollow(file: File): Boolean {
+            val lstat = runCatching { Os.lstat(file.absolutePath) }.getOrNull()
+            if (lstat != null) {
+                return OsConstants.S_ISLNK(lstat.st_mode)
+            }
+            return runCatching { Files.isSymbolicLink(file.toPath()) }.getOrDefault(true)
+        }
+
+        internal fun sweepTransientCacheDirsNoFollow(roots: List<File?>) {
+            for (root in roots.filterNotNull()) {
+                if (isSymbolicLinkNoFollow(root)) continue
+                for (sub in TRANSIENT_TASK_REMOVED_CACHE_SUBDIRS) {
+                    val subDir = File(root, sub)
+                    if (isSymbolicLinkNoFollow(subDir)) {
+                        // Never follow a symlinked cache subdir into external directories; remove only the link itself.
+                        runCatching { TarGzExtractor.deleteTreeNoFollow(subDir) }
+                        continue
+                    }
+                    subDir.listFiles()?.forEach { entry ->
+                        runCatching { TarGzExtractor.deleteTreeNoFollow(entry) }
+                    }
+                }
+            }
         }
     }
 }

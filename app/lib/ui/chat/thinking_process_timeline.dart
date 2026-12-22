@@ -400,6 +400,76 @@ String compactTimelineFileTarget(String rawPath) {
   return segs.last;
 }
 
+/// Coordinated viewport follow actions dispatched from thinking/process disclosures
+/// up to the chat scroll host (`GrassBagShell`) so live thinking expansions glide
+/// smoothly to the latest streaming tail without breaking auto-follow, historical
+/// expansions stay comfortably in place, and long collapses anchor cleanly without
+/// falsely tripping user-scroll-away detection.
+enum ThinkingViewportAction {
+  /// Active streaming turn expanded thinking (header / live preview / live ticker /
+  /// full thinking): smoothly glide to the latest streaming tail and maintain live
+  /// bottom auto-follow.
+  followLiveTail,
+
+  /// Historical/completed turn expanded thinking, a reasoning segment, or a tool step:
+  /// suppress idle bottom-snap and gently reveal clipped content without yanking to
+  /// the bottom of the conversation.
+  ensureExpandedVisible,
+
+  /// Collapsing an expanded thinking block, segment, or tool detail: smoothly anchor
+  /// [anchorKey] inside the safe reading zone under programmatic scroll control.
+  anchorAfterCollapse,
+}
+
+class ThinkingViewportNotification extends Notification {
+  ThinkingViewportNotification({
+    required this.action,
+    this.anchorKey,
+    this.isStreamingTurn = false,
+  });
+
+  final ThinkingViewportAction action;
+  final GlobalKey? anchorKey;
+  final bool isStreamingTurn;
+
+  /// Marked `true` by the chat scroll host (`GrassBagShell`) when handled so
+  /// standalone `Scrollable` contexts can run a local fallback cleanly.
+  bool handled = false;
+}
+
+/// Returns a UTF-16 surrogate-safe tail slice of [text] capped around [maxChars],
+/// preferring a natural word/punctuation boundary near the cut so live previews
+/// never display broken emoji or mid-word fragments.
+String _safeTailPreviewSlice(String text, {int maxChars = 108}) {
+  if (text.length <= maxChars) return text;
+  var start = text.length - maxChars;
+  // Never start on a trailing UTF-16 low surrogate (`0xDC00..0xDFFF`).
+  if (start > 0 && start < text.length) {
+    final cu = text.codeUnitAt(start);
+    if (cu >= 0xDC00 && cu <= 0xDFFF) {
+      start++;
+    }
+  }
+  // If we landed mid-ASCII-word, advance up to 12 code units to a clean space/boundary.
+  if (start > 0 && start < text.length) {
+    bool isAsciiWord(int c) =>
+        (c >= 0x30 && c <= 0x39) ||
+        (c >= 0x41 && c <= 0x5A) ||
+        (c >= 0x61 && c <= 0x7A) ||
+        c == 0x5F;
+    if (isAsciiWord(text.codeUnitAt(start - 1)) && isAsciiWord(text.codeUnitAt(start))) {
+      final limit = math.min(text.length, start + 12);
+      for (var i = start; i < limit; i++) {
+        if (!isAsciiWord(text.codeUnitAt(i))) {
+          start = i;
+          break;
+        }
+      }
+    }
+  }
+  return text.substring(start).trimLeft();
+}
+
 /// Builds a concise 1–2 line live micro-preview while a turn is STILL streaming
 /// (`segStreaming && !effectiveOpen`), showing the active tool or the latest
 /// tail of the live reasoning stream. Completed turns intentionally return no
@@ -432,7 +502,7 @@ String compactTimelineFileTarget(String rawPath) {
           .replaceAll(RegExp(r'\s+'), ' ')
           .trim();
       if (cleaned.length > 110) {
-        cleaned = '…${cleaned.substring(cleaned.length - 108).trimLeft()}';
+        cleaned = '…${_safeTailPreviewSlice(cleaned, maxChars: 108)}';
       }
       if (cleaned.isNotEmpty) {
         return (text: cleaned, isError: false);
@@ -472,7 +542,7 @@ class ThinkingFramelessAction extends StatelessWidget {
     this.fontSize = 11.4,
     this.fontWeight = FontWeight.w500,
     this.padding = const EdgeInsets.symmetric(horizontal: 6, vertical: 6.5),
-    this.minHitHeight = 36.0,
+    this.minHitHeight = 40.0,
     this.semanticsLabel,
   });
 

@@ -30,6 +30,8 @@ import '../../ui_adapter/ui_adapter.dart';
 import '../chat/chat_empty_state.dart';
 import '../chat/chat_message_viewport.dart';
 import '../chat/composer_bar.dart';
+import '../chat/thinking_process_timeline.dart'
+    show ThinkingViewportAction, ThinkingViewportNotification;
 import '../chat/turn_process_widget.dart';
 import '../chat/turn_outline_surface.dart';
 import '../command/command_palette_shortcut.dart';
@@ -139,6 +141,10 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   final ValueNotifier<bool> _drawerOpenForBackNotifier = ValueNotifier<bool>(false);
   late final Listenable _backScopeListenable;
   Timer? _streamSettleTimer;
+  Timer? _smoothExpandChaseTimer;
+  Timer? _historicalDisclosureTimer;
+  Timer? _historicalEnsureVisibleTimer;
+  Timer? _collapseSettleTimer;
   bool _streamStickWindowActive = false;
   int _activeTypingCount = 0;
   Ticker? _streamChaseTicker;
@@ -569,6 +575,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     _inChatSearchFocus.dispose();
     _shellShortcutFocus.dispose();
     _streamSettleTimer?.cancel();
+    _clearThinkingViewportTimers();
     _streamChaseTicker?.dispose();
     _streamChaseTicker = null;
     _scrollCtrl.onLargeStreamGrowth = null;
@@ -678,9 +685,43 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     _syncStickToBottomLock();
   }
 
+  void _clearThinkingViewportTimers() {
+    _smoothExpandChaseTimer?.cancel();
+    _smoothExpandChaseTimer = null;
+    _historicalDisclosureTimer?.cancel();
+    _historicalDisclosureTimer = null;
+    _historicalEnsureVisibleTimer?.cancel();
+    _historicalEnsureVisibleTimer = null;
+    _collapseSettleTimer?.cancel();
+    _collapseSettleTimer = null;
+    _scrollCtrl.preferSmoothChase = false;
+    _scrollCtrl.suppressIdleBottomSnap = false;
+  }
+
+  void _armSmoothExpandChase({int durationMs = 360}) {
+    _scrollCtrl.preferSmoothChase = true;
+    _smoothExpandChaseTimer?.cancel();
+    _smoothExpandChaseTimer = Timer(Duration(milliseconds: durationMs), () {
+      _smoothExpandChaseTimer = null;
+      _scrollCtrl.preferSmoothChase = false;
+    });
+  }
+
+  void _armHistoricalDisclosureGuard({int durationMs = 420}) {
+    _scrollCtrl.suppressIdleBottomSnap = true;
+    _historicalDisclosureTimer?.cancel();
+    _historicalDisclosureTimer = Timer(Duration(milliseconds: durationMs), () {
+      _historicalDisclosureTimer = null;
+      _scrollCtrl.suppressIdleBottomSnap = false;
+    });
+  }
+
   void _disarmStreamBottomPin() {
     _streamSettleTimer?.cancel();
     _streamSettleTimer = null;
+    _smoothExpandChaseTimer?.cancel();
+    _smoothExpandChaseTimer = null;
+    _scrollCtrl.preferSmoothChase = false;
     _streamStickWindowActive = false;
     _scrollCtrl.stickToBottom = false;
     _stopStreamChase();
@@ -763,8 +804,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       return;
     }
     // Critically smooth exponential chase against LIVE `maxScrollExtent` (never a frozen target!):
-    // glides cleanly over large cards, code blocks, and rapid multi-line bursts with ZERO deadlock!
-    final factor = 1.0 - math.exp(-16.5 * dt);
+    // glides cleanly over large cards, code blocks, expanding thinking blocks, and rapid bursts!
+    final rate = _scrollCtrl.preferSmoothChase ? 13.5 : 16.5;
+    final factor = 1.0 - math.exp(-rate * dt);
     final step = math.max(gap * factor, 0.6);
     _scrollCtrl.chaseTo(math.min(maxExt, pos.pixels + step));
   }
@@ -2202,6 +2244,13 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         ++_programmaticScrollGen;
         _isProgrammaticScroll = false;
         _userDraggingList = true;
+        _smoothExpandChaseTimer?.cancel();
+        _smoothExpandChaseTimer = null;
+        _historicalEnsureVisibleTimer?.cancel();
+        _historicalEnsureVisibleTimer = null;
+        _collapseSettleTimer?.cancel();
+        _collapseSettleTimer = null;
+        _scrollCtrl.preferSmoothChase = false;
         _scrollCtrl.clearPendingImeAnchor();
         _syncStickToBottomLock();
         if (_suggestionsOpenNotifier.value) {
@@ -2346,6 +2395,260 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     final resolved = mountedHit ?? (frac * (turns.length - 1)).round().clamp(0, turns.length - 1);
     if (_visibleTurnIndexNotifier.value != resolved) {
       _visibleTurnIndexNotifier.value = resolved;
+    }
+  }
+
+  /// Coordinates scroll ownership when a thinking/process disclosure expands or collapses:
+  /// - Live streaming expansion (`followLiveTail`): smoothly glides to the live streaming tail
+  ///   and keeps auto-follow pinned (while yielding instantaneously to any upward user drag).
+  /// - Historical/completed expansion (`ensureExpandedVisible`): suppresses idle bottom-snap and
+  ///   only nudges the viewport gently if the newly expanded block is clipped behind the composer.
+  /// - Long collapse (`anchorAfterCollapse`): smoothly anchors the header into the safe reading
+  ///   zone under `_isProgrammaticScroll` so upward compensation never trips `_userScrolledAway`.
+  bool _handleThinkingViewportNotification(ThinkingViewportNotification notification) {
+    notification.handled = true;
+    if (!mounted) return true;
+
+    switch (notification.action) {
+      case ThinkingViewportAction.followLiveTail:
+        _historicalDisclosureTimer?.cancel();
+        _historicalDisclosureTimer = null;
+        _historicalEnsureVisibleTimer?.cancel();
+        _historicalEnsureVisibleTimer = null;
+        _collapseSettleTimer?.cancel();
+        _collapseSettleTimer = null;
+        _scrollCtrl.suppressIdleBottomSnap = false;
+        _scrollCtrl.cancelMomentumAndHold();
+        final expandGen = ++_programmaticScrollGen;
+        _isProgrammaticScroll = false;
+        _userScrolledAway = false;
+        _upwardScrollAccum = 0.0;
+        if (_showScrollToBottomNotifier.value) {
+          _showScrollToBottomNotifier.value = false;
+        }
+        if (_hasNewBelowNotifier.value) {
+          _hasNewBelowNotifier.value = false;
+        }
+        _armSmoothExpandChase(durationMs: 380);
+        _armStreamBottomPin(settleWindowMs: 560);
+        _ensureStreamChaseRunning();
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted ||
+              _userScrolledAway ||
+              _userDraggingList ||
+              expandGen != _programmaticScrollGen) {
+            return;
+          }
+          _syncStickToBottomLock();
+          _ensureStreamChaseRunning();
+        });
+        return true;
+
+      case ThinkingViewportAction.ensureExpandedVisible:
+        _armHistoricalDisclosureGuard(durationMs: 420);
+        final anchorKey = notification.anchorKey;
+        if (anchorKey == null) return true;
+        final gen = ++_programmaticScrollGen;
+        void nudgeIntoViewIfClipped() {
+          if (!mounted ||
+              gen != _programmaticScrollGen ||
+              _userDraggingList ||
+              !_scrollCtrl.hasClients ||
+              _scrollCtrl.positions.length != 1) {
+            return;
+          }
+          final ro = anchorKey.currentContext?.findRenderObject();
+          final stageRo = _chatStageKey.currentContext?.findRenderObject();
+          if (ro is! RenderBox ||
+              !ro.hasSize ||
+              !ro.attached ||
+              stageRo is! RenderBox ||
+              !stageRo.hasSize ||
+              !stageRo.attached) {
+            return;
+          }
+          final stageTop = stageRo.localToGlobal(Offset.zero).dy;
+          final stageBottom = stageTop + stageRo.size.height;
+          final readingTop = stageTop + _lastListTopPad + 8.0;
+          final bottomReserved = _composerHeightNotifier.value +
+              MediaQuery.viewPaddingOf(context).bottom +
+              28.0;
+          final readingBottom = math.max(readingTop + 120.0, stageBottom - bottomReserved);
+          final itemTop = ro.localToGlobal(Offset.zero).dy;
+          final itemBottom = itemTop + ro.size.height;
+          if (itemBottom <= readingBottom) return;
+          final maxShiftWithoutHidingHeader = math.max(0.0, itemTop - readingTop);
+          final neededShift = itemBottom - readingBottom;
+          final shift = math.min(neededShift, maxShiftWithoutHidingHeader);
+          if (shift <= 4.0) return;
+          final pos = _scrollCtrl.position;
+          if (!pos.hasPixels || !pos.hasContentDimensions) return;
+          final target = (pos.pixels + shift).clamp(pos.minScrollExtent, pos.maxScrollExtent);
+          if ((target - pos.pixels).abs() <= 4.0) return;
+          if (GrassBagMotion.reduceMotion(context)) {
+            _isProgrammaticScroll = true;
+            try {
+              _scrollCtrl.jumpTo(target);
+            } finally {
+              if (_programmaticScrollGen == gen) _isProgrammaticScroll = false;
+            }
+          } else {
+            _isProgrammaticScroll = true;
+            unawaited(
+              _scrollCtrl
+                  .animateTo(
+                    target,
+                    duration: const Duration(milliseconds: 220),
+                    curve: Curves.easeOutCubic,
+                  )
+                  .whenComplete(() {
+                    if (_programmaticScrollGen == gen) {
+                      _isProgrammaticScroll = false;
+                    }
+                  }),
+            );
+          }
+        }
+
+        if (GrassBagMotion.reduceMotion(context)) {
+          WidgetsBinding.instance.addPostFrameCallback((_) => nudgeIntoViewIfClipped());
+        } else {
+          _historicalEnsureVisibleTimer?.cancel();
+          _historicalEnsureVisibleTimer = Timer(const Duration(milliseconds: 250), () {
+            _historicalEnsureVisibleTimer = null;
+            if (!mounted || gen != _programmaticScrollGen) return;
+            nudgeIntoViewIfClipped();
+          });
+        }
+        return true;
+
+      case ThinkingViewportAction.anchorAfterCollapse:
+        _historicalEnsureVisibleTimer?.cancel();
+        _historicalEnsureVisibleTimer = null;
+        _collapseSettleTimer?.cancel();
+        _collapseSettleTimer = null;
+        final anchorKey = notification.anchorKey;
+        if (anchorKey == null ||
+            !_scrollCtrl.hasClients ||
+            _scrollCtrl.positions.length != 1) {
+          return true;
+        }
+        final headerRo = anchorKey.currentContext?.findRenderObject();
+        final stageRo = _chatStageKey.currentContext?.findRenderObject();
+        if (headerRo is! RenderBox ||
+            !headerRo.hasSize ||
+            !headerRo.attached ||
+            stageRo is! RenderBox ||
+            !stageRo.hasSize ||
+            !stageRo.attached) {
+          return true;
+        }
+        final stageTop = stageRo.localToGlobal(Offset.zero).dy;
+        final desiredGlobalY = stageTop + _lastListTopPad + 12.0;
+        final preHeaderTopGlobal = headerRo.localToGlobal(Offset.zero).dy;
+        if (preHeaderTopGlobal >= desiredGlobalY - 4.0) {
+          return true;
+        }
+        final pos = _scrollCtrl.position;
+        if (!pos.hasPixels || !pos.hasContentDimensions) return true;
+        final wasPinnedStreaming = notification.isStreamingTurn && !_userScrolledAway;
+        final reduceMotion = GrassBagMotion.reduceMotion(context);
+        final dur = GrassBagMotion.duration(context, GrassBagMotion.disclosureDuration);
+        final delta = preHeaderTopGlobal - desiredGlobalY;
+        final target = (pos.pixels + delta).clamp(pos.minScrollExtent, pos.maxScrollExtent);
+        final gen = ++_programmaticScrollGen;
+
+        void finishCollapseAnchor() {
+          if (_programmaticScrollGen == gen) {
+            _isProgrammaticScroll = false;
+            if (wasPinnedStreaming && !_userDraggingList) {
+              _userScrolledAway = false;
+              _syncStickToBottomLock();
+            }
+          }
+        }
+
+        void verifyPostSettle() {
+          if (!mounted ||
+              gen != _programmaticScrollGen ||
+              _userDraggingList ||
+              !_scrollCtrl.hasClients ||
+              _scrollCtrl.positions.length != 1) {
+            finishCollapseAnchor();
+            return;
+          }
+          final postRo = anchorKey.currentContext?.findRenderObject();
+          if (postRo is! RenderBox || !postRo.hasSize || !postRo.attached) {
+            finishCollapseAnchor();
+            return;
+          }
+          final livePos = _scrollCtrl.position;
+          if (!livePos.hasPixels || !livePos.hasContentDimensions) {
+            finishCollapseAnchor();
+            return;
+          }
+          final postTop = postRo.localToGlobal(Offset.zero).dy;
+          if (postTop < stageTop + 8.0 || postTop < desiredGlobalY - 24.0) {
+            final fixTarget = (livePos.pixels + (postTop - desiredGlobalY))
+                .clamp(livePos.minScrollExtent, livePos.maxScrollExtent);
+            if ((fixTarget - livePos.pixels).abs() > 4.0) {
+              if (reduceMotion) {
+                _isProgrammaticScroll = true;
+                try {
+                  _scrollCtrl.jumpTo(fixTarget);
+                } finally {
+                  finishCollapseAnchor();
+                }
+              } else {
+                _isProgrammaticScroll = true;
+                unawaited(
+                  _scrollCtrl
+                      .animateTo(
+                        fixTarget,
+                        duration: const Duration(milliseconds: 120),
+                        curve: Curves.easeOutCubic,
+                      )
+                      .whenComplete(finishCollapseAnchor),
+                );
+              }
+              return;
+            }
+          }
+          finishCollapseAnchor();
+        }
+
+        if ((target - pos.pixels).abs() <= 2.0) {
+          WidgetsBinding.instance.addPostFrameCallback((_) => verifyPostSettle());
+          return true;
+        }
+        if (reduceMotion || dur == Duration.zero) {
+          _isProgrammaticScroll = true;
+          try {
+            _scrollCtrl.jumpTo(target);
+          } finally {
+            if (_programmaticScrollGen == gen) _isProgrammaticScroll = false;
+          }
+          WidgetsBinding.instance.addPostFrameCallback((_) => verifyPostSettle());
+        } else {
+          _isProgrammaticScroll = true;
+          unawaited(
+            _scrollCtrl
+                .animateTo(
+                  target,
+                  duration: dur,
+                  curve: Curves.easeOutCubic,
+                )
+                .whenComplete(() {
+                  if (!mounted || gen != _programmaticScrollGen) return;
+                  _collapseSettleTimer?.cancel();
+                  _collapseSettleTimer = Timer(const Duration(milliseconds: 70), () {
+                    _collapseSettleTimer = null;
+                    verifyPostSettle();
+                  });
+                }),
+          );
+        }
+        return true;
     }
   }
 
@@ -3100,6 +3403,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       _turnItemKeys.clear();
       _userScrolledAway = false;
       _userDraggingList = false;
+      _clearThinkingViewportTimers();
       _scrollCtrl.allowImeAnchor = true;
       _scrollCtrl.clearPendingImeAnchor();
       if (_showScrollToBottomNotifier.value) {
@@ -3163,6 +3467,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             _streamStartedSessionKey = null;
             _lastAnchoredSessionKey = null;
             _activeTypingCount = 0;
+            _clearThinkingViewportTimers();
             _disarmStreamBottomPin();
             _closeInChatSearch();
           }
@@ -3621,7 +3926,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                 query: _inChatSearchOpen ? _inChatSearchQuery : '',
                 activeTurnId: _highlightedTurnId,
                 activeOccurrenceInTurn: _activeOccurrenceInTurn,
-                child: _ChatCanvasArea(
+                child: NotificationListener<ThinkingViewportNotification>(
+                  onNotification: _handleThinkingViewportNotification,
+                  child: _ChatCanvasArea(
               scrollCtrl: _scrollCtrl,
               baseListTopPad: baseListTopPad,
               topBannerHeightNotifier: _topBannerStackHeight,
@@ -3694,6 +4001,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
               highlightedTurnId: _highlightedTurnId,
               isSplashCovered: widget.isSplashCovered,
             ),
+                ),
               ),
             ),
           ),
@@ -6152,6 +6460,14 @@ class _ImeLockStepScrollController extends ScrollController {
   /// `correctForNewDimensions` without any lagging ticker tug or rubber-band bounce.
   bool stickToBottom = false;
 
+  /// When true (briefly after expanding live thinking), routes streaming height growth
+  /// through the smooth live-target ease-out chase instead of snapping synchronously.
+  bool preferSmoothChase = false;
+
+  /// When true (briefly after expanding a historical/completed thinking block or tool),
+  /// suppresses idle bottom-snap so historical expansions never yank the viewport down.
+  bool suppressIdleBottomSnap = false;
+
   /// Fired if a single frame grows by >180px while [stickToBottom] is true so the
   /// shell can perform one smooth glide instead of an abrupt jump.
   VoidCallback? onLargeStreamGrowth;
@@ -6420,6 +6736,7 @@ class _ImeLockStepScrollPosition extends ScrollPositionWithSingleContext {
     // even if the field already has focus and the keyboard has not reopened yet.
     // No ticker, repeated frame callbacks or threshold-based history jumps.
     if (!controller.stickToBottom &&
+        !controller.suppressIdleBottomSnap &&
         controller.allowImeAnchor &&
         activity is IdleScrollActivity &&
         oldPosition.hasContentDimensions &&
@@ -6484,7 +6801,7 @@ class _ImeLockStepScrollPosition extends ScrollPositionWithSingleContext {
           (prevMax - currentPixels).clamp(0.0, double.infinity);
       if (growth > 0.1) {
         final tightAtBottom = prevMax <= 12.0 || distFromPrevBottom <= 48.0;
-        if (tightAtBottom && growth <= 64.0) {
+        if (tightAtBottom && growth <= 64.0 && !controller.preferSmoothChase) {
           if ((nextMax - pixels).abs() > 0.1) {
             correctPixels(nextMax);
             return false;

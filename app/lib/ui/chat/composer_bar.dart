@@ -2061,7 +2061,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
         }
         return item;
       }).toList(growable: false);
-      return AdaptiveTextSelectionToolbar.buttonItems(
+      return buildGrassBagGlassSelectionToolbar(
         anchors: editableState.contextMenuAnchors,
         buttonItems: items,
       );
@@ -7478,10 +7478,6 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                   tier: state.glassTier,
                                   borderRadius: 30,
                                   elevated: true,
-                                  androidInkRevealGate: _useAndroidPlusDeck
-                                      ? const Interval(0.22, 0.86,
-                                          curve: Curves.easeInOut)
-                                      : null,
                                   useSheetSettings: true,
                                   interactiveGlow: false,
                                   clipBehavior: Clip.antiAlias,
@@ -12191,6 +12187,7 @@ class _UserQuestionTakeoverCardState extends State<_UserQuestionTakeoverCard> {
                             if (q.hasReviewablePlan)
                               SelectableText(
                                 q.detail!,
+                                contextMenuBuilder: buildGrassBagEditableContextMenu,
                                 style: TextStyle(fontSize: 14, height: 1.5, color: t.text),
                               )
                             else

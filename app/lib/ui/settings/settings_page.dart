@@ -5069,6 +5069,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                 else
                   SelectableText(
                     logs.reversed.take(120).toList().reversed.join('\n'),
+                    contextMenuBuilder: buildGrassBagEditableContextMenu,
                     style: TextStyle(
                       fontSize: 11.5,
                       height: 1.45,

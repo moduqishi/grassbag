@@ -76,7 +76,9 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.Inet4Address
@@ -85,6 +87,7 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Proxy
 import java.net.Socket
+import java.net.SocketAddress
 import java.net.URI
 import java.net.URL
 import java.nio.ByteBuffer
@@ -97,6 +100,14 @@ import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import javax.net.SocketFactory
+import javax.net.ssl.HandshakeCompletedListener
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLParameters
+import javax.net.ssl.SSLSession
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -190,6 +201,8 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     private val pendingScriptingImports = ArrayList<Map<String, Any?>>()
     private var mediaPlayer: MediaPlayer? = null
     private var audioPlayerGen: Long = 0L
+    private var activeAudioDownloadConn: HttpURLConnection? = null
+    private var activeAudioTempFile: File? = null
     private val audioLock = Any()
     @Volatile
     private var cachedVersionInfo: Map<String, Any>? = null
@@ -528,6 +541,11 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         runCatching {
             File(activity.cacheDir, "ephemeral_camera").deleteRecursively()
             File(activity.cacheDir, "ephemeral_share").deleteRecursively()
+            resolveSafeSubdirectory(
+                activity.cacheDir,
+                ANDROID_AUDIO_PREFETCH_DIR_NAME,
+                createIfMissing = false,
+            )?.deleteRecursively()
         }
         // Close interactive local shell tabs attached to this Activity's Flutter UI, while keeping
         // the singleton Ubuntu + DSH container engine alive in background!
@@ -3655,18 +3673,52 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         runCatching { mp.release() }
     }
 
+    private fun disconnectAudioConnQuietly(conn: HttpURLConnection?) {
+        if (conn == null) return
+        val action = Runnable { runCatching { conn.disconnect() } }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            val submitted = !bgPool.isShutdown && runCatching {
+                bgPool.execute(action)
+                true
+            }.getOrDefault(false)
+            if (!submitted) {
+                runCatching {
+                    Thread(action, "grassbag-audio-disconnect").apply { isDaemon = true }.start()
+                }
+            }
+        } else {
+            action.run()
+        }
+    }
+
+    private fun deleteAudioTempFileQuietly(file: File?) {
+        if (file == null) return
+        runCatching { Files.deleteIfExists(file.toPath()) }
+    }
+
     private fun stopAudioPlayer(expected: MediaPlayer? = null): Boolean {
-        val toRelease = synchronized(audioLock) {
+        var toRelease: MediaPlayer? = null
+        var toDisconnect: HttpURLConnection? = null
+        var toDeleteFile: File? = null
+        var hadActive = false
+        synchronized(audioLock) {
             val cur = mediaPlayer
             if (expected != null && cur !== expected) return false
             if (expected == null) {
                 audioPlayerGen++
+                toDisconnect = activeAudioDownloadConn
+                activeAudioDownloadConn = null
             }
+            toRelease = cur
             mediaPlayer = null
-            cur
+            toDeleteFile = activeAudioTempFile
+            activeAudioTempFile = null
+            hadActive = toRelease != null || toDisconnect != null || toDeleteFile != null
         }
+        disconnectAudioConnQuietly(toDisconnect)
         releaseMediaPlayerQuietly(toRelease)
-        return toRelease != null
+        deleteAudioTempFileQuietly(toDeleteFile)
+        return hadActive
     }
 
     private fun allowedAudioLocalRoots(): List<File> = buildList {
@@ -3683,6 +3735,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         }
         runBg {
             var localMp: MediaPlayer? = null
+            var prefetchedFile: File? = null
             try {
                 if (detached) {
                     replySafe(result) { it.success(mapOf("ok" to false, "error" to "detached")) }
@@ -3693,23 +3746,68 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     replySafe(result) { it.success(mapOf("ok" to false, "error" to "不允许的音频源")) }
                     return@runBg
                 }
-                val myGen: Long
-                val prevPlayer = synchronized(audioLock) {
-                    if (detached) {
-                        myGen = -1L
-                        null
-                    } else {
+                var myGen = -1L
+                var prevPlayer: MediaPlayer? = null
+                var prevConn: HttpURLConnection? = null
+                var prevTempFile: File? = null
+                synchronized(audioLock) {
+                    if (!detached) {
                         myGen = ++audioPlayerGen
-                        val prev = mediaPlayer
+                        prevPlayer = mediaPlayer
                         mediaPlayer = null
-                        prev
+                        prevConn = activeAudioDownloadConn
+                        activeAudioDownloadConn = null
+                        prevTempFile = activeAudioTempFile
+                        activeAudioTempFile = null
                     }
                 }
+                disconnectAudioConnQuietly(prevConn)
                 releaseMediaPlayerQuietly(prevPlayer)
+                deleteAudioTempFileQuietly(prevTempFile)
                 if (myGen < 0L) {
                     replySafe(result) { it.success(mapOf("ok" to false, "error" to "detached")) }
                     return@runBg
                 }
+
+                if (validated.isRemote) {
+                    val prefetched = downloadSafeRemoteAndroidAudio(
+                        rawUrl = validated.dataSource,
+                        cacheDir = activity.cacheDir,
+                        isCancelled = {
+                            synchronized(audioLock) { detached || audioPlayerGen != myGen }
+                        },
+                        onConnectionChanged = { conn ->
+                            var staleConn: HttpURLConnection? = null
+                            synchronized(audioLock) {
+                                if (detached || audioPlayerGen != myGen) {
+                                    staleConn = conn
+                                } else {
+                                    activeAudioDownloadConn = conn
+                                }
+                            }
+                            disconnectAudioConnQuietly(staleConn)
+                        },
+                    )
+                    if (prefetched.file == null) {
+                        val reason = if (prefetched.cancelled) {
+                            synchronized(audioLock) { if (detached) "detached" else "superseded" }
+                        } else {
+                            prefetched.error ?: "不允许的音频源"
+                        }
+                        replySafe(result) { it.success(mapOf("ok" to false, "error" to reason)) }
+                        return@runBg
+                    }
+                    prefetchedFile = prefetched.file
+                    val stillCurrent = synchronized(audioLock) { !detached && audioPlayerGen == myGen }
+                    if (!stillCurrent) {
+                        deleteAudioTempFileQuietly(prefetchedFile)
+                        prefetchedFile = null
+                        val reason = if (detached) "detached" else "superseded"
+                        replySafe(result) { it.success(mapOf("ok" to false, "error" to reason)) }
+                        return@runBg
+                    }
+                }
+
                 val mp = MediaPlayer()
                 localMp = mp
                 mp.setAudioAttributes(
@@ -3718,7 +3816,14 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                         .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                         .build()
                 )
-                mp.setDataSource(validated.dataSource)
+                if (validated.isRemote) {
+                    val file = prefetchedFile ?: throw IllegalStateException("音频预拉取文件不可用")
+                    FileInputStream(file).use { fis ->
+                        mp.setDataSource(fis.fd)
+                    }
+                } else {
+                    mp.setDataSource(validated.dataSource)
+                }
                 mp.setVolume(volume, volume)
                 mp.setOnPreparedListener { player ->
                     val shouldStart = synchronized(audioLock) {
@@ -3742,24 +3847,29 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                         false
                     } else {
                         mediaPlayer = mp
+                        activeAudioTempFile = prefetchedFile
                         mp.prepareAsync()
                         true
                     }
                 }
                 if (!accepted) {
                     releaseMediaPlayerQuietly(mp)
+                    deleteAudioTempFileQuietly(prefetchedFile)
                     localMp = null
+                    prefetchedFile = null
                     val reason = if (detached) "detached" else "superseded"
                     replySafe(result) { it.success(mapOf("ok" to false, "error" to reason)) }
                     return@runBg
                 }
                 localMp = null
+                prefetchedFile = null
                 replySafe(result) { it.success(mapOf("ok" to true, "source" to validated.dataSource)) }
             } catch (e: Throwable) {
                 val failed = localMp
                 if (failed != null && !stopAudioPlayer(failed)) {
                     releaseMediaPlayerQuietly(failed)
                 }
+                deleteAudioTempFileQuietly(prefetchedFile)
                 replySafe(result) {
                     it.success(mapOf("ok" to false, "error" to (e.message ?: "音频播放失败")))
                 }
@@ -5018,9 +5128,33 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             )
         }
 
+        internal const val ANDROID_AUDIO_MAX_REDIRECTS = 5
+        internal const val ANDROID_AUDIO_MAX_DOWNLOAD_BYTES = 25L * 1024L * 1024L
+        internal const val ANDROID_AUDIO_CONNECT_TIMEOUT_MS = 15_000
+        internal const val ANDROID_AUDIO_READ_TIMEOUT_MS = 45_000
+        internal const val ANDROID_AUDIO_PREFETCH_DIR_NAME = "audio_prefetch"
+
         internal data class ValidatedAudioSource(
             val dataSource: String,
             val isRemote: Boolean,
+        )
+
+        internal data class ValidatedRemoteAudioTarget(
+            val url: String,
+            val uri: URI,
+            val scheme: String,
+            val host: String,
+            val normalizedHost: String,
+            val port: Int,
+            val resolvedAddresses: List<InetAddress>,
+        )
+
+        internal data class PrefetchedAudioResult(
+            val file: File?,
+            val finalUrl: String? = null,
+            val bytes: Long = 0L,
+            val error: String? = null,
+            val cancelled: Boolean = false,
         )
 
         internal data class LanDshProbeMeta(
@@ -5285,12 +5419,32 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             "metadata.tencentyun.com",
         )
 
+        private fun isMalformedNumericAudioHost(normalizedHost: String): Boolean {
+            val labels = normalizedHost.split('.')
+            if (labels.isEmpty() || labels.any { it.isEmpty() }) return true
+            val last = labels.last()
+            val lastIsDecimalOrOctal = last.all { it in '0'..'9' }
+            val lastIsHex = last.startsWith("0x") &&
+                last.substring(2).all { it in '0'..'9' || it in 'a'..'f' }
+            if (!lastIsDecimalOrOctal && !lastIsHex) return false
+            // Valid IPv4 literals (e.g. 93.184.216.34) are parsed by parseIpv4Literal;
+            // malformed numeric/hex/octal endings (e.g. 1.2.3.0xdeadbeef, 1.2.3.08, foo.0xdeadbeef) fail closed.
+            return parseIpv4Literal(normalizedHost) == null
+        }
+
         private fun isBlockedAudioHostname(normalizedHost: String): Boolean {
+            if (normalizedHost.isEmpty()) return true
+            if (normalizedHost.startsWith('.') || normalizedHost.endsWith('.') || normalizedHost.contains("..")) {
+                return true
+            }
             if (normalizedHost == "localhost" || normalizedHost.endsWith(".localhost")) return true
             if (normalizedHost == "ip6-localhost" || normalizedHost == "ip6-loopback") return true
-            if (normalizedHost.endsWith(".local")) return true
+            if (normalizedHost == "local" || normalizedHost.endsWith(".local")) return true
             for (meta in BLOCKED_CLOUD_METADATA_HOSTS) {
                 if (normalizedHost == meta || normalizedHost.endsWith(".$meta")) return true
+            }
+            if (!normalizedHost.contains(':') && isMalformedNumericAudioHost(normalizedHost)) {
+                return true
             }
             return false
         }
@@ -5301,10 +5455,27 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             val b1 = v4[1].toInt() and 0xFF
             val b2 = v4[2].toInt() and 0xFF
             val b3 = v4[3].toInt() and 0xFF
-            // Loopback 127.0.0.0/8, unspecified 0.0.0.0/8, link-local / IMDS 169.254.0.0/16
-            if (b0 == 127 || b0 == 0 || (b0 == 169 && b1 == 254)) return true
-            // Alibaba Cloud IMDS 100.100.100.200
+            // Unspecified 0.0.0.0/8, loopback 127.0.0.0/8, link-local / IMDS 169.254.0.0/16
+            if (b0 == 0 || b0 == 127 || (b0 == 169 && b1 == 254)) return true
+            // Private RFC 1918: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
+            if (b0 == 10) return true
+            if (b0 == 172 && b1 in 16..31) return true
+            if (b0 == 192 && b1 == 168) return true
+            // CGNAT 100.64.0.0/10 (RFC 6598; also covers Alibaba Cloud IMDS 100.100.100.200)
+            if (b0 == 100 && b1 in 64..127) return true
             if (b0 == 100 && b1 == 100 && b2 == 100 && b3 == 200) return true
+            // IETF Protocol Assignments 192.0.0.0/24 & TEST-NET-1 192.0.2.0/24
+            if (b0 == 192 && b1 == 0 && (b2 == 0 || b2 == 2)) return true
+            // 6to4 Relay Anycast 192.88.99.0/24
+            if (b0 == 192 && b1 == 88 && b2 == 99) return true
+            // Benchmarking 198.18.0.0/15
+            if (b0 == 198 && (b1 == 18 || b1 == 19)) return true
+            // TEST-NET-2 198.51.100.0/24
+            if (b0 == 198 && b1 == 51 && b2 == 100) return true
+            // TEST-NET-3 203.0.113.0/24
+            if (b0 == 203 && b1 == 0 && b2 == 113) return true
+            // Multicast 224.0.0.0/4 & Reserved / Broadcast 240.0.0.0/4
+            if (b0 >= 224) return true
             return false
         }
 
@@ -5324,6 +5495,20 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             if (b0 == 0xFE && ((b1 and 0xC0) == 0x80 || (b1 and 0xC0) == 0xC0)) return true
             // Unique Local Address (ULA) fc00::/7 (includes AWS IPv6 IMDS fd00:ec2::254)
             if ((b0 and 0xFE) == 0xFC) return true
+            // Multicast ff00::/8
+            if (b0 == 0xFF) return true
+            // Discard-Only 100::/64 (RFC 6666)
+            if (b0 == 0x01 && b1 == 0x00 && (2 until 8).all { v6[it] == 0.toByte() }) return true
+            // Documentation 2001:db8::/32 (RFC 3849)
+            if (b0 == 0x20 && b1 == 0x01 && b2 == 0x0D && b3 == 0xB8) return true
+            // Benchmarking 2001:2::/48 (RFC 5180)
+            if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x02 && b4 == 0x00 && b5 == 0x00) return true
+            // ORCHID / ORCHIDv2 2001:10::/28 and 2001:20::/28
+            if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 &&
+                ((b3 and 0xF0) == 0x10 || (b3 and 0xF0) == 0x20)
+            ) {
+                return true
+            }
             // NAT64 Well-Known Prefix 64:ff9b::/96 (RFC 6052) - fail closed
             if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B &&
                 (4 until 12).all { v6[it] == 0.toByte() }
@@ -5365,6 +5550,660 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             }
         }
 
+        internal fun validateRemoteAudioTarget(
+            rawUrl: String?,
+            hostResolver: ((String) -> Array<InetAddress>)? = InetAddress::getAllByName,
+        ): ValidatedRemoteAudioTarget? {
+            if (rawUrl == null || containsControlChar(rawUrl)) return null
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty()) return null
+            if (trimmed.any { it.isWhitespace() || it == '\\' }) return null
+
+            val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+            val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
+            if (scheme != "http" && scheme != "https") return null
+            val rawAuthority = uri.rawAuthority?.trim() ?: return null
+            if (rawAuthority.isEmpty() || rawAuthority.contains('/') || rawAuthority.contains('\\')) return null
+            if (rawAuthority.endsWith(':')) return null
+            if (uri.rawUserInfo != null || rawAuthority.contains('@')) return null
+            val port = uri.port
+            if (port != -1 && port !in 1..65535) return null
+            val rawHost = uri.host?.trim()
+            if (rawHost.isNullOrEmpty() || rawHost.contains('/') || rawHost.contains('\\')) return null
+            if (rawHost.any { it.isWhitespace() } || containsControlChar(rawHost)) return null
+
+            val isBracketed = rawHost.startsWith('[') && rawHost.endsWith(']')
+            val unbracketed = if (isBracketed) rawHost.substring(1, rawHost.length - 1) else rawHost
+            if (unbracketed.contains('[') || unbracketed.contains(']')) return null
+            val normalizedHost = if (isBracketed || unbracketed.contains(':')) {
+                unbracketed.lowercase(Locale.ROOT)
+            } else {
+                val lowerHost = unbracketed.lowercase(Locale.ROOT)
+                if (lowerHost.endsWith('.')) lowerHost.dropLast(1) else lowerHost
+            }
+            if (normalizedHost.isEmpty()) return null
+
+            if (isBlockedAudioHostname(normalizedHost)) {
+                return null
+            }
+
+            val resolvedAddresses: List<InetAddress> = if (isBracketed || normalizedHost.contains(':')) {
+                val v6 = parseIpv6Literal(normalizedHost) ?: return null
+                if (isBlockedIpv6Bytes(v6)) return null
+                val addr = runCatching { InetAddress.getByAddress(v6) }.getOrNull() ?: return null
+                listOf(addr)
+            } else {
+                val v4 = parseIpv4Literal(normalizedHost)
+                if (v4 != null) {
+                    if (isBlockedIpv4Bytes(v4)) return null
+                    val addr = runCatching { InetAddress.getByAddress(v4) }.getOrNull() ?: return null
+                    listOf(addr)
+                } else if (isMalformedNumericAudioHost(normalizedHost)) {
+                    return null
+                } else {
+                    val resolver = hostResolver ?: return null
+                    val resolved = runCatching { resolver(normalizedHost) }.getOrNull() ?: return null
+                    if (resolved.isEmpty() || resolved.any { isBlockedInetAddress(it) }) {
+                        return null
+                    }
+                    val unique = ArrayList<InetAddress>(resolved.size)
+                    for (candidate in resolved) {
+                        val cBytes = candidate.address ?: return null
+                        if (unique.none { it.address.contentEquals(cBytes) }) {
+                            unique.add(candidate)
+                        }
+                    }
+                    if (unique.isEmpty()) return null
+                    unique
+                }
+            }
+
+            return ValidatedRemoteAudioTarget(
+                url = trimmed,
+                uri = uri,
+                scheme = scheme,
+                host = rawHost,
+                normalizedHost = normalizedHost,
+                port = port,
+                resolvedAddresses = resolvedAddresses,
+            )
+        }
+
+        internal class PinnedAudioSocketFactory(
+            private val pinnedAddresses: List<InetAddress>,
+            private val defaultConnectTimeoutMs: Int = ANDROID_AUDIO_CONNECT_TIMEOUT_MS,
+            private val delegate: SocketFactory = SocketFactory.getDefault(),
+        ) : SocketFactory() {
+            init {
+                require(pinnedAddresses.isNotEmpty()) { "pinnedAddresses must not be empty" }
+            }
+
+            internal fun connectPinned(port: Int, timeoutMs: Int = defaultConnectTimeoutMs): Socket {
+                val effectiveTimeout = if (timeoutMs > 0) timeoutMs else defaultConnectTimeoutMs
+                var lastError: IOException? = null
+                for (addr in pinnedAddresses) {
+                    val sock = delegate.createSocket()
+                    try {
+                        sock.connect(InetSocketAddress(addr, port), effectiveTimeout)
+                        return sock
+                    } catch (e: IOException) {
+                        runCatching { sock.close() }
+                        lastError = e
+                    }
+                }
+                throw lastError ?: IOException("无法连接到已校验的固定 IP")
+            }
+
+            override fun createSocket(): Socket = object : Socket() {
+                override fun connect(endpoint: SocketAddress) {
+                    connect(endpoint, defaultConnectTimeoutMs)
+                }
+
+                override fun connect(endpoint: SocketAddress, timeout: Int) {
+                    val port = (endpoint as? InetSocketAddress)?.port
+                        ?: throw IOException("不支持的连接地址类型")
+                    val effectiveTimeout = if (timeout > 0) timeout else defaultConnectTimeoutMs
+                    super.connect(InetSocketAddress(pinnedAddresses.first(), port), effectiveTimeout)
+                }
+            }
+
+            override fun createSocket(host: String, port: Int): Socket =
+                connectPinned(port)
+
+            override fun createSocket(
+                host: String,
+                port: Int,
+                localHost: InetAddress,
+                localPort: Int,
+            ): Socket {
+                var lastError: IOException? = null
+                for (addr in pinnedAddresses) {
+                    val sock = delegate.createSocket()
+                    try {
+                        sock.bind(InetSocketAddress(localHost, localPort))
+                        sock.connect(InetSocketAddress(addr, port), defaultConnectTimeoutMs)
+                        return sock
+                    } catch (e: IOException) {
+                        runCatching { sock.close() }
+                        lastError = e
+                    }
+                }
+                throw lastError ?: IOException("无法连接到已校验的固定 IP")
+            }
+
+            override fun createSocket(host: InetAddress, port: Int): Socket =
+                connectPinned(port)
+
+            override fun createSocket(
+                address: InetAddress,
+                port: Int,
+                localAddress: InetAddress,
+                localPort: Int,
+            ): Socket = createSocket(address.hostAddress ?: "", port, localAddress, localPort)
+        }
+
+        internal class PinnedAudioSSLSocketFactory(
+            private val delegate: SSLSocketFactory,
+            internal val expectedHost: String,
+            internal val pinnedAddresses: List<InetAddress>,
+            connectTimeoutMs: Int = ANDROID_AUDIO_CONNECT_TIMEOUT_MS,
+            private val tcpFactory: PinnedAudioSocketFactory = PinnedAudioSocketFactory(
+                pinnedAddresses = pinnedAddresses,
+                defaultConnectTimeoutMs = connectTimeoutMs,
+            ),
+        ) : SSLSocketFactory() {
+            init {
+                require(pinnedAddresses.isNotEmpty()) { "pinnedAddresses must not be empty" }
+            }
+
+            private fun isPinnedPeer(addr: InetAddress?): Boolean {
+                val peerBytes = addr?.address ?: return false
+                return pinnedAddresses.any { it.address.contentEquals(peerBytes) }
+            }
+
+            internal fun configureSni(sslSocket: SSLSocket): SSLSocket {
+                val params = sslSocket.sslParameters
+                val unbracketed = if (expectedHost.startsWith('[') && expectedHost.endsWith(']')) {
+                    expectedHost.substring(1, expectedHost.length - 1)
+                } else {
+                    expectedHost
+                }
+                val isIpLiteral = unbracketed.contains(':') ||
+                    parseIpv4Literal(unbracketed) != null ||
+                    parseIpv6Literal(unbracketed) != null
+                if (!isIpLiteral && unbracketed.isNotEmpty()) {
+                    runCatching {
+                        params.serverNames = listOf(SNIHostName(unbracketed))
+                    }
+                }
+                params.endpointIdentificationAlgorithm = "HTTPS"
+                sslSocket.sslParameters = params
+                return sslSocket
+            }
+
+            private fun wrapConnectedSocket(rawSocket: Socket, port: Int, autoClose: Boolean): SSLSocket {
+                val ssl = delegate.createSocket(rawSocket, expectedHost, port, autoClose) as SSLSocket
+                return configureSni(ssl)
+            }
+
+            override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
+
+            override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
+
+            override fun createSocket(): Socket = PinnedDeferredAudioSSLSocket(this, tcpFactory)
+
+            override fun createSocket(s: Socket, host: String, port: Int, autoClose: Boolean): Socket {
+                if (isPinnedPeer(s.inetAddress)) {
+                    return wrapConnectedSocket(s, port, autoClose)
+                }
+                if (autoClose) {
+                    runCatching { s.close() }
+                }
+                val pinnedRaw = tcpFactory.connectPinned(port)
+                return wrapConnectedSocket(pinnedRaw, port, true)
+            }
+
+            override fun createSocket(host: String, port: Int): Socket {
+                val raw = tcpFactory.connectPinned(port)
+                return wrapConnectedSocket(raw, port, true)
+            }
+
+            override fun createSocket(
+                host: String,
+                port: Int,
+                localHost: InetAddress,
+                localPort: Int,
+            ): Socket {
+                val raw = tcpFactory.createSocket(host, port, localHost, localPort)
+                return wrapConnectedSocket(raw, port, true)
+            }
+
+            override fun createSocket(host: InetAddress, port: Int): Socket {
+                val raw = tcpFactory.connectPinned(port)
+                return wrapConnectedSocket(raw, port, true)
+            }
+
+            override fun createSocket(
+                address: InetAddress,
+                port: Int,
+                localAddress: InetAddress,
+                localPort: Int,
+            ): Socket {
+                val raw = tcpFactory.createSocket(address, port, localAddress, localPort)
+                return wrapConnectedSocket(raw, port, true)
+            }
+
+            private class PinnedDeferredAudioSSLSocket(
+                private val owner: PinnedAudioSSLSocketFactory,
+                private val tcpFactory: PinnedAudioSocketFactory,
+            ) : SSLSocket() {
+                @Volatile
+                private var active: SSLSocket? = null
+                private var pendingSoTimeout: Int? = null
+                private var pendingTcpNoDelay: Boolean? = null
+                private var pendingKeepAlive: Boolean? = null
+                private var pendingCipherSuites: Array<String>? = null
+                private var pendingProtocols: Array<String>? = null
+                private var pendingUseClientMode: Boolean? = null
+                private var pendingNeedClientAuth: Boolean? = null
+                private var pendingWantClientAuth: Boolean? = null
+                private var pendingEnableSessionCreation: Boolean? = null
+                private var pendingSslParameters: SSLParameters? = null
+                private val pendingListeners = ArrayList<HandshakeCompletedListener>()
+                @Volatile
+                private var closedBeforeConnect = false
+
+                private fun requireActive(): SSLSocket =
+                    active ?: throw IOException("Pinned Audio SSLSocket 尚未连接")
+
+                override fun connect(endpoint: SocketAddress) {
+                    connect(endpoint, 0)
+                }
+
+                override fun connect(endpoint: SocketAddress, timeout: Int) {
+                    if (closedBeforeConnect) throw IOException("Socket 已关闭")
+                    val port = (endpoint as? InetSocketAddress)?.port
+                        ?: throw IOException("不支持的连接地址类型")
+                    val raw = tcpFactory.connectPinned(port, timeout)
+                    val ssl = owner.wrapConnectedSocket(raw, port, true)
+                    pendingSoTimeout?.let { ssl.soTimeout = it }
+                    pendingTcpNoDelay?.let { ssl.tcpNoDelay = it }
+                    pendingKeepAlive?.let { ssl.keepAlive = it }
+                    pendingCipherSuites?.let { ssl.enabledCipherSuites = it }
+                    pendingProtocols?.let { ssl.enabledProtocols = it }
+                    pendingUseClientMode?.let { ssl.useClientMode = it }
+                    pendingNeedClientAuth?.let { ssl.needClientAuth = it }
+                    pendingWantClientAuth?.let { ssl.wantClientAuth = it }
+                    pendingEnableSessionCreation?.let { ssl.enableSessionCreation = it }
+                    pendingSslParameters?.let {
+                        ssl.sslParameters = it
+                        owner.configureSni(ssl)
+                    }
+                    for (l in pendingListeners) {
+                        ssl.addHandshakeCompletedListener(l)
+                    }
+                    active = ssl
+                }
+
+                override fun close() {
+                    closedBeforeConnect = true
+                    active?.close()
+                }
+
+                override fun isConnected(): Boolean = active?.isConnected == true
+                override fun isClosed(): Boolean = active?.isClosed ?: closedBeforeConnect
+                override fun getInputStream(): InputStream = requireActive().inputStream
+                override fun getOutputStream(): OutputStream = requireActive().outputStream
+                override fun getInetAddress(): InetAddress? = active?.inetAddress
+                override fun getLocalAddress(): InetAddress = active?.localAddress ?: InetAddress.getLoopbackAddress()
+                override fun getPort(): Int = active?.port ?: 0
+                override fun getLocalPort(): Int = active?.localPort ?: -1
+                override fun getRemoteSocketAddress(): SocketAddress? = active?.remoteSocketAddress
+                override fun getLocalSocketAddress(): SocketAddress? = active?.localSocketAddress
+                override fun shutdownInput() = requireActive().shutdownInput()
+                override fun shutdownOutput() = requireActive().shutdownOutput()
+
+                override fun setSoTimeout(timeout: Int) {
+                    pendingSoTimeout = timeout
+                    active?.soTimeout = timeout
+                }
+
+                override fun getSoTimeout(): Int = active?.soTimeout ?: (pendingSoTimeout ?: 0)
+
+                override fun setTcpNoDelay(on: Boolean) {
+                    pendingTcpNoDelay = on
+                    active?.tcpNoDelay = on
+                }
+
+                override fun getTcpNoDelay(): Boolean = active?.tcpNoDelay ?: (pendingTcpNoDelay ?: false)
+
+                override fun setKeepAlive(on: Boolean) {
+                    pendingKeepAlive = on
+                    active?.keepAlive = on
+                }
+
+                override fun getKeepAlive(): Boolean = active?.keepAlive ?: (pendingKeepAlive ?: false)
+
+                override fun getSupportedCipherSuites(): Array<String> =
+                    active?.supportedCipherSuites ?: owner.supportedCipherSuites
+
+                override fun getEnabledCipherSuites(): Array<String> =
+                    active?.enabledCipherSuites ?: (pendingCipherSuites ?: owner.defaultCipherSuites)
+
+                override fun setEnabledCipherSuites(suites: Array<String>) {
+                    pendingCipherSuites = suites
+                    active?.enabledCipherSuites = suites
+                }
+
+                override fun getSupportedProtocols(): Array<String> =
+                    active?.supportedProtocols ?: arrayOf("TLSv1.2", "TLSv1.3")
+
+                override fun getEnabledProtocols(): Array<String> =
+                    active?.enabledProtocols ?: (pendingProtocols ?: arrayOf("TLSv1.2", "TLSv1.3"))
+
+                override fun setEnabledProtocols(protocols: Array<String>) {
+                    pendingProtocols = protocols
+                    active?.enabledProtocols = protocols
+                }
+
+                override fun getSession(): SSLSession = requireActive().session
+
+                override fun addHandshakeCompletedListener(listener: HandshakeCompletedListener) {
+                    val cur = active
+                    if (cur != null) cur.addHandshakeCompletedListener(listener) else pendingListeners.add(listener)
+                }
+
+                override fun removeHandshakeCompletedListener(listener: HandshakeCompletedListener) {
+                    active?.removeHandshakeCompletedListener(listener)
+                    pendingListeners.remove(listener)
+                }
+
+                override fun startHandshake() = requireActive().startHandshake()
+
+                override fun setUseClientMode(mode: Boolean) {
+                    pendingUseClientMode = mode
+                    active?.useClientMode = mode
+                }
+
+                override fun getUseClientMode(): Boolean = active?.useClientMode ?: (pendingUseClientMode ?: true)
+
+                override fun setNeedClientAuth(need: Boolean) {
+                    pendingNeedClientAuth = need
+                    active?.needClientAuth = need
+                }
+
+                override fun getNeedClientAuth(): Boolean = active?.needClientAuth ?: (pendingNeedClientAuth ?: false)
+
+                override fun setWantClientAuth(want: Boolean) {
+                    pendingWantClientAuth = want
+                    active?.wantClientAuth = want
+                }
+
+                override fun getWantClientAuth(): Boolean = active?.wantClientAuth ?: (pendingWantClientAuth ?: false)
+
+                override fun setEnableSessionCreation(flag: Boolean) {
+                    pendingEnableSessionCreation = flag
+                    active?.enableSessionCreation = flag
+                }
+
+                override fun getEnableSessionCreation(): Boolean =
+                    active?.enableSessionCreation ?: (pendingEnableSessionCreation ?: true)
+
+                override fun getSSLParameters(): SSLParameters =
+                    active?.sslParameters ?: (pendingSslParameters ?: SSLParameters())
+
+                override fun setSSLParameters(params: SSLParameters) {
+                    pendingSslParameters = params
+                    active?.let {
+                        it.sslParameters = params
+                        owner.configureSni(it)
+                    }
+                }
+            }
+        }
+
+        private val SAFE_AUDIO_TEMP_EXTENSIONS = setOf(
+            "mp3", "wav", "m4a", "aac", "ogg", "opus", "flac", "webm", "3gp", "amr", "mid", "midi",
+        )
+
+        private fun extractSafeAudioTempExtension(rawPath: String?): String {
+            if (rawPath.isNullOrEmpty()) return ".audio"
+            val lastSegment = rawPath.substringAfterLast('/')
+            val dotIdx = lastSegment.lastIndexOf('.')
+            if (dotIdx <= 0 || dotIdx >= lastSegment.lastIndex) return ".audio"
+            val ext = lastSegment.substring(dotIdx + 1).lowercase(Locale.ROOT)
+            return if (ext in SAFE_AUDIO_TEMP_EXTENSIONS) ".$ext" else ".audio"
+        }
+
+        internal fun buildPinnedAudioHttpHostHeader(target: ValidatedRemoteAudioTarget): String {
+            val defaultPort = if (target.scheme == "https") 443 else 80
+            return if (target.port != -1 && target.port != defaultPort) {
+                "${target.host}:${target.port}"
+            } else {
+                target.host
+            }
+        }
+
+        internal fun openPinnedAudioHttpConnection(
+            target: ValidatedRemoteAudioTarget,
+            pinnedAddr: InetAddress = target.resolvedAddresses.first(),
+            connectTimeoutMs: Int = ANDROID_AUDIO_CONNECT_TIMEOUT_MS,
+        ): HttpURLConnection {
+            if (target.scheme == "https") {
+                val conn = URL(target.url).openConnection(Proxy.NO_PROXY) as HttpsURLConnection
+                conn.sslSocketFactory = PinnedAudioSSLSocketFactory(
+                    delegate = conn.sslSocketFactory,
+                    expectedHost = target.normalizedHost,
+                    pinnedAddresses = target.resolvedAddresses,
+                    connectTimeoutMs = connectTimeoutMs,
+                )
+                conn.hostnameVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
+                return conn
+            }
+            val rawIp = (pinnedAddr.hostAddress ?: "").substringBefore('%')
+            val literalHost = if (pinnedAddr.address.size == 16) "[$rawIp]" else rawIp
+            val requestPath = target.uri.rawPath?.takeIf { it.isNotEmpty() } ?: "/"
+            val requestFile = if (target.uri.rawQuery != null) "$requestPath?${target.uri.rawQuery}" else requestPath
+            val pinnedUrl = URL("http", literalHost, target.uri.port, requestFile)
+            val hostHeader = buildPinnedAudioHttpHostHeader(target)
+            return (pinnedUrl.openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
+                setRequestProperty("Host", hostHeader)
+            }
+        }
+
+        internal fun downloadSafeRemoteAndroidAudio(
+            rawUrl: String?,
+            cacheDir: File,
+            hostResolver: ((String) -> Array<InetAddress>)? = InetAddress::getAllByName,
+            maxRedirects: Int = ANDROID_AUDIO_MAX_REDIRECTS,
+            maxBytes: Long = ANDROID_AUDIO_MAX_DOWNLOAD_BYTES,
+            connectTimeoutMs: Int = ANDROID_AUDIO_CONNECT_TIMEOUT_MS,
+            readTimeoutMs: Int = ANDROID_AUDIO_READ_TIMEOUT_MS,
+            isCancelled: () -> Boolean = { false },
+            onConnectionChanged: (HttpURLConnection?) -> Unit = {},
+            connectionOpener: ((ValidatedRemoteAudioTarget, InetAddress, Int) -> HttpURLConnection)? = null,
+        ): PrefetchedAudioResult {
+            if (maxBytes <= 0L) {
+                return PrefetchedAudioResult(file = null, error = "无效的音频下载大小上限")
+            }
+            if (isCancelled()) {
+                return PrefetchedAudioResult(file = null, error = "已取消", cancelled = true)
+            }
+            val prefetchDir = resolveSafeSubdirectory(
+                cacheDir,
+                ANDROID_AUDIO_PREFETCH_DIR_NAME,
+                createIfMissing = true,
+            ) ?: return PrefetchedAudioResult(file = null, error = "音频预拉取缓存目录不安全")
+
+            val effectiveMaxRedirects = maxRedirects.coerceAtLeast(0)
+            val limitMiB = maxOf(1L, maxBytes / (1024L * 1024L))
+            val tooLargeMsg = "音频文件过大（上限 $limitMiB MiB）"
+            var currentUrl = rawUrl
+
+            for (hop in 0..effectiveMaxRedirects) {
+                if (isCancelled()) {
+                    return PrefetchedAudioResult(file = null, error = "已取消", cancelled = true)
+                }
+                val target = validateRemoteAudioTarget(currentUrl, hostResolver)
+                    ?: return PrefetchedAudioResult(file = null, error = "不允许的音频源")
+
+                val candidateAddrs = if (connectionOpener != null || target.scheme == "https") {
+                    listOf(target.resolvedAddresses.first())
+                } else {
+                    target.resolvedAddresses
+                }
+
+                var activeConn: HttpURLConnection? = null
+                var statusCode = -1
+                var lastConnectError: Throwable? = null
+                for (addr in candidateAddrs) {
+                    if (isCancelled()) {
+                        return PrefetchedAudioResult(file = null, error = "已取消", cancelled = true)
+                    }
+                    val conn = try {
+                        val opened = if (connectionOpener != null) {
+                            connectionOpener(target, addr, connectTimeoutMs)
+                        } else {
+                            openPinnedAudioHttpConnection(target, addr, connectTimeoutMs)
+                        }
+                        opened.apply {
+                            instanceFollowRedirects = false
+                            useCaches = false
+                            connectTimeout = connectTimeoutMs
+                            readTimeout = readTimeoutMs
+                            requestMethod = "GET"
+                            setRequestProperty("Accept-Encoding", "identity")
+                            setRequestProperty("User-Agent", "GrassBag-Android/1.0")
+                        }
+                    } catch (t: Throwable) {
+                        lastConnectError = t
+                        continue
+                    }
+                    onConnectionChanged(conn)
+                    if (isCancelled()) {
+                        runCatching { conn.disconnect() }
+                        onConnectionChanged(null)
+                        return PrefetchedAudioResult(file = null, error = "已取消", cancelled = true)
+                    }
+                    try {
+                        statusCode = conn.responseCode
+                        activeConn = conn
+                        break
+                    } catch (t: Throwable) {
+                        runCatching { conn.disconnect() }
+                        onConnectionChanged(null)
+                        if (isCancelled()) {
+                            return PrefetchedAudioResult(file = null, error = "已取消", cancelled = true)
+                        }
+                        lastConnectError = t
+                    }
+                }
+
+                val conn = activeConn ?: return PrefetchedAudioResult(
+                    file = null,
+                    error = lastConnectError?.message ?: "音频下载连接失败",
+                )
+
+                if (statusCode in listOf(301, 302, 303, 307, 308)) {
+                    val rawLocation = conn.getHeaderField("Location")
+                    runCatching { conn.disconnect() }
+                    onConnectionChanged(null)
+                    if (hop >= effectiveMaxRedirects) {
+                        return PrefetchedAudioResult(file = null, error = "音频重定向次数超过上限")
+                    }
+                    if (rawLocation == null || containsControlChar(rawLocation)) {
+                        return PrefetchedAudioResult(file = null, error = "音频重定向缺少合法 Location")
+                    }
+                    val locTrimmed = rawLocation.trim()
+                    if (locTrimmed.isEmpty() || locTrimmed.any { it.isWhitespace() || it == '\\' }) {
+                        return PrefetchedAudioResult(file = null, error = "音频重定向地址非法")
+                    }
+                    val nextUri = runCatching { target.uri.resolve(URI(locTrimmed)) }.getOrNull()
+                        ?: return PrefetchedAudioResult(file = null, error = "音频重定向地址非法")
+                    currentUrl = nextUri.toASCIIString()
+                    continue
+                }
+
+                if (statusCode !in 200..299) {
+                    runCatching { conn.disconnect() }
+                    onConnectionChanged(null)
+                    return PrefetchedAudioResult(file = null, error = "音频下载失败（HTTP $statusCode）")
+                }
+
+                val contentLength = conn.contentLengthLong
+                if (contentLength > maxBytes) {
+                    runCatching { conn.disconnect() }
+                    onConnectionChanged(null)
+                    return PrefetchedAudioResult(file = null, error = tooLargeMsg)
+                }
+
+                val ext = extractSafeAudioTempExtension(target.uri.rawPath)
+                val tmpPath = runCatching {
+                    Files.createTempFile(prefetchDir.toPath(), "gb-audio-", ext)
+                }.getOrNull() ?: run {
+                    runCatching { conn.disconnect() }
+                    onConnectionChanged(null)
+                    return PrefetchedAudioResult(file = null, error = "无法创建音频临时文件")
+                }
+                val tmpFile = tmpPath.toFile()
+
+                var totalBytes = 0L
+                var keepFile = false
+                try {
+                    if (isCancelled()) {
+                        runCatching { conn.disconnect() }
+                        return PrefetchedAudioResult(file = null, error = "已取消", cancelled = true)
+                    }
+                    conn.inputStream.use { input ->
+                        FileOutputStream(tmpFile).use { out ->
+                            val buf = ByteArray(16 * 1024)
+                            while (true) {
+                                if (isCancelled()) {
+                                    runCatching { conn.disconnect() }
+                                    return PrefetchedAudioResult(file = null, error = "已取消", cancelled = true)
+                                }
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                if (n == 0) continue
+                                totalBytes += n
+                                if (totalBytes > maxBytes) {
+                                    runCatching { conn.disconnect() }
+                                    return PrefetchedAudioResult(file = null, error = tooLargeMsg)
+                                }
+                                out.write(buf, 0, n)
+                            }
+                            out.flush()
+                        }
+                    }
+                    if (isCancelled()) {
+                        return PrefetchedAudioResult(file = null, error = "已取消", cancelled = true)
+                    }
+                    if (totalBytes <= 0L) {
+                        return PrefetchedAudioResult(file = null, error = "音频内容为空")
+                    }
+                    keepFile = true
+                    return PrefetchedAudioResult(
+                        file = tmpFile,
+                        finalUrl = target.url,
+                        bytes = totalBytes,
+                    )
+                } catch (t: Throwable) {
+                    if (isCancelled()) {
+                        return PrefetchedAudioResult(file = null, error = "已取消", cancelled = true)
+                    }
+                    return PrefetchedAudioResult(file = null, error = t.message ?: "音频下载失败")
+                } finally {
+                    runCatching { conn.disconnect() }
+                    onConnectionChanged(null)
+                    if (!keepFile) {
+                        runCatching { Files.deleteIfExists(tmpPath) }
+                    }
+                }
+            }
+
+            return PrefetchedAudioResult(file = null, error = "音频重定向次数超过上限")
+        }
+
         internal fun validateAndroidAudioSource(
             rawSource: String?,
             allowedLocalRoots: List<File>,
@@ -5376,46 +6215,8 @@ class GrassBagBridgePlugin(private val activity: Activity) :
 
             val lower = trimmed.lowercase(Locale.ROOT)
             if (lower.startsWith("http://") || lower.startsWith("https://")) {
-                if (trimmed.any { it.isWhitespace() || it == '\\' }) return null
-                val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
-                val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
-                if (scheme != "http" && scheme != "https") return null
-                val rawAuthority = uri.rawAuthority?.trim() ?: return null
-                if (rawAuthority.isEmpty() || rawAuthority.contains('/') || rawAuthority.contains('\\')) return null
-                if (uri.rawUserInfo != null || rawAuthority.contains('@')) return null
-                val rawHost = uri.host?.trim()
-                if (rawHost.isNullOrEmpty() || rawHost.contains('/') || rawHost.contains('\\')) return null
-                if (rawHost.any { it.isWhitespace() } || containsControlChar(rawHost)) return null
-
-                val isBracketed = rawHost.startsWith('[') && rawHost.endsWith(']')
-                val unbracketed = if (isBracketed) rawHost.substring(1, rawHost.length - 1) else rawHost
-                if (unbracketed.contains('[') || unbracketed.contains(']')) return null
-                val normalizedHost = unbracketed.trimEnd('.').lowercase(Locale.ROOT)
-                if (normalizedHost.isEmpty()) return null
-
-                if (isBlockedAudioHostname(normalizedHost)) {
-                    return null
-                }
-
-                if (isBracketed || normalizedHost.contains(':')) {
-                    val v6 = parseIpv6Literal(normalizedHost) ?: return null
-                    if (isBlockedIpv6Bytes(v6)) return null
-                } else {
-                    val v4 = parseIpv4Literal(normalizedHost)
-                    if (v4 != null) {
-                        if (isBlockedIpv4Bytes(v4)) return null
-                    } else if (normalizedHost.split('.').all { it.isNotEmpty() && it.all { c -> c in '0'..'9' } }) {
-                        // Malformed all-numeric host literal
-                        return null
-                    } else {
-                        val resolver = hostResolver ?: return null
-                        val resolved = runCatching { resolver(normalizedHost) }.getOrNull() ?: return null
-                        if (resolved.isEmpty() || resolved.any { isBlockedInetAddress(it) }) {
-                            return null
-                        }
-                    }
-                }
-                return ValidatedAudioSource(dataSource = trimmed, isRemote = true)
+                val target = validateRemoteAudioTarget(trimmed, hostResolver) ?: return null
+                return ValidatedAudioSource(dataSource = target.url, isRemote = true)
             }
 
             val localPath: String = when {

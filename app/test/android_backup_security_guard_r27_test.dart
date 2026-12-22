@@ -117,9 +117,13 @@ void main() {
       );
     });
 
-    test('GrassBagBridgePlugin runtime.shareBackupFile uses resolveSafeBackupFile(allowImportCache = false) instead of raw File(path)', () {
+    test('GrassBagBridgePlugin runtime.shareBackupFile uses resolveSafeBackupFile(allowImportCache = false) and prepareSafeBackupShareFile with .gbag.enc guard', () {
       final kt = _readAppFile(bridgePluginPath);
       final handlerBody = _extractBracedBlock(kt, '"runtime.shareBackupFile" ->');
+      final prepareBody = _extractBracedBlock(
+        kt,
+        'internal fun prepareSafeBackupShareFile(',
+      );
 
       expect(
         handlerBody.contains('resolveSafeBackupFile(path, allowImportCache = false)'),
@@ -132,9 +136,14 @@ void main() {
         reason: 'runtime.shareBackupFile 禁止直接实例化未校验的 File(path) 以防任意私有文件外泄',
       );
       expect(
-        handlerBody.contains('.endsWith(".gbag.enc")'),
+        handlerBody.contains('prepareSafeBackupShareFile('),
         isTrue,
-        reason: 'runtime.shareBackupFile 必须确保分享目标文件名具备 .gbag.enc 后缀',
+        reason: 'runtime.shareBackupFile 必须通过 prepareSafeBackupShareFile 安全落盘分享副本',
+      );
+      expect(
+        prepareBody.contains('.endsWith(".gbag.enc")'),
+        isTrue,
+        reason: 'prepareSafeBackupShareFile 必须强制校验分享目标文件名具备 .gbag.enc 后缀',
       );
     });
 
@@ -210,10 +219,25 @@ void main() {
         isTrue,
         reason: 'validateRestoredRuntimeMirrorUrl 必须强制要求 https:// 协议',
       );
+      final downloadTargetCall = RegExp(
+        r'validateHttpDownloadTarget\s*\(([^)]*)\)',
+        dotAll: true,
+      ).firstMatch(validateBody);
       expect(
-        validateBody.contains('validateHttpDownloadTarget(parsed, allowLoopback = false)'),
+        downloadTargetCall,
+        isNotNull,
+        reason: 'validateRestoredRuntimeMirrorUrl 必须调用 validateHttpDownloadTarget 校验目标 URL',
+      );
+      final callArgs = downloadTargetCall!.group(1) ?? '';
+      expect(
+        RegExp(r'\ballowLoopback\s*=\s*false\b').hasMatch(callArgs),
         isTrue,
-        reason: 'validateRestoredRuntimeMirrorUrl 必须复用 validateHttpDownloadTarget(..., allowLoopback = false) 拦截 userinfo、loopback、link-local 与云元数据地址',
+        reason: 'validateRestoredRuntimeMirrorUrl 调用 validateHttpDownloadTarget 时必须强制传入 allowLoopback = false',
+      );
+      expect(
+        RegExp(r'\ballowPrivate\s*=\s*false\b').hasMatch(callArgs),
+        isTrue,
+        reason: 'validateRestoredRuntimeMirrorUrl 调用 validateHttpDownloadTarget 时必须强制传入 allowPrivate = false',
       );
       expect(
         validateBody.contains('HostClassification.PUBLIC_OR_OTHER'),

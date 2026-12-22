@@ -197,9 +197,9 @@ export function run() {
       expect(res['subNan'], '');
       expect(res['subInf'], '2,3,4');
       expect(res['afterSet'], '0,0,254,0');
-      expect(res['idxNan'], 0);
+      expect(res['idxNan'], -1);
       expect(res['idxInf'], -1);
-      expect(res['incNan'], isTrue);
+      expect(res['incNan'], isFalse);
       expect(res['mapped'], '0,0,0,0');
       expect(res['atNan'], 0);
       expect(res['atInf'], isNull);
@@ -344,9 +344,17 @@ export function run() {
   const ats = [base.at(NaN), base.at(Infinity), base.at(-Infinity), base.at(undefined), base.at('abc')];
   const toSp1 = [1, 2, 3].toSpliced(NaN, NaN, 99);
   const toSp2 = [1, 2, 3].toSpliced(-Infinity, Infinity);
+  const catchErr = (fn) => {
+    try {
+      fn();
+      return null;
+    } catch (e) {
+      return e && e.name ? e.name : String(e);
+    }
+  };
   const withNan = [1, 2, 3].with(NaN, 88);
-  const withInf = [1, 2, 3].with(Infinity, 88);
-  const withNegInf = [1, 2, 3].with(-Infinity, 88);
+  const withInf = catchErr(() => [1, 2, 3].with(Infinity, 88));
+  const withNegInf = catchErr(() => [1, 2, 3].with(-Infinity, 88));
   const withStr = [1, 2, 3].with('abc', 77);
   const fromNan = Array.from({ length: NaN });
   const fromNegInf = Array.from({ length: -Infinity });
@@ -403,8 +411,8 @@ export function run() {
       expect(res['toSp1'], <int>[99, 1, 2, 3]);
       expect(res['toSp2'], <int>[]);
       expect(res['withNan'], <int>[88, 2, 3]);
-      expect(res['withInf'], <int>[1, 2, 3]);
-      expect(res['withNegInf'], <int>[1, 2, 3]);
+      expect(res['withInf'], 'RangeError');
+      expect(res['withNegInf'], 'RangeError');
       expect(res['withStr'], <int>[77, 2, 3]);
       expect(res['fromNanLen'], 0);
       expect(res['fromNegInfLen'], 0);

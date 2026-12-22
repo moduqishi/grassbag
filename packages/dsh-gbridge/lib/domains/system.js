@@ -1,6 +1,6 @@
 import { lookup as dnsLookupAsync } from 'node:dns/promises';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { mkdir, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { constants as fsConstants, existsSync, readFileSync, realpathSync } from 'node:fs';
+import { lstat, mkdir, open, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { request as httpsRequestDefault } from 'node:https';
 import { isIP } from 'node:net';
 import { homedir } from 'node:os';
@@ -735,7 +735,87 @@ export async function resolveBundlePackageAsync(bundleName, roots) {
   return null;
 }
 
-async function scanClientEntrySlots(bundleDir, pkg) {
+const MAX_BUNDLE_README_BYTES = 2 * 1024 * 1024;
+const MAX_CLIENT_ENTRY_SCAN_BYTES = 256_000;
+const PROTOTYPE_POLLUTION_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const PLUGIN_UPDATE_OPTION_URL_KEYS = new Set([
+  'registry',
+  'registryUrl',
+  'url',
+  'tarball',
+  'tarballUrl',
+  'marketUrl',
+  'indexUrl',
+  'proxy',
+  'httpProxy',
+  'httpsProxy',
+]);
+
+function sanitizeOptionsValue(value, depth = 0) {
+  if (depth > 8) {
+    throw new GbridgeError(400, 'gbridge/validation_error', 'options 嵌套层级过深');
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeOptionsValue(item, depth + 1));
+  }
+  if (isPlainObject(value)) {
+    const clean = {};
+    for (const key of Object.keys(value)) {
+      if (PROTOTYPE_POLLUTION_KEYS.has(key)) continue;
+      const val = value[key];
+      if (val === undefined) continue;
+      clean[key] = sanitizeOptionsValue(val, depth + 1);
+    }
+    return clean;
+  }
+  return value;
+}
+
+async function readRegularFileUtf8Bounded(
+  filePath,
+  maxBytes,
+  { rejectIfExceeds = true, expectedStat = null } = {},
+) {
+  const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0) | (fsConstants.O_NONBLOCK || 0);
+  let fh = null;
+  try {
+    fh = await open(filePath, openFlags);
+    const fdStat = await fh.stat();
+    if (!fdStat.isFile()) return null;
+    if (expectedStat && (fdStat.dev !== expectedStat.dev || fdStat.ino !== expectedStat.ino)) {
+      return null;
+    }
+    if (rejectIfExceeds && fdStat.size > maxBytes) {
+      return null;
+    }
+    const readCap = rejectIfExceeds ? maxBytes + 1 : maxBytes;
+    if (readCap <= 0) return '';
+    const chunkSize = Math.min(65_536, readCap);
+    const buf = Buffer.allocUnsafe(chunkSize);
+    const chunks = [];
+    let total = 0;
+    while (total < readCap) {
+      const toRead = Math.min(buf.length, readCap - total);
+      const { bytesRead } = await fh.read(buf, 0, toRead, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (rejectIfExceeds && total > maxBytes) {
+        return null;
+      }
+      chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+    }
+    const data = chunks.length === 0
+      ? Buffer.alloc(0)
+      : (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total));
+    return data.toString('utf8');
+  } finally {
+    if (fh) {
+      await fh.close().catch(ignoreCleanupError);
+    }
+  }
+}
+
+export async function scanClientEntrySlots(bundleDir, pkg) {
   const clientSlots = new Set();
   const clientPanelIds = new Set();
   const clientSettingsSectionIds = new Set();
@@ -747,17 +827,25 @@ async function scanClientEntrySlots(bundleDir, pkg) {
   } else if (rawExport && typeof rawExport === 'object') {
     relClient = rawExport.browser || rawExport.import || rawExport.default || null;
   }
-  if (!relClient || typeof relClient !== 'string') {
+  if (!relClient || typeof relClient !== 'string' || hasControlChars(relClient)) {
     return { clientSlots: [], clientPanelIds: [], clientSettingsSectionIds: [] };
   }
-  const absClient = resolve(bundleDir, relClient);
-  const realBundleDir = await realpath(bundleDir).catch(() => resolve(bundleDir));
+  const realBundleDir = await realpath(bundleDir).catch(() => null);
+  if (!realBundleDir) {
+    return { clientSlots: [], clientPanelIds: [], clientSettingsSectionIds: [] };
+  }
+  const absClient = resolve(realBundleDir, relClient);
   const realClient = await realpath(absClient).catch(() => null);
-  if (!realClient || !realClient.startsWith(`${realBundleDir}${sep}`)) {
+  if (!realClient || !isWithinRoot(realClient, realBundleDir)) {
     return { clientSlots: [], clientPanelIds: [], clientSettingsSectionIds: [] };
   }
   try {
-    const text = (await readFile(realClient, 'utf8')).slice(0, 256_000);
+    const text = await readRegularFileUtf8Bounded(realClient, MAX_CLIENT_ENTRY_SCAN_BYTES, {
+      rejectIfExceeds: false,
+    });
+    if (typeof text !== 'string' || !text) {
+      return { clientSlots: [], clientPanelIds: [], clientSettingsSectionIds: [] };
+    }
     const slotRe = /name\s*:\s*['"]([a-z0-9._-]+)['"]/g;
     let m;
     while ((m = slotRe.exec(text)) !== null) {
@@ -1691,12 +1779,28 @@ export function registerSystemDomain(router, {
     const roots = collectNodeModulesRoots(ctx);
     const dir = resolveBundleDirectory(pkgName, roots);
     if (dir) {
-      for (const candidate of ['README.zh-CN.md', 'README.zh.md', 'README.md', 'readme.md']) {
-        const fp = join(dir, candidate);
-        if (existsSync(fp)) {
-          const markdown = await readFile(fp, 'utf8');
-          sendJson(res, 200, { v: 1, name: pkgName, detail: { status: 'found', origin: 'disk', path: candidate, markdown } });
-          return;
+      const realDir = await realpath(dir).catch(() => null);
+      if (realDir) {
+        for (const candidate of ['README.zh-CN.md', 'README.zh.md', 'README.md', 'readme.md']) {
+          const fp = join(realDir, candidate);
+          try {
+            const lst = await lstat(fp);
+            if (lst.isSymbolicLink() || !lst.isFile()) continue;
+            const realFp = await realpath(fp).catch(() => null);
+            if (!realFp || !isWithinRoot(realFp, realDir)) continue;
+            const markdown = await readRegularFileUtf8Bounded(fp, MAX_BUNDLE_README_BYTES, {
+              rejectIfExceeds: true,
+              expectedStat: lst,
+            });
+            if (markdown !== null) {
+              sendJson(res, 200, { v: 1, name: pkgName, detail: { status: 'found', origin: 'disk', path: candidate, markdown } });
+              return;
+            }
+          } catch (err) {
+            if (err?.code !== 'ENOENT' && err?.code !== 'ELOOP' && err?.code !== 'ENOTDIR') {
+              ignoreCleanupError(err);
+            }
+          }
         }
       }
     }
@@ -2116,9 +2220,89 @@ export function registerSystemDomain(router, {
     sendJson(res, 200, { v: 1, result });
   }, { domain: 'plugins' });
 
+  const validatePluginUpdateOptions = async (rawOptions) => {
+    if (rawOptions === undefined) return undefined;
+    if (!isPlainObject(rawOptions)) {
+      throw new GbridgeError(400, 'gbridge/validation_error', '无效的 options 参数，必须是对象');
+    }
+    const sanitized = sanitizeOptionsValue(rawOptions);
+    for (const key of Object.keys(sanitized)) {
+      if (PLUGIN_UPDATE_OPTION_URL_KEYS.has(key)) {
+        const val = sanitized[key];
+        if (val === null || val === undefined) {
+          delete sanitized[key];
+          continue;
+        }
+        if (typeof val !== 'string') {
+          throw new GbridgeError(400, 'gbridge/validation_error', `无效的 options.${key} URL`);
+        }
+        if (val === '') {
+          delete sanitized[key];
+          continue;
+        }
+        if (hasControlChars(val) || val.trim() === '') {
+          throw new GbridgeError(400, 'gbridge/validation_error', `无效的 options.${key} URL`);
+        }
+        sanitized[key] = await validateMarketUrl(val);
+      } else if (key === 'registries') {
+        const list = sanitized[key];
+        if (list === null || list === undefined) {
+          delete sanitized[key];
+          continue;
+        }
+        if (!Array.isArray(list)) {
+          throw new GbridgeError(400, 'gbridge/validation_error', '无效的 options.registries 参数');
+        }
+        const validatedList = [];
+        for (const item of list) {
+          if (typeof item !== 'string' || hasControlChars(item) || item.trim() === '') {
+            throw new GbridgeError(400, 'gbridge/validation_error', '无效的 options.registries URL');
+          }
+          validatedList.push(await validateMarketUrl(item));
+        }
+        sanitized[key] = validatedList;
+      }
+    }
+    return sanitized;
+  };
+
   router.post('/plugins/bundles/:name/update', async (req, res, { params, peer }) => {
+    const rawName = params.name;
+    if (
+      typeof rawName !== 'string' ||
+      hasControlChars(rawName) ||
+      rawName !== rawName.trim() ||
+      !isValidNpmBundleName(rawName)
+    ) {
+      throw new GbridgeError(400, 'gbridge/validation_error', '无效的插件包名');
+    }
+    const pkgName = rawName;
     const body = await readJsonBody(req);
-    if (params.name === 'dsh-gbridge' && pluginAutoUpdater) {
+    let version = 'latest';
+    if (body.version !== undefined && body.version !== null) {
+      if (typeof body.version !== 'string' || hasControlChars(body.version)) {
+        throw new GbridgeError(400, 'gbridge/validation_error', '无效的插件版本号');
+      }
+      if (body.version.length > 0) {
+        const trimmedVersion = body.version.trim();
+        if (
+          !trimmedVersion ||
+          trimmedVersion.length > 128 ||
+          /\s/.test(trimmedVersion) ||
+          trimmedVersion.startsWith('-') ||
+          /^[a-z][a-z0-9+.-]*:/i.test(trimmedVersion) ||
+          trimmedVersion.startsWith('//') ||
+          trimmedVersion.includes('..') ||
+          trimmedVersion.includes('/') ||
+          trimmedVersion.includes('\\')
+        ) {
+          throw new GbridgeError(400, 'gbridge/validation_error', '无效的插件版本号');
+        }
+        version = trimmedVersion;
+      }
+    }
+    const sanitizedOptions = await validatePluginUpdateOptions(body.options);
+    if (pkgName === 'dsh-gbridge' && pluginAutoUpdater) {
       const applied = await pluginAutoUpdater.applyUpdates({
         target: 'bridge',
         force: true,
@@ -2141,9 +2325,12 @@ export function registerSystemDomain(router, {
       });
       return;
     }
-    let version = typeof body.version === 'string' && body.version.trim() ? body.version.trim() : 'latest';
     if (version === 'latest' && gateway.has('pluginManager/listVersions')) {
-      const vers = await gateway.call('pluginManager/listVersions', { name: params.name }, { peer }).catch(() => null);
+      const listVersionsArgs = {
+        name: pkgName,
+        ...(sanitizedOptions?.registry ? { options: { registry: sanitizedOptions.registry } } : {}),
+      };
+      const vers = await gateway.call('pluginManager/listVersions', listVersionsArgs, { peer }).catch(() => null);
       const installedVer = typeof vers?.installed === 'string' ? vers.installed : '';
       const installedIsPre = installedVer.includes('-');
       const list = Array.isArray(vers) ? vers : (vers?.versions ?? []);
@@ -2159,9 +2346,9 @@ export function registerSystemDomain(router, {
       }
     }
     const result = await gateway.call('pluginManager/updateBundle', {
-      name: params.name,
+      name: pkgName,
       version,
-      ...(body.options ? { options: body.options } : {}),
+      ...(sanitizedOptions !== undefined ? { options: sanitizedOptions } : {}),
     }, { peer });
     CLIENT_UI_INSPECT_CACHE.clear();
     invalidateShortCache('pluginManager/listBundles', 'settings/describe', 'session/modelCatalog', 'agentPresets/list');

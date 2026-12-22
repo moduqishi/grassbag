@@ -21,6 +21,7 @@ import 'apple_native_widgets.dart';
 import 'grassbag_theme.dart';
 import 'grassbag_web_liquid_glass_engine.dart';
 import 'kyant_liquid_glass.dart';
+import 'uiui_glass_motion.dart';
 
 export 'grassbag_web_liquid_glass_engine.dart'
     show
@@ -60,6 +61,17 @@ export 'kyant_liquid_glass.dart'
         KyantLiquidSegmentedControl,
         KyantLiquidSlider,
         KyantLiquidSwitch;
+
+export 'uiui_glass_motion.dart'
+    show
+        UiUiFlexAnimator,
+        UiUiFlexSolver,
+        UiUiFlexSpec,
+        UiUiFlexTarget,
+        UiUiFlexVariant,
+        UiUiGlassSprings,
+        UiUiSpring,
+        UiUiSpringChannel;
 
 /// Centralized Apple iOS 27 & Kyant0 Liquid Glass material system for GrassBag.
 ///
@@ -386,57 +398,57 @@ abstract final class GrassBagGlassConfig {
 
     if (t.isDark) {
       return LiquidGlassSettings(
-        glassColor: const Color(0xFFFFFFFF).withValues(alpha: elevated ? 0.16 : 0.10),
+        glassColor: const Color(0xFFFFFFFF).withValues(alpha: elevated ? 0.14 : 0.09),
         blur: elevated ? 1.40 : 1.15,
         blurWeight: 2.5,
-        frost: elevated ? 14.0 : 8.0,
-        frostOpacity: elevated ? 0.58 : 0.26,
-        frostClamp: -0.45,
+        frost: elevated ? 13.0 : 8.0,
+        frostOpacity: elevated ? 0.54 : 0.24,
+        frostClamp: -0.42,
         frostWeight: 0.5,
         thickness: thickness,
         refractiveIndex: ior,
         lensModel: GlassLensModel.paraxial,
         chromaticAberration: ca,
-        saturation: elevated ? 1.38 : 1.46,
+        saturation: elevated ? 1.32 : 1.40,
         lightAngle: 0.75 * math.pi,
-        lightIntensity: 0.14,
-        ambientStrength: 0.03,
+        lightIntensity: 0.16,
+        ambientStrength: 0.035,
         ambientRim: 0.0,
-        fresnelStrength: 0.22,
-        edgeAbsorption: 0.035,
-        rimShade: elevated ? 0.68 : 0.54,
+        fresnelStrength: 0.26,
+        edgeAbsorption: 0.032,
+        rimShade: elevated ? 0.60 : 0.48,
         rimShadeEnds: 0.0,
-        rimLight: elevated ? 0.96 : 1.00,
-        bodyShade: elevated ? 0.28 : 0.16,
+        rimLight: elevated ? 0.98 : 1.00,
+        bodyShade: elevated ? 0.24 : 0.14,
         specularSharpness: GlassSpecularSharpness.medium,
         shadow: const [],
       );
     }
 
     return LiquidGlassSettings(
-      glassColor: const Color(0xFFFBFBFF).withValues(alpha: elevated ? 0.38 : 0.22),
+      glassColor: const Color(0xFFFBFBFF).withValues(alpha: elevated ? 0.34 : 0.20),
       blur: elevated ? 1.45 : 1.35,
       blurWeight: 0.8,
-      frost: elevated ? 14.0 : 8.0,
-      frostOpacity: elevated ? 0.52 : 0.22,
+      frost: elevated ? 13.0 : 8.0,
+      frostOpacity: elevated ? 0.48 : 0.20,
       frostClamp: 0.40,
       frostWeight: 2.0,
       thickness: thickness,
       refractiveIndex: ior,
       lensModel: GlassLensModel.paraxial,
       chromaticAberration: ca,
-      saturation: elevated ? 1.46 : 1.52,
+      saturation: elevated ? 1.38 : 1.46,
       lightAngle: 0.75 * math.pi,
-      lightIntensity: 0.12,
-      ambientStrength: 0.02,
+      lightIntensity: 0.14,
+      ambientStrength: 0.025,
       ambientRim: 0.0,
-      fresnelStrength: 0.22,
-      whitenStrength: elevated ? 0.05 : 0.06,
+      fresnelStrength: 0.26,
+      whitenStrength: elevated ? 0.045 : 0.055,
       whitenGated: true,
-      edgeAbsorption: 0.032,
-      rimShade: elevated ? 0.62 : 0.48,
-      rimShadeEnds: 0.20,
-      rimLight: elevated ? 0.90 : 0.96,
+      edgeAbsorption: 0.028,
+      rimShade: elevated ? 0.54 : 0.42,
+      rimShadeEnds: 0.18,
+      rimLight: elevated ? 0.94 : 0.98,
       bodyShade: 0.0,
       specularSharpness: GlassSpecularSharpness.medium,
       shadow: [
@@ -600,57 +612,57 @@ abstract final class GrassBagGlassConfig {
 
     if (t.isDark) {
       return LiquidGlassSettings(
-        glassColor: const Color(0xFFFFFFFF).withValues(alpha: 0.13),
+        glassColor: const Color(0xFFFFFFFF).withValues(alpha: 0.115),
         blur: 1.30,
         blurWeight: 2.5,
-        frost: 12.0,
-        frostOpacity: 0.50,
-        frostClamp: -0.45,
+        frost: 11.5,
+        frostOpacity: 0.46,
+        frostClamp: -0.42,
         frostWeight: 0.5,
         thickness: thickness,
         refractiveIndex: ior,
         lensModel: GlassLensModel.paraxial,
         chromaticAberration: ca,
-        saturation: 1.42,
+        saturation: 1.36,
         lightAngle: 0.75 * math.pi,
-        lightIntensity: 0.14,
-        ambientStrength: 0.03,
+        lightIntensity: 0.16,
+        ambientStrength: 0.035,
         ambientRim: 0.0,
-        fresnelStrength: 0.23,
-        edgeAbsorption: 0.035,
-        rimShade: 0.72,
+        fresnelStrength: 0.27,
+        edgeAbsorption: 0.032,
+        rimShade: 0.64,
         rimShadeEnds: 0.0,
-        rimLight: 0.96,
-        bodyShade: 0.26,
+        rimLight: 0.98,
+        bodyShade: 0.22,
         specularSharpness: GlassSpecularSharpness.medium,
         shadow: const [],
       );
     }
 
     return LiquidGlassSettings(
-      glassColor: const Color(0xFFFBFBFF).withValues(alpha: 0.32),
+      glassColor: const Color(0xFFFBFBFF).withValues(alpha: 0.28),
       blur: 1.50,
       blurWeight: 0.8,
-      frost: 12.0,
-      frostOpacity: 0.44,
+      frost: 11.5,
+      frostOpacity: 0.40,
       frostClamp: 0.40,
       frostWeight: 2.0,
       thickness: thickness,
       refractiveIndex: ior,
       lensModel: GlassLensModel.paraxial,
       chromaticAberration: ca,
-      saturation: 1.48,
+      saturation: 1.42,
       lightAngle: 0.75 * math.pi,
-      lightIntensity: 0.12,
-      ambientStrength: 0.02,
+      lightIntensity: 0.14,
+      ambientStrength: 0.025,
       ambientRim: 0.0,
-      fresnelStrength: 0.22,
-      whitenStrength: 0.07,
+      fresnelStrength: 0.26,
+      whitenStrength: 0.06,
       whitenGated: true,
-      edgeAbsorption: 0.032,
-      rimShade: 0.64,
-      rimShadeEnds: 0.20,
-      rimLight: 0.92,
+      edgeAbsorption: 0.028,
+      rimShade: 0.56,
+      rimShadeEnds: 0.18,
+      rimLight: 0.96,
       bodyShade: 0.0,
       specularSharpness: GlassSpecularSharpness.medium,
       shadow: const [
@@ -12594,21 +12606,41 @@ abstract final class GrassBagMotion {
     return computed < minRadius ? minRadius : computed;
   }
 
+  /// UiUi exact physical spring helpers (`fromSettlingDuration`, `fromResponse`, `duration+bounce`)
+  /// converted cleanly to Flutter [SpringDescription] for high-damping zero-sluggishness glass motion.
+  static SpringDescription fromSettlingDuration(
+    double settlingDurationSeconds, {
+    double dampingRatio = 0.88,
+    double epsilon = 0.001,
+  }) =>
+      UiUiSpring.fromSettlingDuration(
+        settlingDurationSeconds,
+        dampingRatio,
+        epsilon: epsilon,
+      ).toSpringDescription();
+
+  static SpringDescription fromResponse(
+    double responseSeconds, {
+    double dampingRatio = 0.85,
+  }) =>
+      UiUiSpring.fromResponse(responseSeconds, dampingRatio).toSpringDescription();
+
+  static SpringDescription durationBounce({
+    double durationSeconds = 0.36,
+    double bounce = 0.0,
+  }) =>
+      UiUiSpring(duration: durationSeconds, bounce: bounce).toSpringDescription();
+
   static final SpringDescription pressSpring =
-      GlassSpring.smooth(duration: const Duration(milliseconds: 120));
-  static final SpringDescription releaseSpring = GlassSpring.interactive(
-    duration: const Duration(milliseconds: 250),
-    extraBounce: 0.10,
-  );
-  static final SpringDescription popoverSpring = GlassSpring.snappy(
-    duration: const Duration(milliseconds: 280),
-  );
-  static final SpringDescription sheetSpring = GlassSpring.smooth(
-    duration: const Duration(milliseconds: 340),
-  );
-  static final SpringDescription drawerSpring = GlassSpring.smooth(
-    duration: const Duration(milliseconds: 260),
-  );
+      UiUiSpring.fromResponse(0.16, 0.92).toSpringDescription();
+  static final SpringDescription releaseSpring =
+      UiUiSpring.fromResponse(0.32, 0.72).toSpringDescription();
+  static final SpringDescription popoverSpring =
+      UiUiSpring.fromSettlingDuration(0.34, 0.86).toSpringDescription();
+  static final SpringDescription sheetSpring =
+      UiUiSpring.fromSettlingDuration(0.38, 0.96).toSpringDescription();
+  static final SpringDescription drawerSpring =
+      UiUiSpring.fromSettlingDuration(0.32, 0.96).toSpringDescription();
 
   /// Whether OS Reduce Motion / Disable Animations (or [GlassAccessibilityScope]) is active.
   static bool reduceMotion(BuildContext context) =>

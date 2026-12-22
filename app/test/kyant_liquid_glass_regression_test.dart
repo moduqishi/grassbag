@@ -289,6 +289,148 @@ void main() {
       },
     );
 
+    for (final dpr in <double>[1.0, 2.75, 3.0, 3.5]) {
+      testWidgets(
+        'compiled shader preserves exact bounds, refraction, Key+Fill rim & press glow at DPR=$dpr',
+        (tester) async {
+          const logicalViewport = Size(160, 120);
+          final physW = (logicalViewport.width * dpr).round();
+          final physH = (logicalViewport.height * dpr).round();
+          final physicalViewport = Size(physW.toDouble(), physH.toDouble());
+          tester.view.physicalSize = physicalViewport;
+          tester.view.devicePixelRatio = dpr;
+          addTearDown(() {
+            tester.view.resetPhysicalSize();
+            tester.view.resetDevicePixelRatio();
+          });
+
+          final program = await tester.runAsync(
+            () => ui.FragmentProgram.fromAsset(KyantLiquidGlassEngine.shaderAssetPath),
+          );
+          expect(program, isNotNull);
+
+          final tokens = GrassBagTokens.resolve(GrassBagAccent.teal, Brightness.dark);
+          final pillStyle = KyantLiquidGlassStyle.button(
+            tokens,
+            GrassBagGlassTier.liquid,
+            clear: true,
+          );
+          final pillKey = GlobalKey();
+
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: tokens.toMaterialTheme(),
+              home: Scaffold(
+                body: Stack(
+                  children: [
+                    Positioned(
+                      left: 20,
+                      top: 30,
+                      width: 112,
+                      height: 44,
+                      child: SizedBox(
+                        key: pillKey,
+                        child: KyantLiquidGlass(
+                          style: pillStyle,
+                          isCapsule: true,
+                          child: const SizedBox.expand(),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+
+          final pillBox = pillKey.currentContext!.findRenderObject()! as RenderBox;
+          final restUniforms = KyantLiquidGlass.debugComputeShaderUniforms(
+            renderBox: pillBox,
+            style: pillStyle,
+            borderRadius: BorderRadius.zero,
+            isCapsule: true,
+            isDark: true,
+            devicePixelRatio: dpr,
+            rootPhysicalSize: physicalViewport,
+          );
+          final pressedUniforms = KyantLiquidGlass.debugComputeShaderUniforms(
+            renderBox: pillBox,
+            style: pillStyle,
+            borderRadius: BorderRadius.zero,
+            isCapsule: true,
+            isDark: true,
+            devicePixelRatio: dpr,
+            rootPhysicalSize: physicalViewport,
+            pressPos: const Offset(48, 22),
+            pressIntensity: 1.0,
+          );
+
+          // Two-tone backdrop: deep navy upper half, vivid teal lower half with a sharp horizontal
+          // seam crossing the pill at logical y=42 to verify real geometric refraction & rim optics.
+          final seamY = (42.0 * dpr).roundToDouble();
+          final backdrop = await tester.runAsync(
+            () => _drawBackdrop(physW, physH, (c) {
+              c.drawRect(
+                ui.Rect.fromLTWH(0, 0, physW.toDouble(), seamY),
+                ui.Paint()..color = const ui.Color(0xFF142236),
+              );
+              c.drawRect(
+                ui.Rect.fromLTWH(0, seamY, physW.toDouble(), physH - seamY),
+                ui.Paint()..color = const ui.Color(0xFF1E88A8),
+              );
+            }),
+          );
+          addTearDown(() => backdrop?.dispose());
+          final rawBytes = await tester.runAsync(() => backdrop!.toByteData());
+          final restBytes = await tester.runAsync(
+            () => _renderShaderBytes(program!, backdrop!, restUniforms, physW, physH),
+          );
+          final pressedBytes = await tester.runAsync(
+            () => _renderShaderBytes(program!, backdrop!, pressedUniforms, physW, physH),
+          );
+
+          int lumaAt(ByteData bytes, int x, int y) {
+            final idx = (y * physW + x) * 4;
+            final r = bytes.getUint8(idx);
+            final g = bytes.getUint8(idx + 1);
+            final b = bytes.getUint8(idx + 2);
+            return (0.2126 * r + 0.7152 * g + 0.0722 * b).round();
+          }
+
+          // 1. Outside pill (logical (6, 6) and (145, 95)) must stay exact passthrough (zero drift).
+          final outX1 = (6.0 * dpr).round();
+          final outY1 = (6.0 * dpr).round();
+          final outX2 = (145.0 * dpr).round();
+          final outY2 = (95.0 * dpr).round();
+          expect(_rgbaAt(restBytes!, physW, outX1, outY1), _rgbaAt(rawBytes!, physW, outX1, outY1));
+          expect(_rgbaAt(restBytes, physW, outX2, outY2), _rgbaAt(rawBytes, physW, outX2, outY2));
+
+          // 2. Top-left Key Light rim inside the curved corner (approx 45° along capsule left cap:
+          //    center=(20+22=42, 30+22=52), radius=22 -> inner rim at (42 - 14.8, 52 - 14.8) = (27.2, 37.2))
+          //    MUST be visibly brighter than the raw dark navy backdrop!
+          final keyX = (27.2 * dpr).round().clamp(0, physW - 1);
+          final keyY = (37.2 * dpr).round().clamp(0, physH - 1);
+          expect(
+            lumaAt(restBytes, keyX, keyY),
+            greaterThan(lumaAt(rawBytes, keyX, keyY) + 18),
+            reason: 'Top-left Key specular rim must illuminate inside the capsule at DPR=$dpr',
+          );
+
+          // 3. Center of pressed pill at touch location (logical (20+48=68, 30+22=52)) must glow
+          //    brighter than at rest while remaining strictly inside bounds.
+          final touchX = (68.0 * dpr).round();
+          final touchY = (52.0 * dpr).round();
+          expect(
+            lumaAt(pressedBytes!, touchX, touchY),
+            greaterThan(lumaAt(restBytes, touchX, touchY) + 12),
+            reason: 'Pressed Flex glow must illuminate around touch point at DPR=$dpr',
+          );
+          expect(_rgbaAt(pressedBytes, physW, outX1, outY1), _rgbaAt(rawBytes, physW, outX1, outY1));
+        },
+      );
+    }
+
     testWidgets(
       'coexisting glass widgets, SlideTransition drawer, Transform.translate/scale keep independent geometry matrices',
       (tester) async {

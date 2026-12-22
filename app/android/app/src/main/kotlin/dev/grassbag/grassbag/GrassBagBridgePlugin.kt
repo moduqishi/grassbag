@@ -642,9 +642,12 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         if (dataUri != null) {
             val scheme = dataUri.scheme?.lowercase(Locale.ROOT) ?: ""
             val host = dataUri.host?.lowercase(Locale.ROOT) ?: ""
-            if (scheme == "scripting" ||
-                (host.contains("scripting.fun") && (dataUri.path ?: "").contains("import_scripts"))
-            ) {
+            val isTrustedScriptingDeepLink = isTrustedScriptingImportDeepLink(
+                scheme = dataUri.scheme,
+                host = dataUri.host,
+                path = dataUri.path,
+            ) && (scheme == "scripting" || dataUri.userInfo.isNullOrEmpty())
+            if (isTrustedScriptingDeepLink) {
                 val rawUri = dataUri.toString().trim()
                 intent.data = null
                 if (rawUri.isNotEmpty()) {
@@ -654,8 +657,20 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             }
             if (act == Intent.ACTION_VIEW && (scheme == "content" || scheme == "file")) {
                 intent.data = null
+                val validation = validateUriForRead(dataUri, allowOwnDocumentsProvider = false)
+                if (!validation.allowed) {
+                    runCatching {
+                        Log.w(
+                            "GrassBagBridgePlugin",
+                            "Blocked untrusted ACTION_VIEW URI (scheme=$scheme, reason=${validation.reason})"
+                        )
+                    }
+                    return
+                }
                 runBg {
-                    val picked = runCatching { readPickedUri(dataUri) }.getOrNull()
+                    val picked = runCatching {
+                        readPickedUri(dataUri, allowOwnDocumentsProvider = false)
+                    }.getOrNull()
                     val name = picked?.get("name")?.toString()?.lowercase(Locale.ROOT) ?: ""
                     if (picked != null && picked["error"] == null &&
                         (name.endsWith(".scripting") ||
@@ -2724,7 +2739,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             return true
         }
         runBg(res) {
-            val meta = readPickedUri(uri)
+            val meta = readPickedUri(uri, allowOwnDocumentsProvider = true)
             replySafe(res) { it.success(meta) }
         }
         return true
@@ -2902,7 +2917,115 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         }
     }
 
-    private fun readPickedUri(uri: Uri): Map<String, Any>? = runCatching {
+    private fun collectOwnProviderAuthorities(): Set<String> {
+        val pkg = activity.packageName
+        val out = LinkedHashSet<String>()
+        out.add(pkg)
+        out.add("$pkg.fileprovider")
+        out.add("$pkg.documents")
+        out.add("$pkg.shizuku")
+        out.add("$pkg.vdisp.bridge")
+        runCatching {
+            val pm = activity.packageManager
+            val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(
+                    pkg,
+                    PackageManager.PackageInfoFlags.of(PackageManager.GET_PROVIDERS.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(pkg, PackageManager.GET_PROVIDERS)
+            }
+            pkgInfo.providers?.forEach { provider ->
+                provider.authority?.split(';')?.forEach { auth ->
+                    val clean = auth.trim()
+                    if (clean.isNotEmpty()) out.add(clean)
+                }
+            }
+        }
+        return out
+    }
+
+    private fun collectAppPrivateDirs(): List<File> {
+        val ctx = activity.applicationContext
+        val dirs = LinkedHashSet<File>()
+        runCatching { ctx.dataDir }.getOrNull()?.let { dirs.add(it) }
+        runCatching { ctx.filesDir }.getOrNull()?.let { f ->
+            dirs.add(f)
+            f.parentFile?.let { dirs.add(it) }
+        }
+        runCatching { ctx.cacheDir }.getOrNull()?.let { dirs.add(it) }
+        runCatching { ctx.noBackupFilesDir }.getOrNull()?.let { dirs.add(it) }
+        runCatching { ctx.codeCacheDir }.getOrNull()?.let { dirs.add(it) }
+        runCatching { ctx.getExternalFilesDir(null) }.getOrNull()?.let { dirs.add(it) }
+        runCatching { ctx.externalCacheDir }.getOrNull()?.let { dirs.add(it) }
+        runCatching { ctx.obbDir }.getOrNull()?.let { dirs.add(it) }
+        runCatching { ctx.getExternalFilesDirs(null) }.getOrNull()?.forEach { it?.let(dirs::add) }
+        runCatching { ctx.externalCacheDirs }.getOrNull()?.forEach { it?.let(dirs::add) }
+        runCatching { ctx.obbDirs }.getOrNull()?.forEach { it?.let(dirs::add) }
+        return dirs.toList()
+    }
+
+    private fun collectAllowedPublicFileRoots(): List<File> {
+        val roots = LinkedHashSet<File>()
+        runCatching { Environment.getExternalStorageDirectory() }.getOrNull()?.let { roots.add(it) }
+        roots.add(File("/storage"))
+        roots.add(File("/sdcard"))
+        return roots.toList()
+    }
+
+    private fun validateUriForRead(
+        uri: Uri,
+        allowOwnDocumentsProvider: Boolean = false,
+    ): IncomingUriValidationResult {
+        val ownAuthorities = collectOwnProviderAuthorities()
+        val privateDirs = collectAppPrivateDirs()
+        val publicRoots = collectAllowedPublicFileRoots()
+        val rawStr = uri.toString()
+        val componentCheck = validateIncomingUriComponents(
+            scheme = uri.scheme,
+            authority = uri.authority,
+            encodedAuthority = uri.encodedAuthority,
+            path = uri.path,
+            encodedPath = uri.encodedPath,
+            hasQuery = !uri.encodedQuery.isNullOrEmpty() || rawStr.substringBefore('#').contains('?'),
+            hasFragment = !uri.encodedFragment.isNullOrEmpty() || rawStr.contains('#'),
+            packageName = activity.packageName,
+            ownAuthorities = ownAuthorities,
+            appPrivateDirs = privateDirs,
+            allowedPublicFileRoots = publicRoots,
+            allowOwnDocumentsProvider = allowOwnDocumentsProvider,
+        )
+        if (!componentCheck.allowed) return componentCheck
+
+        return validateIncomingContentUri(
+            rawUri = rawStr,
+            packageName = activity.packageName,
+            ownAuthorities = ownAuthorities,
+            appPrivateDirs = privateDirs,
+            allowedPublicFileRoots = publicRoots,
+            allowOwnDocumentsProvider = allowOwnDocumentsProvider,
+        )
+    }
+
+    private fun readPickedUri(
+        uri: Uri,
+        allowOwnDocumentsProvider: Boolean = false,
+    ): Map<String, Any>? = runCatching {
+        val validation = validateUriForRead(uri, allowOwnDocumentsProvider = allowOwnDocumentsProvider)
+        if (!validation.allowed) {
+            runCatching {
+                Log.w(
+                    "GrassBagBridgePlugin",
+                    "Blocked unsafe URI in readPickedUri (scheme=${uri.scheme}, reason=${validation.reason})"
+                )
+            }
+            return@runCatching mapOf(
+                "name" to "附件",
+                "mimeType" to "application/octet-stream",
+                "error" to "已拦截不安全的文件来源（${validation.reason ?: "blocked_uri"}）"
+            )
+        }
         val cr = activity.contentResolver
         var displayName = "attachment"
         cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
@@ -3859,7 +3982,20 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             val files = ArrayList<Map<String, Any?>>()
             var rejectedCount = 0
             for (uri in uris.take(8)) {
-                val picked = runCatching { readPickedUri(uri) }.getOrNull()
+                val validation = validateUriForRead(uri, allowOwnDocumentsProvider = false)
+                if (!validation.allowed) {
+                    runCatching {
+                        Log.w(
+                            "GrassBagBridgePlugin",
+                            "Blocked untrusted share URI (scheme=${uri.scheme}, reason=${validation.reason})"
+                        )
+                    }
+                    rejectedCount++
+                    continue
+                }
+                val picked = runCatching {
+                    readPickedUri(uri, allowOwnDocumentsProvider = false)
+                }.getOrNull()
                 if (picked != null && picked["error"] == null) {
                     files.add(picked)
                 } else {
@@ -3963,7 +4099,19 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                             try {
                                 val files = ArrayList<Map<String, Any?>>()
                                 for (uri in uris.take(8)) {
-                                    val picked = runCatching { readPickedUri(uri) }.getOrNull()
+                                    val validation = validateUriForRead(uri, allowOwnDocumentsProvider = false)
+                                    if (!validation.allowed) {
+                                        runCatching {
+                                            Log.w(
+                                                "GrassBagBridgePlugin",
+                                                "Blocked untrusted drop URI (scheme=${uri.scheme}, reason=${validation.reason})"
+                                            )
+                                        }
+                                        continue
+                                    }
+                                    val picked = runCatching {
+                                        readPickedUri(uri, allowOwnDocumentsProvider = false)
+                                    }.getOrNull()
                                     if (picked != null && picked["error"] == null) {
                                         files.add(picked)
                                     }
@@ -4018,6 +4166,16 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             var targetUri: Uri? = null
             for (i in 0 until clip.itemCount) {
                 val u = clip.getItemAt(i)?.uri ?: continue
+                val validation = validateUriForRead(u, allowOwnDocumentsProvider = false)
+                if (!validation.allowed) {
+                    runCatching {
+                        Log.w(
+                            "GrassBagBridgePlugin",
+                            "Blocked untrusted clipboard URI (scheme=${u.scheme}, reason=${validation.reason})"
+                        )
+                    }
+                    continue
+                }
                 val mime = runCatching { activity.contentResolver.getType(u) }.getOrNull()?.lowercase().orEmpty()
                 if (mime.isEmpty() || !mime.startsWith("text/plain")) {
                     targetUri = u
@@ -4030,7 +4188,9 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             }
             val uriToRead = targetUri
             runBg(result) {
-                val picked = runCatching { readPickedUri(uriToRead) }.getOrNull()
+                val picked = runCatching {
+                    readPickedUri(uriToRead, allowOwnDocumentsProvider = false)
+                }.getOrNull()
                 if (picked != null && picked["error"] == null && picked["bytes"] != null) {
                     replySafe(result) { it.success(picked) }
                 } else {
@@ -5501,6 +5661,570 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             if (clean == "." || clean == ".." || clean.startsWith("..") || clean.contains("..")) return null
             if (!SAFE_CACHE_NAME_REGEX.matches(clean)) return null
             return clean
+        }
+
+        internal data class IncomingUriValidationResult(
+            val allowed: Boolean,
+            val reason: String? = null,
+            val scheme: String? = null,
+            val normalizedAuthority: String? = null,
+            val resolvedFilePath: String? = null,
+        )
+
+        private val URI_SCHEME_REGEX = Regex("""^[a-z][a-z0-9+.-]*$""")
+        private val SENSITIVE_SYSTEM_FILE_ROOTS = listOf(
+            "/data",
+            "/proc",
+            "/sys",
+            "/dev",
+            "/etc",
+            "/acct",
+            "/system",
+            "/system_ext",
+            "/vendor",
+            "/product",
+            "/apex",
+            "/oem",
+            "/odm",
+            "/config",
+            "/d",
+            "/debug_ramdisk",
+            "/root",
+            "/sbin",
+            "/bin",
+        )
+
+        private fun percentDecodeStrict(input: String): String? {
+            if (!input.contains('%')) return input
+            val out = ByteArrayOutputStream(input.length)
+            var i = 0
+            while (i < input.length) {
+                val ch = input[i]
+                if (ch == '%') {
+                    if (i + 2 >= input.length) return null
+                    val hi = Character.digit(input[i + 1], 16)
+                    val lo = Character.digit(input[i + 2], 16)
+                    if (hi < 0 || lo < 0) return null
+                    out.write((hi shl 4) or lo)
+                    i += 3
+                } else {
+                    val bytes = ch.toString().toByteArray(Charsets.UTF_8)
+                    out.write(bytes)
+                    i++
+                }
+            }
+            return out.toString(Charsets.UTF_8.name())
+        }
+
+        private fun normalizePosixPath(rawPath: String): String? {
+            if (rawPath.isEmpty() || !rawPath.startsWith("/")) return null
+            if (containsControlChar(rawPath) || rawPath.indexOf('\\') >= 0) return null
+            val stack = ArrayList<String>()
+            for (seg in rawPath.split('/')) {
+                when (seg) {
+                    "", "." -> continue
+                    ".." -> if (stack.isNotEmpty()) stack.removeAt(stack.lastIndex)
+                    else -> stack.add(seg)
+                }
+            }
+            return if (stack.isEmpty()) "/" else "/${stack.joinToString("/")}"
+        }
+
+        private fun isSameOrChildPath(path: String, rootDir: String): Boolean {
+            val cleanRoot = rootDir.trimEnd('/')
+            if (cleanRoot.isEmpty()) return false
+            return path == cleanRoot || path.startsWith("$cleanRoot/")
+        }
+
+        private fun isStrictChildPath(path: String, rootDir: String): Boolean {
+            val cleanRoot = rootDir.trimEnd('/')
+            if (cleanRoot.isEmpty()) return false
+            return path.startsWith("$cleanRoot/") && path.length > cleanRoot.length + 1
+        }
+
+        internal fun resolveBestEffortRealPath(file: File, maxSymlinkHops: Int = 32): String? {
+            val directReal = runCatching { file.toPath().toRealPath().normalize().toString() }.getOrNull()
+            if (directReal != null) return directReal
+
+            val initialNormalized = normalizePosixPath(file.absolutePath) ?: return null
+            var queue = ArrayDeque<String>()
+            for (seg in initialNormalized.split('/')) {
+                if (seg.isNotEmpty()) queue.addLast(seg)
+            }
+            val resolved = ArrayList<String>()
+            var hops = 0
+            while (queue.isNotEmpty()) {
+                val seg = queue.removeFirst()
+                when (seg) {
+                    "." -> continue
+                    ".." -> {
+                        if (resolved.isNotEmpty()) resolved.removeAt(resolved.lastIndex)
+                        continue
+                    }
+                }
+                val candidatePathStr = if (resolved.isEmpty()) "/$seg" else "/${resolved.joinToString("/")}/$seg"
+                val candidatePath = runCatching { File(candidatePathStr).toPath() }.getOrNull() ?: return null
+                val isLink = runCatching { Files.isSymbolicLink(candidatePath) }.getOrDefault(false)
+                if (isLink) {
+                    hops++
+                    if (hops > maxSymlinkHops) return null
+                    val target = runCatching { Files.readSymbolicLink(candidatePath) }.getOrNull() ?: return null
+                    val targetStr = target.toString()
+                    val newQueue = ArrayDeque<String>()
+                    if (target.isAbsolute || targetStr.startsWith("/")) {
+                        resolved.clear()
+                    }
+                    for (tSeg in targetStr.split('/')) {
+                        if (tSeg.isNotEmpty()) newQueue.addLast(tSeg)
+                    }
+                    while (queue.isNotEmpty()) {
+                        newQueue.addLast(queue.removeFirst())
+                    }
+                    queue = newQueue
+                } else {
+                    resolved.add(seg)
+                }
+            }
+            return if (resolved.isEmpty()) "/" else "/${resolved.joinToString("/")}"
+        }
+
+        internal fun isSensitiveSystemFilePath(rawPath: String?): Boolean {
+            if (rawPath.isNullOrBlank()) return true
+            val norm = normalizePosixPath(rawPath) ?: return true
+            val lower = norm.lowercase(Locale.ROOT)
+            return SENSITIVE_SYSTEM_FILE_ROOTS.any { root -> isSameOrChildPath(lower, root) }
+        }
+
+        private fun matchesAppPrivatePathLiteral(
+            normalizedPath: String,
+            pkgLower: String,
+            privateRootPaths: List<String>,
+        ): Boolean {
+            val pathLower = normalizedPath.lowercase(Locale.ROOT)
+            for (root in privateRootPaths) {
+                if (isSameOrChildPath(normalizedPath, root) ||
+                    isSameOrChildPath(pathLower, root.lowercase(Locale.ROOT))
+                ) {
+                    return true
+                }
+            }
+            if (pkgLower.isNotEmpty()) {
+                val escapedPkg = Regex.escape(pkgLower)
+                if (isSameOrChildPath(pathLower, "/data/data/$pkgLower")) return true
+                if (Regex("""^/data/user(?:_de)?/[0-9]+/$escapedPkg(?:/.*)?$""").matches(pathLower)) return true
+                if (Regex("""^/mnt/expand/[^/]+/user(?:_de)?/[0-9]+/$escapedPkg(?:/.*)?$""").matches(pathLower)) return true
+                if (Regex("""^/(?:sdcard|storage/emulated/[0-9]+|storage/[^/]+)/android/(?:data|obb)/$escapedPkg(?:/.*)?$""").matches(pathLower)) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        /**
+         * Pure check for whether a filesystem path (or its symlink-resolved real path)
+         * points into this application's private storage directories.
+         */
+        internal fun isAppPrivateFilePath(
+            rawPath: String?,
+            packageName: String,
+            appPrivateDirs: List<File> = emptyList(),
+        ): Boolean {
+            if (rawPath.isNullOrBlank()) return true
+            if (containsControlChar(rawPath) || rawPath.indexOf('\\') >= 0) return true
+            val pkgLower = packageName.trim().lowercase(Locale.ROOT)
+            val normRaw = normalizePosixPath(rawPath) ?: return true
+
+            val privateRoots = LinkedHashSet<String>()
+            for (dir in appPrivateDirs) {
+                normalizePosixPath(dir.absolutePath)?.let { privateRoots.add(it) }
+                resolveBestEffortRealPath(dir)?.let { privateRoots.add(it) }
+            }
+            val privateRootList = privateRoots.toList()
+            if (matchesAppPrivatePathLiteral(normRaw, pkgLower, privateRootList)) return true
+
+            val resolved = resolveBestEffortRealPath(File(normRaw)) ?: return true
+            return matchesAppPrivatePathLiteral(resolved, pkgLower, privateRootList)
+        }
+
+        private fun parseAndValidateContentAuthority(
+            rawAuthority: String?,
+            encodedAuthority: String?,
+            packageName: String,
+            ownAuthorities: Set<String>,
+            allowOwnDocumentsProvider: Boolean,
+        ): IncomingUriValidationResult {
+            val pkg = packageName.trim().lowercase(Locale.ROOT)
+            if (pkg.isEmpty()) {
+                return IncomingUriValidationResult(allowed = false, reason = "missing_package_name", scheme = "content")
+            }
+
+            val candidates = LinkedHashSet<String>()
+            if (!encodedAuthority.isNullOrEmpty()) {
+                if (containsControlChar(encodedAuthority)) {
+                    return IncomingUriValidationResult(allowed = false, reason = "malformed_authority", scheme = "content")
+                }
+                val decoded = percentDecodeStrict(encodedAuthority)
+                    ?: return IncomingUriValidationResult(allowed = false, reason = "malformed_authority", scheme = "content")
+                candidates.add(decoded)
+            }
+            if (!rawAuthority.isNullOrEmpty()) {
+                candidates.add(rawAuthority)
+            }
+            if (candidates.isEmpty()) {
+                return IncomingUriValidationResult(allowed = false, reason = "empty_authority", scheme = "content")
+            }
+
+            val normalizedOwnAuthorities = ownAuthorities
+                .flatMap { it.split(';') }
+                .map { it.trim().trimEnd('.').lowercase(Locale.ROOT) }
+                .filter { it.isNotEmpty() }
+                .toSet()
+
+            var lastNormalizedAuth: String? = null
+            for (candidate in candidates) {
+                if (candidate.isBlank() ||
+                    containsControlChar(candidate) ||
+                    candidate.any { it.isWhitespace() || it == '/' || it == '\\' || it == '?' || it == '#' }
+                ) {
+                    return IncomingUriValidationResult(allowed = false, reason = "malformed_authority", scheme = "content")
+                }
+                val firstAt = candidate.indexOf('@')
+                val lastAt = candidate.lastIndexOf('@')
+                if (firstAt != lastAt) {
+                    return IncomingUriValidationResult(allowed = false, reason = "malformed_authority_userinfo", scheme = "content")
+                }
+                val hadUserIdPrefix = firstAt >= 0
+                val hostPart = if (hadUserIdPrefix) {
+                    val userIdPart = candidate.substring(0, firstAt)
+                    if (userIdPart.isEmpty() || !userIdPart.all { it in '0'..'9' }) {
+                        return IncomingUriValidationResult(allowed = false, reason = "malformed_authority_userinfo", scheme = "content")
+                    }
+                    candidate.substring(firstAt + 1)
+                } else {
+                    candidate
+                }
+                if (hostPart.isEmpty() || hostPart.contains(':')) {
+                    return IncomingUriValidationResult(allowed = false, reason = "malformed_authority", scheme = "content")
+                }
+                val normalizedAuth = hostPart.trimEnd('.').lowercase(Locale.ROOT)
+                if (normalizedAuth.isEmpty()) {
+                    return IncomingUriValidationResult(allowed = false, reason = "empty_authority", scheme = "content")
+                }
+                val isOwn = normalizedAuth == pkg ||
+                    normalizedAuth.startsWith("$pkg.") ||
+                    normalizedAuth in normalizedOwnAuthorities
+                if (isOwn) {
+                    if (allowOwnDocumentsProvider && !hadUserIdPrefix && normalizedAuth == "$pkg.documents") {
+                        lastNormalizedAuth = normalizedAuth
+                        continue
+                    }
+                    return IncomingUriValidationResult(
+                        allowed = false,
+                        reason = "blocked_own_app_provider",
+                        scheme = "content",
+                        normalizedAuthority = normalizedAuth,
+                    )
+                }
+                lastNormalizedAuth = normalizedAuth
+            }
+
+            return IncomingUriValidationResult(
+                allowed = true,
+                scheme = "content",
+                normalizedAuthority = lastNormalizedAuth,
+            )
+        }
+
+        private fun validateIncomingFilePath(
+            rawPath: String?,
+            encodedPath: String?,
+            authority: String?,
+            encodedAuthority: String?,
+            hasQuery: Boolean,
+            hasFragment: Boolean,
+            packageName: String,
+            appPrivateDirs: List<File>,
+            allowedPublicFileRoots: List<File>,
+        ): IncomingUriValidationResult {
+            val pkg = packageName.trim().lowercase(Locale.ROOT)
+            if (pkg.isEmpty()) {
+                return IncomingUriValidationResult(allowed = false, reason = "missing_package_name", scheme = "file")
+            }
+            if (!authority.isNullOrEmpty() || !encodedAuthority.isNullOrEmpty()) {
+                return IncomingUriValidationResult(allowed = false, reason = "non_empty_file_authority", scheme = "file")
+            }
+            if (hasQuery || hasFragment) {
+                return IncomingUriValidationResult(allowed = false, reason = "file_query_or_fragment_blocked", scheme = "file")
+            }
+
+            val pathCandidates = LinkedHashSet<String>()
+            if (!encodedPath.isNullOrEmpty()) {
+                if (containsControlChar(encodedPath) || encodedPath.indexOf('\\') >= 0) {
+                    return IncomingUriValidationResult(allowed = false, reason = "malformed_file_path", scheme = "file")
+                }
+                if (encodedPath.split('/').any { it == ".." }) {
+                    return IncomingUriValidationResult(allowed = false, reason = "path_traversal", scheme = "file")
+                }
+                val decoded = percentDecodeStrict(encodedPath)
+                    ?: return IncomingUriValidationResult(allowed = false, reason = "malformed_file_path", scheme = "file")
+                pathCandidates.add(decoded)
+            }
+            if (!rawPath.isNullOrEmpty()) {
+                pathCandidates.add(rawPath)
+            }
+            if (pathCandidates.isEmpty()) {
+                return IncomingUriValidationResult(allowed = false, reason = "empty_file_path", scheme = "file")
+            }
+
+            val normalizedPublicRoots = LinkedHashSet<String>()
+            for (root in allowedPublicFileRoots) {
+                normalizePosixPath(root.absolutePath)?.let { normalizedPublicRoots.add(it) }
+                resolveBestEffortRealPath(root)?.let { normalizedPublicRoots.add(it) }
+            }
+
+            var finalResolvedPath: String? = null
+            for (candidatePath in pathCandidates) {
+                if (!candidatePath.startsWith("/") ||
+                    containsControlChar(candidatePath) ||
+                    candidatePath.indexOf('\\') >= 0
+                ) {
+                    return IncomingUriValidationResult(allowed = false, reason = "malformed_file_path", scheme = "file")
+                }
+                if (candidatePath.split('/').any { it == ".." }) {
+                    return IncomingUriValidationResult(allowed = false, reason = "path_traversal", scheme = "file")
+                }
+                val normPath = normalizePosixPath(candidatePath)
+                    ?: return IncomingUriValidationResult(allowed = false, reason = "malformed_file_path", scheme = "file")
+                if (normPath == "/") {
+                    return IncomingUriValidationResult(allowed = false, reason = "directory_path_blocked", scheme = "file")
+                }
+
+                val candidateFile = File(normPath)
+                if (isSymbolicLinkNoFollow(candidateFile)) {
+                    return IncomingUriValidationResult(allowed = false, reason = "symlink_file_blocked", scheme = "file")
+                }
+
+                val resolved = resolveBestEffortRealPath(candidateFile)
+                    ?: return IncomingUriValidationResult(allowed = false, reason = "path_resolution_failed", scheme = "file")
+                if (isSymbolicLinkNoFollow(File(resolved))) {
+                    return IncomingUriValidationResult(allowed = false, reason = "symlink_file_blocked", scheme = "file")
+                }
+
+                if (isAppPrivateFilePath(normPath, pkg, appPrivateDirs) ||
+                    isAppPrivateFilePath(resolved, pkg, appPrivateDirs)
+                ) {
+                    return IncomingUriValidationResult(
+                        allowed = false,
+                        reason = "blocked_app_private_path",
+                        scheme = "file",
+                        resolvedFilePath = resolved,
+                    )
+                }
+
+                if (isSensitiveSystemFilePath(normPath) || isSensitiveSystemFilePath(resolved)) {
+                    return IncomingUriValidationResult(
+                        allowed = false,
+                        reason = "blocked_sensitive_system_path",
+                        scheme = "file",
+                        resolvedFilePath = resolved,
+                    )
+                }
+
+                if (isDirectoryNoFollow(candidateFile) || isDirectoryNoFollow(File(resolved))) {
+                    return IncomingUriValidationResult(
+                        allowed = false,
+                        reason = "directory_path_blocked",
+                        scheme = "file",
+                        resolvedFilePath = resolved,
+                    )
+                }
+
+                if (normalizedPublicRoots.isNotEmpty()) {
+                    val insidePublic = normalizedPublicRoots.any { root ->
+                        isStrictChildPath(resolved, root)
+                    }
+                    if (!insidePublic) {
+                        return IncomingUriValidationResult(
+                            allowed = false,
+                            reason = "outside_public_storage",
+                            scheme = "file",
+                            resolvedFilePath = resolved,
+                        )
+                    }
+                }
+                finalResolvedPath = resolved
+            }
+
+            return IncomingUriValidationResult(
+                allowed = true,
+                scheme = "file",
+                resolvedFilePath = finalResolvedPath,
+            )
+        }
+
+        internal fun validateIncomingUriComponents(
+            scheme: String?,
+            authority: String?,
+            encodedAuthority: String? = authority,
+            path: String?,
+            encodedPath: String? = path,
+            hasQuery: Boolean = false,
+            hasFragment: Boolean = false,
+            packageName: String,
+            ownAuthorities: Set<String> = emptySet(),
+            appPrivateDirs: List<File> = emptyList(),
+            allowedPublicFileRoots: List<File> = emptyList(),
+            allowOwnDocumentsProvider: Boolean = false,
+        ): IncomingUriValidationResult {
+            val cleanScheme = scheme?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            if (cleanScheme.isEmpty() || !URI_SCHEME_REGEX.matches(cleanScheme)) {
+                return IncomingUriValidationResult(allowed = false, reason = "invalid_scheme")
+            }
+            return when (cleanScheme) {
+                "content" -> parseAndValidateContentAuthority(
+                    rawAuthority = authority,
+                    encodedAuthority = encodedAuthority,
+                    packageName = packageName,
+                    ownAuthorities = ownAuthorities,
+                    allowOwnDocumentsProvider = allowOwnDocumentsProvider,
+                )
+                "file" -> validateIncomingFilePath(
+                    rawPath = path,
+                    encodedPath = encodedPath,
+                    authority = authority,
+                    encodedAuthority = encodedAuthority,
+                    hasQuery = hasQuery,
+                    hasFragment = hasFragment,
+                    packageName = packageName,
+                    appPrivateDirs = appPrivateDirs,
+                    allowedPublicFileRoots = allowedPublicFileRoots,
+                )
+                else -> IncomingUriValidationResult(
+                    allowed = false,
+                    reason = "unsupported_scheme:$cleanScheme",
+                    scheme = cleanScheme,
+                )
+            }
+        }
+
+        /**
+         * Pure URI security validator for external Intent/Share/Drop/Clipboard and readPickedUri defense-in-depth.
+         * Blocks confused-deputy reads against this app's own ContentProviders (including `userId@` prefixes
+         * and case variants), private filesystem paths, symlink escapes, path traversal, and sensitive OS paths.
+         */
+        internal fun validateIncomingContentUri(
+            rawUri: String?,
+            packageName: String,
+            ownAuthorities: Set<String> = emptySet(),
+            appPrivateDirs: List<File> = emptyList(),
+            allowedPublicFileRoots: List<File> = emptyList(),
+            allowOwnDocumentsProvider: Boolean = false,
+        ): IncomingUriValidationResult {
+            if (rawUri == null) {
+                return IncomingUriValidationResult(allowed = false, reason = "empty_uri")
+            }
+            if (containsControlChar(rawUri)) {
+                return IncomingUriValidationResult(allowed = false, reason = "control_char_in_uri")
+            }
+            val trimmed = rawUri.trim()
+            if (trimmed.isEmpty()) {
+                return IncomingUriValidationResult(allowed = false, reason = "empty_uri")
+            }
+            val colonIdx = trimmed.indexOf(':')
+            if (colonIdx <= 0) {
+                return IncomingUriValidationResult(allowed = false, reason = "missing_scheme")
+            }
+            val scheme = trimmed.substring(0, colonIdx).lowercase(Locale.ROOT)
+            if (!URI_SCHEME_REGEX.matches(scheme)) {
+                return IncomingUriValidationResult(allowed = false, reason = "invalid_scheme")
+            }
+            if (scheme != "content" && scheme != "file") {
+                return IncomingUriValidationResult(
+                    allowed = false,
+                    reason = "unsupported_scheme:$scheme",
+                    scheme = scheme,
+                )
+            }
+
+            val ssp = trimmed.substring(colonIdx + 1)
+            val hasFragment = ssp.contains('#')
+            val beforeFrag = ssp.substringBefore('#')
+            val hasQuery = beforeFrag.contains('?')
+            val beforeQuery = beforeFrag.substringBefore('?')
+
+            val rawAuthority: String?
+            val rawPath: String
+            if (beforeQuery.startsWith("//")) {
+                val afterSlashes = beforeQuery.substring(2)
+                val slashIdx = afterSlashes.indexOf('/')
+                if (slashIdx >= 0) {
+                    rawAuthority = afterSlashes.substring(0, slashIdx)
+                    rawPath = afterSlashes.substring(slashIdx)
+                } else {
+                    rawAuthority = afterSlashes
+                    rawPath = ""
+                }
+            } else {
+                if (scheme == "content") {
+                    return IncomingUriValidationResult(
+                        allowed = false,
+                        reason = "missing_authority",
+                        scheme = scheme,
+                    )
+                }
+                rawAuthority = null
+                rawPath = beforeQuery
+            }
+
+            return validateIncomingUriComponents(
+                scheme = scheme,
+                authority = rawAuthority,
+                encodedAuthority = rawAuthority,
+                path = null,
+                encodedPath = rawPath,
+                hasQuery = hasQuery,
+                hasFragment = hasFragment,
+                packageName = packageName,
+                ownAuthorities = ownAuthorities,
+                appPrivateDirs = appPrivateDirs,
+                allowedPublicFileRoots = allowedPublicFileRoots,
+                allowOwnDocumentsProvider = allowOwnDocumentsProvider,
+            )
+        }
+
+        /**
+         * Strict deep-link validator for scripting.fun import links.
+         * Allows `scripting://...` or `http(s)://(scripting.fun|*.scripting.fun)/...import_scripts...`,
+         * rejecting spoofed domains such as `scripting.fun.evil.com`, `evilscripting.fun`,
+         * `evil-scripting.fun`, or non-http(s) schemes like `ftp://` and `javascript:`.
+         */
+        internal fun isTrustedScriptingImportDeepLink(
+            scheme: String?,
+            host: String?,
+            path: String?,
+        ): Boolean {
+            if (scheme == null || containsControlChar(scheme)) return false
+            val normalizedScheme = scheme.trim().lowercase(Locale.ROOT)
+            if (normalizedScheme == "scripting") return true
+            if (normalizedScheme != "https" && normalizedScheme != "http") return false
+
+            if (host == null || containsControlChar(host)) return false
+            val trimmedHost = host.trim()
+            if (trimmedHost.isEmpty() ||
+                trimmedHost.any { it.isWhitespace() || it == '/' || it == '\\' || it == '@' || it == ':' }
+            ) {
+                return false
+            }
+            val normalizedHost = trimmedHost.trimEnd('.').lowercase(Locale.ROOT)
+            if (normalizedHost.isEmpty() || normalizedHost.startsWith(".") || normalizedHost.contains("..")) {
+                return false
+            }
+            val hostTrusted = normalizedHost == "scripting.fun" ||
+                (normalizedHost.endsWith(".scripting.fun") && normalizedHost.length > ".scripting.fun".length)
+            if (!hostTrusted) return false
+
+            if (path == null || containsControlChar(path)) return false
+            return path.lowercase(Locale.ROOT).contains("import_scripts")
         }
 
         internal fun sanitizeSafeFileName(raw: String?, fallback: String): String {

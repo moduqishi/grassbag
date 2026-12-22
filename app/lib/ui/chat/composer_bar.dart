@@ -8314,7 +8314,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                         // Keep live glass behind the editor's own ink.
                                         androidForegroundLegibility: widget.immersiveBackdrop,
                                         useCardQuality: false,
-                                        interactiveGlow: false,
+                                        interactiveGlow: true,
                                         tintColor: liveTint,
                                         padding: EdgeInsets.fromLTRB(10, 8, 10, 8 - inset),
                                         child: Column(
@@ -9631,8 +9631,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                     minHitWidth: hitSize,
                                     minHitHeight: hitSize,
                                     onTap: _togglePlus,
-                                    pressedScale: 0.88,
-                                    enablePointerGlow: false,
+                                    flexLift: true,
+                                    isCircle: true,
+                                    enablePointerGlow: true,
                                     haptic: true,
                                     child: buildPlusVisual(),
                                   ),
@@ -9878,8 +9879,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                     if (_plusOpen) _setPlusOpen(false);
                                                     pillTap();
                                                   },
-                                                  pressedScale: 0.94,
-                                                  enablePointerGlow: false,
+                                                  flexLift: true,
+                                                  borderRadius: 999,
+                                                  enablePointerGlow: true,
                                                   haptic: true,
                                                   child: buildModelPillVisual(),
                                                 ),
@@ -9924,8 +9926,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                                   _openEffortQuickPicker(effortAnchorCtx);
                                                                 }
                                                               },
-                                                              pressedScale: 0.92,
-                                                              enablePointerGlow: false,
+                                                              flexLift: true,
+                                                              borderRadius: 999,
+                                                              enablePointerGlow: true,
                                                               haptic: true,
                                                               child: buildEffortPillVisual(),
                                                             ),
@@ -10129,7 +10132,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                           minHitWidth: hitSize,
                                           minHitHeight: hitSize,
                                           enabled: orbEnabled,
-                                          enablePointerGlow: false,
+                                          flexLift: orbEnabled,
+                                          isCircle: true,
+                                          enablePointerGlow: orbEnabled,
                                           pressedScale: orbEnabled ? 0.88 : 1.0,
                                           onTap: handleOrbTap,
                                           child: buildActionOrbVisual(),

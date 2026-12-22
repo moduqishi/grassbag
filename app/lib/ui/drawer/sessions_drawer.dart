@@ -1462,9 +1462,9 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                         minHitWidth: iconBtnHitW,
                         minHitHeight: iconBtnHitH,
                         onTap: () => unawaited(_toggleTemporaryChatFromDrawer()),
-                        pressedScale: 0.92,
+                        flexLift: true,
                         isCircle: true,
-                        enablePointerGlow: false,
+                        enablePointerGlow: true,
                         haptic: true,
                         child: Container(
                           width: iconBtnVisual,
@@ -1502,8 +1502,9 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                       message: '新对话',
                       child: GrassBagSpringTap(
                         key: const ValueKey('drawer-new-chat-btn'),
-                        pressedScale: 0.95,
+                        flexLift: true,
                         borderRadius: 999,
+                        enablePointerGlow: true,
                         haptic: true,
                         minHitHeight: iconBtnHitH,
                         minHitWidth: iconBtnHitW,
@@ -4380,12 +4381,12 @@ class _FooterIconButton extends StatelessWidget {
     final dockedR = GrassBagPageTransitionsBuilder.kPadSidebarInnerRadius;
     final Widget orb = GrassBagSpringTap(
       onTap: onTap,
-      pressedScale: 0.92,
+      flexLift: true,
       isCircle: !hasLabel,
       minHitWidth: 48,
       minHitHeight: 48,
       borderRadius: useConcentricDocked ? dockedR : (hasLabel ? 999 : null),
-      enablePointerGlow: false,
+      enablePointerGlow: true,
       haptic: true,
       child: ConstrainedBox(
         constraints: BoxConstraints(minWidth: hasLabel ? 48 : 36),

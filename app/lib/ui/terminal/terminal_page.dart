@@ -5708,10 +5708,11 @@ class _TerminalSnippetEditorSheetBodyState
                 ),
               ),
             ),
-            CupertinoSwitch(
+            GrassBagLiquidSwitch(
               key: const ValueKey('term-snippet-autosubmit-switch'),
               value: _autoSubmit,
-              activeTrackColor: t.primary,
+              tier: widget.tier,
+              activeColor: t.primary,
               onChanged: (v) => setState(() => _autoSubmit = v),
             ),
           ],

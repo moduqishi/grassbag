@@ -14,12 +14,12 @@
  * - Exports any preset (local, plugin, or built-in) as a portable `.zip` compatible with both GrassBag and Desktop DSH
  */
 
-import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
+import { constants as fsConstants, existsSync } from 'node:fs';
+import { lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, extname, join, posix, resolve, sep } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
@@ -47,9 +47,260 @@ function getDeflateRawSync() {
 
 const MAX_IMPORT_BYTES = 16 * 1024 * 1024;
 const MAX_ARCHIVE_FILE_BYTES = 4 * 1024 * 1024;
+const MAX_LOCAL_PRESET_FILE_BYTES = MAX_ARCHIVE_FILE_BYTES;
+const MAX_SEED_STATE_FILE_BYTES = 1 * 1024 * 1024;
+const MAX_SKILL_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_ARCHIVE_EXTRACT_FILES = 64;
 export const MAX_ARCHIVE_TOTAL_UNPACKED_BYTES = 16 * 1024 * 1024;
 const RESERVED_PRESET_BUNDLE_FILES = new Set(['package.json', 'cordis.patch.yml']);
+
+function isPathContained(rootReal, candidatePath) {
+  if (typeof rootReal !== 'string' || !rootReal || typeof candidatePath !== 'string' || !candidatePath) {
+    return false;
+  }
+  const rel = relative(rootReal, candidatePath);
+  if (rel === '') return true;
+  if (rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../')) return false;
+  return !isAbsolute(rel);
+}
+
+function isStrictlyInsideRoot(rootReal, candidatePath) {
+  if (!isPathContained(rootReal, candidatePath)) return false;
+  return relative(rootReal, candidatePath) !== '';
+}
+
+/**
+ * Safely read a regular file strictly contained inside `rootReal` without following symlinks.
+ * Validates every relative path component with `lstat`, verifies canonical `realpath` containment,
+ * opens with `O_RDONLY | O_NOFOLLOW` when supported, verifies inode/device consistency via `fstat`,
+ * and enforces a strict byte cap (`maxBytes`).
+ */
+export async function readFileContainedNoFollow(
+  rootReal,
+  targetPath,
+  { maxBytes = MAX_LOCAL_PRESET_FILE_BYTES, encoding = 'utf8' } = {},
+) {
+  if (typeof rootReal !== 'string' || !rootReal) {
+    throw new Error('readFileContainedNoFollow requires a non-empty root directory');
+  }
+  if (typeof targetPath !== 'string' || !targetPath) {
+    throw new Error('readFileContainedNoFollow requires a non-empty target path');
+  }
+  const resolvedRoot = resolve(rootReal);
+  const rootLstat = await lstat(resolvedRoot);
+  if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
+    throw new Error(`refusing to read under symlink or non-directory root: ${resolvedRoot}`);
+  }
+  const canonicalRoot = await realpath(resolvedRoot);
+
+  const resolvedTarget = isAbsolute(targetPath)
+    ? resolve(targetPath)
+    : resolve(resolvedRoot, targetPath);
+  let rel = relative(canonicalRoot, resolvedTarget);
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel)) {
+    const relFromResolved = relative(resolvedRoot, resolvedTarget);
+    if (
+      !relFromResolved ||
+      relFromResolved === '..' ||
+      relFromResolved.startsWith(`..${sep}`) ||
+      relFromResolved.startsWith('../') ||
+      isAbsolute(relFromResolved)
+    ) {
+      throw new Error(`refusing to read path outside root: ${targetPath}`);
+    }
+    rel = relFromResolved;
+  }
+
+  const segments = rel.split(sep).filter(Boolean);
+  if (segments.length === 0 || segments.some((s) => s === '.' || s === '..' || /[\x00]/.test(s))) {
+    throw new Error(`refusing to read unsafe path: ${targetPath}`);
+  }
+
+  let cursor = canonicalRoot;
+  let targetLstat = null;
+  for (let i = 0; i < segments.length; i += 1) {
+    cursor = join(cursor, segments[i]);
+    const segStat = await lstat(cursor);
+    if (segStat.isSymbolicLink()) {
+      throw new Error(`refusing to follow symlink while reading: ${targetPath}`);
+    }
+    const isLast = i === segments.length - 1;
+    if (!isLast && !segStat.isDirectory()) {
+      throw new Error(`refusing to traverse non-directory segment: ${targetPath}`);
+    }
+    if (isLast) {
+      if (!segStat.isFile()) {
+        throw new Error(`refusing to read non-regular file: ${targetPath}`);
+      }
+      targetLstat = segStat;
+    }
+  }
+
+  const targetReal = await realpath(cursor);
+  if (!isStrictlyInsideRoot(canonicalRoot, targetReal)) {
+    throw new Error(`refusing to read file resolving outside root: ${targetPath}`);
+  }
+
+  const limit = Number.isFinite(maxBytes) && maxBytes >= 0 ? maxBytes : Number.MAX_SAFE_INTEGER;
+  const readFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0);
+  let fh = null;
+  try {
+    fh = await open(cursor, readFlags);
+    const fdStat = await fh.stat();
+    if (!fdStat.isFile()) {
+      throw new Error(`refusing to read non-regular file: ${targetPath}`);
+    }
+    if (fdStat.dev !== targetLstat.dev || fdStat.ino !== targetLstat.ino) {
+      throw new Error(`file changed identity during open: ${targetPath}`);
+    }
+    if (fdStat.size > limit) {
+      throw new Error(`file exceeds max size (${limit} bytes): ${targetPath}`);
+    }
+    const chunks = [];
+    let total = 0;
+    const chunkSize = Math.min(65536, Math.max(4096, limit === Number.MAX_SAFE_INTEGER ? 65536 : limit + 1));
+    const buf = Buffer.allocUnsafe(chunkSize);
+    while (true) {
+      const { bytesRead } = await fh.read(buf, 0, buf.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > limit) {
+        throw new Error(`file exceeds max size (${limit} bytes): ${targetPath}`);
+      }
+      chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+    }
+    const data = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
+    return encoding ? data.toString(encoding) : data;
+  } catch (err) {
+    if (err?.code === 'ELOOP') {
+      throw new Error(`refusing to follow symlink while reading: ${targetPath}`);
+    }
+    throw err;
+  } finally {
+    if (fh) {
+      await fh.close().catch(ignoreCleanupError);
+    }
+  }
+}
+
+/**
+ * Atomically write `content` to `join(dirReal, filename)` without ever following symlinks.
+ * Rejects symlinked or non-directory `dirReal`, enforces optional `expectedRootReal` containment,
+ * refuses existing symlink (including dangling symlink) or non-regular target files, writes to an
+ * exclusive `0o600` random sibling temp file with `O_NOFOLLOW`, re-validates directory and target
+ * boundaries before `rename`, and cleans up the temp file on any failure.
+ */
+export async function writeFileAtomicNoFollow(
+  dirReal,
+  filename,
+  content,
+  { expectedRootReal = null, mode = 0o600, encoding = 'utf8' } = {},
+) {
+  if (typeof dirReal !== 'string' || !dirReal) {
+    throw new Error('writeFileAtomicNoFollow requires a non-empty target directory');
+  }
+  if (
+    typeof filename !== 'string' ||
+    !filename ||
+    filename === '.' ||
+    filename === '..' ||
+    /[\\/\x00]/.test(filename)
+  ) {
+    throw new Error(`refusing to write unsafe filename: ${filename}`);
+  }
+
+  const resolvedDir = resolve(dirReal);
+  const dirLstat = await lstat(resolvedDir);
+  if (dirLstat.isSymbolicLink() || !dirLstat.isDirectory()) {
+    throw new Error(`refusing to write into symlink or non-directory: ${resolvedDir}`);
+  }
+  const canonicalDir = await realpath(resolvedDir);
+
+  let canonicalExpectedRoot = null;
+  if (expectedRootReal) {
+    const resolvedExpectedRoot = resolve(expectedRootReal);
+    const rootLstat = await lstat(resolvedExpectedRoot);
+    if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
+      throw new Error(`refusing to write under symlink or non-directory root: ${resolvedExpectedRoot}`);
+    }
+    canonicalExpectedRoot = await realpath(resolvedExpectedRoot);
+    if (!isPathContained(canonicalExpectedRoot, canonicalDir)) {
+      throw new Error(`refusing to write outside expected root: ${resolvedDir}`);
+    }
+  }
+
+  const targetPath = join(canonicalDir, filename);
+  if (!isStrictlyInsideRoot(canonicalDir, targetPath)) {
+    throw new Error(`target path escapes directory: ${filename}`);
+  }
+
+  const assertTargetSafe = async () => {
+    try {
+      const st = await lstat(targetPath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new Error(`refusing to overwrite symlink or non-regular target: ${targetPath}`);
+      }
+      const targetReal = await realpath(targetPath);
+      if (!isStrictlyInsideRoot(canonicalDir, targetReal)) {
+        throw new Error(`target resolves outside directory: ${targetPath}`);
+      }
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+  };
+
+  await assertTargetSafe();
+
+  const tmpName = `.${filename}.gbridge-tmp-${process.pid}-${randomBytes(8).toString('hex')}`;
+  const tmpPath = join(canonicalDir, tmpName);
+  const writeFlags =
+    fsConstants.O_WRONLY |
+    fsConstants.O_CREAT |
+    fsConstants.O_EXCL |
+    (fsConstants.O_NOFOLLOW || 0);
+
+  let fh = null;
+  let tmpCreated = false;
+  try {
+    fh = await open(tmpPath, writeFlags, mode);
+    tmpCreated = true;
+    if (Buffer.isBuffer(content)) {
+      await fh.writeFile(content);
+    } else {
+      await fh.writeFile(String(content ?? ''), encoding);
+    }
+    await fh.close();
+    fh = null;
+
+    const preRenameDirLstat = await lstat(resolvedDir);
+    if (
+      preRenameDirLstat.isSymbolicLink() ||
+      !preRenameDirLstat.isDirectory() ||
+      preRenameDirLstat.dev !== dirLstat.dev ||
+      preRenameDirLstat.ino !== dirLstat.ino
+    ) {
+      throw new Error(`target directory changed during atomic write: ${resolvedDir}`);
+    }
+    const preRenameCanonicalDir = await realpath(resolvedDir);
+    if (preRenameCanonicalDir !== canonicalDir) {
+      throw new Error(`target directory realpath changed during atomic write: ${resolvedDir}`);
+    }
+    if (canonicalExpectedRoot && !isPathContained(canonicalExpectedRoot, preRenameCanonicalDir)) {
+      throw new Error(`target directory escaped expected root during atomic write: ${resolvedDir}`);
+    }
+    await assertTargetSafe();
+
+    await rename(tmpPath, targetPath);
+    tmpCreated = false;
+  } finally {
+    if (fh) {
+      await fh.close().catch(ignoreCleanupError);
+    }
+    if (tmpCreated) {
+      await unlink(tmpPath).catch(ignoreCleanupError);
+    }
+  }
+}
 
 /**
  * Validate a relative path for an extra file inside a preset archive/bundle.
@@ -77,7 +328,7 @@ const localBundlesCache = new Map(); // rootDir -> { ts, items }
 const LOCAL_BUNDLES_CACHE_TTL_MS = 10_000;
 
 function invalidateLocalPresetBundlesCache(rootDir = null) {
-  if (rootDir) localBundlesCache.delete(rootDir);
+  if (rootDir) localBundlesCache.delete(resolve(String(rootDir)));
   else localBundlesCache.clear();
 }
 
@@ -354,80 +605,206 @@ export function getBundledSkillsDir() {
 }
 
 const isSafeSkillSeg = (n) => typeof n === 'string' && n.length > 0 && !n.startsWith('.') && n !== '..' && !/[\\/\x00]/.test(n);
-const inRealDir = (root, cand) => cand === root || cand.startsWith(`${root}${sep}`);
 
 async function collectBundledSkillFiles(rootReal, curDir, rel = '', out = []) {
   for (const d of (await readdir(curDir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
     if (d.isSymbolicLink() || !isSafeSkillSeg(d.name)) continue;
     const abs = join(curDir, d.name);
-    if (!inRealDir(rootReal, await realpath(abs))) continue;
+    const absStat = await lstat(abs);
+    if (absStat.isSymbolicLink()) continue;
+    const absReal = await realpath(abs);
+    if (!isPathContained(rootReal, absReal)) continue;
     const nextRel = rel ? `${rel}/${d.name}` : d.name;
-    if (d.isDirectory()) await collectBundledSkillFiles(rootReal, abs, nextRel, out);
-    else if (d.isFile()) {
-      const content = await readFile(abs, 'utf8');
+    if (absStat.isDirectory()) await collectBundledSkillFiles(rootReal, absReal, nextRel, out);
+    else if (absStat.isFile()) {
+      const content = await readFileContainedNoFollow(rootReal, absReal, { maxBytes: MAX_SKILL_FILE_BYTES });
       out.push({ relPath: nextRel, content, hash: sha256OfText(content) });
     }
   }
   return out;
 }
 
-async function resolveSafeSkillTarget(dstDir, dstReal, relPath) {
+async function resolveSafeSkillTarget(dstReal, relPath) {
   const segs = relPath.split('/');
   if (!segs.length || !segs.every(isSafeSkillSeg)) throw new Error(`unsafe skill path: ${relPath}`);
-  const dstFile = resolve(dstDir, ...segs);
-  if (!dstFile.startsWith(`${dstDir}${sep}`)) throw new Error(`skill path escapes root: ${relPath}`);
-  let probe = dstDir;
-  for (const seg of segs) {
-    probe = join(probe, seg);
+  let cursor = dstReal;
+  for (let i = 0; i < segs.length - 1; i += 1) {
+    cursor = join(cursor, segs[i]);
+    let exists = false;
     try {
-      if ((await lstat(probe)).isSymbolicLink()) throw new Error(`symlink refused: ${relPath}`);
+      const st = await lstat(cursor);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`symlink or non-directory refused: ${relPath}`);
+      }
+      exists = true;
     } catch (e) {
-      if (e?.code === 'ENOENT') break;
-      throw e;
+      if (e?.code !== 'ENOENT') throw e;
     }
+    if (!exists) {
+      try {
+        await mkdir(cursor);
+      } catch (e) {
+        if (e?.code !== 'EEXIST') throw e;
+      }
+      const st = await lstat(cursor);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`symlink or non-directory refused: ${relPath}`);
+      }
+    }
+    const nextReal = await realpath(cursor);
+    if (!isStrictlyInsideRoot(dstReal, nextReal)) {
+      throw new Error(`target escapes root: ${relPath}`);
+    }
+    cursor = nextReal;
   }
-  const parent = dirname(dstFile);
-  await mkdir(parent, { recursive: true });
-  if (!inRealDir(dstReal, await realpath(parent))) throw new Error(`target escapes root: ${relPath}`);
-  return dstFile;
+  const fileName = segs[segs.length - 1];
+  const dstFile = join(cursor, fileName);
+  if (!isStrictlyInsideRoot(dstReal, dstFile)) {
+    throw new Error(`skill path escapes root: ${relPath}`);
+  }
+  try {
+    const fileStat = await lstat(dstFile);
+    if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+      throw new Error(`symlink or non-regular file refused: ${relPath}`);
+    }
+  } catch (e) {
+    if (e?.code !== 'ENOENT') throw e;
+  }
+  return { parentDir: cursor, fileName, dstFile };
 }
 
 async function seedBundledSkills({ ctx, logger = null }) {
   const summary = { seeded: [], upgraded: [], kept: [], errors: [] };
   const bundledRoot = getBundledSkillsDir();
-  if (!bundledRoot || !existsSync(bundledRoot)) return summary;
-  const targetRoot = resolve(getDshSkillsRoot(ctx));
+  if (!bundledRoot) return summary;
+  const resolvedBundledRoot = resolve(bundledRoot);
+  let bundledRootReal;
+  try {
+    const brStat = await lstat(resolvedBundledRoot);
+    if (brStat.isSymbolicLink() || !brStat.isDirectory()) {
+      logSuppressed(logger, 'preset-manager', new Error('bundled skills root is symlink or non-directory'), {
+        level: 'warn',
+        detail: 'refusing to read unsafe bundled skills dir',
+      });
+      return summary;
+    }
+    bundledRootReal = await realpath(resolvedBundledRoot);
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      logSuppressed(logger, 'preset-manager', err, { detail: 'failed to stat bundled skills dir' });
+    }
+    return summary;
+  }
+
   let entries = [];
   try {
-    entries = await readdir(bundledRoot, { withFileTypes: true });
+    entries = await readdir(bundledRootReal, { withFileTypes: true });
   } catch (err) {
     logSuppressed(logger, 'preset-manager', err, { detail: 'failed to read bundled skills dir' });
+    return summary;
+  }
+
+  const targetRoot = resolve(getDshSkillsRoot(ctx));
+  let targetRootReal;
+  try {
+    let targetRootExists = false;
+    try {
+      const trStat = await lstat(targetRoot);
+      if (trStat.isSymbolicLink() || !trStat.isDirectory()) {
+        throw new Error(`unsafe skills root: ${targetRoot}`);
+      }
+      targetRootExists = true;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+    if (!targetRootExists) {
+      const dshHomeDir = dirname(targetRoot);
+      try {
+        const homeStat = await lstat(dshHomeDir);
+        if (homeStat.isSymbolicLink() || !homeStat.isDirectory()) {
+          throw new Error(`unsafe dshHome dir: ${dshHomeDir}`);
+        }
+      } catch (homeErr) {
+        if (homeErr?.code !== 'ENOENT') throw homeErr;
+      }
+      await mkdir(targetRoot, { recursive: true });
+      const createdStat = await lstat(targetRoot);
+      if (createdStat.isSymbolicLink() || !createdStat.isDirectory()) {
+        throw new Error(`unsafe skills root: ${targetRoot}`);
+      }
+    }
+    targetRootReal = await realpath(targetRoot);
+  } catch (err) {
+    summary.errors.push({ id: '*', error: String(err?.message || err) });
+    logSuppressed(logger, 'preset-manager', err, { level: 'warn', detail: 'bundled skills target root check failed' });
     return summary;
   }
 
   for (const dirent of entries) {
     if (!dirent.isDirectory() || dirent.isSymbolicLink() || !isSafeSkillSeg(dirent.name)) continue;
     const skillName = dirent.name;
-    const srcDir = resolve(bundledRoot, skillName);
-    if (!existsSync(join(srcDir, 'SKILL.md'))) continue;
+    const srcDir = join(bundledRootReal, skillName);
+    let srcReal;
     try {
-      const bundledFiles = await collectBundledSkillFiles(await realpath(srcDir), srcDir);
+      const srcStat = await lstat(srcDir);
+      if (srcStat.isSymbolicLink() || !srcStat.isDirectory()) continue;
+      srcReal = await realpath(srcDir);
+      if (!isStrictlyInsideRoot(bundledRootReal, srcReal)) continue;
+      const skillMdStat = await lstat(join(srcReal, 'SKILL.md'));
+      if (skillMdStat.isSymbolicLink() || !skillMdStat.isFile()) continue;
+    } catch (err) {
+      if (err?.code === 'ENOENT') continue;
+      summary.errors.push({ id: skillName, error: String(err?.message || err) });
+      logSuppressed(logger, 'preset-manager', err, { level: 'warn', detail: `bundled skill source check failed (${skillName})` });
+      continue;
+    }
+    try {
+      const bundledFiles = await collectBundledSkillFiles(srcReal, srcReal);
       if (!bundledFiles.some((f) => f.relPath === 'SKILL.md')) continue;
-      const dstDir = resolve(targetRoot, skillName);
-      if (!dstDir.startsWith(`${targetRoot}${sep}`)) continue;
-      if (existsSync(dstDir)) {
+      const dstDir = join(targetRootReal, skillName);
+      if (!isStrictlyInsideRoot(targetRootReal, dstDir)) continue;
+      let dstDirExists = false;
+      try {
+        const st = await lstat(dstDir);
+        if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(`unsafe skill dir: ${skillName}`);
+        dstDirExists = true;
+      } catch (err) {
+        if (err?.code !== 'ENOENT') throw err;
+      }
+      if (!dstDirExists) {
+        await mkdir(dstDir);
         const st = await lstat(dstDir);
         if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(`unsafe skill dir: ${skillName}`);
       }
-      const hadSkill = existsSync(join(dstDir, 'SKILL.md'));
-      await mkdir(dstDir, { recursive: true });
       const dstReal = await realpath(dstDir);
-      const metaFile = join(dstDir, '.grassbag-skill-seed.json');
+      if (!isStrictlyInsideRoot(targetRootReal, dstReal)) {
+        throw new Error(`skill dir escapes root: ${skillName}`);
+      }
+      let hadSkill = false;
+      try {
+        const skillStat = await lstat(join(dstReal, 'SKILL.md'));
+        if (skillStat.isSymbolicLink() || !skillStat.isFile()) {
+          throw new Error(`unsafe skill file: SKILL.md`);
+        }
+        hadSkill = true;
+      } catch (err) {
+        if (err?.code !== 'ENOENT') throw err;
+      }
+      const metaFile = join(dstReal, '.grassbag-skill-seed.json');
       let prevMeta = null;
-      if (existsSync(metaFile)) {
+      try {
+        const metaStat = await lstat(metaFile);
+        if (metaStat.isSymbolicLink() || !metaStat.isFile()) {
+          throw new Error(`refusing to access symlink or non-regular seed metadata: ${metaFile}`);
+        }
+        const rawMeta = await readFileContainedNoFollow(dstReal, metaFile, { maxBytes: MAX_SEED_STATE_FILE_BYTES });
         try {
-          if (!(await lstat(metaFile)).isSymbolicLink()) prevMeta = JSON.parse(await readFile(metaFile, 'utf8'));
-        } catch (_) {}
+          prevMeta = JSON.parse(rawMeta);
+        } catch {
+          prevMeta = null;
+        }
+      } catch (err) {
+        if (err?.code !== 'ENOENT') throw err;
       }
       const prevFiles = (prevMeta?.files && typeof prevMeta.files === 'object') ? { ...prevMeta.files } : {};
       if (!Object.prototype.hasOwnProperty.call(prevFiles, 'SKILL.md') && typeof prevMeta?.hash === 'string' && prevMeta.hash) {
@@ -437,27 +814,38 @@ async function seedBundledSkills({ ctx, logger = null }) {
       let wroteNew = false;
       let wroteUpgrade = false;
       for (const file of bundledFiles) {
-        const dstFile = await resolveSafeSkillTarget(dstDir, dstReal, file.relPath);
-        if (existsSync(dstFile)) {
-          const existingHash = sha256OfText(await readFile(dstFile, 'utf8'));
+        const { parentDir, fileName, dstFile } = await resolveSafeSkillTarget(dstReal, file.relPath);
+        let existingContent = null;
+        try {
+          existingContent = await readFileContainedNoFollow(dstReal, dstFile, { maxBytes: MAX_SKILL_FILE_BYTES });
+        } catch (readErr) {
+          if (readErr?.code !== 'ENOENT') throw readErr;
+        }
+        if (existingContent !== null) {
+          const existingHash = sha256OfText(existingContent);
           if (existingHash === file.hash) {
             nextFiles[file.relPath] = file.hash;
           } else if (typeof prevFiles[file.relPath] === 'string' && prevFiles[file.relPath] === existingHash) {
-            await writeFile(dstFile, file.content, 'utf8');
+            await writeFileAtomicNoFollow(parentDir, fileName, file.content, { expectedRootReal: dstReal });
             nextFiles[file.relPath] = file.hash;
             wroteUpgrade = true;
           } else {
             nextFiles[file.relPath] = null;
           }
         } else {
-          await writeFile(dstFile, file.content, 'utf8');
+          await writeFileAtomicNoFollow(parentDir, fileName, file.content, { expectedRootReal: dstReal });
           nextFiles[file.relPath] = file.hash;
           wroteNew = true;
         }
       }
       if (wroteNew || wroteUpgrade || !prevMeta?.files || Object.keys(nextFiles).some((k) => prevFiles[k] !== nextFiles[k])) {
         const tsKey = hadSkill ? 'updatedAt' : 'seededAt';
-        await writeFile(metaFile, JSON.stringify({ hash: nextFiles['SKILL.md'] || null, files: nextFiles, [tsKey]: new Date().toISOString() }, null, 2), 'utf8');
+        await writeFileAtomicNoFollow(
+          dstReal,
+          '.grassbag-skill-seed.json',
+          JSON.stringify({ hash: nextFiles['SKILL.md'] || null, files: nextFiles, [tsKey]: new Date().toISOString() }, null, 2),
+          { expectedRootReal: targetRootReal },
+        );
       }
       if (!hadSkill) summary.seeded.push(skillName);
       else if (wroteUpgrade || wroteNew) summary.upgraded.push(skillName);
@@ -532,9 +920,9 @@ function resolvePresetJsExprSentinels(node) {
  */
 async function readBundledPresetDefinition(dir, contentHash, logger = null) {
   const defPath = join(dir, 'preset.definition.json');
-  if (!existsSync(defPath)) return null;
   try {
-    const payload = JSON.parse(await readFile(defPath, 'utf8'));
+    const raw = await readFileContainedNoFollow(dir, defPath, { maxBytes: MAX_LOCAL_PRESET_FILE_BYTES });
+    const payload = JSON.parse(raw);
     if (!payload || payload.schemaVersion !== 1 || !payload.definition) return null;
     if (String(payload.sourceSha256 || '') !== contentHash) {
       logSuppressed(logger, 'preset-manager', new Error('sidecar hash mismatch'), {
@@ -547,6 +935,7 @@ async function readBundledPresetDefinition(dir, contentHash, logger = null) {
     if (!definition || typeof definition.id !== 'string' || !Array.isArray(definition.plugins)) return null;
     return definition;
   } catch (err) {
+    if (err?.code === 'ENOENT') return null;
     logSuppressed(logger, 'preset-manager', err, { level: 'debug', detail: `failed to read ${defPath}` });
     return null;
   }
@@ -554,37 +943,58 @@ async function readBundledPresetDefinition(dir, contentHash, logger = null) {
 
 export async function listBundledPresets(logger = null) {
   const root = getBundledPresetsDir();
-  if (!root || !existsSync(root)) return [];
-  const cached = bundledPresetsCache.get(root);
+  if (!root) return [];
+  const resolvedRoot = resolve(root);
+  const cached = bundledPresetsCache.get(resolvedRoot);
   if (cached && (Date.now() - cached.ts) < 60_000) {
     return cached.items;
   }
+  let rootReal;
+  try {
+    const rootStat = await lstat(resolvedRoot);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      logSuppressed(logger, 'preset-manager', new Error('bundled presets root is symlink or non-directory'), {
+        level: 'warn',
+        detail: `refusing to scan unsafe bundled presets root ${resolvedRoot}`,
+      });
+      return [];
+    }
+    rootReal = await realpath(resolvedRoot);
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      logSuppressed(logger, 'preset-manager', err, { level: 'debug', detail: 'stat bundled presets failed' });
+    }
+    return [];
+  }
   let dirents = [];
   try {
-    dirents = await readdir(root, { withFileTypes: true });
+    dirents = await readdir(rootReal, { withFileTypes: true });
   } catch (err) {
     logSuppressed(logger, 'preset-manager', err, { level: 'debug', detail: 'readdir bundled presets failed' });
     return [];
   }
   const items = await Promise.all(
-    dirents.filter((d) => d.isDirectory()).map(async (d) => {
-      const dir = join(root, d.name);
-      const pkgPath = join(dir, 'package.json');
+    dirents.filter((d) => d.isDirectory() && !d.isSymbolicLink()).map(async (d) => {
+      const dir = join(rootReal, d.name);
       try {
-        const pkg = JSON.parse(await readFile(pkgPath, 'utf8'));
+        const dirStat = await lstat(dir);
+        if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return null;
+        const dirReal = await realpath(dir);
+        if (!isStrictlyInsideRoot(rootReal, dirReal)) return null;
+        const pkgPath = join(dirReal, 'package.json');
+        const pkg = JSON.parse(await readFileContainedNoFollow(dirReal, pkgPath, { maxBytes: MAX_LOCAL_PRESET_FILE_BYTES }));
         const seed = pkg?.grassbagPreset;
         if (!seed || seed.bundled !== true) return null;
         const patchRel = String(pkg?.dsh?.bundle?.patch || './cordis.patch.yml').replace(/^\.\//, '');
-        const resolvedDir = resolve(dir);
-        const patchPath = resolve(resolvedDir, patchRel);
-        if (!patchPath.startsWith(`${resolvedDir}${sep}`)) return null;
-        const patchYaml = await readFile(patchPath, 'utf8');
+        const patchPath = resolve(dirReal, patchRel);
+        if (!isStrictlyInsideRoot(dirReal, patchPath)) return null;
+        const patchYaml = await readFileContainedNoFollow(dirReal, patchPath, { maxBytes: MAX_LOCAL_PRESET_FILE_BYTES });
         const contentHash = sha256OfText(patchYaml);
         const meta = parsePresetYamlMeta(patchYaml);
         const id = sanitizePresetId(seed.id || meta.id || d.name);
         return {
           id,
-          dir,
+          dir: dirReal,
           revision: Number.isFinite(Number(seed.bundledRev)) ? Number(seed.bundledRev) : 1,
           bundleName: String(pkg.name || bundleNameForPresetId(id)),
           name: String(seed.name || meta.name || id),
@@ -593,7 +1003,7 @@ export async function listBundledPresets(logger = null) {
           origin: String(seed.bundledFrom || d.name),
           patchYaml,
           contentHash,
-          definition: await readBundledPresetDefinition(dir, contentHash, logger),
+          definition: await readBundledPresetDefinition(dirReal, contentHash, logger),
         };
       } catch (err) {
         if (err?.code === 'ENOENT') return null;
@@ -603,56 +1013,99 @@ export async function listBundledPresets(logger = null) {
     }),
   );
   const result = items.filter(Boolean);
-  bundledPresetsCache.set(root, { ts: Date.now(), items: result });
+  bundledPresetsCache.set(resolvedRoot, { ts: Date.now(), items: result });
   return result;
 }
 
-function bundledSeedStatePath(ctx) {
-  return join(getPresetsRoot(ctx), BUNDLED_STATE_FILENAME);
-}
-
-async function readBundledSeedState(ctx, logger = null) {
-  const path = bundledSeedStatePath(ctx);
+export async function readBundledSeedState(ctx, logger = null) {
   const empty = { schemaVersion: BUNDLED_STATE_SCHEMA, presets: {} };
-  if (!existsSync(path)) return empty;
+  const rootDir = resolve(getPresetsRoot(ctx));
   try {
-    const parsed = JSON.parse(await readFile(path, 'utf8'));
+    const rootStat = await lstat(rootDir);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      logSuppressed(logger, 'preset-manager', new Error('presets root is symlink or non-directory'), {
+        level: 'warn',
+        detail: 'read bundled seed state refused unsafe presets root',
+      });
+      return empty;
+    }
+    const rootReal = await realpath(rootDir);
+    const statePath = join(rootReal, BUNDLED_STATE_FILENAME);
+    const raw = await readFileContainedNoFollow(rootReal, statePath, { maxBytes: MAX_SEED_STATE_FILE_BYTES });
+    const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || !parsed.presets || typeof parsed.presets !== 'object') {
       return empty;
     }
     return { schemaVersion: BUNDLED_STATE_SCHEMA, ...parsed, presets: parsed.presets };
   } catch (err) {
-    logSuppressed(logger, 'preset-manager', err, { level: 'debug', detail: 'read bundled seed state failed' });
+    if (err?.code !== 'ENOENT') {
+      logSuppressed(logger, 'preset-manager', err, { level: 'debug', detail: 'read bundled seed state failed' });
+    }
     return empty;
   }
 }
 
 async function writeBundledSeedState(ctx, state, logger = null) {
-  const path = bundledSeedStatePath(ctx);
-  const tmpPath = `${path}.tmp-${process.pid}-${Date.now()}`;
+  const rootDir = resolve(getPresetsRoot(ctx));
   try {
-    await mkdir(dirname(path), { recursive: true });
-    await writeFile(tmpPath, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
-    await rename(tmpPath, path);
+    let rootExists = false;
+    try {
+      const rootStat = await lstat(rootDir);
+      if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+        throw new Error(`refusing to write bundled seed state under symlink or non-directory root: ${rootDir}`);
+      }
+      rootExists = true;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+    if (!rootExists) {
+      await mkdir(rootDir, { recursive: true });
+      const createdStat = await lstat(rootDir);
+      if (createdStat.isSymbolicLink() || !createdStat.isDirectory()) {
+        throw new Error(`refusing to write bundled seed state under symlink or non-directory root: ${rootDir}`);
+      }
+    }
+    const rootReal = await realpath(rootDir);
+    await writeFileAtomicNoFollow(
+      rootReal,
+      BUNDLED_STATE_FILENAME,
+      `${JSON.stringify(state, null, 2)}\n`,
+      { expectedRootReal: rootReal },
+    );
   } catch (err) {
-    await rm(tmpPath, { force: true }).catch(ignoreCleanupError);
-    logSuppressed(logger, 'preset-manager', err, { level: 'debug', detail: 'write bundled seed state failed' });
+    logSuppressed(logger, 'preset-manager', err, { level: 'warn', detail: 'write bundled seed state failed' });
   }
 }
 
 async function readBundledExtraFiles(dir, logger = null) {
   const extraFiles = [];
+  let dirReal;
+  try {
+    const resolvedDir = resolve(dir);
+    const dirStat = await lstat(resolvedDir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return extraFiles;
+    dirReal = await realpath(resolvedDir);
+  } catch (err) {
+    ignoreCleanupError(err);
+    return extraFiles;
+  }
   let dirents = [];
   try {
-    dirents = await readdir(dir, { withFileTypes: true });
+    dirents = await readdir(dirReal, { withFileTypes: true });
   } catch (err) {
     ignoreCleanupError(err);
     return extraFiles;
   }
   for (const d of dirents) {
-    if (!d.isFile() || !/\.(md|txt)$/i.test(d.name)) continue;
+    if (!d.isFile() || d.isSymbolicLink() || !/\.(md|txt)$/i.test(d.name)) continue;
     try {
-      extraFiles.push({ path: d.name, content: await readFile(join(dir, d.name)) });
+      extraFiles.push({
+        path: d.name,
+        content: await readFileContainedNoFollow(dirReal, join(dirReal, d.name), {
+          maxBytes: MAX_LOCAL_PRESET_FILE_BYTES,
+          encoding: null,
+        }),
+      });
     } catch (err) {
       logSuppressed(logger, 'preset-manager', err, { level: 'debug', detail: `read bundled extra file ${d.name} failed` });
     }
@@ -2036,16 +2489,34 @@ async function readBasePresetYaml(gateway, peer, basePresetId = 'standard', logg
   return null;
 }
 
-async function scanLocalPresetBundles(rootDir, logger = null, { fresh = false } = {}) {
+export async function scanLocalPresetBundles(rootDir, logger = null, { fresh = false } = {}) {
+  const resolvedRoot = resolve(String(rootDir || ''));
   if (!fresh) {
-    const cached = localBundlesCache.get(rootDir);
+    const cached = localBundlesCache.get(resolvedRoot);
     if (cached && (Date.now() - cached.ts) < LOCAL_BUNDLES_CACHE_TTL_MS) {
       return cached.items;
     }
   }
+  let rootReal;
+  try {
+    const rootStat = await lstat(resolvedRoot);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      logSuppressed(logger, 'preset-manager', new Error('local presets root is symlink or non-directory'), {
+        level: 'warn',
+        detail: `refusing to scan unsafe local presets root ${resolvedRoot}`,
+      });
+      return [];
+    }
+    rootReal = await realpath(resolvedRoot);
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      logSuppressed(logger, 'preset-manager', err, { level: 'debug', detail: 'stat grassbag-presets failed' });
+    }
+    return [];
+  }
   let dirents = [];
   try {
-    dirents = await readdir(rootDir, { withFileTypes: true });
+    dirents = await readdir(rootReal, { withFileTypes: true });
   } catch (err) {
     if (err?.code !== 'ENOENT') {
       logSuppressed(logger, 'preset-manager', err, { level: 'debug', detail: 'readdir grassbag-presets failed' });
@@ -2053,18 +2524,21 @@ async function scanLocalPresetBundles(rootDir, logger = null, { fresh = false } 
     return [];
   }
   const items = await Promise.all(
-    dirents.filter((d) => d.isDirectory()).map(async (d) => {
-      const dir = join(rootDir, d.name);
-      const pkgPath = join(dir, 'package.json');
+    dirents.filter((d) => d.isDirectory() && !d.isSymbolicLink()).map(async (d) => {
+      const dir = join(rootReal, d.name);
       try {
-        const pkg = JSON.parse(await readFile(pkgPath, 'utf8'));
+        const dirStat = await lstat(dir);
+        if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return null;
+        const dirReal = await realpath(dir);
+        if (!isStrictlyInsideRoot(rootReal, dirReal)) return null;
+        const pkgPath = join(dirReal, 'package.json');
+        const pkg = JSON.parse(await readFileContainedNoFollow(dirReal, pkgPath, { maxBytes: MAX_LOCAL_PRESET_FILE_BYTES }));
         const patchRel = String(pkg?.dsh?.bundle?.patch || './cordis.patch.yml').replace(/^\.\//, '');
-        const resolvedDir = resolve(dir);
-        const patchPath = resolve(resolvedDir, patchRel);
-        if (!patchPath.startsWith(`${resolvedDir}${sep}`)) return null;
+        const patchPath = resolve(dirReal, patchRel);
+        if (!isStrictlyInsideRoot(dirReal, patchPath)) return null;
         let patchYaml = '';
         try {
-          patchYaml = await readFile(patchPath, 'utf8');
+          patchYaml = await readFileContainedNoFollow(dirReal, patchPath, { maxBytes: MAX_LOCAL_PRESET_FILE_BYTES });
         } catch (patchErr) {
           if (patchErr?.code !== 'ENOENT') throw patchErr;
         }
@@ -2072,7 +2546,7 @@ async function scanLocalPresetBundles(rootDir, logger = null, { fresh = false } 
         const id = sanitizePresetId(pkg?.grassbagPreset?.id || meta.id || d.name);
         return {
           id,
-          dir,
+          dir: dirReal,
           bundleName: String(pkg.name || bundleNameForPresetId(id)),
           version: String(pkg.version || '1.0.0'),
           name: meta.name || pkg?.grassbagPreset?.name || id,
@@ -2092,7 +2566,7 @@ async function scanLocalPresetBundles(rootDir, logger = null, { fresh = false } 
     }),
   );
   const result = items.filter(Boolean);
-  localBundlesCache.set(rootDir, { ts: Date.now(), items: result });
+  localBundlesCache.set(resolvedRoot, { ts: Date.now(), items: result });
   return result;
 }
 
@@ -2151,10 +2625,26 @@ async function materializeAndInstallPreset({
   setAsDefault = false,
 }) {
   const logger = ctx?.logger;
-  const rootDir = getPresetsRoot(ctx);
-  await mkdir(rootDir, { recursive: true });
-  const targetDir = join(rootDir, presetId);
-  const stagingDir = await mkdtemp(join(rootDir, `.stage-${presetId}-`));
+  const rootDir = resolve(getPresetsRoot(ctx));
+  try {
+    const rootStat = await lstat(rootDir);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      throw new GbridgeError(400, 'gbridge/unsafe_path', 'presets root directory is a symlink or non-directory');
+    }
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+    await mkdir(rootDir, { recursive: true });
+    const createdStat = await lstat(rootDir);
+    if (createdStat.isSymbolicLink() || !createdStat.isDirectory()) {
+      throw new GbridgeError(400, 'gbridge/unsafe_path', 'presets root directory is a symlink or non-directory');
+    }
+  }
+  const rootReal = await realpath(rootDir);
+  const targetDir = join(rootReal, presetId);
+  if (!isStrictlyInsideRoot(rootReal, targetDir)) {
+    throw new GbridgeError(400, 'gbridge/unsafe_path', `unsafe preset target dir: ${presetId}`);
+  }
+  const stagingDir = await mkdtemp(join(rootReal, `.stage-${presetId}-`));
 
   try {
     const pkg = buildBundlePackageJson({
@@ -2203,9 +2693,19 @@ async function materializeAndInstallPreset({
     }
 
     // Swap stagingDir into targetDir atomically on the shared presets root filesystem.
-    const backupDir = `${targetDir}.bak-${process.pid}-${Date.now()}`;
+    let hasExistingTarget = false;
+    try {
+      const targetStat = await lstat(targetDir);
+      if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) {
+        throw new GbridgeError(400, 'gbridge/unsafe_path', `refusing to overwrite symlink or non-directory preset target: ${presetId}`);
+      }
+      hasExistingTarget = true;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+    const backupDir = `${targetDir}.bak-${process.pid}-${randomBytes(6).toString('hex')}`;
     let movedOldToBackup = false;
-    if (existsSync(targetDir)) {
+    if (hasExistingTarget) {
       try {
         await rename(targetDir, backupDir);
         movedOldToBackup = true;
@@ -3037,11 +3537,20 @@ export async function updateLocalPreset({ ctx, gateway, hub, peer, presetId, bod
   // Preserve existing companion files (README.md, docs, etc.) and keep `prompt-inject.md` in sync.
   const preservedExtras = [];
   try {
-    const existingEntries = await readdir(existing.dir, { withFileTypes: true });
+    const existingDirReal = await realpath(existing.dir);
+    const existingEntries = await readdir(existingDirReal, { withFileTypes: true });
     for (const ent of existingEntries) {
-      if (!ent.isFile()) continue;
+      if (!ent.isFile() || ent.isSymbolicLink()) continue;
       if (ent.name === 'package.json' || ent.name === 'cordis.patch.yml' || ent.name === 'prompt-inject.md') continue;
-      preservedExtras.push({ path: ent.name, content: await readFile(join(existing.dir, ent.name)) });
+      try {
+        const content = await readFileContainedNoFollow(existingDirReal, join(existingDirReal, ent.name), {
+          maxBytes: MAX_LOCAL_PRESET_FILE_BYTES,
+          encoding: null,
+        });
+        preservedExtras.push({ path: ent.name, content });
+      } catch (readErr) {
+        logSuppressed(ctx?.logger, 'preset-manager', readErr, { level: 'debug', detail: `skipping unsafe companion file ${ent.name}` });
+      }
     }
   } catch (err) {
     ignoreCleanupError(err);
@@ -3127,8 +3636,12 @@ export async function deleteLocalPreset({ ctx, gateway, hub, peer, presetId }) {
   }
 
   if (local?.dir) {
-    await rm(local.dir, { recursive: true, force: true }).catch(ignoreCleanupError);
-    invalidateLocalPresetBundlesCache(getPresetsRoot(ctx));
+    const rootReal = await realpath(resolve(getPresetsRoot(ctx))).catch(() => null);
+    const localStat = await lstat(local.dir).catch(() => null);
+    if (rootReal && localStat && !localStat.isSymbolicLink() && localStat.isDirectory() && isStrictlyInsideRoot(rootReal, local.dir)) {
+      await rm(local.dir, { recursive: true, force: true }).catch(ignoreCleanupError);
+      invalidateLocalPresetBundlesCache(getPresetsRoot(ctx));
+    }
   }
 
   // If this preset ships with GrassBag, remember the user removed it so boot seeding does not

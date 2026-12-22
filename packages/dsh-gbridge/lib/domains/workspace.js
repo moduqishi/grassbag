@@ -25,11 +25,17 @@ function loadArchiveInspector() {
 }
 
 const execFileAsync = promisify(execFile);
+const badReq = (msg) => new GbridgeError(400, 'gbridge/validation_error', msg);
+const outsideErr = (msg = 'requested path escapes workspace root') => new GbridgeError(403, 'gbridge/path_outside_workspace', msg);
+const symlinkErr = (msg = 'refusing to follow symbolic link') => new GbridgeError(403, 'gbridge/symlink_not_allowed', msg);
+const notRegularErr = (msg = 'requested path is not a regular file') => new GbridgeError(400, 'gbridge/not_a_regular_file', msg);
+const extractList = (raw, key) => (
+  Array.isArray(raw) ? raw : (Array.isArray(raw?.items) ? raw.items : (Array.isArray(raw?.[key]) ? raw[key] : []))
+);
 
-const OPEN_NOFOLLOW_FLAG = fsConstants.O_NOFOLLOW || 0;
-const OPEN_NONBLOCK_FLAG = fsConstants.O_NONBLOCK || 0;
-const OPEN_READ_REGULAR_FLAGS = fsConstants.O_RDONLY | OPEN_NOFOLLOW_FLAG | OPEN_NONBLOCK_FLAG;
-const OPEN_WRITE_EXCLUSIVE_FLAGS = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | OPEN_NOFOLLOW_FLAG;
+const OPEN_NOFOLLOW = fsConstants.O_NOFOLLOW || 0;
+const OPEN_READ_FLAGS = fsConstants.O_RDONLY | OPEN_NOFOLLOW | (fsConstants.O_NONBLOCK || 0);
+const OPEN_WRITE_EXCL_FLAGS = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | OPEN_NOFOLLOW;
 
 const MAX_DIFF_PREVIEW_BYTES = 64 * 1024;
 const MAX_BINARY_READ_BYTES = 16 * 1024 * 1024;
@@ -38,54 +44,34 @@ const MAX_STREAMED_TEXT_READ_BYTES = 64 * 1024 * 1024;
 const LARGE_FILE_PROBE_BYTES = 4096;
 const MAX_STREAMED_LINE_CHARS = 256 * 1024;
 const MAX_STREAMED_WINDOW_CHARS = 2 * 1024 * 1024;
-const BOUNDED_READ_CHUNK_BYTES = 64 * 1024;
+const READ_CHUNK_BYTES = 64 * 1024;
 
-function isSymlinkOpenError(err) {
-  return err?.code === 'ELOOP' || err?.code === 'EMLINK' || err?.code === 'EFTYPE';
+function mapFsOpenError(err) {
+  const c = err?.code;
+  if (c === 'ELOOP' || c === 'EMLINK' || c === 'EFTYPE') return symlinkErr();
+  if (c === 'ENOENT' || c === 'ENOTDIR') return new GbridgeError(404, 'gbridge/file_not_found', 'requested file does not exist');
+  if (c === 'EACCES' || c === 'EPERM') return new GbridgeError(403, 'gbridge/file_access_denied', 'permission denied reading file');
+  if (c === 'EISDIR') return notRegularErr();
+  return err;
+}
+
+function assertWritableRegularStat(st) {
+  if (st.isSymbolicLink()) throw symlinkErr('refusing to write through symbolic link');
+  if (st.isDirectory()) throw notRegularErr('target path is a directory');
+  if (!st.isFile()) throw notRegularErr('target path is not a regular file');
 }
 
 async function openRegularWorkspaceFile(fullPath) {
-  // On platforms without kernel O_NOFOLLOW (e.g. Windows), pre-check via lstat so symlinks are still rejected.
-  if (!OPEN_NOFOLLOW_FLAG) {
+  if (!OPEN_NOFOLLOW) {
     let lst;
-    try {
-      lst = await lstat(fullPath);
-    } catch (err) {
-      if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
-        throw new GbridgeError(404, 'gbridge/file_not_found', 'requested file does not exist');
-      }
-      if (err?.code === 'EACCES' || err?.code === 'EPERM') {
-        throw new GbridgeError(403, 'gbridge/file_access_denied', 'permission denied reading file');
-      }
-      throw err;
-    }
-    if (lst.isSymbolicLink()) {
-      throw new GbridgeError(403, 'gbridge/symlink_not_allowed', 'refusing to follow symbolic link');
-    }
+    try { lst = await lstat(fullPath); } catch (err) { throw mapFsOpenError(err); }
+    if (lst.isSymbolicLink()) throw symlinkErr();
   }
   let fh;
-  try {
-    fh = await open(fullPath, OPEN_READ_REGULAR_FLAGS);
-  } catch (err) {
-    if (isSymlinkOpenError(err)) {
-      throw new GbridgeError(403, 'gbridge/symlink_not_allowed', 'refusing to follow symbolic link');
-    }
-    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
-      throw new GbridgeError(404, 'gbridge/file_not_found', 'requested file does not exist');
-    }
-    if (err?.code === 'EACCES' || err?.code === 'EPERM') {
-      throw new GbridgeError(403, 'gbridge/file_access_denied', 'permission denied reading file');
-    }
-    if (err?.code === 'EISDIR') {
-      throw new GbridgeError(400, 'gbridge/not_a_regular_file', 'requested path is not a regular file');
-    }
-    throw err;
-  }
+  try { fh = await open(fullPath, OPEN_READ_FLAGS); } catch (err) { throw mapFsOpenError(err); }
   try {
     const fdStat = await fh.stat();
-    if (!fdStat.isFile()) {
-      throw new GbridgeError(400, 'gbridge/not_a_regular_file', 'requested path is not a regular file');
-    }
+    if (!fdStat.isFile()) throw notRegularErr();
     return { fh, stat: fdStat };
   } catch (err) {
     await fh.close().catch(ignoreCleanupError);
@@ -93,49 +79,26 @@ async function openRegularWorkspaceFile(fullPath) {
   }
 }
 
-export async function readRegularWorkspaceFileBounded(
-  fullPath,
-  maxBytes,
-  { rejectIfExceeds = true, withStat = false, tooLargeMessage = null } = {},
-) {
+export async function readRegularWorkspaceFileBounded(fullPath, maxBytes, { rejectIfExceeds = true, withStat = false, tooLargeMessage = null } = {}) {
   const limitBytes = Math.max(0, Math.floor(Number(maxBytes) || 0));
   const { fh, stat: fdStat } = await openRegularWorkspaceFile(fullPath);
+  const tooLarge = (size) => new GbridgeError(413, 'gbridge/file_too_large', tooLargeMessage || `file exceeds ${limitBytes} bytes read cap`, { details: { size, maxBytes: limitBytes } });
   try {
-    if (rejectIfExceeds && fdStat.size > limitBytes) {
-      throw new GbridgeError(
-        413,
-        'gbridge/file_too_large',
-        tooLargeMessage || `file exceeds ${limitBytes} bytes read cap`,
-        { details: { size: fdStat.size, maxBytes: limitBytes } },
-      );
-    }
+    if (rejectIfExceeds && fdStat.size > limitBytes) throw tooLarge(fdStat.size);
     const readCap = rejectIfExceeds ? limitBytes + 1 : limitBytes;
-    if (readCap === 0) {
-      const empty = Buffer.alloc(0);
-      return withStat ? { buffer: empty, stat: fdStat } : empty;
-    }
-    const chunkSize = Math.min(BOUNDED_READ_CHUNK_BYTES, readCap);
-    const scratch = Buffer.allocUnsafe(chunkSize);
     const chunks = [];
     let total = 0;
-    while (total < readCap) {
-      const toRead = Math.min(scratch.length, readCap - total);
-      const { bytesRead } = await fh.read(scratch, 0, toRead, total);
-      if (bytesRead <= 0) break;
-      total += bytesRead;
-      if (rejectIfExceeds && total > limitBytes) {
-        throw new GbridgeError(
-          413,
-          'gbridge/file_too_large',
-          tooLargeMessage || `file exceeds ${limitBytes} bytes read cap`,
-          { details: { size: total, maxBytes: limitBytes } },
-        );
+    if (readCap > 0) {
+      const scratch = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, readCap));
+      while (total < readCap) {
+        const { bytesRead } = await fh.read(scratch, 0, Math.min(scratch.length, readCap - total), total);
+        if (bytesRead <= 0) break;
+        total += bytesRead;
+        if (rejectIfExceeds && total > limitBytes) throw tooLarge(total);
+        chunks.push(Buffer.from(scratch.subarray(0, bytesRead)));
       }
-      chunks.push(Buffer.from(scratch.subarray(0, bytesRead)));
     }
-    const buffer = chunks.length === 0
-      ? Buffer.alloc(0)
-      : (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total));
+    const buffer = chunks.length === 0 ? Buffer.alloc(0) : (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total));
     return withStat ? { buffer, stat: fdStat } : buffer;
   } finally {
     await fh.close().catch(ignoreCleanupError);
@@ -161,409 +124,248 @@ export function createUtf16BeSwapTransform() {
         cb(err);
       }
     },
-    flush(cb) {
-      carry = null;
-      cb();
-    },
+    flush(cb) { carry = null; cb(); },
   });
   swapper.setEncoding('utf16le');
   return swapper;
 }
 
-function findNextLineBreak(str, fromIndex) {
-  const lf = str.indexOf('\n', fromIndex);
-  const cr = str.indexOf('\r', fromIndex);
-  if (lf === -1) return cr;
-  if (cr === -1) return lf;
-  return lf < cr ? lf : cr;
-}
-
-export async function readBoundedLineWindowFromStream(
-  lineStream,
-  {
-    offset = 1,
-    limit = 400,
-    maxLineChars = MAX_STREAMED_LINE_CHARS,
-    maxWindowChars = MAX_STREAMED_WINDOW_CHARS,
-  } = {},
-) {
+export async function readBoundedLineWindowFromStream(lineStream, { offset = 1, limit = 400, maxLineChars = MAX_STREAMED_LINE_CHARS, maxWindowChars = MAX_STREAMED_WINDOW_CHARS } = {}) {
   const safeOffset = Math.max(1, Math.floor(Number(offset) || 1));
   const safeLimit = Math.max(1, Math.floor(Number(limit) || 400));
-  const safeMaxLineChars = Math.max(1, Math.floor(Number(maxLineChars) || MAX_STREAMED_LINE_CHARS));
-  const safeMaxWindowChars = Math.max(1, Math.floor(Number(maxWindowChars) || MAX_STREAMED_WINDOW_CHARS));
+  const lineCap = Math.max(1, Math.floor(Number(maxLineChars) || MAX_STREAMED_LINE_CHARS));
+  const winCap = Math.max(1, Math.floor(Number(maxWindowChars) || MAX_STREAMED_WINDOW_CHARS));
 
   const slice = [];
-  let lineNo = 0;
-  let curLine = '';
-  let curLineTruncated = false;
-  let hasPendingLineData = false;
-  let pendingCR = false;
-  let windowChars = 0;
-  let hasMoreAfter = false;
-  let truncated = false;
-  let stopReading = false;
-
-  const trimDanglingHighSurrogate = (s) => {
-    if (!s) return s;
-    const lastCode = s.charCodeAt(s.length - 1);
-    return (lastCode >= 0xd800 && lastCode <= 0xdbff) ? s.slice(0, -1) : s;
+  let lineNo = 0, curLine = '', curTrunc = false, hasPending = false, pendingCR = false;
+  let winChars = 0, hasMore = false, truncated = false, stop = false;
+  const trimSurrogate = (s) => {
+    const code = s ? s.charCodeAt(s.length - 1) : 0;
+    return code >= 0xd800 && code <= 0xdbff ? s.slice(0, -1) : s;
   };
-
-  const finalizeCurrentLine = () => {
+  const pushTruncatedStop = (text, sepCost) => {
+    if (text) {
+      const clean = trimSurrogate(text);
+      slice.push(clean);
+      winChars += sepCost + clean.length;
+    }
+    curLine = '';
+    hasPending = false;
+    truncated = hasMore = stop = true;
+  };
+  const finalizeLine = () => {
     lineNo += 1;
-    const isTargetLine = lineNo >= safeOffset && slice.length < safeLimit;
-    if (isTargetLine) {
+    if (lineNo >= safeOffset && slice.length < safeLimit) {
       let text = lineNo === 1 ? curLine.replace(/^\uFEFF/, '') : curLine;
-      if (curLineTruncated) {
-        text = trimDanglingHighSurrogate(text);
-        truncated = true;
-      }
+      if (curTrunc) { text = trimSurrogate(text); truncated = true; }
       const sepCost = slice.length > 0 ? 1 : 0;
-      const remainingWindow = safeMaxWindowChars - windowChars - sepCost;
-      if (remainingWindow <= 0) {
-        truncated = true;
-        hasMoreAfter = true;
-        stopReading = true;
+      const rem = winCap - winChars - sepCost;
+      if (rem <= 0) {
+        truncated = hasMore = stop = true;
+      } else if (text.length > rem) {
+        pushTruncatedStop(text.slice(0, rem), sepCost);
       } else {
-        if (text.length > remainingWindow) {
-          text = trimDanglingHighSurrogate(text.slice(0, remainingWindow));
-          truncated = true;
-          hasMoreAfter = true;
-          stopReading = true;
-        }
         slice.push(text);
-        windowChars += sepCost + text.length;
+        winChars += sepCost + text.length;
       }
     }
     curLine = '';
-    curLineTruncated = false;
-    hasPendingLineData = false;
+    curTrunc = hasPending = false;
   };
-
-  const appendSegment = (str, start, end) => {
+  const appendSeg = (str, start, end) => {
     if (end <= start) return;
-    const currentLineIndex = lineNo + 1;
-    if (slice.length >= safeLimit) {
-      hasMoreAfter = true;
-      stopReading = true;
-      return;
-    }
-    hasPendingLineData = true;
-    if (currentLineIndex < safeOffset) {
-      return;
-    }
+    if (slice.length >= safeLimit) { hasMore = stop = true; return; }
+    hasPending = true;
+    const idx = lineNo + 1;
+    if (idx < safeOffset) return;
     const sepCost = slice.length > 0 ? 1 : 0;
-    const remainingWindowForLine = safeMaxWindowChars - windowChars - sepCost - curLine.length;
-    if (remainingWindowForLine <= 0) {
-      truncated = true;
-      if (curLine.length > 0) {
-        const text = trimDanglingHighSurrogate(currentLineIndex === 1 ? curLine.replace(/^\uFEFF/, '') : curLine);
-        slice.push(text);
-        windowChars += sepCost + text.length;
-        curLine = '';
-      }
-      hasPendingLineData = false;
-      hasMoreAfter = true;
-      stopReading = true;
+    const remWin = winCap - winChars - sepCost - curLine.length;
+    if (remWin <= 0) {
+      pushTruncatedStop(idx === 1 ? curLine.replace(/^\uFEFF/, '') : curLine, sepCost);
       return;
     }
-    const remainingLineBudget = safeMaxLineChars - curLine.length;
-    if (remainingLineBudget <= 0) {
-      curLineTruncated = true;
-      truncated = true;
-      return;
-    }
-    const stripLeadingBom = currentLineIndex === 1 && curLine.length === 0 && str.charCodeAt(start) === 0xfeff;
-    const effStart = stripLeadingBom ? start + 1 : start;
+    const remLine = lineCap - curLine.length;
+    if (remLine <= 0) { curTrunc = truncated = true; return; }
+    const effStart = (idx === 1 && !curLine && str.charCodeAt(start) === 0xfeff) ? start + 1 : start;
     const effLen = end - effStart;
     if (effLen <= 0) return;
-    const maxAllowed = Math.min(remainingLineBudget, remainingWindowForLine);
-    if (effLen <= maxAllowed) {
+    const take = Math.min(remLine, remWin);
+    if (effLen <= take) {
       curLine += str.slice(effStart, end);
     } else {
-      curLine += str.slice(effStart, effStart + maxAllowed);
-      curLineTruncated = true;
-      truncated = true;
-      if (remainingWindowForLine <= remainingLineBudget) {
-        const finalText = trimDanglingHighSurrogate(curLine);
-        slice.push(finalText);
-        windowChars += sepCost + finalText.length;
-        curLine = '';
-        hasPendingLineData = false;
-        hasMoreAfter = true;
-        stopReading = true;
-      }
+      curLine += str.slice(effStart, effStart + take);
+      curTrunc = truncated = true;
+      if (remWin <= remLine) pushTruncatedStop(curLine, sepCost);
     }
   };
 
   for await (const rawChunk of lineStream) {
     const chunk = typeof rawChunk === 'string' ? rawChunk : rawChunk.toString('utf8');
     if (!chunk) continue;
-    let pos = 0;
-    if (pendingCR) {
-      pendingCR = false;
-      if (chunk.charCodeAt(0) === 0x0a) {
-        pos = 1;
-      }
-    }
+    let pos = pendingCR && chunk.charCodeAt(0) === 0x0a ? 1 : 0;
+    pendingCR = false;
     while (pos < chunk.length) {
-      if (slice.length >= safeLimit) {
-        hasMoreAfter = true;
-        stopReading = true;
-        break;
-      }
-      const nlIdx = findNextLineBreak(chunk, pos);
-      if (nlIdx === -1) {
-        appendSegment(chunk, pos, chunk.length);
-        break;
-      }
-      if (nlIdx > pos) {
-        appendSegment(chunk, pos, nlIdx);
-        if (stopReading) break;
-      }
-      finalizeCurrentLine();
-      if (stopReading) break;
-      if (chunk.charCodeAt(nlIdx) === 0x0d) {
-        if (nlIdx + 1 < chunk.length) {
-          pos = chunk.charCodeAt(nlIdx + 1) === 0x0a ? nlIdx + 2 : nlIdx + 1;
-        } else {
-          pendingCR = true;
-          pos = nlIdx + 1;
-        }
+      if (slice.length >= safeLimit) { hasMore = stop = true; break; }
+      const lf = chunk.indexOf('\n', pos);
+      const cr = chunk.indexOf('\r', pos);
+      const nl = lf === -1 ? cr : (cr === -1 ? lf : (lf < cr ? lf : cr));
+      if (nl === -1) { appendSeg(chunk, pos, chunk.length); break; }
+      if (nl > pos) { appendSeg(chunk, pos, nl); if (stop) break; }
+      finalizeLine();
+      if (stop) break;
+      if (chunk.charCodeAt(nl) === 0x0d) {
+        if (nl + 1 < chunk.length) pos = chunk.charCodeAt(nl + 1) === 0x0a ? nl + 2 : nl + 1;
+        else { pendingCR = true; pos = nl + 1; }
       } else {
-        pos = nlIdx + 1;
+        pos = nl + 1;
       }
     }
-    if (stopReading) break;
+    if (stop) break;
   }
-
-  if (!stopReading && hasPendingLineData) {
-    if (slice.length >= safeLimit) {
-      hasMoreAfter = true;
-    } else {
-      finalizeCurrentLine();
-    }
+  if (!stop && hasPending) {
+    if (slice.length >= safeLimit) hasMore = true;
+    else finalizeLine();
   }
-
-  return {
-    text: slice.join('\n'),
-    lines: slice.length,
-    eof: !hasMoreAfter,
-    truncated,
-  };
+  return { text: slice.join('\n'), lines: slice.length, eof: !hasMore, truncated };
 }
 
-function waitForStreamClose(stream) {
-  if (!stream || stream.closed || typeof stream.once !== 'function') {
-    return Promise.resolve();
+function destroyStreamSafe(stream) {
+  if (!stream) return;
+  if (typeof stream.listenerCount === 'function' && stream.listenerCount('error') === 0) {
+    stream.on('error', ignoreCleanupError);
   }
-  return new Promise((resolveClose) => {
-    let settled = false;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      stream.off?.('close', finish);
-      resolveClose();
-    };
-    const timer = setTimeout(finish, 250);
-    timer.unref?.();
-    stream.once('close', finish);
-  });
+  if (!stream.destroyed) stream.destroy();
 }
 
-export async function readBoundedLineWindowWithEncoding(
-  rs,
-  {
-    encoding = 'utf8',
-    offset = 1,
-    limit = 400,
-    maxLineChars = MAX_STREAMED_LINE_CHARS,
-    maxWindowChars = MAX_STREAMED_WINDOW_CHARS,
-  } = {},
-) {
+export async function readBoundedLineWindowWithEncoding(rs, { encoding = 'utf8', offset = 1, limit = 400, maxLineChars = MAX_STREAMED_LINE_CHARS, maxWindowChars = MAX_STREAMED_WINDOW_CHARS } = {}) {
   let swapper = null;
   let onRsError = null;
   try {
     let lineStream = rs;
     if (encoding === 'utf16be') {
       swapper = createUtf16BeSwapTransform();
-      onRsError = (err) => {
-        if (swapper && !swapper.destroyed) {
-          swapper.destroy(err);
-        }
-      };
+      onRsError = (err) => { if (swapper && !swapper.destroyed) swapper.destroy(err); };
       rs.on('error', onRsError);
       rs.pipe(swapper);
       lineStream = swapper;
     }
-    return await readBoundedLineWindowFromStream(lineStream, {
-      offset,
-      limit,
-      maxLineChars,
-      maxWindowChars,
-    });
+    return await readBoundedLineWindowFromStream(lineStream, { offset, limit, maxLineChars, maxWindowChars });
   } finally {
     if (swapper) {
       if (onRsError) rs?.off?.('error', onRsError);
       rs?.unpipe?.(swapper);
-      if (typeof swapper.listenerCount === 'function' && swapper.listenerCount('error') === 0) {
-        swapper.on('error', ignoreCleanupError);
-      }
-      if (!swapper.destroyed) swapper.destroy();
+      destroyStreamSafe(swapper);
     }
     if (rs) {
-      const closeWait = waitForStreamClose(rs);
-      if (typeof rs.listenerCount === 'function' && rs.listenerCount('error') === 0) {
-        rs.on('error', ignoreCleanupError);
-      }
-      if (!rs.destroyed) rs.destroy();
-      await closeWait;
+      const waitClose = rs.closed || typeof rs.once !== 'function'
+        ? Promise.resolve()
+        : new Promise((done) => {
+            const finish = () => { clearTimeout(t); rs.off?.('close', finish); done(); };
+            const t = setTimeout(finish, 250);
+            t.unref?.();
+            rs.once('close', finish);
+          });
+      destroyStreamSafe(rs);
+      await waitClose;
     }
   }
 }
 
-export async function readRegularWorkspaceFileWindow(
-  fullPath,
-  {
-    encoding = 'utf8',
-    offset = 1,
-    limit = 400,
-    maxFileBytes = MAX_STREAMED_TEXT_READ_BYTES,
-    maxLineChars = MAX_STREAMED_LINE_CHARS,
-    maxWindowChars = MAX_STREAMED_WINDOW_CHARS,
-  } = {},
-) {
+export async function readRegularWorkspaceFileWindow(fullPath, { encoding = 'utf8', offset = 1, limit = 400, maxFileBytes = MAX_STREAMED_TEXT_READ_BYTES, maxLineChars = MAX_STREAMED_LINE_CHARS, maxWindowChars = MAX_STREAMED_WINDOW_CHARS } = {}) {
   let fh = null;
-  let fhOwnedByStream = false;
+  let ownedByStream = false;
   try {
     const opened = await openRegularWorkspaceFile(fullPath);
     fh = opened.fh;
-    const fdStat = opened.stat;
-    if (fdStat.size > maxFileBytes) {
+    if (opened.stat.size > maxFileBytes) {
       throw new GbridgeError(413, 'gbridge/file_too_large', 'file exceeds 64MB streamed preview cap');
     }
     const streamOpts = encoding === 'utf16be'
-      ? { autoClose: true, highWaterMark: BOUNDED_READ_CHUNK_BYTES, start: 2 }
-      : encoding === 'utf16le'
-        ? { autoClose: true, highWaterMark: BOUNDED_READ_CHUNK_BYTES, start: 2, encoding: 'utf16le' }
-        : { autoClose: true, highWaterMark: BOUNDED_READ_CHUNK_BYTES, encoding: 'utf8' };
+      ? { autoClose: true, highWaterMark: READ_CHUNK_BYTES, start: 2 }
+      : { autoClose: true, highWaterMark: READ_CHUNK_BYTES, ...(encoding === 'utf16le' ? { start: 2, encoding: 'utf16le' } : { encoding: 'utf8' }) };
     const rs = fh.createReadStream(streamOpts);
-    fhOwnedByStream = true;
-    const windowResult = await readBoundedLineWindowWithEncoding(rs, {
-      encoding,
-      offset,
-      limit,
-      maxLineChars,
-      maxWindowChars,
-    });
-    return { ...windowResult, stat: fdStat };
+    ownedByStream = true;
+    const win = await readBoundedLineWindowWithEncoding(rs, { encoding, offset, limit, maxLineChars, maxWindowChars });
+    return { ...win, stat: opened.stat };
   } finally {
-    if (fh && !fhOwnedByStream) {
-      await fh.close().catch(ignoreCleanupError);
-    }
+    if (fh && !ownedByStream) await fh.close().catch(ignoreCleanupError);
   }
 }
 
 export async function atomicWriteContainedFile(realBase, fullPath, dataBuffer, { createParents = true } = {}) {
-  const canonicalBase = typeof realBase === 'string' && realBase
-    ? await realpath(realBase).catch(() => '')
-    : '';
-  if (!canonicalBase) {
-    throw new GbridgeError(400, 'gbridge/validation_error', 'workspace base directory could not be resolved');
-  }
+  const canonicalBase = typeof realBase === 'string' && realBase ? await realpath(realBase).catch(() => '') : '';
+  if (!canonicalBase) throw badReq('workspace base directory could not be resolved');
   const parentDir = dirname(fullPath);
   const leafName = basename(fullPath);
   const preRealParent = resolveRealpathUncached(parentDir);
-  if (!preRealParent || !isWithinRoot(preRealParent, canonicalBase)) {
-    throw new GbridgeError(403, 'gbridge/path_outside_workspace', 'parent directory escapes workspace root');
-  }
-  if (createParents) {
-    await mkdir(parentDir, { recursive: true });
-  }
+  if (!preRealParent || !isWithinRoot(preRealParent, canonicalBase)) throw outsideErr('parent directory escapes workspace root');
+  if (createParents) await mkdir(parentDir, { recursive: true });
   let verifiedParent;
+  try { verifiedParent = await realpath(parentDir); } catch (err) { throw mapFsOpenError(err); }
+  if (!isWithinRoot(verifiedParent, canonicalBase)) throw outsideErr('parent directory escapes workspace root');
+  const targetPath = join(verifiedParent, leafName);
+  let mode = 0o666;
   try {
-    verifiedParent = await realpath(parentDir);
+    const curSt = await lstat(targetPath);
+    assertWritableRegularStat(curSt);
+    mode = curSt.mode & 0o777;
   } catch (err) {
-    if (err?.code === 'ENOENT') {
-      throw new GbridgeError(404, 'gbridge/file_not_found', 'parent directory does not exist');
-    }
-    throw err;
-  }
-  if (!isWithinRoot(verifiedParent, canonicalBase)) {
-    throw new GbridgeError(403, 'gbridge/path_outside_workspace', 'parent directory escapes workspace root');
-  }
-  const verifiedTargetPath = join(verifiedParent, leafName);
-  let existingMode = 0o666;
-  let hasExplicitMode = false;
-  try {
-    const curSt = await lstat(verifiedTargetPath);
-    if (curSt.isSymbolicLink()) {
-      throw new GbridgeError(403, 'gbridge/symlink_not_allowed', 'refusing to write through symbolic link');
-    }
-    if (curSt.isDirectory()) {
-      throw new GbridgeError(400, 'gbridge/not_a_regular_file', 'target path is a directory');
-    }
-    if (!curSt.isFile()) {
-      throw new GbridgeError(400, 'gbridge/not_a_regular_file', 'target path is not a regular file');
-    }
-    existingMode = curSt.mode & 0o777;
-    hasExplicitMode = true;
-  } catch (err) {
-    if (err instanceof GbridgeError) throw err;
-    if (err?.code !== 'ENOENT') throw err;
+    if (err instanceof GbridgeError || err?.code !== 'ENOENT') throw err;
   }
   const tmpPath = join(verifiedParent, `.${leafName}.gb-write-${randomUUID().slice(0, 12)}.tmp`);
   const payload = Buffer.isBuffer(dataBuffer) ? dataBuffer : Buffer.from(dataBuffer ?? '');
   let fh = null;
   let createdTmp = false;
   try {
-    fh = await open(tmpPath, OPEN_WRITE_EXCLUSIVE_FLAGS, hasExplicitMode ? existingMode : 0o666);
+    fh = await open(tmpPath, OPEN_WRITE_EXCL_FLAGS, mode);
     createdTmp = true;
-    let written = 0;
-    while (written < payload.length) {
+    for (let written = 0; written < payload.length;) {
       const { bytesWritten } = await fh.write(payload, written, payload.length - written);
-      if (bytesWritten <= 0) {
-        throw new Error('short write while writing temporary workspace file');
-      }
+      if (bytesWritten <= 0) throw new Error('short write while writing temporary workspace file');
       written += bytesWritten;
     }
     await fh.close();
     fh = null;
-    try {
-      const preRenameSt = await lstat(verifiedTargetPath);
-      if (preRenameSt.isSymbolicLink()) {
-        throw new GbridgeError(403, 'gbridge/symlink_not_allowed', 'refusing to write through symbolic link');
-      }
-      if (preRenameSt.isDirectory()) {
-        throw new GbridgeError(400, 'gbridge/not_a_regular_file', 'target path is a directory');
-      }
-      if (!preRenameSt.isFile()) {
-        throw new GbridgeError(400, 'gbridge/not_a_regular_file', 'target path is not a regular file');
-      }
-    } catch (err) {
-      if (err instanceof GbridgeError) throw err;
-      if (err?.code !== 'ENOENT') throw err;
+    try { assertWritableRegularStat(await lstat(targetPath)); } catch (err) {
+      if (err instanceof GbridgeError || err?.code !== 'ENOENT') throw err;
     }
-    await rename(tmpPath, verifiedTargetPath);
+    await rename(tmpPath, targetPath);
     createdTmp = false;
   } catch (err) {
-    if (fh) {
-      await fh.close().catch(ignoreCleanupError);
-      fh = null;
-    }
-    if (createdTmp) {
-      await unlink(tmpPath).catch(ignoreCleanupError);
-    }
+    if (fh) await fh.close().catch(ignoreCleanupError);
+    if (createdTmp) await unlink(tmpPath).catch(ignoreCleanupError);
     throw err;
   }
   SAFE_REALPATH_CACHE.clear();
-  return lstat(verifiedTargetPath);
+  return lstat(targetPath);
+}
+
+async function readBoundedDiffPreview(fullPath, { emptyZeroHeader = false } = {}) {
+  try {
+    const buf = await readRegularWorkspaceFileBounded(fullPath, MAX_DIFF_PREVIEW_BYTES);
+    if (buf.includes(0)) return { binary: true, oversized: false, additions: 0, patch: 'Binary file added' };
+    const textStr = buf.toString('utf8');
+    const textLines = emptyZeroHeader && textStr.length === 0 ? [] : textStr.split('\n');
+    const preview = textLines.slice(0, 120).map((l) => `+${l}`);
+    if (textLines.length > 120) preview.push(`... (+${textLines.length - 120} more lines)`);
+    return {
+      binary: false,
+      oversized: false,
+      additions: textLines.length,
+      patch: textLines.length === 0 ? '@@ -0,0 +0,0 @@' : `@@ -0,0 +1,${textLines.length} @@\n${preview.join('\n')}`,
+    };
+  } catch (err) {
+    if (err instanceof GbridgeError && err.code === 'gbridge/symlink_not_allowed') {
+      return { binary: false, oversized: false, additions: 0, patch: 'Symlink added' };
+    }
+    if (err instanceof GbridgeError && err.code === 'gbridge/file_too_large') {
+      return { binary: false, oversized: true, additions: 0, patch: 'File exceeds 64 KB preview limit' };
+    }
+    return null;
+  }
 }
 
 function resolveContainedCandidate(baseDir, requestedPath, options = {}) {
-  // Security boundary check: always resolve live realpaths without touching SAFE_REALPATH_CACHE
-  // so symlink swaps cannot bypass containment during any cache TTL window (TOCTOU).
   const realBase = resolveRealpathUncached(baseDir);
   if (!realBase) {
     throw new GbridgeError(400, 'gbridge/validation_error', 'workspace base directory could not be resolved');
@@ -574,13 +376,9 @@ function resolveContainedCandidate(baseDir, requestedPath, options = {}) {
     : '.';
   const reqIsAbs = isAbsolute(cleanRel);
   const candidate = reqIsAbs ? resolve(cleanRel) : resolve(realBase, cleanRel);
-  // Check both lexical resolution and live symlink-resolved target.
   const relLex = relative(realBase, candidate);
   const lexContained = relLex !== '..' && !relLex.startsWith('..' + sep) && !isAbsolute(relLex);
   if (!lexContained) {
-    // Allow absolute paths referencing the exact same workspace through a symlinked ancestor
-    // (e.g. macOS `/tmp/...` when `realBase` is `/private/tmp/...`), provided an ancestor of
-    // `candidate` resolves live to `realBase` and the final target still stays inside `realBase`.
     let aliasedInsideBase = false;
     if (reqIsAbs) {
       let cur = candidate;
@@ -594,9 +392,7 @@ function resolveContainedCandidate(baseDir, requestedPath, options = {}) {
         cur = parent;
       }
     }
-    if (!aliasedInsideBase) {
-      throw new GbridgeError(403, 'gbridge/path_outside_workspace', 'requested path escapes workspace root');
-    }
+    if (!aliasedInsideBase) throw outsideErr();
   }
   return { realBase, candidate, reqIsAbs };
 }
@@ -605,43 +401,36 @@ export function assertContainedWorkspacePath(baseDir, requestedPath) {
   const { realBase, candidate } = resolveContainedCandidate(baseDir, requestedPath);
   const realTarget = resolveRealpathUncached(candidate);
   if (!realTarget || (realTarget !== realBase && !realTarget.startsWith(realBase + sep))) {
-    throw new GbridgeError(403, 'gbridge/path_outside_workspace', 'resolved symlink escapes workspace root');
+    throw outsideErr('resolved symlink escapes workspace root');
   }
   return { realBase, fullPath: realTarget };
 }
 
 export function resolveContainedRpcPath(dirPath, rawPath, options = {}) {
   const allowEmptyDot = options?.allowEmptyDot === true;
-  if (typeof rawPath === 'string' && rawPath.includes('\0')) {
-    throw new GbridgeError(400, 'gbridge/validation_error', 'path must not contain NUL bytes');
-  }
+  if (typeof rawPath === 'string' && rawPath.includes('\0')) throw badReq('path must not contain NUL bytes');
   const trimmed = typeof rawPath === 'string' ? rawPath.trim() : '';
   if (!trimmed) {
     if (allowEmptyDot) {
-      if (dirPath) {
-        assertContainedWorkspacePath(dirPath, '.');
-      }
+      if (dirPath) assertContainedWorkspacePath(dirPath, '.');
       return '.';
     }
-    throw new GbridgeError(400, 'gbridge/validation_error', 'path is required');
+    throw badReq('path is required');
   }
   const segments = trimmed.split(/[\\/]+/).filter(Boolean);
-  if (segments.includes('..')) {
-    throw new GbridgeError(403, 'gbridge/path_outside_workspace', 'requested path escapes workspace root');
-  }
+  if (segments.includes('..')) throw outsideErr();
   const hasWindowsDrive = /^[A-Za-z]:/.test(trimmed);
   const hasUncOrLeadingBackslash = trimmed.startsWith('\\');
   const hasTildePrefix = trimmed.startsWith('~');
   const hasPosixAbs = trimmed.startsWith('/');
   if (!dirPath) {
     if (isAbsolute(trimmed) || hasPosixAbs || hasUncOrLeadingBackslash || hasWindowsDrive || hasTildePrefix) {
-      throw new GbridgeError(403, 'gbridge/path_outside_workspace', 'requested path escapes workspace root');
+      throw outsideErr();
     }
-    const normalized = segments.filter((seg) => seg !== '.').join('/');
-    return normalized || '.';
+    return segments.filter((seg) => seg !== '.').join('/') || '.';
   }
   if (hasTildePrefix || (process.platform !== 'win32' && (hasWindowsDrive || hasUncOrLeadingBackslash))) {
-    throw new GbridgeError(403, 'gbridge/path_outside_workspace', 'requested path escapes workspace root');
+    throw outsideErr();
   }
   const candidateInput = process.platform === 'win32' ? trimmed : trimmed.replace(/\\/g, '/');
   const { realBase, fullPath } = assertContainedWorkspacePath(dirPath, candidateInput);
@@ -656,19 +445,15 @@ export function isProtectedGitPath(relPath) {
 
 export function assertContainedWorkspaceLeafPath(baseDir, requestedPath, options) {
   const { realBase, candidate, reqIsAbs } = resolveContainedCandidate(baseDir, requestedPath, options);
-  if (candidate === realBase) {
-    return { realBase, fullPath: realBase };
-  }
-  const parentDir = dirname(candidate);
-  const leafName = basename(candidate);
-  const realParent = resolveRealpathUncached(parentDir, 0, options);
+  if (candidate === realBase) return { realBase, fullPath: realBase };
+  const realParent = resolveRealpathUncached(dirname(candidate), 0, options);
   if (realParent && (realParent === realBase || realParent.startsWith(realBase + sep))) {
-    return { realBase, fullPath: join(realParent, leafName) };
+    return { realBase, fullPath: join(realParent, basename(candidate)) };
   }
   if (reqIsAbs && resolveRealpathUncached(candidate, 0, options) === realBase) {
     return { realBase, fullPath: realBase };
   }
-  throw new GbridgeError(403, 'gbridge/path_outside_workspace', 'resolved symlink escapes workspace root');
+  throw outsideErr('resolved symlink escapes workspace root');
 }
 
 function expandHomePath(p) {
@@ -682,7 +467,7 @@ function expandHomePath(p) {
   return trimmed;
 }
 
-const SAFE_REALPATH_CACHE = new Map(); // abs -> { ts, value }
+const SAFE_REALPATH_CACHE = new Map();
 const SAFE_REALPATH_TTL_MS = 10_000;
 const SAFE_REALPATH_MAX = 512;
 
@@ -696,8 +481,6 @@ function resolveRealpathUncached(p, depth = 0, options) {
     return realpathSync(abs);
   } catch (err) {
     if (err?.code === 'ELOOP') return '';
-    // Walk up until the deepest existing ancestor (or dangling symlink) is resolved so non-existent
-    // paths beneath an escaping symlink cannot bypass containment checks.
     const trailing = [];
     let cur = abs;
     while (true) {
@@ -709,9 +492,7 @@ function resolveRealpathUncached(p, depth = 0, options) {
             const nextPath = trailing.length > 0 ? join(nextBase, ...trailing) : nextBase;
             return resolveRealpathUncached(nextPath, depth + 1, options);
           }
-        } catch {
-          // Entry does not exist; keep walking up to parent.
-        }
+        } catch { /* ignore */ }
       }
       const parent = dirname(cur);
       if (parent === cur) return abs;
@@ -720,9 +501,7 @@ function resolveRealpathUncached(p, depth = 0, options) {
       try {
         const realAncestor = realpathSync(cur);
         return join(realAncestor, ...trailing);
-      } catch (_ancestorMissing) {
-        // Keep walking up until an existing ancestor directory is found.
-      }
+      } catch { /* ignore */ }
     }
   }
 }
@@ -814,9 +593,7 @@ function isBlockedSystemBrowsePath(realTarget, homeReal, isLocalAndroid) {
 
 export function isBrowseTargetPermitted(realTarget, allowedRoots, homeReal, isLocalAndroid = false) {
   if (!realTarget) return false;
-  // Explicit user home or registered workspace roots always take precedence (e.g. macOS tmpdir under /private/var/folders in tests).
   if (allowedRoots.some((root) => isWithinRoot(realTarget, root))) {
-    // Guard against macOS `/Volumes/Macintosh HD` symlink resolving to `/` or system directories!
     if (realTarget === '/') return false;
     const withinHome = Boolean(homeReal && homeReal !== '/' && isWithinRoot(realTarget, homeReal));
     if (
@@ -861,11 +638,6 @@ function normalizeExplicitWorkspace(w) {
   };
 }
 
-/**
- * Authoritative snapshot of explicit DSH Workspaces + archived/pinned session sets.
- * Reads directly from `ctx.workspaceRegistry` when available (instant & exact),
- * falling back to `workspace/follow` baseline frame (`frame.value.items`).
- */
 export async function readWorkspaceRegistrySnapshot(ctx, gateway, peer) {
   const reg = typeof ctx?.get === 'function' ? ctx.get('workspaceRegistry') : ctx?.workspaceRegistry;
   if (reg && typeof reg.list === 'function') {
@@ -901,9 +673,6 @@ export async function readWorkspaceRegistrySnapshot(ctx, gateway, peer) {
   return { workspaces: [], archivedSessionIds: [], pinnedSessionIds: [] };
 }
 
-/**
- * Ensure a real explicit DSH Workspace exists for `dirPath` (reusing existing one by canonical path).
- */
 export async function ensureExplicitWorkspaceForPath(ctx, gateway, dirPath, { title, peer } = {}) {
   const clean = typeof dirPath === 'string' ? dirPath.trim() : '';
   if (!clean) return null;
@@ -1035,7 +804,6 @@ function splitUnifiedGitDiffByFile(rawDiff) {
     if (!sec.startsWith('diff --git ')) continue;
     const nl = sec.indexOf('\n');
     const header = nl >= 0 ? sec.slice(0, nl) : sec;
-    // Parse `diff --git a/<old> b/<new>` or quoted paths
     let fileKey = null;
     const plusMatch = /^\+\+\+\s+(?:b\/)?"?([^\n"]+)"?$/m.exec(sec);
     if (plusMatch && plusMatch[1] && plusMatch[1] !== '/dev/null') {
@@ -1076,10 +844,6 @@ export function hasGitMarkerUpward(startDir) {
 const EPHEMERAL_SCAN_IGNORED_DIRS = new Set(['.git', 'node_modules', '.registry']);
 const EPHEMERAL_SCAN_IGNORED_FILES = new Set(['.DS_Store', 'Thumbs.db']);
 
-/**
- * Safely collects regular files strictly contained inside an active ephemeral scratch directory.
- * Symlinks whose resolved targets escape `dirPath` are skipped.
- */
 export async function listContainedScratchFiles(
   dirPath,
   { query = '', limit = 60, maxDepth = 6 } = {},
@@ -1150,33 +914,16 @@ export async function fallbackEphemeralScratchDiff(dirPath, scope = 'uncommitted
     let binary = false;
     let oversized = false;
     let additions = 0;
+    let previewInfo = null;
     try {
       assertContainedWorkspacePath(realBase, item.path);
       const { fullPath } = assertContainedWorkspaceLeafPath(realBase, item.path);
-      const buf = await readRegularWorkspaceFileBounded(fullPath, MAX_DIFF_PREVIEW_BYTES);
-      if (buf.includes(0)) {
-        binary = true;
-        patch = 'Binary file added';
-      } else {
-        const textStr = buf.toString('utf8');
-        const textLines = textStr.length === 0 ? [] : textStr.split('\n');
-        additions = textLines.length;
-        const preview = textLines.slice(0, 120).map((l) => `+${l}`);
-        if (textLines.length > 120) preview.push(`... (+${textLines.length - 120} more lines)`);
-        patch = textLines.length === 0
-          ? '@@ -0,0 +0,0 @@'
-          : `@@ -0,0 +1,${textLines.length} @@\n${preview.join('\n')}`;
-      }
-    } catch (err) {
-      if (err instanceof GbridgeError && err.code === 'gbridge/symlink_not_allowed') {
-        patch = 'Symlink added';
-      } else if (err instanceof GbridgeError && err.code === 'gbridge/file_too_large') {
-        oversized = true;
-        patch = 'File exceeds 64 KB preview limit';
-      } else {
-        continue;
-      }
+      previewInfo = await readBoundedDiffPreview(fullPath, { emptyZeroHeader: true });
+    } catch {
+      continue;
     }
+    if (!previewInfo) continue;
+    ({ binary, oversized, additions, patch } = previewInfo);
     files.push({
       path: item.path,
       previousPath: null,
@@ -1210,7 +957,6 @@ export async function fallbackGitDiff(dirPath, scope = 'uncommitted') {
     return { base: null, source: 'git-cli', files: [] };
   }
 
-  // Run ONE batched async git diff instead of up to 80 blocking execFileSync calls (prevents Node event-loop freeze under PRoot!).
   let combinedDiffOut = '';
   try {
     if (scope === 'staged') {
@@ -1228,9 +974,7 @@ export async function fallbackGitDiff(dirPath, scope = 'uncommitted') {
         combinedDiffOut = [stagedPart, unstagedPart].filter(Boolean).join('\n');
       }
     }
-  } catch (_gitDiffErr) {
-    // Fallback to status-only file entries when git diff exits non-zero (e.g. unborn repo/timeout).
-  }
+  } catch { /* ignore */ }
   const diffByFile = splitUnifiedGitDiffByFile(combinedDiffOut);
 
   const files = [];
@@ -1266,26 +1010,9 @@ export async function fallbackGitDiff(dirPath, scope = 'uncommitted') {
     if (untracked) {
       try {
         const { fullPath } = assertContainedWorkspaceLeafPath(dir, filePath);
-        const buf = await readRegularWorkspaceFileBounded(fullPath, MAX_DIFF_PREVIEW_BYTES);
-        if (buf.includes(0)) {
-          binary = true;
-          patch = 'Binary file added';
-        } else {
-          const textLines = buf.toString('utf8').split('\n');
-          additions = textLines.length;
-          const preview = textLines.slice(0, 120).map((l) => `+${l}`);
-          if (textLines.length > 120) preview.push(`... (+${textLines.length - 120} more lines)`);
-          patch = `@@ -0,0 +1,${textLines.length} @@\n${preview.join('\n')}`;
-        }
-      } catch (err) {
-        if (err instanceof GbridgeError && err.code === 'gbridge/symlink_not_allowed') {
-          patch = 'Symlink added';
-        } else if (err instanceof GbridgeError && err.code === 'gbridge/file_too_large') {
-          oversized = true;
-          patch = 'File exceeds 64 KB preview limit';
-        }
-        // Untracked file removed or unreadable mid-diff; emit status metadata without inline patch.
-      }
+        const previewInfo = await readBoundedDiffPreview(fullPath);
+        if (previewInfo) ({ binary, oversized, additions, patch } = previewInfo);
+      } catch { /* ignore */ }
     } else {
       const diffOut = diffByFile.get(filePath) ?? (previousPath ? diffByFile.get(previousPath) : '') ?? '';
       if (/Binary files .* differ/.test(diffOut)) {
@@ -1321,9 +1048,7 @@ export async function fallbackGitDiff(dirPath, scope = 'uncommitted') {
 async function listRecentSessionIds(gateway, peer, limit = 8, ephemeralSessions = null) {
   if (!gateway?.has('session/list')) return [];
   const raw = await gateway.call('session/list', {}, { peer }).catch(() => null);
-  const rawList = Array.isArray(raw)
-    ? raw
-    : (Array.isArray(raw?.items) ? raw.items : (Array.isArray(raw?.sessions) ? raw.sessions : []));
+  const rawList = extractList(raw, 'sessions');
   const list = ephemeralSessions ? ephemeralSessions.filterRawSessions(rawList) : rawList;
   return list
     .filter((s) => !isEphemeralScratchPath(s?.cwd ?? s?.projections?.values?.workingDirectory ?? ''))
@@ -1343,9 +1068,7 @@ function resolveDefaultTimeZone(body) {
   try {
     const resolved = Intl.DateTimeFormat().resolvedOptions().timeZone;
     if (resolved && resolved.includes('/')) return resolved;
-  } catch (_intlErr) {
-    // Minimal ICU build without host TZ database; fall back to UTC.
-  }
+  } catch { /* ignore */ }
   return 'UTC';
 }
 
@@ -1405,8 +1128,6 @@ export function buildWorkspacesListData({ wsSnap = null, rawSessions = [], ephem
     (w) => !isEphemeralScratchPath(w?.rootPath ?? w?.path ?? ''),
   );
   const visibleSessions = ephemeralSessions ? ephemeralSessions.filterRawSessions(rawSessions) : rawSessions;
-  // Deduplicate `safeRealpath` calls per unique path so 50 sessions sharing `/root/workspace`
-  // trigger ONE `realpathSync` instead of 50 redundant container syscalls during `/bootstrap`!
   const realpathMemo = new Map();
   const cachedSafeRealpath = (p) => {
     if (typeof p !== 'string' || !p) return '';
@@ -1523,7 +1244,14 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     }
   });
 
-  // ---------------- Workspaces & Files ----------------
+  const requireDirScope = async (idParam, sessionId, peer) => {
+    const scope = await resolveWorkspaceScope(idParam, sessionId, peer);
+    if (!scope.dirPath) {
+      throw new GbridgeError(403, 'gbridge/workspace_not_allowed', 'requested workspace path is outside allowed roots');
+    }
+    return scope;
+  };
+
   router.get('/workspaces', async (_req, res, { peer }) => {
     const [wsSnap, rawSessionsResp] = await Promise.all([
       readWorkspaceRegistrySnapshot(ctx, gateway, peer),
@@ -1531,11 +1259,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
         ? gateway.call('session/list', {}, { peer }).catch(() => null)
         : null,
     ]);
-    const rawSessions = Array.isArray(rawSessionsResp)
-      ? rawSessionsResp
-      : (Array.isArray(rawSessionsResp?.items)
-          ? rawSessionsResp.items
-          : (Array.isArray(rawSessionsResp?.sessions) ? rawSessionsResp.sessions : []));
+    const rawSessions = extractList(rawSessionsResp, 'sessions');
     const data = buildWorkspacesListData({ wsSnap, rawSessions, ephemeralSessions });
     sendJson(res, 200, { v: 1, ...data });
   }, { domain: 'files' });
@@ -1551,7 +1275,6 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       ...(reqTitle ? { title: reqTitle } : {}),
     }, { peer });
     let norm = normalizeExplicitWorkspace(created?.workspace ?? created);
-    // DSH workspace/create ignores custom `title`; immediately rename when a custom title was requested.
     if (norm?.workspaceId && reqTitle && norm.title !== reqTitle && gateway.has('workspace/rename')) {
       try {
         await gateway.call('workspace/rename', { workspaceId: norm.workspaceId, title: reqTitle }, { peer });
@@ -1561,14 +1284,13 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       }
     }
 
-    // Optionally attach matching ungrouped sessions so they immediately appear grouped in Official WebUI!
     let attachedCount = 0;
     const reg = typeof ctx?.get === 'function' ? ctx.get('workspaceRegistry') : ctx?.workspaceRegistry;
     if (norm?.workspaceId && body.attachMatchingSessions !== false && reg && typeof reg.get === 'function' && gateway.has('session/list')) {
       const entity = reg.get(norm.workspaceId);
       if (entity && typeof entity.attachSession === 'function') {
         const rawSessions = await gateway.call('session/list', {}, { peer }).catch(() => null);
-        const rawList = Array.isArray(rawSessions) ? rawSessions : (rawSessions?.items ?? rawSessions?.sessions ?? []);
+        const rawList = extractList(rawSessions, 'sessions');
         const sessions = ephemeralSessions ? ephemeralSessions.filterRawSessions(rawList) : rawList;
         const targetPath = safeRealpath(norm.path);
         for (const s of sessions) {
@@ -1593,7 +1315,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     const rawSessions = gateway.has('session/list')
       ? await gateway.call('session/list', {}, { peer }).catch(() => [])
       : [];
-    const rawList = Array.isArray(rawSessions) ? rawSessions : (rawSessions?.items ?? rawSessions?.sessions ?? []);
+    const rawList = extractList(rawSessions, 'sessions');
     const sessions = (ephemeralSessions ? ephemeralSessions.filterRawSessions(rawList) : rawList)
       .filter((s) => !isEphemeralScratchPath(s?.cwd ?? s?.projections?.values?.workingDirectory ?? ''));
     const reg = typeof ctx?.get === 'function' ? ctx.get('workspaceRegistry') : ctx?.workspaceRegistry;
@@ -1757,11 +1479,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
           });
           return;
         }
-      } catch (err) {
-        if (err?.details?.upstreamCode !== 'directory-picker/unavailable') {
-          // Fall back gracefully to direct filesystem browse when upstream fails
-        }
-      }
+      } catch { /* ignore */ }
     }
     const fallback = await fallbackBrowseDir(safePath);
     fallback.parent = filterParent(fallback.parent, fallback.path);
@@ -1832,8 +1550,6 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     }
     let dirPath = null;
     const snap = await readWorkspaceRegistrySnapshot(ctx, gateway, peer).catch(() => ({ workspaces: [] }));
-    // Prioritize explicit workspace ID or explicit filesystem path over ambient querySessionId
-    // so browsing Workspace B while Session A is active never resolves back to Workspace A!
     const matched =
       snap.workspaces.find((w) => w.id === idParam || w.workspaceId === idParam) ||
       (requestedReal ? snap.workspaces.find((w) => safeRealpath(w.path) === requestedReal) : null) ||
@@ -1843,13 +1559,11 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       if (matched.path) dirPath = matched.path;
       const wsSessions = Array.isArray(matched.sessionIds) ? matched.sessionIds : [];
       if (sid && !wsSessions.includes(sid)) {
-        // querySessionId belongs to a different workspace — bind to a session inside `matched` instead.
         sid = wsSessions.length > 0 ? wsSessions[wsSessions.length - 1] : null;
       } else if (!sid && wsSessions.length > 0) {
         sid = wsSessions.includes(idParam) ? idParam : wsSessions[wsSessions.length - 1];
       }
     } else if (requestedReal) {
-      // Security confinement: only permit explicit path-based scope if inside a registered workspace or user's $HOME (never `/` or `C:\` root!).
       const homeReal = safeRealpath(homedir());
       const insideRegistered = snap.workspaces.some((w) => {
         const wReal = safeRealpath(w.path);
@@ -1867,9 +1581,6 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     const rawRel = searchParams.get('path');
     const { sid, dirPath, isEphemeral } = await resolveWorkspaceScope(params.id, searchParams.get('sessionId'), peer);
     const rpcPath = resolveContainedRpcPath(dirPath, rawRel, { allowEmptyDot: true });
-    // DSH 0.2.2-rc.5 `workspaceFileScopeId` ONLY resolves a SessionId (never `ws-...` WorkspaceId or filesystem path).
-    // For active ephemeral sessions, browse directly from the verified contained scratch `dirPath`
-    // so an unpersisted/unloaded DSH session can never fall back to the default persistent workspace root.
     const scopeId = sid || (!isFilesystemPath(params.id) && !params.id.startsWith('ws-') ? params.id : null);
     if (!isEphemeral && scopeId && gateway.has('workspaceFiles/list')) {
       try {
@@ -1930,7 +1641,6 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       if (!dirPath) {
         throw new GbridgeError(403, 'gbridge/workspace_not_allowed', 'requested workspace path is outside allowed roots');
       }
-      // Enforce workspace containment before handing off to the search engine.
       const { realBase } = assertContainedWorkspacePath(dirPath, subPath);
       const result = await searchWorkspaceContent(realBase, {
         q,
@@ -2012,6 +1722,10 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       return;
     }
     const relPathClean = relative(realBase, fullPath).replace(/\\/g, '/');
+    const sendBinaryPlaceholder = (bytes, mtimeMs) => sendJson(res, 200, {
+      v: 1,
+      file: { path: relPathClean, binary: true, bytes, ...(mtimeMs !== undefined ? { mtimeMs } : {}), text: '', lines: 0, totalLines: 0, offset, limit, eof: true },
+    });
     let smallRead = null;
     try {
       smallRead = await readRegularWorkspaceFileBounded(fullPath, MAX_SMALL_TEXT_READ_BYTES, {
@@ -2019,15 +1733,12 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
         tooLargeMessage: 'text file exceeds 2MB inline read cap',
       });
     } catch (err) {
-      if (!(err instanceof GbridgeError && err.code === 'gbridge/file_too_large')) {
-        throw err;
-      }
+      if (!(err instanceof GbridgeError && err.code === 'gbridge/file_too_large')) throw err;
       if (Number(err?.details?.size) > MAX_STREAMED_TEXT_READ_BYTES) {
         throw new GbridgeError(413, 'gbridge/file_too_large', 'file exceeds 64MB streamed preview cap');
       }
     }
     if (!smallRead) {
-      // Probe first 4KB via fd-level O_NOFOLLOW bounded read before streaming line window!
       const { buffer: probeBuf, stat: probeStat } = await readRegularWorkspaceFileBounded(
         fullPath,
         LARGE_FILE_PROBE_BYTES,
@@ -2039,20 +1750,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       const isUtf16Le = probeBuf.length >= 2 && probeBuf[0] === 0xff && probeBuf[1] === 0xfe;
       const isUtf16Be = probeBuf.length >= 2 && probeBuf[0] === 0xfe && probeBuf[1] === 0xff;
       if (!isUtf16Le && !isUtf16Be && probeBuf.includes(0)) {
-        sendJson(res, 200, {
-          v: 1,
-          file: {
-            path: relPathClean,
-            binary: true,
-            bytes: probeStat.size,
-            text: '',
-            lines: 0,
-            totalLines: 0,
-            offset,
-            limit,
-            eof: true,
-          },
-        });
+        sendBinaryPlaceholder(probeStat.size);
         return;
       }
       const encoding = isUtf16Be ? 'utf16be' : (isUtf16Le ? 'utf16le' : 'utf8');
@@ -2085,21 +1783,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     const isUtf16Be = rawBuf.length >= 2 && rawBuf[0] === 0xfe && rawBuf[1] === 0xff;
     const sample = rawBuf.subarray(0, Math.min(rawBuf.length, 8192));
     if (!isUtf16Le && !isUtf16Be && sample.includes(0)) {
-      sendJson(res, 200, {
-        v: 1,
-        file: {
-          path: relPathClean,
-          binary: true,
-          bytes: st.size,
-          mtimeMs: st.mtimeMs,
-          text: '',
-          lines: 0,
-          totalLines: 0,
-          offset,
-          limit,
-          eof: true,
-        },
-      });
+      sendBinaryPlaceholder(st.size, st.mtimeMs);
       return;
     }
     let decodedText;
@@ -2153,10 +1837,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     if (typeof body.content !== 'string') {
       throw new GbridgeError(400, 'gbridge/validation_error', 'string content is required');
     }
-    const { dirPath } = await resolveWorkspaceScope(params.id, body.sessionId || searchParams.get('sessionId'), peer);
-    if (!dirPath) {
-      throw new GbridgeError(403, 'gbridge/workspace_not_allowed', 'requested workspace path is outside allowed roots');
-    }
+    const { dirPath } = await requireDirScope(params.id, body.sessionId || searchParams.get('sessionId'), peer);
     const { realBase, fullPath: resolvedFullPath } = assertContainedWorkspacePath(dirPath, reqPath);
     assertNotProtectedGitInternal(realBase, resolvedFullPath);
     const { fullPath } = assertContainedWorkspaceLeafPath(dirPath, reqPath);
@@ -2198,10 +1879,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     if (!action || !reqPath) {
       throw new GbridgeError(400, 'gbridge/validation_error', 'action and path are required');
     }
-    const { dirPath } = await resolveWorkspaceScope(params.id, body.sessionId || searchParams.get('sessionId'), peer);
-    if (!dirPath) {
-      throw new GbridgeError(403, 'gbridge/workspace_not_allowed', 'requested workspace path is outside allowed roots');
-    }
+    const { dirPath } = await requireDirScope(params.id, body.sessionId || searchParams.get('sessionId'), peer);
     const useLeafOnly = action === 'delete' || action === 'rename';
     if (!useLeafOnly) {
       const { realBase: resolvedBase, fullPath: resolvedFullPath } = assertContainedWorkspacePath(dirPath, reqPath);
@@ -2323,10 +2001,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     const path = searchParams.get('path');
     if (!path) throw new GbridgeError(400, 'gbridge/validation_error', 'query param path is required');
     const maxEntries = parseIntClamped(searchParams.get('maxEntries') ?? 2000, 2000, 1, 5000);
-    const { dirPath } = await resolveWorkspaceScope(params.id, searchParams.get('sessionId'), peer);
-    if (!dirPath) {
-      throw new GbridgeError(403, 'gbridge/workspace_not_allowed', 'requested workspace path is outside allowed roots');
-    }
+    const { dirPath } = await requireDirScope(params.id, searchParams.get('sessionId'), peer);
     const { realBase, fullPath } = assertContainedWorkspacePath(dirPath, path);
     let st;
     try {
@@ -2356,10 +2031,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     if (!path || !entry) {
       throw new GbridgeError(400, 'gbridge/validation_error', 'query params path and entry are required');
     }
-    const { dirPath } = await resolveWorkspaceScope(params.id, searchParams.get('sessionId'), peer);
-    if (!dirPath) {
-      throw new GbridgeError(403, 'gbridge/workspace_not_allowed', 'requested workspace path is outside allowed roots');
-    }
+    const { dirPath } = await requireDirScope(params.id, searchParams.get('sessionId'), peer);
     const { fullPath } = assertContainedWorkspacePath(dirPath, path);
     try {
       const { readArchiveEntry } = await loadArchiveInspector();
@@ -2785,7 +2457,6 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     }
   }, { domain: 'files' });
 
-  // Shadow Checkpoints: GC-safe Git tree snapshots (including untracked files!) without touching HEAD/index/stash
   async function resolveGitMetaDir(gitRoot, execOpts) {
     const rawGitDir = (await runGitAsync(['rev-parse', '--git-dir'], { ...execOpts, cwd: gitRoot })).trim();
     return isAbsolute(rawGitDir) ? rawGitDir : resolve(gitRoot, rawGitDir);
@@ -2873,41 +2544,25 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
   }
 
   function validateCheckpointRestorePaths(gitRoot, rawPaths) {
-    if (!Array.isArray(rawPaths)) {
-      throw new GbridgeError(400, 'gbridge/validation_error', 'paths must be an array of relative file paths');
-    }
+    if (!Array.isArray(rawPaths)) throw badReq('paths must be an array of relative file paths');
     const out = [];
     const seen = new Set();
     for (const raw of rawPaths) {
-      if (typeof raw !== 'string' || !raw.trim()) {
-        throw new GbridgeError(400, 'gbridge/validation_error', 'restore path must be a non-empty relative path');
-      }
+      if (typeof raw !== 'string' || !raw.trim()) throw badReq('restore path must be a non-empty relative path');
       const trimmed = raw.trim();
-      if (trimmed.includes('\0')) {
-        throw new GbridgeError(400, 'gbridge/validation_error', 'restore path must not contain NUL bytes');
-      }
-      if (
-        isAbsolute(trimmed) ||
-        trimmed.startsWith('/') ||
-        trimmed.startsWith('\\') ||
-        trimmed.startsWith('~') ||
-        /^[A-Za-z]:/.test(trimmed)
-      ) {
-        throw new GbridgeError(403, 'gbridge/path_outside_workspace', `absolute restore path is forbidden: ${trimmed}`);
+      if (trimmed.includes('\0')) throw badReq('restore path must not contain NUL bytes');
+      if (isAbsolute(trimmed) || trimmed.startsWith('/') || trimmed.startsWith('\\') || trimmed.startsWith('~') || /^[A-Za-z]:/.test(trimmed)) {
+        throw outsideErr(`absolute restore path is forbidden: ${trimmed}`);
       }
       const segments = trimmed.split(/[\\/]+/).filter(Boolean);
-      if (segments.length === 0 || segments.some((seg) => seg === '..')) {
-        throw new GbridgeError(403, 'gbridge/path_outside_workspace', `restore path traversal is forbidden: ${trimmed}`);
-      }
+      if (segments.length === 0 || segments.some((seg) => seg === '..')) throw outsideErr(`restore path traversal is forbidden: ${trimmed}`);
       const normalized = segments.filter((seg) => seg !== '.').join('/');
-      if (!normalized || isProtectedGitPath(normalized)) {
-        throw new GbridgeError(403, 'gbridge/path_outside_workspace', `invalid restore path: ${trimmed}`);
-      }
+      if (!normalized || isProtectedGitPath(normalized)) throw outsideErr(`invalid restore path: ${trimmed}`);
       const { realBase, fullPath } = assertContainedWorkspaceLeafPath(gitRoot, normalized);
       assertContainedWorkspacePath(gitRoot, normalized);
       const rel = relative(realBase, fullPath).replace(/\\/g, '/');
       if (!rel || rel === '.' || rel === '..' || rel.startsWith('../') || isProtectedGitPath(rel)) {
-        throw new GbridgeError(403, 'gbridge/path_outside_workspace', `restore path escapes workspace root: ${trimmed}`);
+        throw outsideErr(`restore path escapes workspace root: ${trimmed}`);
       }
       if (!seen.has(rel)) {
         seen.add(rel);
@@ -2983,7 +2638,6 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       throw new GbridgeError(404, 'gbridge/checkpoint_not_found', `checkpoint ${targetId} not found`);
     }
 
-    // Strictly read-only diff against workspace & .git: keep ephemeral index in os.tmpdir().
     const tmpIdx = join(tmpdir(), `gb-ckpt-diff-idx-${randomUUID().slice(0, 12)}`);
     const idxEnv = { ...process.env, GIT_INDEX_FILE: tmpIdx };
     const idxOpts = { ...rootOpts, env: idxEnv };
@@ -3115,9 +2769,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
                   : header;
               }
             }
-          } catch {
-            // File disappeared or unreadable during diff; keep metadata entry cleanly.
-          }
+          } catch { /* ignore */ }
         }
 
         const fileBudget = Math.min(MAX_CHECKPOINT_DIFF_FILE_BYTES, remainingTotalBytes);
@@ -3208,7 +2860,6 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
           pathsToCheckout.push(tf);
         }
       }
-      // Remove files added after checkpoint that were explicitly selected for rollback.
       for (const relFile of currentFiles) {
         if (!targetFileSet.has(relFile) && matchesSelected(relFile)) {
           await removeWorkspacePathSafely(gitRoot, relFile);
@@ -3242,7 +2893,6 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       return;
     }
 
-    // Full restore: materialize exact treeSha into working directory and remove files created after that snapshot.
     for (const relFile of currentFiles) {
       if (!targetFileSet.has(relFile)) {
         await removeWorkspacePathSafely(gitRoot, relFile);
@@ -3278,7 +2928,6 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     sendJson(res, 200, { v: 1, deleted: next.length !== list.length });
   }, { domain: 'files' });
 
-  // ---------------- Pocket IDE: Live :PORT Sniffer & HTTP Reverse Proxy Preview ----------------
   function hintForDevPort(port) {
     if (port === 5173 || port === 5174 || port === 4173) return 'Vite';
     if (port === 3000 || port === 3001) return 'Web / Next.js';
@@ -3292,111 +2941,53 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
   }
 
   async function discoverListeningLoopbackPorts(excludedPorts = new Set()) {
-    const found = new Map(); // port -> { port, address, label }
-    const skipPort = (p) => (
-      !Number.isInteger(p) ||
-      p < 1024 ||
-      p > 65535 ||
-      p === 5037 || // ADB server
-      (p >= 3081 && p <= 3099 && excludedPorts.has(p)) ||
-      excludedPorts.has(p)
-    );
+    const found = new Map();
+    const recordPort = (port, address = '127.0.0.1') => {
+      if (!Number.isInteger(port) || port < 1024 || port > 65535 || port === 5037 || excludedPorts.has(port)) return;
+      if (!found.has(port)) found.set(port, { port, address, frameworkHint: hintForDevPort(port) });
+    };
     const parseProcNetTcp = (raw, isV6 = false) => {
-      const lines = raw.split('\n').slice(1);
-      for (const line of lines) {
+      for (const line of raw.split('\n').slice(1)) {
         const cols = line.trim().split(/\s+/);
-        if (cols.length < 4) continue;
-        // st === '0A' is TCP_LISTEN
-        if (cols[3].toUpperCase() !== '0A') continue;
+        if (cols.length < 4 || cols[3].toUpperCase() !== '0A') continue;
         const localParts = cols[1].split(':');
-        if (localParts.length !== 2) continue;
-        const port = parseInt(localParts[1], 16);
-        if (skipPort(port)) continue;
-        if (!found.has(port)) {
-          found.set(port, {
-            port,
-            address: isV6 ? '::1' : '127.0.0.1',
-            frameworkHint: hintForDevPort(port),
-          });
-        }
+        if (localParts.length === 2) recordPort(parseInt(localParts[1], 16), isV6 ? '::1' : '127.0.0.1');
       }
     };
     let readProc = false;
     for (const [procFile, isV6] of [['/proc/net/tcp', false], ['/proc/net/tcp6', true]]) {
       if (existsSync(procFile)) {
-        try {
-          parseProcNetTcp(await readFile(procFile, 'utf8'), isV6);
-          readProc = true;
-        } catch (_procErr) {
-          // Non-fatal: /proc/net/tcp may be restricted in hardened sandboxes.
-        }
+        try { parseProcNetTcp(await readFile(procFile, 'utf8'), isV6); readProc = true; } catch { /* ignore */ }
       }
     }
     if (!readProc && process.platform === 'darwin' && process.env.GBRIDGE_LOCAL_IOS !== '1') {
       let stdout = '';
       for (const lsofBin of ['lsof', '/usr/sbin/lsof']) {
         try {
-          const res = await execFileAsync(lsofBin, ['-nP', '-iTCP', '-sTCP:LISTEN', '-F', 'pn'], {
-            encoding: 'utf8',
-            timeout: 1800,
-            maxBuffer: 2 * 1024 * 1024,
-          });
-          stdout = String(res.stdout || '');
+          stdout = String((await execFileAsync(lsofBin, ['-nP', '-iTCP', '-sTCP:LISTEN', '-F', 'pn'], { encoding: 'utf8', timeout: 1800, maxBuffer: 2 * 1024 * 1024 })).stdout || '');
           break;
-        } catch (_lsofErr) {
-          // Try next candidate path (/usr/sbin/lsof when Electron GUI PATH omits /usr/sbin).
-        }
+        } catch { /* ignore */ }
       }
       for (const line of stdout.split('\n')) {
         if (!line.startsWith('n')) continue;
         const m = /:(\d+)$/.exec(line.trim());
-        if (!m) continue;
-        const port = Number(m[1]);
-        if (skipPort(port)) continue;
-        if (!found.has(port)) {
-          found.set(port, {
-            port,
-            address: '127.0.0.1',
-            frameworkHint: hintForDevPort(port),
-          });
-        }
+        if (m) recordPort(Number(m[1]));
       }
     } else if (!readProc && process.platform === 'win32') {
       try {
-        const { stdout } = await execFileAsync('netstat', ['-ano', '-p', 'TCP'], {
-          encoding: 'utf8',
-          timeout: 2200,
-          maxBuffer: 2 * 1024 * 1024,
-        });
+        const { stdout } = await execFileAsync('netstat', ['-ano', '-p', 'TCP'], { encoding: 'utf8', timeout: 2200, maxBuffer: 2 * 1024 * 1024 });
         for (const line of String(stdout || '').split(/\r?\n/)) {
           const trimmed = line.trim();
           if (!trimmed.toUpperCase().startsWith('TCP')) continue;
           const cols = trimmed.split(/\s+/);
           if (cols.length < 4 || cols[3].toUpperCase() !== 'LISTENING') continue;
-          const localAddr = cols[1];
-          const m = /:(\d+)$/.exec(localAddr);
-          if (!m) continue;
-          const port = Number(m[1]);
-          if (skipPort(port)) continue;
-          if (!found.has(port)) {
-            found.set(port, {
-              port,
-              address: '127.0.0.1',
-              frameworkHint: hintForDevPort(port),
-            });
-          }
+          const m = /:(\d+)$/.exec(cols[1]);
+          if (m) recordPort(Number(m[1]));
         }
-      } catch (_winNetstatErr) {
-        // Non-fatal: netstat may be unavailable in constrained environments.
-      }
+      } catch { /* ignore */ }
     }
-    // Prioritize well-known frontend dev ports first, then ascending port number
     const preferred = new Set([5173, 3000, 8080, 8000, 4321, 5174, 4173, 5000, 7860, 8501]);
-    return [...found.values()].sort((a, b) => {
-      const ap = preferred.has(a.port) ? 0 : 1;
-      const bp = preferred.has(b.port) ? 0 : 1;
-      return ap - bp || a.port - b.port;
-    });
+    return [...found.values()].sort((a, b) => (preferred.has(a.port) ? 0 : 1) - (preferred.has(b.port) ? 0 : 1) || a.port - b.port);
   }
 
   const MAX_PREVIEW_RESPONSE_BYTES = 24 * 1024 * 1024;
@@ -3454,11 +3045,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     const rawPathname = qIdx >= 0 ? rawNoHash.slice(0, qIdx) : rawNoHash;
     const rawQueryPart = qIdx >= 0 ? rawNoHash.slice(qIdx + 1) : '';
     let normalizedRawPathname = rawPathname;
-    try {
-      normalizedRawPathname = new URL(rawUrlStr, 'http://gbridge.local').pathname;
-    } catch {
-      // Keep rawPathname as-is if URL parsing fails.
-    }
+    try { normalizedRawPathname = new URL(rawUrlStr, 'http://gbridge.local').pathname; } catch { /* ignore */ }
     const hadTrailingSlash = normalizedRawPathname.length > 1 && normalizedRawPathname.endsWith('/');
     const previewPrefixMatch = /^(?:\/gbridge\/v1)?\/preview\/[^/]+(\/.*)?$/.exec(normalizedRawPathname);
     let restPath;
@@ -3510,7 +3097,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
 
     const fwdHeaders = {
       host: `localhost:${port}`,
-      'accept-encoding': 'identity', // uncompressed so Flutter loopback proxy can inject inspector script cleanly
+      'accept-encoding': 'identity',
     };
     for (const hdr of ['accept', 'accept-language', 'content-type', 'user-agent', 'cache-control']) {
       const safeVal = sanitizePreviewHeaderValue(req.headers?.[hdr]);
@@ -3689,7 +3276,6 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
           return;
         } catch (_v6Err) {
           if (_v6Err instanceof GbridgeError) throw _v6Err;
-          // Report original 502 unreachable error below.
         }
       }
       if (firstErr instanceof GbridgeError) throw firstErr;
@@ -3707,7 +3293,6 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
   router.patch('/preview/:port/:rest*', handlePortPreviewProxy, { domain: 'files' });
   router.delete('/preview/:port/:rest*', handlePortPreviewProxy, { domain: 'files' });
 
-  // Helper to list currently live/in-memory agent session IDs without resuming cold historical sessions.
   const listLiveAgentIdsIfAvailable = () => {
     const agents = ctx?.get?.('agents');
     if (!agents || typeof agents !== 'object') return null;
@@ -3828,9 +3413,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       const targetReal = safeRealpath(body.cwd.trim());
       if (targetReal) {
         const raw = await gateway.call('session/list', {}, { peer }).catch(() => null);
-        const list = Array.isArray(raw)
-          ? raw
-          : (Array.isArray(raw?.items) ? raw.items : (Array.isArray(raw?.sessions) ? raw.sessions : []));
+        const list = extractList(raw, 'sessions');
         const visible = ephemeralSessions ? ephemeralSessions.filterRawSessions(list) : list;
         const matchedSession = visible.find((s) => {
           const sCwd = s?.cwd ?? s?.projections?.values?.workingDirectory ?? s?.projections?.workingDirectory;
@@ -3945,8 +3528,6 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
         }, { peer });
       }
     }
-    // Note: in DSH 0.2.2-rc.5 `terminal/retain` is a stream endpoint (`mode: 'stream'`) managed via
-    // WS terminal channel subscriptions; never invoke it as unary RPC.
     sendJson(res, 200, { v: 1, results });
   }, { domain: 'terminal' });
 
@@ -3995,8 +3576,6 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
         }
       }
     }
-    // DSH 0.2.2-rc.5 `subagents/prompt` strictCodec allows ONLY:
-    // `{ requestId, childSessionId, delivery, content, clientTimeZone? }` (NO `mode` or `parentSessionId`).
     const requestObj = {
       requestId: String(src.requestId || body.requestId || randomUUID()),
       childSessionId: params.id,
@@ -4045,8 +3624,6 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       return;
     }
     if (!explicitSid) {
-      // Fast-path: check direct `ctx.jobs` service or live in-memory agents so cold-start Stage 2
-      // NEVER wakes up to 8 dormant historical sessions just to discover 0 running jobs!
       const jobsSvc = ctx?.get?.('jobs');
       if (jobsSvc && typeof jobsSvc.list === 'function') {
         try {
@@ -4055,9 +3632,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
             sendJson(res, 200, { v: 1, jobs: direct });
             return;
           }
-        } catch {
-          // Fall through to agent/RPC path.
-        }
+        } catch { /* ignore */ }
       }
     }
     const liveIds = !explicitSid ? listLiveAgentIdsIfAvailable() : null;
@@ -4073,9 +3648,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     const settled = await Promise.allSettled(
       sids.map(async (sid) => {
         const frame = await readFirstStreamFrame(gateway, 'job/list', { request: { sessionId: sid } }, peer, 1200);
-        const list = Array.isArray(frame?.jobs)
-          ? frame.jobs
-          : (Array.isArray(frame?.items) ? frame.items : (Array.isArray(frame) ? frame : []));
+        const list = extractList(frame, 'jobs');
         return list.map((j) => {
           const jid = String(j?.id ?? j?.jobId ?? '');
           if (jid) trackBounded(jobSessionMap, jid, sid);
@@ -4114,63 +3687,35 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     sendJson(res, 200, { v: 1, result });
   }, { domain: 'jobs' });
 
-  // ---------------- Schedule (Automation) ----------------
+  const assertScheduleTarget = (target) => {
+    if (target !== undefined && (!target || typeof target !== 'object' || Array.isArray(target) || typeof target.kind !== 'string' || !target.kind.trim())) {
+      throw new GbridgeError(400, 'gbridge/validation_error', 'schedule target must specify a valid kind');
+    }
+  };
+
   router.get('/schedules', async (_req, res, { peer }) => {
     const ep = gateway.has('schedule/catalog') ? 'schedule/catalog' : 'schedule/list';
     const raw = await gateway.call(ep, {}, { peer });
-    const schedules = Array.isArray(raw)
-      ? raw
-      : (Array.isArray(raw?.items) ? raw.items : (Array.isArray(raw?.schedules) ? raw.schedules : []));
-    sendJson(res, 200, { v: 1, schedules });
+    sendJson(res, 200, { v: 1, schedules: extractList(raw, 'schedules') });
   }, { domain: 'schedule' });
 
   router.post('/schedules', async (req, res, { peer }) => {
     const body = await readJsonBody(req);
-    let requestObj;
-    if (body?.request !== undefined) {
-      if (!body.request || typeof body.request !== 'object' || Array.isArray(body.request)) {
-        throw new GbridgeError(400, 'gbridge/validation_error', 'schedule request must be an object');
-      }
-      const reqSrc = body.request;
-      const title = String(reqSrc.title ?? reqSrc.name ?? '').trim();
-      const prompt = String(reqSrc.prompt ?? reqSrc.command ?? '').trim();
-      const timing = resolveScheduleTiming(reqSrc);
-      if (!title) throw new GbridgeError(400, 'gbridge/validation_error', 'schedule title is required');
-      if (!prompt) throw new GbridgeError(400, 'gbridge/validation_error', 'schedule prompt is required');
-      if (!timing) throw new GbridgeError(400, 'gbridge/validation_error', 'schedule timing or cronExpr is required');
-      if (
-        reqSrc.target !== undefined &&
-        (
-          !reqSrc.target ||
-          typeof reqSrc.target !== 'object' ||
-          Array.isArray(reqSrc.target) ||
-          typeof reqSrc.target.kind !== 'string' ||
-          !reqSrc.target.kind.trim()
-        )
-      ) {
-        throw new GbridgeError(400, 'gbridge/validation_error', 'schedule target must specify a valid kind');
-      }
-      requestObj = {
-        ...reqSrc,
-        title: title.slice(0, 120),
-        prompt,
-        timing,
-        target: reqSrc.target ?? resolveScheduleTarget(reqSrc),
-      };
-    } else {
-      const title = String(body.title ?? body.name ?? '').trim();
-      const prompt = String(body.prompt ?? body.command ?? '').trim();
-      const timing = resolveScheduleTiming(body);
-      if (!title) throw new GbridgeError(400, 'gbridge/validation_error', 'schedule title is required');
-      if (!prompt) throw new GbridgeError(400, 'gbridge/validation_error', 'schedule prompt is required');
-      if (!timing) throw new GbridgeError(400, 'gbridge/validation_error', 'schedule timing or cronExpr is required');
-      requestObj = {
-        title: title.slice(0, 120),
-        prompt,
-        timing,
-        target: resolveScheduleTarget(body),
-      };
+    const hasWrapped = body?.request !== undefined;
+    if (hasWrapped && (!body.request || typeof body.request !== 'object' || Array.isArray(body.request))) {
+      throw new GbridgeError(400, 'gbridge/validation_error', 'schedule request must be an object');
     }
+    const src = hasWrapped ? body.request : body;
+    const title = String(src.title ?? src.name ?? '').trim();
+    const prompt = String(src.prompt ?? src.command ?? '').trim();
+    const timing = resolveScheduleTiming(src);
+    if (!title) throw new GbridgeError(400, 'gbridge/validation_error', 'schedule title is required');
+    if (!prompt) throw new GbridgeError(400, 'gbridge/validation_error', 'schedule prompt is required');
+    if (!timing) throw new GbridgeError(400, 'gbridge/validation_error', 'schedule timing or cronExpr is required');
+    if (hasWrapped) assertScheduleTarget(src.target);
+    const requestObj = hasWrapped
+      ? { ...src, title: title.slice(0, 120), prompt, timing, target: src.target ?? resolveScheduleTarget(src) }
+      : { title: title.slice(0, 120), prompt, timing, target: resolveScheduleTarget(src) };
     const created = await gateway.call('schedule/create', { request: requestObj }, { peer });
     sendJson(res, 201, { v: 1, schedule: created });
   }, { domain: 'schedule' });
@@ -4194,90 +3739,49 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     if (ep === 'schedule/edit') {
       let requestObj;
       if (body?.request !== undefined) {
-        if (!body.request || typeof body.request !== 'object' || Array.isArray(body.request)) {
-          throw new GbridgeError(400, 'gbridge/validation_error', 'schedule request must be an object');
-        }
+        if (!body.request || typeof body.request !== 'object' || Array.isArray(body.request)) throw badReq('schedule request must be an object');
         const reqSrc = body.request;
-        if (reqSrc.action !== 'update' && reqSrc.action !== 'delete') {
-          throw new GbridgeError(400, 'gbridge/validation_error', 'schedule edit action must be update or delete');
-        }
-        if (
-          reqSrc.expectedUpdatedAt !== undefined &&
-          reqSrc.expectedUpdatedAt !== null &&
-          typeof reqSrc.expectedUpdatedAt !== 'string' &&
-          typeof reqSrc.expectedUpdatedAt !== 'number'
-        ) {
-          throw new GbridgeError(400, 'gbridge/validation_error', 'schedule expectedUpdatedAt must be a string or number');
+        if (reqSrc.action !== 'update' && reqSrc.action !== 'delete') throw badReq('schedule edit action must be update or delete');
+        if (reqSrc.expectedUpdatedAt != null && typeof reqSrc.expectedUpdatedAt !== 'string' && typeof reqSrc.expectedUpdatedAt !== 'number') {
+          throw badReq('schedule expectedUpdatedAt must be a string or number');
         }
         if (reqSrc.action === 'delete') {
-          requestObj = {
-            id: params.id,
-            action: 'delete',
-            ...(reqSrc.expectedUpdatedAt ? { expectedUpdatedAt: reqSrc.expectedUpdatedAt } : {}),
-          };
+          requestObj = { id: params.id, action: 'delete', ...(reqSrc.expectedUpdatedAt ? { expectedUpdatedAt: reqSrc.expectedUpdatedAt } : {}) };
         } else {
-          if (!reqSrc.patch || typeof reqSrc.patch !== 'object' || Array.isArray(reqSrc.patch)) {
-            throw new GbridgeError(400, 'gbridge/validation_error', 'schedule update patch must be an object');
-          }
+          if (!reqSrc.patch || typeof reqSrc.patch !== 'object' || Array.isArray(reqSrc.patch)) throw badReq('schedule update patch must be an object');
           const patchSrc = reqSrc.patch;
           const patch = { ...patchSrc };
           if (patchSrc.title !== undefined || patchSrc.name !== undefined) {
             const rawTitle = patchSrc.title !== undefined ? patchSrc.title : patchSrc.name;
             const title = typeof rawTitle === 'string' ? rawTitle.trim() : '';
-            if (!title) throw new GbridgeError(400, 'gbridge/validation_error', 'schedule title must be a non-empty string');
+            if (!title) throw badReq('schedule title must be a non-empty string');
             patch.title = title.slice(0, 120);
           }
           if (patchSrc.prompt !== undefined || patchSrc.command !== undefined) {
             const rawPrompt = patchSrc.prompt !== undefined ? patchSrc.prompt : patchSrc.command;
             const prompt = typeof rawPrompt === 'string' ? rawPrompt.trim() : '';
-            if (!prompt) throw new GbridgeError(400, 'gbridge/validation_error', 'schedule prompt must be a non-empty string');
+            if (!prompt) throw badReq('schedule prompt must be a non-empty string');
             patch.prompt = prompt;
           }
           if (patchSrc.timing !== undefined) {
             const timing = resolveScheduleTiming({ timing: patchSrc.timing });
-            if (!timing) throw new GbridgeError(400, 'gbridge/validation_error', 'schedule timing must specify a valid kind');
+            if (!timing) throw badReq('schedule timing must specify a valid kind');
             patch.timing = timing;
           } else {
             const timing = resolveScheduleTiming(patchSrc);
             if (timing) patch.timing = timing;
           }
-          if (
-            patchSrc.target !== undefined &&
-            (
-              !patchSrc.target ||
-              typeof patchSrc.target !== 'object' ||
-              Array.isArray(patchSrc.target) ||
-              typeof patchSrc.target.kind !== 'string' ||
-              !patchSrc.target.kind.trim()
-            )
-          ) {
-            throw new GbridgeError(400, 'gbridge/validation_error', 'schedule target must specify a valid kind');
-          }
-          if (patchSrc.active !== undefined && typeof patchSrc.active !== 'boolean') {
-            throw new GbridgeError(400, 'gbridge/validation_error', 'schedule active must be a boolean');
-          }
+          assertScheduleTarget(patchSrc.target);
+          if (patchSrc.active !== undefined && typeof patchSrc.active !== 'boolean') throw badReq('schedule active must be a boolean');
           if (patchSrc.enabled !== undefined && patchSrc.active === undefined) {
-            if (typeof patchSrc.enabled !== 'boolean') {
-              throw new GbridgeError(400, 'gbridge/validation_error', 'schedule enabled must be a boolean');
-            }
+            if (typeof patchSrc.enabled !== 'boolean') throw badReq('schedule enabled must be a boolean');
             patch.active = patchSrc.enabled;
           }
-          if (Object.keys(patch).length === 0) {
-            throw new GbridgeError(400, 'gbridge/validation_error', 'schedule update patch must not be empty');
-          }
-          requestObj = {
-            id: params.id,
-            action: 'update',
-            patch,
-            ...(reqSrc.expectedUpdatedAt ? { expectedUpdatedAt: reqSrc.expectedUpdatedAt } : {}),
-          };
+          if (Object.keys(patch).length === 0) throw badReq('schedule update patch must not be empty');
+          requestObj = { id: params.id, action: 'update', patch, ...(reqSrc.expectedUpdatedAt ? { expectedUpdatedAt: reqSrc.expectedUpdatedAt } : {}) };
         }
       } else if (body?.action === 'delete') {
-        requestObj = {
-          id: params.id,
-          action: 'delete',
-          ...(body.expectedUpdatedAt ? { expectedUpdatedAt: body.expectedUpdatedAt } : {}),
-        };
+        requestObj = { id: params.id, action: 'delete', ...(body.expectedUpdatedAt ? { expectedUpdatedAt: body.expectedUpdatedAt } : {}) };
       } else {
         const patch = body?.patch && typeof body.patch === 'object' ? { ...body.patch } : {};
         if (typeof body.title === 'string' && body.title.trim()) patch.title = body.title.trim();
@@ -4288,12 +3792,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
         if (body.target && typeof body.target === 'object') patch.target = body.target;
         if (typeof body.active === 'boolean') patch.active = body.active;
         else if (typeof body.enabled === 'boolean') patch.active = body.enabled;
-        requestObj = {
-          id: params.id,
-          action: 'update',
-          patch,
-          ...(body.expectedUpdatedAt ? { expectedUpdatedAt: body.expectedUpdatedAt } : {}),
-        };
+        requestObj = { id: params.id, action: 'update', patch, ...(body.expectedUpdatedAt ? { expectedUpdatedAt: body.expectedUpdatedAt } : {}) };
       }
       const result = await gateway.call('schedule/edit', { request: requestObj }, { peer });
       sendJson(res, 200, { v: 1, result });

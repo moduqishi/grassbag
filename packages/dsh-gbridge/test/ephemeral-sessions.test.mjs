@@ -3090,3 +3090,231 @@ test('ancestor symlink (macOS /var -> /private/var semantics) allows v1 recovery
   assert.ok(alloc2.workDir.startsWith(mgr2.realEphemeralRootDir), 'must skip symlinked fallback root and use primary root');
   mgr2.abortPendingAllocation(alloc2);
 });
+
+test('temporary workspace end-to-end: writable, survives turn completion & session refreshes, visible across multi-turn tree/read/changes/references, blocks symlink escape, purges only on exit', async (t) => {
+  const sandboxRoot = mkdtempSync(join(tmpdir(), 'gb-ephem-e2e-vis-'));
+  const dshHome = join(sandboxRoot, 'dsh-home');
+  const ephemRoot = join(sandboxRoot, 'ephem-root');
+  const persistentWs = join(sandboxRoot, 'persistent-ws');
+  const outsideDir = join(sandboxRoot, 'outside-secret');
+  mkdirSync(dshHome, { recursive: true });
+  mkdirSync(ephemRoot, { recursive: true });
+  mkdirSync(persistentWs, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+  writeFileSync(join(persistentWs, 'persistent-only.txt'), 'DO NOT LEAK PERSISTENT WS\n', 'utf8');
+  writeFileSync(join(outsideDir, 'secret.txt'), 'TOP SECRET OUTSIDE\n', 'utf8');
+  t.after(() => {
+    rmSync(sandboxRoot, { recursive: true, force: true });
+  });
+
+  let createdCwd = '';
+  const ephemSid = 'ephem-e2e-vis-1';
+  const permHistory = [];
+
+  const endpoints = {
+    'session/create': async (args) => {
+      createdCwd = args?.cwd || '';
+      return { sessionId: ephemSid, cwd: createdCwd };
+    },
+    'session/list': async () => [
+      { sessionId: 'normal-sess-1', title: '普通会话', cwd: persistentWs, updatedAt: Date.now() },
+      { sessionId: ephemSid, title: '临时聊天', cwd: createdCwd, updatedAt: Date.now() },
+    ],
+    'session/page': async () => ({ records: [], hasMore: false }),
+    'session/delete': async () => ({ ok: true }),
+    'workspace/list': async () => [
+      { workspaceId: 'ws-persist', path: persistentWs, title: 'Persistent', sessionIds: ['normal-sess-1'] },
+    ],
+    'commands/execute': async (args) => {
+      permHistory.push(args?.line || '');
+      return { matched: true, result: { kind: 'success', text: 'ok' } };
+    },
+    // Deliberately return persistent workspace entries if mistakenly called for an ephemeral session!
+    'workspaceFiles/list': async () => ({
+      path: '',
+      entries: [{ name: 'persistent-only.txt', type: 'file', path: 'persistent-only.txt' }],
+    }),
+    'workspaceFiles/read': async () => ({
+      path: 'persistent-only.txt',
+      text: 'DO NOT LEAK PERSISTENT WS\n',
+      eof: true,
+    }),
+    'fileReferences/list': async () => [],
+    'sessionReferenceResolver/candidates': async () => [
+      { sessionId: 'normal-sess-1', title: '普通会话', cwd: persistentWs },
+    ],
+  };
+
+  const gateway = {
+    has: (ep) => Object.prototype.hasOwnProperty.call(endpoints, ep),
+    call: async (ep, args) => {
+      if (!endpoints[ep]) throw new Error(`unexpected rpc ${ep}`);
+      return endpoints[ep](args);
+    },
+  };
+  const ctx = {
+    get: (k) => (k === 'connection' ? { operator: { id: 'peer-1' }, admit: () => ({ peer: { id: 'peer-1' } }) } : undefined),
+  };
+
+  const core = createGbridgeCore(ctx, {
+    gateway,
+    dshHome,
+    ephemeralRootDir: ephemRoot,
+    ephemeralOrphanTtlMs: 60_000,
+  });
+  t.after(() => core.dispose());
+
+  // 1. Create temporary session with workspace-write permission
+  const createRes = createHttpRes();
+  await core.handleHttp(
+    createHttpReq('POST', '/gbridge/v1/sessions', {
+      body: { ephemeral: true, permission: 'workspace-write' },
+    }),
+    createRes,
+  );
+  assert.equal(createRes.statusCode, 201);
+  assert.equal(createRes.json?.session?.sessionId, ephemSid);
+  assert.equal(createRes.json?.session?.ephemeral, true);
+  assert.ok(createdCwd && existsSync(createdCwd), 'temporary scratch dir must be created');
+  assert.deepEqual(permHistory, ['/permission workspace-write']);
+
+  // Keep active subscriber attached (simulating active Temporary Chat screen)
+  core.ephemeralSessions.noteChannelSubscribed(ephemSid, `session:${ephemSid}`);
+
+  // 2. Turn 1 writes files into the temporary workspace (both via tool disk write and HTTP write/mutate APIs)
+  writeFileSync(join(createdCwd, 'index.html'), '<h1>Hello Temp</h1>\n<p>Turn 1</p>\n', 'utf8');
+  writeFileSync(join(createdCwd, 'empty.txt'), '', 'utf8');
+  const writeApiRes = createHttpRes();
+  await core.handleHttp(
+    createHttpReq('PUT', `/gbridge/v1/workspaces/${ephemSid}/files/content`, {
+      body: { path: 'src/app.js', content: 'export const turn = 1;\n' },
+    }),
+    writeApiRes,
+  );
+  assert.equal(writeApiRes.statusCode, 200);
+  assert.equal(writeApiRes.json?.saved, true);
+
+  // 3. Simulate turn completion + sessions/workspaces refresh (must NOT delete temporary workspace!)
+  core.ephemeralSessions.noteSubscriberChange(ephemSid, { isTurnActive: false });
+  const listRes = createHttpRes();
+  await core.handleHttp(createHttpReq('GET', '/gbridge/v1/sessions'), listRes);
+  assert.equal(listRes.statusCode, 200);
+  assert.equal(listRes.json?.sessions?.some((s) => s.id === ephemSid), false, 'ephemeral session must stay hidden from /sessions');
+  assert.equal(existsSync(join(createdCwd, 'index.html')), true, 'turn 1 artifact must survive turn completion and /sessions refresh');
+
+  // 4. Verify tree, read, changes, search, and @references all see the temporary workspace (NEVER persistent workspace!)
+  const treeRes = createHttpRes();
+  await core.handleHttp(createHttpReq('GET', `/gbridge/v1/workspaces/${ephemSid}/files/tree`), treeRes);
+  assert.equal(treeRes.statusCode, 200);
+  const rawTreeEntries = Array.isArray(treeRes.json?.entries)
+    ? treeRes.json.entries
+    : (treeRes.json?.entries?.entries || []);
+  const treeNames = rawTreeEntries.map((e) => e.name).sort();
+  assert.deepEqual(treeNames, ['empty.txt', 'index.html', 'src']);
+  assert.equal(treeNames.includes('persistent-only.txt'), false, 'must never fall back to persistent workspace');
+
+  const readRes = createHttpRes();
+  await core.handleHttp(
+    createHttpReq('GET', `/gbridge/v1/workspaces/${ephemSid}/files/read?path=index.html`),
+    readRes,
+  );
+  assert.equal(readRes.statusCode, 200);
+  assert.ok(String(readRes.json?.file?.text || '').includes('Hello Temp'));
+
+  const changesRes = createHttpRes();
+  await core.handleHttp(createHttpReq('GET', `/gbridge/v1/workspaces/${ephemSid}/files/changes`), changesRes);
+  assert.equal(changesRes.statusCode, 200);
+  assert.equal(changesRes.json?.changes?.source, 'ephemeral-scratch');
+  const changedPaths = (changesRes.json?.changes?.files || []).map((f) => f.path).sort();
+  assert.deepEqual(changedPaths, ['empty.txt', 'index.html', 'src/app.js']);
+  const htmlChange = changesRes.json.changes.files.find((f) => f.path === 'index.html');
+  assert.equal(htmlChange?.status, 'added');
+  assert.ok((htmlChange?.additions || 0) >= 2);
+  assert.ok(String(htmlChange?.patch || '').includes('+<h1>Hello Temp</h1>'));
+
+  const refRes = createHttpRes();
+  await core.handleHttp(createHttpReq('GET', `/gbridge/v1/sessions/${ephemSid}/references?q=app`), refRes);
+  assert.equal(refRes.statusCode, 200);
+  assert.deepEqual(refRes.json?.sessions, [], 'ephemeral @references must never leak persistent sessions');
+  assert.deepEqual(
+    (refRes.json?.files || []).map((f) => f.path),
+    ['src/app.js'],
+    'ephemeral @references must fall back to active temporary scratch files when fileReferences/list is empty',
+  );
+
+  // 5. Turn 2 modifies Turn 1 artifact and creates a new file -> both remain visible and readable
+  writeFileSync(join(createdCwd, 'src', 'app.js'), 'export const turn = 2;\n', 'utf8');
+  const mutateRes = createHttpRes();
+  await core.handleHttp(
+    createHttpReq('POST', `/gbridge/v1/workspaces/${ephemSid}/files/mutate`, {
+      body: { action: 'create', path: 'turn2.md', content: '# Round 2\n' },
+    }),
+    mutateRes,
+  );
+  assert.equal(mutateRes.statusCode, 201);
+
+  const readTurn2Res = createHttpRes();
+  await core.handleHttp(
+    createHttpReq('GET', `/gbridge/v1/workspaces/${ephemSid}/files/read?path=src/app.js`),
+    readTurn2Res,
+  );
+  assert.equal(readTurn2Res.statusCode, 200);
+  assert.ok(String(readTurn2Res.json?.file?.text || '').includes('turn = 2'));
+
+  const changesTurn2Res = createHttpRes();
+  await core.handleHttp(createHttpReq('GET', `/gbridge/v1/workspaces/${ephemSid}/files/changes`), changesTurn2Res);
+  assert.deepEqual(
+    (changesTurn2Res.json?.changes?.files || []).map((f) => f.path).sort(),
+    ['empty.txt', 'index.html', 'src/app.js', 'turn2.md'],
+  );
+
+  // 6. Security red line: path traversal and escaping symlinks inside temporary workspace MUST be rejected
+  symlinkSync(join(outsideDir, 'secret.txt'), join(createdCwd, 'escape-link.txt'));
+  const travRes = createHttpRes();
+  await core.handleHttp(
+    createHttpReq('GET', `/gbridge/v1/workspaces/${ephemSid}/files/read?path=${encodeURIComponent('../outside-secret/secret.txt')}`),
+    travRes,
+  );
+  assert.equal(travRes.statusCode, 403);
+  assert.equal(travRes.json?.error?.code, 'gbridge/path_outside_workspace');
+
+  const symReadRes = createHttpRes();
+  await core.handleHttp(
+    createHttpReq('GET', `/gbridge/v1/workspaces/${ephemSid}/files/read?path=escape-link.txt`),
+    symReadRes,
+  );
+  assert.equal(symReadRes.statusCode, 403);
+  assert.equal(symReadRes.json?.error?.code, 'gbridge/path_outside_workspace');
+
+  const symWriteRes = createHttpRes();
+  await core.handleHttp(
+    createHttpReq('PUT', `/gbridge/v1/workspaces/${ephemSid}/files/content`, {
+      body: { path: 'escape-link.txt', content: 'HACKED' },
+    }),
+    symWriteRes,
+  );
+  assert.equal(symWriteRes.statusCode, 403);
+  assert.equal(readFileSync(join(outsideDir, 'secret.txt'), 'utf8'), 'TOP SECRET OUTSIDE\n');
+
+  // Escaping symlink must also be excluded from changes & references
+  const changesWithSymRes = createHttpRes();
+  await core.handleHttp(createHttpReq('GET', `/gbridge/v1/workspaces/${ephemSid}/files/changes`), changesWithSymRes);
+  assert.equal(
+    (changesWithSymRes.json?.changes?.files || []).some((f) => f.path.includes('escape-link')),
+    false,
+  );
+  const refsWithSymRes = createHttpRes();
+  await core.handleHttp(createHttpReq('GET', `/gbridge/v1/sessions/${ephemSid}/references?q=escape`), refsWithSymRes);
+  assert.deepEqual(refsWithSymRes.json?.files, []);
+
+  // 7. Explicit exit purges scratch dir completely and returns 410 afterwards
+  const delRes = createHttpRes();
+  await core.handleHttp(createHttpReq('DELETE', `/gbridge/v1/sessions/${ephemSid}?ephemeral=true`), delRes);
+  assert.equal(delRes.statusCode, 200);
+  assert.equal(existsSync(createdCwd), false, 'temporary scratch dir must be shredded on exit');
+
+  const afterExitTree = createHttpRes();
+  await core.handleHttp(createHttpReq('GET', `/gbridge/v1/workspaces/${ephemSid}/files/tree`), afterExitTree);
+  assert.equal(afterExitTree.statusCode, 410);
+  assert.equal(afterExitTree.json?.error?.code, 'gbridge/ephemeral_expired');
+});

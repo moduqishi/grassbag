@@ -374,21 +374,25 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
     );
   }
 
-  Future<bool> _refreshFiles({String? path}) async {
+  Future<bool> _refreshFiles({String? path, bool silent = false}) async {
     final s = ref.read(appProvider);
     final targetPath = path ??
         (_dirStack.isNotEmpty
             ? _dirStack.last.path
             : (s.workspaceCurrentPath.isEmpty ? '.' : s.workspaceCurrentPath));
     final seq = ++_fileLoadSeq;
-    if (mounted) {
+    final showLoading = !silent || s.workspaceFiles.isEmpty;
+    if (mounted && showLoading) {
       setState(() {
         _loadingFiles = true;
         _loadingDirPath = path;
       });
     }
     try {
-      final ok = await ref.read(appProvider.notifier).loadWorkspaceDirectory(path: targetPath);
+      final ok = await ref.read(appProvider.notifier).loadWorkspaceDirectory(
+            path: targetPath,
+            silent: silent,
+          );
       if (ok && mounted && seq == _fileLoadSeq && _dirStack.isNotEmpty) {
         setState(() => _dirStack.clear());
       }
@@ -397,7 +401,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
       }
       return ok;
     } finally {
-      if (mounted && seq == _fileLoadSeq) {
+      if (mounted && seq == _fileLoadSeq && _loadingFiles) {
         setState(() {
           _loadingFiles = false;
           _loadingDirPath = null;
@@ -422,8 +426,9 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
         if (s.workspaceCurrentPath.isNotEmpty) {
           _scrollBreadcrumbsToEnd(animate: false);
         }
-        if (s.workspaceFiles.isEmpty && s.connectionPhase == ConnectionPhase.connected) {
-          unawaited(_refreshFiles());
+        if (s.connectionPhase == ConnectionPhase.connected &&
+            (s.workspaceFiles.isEmpty || s.isTemporaryChat)) {
+          unawaited(_refreshFiles(silent: s.workspaceFiles.isNotEmpty));
         }
       });
     } else if (_tab == 1) {
@@ -578,8 +583,9 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
     });
     if (i == 0) {
       final s = ref.read(appProvider);
-      if (s.workspaceFiles.isEmpty && s.connectionPhase == ConnectionPhase.connected) {
-        unawaited(_refreshFiles());
+      if (s.connectionPhase == ConnectionPhase.connected &&
+          (s.workspaceFiles.isEmpty || s.isTemporaryChat)) {
+        unawaited(_refreshFiles(silent: s.workspaceFiles.isNotEmpty));
       }
     } else if (i == 1) {
       unawaited(_refreshDiffs(ref.read(appProvider).activeDiffScope, silent: true));
@@ -725,7 +731,10 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
       },
     );
     ref.listen<String>(
-      appProvider.select((s) => '${s.activeHostId}:${s.activeSessionId}:${s.activeWorkspace}'),
+      appProvider.select(
+        (s) =>
+            '${s.activeHostId}:${s.activeSessionId}:${s.activeWorkspace}:${s.isTemporaryChat}:${s.temporaryChatCwd ?? ''}',
+      ),
       (prev, next) {
         if (prev != null && prev != next && mounted) {
           _fileFilterCtrl.clear();
@@ -743,11 +752,31 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
           } else {
             final cur = ref.read(appProvider);
             if (cur.connectionPhase == ConnectionPhase.connected) {
-              if (_tab == 0 && cur.workspaceFiles.isEmpty) {
+              if (_tab == 0 && (cur.workspaceFiles.isEmpty || cur.isTemporaryChat)) {
                 unawaited(ref.read(appProvider.notifier).loadWorkspaceDirectory(path: '.', silent: true));
-              } else if (_tab == 1 && cur.workspaceDiffs.isEmpty) {
-                unawaited(ref.read(appProvider.notifier).refreshWorkspaceDiffs(scope: cur.activeDiffScope));
+              } else if (_tab == 1 && (cur.workspaceDiffs.isEmpty || cur.isTemporaryChat)) {
+                unawaited(
+                  ref.read(appProvider.notifier).refreshWorkspaceDiffs(
+                        scope: cur.activeDiffScope,
+                        silent: true,
+                      ),
+                );
               }
+            }
+          }
+        }
+      },
+    );
+    ref.listen<bool>(
+      appProvider.select((s) => s.isStreaming),
+      (prev, next) {
+        if (prev == true && !next && mounted) {
+          final cur = ref.read(appProvider);
+          if (cur.isTemporaryChat && cur.connectionPhase == ConnectionPhase.connected) {
+            if (_tab == 0) {
+              unawaited(_refreshFiles(silent: true));
+            } else if (_tab == 1) {
+              unawaited(_refreshDiffs(cur.activeDiffScope, silent: true));
             }
           }
         }

@@ -27,7 +27,7 @@ import {
   sendBinary,
   sendJson,
 } from '../http-util.js';
-import { ensureExplicitWorkspaceForPath, readWorkspaceRegistrySnapshot } from './workspace.js';
+import { ensureExplicitWorkspaceForPath, listContainedScratchFiles, readWorkspaceRegistrySnapshot } from './workspace.js';
 import { inspectEndpointParamMeta, isOwnerPeer } from '../gateway.js';
 import { modelCatalogEndpoint } from '../model-catalog.js';
 import {
@@ -1790,6 +1790,7 @@ export function registerChatAndInteractionsDomain(router, {
   }, { domain: 'chat' });
 
   router.put('/sessions/:id/permission', async (req, res, { params, peer }) => {
+    assertActiveEphemeralWorkDir(params.id);
     const body = await readJsonBody(req);
     const preset = String(body.preset ?? body.permission ?? body.id ?? '').trim();
     if (!preset || !/^[a-zA-Z0-9_-]{1,64}$/.test(preset)) {
@@ -1936,6 +1937,10 @@ export function registerChatAndInteractionsDomain(router, {
   router.get('/sessions/:id/references', async (_req, res, { params, searchParams, peer }) => {
     const query = searchParams.get('q') || '';
     const isEphem = Boolean(ephemeralSessions?.isEphemeralSession(params.id));
+    const ephemRec = isEphem ? ephemeralSessions?.resolveActiveSessionRecord?.(params.id) : null;
+    if (ephemRec) {
+      ephemeralSessions?.ensureWorkDir?.(ephemRec.sessionId);
+    }
     const [files, sessions] = await Promise.allSettled([
       gateway.has('fileReferences/list') ? gateway.call('fileReferences/list', { agentId: params.id, sessionId: params.id, query }, { peer }) : [],
       (!isEphem && gateway.has('sessionReferenceResolver/candidates'))
@@ -1950,9 +1955,13 @@ export function registerChatAndInteractionsDomain(router, {
           return !ephemeralSessions?.isHiddenOrDeletedSession?.(sid, cwd);
         })
       : rawSessions;
+    let resolvedFiles = files.status === 'fulfilled' && Array.isArray(files.value) ? files.value : [];
+    if (isEphem && resolvedFiles.length === 0 && ephemRec?.workDir) {
+      resolvedFiles = await listContainedScratchFiles(ephemRec.workDir, { query, limit: 50 });
+    }
     sendJson(res, 200, {
       v: 1,
-      files: files.status === 'fulfilled' ? files.value : [],
+      files: resolvedFiles,
       sessions: filteredSessions,
     });
   }, { domain: 'chat' });

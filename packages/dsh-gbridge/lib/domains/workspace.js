@@ -539,6 +539,126 @@ export function hasGitMarkerUpward(startDir) {
   }
 }
 
+const EPHEMERAL_SCAN_IGNORED_DIRS = new Set(['.git', 'node_modules', '.registry']);
+const EPHEMERAL_SCAN_IGNORED_FILES = new Set(['.DS_Store', 'Thumbs.db']);
+
+/**
+ * Safely collects regular files strictly contained inside an active ephemeral scratch directory.
+ * Symlinks whose resolved targets escape `dirPath` are skipped.
+ */
+export async function listContainedScratchFiles(
+  dirPath,
+  { query = '', limit = 60, maxDepth = 6 } = {},
+) {
+  const realBase = resolveRealpathUncached(dirPath);
+  if (!realBase || !existsSync(realBase)) return [];
+  const qLower = String(query ?? '').trim().toLowerCase();
+  const safeLimit = Math.max(1, Math.min(200, Number(limit) || 60));
+  const safeMaxDepth = Math.max(1, Math.min(10, Number(maxDepth) || 6));
+  const results = [];
+  const visitedDirs = new Set([realBase]);
+
+  const walk = async (curDir, relPrefix, depth) => {
+    if (results.length >= safeLimit || depth > safeMaxDepth) return;
+    let ents;
+    try {
+      ents = await readdir(curDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    ents.sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of ents) {
+      if (results.length >= safeLimit) break;
+      const name = ent.name;
+      if (!name || EPHEMERAL_SCAN_IGNORED_FILES.has(name)) continue;
+      const relPath = relPrefix ? `${relPrefix}/${name}` : name;
+      let realTarget;
+      try {
+        realTarget = assertContainedWorkspacePath(realBase, relPath).fullPath;
+      } catch {
+        continue;
+      }
+      let st;
+      try {
+        st = await stat(realTarget);
+      } catch {
+        continue;
+      }
+      if (st.isDirectory()) {
+        if (EPHEMERAL_SCAN_IGNORED_DIRS.has(name)) continue;
+        if (visitedDirs.has(realTarget)) continue;
+        visitedDirs.add(realTarget);
+        await walk(realTarget, relPath, depth + 1);
+      } else if (st.isFile()) {
+        if (!qLower || relPath.toLowerCase().includes(qLower) || name.toLowerCase().includes(qLower)) {
+          results.push({ path: relPath, name, kind: 'file', size: st.size });
+        }
+      }
+    }
+  };
+
+  await walk(realBase, '', 0);
+  return results;
+}
+
+export async function fallbackEphemeralScratchDiff(dirPath, scope = 'uncommitted') {
+  if (scope === 'staged') {
+    return { base: null, source: 'ephemeral-scratch', files: [] };
+  }
+  const realBase = resolveRealpathUncached(dirPath);
+  if (!realBase || !existsSync(realBase)) {
+    return { base: null, source: 'ephemeral-scratch', files: [] };
+  }
+  const listed = await listContainedScratchFiles(realBase, { limit: 80, maxDepth: 6 });
+  const files = [];
+  for (const item of listed) {
+    let patch = '';
+    let binary = false;
+    let oversized = false;
+    let additions = 0;
+    try {
+      const { fullPath } = assertContainedWorkspacePath(realBase, item.path);
+      const lst = lstatSync(fullPath);
+      if (lst.isSymbolicLink()) {
+        patch = 'Symlink added';
+      } else if (lst.isFile() && lst.size > 64 * 1024) {
+        oversized = true;
+        patch = 'File exceeds 64 KB preview limit';
+      } else if (lst.isFile()) {
+        const buf = await readFile(fullPath);
+        if (buf.includes(0)) {
+          binary = true;
+          patch = 'Binary file added';
+        } else {
+          const textStr = buf.toString('utf8');
+          const textLines = textStr.length === 0 ? [] : textStr.split('\n');
+          additions = textLines.length;
+          const preview = textLines.slice(0, 120).map((l) => `+${l}`);
+          if (textLines.length > 120) preview.push(`... (+${textLines.length - 120} more lines)`);
+          patch = textLines.length === 0
+            ? '@@ -0,0 +0,0 @@'
+            : `@@ -0,0 +1,${textLines.length} @@\n${preview.join('\n')}`;
+        }
+      }
+    } catch {
+      continue;
+    }
+    files.push({
+      path: item.path,
+      previousPath: null,
+      status: 'added',
+      binary,
+      oversized,
+      untracked: true,
+      additions,
+      deletions: 0,
+      hunks: [],
+      patch,
+    });
+  }
+  return { base: null, source: 'ephemeral-scratch', files };
+}
+
 export async function fallbackGitDiff(dirPath, scope = 'uncommitted') {
   const dir = safeRealpath(dirPath);
   if (!dir || !existsSync(dir) || !hasGitMarkerUpward(dir)) return { base: null, source: 'git-cli', files: [] };
@@ -1152,7 +1272,24 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
         ephemeralSessions.resolveActiveSessionRecord?.(idParam) ||
         (querySessionId ? ephemeralSessions.resolveActiveSessionRecord?.(querySessionId) : null);
       if (ephemRec) {
-        return { sid: ephemRec.sessionId, dirPath: ephemRec.workDir };
+        const wdState = ephemeralSessions.ensureWorkDir?.(ephemRec.sessionId);
+        if (wdState?.expired) {
+          throw new GbridgeError(410, 'gbridge/ephemeral_expired', '临时聊天工作区已过期或已清理');
+        }
+        return {
+          sid: ephemRec.sessionId,
+          dirPath: wdState?.workDir || ephemRec.workDir,
+          isEphemeral: true,
+        };
+      }
+      if (
+        ephemeralSessions.wasPurged?.(idParam) ||
+        ephemeralSessions.inFlightPurges?.has?.(idParam) ||
+        (querySessionId &&
+          (ephemeralSessions.wasPurged?.(querySessionId) ||
+            ephemeralSessions.inFlightPurges?.has?.(querySessionId)))
+      ) {
+        throw new GbridgeError(410, 'gbridge/ephemeral_expired', '临时聊天工作区已过期或已清理');
       }
     }
     let sid = querySessionId || null;
@@ -1196,11 +1333,13 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
 
   router.get('/workspaces/:id/files/tree', async (_req, res, { params, searchParams, peer }) => {
     const rawRel = searchParams.get('path');
-    const { sid, dirPath } = await resolveWorkspaceScope(params.id, searchParams.get('sessionId'), peer);
+    const { sid, dirPath, isEphemeral } = await resolveWorkspaceScope(params.id, searchParams.get('sessionId'), peer);
     const rpcPath = resolveContainedRpcPath(dirPath, rawRel, { allowEmptyDot: true });
     // DSH 0.2.2-rc.5 `workspaceFileScopeId` ONLY resolves a SessionId (never `ws-...` WorkspaceId or filesystem path).
+    // For active ephemeral sessions, browse directly from the verified contained scratch `dirPath`
+    // so an unpersisted/unloaded DSH session can never fall back to the default persistent workspace root.
     const scopeId = sid || (!isFilesystemPath(params.id) && !params.id.startsWith('ws-') ? params.id : null);
-    if (scopeId && gateway.has('workspaceFiles/list')) {
+    if (!isEphemeral && scopeId && gateway.has('workspaceFiles/list')) {
       try {
         const entries = await gateway.call('workspaceFiles/list', {
           workspaceFileScopeId: scopeId,
@@ -1294,11 +1433,11 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     const binary = searchParams.get('binary') === 'true';
     const offset = parseIntClamped(searchParams.get('offset') ?? 1, 1, 1, 1000000);
     const limit = parseIntClamped(searchParams.get('limit') ?? 400, 400, 1, 5000);
-    const { sid, dirPath } = await resolveWorkspaceScope(params.id, searchParams.get('sessionId'), peer);
+    const { sid, dirPath, isEphemeral } = await resolveWorkspaceScope(params.id, searchParams.get('sessionId'), peer);
     const rpcPath = resolveContainedRpcPath(dirPath, path, { allowEmptyDot: false });
     const scopeId = sid || (!isFilesystemPath(params.id) && !params.id.startsWith('ws-') ? params.id : null);
     const ep = binary && gateway.has('workspaceFiles/readBytes') ? 'workspaceFiles/readBytes' : 'workspaceFiles/read';
-    if (scopeId && gateway.has(ep)) {
+    if (!isEphemeral && scopeId && gateway.has(ep)) {
       try {
         const rpcArgs = ep === 'workspaceFiles/readBytes'
           ? {
@@ -1728,6 +1867,15 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     const resolved = await resolveWorkspaceScope(params.id, searchParams.get('sessionId'), peer);
     const sid = resolved.sid;
     const dirPath = resolved.dirPath;
+    const isEphemeral = resolved.isEphemeral === true;
+
+    if (isEphemeral && dirPath && existsSync(dirPath)) {
+      const changes = hasGitMarkerUpward(dirPath)
+        ? await fallbackGitDiff(dirPath, validScope)
+        : await fallbackEphemeralScratchDiff(dirPath, validScope);
+      sendJson(res, 200, { v: 1, changes });
+      return;
+    }
 
     if (sid && gateway.has('forgePanel/localDiff')) {
       try {

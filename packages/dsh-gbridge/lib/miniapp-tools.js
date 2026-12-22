@@ -852,8 +852,38 @@ export function mountMiniAppTools(
             error: '当前会话为只读模式，禁止将小程序打包文件写入磁盘（可省略 outputPath 仅返回 base64）。',
           };
         }
-        const baseDir = [workspaceRoot, execCtx?.agent?.cwd, execCtx?.cwd, ctx?.config?.workspaceRoot]
-          .find((candidate) => typeof candidate === 'string' && candidate.trim());
+        const sessionObj = execCtx?.agent?.session ?? execCtx?.session;
+        const sessionId = String(sessionObj?.id ?? sessionObj?.header?.id ?? '');
+        const ephem = hub?.ephemeralSessions;
+        const isEphemSession = Boolean(sessionId && ephem?.isEphemeralSession?.(sessionId));
+        let baseDir = null;
+        if (isEphemSession) {
+          const wdState = ephem?.ensureWorkDir?.(sessionId);
+          if (wdState?.expired) {
+            return {
+              ok: false,
+              offline: true,
+              code: 'EPHEMERAL_EXPIRED',
+              retryable: false,
+              error: '临时工作区已过期或已清理，无法将小程序打包文件写入磁盘（可省略 outputPath 仅返回 base64）。',
+            };
+          }
+          baseDir = [
+            wdState?.workDir,
+            ephem?.resolveActiveSessionRecord?.(sessionId)?.workDir,
+            sessionObj?.header?.cwd,
+            execCtx?.agent?.cwd,
+            execCtx?.cwd,
+          ].find((candidate) => typeof candidate === 'string' && candidate.trim());
+        } else {
+          baseDir = [
+            sessionObj?.header?.cwd,
+            execCtx?.agent?.cwd,
+            execCtx?.cwd,
+            workspaceRoot,
+            ctx?.config?.workspaceRoot,
+          ].find((candidate) => typeof candidate === 'string' && candidate.trim());
+        }
         if (!baseDir) {
           return {
             ok: false,

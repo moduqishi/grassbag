@@ -2881,6 +2881,7 @@ class _ScNodeWidget extends StatelessWidget {
             text,
             maxLines: limit,
             textAlign: textAlign,
+            contextMenuBuilder: buildGrassBagEditableContextMenu,
             style: style,
           )
         : Text(
@@ -6008,7 +6009,10 @@ class _ScNodeWidget extends StatelessWidget {
           (selRaw is String && selRaw.trim().toLowerCase() == 'enabled') ||
           (selRaw is Map && _asBool(selRaw['enabled'], fallback: true));
       if (containerSelectable) {
-        w = SelectionArea(child: w);
+        w = SelectionArea(
+          contextMenuBuilder: buildGrassBagSelectableContextMenu,
+          child: w,
+        );
       }
     }
 
@@ -9653,14 +9657,26 @@ class _ScriptingPopoverPresenter extends StatefulWidget {
       _ScriptingPopoverPresenterState();
 }
 
-class _ScriptingPopoverPresenterState extends State<_ScriptingPopoverPresenter> {
+class _ScriptingPopoverPresenterState extends State<_ScriptingPopoverPresenter>
+    with SingleTickerProviderStateMixin {
   final OverlayPortalController _controller = OverlayPortalController();
   final GlobalKey _anchorKey = GlobalKey();
   Rect? _anchorRect;
+  late final AnimationController _revealCtrl;
+  late final CurvedAnimation _revealCurve;
 
   @override
   void initState() {
     super.initState();
+    _revealCtrl = AnimationController(
+      vsync: this,
+      value: widget.isPresented ? 1.0 : 0.0,
+      duration: const Duration(milliseconds: 180),
+    );
+    _revealCurve = CurvedAnimation(
+      parent: _revealCtrl,
+      curve: Curves.easeOutCubic,
+    );
     if (widget.isPresented) {
       _controller.show();
       WidgetsBinding.instance.addPostFrameCallback((_) => _measureAnchor());
@@ -9671,25 +9687,45 @@ class _ScriptingPopoverPresenterState extends State<_ScriptingPopoverPresenter> 
   void didUpdateWidget(covariant _ScriptingPopoverPresenter oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.isPresented != widget.isPresented) {
+      if (widget.isPresented) {
+        _measureAnchor(notify: false);
+      }
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         if (widget.isPresented) {
           _measureAnchor();
           if (!_controller.isShowing) _controller.show();
+          if (GrassBagMotion.reduceMotion(context)) {
+            _revealCtrl.value = 1.0;
+          } else {
+            _revealCtrl.forward(from: 0.0);
+          }
         } else {
+          _revealCtrl.value = 0.0;
           if (_controller.isShowing) _controller.hide();
         }
       });
     }
   }
 
-  void _measureAnchor() {
+  @override
+  void dispose() {
+    _revealCurve.dispose();
+    _revealCtrl.dispose();
+    super.dispose();
+  }
+
+  void _measureAnchor({bool notify = true}) {
     if (!mounted) return;
     final ro = _anchorKey.currentContext?.findRenderObject();
     if (ro is RenderBox && ro.hasSize && ro.attached) {
       final rect = ro.localToGlobal(Offset.zero) & ro.size;
       if (_anchorRect != rect) {
-        setState(() => _anchorRect = rect);
+        if (notify) {
+          setState(() => _anchorRect = rect);
+        } else {
+          _anchorRect = rect;
+        }
       }
     }
   }
@@ -9770,7 +9806,14 @@ class _ScriptingPopoverPresenterState extends State<_ScriptingPopoverPresenter> 
             bottom: bottom,
             child: GestureDetector(
               onTap: () {},
-              child: card,
+              child: FadeTransition(
+                opacity: _revealCurve,
+                child: ScaleTransition(
+                  scale: Tween<double>(begin: 0.94, end: 1.0).animate(_revealCurve),
+                  alignment: preferAbove ? Alignment.bottomCenter : Alignment.topCenter,
+                  child: card,
+                ),
+              ),
             ),
           ),
         ],

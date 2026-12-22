@@ -741,6 +741,7 @@ class _DshMcpSettingsViewState extends ConsumerState<DshMcpSettingsView> {
                           const SizedBox(height: 5),
                           SelectableText(
                             live.endpoint,
+                            contextMenuBuilder: buildGrassBagEditableContextMenu,
                             style: TextStyle(fontFamily: 'monospace', fontSize: 12, height: 1.4, color: t.text),
                           ),
                         ],
@@ -756,6 +757,7 @@ class _DshMcpSettingsViewState extends ConsumerState<DshMcpSettingsView> {
                           const SizedBox(height: 5),
                           SelectableText(
                             live.error!,
+                            contextMenuBuilder: buildGrassBagEditableContextMenu,
                             style: TextStyle(fontFamily: 'monospace', fontSize: 12, height: 1.4, color: t.err),
                           ),
                         ],

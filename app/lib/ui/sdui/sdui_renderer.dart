@@ -989,6 +989,7 @@ class SduiNodeRenderer extends StatelessWidget {
                   stops: [0.0, 0.94, 1.0],
                 ).createShader(bounds),
                 child: SelectionArea(
+                  contextMenuBuilder: buildGrassBagSelectableContextMenu,
                   child: SingleChildScrollView(
                     scrollDirection: Axis.horizontal,
                     physics: const BouncingScrollPhysics(),

@@ -105,7 +105,7 @@ void main() {
   });
 
   testWidgets(
-      'real + panel shows its lens before legible ink and keeps the draft',
+      'real + panel reveals its actions atomically with the lens and keeps the draft',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
     GrassBagStorage.instance.resetCacheForTest();
@@ -133,8 +133,7 @@ void main() {
     for (final ms in [0, 16, 64, 240]) {
       await tester.pump(Duration(milliseconds: ms));
       _expectSynced(tester, label,
-          atStart: ms == 0, atRest: ms == 240, stagedInk: true);
-      if (ms == 16) expect(label.hitTestable(), findsNothing);
+          atStart: ms == 0, atRest: ms == 240);
     }
     await tester.tap(find.byKey(const ValueKey('composer-plus-reference')));
     await tester.pump();

@@ -13,6 +13,8 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 // ignore: implementation_imports
+import 'package:liquid_glass_widgets/src/renderer/glass_materialize_scope.dart';
+// ignore: implementation_imports
 import 'package:liquid_glass_widgets/src/renderer/liquid_glass_self_scale_scope.dart';
 
 import '../services/native_bridge.dart';
@@ -2034,11 +2036,12 @@ class GrassBagMaterializeScope extends InheritedWidget {
       oldWidget.fadeForeground != fadeForeground;
 }
 
-/// Unified iOS 26 materialization transition across Liquid, Frosted, and Solid tiers.
-/// - Liquid / Frosted: delegates optical blur/refraction ramp to [GlassMaterializeTransition]
-///   with `scaleFrom: 1.0` while driving scale via a stateful [CurvedAnimation] (`easeOutCubic`
-///   / `easeInCubic`) so popovers, dialogs, and sheets ease to rest instead of hard-stopping at `t=0.92`.
-/// - Solid: smooth `FadeTransition` + `ScaleTransition` using cached [CurvedAnimation]s (zero listener leaks).
+/// Unified Apple HIG atomic materialization transition across Liquid, Frosted, and Solid tiers.
+/// - All tiers reveal the glass shell, outer drop shadow, and foreground icons/text
+///   in exact 1:1 lock-step (`glassProgress == contentOpacity == progress`, `contentSigma: 0.0`)
+///   so floating toolbars, context menus, popovers, dialogs, and sheets ALWAYS appear and
+///   dismiss as ONE cohesive unit — never showing an empty transparent glass shell before
+///   content loads in or after content vanishes!
 class GrassBagMaterializeTransition extends StatefulWidget {
   const GrassBagMaterializeTransition({
     super.key,
@@ -2078,8 +2081,8 @@ class _GrassBagMaterializeTransitionState
     );
     _fadeCurve = CurvedAnimation(
       parent: widget.animation,
-      curve: Curves.easeOut,
-      reverseCurve: Curves.easeIn,
+      curve: widget.scaleCurve == Curves.linear ? Curves.linear : Curves.easeOutCubic,
+      reverseCurve: widget.scaleCurve == Curves.linear ? Curves.linear : Curves.easeInCubic,
     );
     _scaleAnim = Tween<double>(begin: widget.scaleFrom, end: 1.0)
         .animate(_scaleCurve);
@@ -2147,48 +2150,39 @@ class _GrassBagMaterializeTransitionState
         child: body,
       );
     }
-    // When a custom spring `scaleCurve` (such as `_GrassBagSpringBloomCurve` on iOS 26/27
-    // context menus) is supplied, drive optical glass/content defogging through
-    // `GlassMaterializeTransition(scaleFrom: 1.0)` while applying `_scaleAnim` outside WITH an
-    // explicit `LiquidGlassSelfScaleScope` so underdamped spring overshoot (> 1.0) renders
-    // faithfully in Liquid & Frosted tiers without freezing backdrop UVs during scale-down.
-    if (!reduceMotion && widget.scaleCurve != null && widget.scaleFrom != 1.0) {
-      return GrassBagMaterializeScope(
-        animation: widget.animation,
-        child: AnimatedBuilder(
-          animation: _scaleAnim,
-          builder: (context, child) {
-            final s = _scaleAnim.value;
-            return LiquidGlassSelfScaleScope(
-              selfScaled: LiquidGlassSelfScaleScope.of(context) ||
-                  s < LiquidGlassSelfScaleScope.freezeScaleThreshold,
-              child: Transform.scale(
-                scale: s,
-                alignment: widget.alignment,
-                child: child,
-              ),
-            );
-          },
-          child: GlassMaterializeTransition(
-            animation: widget.animation,
-            alignment: widget.alignment,
-            scaleFrom: 1.0,
-            contentSigma: widget.contentSigma,
-            child: widget.child,
-          ),
-        ),
-      );
-    }
-    // Delegate BOTH optical defogging AND scale directly to `GlassMaterializeTransition`
-    // so `LiquidGlassSelfScaleScope` stays active during entrance/exit scale animations.
+    // Unified atomic reveal for `liquid_glass_widgets` tiers (iOS/macOS Liquid & Frosted,
+    // Android/Web Frosted): drive `GlassMaterializeScope` directly with identical
+    // `glassProgress == contentOpacity == progress` (and `contentSigma: 0.0`) instead of
+    // `GlassMaterializeTransition`'s staggered `Interval(0.35, 1.0)` content delay.
+    // Glass shell, outer drop shadows (`GrassBagMaterializeScope`), and foreground icons/text
+    // appear and dismiss in strict 1:1 lock-step with zero empty-shell intermediate frame!
+    final useScale = !reduceMotion && widget.scaleFrom != 1.0;
     return GrassBagMaterializeScope(
       animation: widget.animation,
-      child: GlassMaterializeTransition(
+      child: AnimatedBuilder(
         animation: widget.animation,
-        alignment: widget.alignment,
-        scaleFrom: reduceMotion ? 1.0 : widget.scaleFrom,
-        contentSigma: reduceMotion ? 0.0 : widget.contentSigma,
         child: widget.child,
+        builder: (context, child) {
+          final progress = widget.animation.value.clamp(0.0, 1.0);
+          final s = useScale ? _scaleAnim.value : 1.0;
+          final scoped = GlassMaterializeScope(
+            glassProgress: progress,
+            contentOpacity: progress,
+            contentSigma: 0.0,
+            child: child!,
+          );
+          return LiquidGlassSelfScaleScope(
+            selfScaled: LiquidGlassSelfScaleScope.of(context) ||
+                (useScale && s < LiquidGlassSelfScaleScope.freezeScaleThreshold),
+            child: useScale
+                ? Transform.scale(
+                    scale: s,
+                    alignment: widget.alignment,
+                    child: scoped,
+                  )
+                : scoped,
+          );
+        },
       ),
     );
   }
@@ -2963,6 +2957,15 @@ class GrassBagGlassCircleButton extends StatelessWidget {
     final effectiveOwnLayer =
         platformViewBackdrop || tintColor != null || (useOwnLayer && !inSharedBarLayer);
     final opticalStrength = resolveAmbientGlassOpticalStrength(context);
+    final materialize =
+        context.dependOnInheritedWidgetOfExactType<GrassBagMaterializeScope>();
+    final materializeAnim = materialize?.animation;
+    final buttonMaterializeAnim =
+        (materialize?.fadeForeground ?? false) ? materializeAnim : null;
+    final buttonMaterializeVis = buttonMaterializeAnim == null &&
+            (materialize?.fadeForeground ?? false)
+        ? GrassBagMaterializeScope.progressOf(context)
+        : 1.0;
 
     // Web & Non-Impeller 1:1 Android-parity circle droplet button:
     if (GrassBagGlassConfig.useWebOpticalLiquidEngine &&
@@ -2990,6 +2993,8 @@ class GrassBagGlassCircleButton extends StatelessWidget {
           isCapsule: false,
           width: size,
           height: size,
+          visibility: buttonMaterializeVis,
+          materializeAnimation: buttonMaterializeAnim,
           haptic: false,
           suppressStretch: isGrassBagLongPressActive(context),
           onTap: () {
@@ -3031,6 +3036,8 @@ class GrassBagGlassCircleButton extends StatelessWidget {
           isCapsule: false,
           width: size,
           height: size,
+          visibility: buttonMaterializeVis,
+          materializeAnimation: buttonMaterializeAnim,
           haptic: false,
           suppressStretch: isGrassBagLongPressActive(context),
           onTap: () {
@@ -3101,70 +3108,84 @@ class GrassBagGlassCircleButton extends StatelessWidget {
       ),
     );
     if (!platformViewBackdrop) {
-      if (kIsWeb) {
-        btn = RepaintBoundary(
-          child: Stack(
-            fit: StackFit.passthrough,
-            clipBehavior: Clip.none,
-            children: [
-              Positioned.fill(
-                child: IgnorePointer(
-                  child: DecoratedBox(
-                    decoration: ShapeDecoration(
-                      shape: const CircleBorder(),
-                      shadows: [
-                        BoxShadow(
-                          color: (tintColor ?? (t.isDark ? Colors.black : const Color(0xFF0A1424)))
-                              .withValues(alpha: t.isDark ? 0.24 : 0.065),
-                          blurRadius: 11,
-                          blurStyle: BlurStyle.outer,
-                          offset: const Offset(0, 3.5),
+      final shadowSeed = tintColor ?? (t.isDark ? Colors.black : const Color(0xFF0A1424));
+      final baseShadowAlpha = t.isDark ? 0.24 : 0.065;
+      final dpr = MediaQuery.devicePixelRatioOf(context);
+      final outset = (effectiveQuality == GlassQuality.premium && dpr > 0)
+          ? (math.max(1.0, dpr / 3.0) / dpr)
+          : 0.0;
+      Widget wrapCircleShadow(double mat, Widget inner) {
+        if (kIsWeb) {
+          return RepaintBoundary(
+            child: Stack(
+              fit: StackFit.passthrough,
+              clipBehavior: Clip.none,
+              children: [
+                if (mat > 0.01)
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: DecoratedBox(
+                        decoration: ShapeDecoration(
+                          shape: const CircleBorder(),
+                          shadows: [
+                            BoxShadow(
+                              color: shadowSeed.withValues(alpha: baseShadowAlpha * mat),
+                              blurRadius: 11,
+                              blurStyle: BlurStyle.outer,
+                              offset: const Offset(0, 3.5),
+                            ),
+                          ],
                         ),
-                      ],
+                      ),
                     ),
                   ),
-                ),
-              ),
-              btn,
-            ],
-          ),
-        );
-      } else {
-        final dpr = MediaQuery.devicePixelRatioOf(context);
-        final outset = (effectiveQuality == GlassQuality.premium && dpr > 0)
-            ? (math.max(1.0, dpr / 3.0) / dpr)
-            : 0.0;
-        btn = Stack(
+                inner,
+              ],
+            ),
+          );
+        }
+        return Stack(
           fit: StackFit.passthrough,
           clipBehavior: Clip.none,
           children: [
-            btn,
-            Positioned.fill(
-              child: IgnorePointer(
-                child: ClipPath(
-                  clipper: _InverseGlassShapeClipper(
-                    borderRadius: size * 0.5,
-                    isOval: true,
-                    outset: outset,
-                  ),
-                  child: DecoratedBox(
-                    decoration: ShapeDecoration(
-                      shape: const CircleBorder(),
-                      shadows: [
-                        BoxShadow(
-                          color: (tintColor ?? (t.isDark ? Colors.black : const Color(0xFF0A1424)))
-                              .withValues(alpha: t.isDark ? 0.24 : 0.065),
-                          blurRadius: 11,
-                          offset: const Offset(0, 3.5),
-                        ),
-                      ],
+            inner,
+            if (mat > 0.01)
+              Positioned.fill(
+                child: IgnorePointer(
+                  child: ClipPath(
+                    clipper: _InverseGlassShapeClipper(
+                      borderRadius: size * 0.5,
+                      isOval: true,
+                      outset: outset,
+                    ),
+                    child: DecoratedBox(
+                      decoration: ShapeDecoration(
+                        shape: const CircleBorder(),
+                        shadows: [
+                          BoxShadow(
+                            color: shadowSeed.withValues(alpha: baseShadowAlpha * mat),
+                            blurRadius: 11,
+                            offset: const Offset(0, 3.5),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
           ],
         );
+      }
+
+      if (materializeAnim != null) {
+        btn = AnimatedBuilder(
+          animation: materializeAnim,
+          child: btn,
+          builder: (_, inner) =>
+              wrapCircleShadow(materializeAnim.value.clamp(0.0, 1.0), inner!),
+        );
+      } else {
+        btn = wrapCircleShadow(GrassBagMaterializeScope.progressOf(context), btn);
       }
     }
     return tooltip != null
@@ -3285,6 +3306,15 @@ class GrassBagGlassPillButton extends StatelessWidget {
         tintColor != null ||
         (useOwnLayer && !inSharedBarLayer);
     final opticalStrength = resolveAmbientGlassOpticalStrength(context);
+    final materialize =
+        context.dependOnInheritedWidgetOfExactType<GrassBagMaterializeScope>();
+    final materializeAnim = materialize?.animation;
+    final buttonMaterializeAnim =
+        (materialize?.fadeForeground ?? false) ? materializeAnim : null;
+    final buttonMaterializeVis = buttonMaterializeAnim == null &&
+            (materialize?.fadeForeground ?? false)
+        ? GrassBagMaterializeScope.progressOf(context)
+        : 1.0;
 
     // Web & Non-Impeller 1:1 Android-parity stadium pill button:
     if (GrassBagGlassConfig.useWebOpticalLiquidEngine &&
@@ -3314,6 +3344,8 @@ class GrassBagGlassPillButton extends StatelessWidget {
           borderRadius: BorderRadius.circular(borderRadius),
           height: height,
           padding: padding,
+          visibility: buttonMaterializeVis,
+          materializeAnimation: buttonMaterializeAnim,
           haptic: false,
           suppressStretch: isGrassBagLongPressActive(context),
           onTap: () {
@@ -3354,6 +3386,8 @@ class GrassBagGlassPillButton extends StatelessWidget {
           borderRadius: BorderRadius.circular(borderRadius),
           height: height,
           padding: padding,
+          visibility: buttonMaterializeVis,
+          materializeAnimation: buttonMaterializeAnim,
           haptic: false,
           suppressStretch: isGrassBagLongPressActive(context),
           onTap: () {
@@ -3455,70 +3489,82 @@ class GrassBagGlassPillButton extends StatelessWidget {
       final shadowSeed = prominent
           ? (tintColor ?? t.primary)
           : (t.isDark ? Colors.black : const Color(0xFF0A1424));
-      if (kIsWeb) {
-        pillBtn = RepaintBoundary(
-          child: Stack(
-            fit: StackFit.passthrough,
-            clipBehavior: Clip.none,
-            children: [
-              Positioned.fill(
-                child: IgnorePointer(
-                  child: DecoratedBox(
-                    decoration: ShapeDecoration(
-                      shape: shadowShape,
-                      shadows: [
-                        BoxShadow(
-                          color: shadowSeed.withValues(
-                            alpha: prominent ? (t.isDark ? 0.26 : 0.18) : (t.isDark ? 0.24 : 0.065),
-                          ),
-                          blurRadius: 11,
-                          blurStyle: BlurStyle.outer,
-                          offset: const Offset(0, 3.5),
+      final basePillShadowAlpha =
+          prominent ? (t.isDark ? 0.26 : 0.18) : (t.isDark ? 0.24 : 0.065);
+      Widget wrapPillShadow(double mat, Widget inner) {
+        if (kIsWeb) {
+          return RepaintBoundary(
+            child: Stack(
+              fit: StackFit.passthrough,
+              clipBehavior: Clip.none,
+              children: [
+                if (mat > 0.01)
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: DecoratedBox(
+                        decoration: ShapeDecoration(
+                          shape: shadowShape,
+                          shadows: [
+                            BoxShadow(
+                              color: shadowSeed.withValues(alpha: basePillShadowAlpha * mat),
+                              blurRadius: 11,
+                              blurStyle: BlurStyle.outer,
+                              offset: const Offset(0, 3.5),
+                            ),
+                          ],
                         ),
-                      ],
+                      ),
                     ),
                   ),
-                ),
-              ),
-              pillBtn,
-            ],
-          ),
-        );
-      } else {
-        pillBtn = Stack(
+                inner,
+              ],
+            ),
+          );
+        }
+        return Stack(
           fit: StackFit.passthrough,
           clipBehavior: Clip.none,
           children: [
-            pillBtn,
-            Positioned.fill(
-              child: IgnorePointer(
-                child: ClipPath(
-                  clipper: _InverseGlassShapeClipper(
-                    borderRadius: borderRadius,
-                    isOval: false,
-                    isCapsule: isCapsulePill,
-                    useCircularRRect: useCircularPillRRect,
-                    outset: outset,
-                  ),
-                  child: DecoratedBox(
-                    decoration: ShapeDecoration(
-                      shape: shadowShape,
-                      shadows: [
-                        BoxShadow(
-                          color: shadowSeed.withValues(
-                            alpha: prominent ? (t.isDark ? 0.26 : 0.18) : (t.isDark ? 0.24 : 0.065),
+            inner,
+            if (mat > 0.01)
+              Positioned.fill(
+                child: IgnorePointer(
+                  child: ClipPath(
+                    clipper: _InverseGlassShapeClipper(
+                      borderRadius: borderRadius,
+                      isOval: false,
+                      isCapsule: isCapsulePill,
+                      useCircularRRect: useCircularPillRRect,
+                      outset: outset,
+                    ),
+                    child: DecoratedBox(
+                      decoration: ShapeDecoration(
+                        shape: shadowShape,
+                        shadows: [
+                          BoxShadow(
+                            color: shadowSeed.withValues(alpha: basePillShadowAlpha * mat),
+                            blurRadius: 11,
+                            offset: const Offset(0, 3.5),
                           ),
-                          blurRadius: 11,
-                          offset: const Offset(0, 3.5),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
           ],
         );
+      }
+
+      if (materializeAnim != null) {
+        pillBtn = AnimatedBuilder(
+          animation: materializeAnim,
+          child: pillBtn,
+          builder: (_, inner) =>
+              wrapPillShadow(materializeAnim.value.clamp(0.0, 1.0), inner!),
+        );
+      } else {
+        pillBtn = wrapPillShadow(GrassBagMaterializeScope.progressOf(context), pillBtn);
       }
     }
     return pillBtn;
@@ -6889,6 +6935,14 @@ class GrassBagPrimaryGlassButton extends StatelessWidget {
 
     final isFrosted = effectiveTier == GrassBagGlassTier.frosted;
     final s = resolveAmbientGlassOpticalStrength(context);
+    final materialize =
+        context.dependOnInheritedWidgetOfExactType<GrassBagMaterializeScope>();
+    final buttonMaterializeAnim =
+        (materialize?.fadeForeground ?? false) ? materialize?.animation : null;
+    final buttonMaterializeVis = buttonMaterializeAnim == null &&
+            (materialize?.fadeForeground ?? false)
+        ? GrassBagMaterializeScope.progressOf(context)
+        : 1.0;
 
     if (!renderAsSolidCapsule &&
         GrassBagGlassConfig.useWebOpticalLiquidEngine &&
@@ -6931,6 +6985,8 @@ class GrassBagPrimaryGlassButton extends StatelessWidget {
           isCircle: false,
           height: height,
           enabled: active,
+          visibility: buttonMaterializeVis,
+          materializeAnimation: buttonMaterializeAnim,
           haptic: false,
           suppressStretch: isGrassBagLongPressActive(context),
           onTap: active
@@ -6987,6 +7043,8 @@ class GrassBagPrimaryGlassButton extends StatelessWidget {
           isCircle: false,
           height: height,
           enabled: active,
+          visibility: buttonMaterializeVis,
+          materializeAnimation: buttonMaterializeAnim,
           haptic: false,
           suppressStretch: isGrassBagLongPressActive(context),
           onTap: active
@@ -7182,6 +7240,14 @@ class GrassBagSecondaryGlassButton extends StatelessWidget {
 
     final isFrosted = effectiveTier == GrassBagGlassTier.frosted;
     final s = resolveAmbientGlassOpticalStrength(context);
+    final materialize =
+        context.dependOnInheritedWidgetOfExactType<GrassBagMaterializeScope>();
+    final buttonMaterializeAnim =
+        (materialize?.fadeForeground ?? false) ? materialize?.animation : null;
+    final buttonMaterializeVis = buttonMaterializeAnim == null &&
+            (materialize?.fadeForeground ?? false)
+        ? GrassBagMaterializeScope.progressOf(context)
+        : 1.0;
 
     if (!renderAsSolidCapsule &&
         GrassBagGlassConfig.useWebOpticalLiquidEngine &&
@@ -7211,6 +7277,8 @@ class GrassBagSecondaryGlassButton extends StatelessWidget {
           isCircle: false,
           height: height,
           enabled: active,
+          visibility: buttonMaterializeVis,
+          materializeAnimation: buttonMaterializeAnim,
           haptic: false,
           suppressStretch: isGrassBagLongPressActive(context),
           onTap: active
@@ -7256,6 +7324,8 @@ class GrassBagSecondaryGlassButton extends StatelessWidget {
           isCircle: false,
           height: height,
           enabled: active,
+          visibility: buttonMaterializeVis,
+          materializeAnimation: buttonMaterializeAnim,
           haptic: false,
           suppressStretch: isGrassBagLongPressActive(context),
           onTap: active
@@ -11144,15 +11214,31 @@ class _GrassBagContextMenuRowState extends State<_GrassBagContextMenuRow> {
   }
 }
 
+/// Builds GrassBag's unified floating Apple Liquid Glass text selection toolbar
+/// with single-pass atomic reveal (glass shell, drop shadow, dividers, icons, and
+/// labels animate in strict 1:1 lock-step with zero empty-shell intermediate frame).
+Widget buildGrassBagGlassSelectionToolbar({
+  required TextSelectionToolbarAnchors anchors,
+  required List<ContextMenuButtonItem> buttonItems,
+}) {
+  if (buttonItems.isEmpty) return const SizedBox.shrink();
+  return _GrassBagGlassSelectionToolbar(
+    anchors: anchors,
+    buttonItems: buttonItems,
+  );
+}
+
 /// Floating Apple iOS 26 Liquid Glass horizontal text selection toolbar for `TextField` /
 /// `CupertinoTextField` (replaces plain gray Material / Cupertino popup menus!).
 Widget buildGrassBagEditableContextMenu(
   BuildContext context,
   EditableTextState editableTextState,
 ) {
+  final items = editableTextState.contextMenuButtonItems;
+  if (items.isEmpty) return const SizedBox.shrink();
   return _GrassBagGlassSelectionToolbar(
     anchors: editableTextState.contextMenuAnchors,
-    buttonItems: editableTextState.contextMenuButtonItems,
+    buttonItems: items,
   );
 }
 
@@ -11168,6 +11254,13 @@ EditableTextContextMenuBuilder buildGrassBagEditableContextMenuWithPasteFallback
     final rawItems = List<ContextMenuButtonItem>.of(
       editableTextState.contextMenuButtonItems,
     );
+    // Avoid mounting a premature 1-button "[粘贴]" shell while Flutter is still
+    // resolving async `Clipboard.hasStrings()` (`ClipboardStatus.unknown`), so
+    // the toolbar always mounts on Frame 0 with its complete button set!
+    if (editableTextState.clipboardStatus.value == ClipboardStatus.unknown &&
+        rawItems.isEmpty) {
+      return const SizedBox.shrink();
+    }
     final pasteIndex = rawItems.indexWhere((b) => b.type == ContextMenuButtonType.paste);
     if (pasteIndex >= 0) {
       rawItems[pasteIndex] = ContextMenuButtonItem(
@@ -11666,9 +11759,11 @@ Widget buildGrassBagSelectableContextMenu(
   BuildContext context,
   SelectableRegionState selectableRegionState,
 ) {
+  final items = selectableRegionState.contextMenuButtonItems;
+  if (items.isEmpty) return const SizedBox.shrink();
   return _GrassBagGlassSelectionToolbar(
     anchors: _safeSelectableContextMenuAnchors(context, selectableRegionState),
-    buttonItems: selectableRegionState.contextMenuButtonItems,
+    buttonItems: items,
   );
 }
 
@@ -11686,6 +11781,10 @@ Widget Function(BuildContext, SelectableRegionState)
     final baseItems = List<ContextMenuButtonItem>.of(
       selectableRegionState.contextMenuButtonItems,
     );
+    final directSelection = getSelectedText?.call().trim() ?? '';
+    if (baseItems.isEmpty && directSelection.isEmpty) {
+      return const SizedBox.shrink();
+    }
     final copyItem = baseItems
         .where((b) => b.type == ContextMenuButtonType.copy && b.onPressed != null)
         .firstOrNull;
@@ -11741,6 +11840,7 @@ class _GrassBagGlassSelectionToolbar extends StatefulWidget {
 class _GrassBagGlassSelectionToolbarState extends State<_GrassBagGlassSelectionToolbar>
     with SingleTickerProviderStateMixin {
   late final AnimationController _animCtrl;
+  late final CurvedAnimation _revealAnim;
 
   bool _startedEntrance = false;
 
@@ -11749,25 +11849,43 @@ class _GrassBagGlassSelectionToolbarState extends State<_GrassBagGlassSelectionT
     super.initState();
     _animCtrl = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 190),
+      duration: const Duration(milliseconds: 180),
+      reverseDuration: const Duration(milliseconds: 130),
     );
+    _revealAnim = CurvedAnimation(
+      parent: _animCtrl,
+      curve: Curves.easeOutCubic,
+      reverseCurve: Curves.easeInCubic,
+    );
+  }
+
+  void _startEntranceIfReady() {
+    if (_startedEntrance || widget.buttonItems.isEmpty) return;
+    _startedEntrance = true;
+    if (GrassBagMotion.reduceMotion(context)) {
+      _animCtrl.value = 1.0;
+    } else {
+      _animCtrl.forward();
+    }
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (!_startedEntrance) {
-      _startedEntrance = true;
-      if (GrassBagMotion.reduceMotion(context)) {
-        _animCtrl.value = 1.0;
-      } else {
-        _animCtrl.forward();
-      }
+    _startEntranceIfReady();
+  }
+
+  @override
+  void didUpdateWidget(covariant _GrassBagGlassSelectionToolbar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_startedEntrance && widget.buttonItems.isNotEmpty) {
+      _startEntranceIfReady();
     }
   }
 
   @override
   void dispose() {
+    _revealAnim.dispose();
     _animCtrl.dispose();
     super.dispose();
   }
@@ -11861,10 +11979,11 @@ class _GrassBagGlassSelectionToolbarState extends State<_GrassBagGlassSelectionT
             bottomClearance: bottomClearance,
           ),
           child: GrassBagMaterializeTransition(
-            animation: _animCtrl,
+            animation: _revealAnim,
             tier: tier,
             alignment: fitsAboveEst ? Alignment.bottomCenter : Alignment.topCenter,
             scaleFrom: GrassBagMotion.reduceMotion(hostContext) ? 1.0 : 0.92,
+            scaleCurve: Curves.linear,
             contentSigma: 0.0,
             child: toolbar,
           ),

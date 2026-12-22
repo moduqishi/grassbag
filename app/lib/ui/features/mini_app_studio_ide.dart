@@ -1489,6 +1489,7 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
                     child: SingleChildScrollView(
                       child: SelectableText(
                         GbMiniAppAiSkill.skillMarkdown,
+                        contextMenuBuilder: buildGrassBagEditableContextMenu,
                         style: TextStyle(
                           fontFamily: 'SF Mono',
                           fontFamilyFallback: const ['Menlo', 'Consolas', 'monospace'],
@@ -3405,6 +3406,7 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
             padding: const EdgeInsets.all(10),
             child: SelectableText(
               report.uiOutline.trim(),
+              contextMenuBuilder: buildGrassBagEditableContextMenu,
               style: TextStyle(
                 fontFamily: 'SF Mono',
                 fontFamilyFallback: const ['Menlo', 'Consolas', 'monospace'],

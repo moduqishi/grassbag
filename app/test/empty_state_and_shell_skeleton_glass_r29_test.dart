@@ -626,13 +626,13 @@ void main() {
       );
 
       testWidgets(
-        'ChatEmptyState removes nested badge borders & differentiates liquid/frosted/solid/highContrast ($mode)',
+        'ChatEmptyState removes suggestion cards & differentiates liquid/frosted/solid/highContrast ($mode)',
         (tester) async {
           tester.view.physicalSize = const Size(390, 844);
           tester.view.devicePixelRatio = 1.0;
           addTearDown(tester.view.reset);
 
-          final cardAlphas = <GrassBagGlassTier, double>{};
+          final anchorAlphas = <GrassBagGlassTier, double>{};
           for (final tier in GrassBagGlassTier.values) {
             final container = ProviderContainer();
             addTearDown(container.dispose);
@@ -655,34 +655,27 @@ void main() {
             await tester.pump(const Duration(milliseconds: 600));
             expect(tester.takeException(), isNull);
 
-            final suggestionIcon = find.byIcon(CupertinoIcons.folder_fill).last;
-            final badgeContainer = tester.widget<Container>(
-              find.ancestor(of: suggestionIcon, matching: find.byType(Container)).first,
-            );
-            final badgeDec = badgeContainer.decoration! as ShapeDecoration;
-            final badgeSide = (badgeDec.shape as RoundedSuperellipseBorder).side;
+            // Suggestion cards & rotating tip are completely removed
+            expect(find.text('看看工作区'), findsNothing);
+            expect(find.byTooltip('轻点切换使用提示'), findsNothing);
 
-            final cardSurface = find.ancestor(
-              of: find.text('看看工作区'),
+            final anchorSurface = find.descendant(
+              of: find.byKey(const ValueKey('empty-workspace-anchor')),
               matching: find.byType(GrassBagFresnelGlassSurface),
             ).first;
-            final cardDec = _surfaceDecoratedBox(tester, cardSurface).decoration as ShapeDecoration;
-            cardAlphas[tier] = cardDec.color!.a;
-            expect(cardDec.shadows, isNull);
+            final anchorDec = _surfaceDecoratedBox(tester, anchorSurface).decoration as ShapeDecoration;
+            anchorAlphas[tier] = anchorDec.color!.a;
+            expect(anchorDec.shadows, isNull);
 
             if (tier == GrassBagGlassTier.solid) {
-              expect(badgeSide.style, BorderStyle.solid);
-              expect(badgeSide.width, closeTo(0.65, 0.01));
-              expect(cardDec.color, equals(t.cardSolid));
-              expect((cardDec.shape as RoundedSuperellipseBorder).side.width, closeTo(0.65, 0.01));
-              expect(_fresnelRimPaints(tester, cardSurface), isEmpty);
+              expect(anchorDec.color, equals(t.cardSolid));
+              expect((anchorDec.shape as StadiumBorder).side.width, closeTo(0.65, 0.01));
+              expect(_fresnelRimPaints(tester, anchorSurface), isEmpty);
             } else {
-              // No box-in-box colored hard border on suggestion icon badge!
-              expect(badgeSide, BorderSide.none);
-              final c = cardDec.color!;
+              final c = anchorDec.color!;
               expect((c.r - c.g).abs(), lessThan(0.01));
               expect((c.g - c.b).abs(), lessThan(0.01));
-              final rims = _fresnelRimPaints(tester, cardSurface);
+              final rims = _fresnelRimPaints(tester, anchorSurface);
               expect(rims, hasLength(1));
               expect(
                 (rims.single.foregroundPainter! as GrassBagFresnelRimPainter).frosted,
@@ -691,8 +684,8 @@ void main() {
             }
           }
 
-          expect(cardAlphas[GrassBagGlassTier.liquid]!, lessThan(cardAlphas[GrassBagGlassTier.frosted]!));
-          expect(cardAlphas[GrassBagGlassTier.frosted]!, lessThan(cardAlphas[GrassBagGlassTier.solid]!));
+          expect(anchorAlphas[GrassBagGlassTier.liquid]!, lessThan(anchorAlphas[GrassBagGlassTier.frosted]!));
+          expect(anchorAlphas[GrassBagGlassTier.frosted]!, lessThan(anchorAlphas[GrassBagGlassTier.solid]!));
 
           // High contrast
           final hcContainer = ProviderContainer();
@@ -715,21 +708,14 @@ void main() {
           );
           await tester.pump(const Duration(milliseconds: 600));
           expect(tester.takeException(), isNull);
-          final hcBadge = tester.widget<Container>(
-            find.ancestor(
-              of: find.byIcon(CupertinoIcons.folder_fill).last,
-              matching: find.byType(Container),
-            ).first,
-          );
-          final hcBadgeSide = ((hcBadge.decoration! as ShapeDecoration).shape as RoundedSuperellipseBorder).side;
-          expect(hcBadgeSide.style, BorderStyle.solid);
-          expect(hcBadgeSide.width, greaterThanOrEqualTo(1.0));
-          final hcCardContainer = tester.widget<Container>(
-            find.ancestor(of: find.text('看看工作区'), matching: find.byType(Container)).first,
-          );
-          final hcCardDec = hcCardContainer.decoration! as ShapeDecoration;
-          expect(hcCardDec.color, equals(t.cardSolid));
-          expect((hcCardDec.shape as RoundedSuperellipseBorder).side.width, greaterThanOrEqualTo(1.0));
+          final hcAnchorSurface = find.descendant(
+            of: find.byKey(const ValueKey('empty-workspace-anchor')),
+            matching: find.byType(GrassBagFresnelGlassSurface),
+          ).first;
+          final hcAnchorDec = _surfaceDecoratedBox(tester, hcAnchorSurface).decoration as ShapeDecoration;
+          expect(hcAnchorDec.color, equals(t.cardSolid));
+          expect((hcAnchorDec.shape as StadiumBorder).side.width, greaterThanOrEqualTo(1.0));
+          expect(_fresnelRimPaints(tester, hcAnchorSurface), isEmpty);
         },
       );
 

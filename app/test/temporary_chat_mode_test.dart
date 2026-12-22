@@ -6074,8 +6074,19 @@ export default function App() {
     await tester.pump(const Duration(milliseconds: 120));
 
     expect(container.read(appProvider).isTemporaryChat, isTrue);
-    expect(find.text('退出临时聊天'), findsWidgets);
+    expect(find.text('片刻私语，阅后无痕'), findsOneWidget);
+    expect(find.text('退出临时聊天'), findsNothing);
+    expect(find.byKey(const ValueKey('empty-workspace-anchor')), findsNothing);
     expect(find.textContaining('原件不删，工作区外的修改不撤回'), findsOneWidget);
+
+    // Tap the highlighted '临时聊天' mist chip again -> exits cleanly, then re-enter for drawer check
+    await tester.tap(find.byKey(const ValueKey('empty-temp-chat-toggle')));
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(container.read(appProvider).isTemporaryChat, isFalse);
+    expect(find.byKey(const ValueKey('empty-workspace-anchor')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('empty-temp-chat-toggle')));
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(container.read(appProvider).isTemporaryChat, isTrue);
 
     // 2. Verify Drawer incognito quick button toggles cleanly too!
     await tester.pumpWidget(

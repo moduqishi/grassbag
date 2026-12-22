@@ -227,54 +227,57 @@ void main() {
 
         final midX = narrowPhone.width / 2.0;
 
-        // 1. Hero display headline centered
-        final heroHeadlineRect = tester.getRect(find.text('今天想做点什么？'));
+        // 1. Hero poetic headline centered
+        final heroHeadlineRect = tester.getRect(find.text('静候此刻，想从哪里开始？'));
         expect(heroHeadlineRect.center.dx, closeTo(midX, 1.0));
 
-        // 2. Workspace capsule centered and compact
-        final wsPill = find.ancestor(
-          of: find.textContaining('在「demo」中'),
-          matching: find.byType(GrassBagGlassPillButton),
-        );
-        final wsRect = tester.getRect(wsPill);
+        // 2. Content-hugging Workspace crystal pill sits cleanly centered below hero
+        final wsAnchor = find.byKey(const ValueKey('empty-workspace-anchor'));
+        expect(wsAnchor, findsOneWidget);
+        expect(find.descendant(of: wsAnchor, matching: find.text('demo')), findsOneWidget);
+        final wsRect = tester.getRect(wsAnchor);
         expect(wsRect.center.dx, closeTo(midX, 1.0));
-        expect(wsRect.width, lessThan(220.0));
+        expect(wsRect.width, lessThan(200.0));
+        expect(wsRect.top, greaterThan(heroHeadlineRect.bottom));
 
-        // 3. Preset, Permission, and Temporary Chat stay on ONE horizontal line (zero orphan wrap)
-        final presetName = container.read(appProvider).activePreset.name;
-        final permName = container.read(appProvider).activePermission.name;
-        final presetRect = tester.getRect(find.text(presetName));
-        final permRect = tester.getRect(find.text(permName));
+        // 3. Unified Segmented Liquid Glass Capsule keeps Preset, Permission & Temporary Chat on ONE row below Workspace pill
+        final presetRect = tester.getRect(find.byKey(const ValueKey('empty-chat-preset')));
+        final permRect = tester.getRect(find.byKey(const ValueKey('empty-chat-permission')));
         final tempToggleRect =
             tester.getRect(find.byKey(const ValueKey('empty-temp-chat-toggle')));
+        expect(presetRect.top, greaterThan(wsRect.bottom));
         expect((presetRect.center.dy - permRect.center.dy).abs(), lessThan(1.5));
         expect((permRect.center.dy - tempToggleRect.center.dy).abs(), lessThan(1.5));
 
-        // 4. 2x2 Bento cards symmetric across screen midpoint
-        final card0 = tester.getRect(find.text('看看工作区'));
-        final card1 = tester.getRect(find.text('跑一遍测试'));
-        expect((card0.center.dy - card1.center.dy).abs(), lessThan(2.0));
-        expect(card1.left, greaterThan(card0.right));
+        // 4. Zero suggestion cards and zero rotating tip bar
+        expect(find.text('看看工作区'), findsNothing);
+        expect(find.text('跑一遍测试'), findsNothing);
+        expect(find.byTooltip('轻点切换使用提示'), findsNothing);
 
-        // 5. Centered tip capsule
-        final tipTooltip = find.byTooltip('轻点切换使用提示');
-        expect(tipTooltip, findsOneWidget);
-        final tipRect = tester.getRect(tipTooltip);
-        expect(tipRect.center.dx, closeTo(midX, 1.0));
-
-        // 6. Toggling Temporary Chat on narrow 360dp phone keeps setup capsule single-line with zero overflow
+        // 5. Toggling Temporary Chat on narrow 360dp phone omits the middle exit/workspace capsule
+        // and keeps the mist row aligned with zero overflow; tapping '临时聊天' again exits cleanly.
         await tester.tap(find.byKey(const ValueKey('empty-temp-chat-toggle')));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
         expect(tester.takeException(), isNull);
-        expect(find.text('退出临时聊天'), findsWidgets);
+        expect(find.text('片刻私语，阅后无痕'), findsOneWidget);
+        expect(find.text('退出临时聊天'), findsNothing);
+        expect(find.byKey(const ValueKey('empty-workspace-anchor')), findsNothing);
 
-        final presetAfter = tester.getRect(find.text(presetName));
+        final presetAfter = tester.getRect(find.byKey(const ValueKey('empty-chat-preset')));
         final tempAfter = tester.getRect(find.byKey(const ValueKey('empty-temp-chat-toggle')));
         expect((presetAfter.center.dy - tempAfter.center.dy).abs(), lessThan(1.5));
 
-        // Drain auto-dismiss toast timer cleanly
-        await tester.pump(const Duration(seconds: 4));
+        await tester.tap(find.byKey(const ValueKey('empty-temp-chat-toggle')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(tester.takeException(), isNull);
+        expect(find.text('静候此刻，想从哪里开始？'), findsOneWidget);
+        expect(find.byKey(const ValueKey('empty-workspace-anchor')), findsOneWidget);
+
+        // Drain auto-dismiss toast and temporary-chat cleanup timers cleanly
+        await tester.pump(const Duration(seconds: 7));
+        await tester.pump(const Duration(seconds: 6));
       },
     );
   });

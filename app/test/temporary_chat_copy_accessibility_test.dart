@@ -60,9 +60,14 @@ void main() {
           isFalse);
       expect(tester.widget<Text>(copy).data, contains('退出时清理聊天、附件和临时工作区'));
       expect(tester.getRect(copy).width, lessThanOrEqualTo(320));
-      expect(find.text('退出临时聊天').hitTestable(), findsOneWidget);
+      expect(find.text('退出临时聊天'), findsNothing);
+      expect(find.byKey(const ValueKey('empty-workspace-anchor')), findsNothing);
+      final tempToggle = find.byKey(const ValueKey('empty-temp-chat-toggle'));
+      await tester.ensureVisible(tempToggle);
+      await tester.pumpAndSettle();
+      expect(tempToggle.hitTestable(), findsOneWidget);
       expect(tester.takeException(), isNull);
-      await tester.tap(find.text('退出临时聊天'));
+      await tester.tap(tempToggle);
       await tester.pump();
       expect(ctrl.state.isTemporaryChat, isFalse);
       await tester.pumpAndSettle();

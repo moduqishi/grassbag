@@ -236,7 +236,7 @@ void main() {
   });
 
   group('Priority Chat Interactions & Pending Inbox', () {
-    testWidgets('home suggestion cards uniformly prefill composer instead of auto-sending', (tester) async {
+    testWidgets('home empty canvas renders zero suggestion cards and keeps composer clean', (tester) async {
       tester.view.physicalSize = const Size(396, 834);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -273,12 +273,12 @@ void main() {
       await tester.pumpWidget(_wrapWithProviders(const GrassBagShell(), container: container));
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('看看工作区'));
-      await tester.pumpAndSettle();
-
-      // Prompt is prefilled in composer, NOT auto-sent!
+      // Suggestion cards are completely removed to prevent accidental taps; composer stays empty.
+      expect(find.text('看看工作区'), findsNothing);
+      expect(find.text('跑一遍测试'), findsNothing);
+      expect(find.byKey(const ValueKey('empty-quiet-context-dock')), findsOneWidget);
       final tf = tester.widget<TextField>(find.byType(TextField));
-      expect(tf.controller?.text, contains('目录结构'));
+      expect(tf.controller?.text ?? '', isEmpty);
       expect(container.read(appProvider).turns, isEmpty);
 
       // Flush debounced draft/context persistence timers cleanly before disposal

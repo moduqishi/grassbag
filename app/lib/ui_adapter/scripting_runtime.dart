@@ -6914,7 +6914,11 @@ class ScriptingEngine extends ChangeNotifier {
         if (value['__gb_uint8__'] is List<int>) {
           final rawBytes = value['__gb_uint8__'] as List<int>;
           final isClamped = value['__gb_uint8_clamped__'] == true;
-          final clonedTyped = createJsUint8Array(List<int>.from(rawBytes), clamped: isClamped);
+          final clonedTyped = createJsUint8Array(
+            List<int>.from(rawBytes),
+            clamped: isClamped,
+            consumeSteps: _consumeSteps,
+          );
           if (value.containsKey('__gb_array_buffer__')) {
             clonedTyped['__gb_array_buffer__'] = clonedTyped['__gb_uint8__'];
           }
@@ -8021,13 +8025,18 @@ class ScriptingEngine extends ChangeNotifier {
     return obj;
   }
 
-  Map<String, Object?> _createUint8Array(Object? init) => createJsUint8Array(init);
+  Map<String, Object?> _createUint8Array(Object? init) =>
+      createJsUint8Array(init, consumeSteps: _consumeSteps);
 
   Map<String, Object?> _createUint8ClampedArray(Object? init) =>
-      createJsUint8Array(init, clamped: true);
+      createJsUint8Array(init, clamped: true, consumeSteps: _consumeSteps);
 
   /// Creates a Web/Scripting-standard `Uint8Array` (or `Uint8ClampedArray`) JS object.
-  static Map<String, Object?> createJsUint8Array(Object? init, {bool clamped = false}) {
+  static Map<String, Object?> createJsUint8Array(
+    Object? init, {
+    bool clamped = false,
+    void Function(int)? consumeSteps,
+  }) {
     final coerce = clamped ? _toUint8Clamp : _toByte;
     final bytes = <int>[];
     if (init is num) {
@@ -8045,6 +8054,7 @@ class ScriptingEngine extends ChangeNotifier {
     obj = <String, Object?>{
       '__gb_uint8__': bytes,
       if (clamped) '__gb_uint8_clamped__': true,
+      if (consumeSteps != null) '__gb_uint8_step_bound__': true,
       'buffer': bytes,
       'byteOffset': 0,
       'byteLength': bytes.length,
@@ -8070,7 +8080,11 @@ class ScriptingEngine extends ChangeNotifier {
         if (e < 0) e = (len + e).clamp(0, len);
         s = s.clamp(0, len);
         e = e.clamp(s, len);
-        return createJsUint8Array(bytes.sublist(s, e), clamped: clamped);
+        return createJsUint8Array(
+          bytes.sublist(s, e),
+          clamped: clamped,
+          consumeSteps: consumeSteps,
+        );
       }),
       'subarray': ScriptingHostFunction.sync((a) {
         final len = bytes.length;
@@ -8080,7 +8094,11 @@ class ScriptingEngine extends ChangeNotifier {
         if (e < 0) e = (len + e).clamp(0, len);
         s = s.clamp(0, len);
         e = e.clamp(s, len);
-        return createJsUint8Array(bytes.sublist(s, e), clamped: clamped);
+        return createJsUint8Array(
+          bytes.sublist(s, e),
+          clamped: clamped,
+          consumeSteps: consumeSteps,
+        );
       }),
       'set': ScriptingHostFunction.sync((a) {
         final src = _extractIterable(a.firstOrNull);
@@ -8094,32 +8112,33 @@ class ScriptingEngine extends ChangeNotifier {
       }),
       'indexOf': ScriptingHostFunction.sync((a) {
         if (a.isEmpty) return -1;
-        final from = a.length > 1 ? _toSafeInt(a[1], min: 0, max: bytes.length) : 0;
-        if (clamped) {
-          final raw = a[0];
-          if (raw is! num || raw.isNaN || raw != raw.truncateToDouble() || raw < 0 || raw > 255) {
-            return -1;
-          }
-          return bytes.indexOf(raw.toInt(), from);
-        }
-        final needle = _toByte(a[0]);
+        final from = _resolveArrayFromIndex(a, bytes.length);
+        if (from == null) return -1;
+        final needle = _toUint8SearchTarget(a[0]);
+        if (needle == null) return -1;
         return bytes.indexOf(needle, from);
       }),
       'includes': ScriptingHostFunction.sync((a) {
         if (a.isEmpty) return false;
-        if (clamped) {
-          final raw = a[0];
-          if (raw is! num || raw.isNaN || raw != raw.truncateToDouble() || raw < 0 || raw > 255) {
-            return false;
-          }
-          return bytes.contains(raw.toInt());
-        }
-        final needle = _toByte(a[0]);
-        return bytes.contains(needle);
+        final from = _resolveArrayFromIndex(a, bytes.length);
+        if (from == null) return false;
+        final needle = _toUint8SearchTarget(a[0]);
+        if (needle == null) return false;
+        return bytes.indexOf(needle, from) != -1;
       }),
       'join': ScriptingHostFunction.sync((a) {
-        final sep = a.isNotEmpty && a.first != null ? a.first.toString() : ',';
-        return bytes.join(sep);
+        final sep = a.isNotEmpty && a.first != null
+            ? _toJsString(
+                a.first,
+                onStep: consumeSteps != null ? () => consumeSteps(1) : null,
+              )
+            : ',';
+        return _joinJsUint8Array(
+          bytes,
+          sep,
+          methodName: 'Uint8Array.prototype.join',
+          consumeSteps: consumeSteps,
+        );
       }),
       'forEach': ScriptingHostFunction.sync((a) {
         final fn = a.firstOrNull;
@@ -8132,12 +8151,22 @@ class ScriptingEngine extends ChangeNotifier {
       }),
       'map': ScriptingHostFunction.sync((a) {
         final fn = a.firstOrNull;
-        if (fn is! ScriptingCallable) return createJsUint8Array(bytes, clamped: clamped);
+        if (fn is! ScriptingCallable) {
+          return createJsUint8Array(
+            bytes,
+            clamped: clamped,
+            consumeSteps: consumeSteps,
+          );
+        }
         final out = <int>[];
         for (var i = 0; i < bytes.length; i++) {
           out.add(coerce(fn.callSync([bytes[i], i, obj])));
         }
-        return createJsUint8Array(out, clamped: clamped);
+        return createJsUint8Array(
+          out,
+          clamped: clamped,
+          consumeSteps: consumeSteps,
+        );
       }),
       'every': ScriptingHostFunction.sync((a) {
         final fn = a.firstOrNull;
@@ -8160,9 +8189,67 @@ class ScriptingEngine extends ChangeNotifier {
         final norm = idx < 0 ? bytes.length + idx : idx;
         return (norm >= 0 && norm < bytes.length) ? bytes[norm] : null;
       }),
-      'toString': ScriptingHostFunction.sync((_) => bytes.join(',')),
+      'toString': ScriptingHostFunction.sync(
+        (_) => _joinJsUint8Array(
+          bytes,
+          ',',
+          methodName: 'Uint8Array.prototype.toString',
+          consumeSteps: consumeSteps,
+        ),
+      ),
     };
     return obj;
+  }
+
+  /// ECMA-262 `%TypedArray%.prototype.includes` / `indexOf` exact target check for
+  /// 8-bit unsigned integer typed arrays (`Uint8Array` / `Uint8ClampedArray`).
+  /// Only finite integer JS numbers within `[0, 255]` can ever match an element
+  /// (with `-0.0` matching `0`); strings, booleans, objects, NaN, infinities,
+  /// non-integers, and out-of-range numbers never match.
+  static int? _toUint8SearchTarget(Object? raw) {
+    if (raw is! num) return null;
+    if (!raw.isFinite || raw < 0 || raw > 255) return null;
+    if (raw is int) return raw;
+    if (raw != raw.truncateToDouble()) return null;
+    return raw.toInt();
+  }
+
+  /// Bounded `Uint8Array.prototype.join` / `toString` guarded by [_maxStringLength]
+  /// and optional step accounting to prevent OOM / CPU amplification DoS.
+  static String _joinJsUint8Array(
+    List<int> bytes,
+    String sep, {
+    required String methodName,
+    void Function(int)? consumeSteps,
+  }) {
+    consumeSteps?.call(1);
+    final len = bytes.length;
+    if (len == 0) return '';
+    if (len > _maxStringLength ||
+        (len > 1 &&
+            sep.isNotEmpty &&
+            sep.length > (_maxStringLength - len) ~/ (len - 1))) {
+      _throwJsRangeError('$methodName: maximum string length exceeded');
+    }
+    final sb = StringBuffer();
+    for (var i = 0; i < len; i++) {
+      if (i > 0 && sep.isNotEmpty) {
+        if (sb.length + sep.length > _maxStringLength) {
+          _throwJsRangeError('$methodName: maximum string length exceeded');
+        }
+        sb.write(sep);
+      }
+      final part = bytes[i].toString();
+      if (sb.length + part.length > _maxStringLength) {
+        _throwJsRangeError('$methodName: maximum string length exceeded');
+      }
+      sb.write(part);
+      if ((i & 63) == 63) {
+        consumeSteps?.call(1);
+      }
+    }
+    consumeSteps?.call(1 + (sb.length >> 6));
+    return sb.toString();
   }
 
   Map<String, Object?> _createIntlNumberFormat(List<Object?> args) {
@@ -11342,6 +11429,31 @@ class ScriptingEngine extends ChangeNotifier {
         if (key == 'length' || key == 'byteLength') return bytes.length;
         final idx = _toIndexOrNull(prop);
         if (idx != null) return (idx >= 0 && idx < bytes.length) ? bytes[idx] : null;
+        if (obj['__gb_uint8_step_bound__'] != true) {
+          if (key == 'join') {
+            return ScriptingHostFunction.sync((a) {
+              final sep = a.isNotEmpty && a.first != null
+                  ? _toJsString(a.first, onStep: _tickStep)
+                  : ',';
+              return _joinJsUint8Array(
+                bytes,
+                sep,
+                methodName: 'Uint8Array.prototype.join',
+                consumeSteps: _consumeSteps,
+              );
+            });
+          }
+          if (key == 'toString') {
+            return ScriptingHostFunction.sync(
+              (_) => _joinJsUint8Array(
+                bytes,
+                ',',
+                methodName: 'Uint8Array.prototype.toString',
+                consumeSteps: _consumeSteps,
+              ),
+            );
+          }
+        }
       }
       if (obj.containsKey('__gb_super__')) {
         final superDef = obj['__gb_super__'] as _ScClassDef;
@@ -11601,10 +11713,44 @@ class ScriptingEngine extends ChangeNotifier {
       return;
     }
     if (obj is List) {
+      if (prop?.toString() == 'length') {
+        final rawLen = _jsToNumber(value).toDouble();
+        if (!rawLen.isFinite ||
+            rawLen < 0 ||
+            rawLen != rawLen.truncateToDouble() ||
+            rawLen > 0xFFFFFFFF) {
+          _throwJsRangeError('Invalid array length');
+        }
+        final targetLen = rawLen.toInt();
+        if (targetLen > _maxArrayLength) {
+          _throwJsRangeError(
+            'Array length assignment: maximum array length exceeded',
+          );
+        }
+        if (targetLen < obj.length) {
+          obj.removeRange(targetLen, obj.length);
+        } else if (targetLen > obj.length) {
+          final growth = targetLen - obj.length;
+          _consumeSteps(growth);
+          while (obj.length < targetLen) {
+            obj.add(null);
+          }
+        }
+        return;
+      }
       final idx = _toIndexOrNull(prop);
       if (idx != null && idx >= 0) {
-        while (obj.length <= idx) {
-          obj.add(null);
+        if (idx >= _maxArrayLength) {
+          _throwJsRangeError(
+            'Array index assignment: maximum array length exceeded',
+          );
+        }
+        if (idx >= obj.length) {
+          final growth = idx - obj.length + 1;
+          _consumeSteps(growth);
+          while (obj.length <= idx) {
+            obj.add(null);
+          }
         }
         obj[idx] = value;
       }
@@ -11804,6 +11950,14 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'push':
         return ScriptingHostFunction.sync((a) {
+          _tickStep();
+          final newLen = list.length + a.length;
+          if (newLen > _maxArrayLength) {
+            _throwJsRangeError(
+              'Array.prototype.push: maximum array length exceeded',
+            );
+          }
+          _consumeSteps(a.length >> 4);
           list.addAll(a);
           return list.length;
         });
@@ -11813,11 +11967,22 @@ class ScriptingEngine extends ChangeNotifier {
         return ScriptingHostFunction.sync((_) => list.isEmpty ? null : list.removeAt(0));
       case 'unshift':
         return ScriptingHostFunction.sync((a) {
-          list.insertAll(0, a);
+          _tickStep();
+          final newLen = list.length + a.length;
+          if (newLen > _maxArrayLength) {
+            _throwJsRangeError(
+              'Array.prototype.unshift: maximum array length exceeded',
+            );
+          }
+          if (a.isNotEmpty) {
+            _consumeSteps(newLen >> 4);
+            list.insertAll(0, a);
+          }
           return list.length;
         });
       case 'splice':
         return ScriptingHostFunction.sync((a) {
+          _tickStep();
           final len = list.length;
           var start = a.isNotEmpty ? _toSafeInt(a[0], min: -len, max: len) : 0;
           if (start < 0) start = (len + start).clamp(0, len);
@@ -11826,9 +11991,20 @@ class ScriptingEngine extends ChangeNotifier {
               : (a.length > 1
                   ? _toSafeInt(a[1], min: 0, max: len - start)
                   : len - start);
+          final insertCount = a.length > 2 ? a.length - 2 : 0;
+          final newLen = len - delCount + insertCount;
+          if (newLen > _maxArrayLength) {
+            _throwJsRangeError(
+              'Array.prototype.splice: maximum array length exceeded',
+            );
+          }
+          final work = delCount +
+              insertCount +
+              (delCount != insertCount ? (len - start - delCount) : 0);
+          _consumeSteps(work >> 4);
           final removed = list.sublist(start, start + delCount);
           list.removeRange(start, start + delCount);
-          if (a.length > 2) list.insertAll(start, a.sublist(2));
+          if (insertCount > 0) list.insertAll(start, a.sublist(2));
           return removed;
         });
       case 'reverse':
@@ -11982,8 +12158,8 @@ class ScriptingEngine extends ChangeNotifier {
         return ScriptingHostFunction.sync((_) => <Object?>[for (var i = 0; i < list.length; i++) <Object?>[i, list[i]]]);
       case 'toSpliced':
         return ScriptingHostFunction.sync((a) {
-          final copy = List<Object?>.from(list);
-          final len = copy.length;
+          _tickStep();
+          final len = list.length;
           var start = a.isNotEmpty ? _toSafeInt(a[0], min: -len, max: len) : 0;
           if (start < 0) start = (len + start).clamp(0, len);
           final delCount = a.isEmpty
@@ -11991,8 +12167,19 @@ class ScriptingEngine extends ChangeNotifier {
               : (a.length > 1
                   ? _toSafeInt(a[1], min: 0, max: len - start)
                   : len - start);
-          copy.removeRange(start, start + delCount);
-          if (a.length > 2) copy.insertAll(start, a.sublist(2));
+          final insertCount = a.length > 2 ? a.length - 2 : 0;
+          final newLen = len - delCount + insertCount;
+          if (newLen > _maxArrayLength) {
+            _throwJsRangeError(
+              'Array.prototype.toSpliced: maximum array length exceeded',
+            );
+          }
+          _consumeSteps((len + newLen) >> 4);
+          final copy = <Object?>[
+            ...list.getRange(0, start),
+            if (insertCount > 0) ...a.getRange(2, a.length),
+            ...list.getRange(start + delCount, len),
+          ];
           return copy;
         });
       case 'with':
@@ -12123,6 +12310,7 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'split':
         return ScriptingHostFunction.sync((a) {
+          _tickStep();
           int? limit;
           if (a.length > 1 && a[1] != null) {
             final n = _jsToNumber(a[1]);
@@ -12146,30 +12334,88 @@ class ScriptingEngine extends ChangeNotifier {
             var p = 0;
             var q = 0;
             while (q < s.length) {
+              _tickStep();
               final m = re.allMatches(s, q).firstOrNull;
-              if (m == null) break;
+              if (m == null) {
+                _consumeSteps((s.length - q) >> 6);
+                break;
+              }
               final matchStart = m.start;
               final matchEnd = m.end;
+              if (matchStart > q) {
+                _consumeSteps((matchStart - q) >> 6);
+              }
               if (matchEnd == p) {
                 q = matchEnd + 1;
                 continue;
               }
+              if (out.length >= _maxArrayLength) {
+                _throwJsRangeError(
+                  'String.prototype.split: maximum array length exceeded',
+                );
+              }
               out.add(s.substring(p, matchStart));
               if (limit != null && out.length >= limit) return out;
               for (var i = 1; i <= m.groupCount; i++) {
+                _tickStep();
+                if (out.length >= _maxArrayLength) {
+                  _throwJsRangeError(
+                    'String.prototype.split: maximum array length exceeded',
+                  );
+                }
                 out.add(m.group(i));
                 if (limit != null && out.length >= limit) return out;
               }
               p = matchEnd;
               q = p;
             }
+            if (out.length >= _maxArrayLength) {
+              _throwJsRangeError(
+                'String.prototype.split: maximum array length exceeded',
+              );
+            }
             out.add(s.substring(p));
             if (limit != null && out.length > limit) return out.sublist(0, limit);
             return out;
           }
-          final parts = s.split(_toJsString(sep)).cast<Object?>().toList();
-          if (limit != null && parts.length > limit) return parts.sublist(0, limit);
-          return parts;
+          final sepStr = _toJsString(sep, onStep: _tickStep);
+          if (sepStr.isEmpty) {
+            if (s.isEmpty) return <Object?>[];
+            final count = (limit != null && limit < s.length) ? limit : s.length;
+            if (count > _maxArrayLength) {
+              _throwJsRangeError(
+                'String.prototype.split: maximum array length exceeded',
+              );
+            }
+            _consumeSteps(count);
+            return List<Object?>.generate(count, (i) => s[i], growable: true);
+          }
+          final out = <Object?>[];
+          var pos = 0;
+          while (true) {
+            _tickStep();
+            final idx = s.indexOf(sepStr, pos);
+            if (idx < 0) {
+              _consumeSteps((s.length - pos) >> 6);
+              if (out.length >= _maxArrayLength) {
+                _throwJsRangeError(
+                  'String.prototype.split: maximum array length exceeded',
+                );
+              }
+              out.add(s.substring(pos));
+              break;
+            }
+            _consumeSteps((idx - pos) >> 6);
+            if (out.length >= _maxArrayLength) {
+              _throwJsRangeError(
+                'String.prototype.split: maximum array length exceeded',
+              );
+            }
+            out.add(s.substring(pos, idx));
+            if (limit != null && out.length >= limit) return out;
+            pos = idx + sepStr.length;
+          }
+          return out;
         });
       case 'substr':
         return ScriptingHostFunction.sync((a) {
@@ -13560,7 +13806,7 @@ class ScriptingEngine extends ChangeNotifier {
   static int? _toIndexOrNull(Object? raw) {
     if (raw is int) return raw >= 0 ? raw : null;
     if (raw is num) {
-      if (!raw.isFinite || raw < 0 || raw != raw.truncateToDouble() || raw > 0x7FFFFFFF) {
+      if (!raw.isFinite || raw < 0 || raw != raw.truncateToDouble() || raw > 0xFFFFFFFE) {
         return null;
       }
       return raw.toInt();
@@ -14399,21 +14645,42 @@ class ScriptingEngine extends ChangeNotifier {
     return raw.truncate();
   }
 
-  static String _jsPadString(String s, List<Object?> a, {required bool start}) {
+  String _jsPadString(String s, List<Object?> a, {required bool start}) {
+    _tickStep();
     if (a.isEmpty || a[0] == null) return s;
-    final rawLen = _jsToNumber(a[0]);
+    final rawLen = _jsToNumber(a[0]).toDouble();
     if (rawLen.isNaN || rawLen <= s.length) return s;
-    const maxTargetLen = 1 << 20;
-    final targetLen = (rawLen.isInfinite || rawLen >= maxTargetLen)
-        ? maxTargetLen
-        : rawLen.truncate();
-    if (targetLen <= s.length) return s;
-    final pad = (a.length > 1 && a[1] != null) ? _toJsString(a[1]) : ' ';
+    final trunc = rawLen.isInfinite ? double.infinity : rawLen.truncateToDouble();
+    if (trunc <= s.length) return s;
+    final pad = (a.length > 1 && a[1] != null) ? _toJsString(a[1], onStep: _tickStep) : ' ';
     if (pad.isEmpty) return s;
+    final methodName = start ? 'String.prototype.padStart' : 'String.prototype.padEnd';
+    if (trunc.isInfinite || trunc > _maxStringLength) {
+      _throwJsRangeError('$methodName: maximum string length exceeded');
+    }
+    final targetLen = trunc.toInt();
     final fillLen = targetLen - s.length;
-    final repeats = (fillLen + pad.length - 1) ~/ pad.length;
-    final filler = (pad * repeats).substring(0, fillLen);
-    return start ? '$filler$s' : '$s$filler';
+    _consumeSteps(1 + (targetLen >> 6));
+    final fullRepeats = fillLen ~/ pad.length;
+    final remainder = fillLen % pad.length;
+    final sb = StringBuffer();
+    if (!start) sb.write(s);
+    if (fullRepeats > 0) {
+      if (fullRepeats == 1) {
+        sb.write(pad);
+      } else if (pad.length <= 64) {
+        sb.write(pad * fullRepeats);
+      } else {
+        for (var i = 0; i < fullRepeats; i++) {
+          sb.write(pad);
+        }
+      }
+    }
+    if (remainder > 0) {
+      sb.write(pad.substring(0, remainder));
+    }
+    if (start) sb.write(s);
+    return sb.toString();
   }
 
   static bool _looseEq(Object? a, Object? b) {

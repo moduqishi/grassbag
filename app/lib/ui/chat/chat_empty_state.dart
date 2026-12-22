@@ -77,14 +77,34 @@ class ChatEmptyState extends ConsumerWidget {
   /// Kept for caller compatibility (reports 0 when no suggestion deck exists).
   final ValueChanged<double>? onDeckHeightChanged;
 
+  /// Bundled SIL OFL 1.1 subset of Noto Serif SC Regular
+  /// (`assets/fonts/NotoSerifSC-EditorialRegular.ttf`), strictly reserved for static
+  /// editorial welcome headlines so Android / ColorOS / iOS / iPadOS / macOS / Web
+  /// render identical Simplified Chinese Songti glyphs without depending on macOS-only
+  /// system fonts (`Songti SC`).
+  ///
+  /// Never apply this subset family to dynamic/arbitrary user copy, or missing glyphs
+  /// would fall back to system sans-serif and produce mixed-style text.
+  static const String editorialSerifFontFamily = 'GrassBagEditorialSerif';
+  static const String editorialSerifAssetPath =
+      'assets/fonts/NotoSerifSC-EditorialRegular.ttf';
+  static const String normalEditorialHeadline = '静候此刻，想从哪里开始？';
+  static const String temporaryEditorialHeadline = '片刻私语，阅后无痕';
+  static const List<String> editorialHeadlineVariants = <String>[
+    normalEditorialHeadline,
+    temporaryEditorialHeadline,
+  ];
+
   /// Strict Simplified-Chinese-first editorial Songti fallback chain:
+  /// - Resolves the bundled [editorialSerifFontFamily] asset first on every platform
+  ///   (including Android / ColorOS devices without system Songti / NotoSerifCJK).
   /// - Deliberately excludes Japanese (`Hiragino Mincho ProN`), Traditional (`Songti TC`,
   ///   `LiSongPro`), and generic Latin `'Georgia'` / `'serif'` aliases so a Simplified
-  ///   Chinese headline can never mix serif and sans-serif glyphs (e.g. `语` / `阅` / `开`)
-  ///   on macOS, iOS, or Android (e.g. ColorOS / AOSP without NotoSerifCJK).
+  ///   Chinese headline can never mix serif and sans-serif glyphs (e.g. `语` / `阅` / `开`).
   /// - Always paired with `locale: const Locale('zh', 'Hans')` so multi-region CJK
   ///   collections resolve Simplified Chinese glyph shapes consistently.
   static const List<String> editorialSerifFallback = <String>[
+    editorialSerifFontFamily,
     'Songti SC',
     'STSong',
     'Noto Serif CJK SC',
@@ -218,15 +238,16 @@ class ChatEmptyState extends ConsumerWidget {
     );
 
     // 2. Editorial Poetic Songti Typography + Centered 24×0.8px Fading Hairline Rule
-    final headlineLabel =
-        state.isTemporaryChat ? '片刻私语，阅后无痕' : '静候此刻，想从哪里开始？';
+    final headlineLabel = state.isTemporaryChat
+        ? temporaryEditorialHeadline
+        : normalEditorialHeadline;
     final headlineText = Text(
       headlineLabel,
       key: const ValueKey('empty-hero-headline'),
       locale: _simplifiedChineseLocale,
       textAlign: TextAlign.center,
       style: TextStyle(
-        fontFamily: 'Songti SC',
+        fontFamily: editorialSerifFontFamily,
         fontFamilyFallback: editorialSerifFallback,
         locale: _simplifiedChineseLocale,
         fontSize: heroTitleSize,

@@ -222,17 +222,25 @@ export function run() {
 
   const ab = new ArrayBuffer(8);
   const dv = new DataView(ab, NaN, Infinity);
+  function catchName(fn) {
+    try {
+      fn();
+      return null;
+    } catch (e) {
+      return e.name;
+    }
+  }
   dv.setUint8(NaN, -1);
-  dv.setUint8(Infinity, NaN);
+  const dvSetInfErr = catchName(() => dv.setUint8(Infinity, NaN));
   dv.setUint16(2, Infinity, true);
   dv.setUint32(4, NaN, false);
   const dvReads = [
     dv.getUint8(NaN),
-    dv.getUint8(Infinity),
-    dv.getUint8(-Infinity),
+    catchName(() => dv.getUint8(Infinity)),
+    catchName(() => dv.getUint8(-Infinity)),
     dv.getUint16('abc'),
-    dv.getUint32(Infinity),
-    dv.getInt32(-Infinity),
+    catchName(() => dv.getUint32(Infinity)),
+    catchName(() => dv.getInt32(-Infinity)),
   ];
 
   const b1 = Buffer.alloc(NaN);
@@ -250,6 +258,7 @@ export function run() {
     i8,
     dvOffset: dv.byteOffset,
     dvLen: dv.byteLength,
+    dvSetInfErr,
     dvReads,
     bufLens: [b1.byteLength, b2.byteLength, b3.byteLength],
     bcStr: bc.toString(),
@@ -268,7 +277,8 @@ export function run() {
       expect(res['i8'], <int>[0, 0, 0, 0, 0, -128]);
       expect(res['dvOffset'], 0);
       expect(res['dvLen'], 8);
-      expect(res['dvReads'], <int>[255, 0, 0, 0xFF00, 0, 0]);
+      expect(res['dvSetInfErr'], 'RangeError');
+      expect(res['dvReads'], <Object?>[255, 'RangeError', 'RangeError', 0xFF00, 'RangeError', 'RangeError']);
       expect(res['bufLens'], <int>[0, 0, 0]);
       expect(res['bcStr'], '0,0,0,0,0,255,2');
     });

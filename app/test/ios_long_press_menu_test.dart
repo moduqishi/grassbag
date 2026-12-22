@@ -868,8 +868,9 @@ void main() {
       await tester.pumpWidget(buildApp(container));
       await tester.pumpAndSettle();
 
-      expect(find.byKey(const ValueKey('glass-optical-strength-slider')), findsOneWidget);
-      expect(find.text('50%'), findsOneWidget);
+      expect(find.byKey(const ValueKey('appearance-glass-tier-control')), findsOneWidget);
+      expect(find.byKey(const ValueKey('glass-optical-strength-slider')), findsNothing);
+      expect(find.byKey(const ValueKey('glass-optical-strength-reset')), findsNothing);
 
       ({double chromatic, double refraction}) probeOptics() {
         final probeRoot = find.byKey(const ValueKey('global-chrome-probe'));
@@ -899,8 +900,6 @@ void main() {
 
       final baseline = probeOptics();
       if (GrassBagGlassConfig.useKyantLiquidEngine) {
-        // Regular chrome starts neutral. The upper half of the slider
-        // introduces a subtle prism while refraction scales over the full range.
         expect(baseline.chromatic, 0.0);
         expect(baseline.refraction, closeTo(15.66, 0.01));
       } else {
@@ -908,62 +907,47 @@ void main() {
         expect(baseline.refraction, closeTo(1.26, 0.02));
       }
 
-      // Tap near the right edge of the slider -> jumps high, updates live chrome, persists!
-      final sliderRect = tester.getRect(find.byKey(const ValueKey('glass-optical-strength-slider')));
-      await tester.tapAt(Offset(sliderRect.right - 16, sliderRect.center.dy));
+      // Calling legacy setter keeps optical strength locked to calibrated baseline (0.50).
+      container.read(appProvider.notifier).setGlassOpticalStrength(0.92, persistImmediately: true);
       await tester.pumpAndSettle();
+      expect(
+        container.read(appProvider).glassOpticalStrength,
+        GrassBagGlassConfig.defaultOpticalStrength,
+      );
 
-      final boosted = container.read(appProvider).glassOpticalStrength;
-      expect(boosted, greaterThan(0.85));
-      final boostedOptics = probeOptics();
-      expect(boostedOptics.chromatic, greaterThan(baseline.chromatic));
-      expect(boostedOptics.refraction, greaterThan(baseline.refraction));
-      if (!GrassBagGlassConfig.useKyantLiquidEngine) {
-        expect(boostedOptics.chromatic, inInclusiveRange(0.06, 0.10));
-      }
-      expect(find.byKey(const ValueKey('glass-optical-strength-reset')), findsOneWidget);
-
-      // Verify persisted directly into SharedPreferences (survives app cold restart!)
-      final savedPrefs = await tester.runAsync(() => GrassBagStorage.instance.loadPrefs());
-      expect(savedPrefs, isNotNull);
-      expect((savedPrefs!['glassOpticalStrength'] as num).toDouble(), closeTo(boosted, 0.01));
-
-      // Simulate full cold restart with preloaded prefs + fresh container
+      // Simulate full cold restart with legacy custom SharedPreferences -> auto-normalized to 0.50!
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(milliseconds: 300));
-      GrassBagController.preloadedInitialPrefs = savedPrefs;
+      GrassBagController.preloadedInitialPrefs = {
+        'glassTier': 'liquid',
+        'glassOpticalStrength': 0.94,
+      };
       addTearDown(() => GrassBagController.preloadedInitialPrefs = null);
 
       final restarted = ProviderContainer();
       addTearDown(restarted.dispose);
-      expect(restarted.read(appProvider).glassOpticalStrength, closeTo(boosted, 0.01));
+      expect(
+        restarted.read(appProvider).glassOpticalStrength,
+        GrassBagGlassConfig.defaultOpticalStrength,
+      );
 
       await tester.pumpWidget(buildApp(restarted));
       await tester.pumpAndSettle();
       final restartedOptics = probeOptics();
-      expect(restartedOptics.chromatic, closeTo(boostedOptics.chromatic, 0.005));
+      expect(restartedOptics.chromatic, closeTo(baseline.chromatic, 0.001));
+      expect(restartedOptics.refraction, closeTo(baseline.refraction, 0.005));
 
-      // Verify export/import roundtrip preserves glassOpticalStrength
-      final exported = restarted.read(appProvider.notifier).exportConfigJson();
-      restarted.read(appProvider.notifier).setGlassOpticalStrength(0.0, persistImmediately: true);
-      await tester.pumpAndSettle();
-      expect(restarted.read(appProvider).glassOpticalStrength, 0.0);
-      final zeroOptics = probeOptics();
-      expect(zeroOptics.chromatic, 0.0);
-      expect(zeroOptics.refraction, lessThan(baseline.refraction));
-      expect(find.text('关闭'), findsOneWidget);
-
+      // Verify legacy exported JSON with custom optical strength normalizes cleanly on import.
+      final exported = restarted.read(appProvider.notifier).exportConfigJson().replaceAll(
+            '"glassOpticalStrength": 0.5',
+            '"glassOpticalStrength": 0.95',
+          );
       expect(restarted.read(appProvider.notifier).importConfigJson(exported), isTrue);
       await tester.pumpAndSettle();
-      expect(restarted.read(appProvider).glassOpticalStrength, closeTo(boosted, 0.01));
-
-      // Tap '恢复默认' -> returns cleanly to 50%
-      await tester.tap(find.byKey(const ValueKey('glass-optical-strength-reset')));
-      await tester.pumpAndSettle();
-      expect(restarted.read(appProvider).glassOpticalStrength, 0.50);
-      final resetOptics = probeOptics();
-      expect(resetOptics.chromatic, closeTo(baseline.chromatic, 0.001));
-      expect(resetOptics.refraction, closeTo(baseline.refraction, 0.005));
+      expect(
+        restarted.read(appProvider).glassOpticalStrength,
+        GrassBagGlassConfig.defaultOpticalStrength,
+      );
       expect(tester.takeException(), isNull);
 
       await tester.pumpWidget(const SizedBox.shrink());

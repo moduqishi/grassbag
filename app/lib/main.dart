@@ -248,8 +248,7 @@ class _GrassBagAppState extends ConsumerState<GrassBagApp>
       glassTier,
       levelOverride: thermalLevel,
     );
-    final glassOpticalStrength =
-        ref.watch(appProvider.select((s) => s.glassOpticalStrength));
+    const glassOpticalStrength = GrassBagGlassConfig.defaultOpticalStrength;
     _syncSystemOverlay(isDark);
     if (effectiveGlassTier != GrassBagGlassTier.solid && !_liquidGlassInitialized) {
       _ensureLiquidGlassInitialized(tier: effectiveGlassTier);
@@ -315,14 +314,9 @@ class _GrassBagAppState extends ConsumerState<GrassBagApp>
                       );
                       if (!forceSolid) {
                         if (!GrassBagGlassConfig.useKyantLiquidEngine) return host;
-                        return Consumer(
+                        return AndroidGlassTuningScope(
+                          value: AndroidGlassTuning.defaults,
                           child: host,
-                          builder: (context, ref, child) => AndroidGlassTuningScope(
-                            value: effectiveGlassTier == GrassBagGlassTier.liquid
-                                ? ref.watch(appProvider.select((s) => s.androidGlassTuning))
-                                : AndroidGlassTuning.defaults,
-                            child: child!,
-                          ),
                         );
                       }
                       // Route OS High Contrast / Reduce Transparency cleanly to `solid`

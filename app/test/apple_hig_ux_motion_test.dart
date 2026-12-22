@@ -446,7 +446,7 @@ void main() {
     );
 
     testWidgets(
-      'Phone SettingsPage renders Apple large title + scroll-coupled unified header with zero overflow',
+      'Phone SettingsPage renders single-row aligned unified header without stacked large title and zero overflow',
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(390, 844));
         addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -463,8 +463,28 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.byType(GrassBagScrollProgressHost), findsOneWidget);
-        expect(find.byType(GrassBagLargeScrollTitle), findsOneWidget);
+        expect(find.byType(GrassBagLargeScrollTitle), findsNothing);
         expect(find.byType(GrassBagUnifiedHeader), findsOneWidget);
+        final header = find.byType(GrassBagUnifiedHeader);
+        final backBtn = find.descendant(
+          of: header,
+          matching: find.byType(GrassBagGlassCircleButton),
+        );
+        final titleText = find.descendant(of: header, matching: find.text('设置'));
+        expect(backBtn, findsOneWidget);
+        expect(titleText, findsOneWidget);
+        expect(
+          find.ancestor(of: titleText, matching: find.byType(GrassBagGlass)),
+          findsNothing,
+        );
+        expect(
+          tester.getRect(titleText).left - tester.getRect(backBtn).right,
+          inInclusiveRange(10.0, 18.0),
+        );
+        expect(
+          (tester.getRect(backBtn).center.dy - tester.getRect(titleText).center.dy).abs(),
+          lessThan(1.5),
+        );
         expect(tester.takeException(), isNull);
       },
     );
@@ -831,7 +851,7 @@ void main() {
       expect(taps, 1);
     });
 
-    testWidgets('Settings search matches optical glass aliases & Diorama switches preview scene cleanly', (tester) async {
+    testWidgets('Settings search matches appearance aliases & opens streamlined material tier selector', (tester) async {
       await tester.binding.setSurfaceSize(const Size(390, 844));
       addTearDown(() => tester.binding.setSurfaceSize(null));
 
@@ -846,20 +866,24 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Enter optical alias in Settings search bar -> Appearance section must match and open directly!
+      // Enter appearance alias in Settings search bar -> Appearance section must match and open directly!
       final searchField = find.byType(EditableText).first;
       await tester.enterText(searchField, '色散');
       await tester.pumpAndSettle();
       expect(find.text('外观与主题'), findsWidgets);
 
-      // Tap the matched Appearance row directly into the Diorama Studio to verify scene toggle
+      // Tap the matched Appearance row directly into the streamlined Appearance view
       await tester.tap(find.text('外观与主题').first);
       await tester.pumpAndSettle();
 
-      expect(find.byTooltip('预览对话与代码清晰度'), findsOneWidget);
-      await tester.tap(find.byTooltip('预览对话与代码清晰度'));
+      expect(find.byTooltip('预览对话与代码清晰度'), findsNothing);
+      expect(find.byKey(const ValueKey('appearance-glass-tier-control')), findsOneWidget);
+      await tester.tap(find.text('磨砂'));
       await tester.pumpAndSettle();
-      expect(find.byTooltip('切回光学棱镜背景'), findsOneWidget);
+      expect(container.read(appProvider).glassTier, GrassBagGlassTier.frosted);
+      await tester.tap(find.text('液态玻璃'));
+      await tester.pumpAndSettle();
+      expect(container.read(appProvider).glassTier, GrassBagGlassTier.liquid);
       expect(tester.takeException(), isNull);
     });
 
@@ -1113,7 +1137,7 @@ void main() {
     );
 
     testWidgets(
-      'Settings Appearance optical strength slider header stays height-stable when reset pill appears',
+      'Settings Appearance renders streamlined material tier switcher without custom sliders or preview diorama',
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(390, 844));
         addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -1137,18 +1161,11 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        final labelFinder = find.byKey(const ValueKey('glass-optical-strength-label'));
-        expect(labelFinder, findsOneWidget);
-        final beforeCenterY = tester.getRect(labelFinder).center.dy;
-
-        // Change optical strength off default so '恢复默认' pill mounts in the same header Row.
-        ctrl.state = ctrl.state.copyWith(glassOpticalStrength: 0.85);
-        await tester.pumpAndSettle();
-
-        expect(find.byKey(const ValueKey('glass-optical-strength-reset')), findsOneWidget);
-        final afterCenterY = tester.getRect(labelFinder).center.dy;
-        // Zero live vertical jump (previously jumped +26px mid-drag!).
-        expect((afterCenterY - beforeCenterY).abs(), lessThan(1.5));
+        expect(find.byKey(const ValueKey('appearance-glass-tier-control')), findsOneWidget);
+        expect(find.text('液态玻璃'), findsOneWidget);
+        expect(find.byKey(const ValueKey('glass-optical-strength-label')), findsNothing);
+        expect(find.byKey(const ValueKey('glass-optical-strength-slider')), findsNothing);
+        expect(find.byKey(const ValueKey('glass-optical-strength-reset')), findsNothing);
         expect(tester.takeException(), isNull);
       },
     );

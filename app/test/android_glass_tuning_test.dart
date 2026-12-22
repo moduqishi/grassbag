@@ -166,18 +166,35 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('app navigator, settings gestures, semantic steps, persistence and reset',
+  testWidgets('app navigator locks Android glass to defaults, hides tuning UI, and migrates legacy prefs',
       (tester) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(360, 800);
     addTearDown(tester.view.reset);
+    final legacyTuning = defaults.copyWith(
+      profile: AndroidGlassProfile.ios26,
+      classicTinted: true,
+      tint: 0.74,
+      diffusion: 0.2,
+      highlights: 0.85,
+    );
     SharedPreferences.setMockInitialValues({});
     GrassBagStorage.instance.resetCacheForTest();
-    GrassBagController.preloadedInitialPrefs = null;
+    GrassBagController.preloadedInitialPrefs = {
+      'glassTier': 'liquid',
+      'glassOpticalStrength': 0.92,
+      'androidGlassTuning': legacyTuning.toJson(),
+    };
     addTearDown(() => GrassBagController.preloadedInitialPrefs = null);
     final container = ProviderContainer();
     addTearDown(container.dispose);
     final controller = container.read(appProvider.notifier);
+    // Cold start normalizes legacy custom / ios26 prefs immediately to defaults.
+    expect(container.read(appProvider).androidGlassTuning, defaults);
+    expect(
+      container.read(appProvider).glassOpticalStrength,
+      GrassBagGlassConfig.defaultOpticalStrength,
+    );
     controller.setGlassTier(tier);
     await tester.pumpWidget(UncontrolledProviderScope(
       container: container,
@@ -191,57 +208,35 @@ void main() {
     await tester.pumpAndSettle();
 
     Finder key(String name) => find.byKey(ValueKey('glass-$name'));
-    Future<void> tap(String name, double fraction) async {
-      final target = key(name);
-      await tester.ensureVisible(target);
-      await tester.pumpAndSettle();
-      final rect = tester.getRect(target);
-      await tester.tapAt(Offset(rect.left + rect.width * fraction, rect.center.dy));
-      await tester.pumpAndSettle();
+    expect(find.byType(AndroidGlassTuningScope), findsOneWidget);
+    expect(
+      tester.widget<AndroidGlassTuningScope>(find.byType(AndroidGlassTuningScope)).value,
+      defaults,
+    );
+    for (final removed in [
+      'optical-strength-slider',
+      'reference-profile',
+      'classic-tint',
+      'tint-slider',
+      'diffusion-slider',
+      'highlights-slider',
+      'tuning-reset',
+    ]) {
+      expect(key(removed), findsNothing);
     }
 
-    AndroidGlassTuning getTuning() => container.read(appProvider).androidGlassTuning;
-    expect(find.byType(AndroidGlassTuningScope), findsOneWidget);
-    expect(key('tint-slider'), findsOneWidget);
-    await tap('tint-slider', 0.74);
-    final continuous = getTuning().tint;
-    expect(continuous, greaterThan(0.65));
-    await tap('reference-profile', 0.25);
-    expect(getTuning().profile, AndroidGlassProfile.ios26);
-    expect(key('tint-slider'), findsNothing);
-    expect(getTuning().effectiveTint, 0);
-    await tap('classic-tint', 0.75);
-    expect(getTuning().effectiveTint, 1);
-    await tap('reference-profile', 0.75);
-    expect(getTuning().effectiveTint, continuous);
-    await tap('diffusion-slider', 0.2);
-    expect(getTuning().diffusion, lessThan(0.25));
-    final slider = find.descendant(
-      of: key('highlights-slider'),
-      matching: find.byWidgetPredicate((w) => w is Semantics && w.properties.slider == true),
-    );
-    tester.widget<Semantics>(slider).properties.onIncrease!();
+    // Legacy config import normalizes androidGlassTuning back to defaults cleanly.
+    final legacyBackup = controller.exportConfigJson().replaceAll(
+          '"profile": "ios27"',
+          '"profile": "ios26"',
+        );
+    expect(controller.importConfigJson(legacyBackup), isTrue);
     await tester.pumpAndSettle();
-    final saved = getTuning();
-    expect(saved.highlights, 0.55);
+    expect(container.read(appProvider).androidGlassTuning, defaults);
     expect(
-        tester.widget<AndroidGlassTuningScope>(find.byType(AndroidGlassTuningScope)).value, saved);
-    final prefs = await tester.runAsync(() => GrassBagStorage.instance.loadPrefs());
-    expect(prefs?['androidGlassTuning'], saved.toJson());
-    GrassBagController.preloadedInitialPrefs = prefs;
-    final restarted = ProviderContainer();
-    addTearDown(restarted.dispose);
-    expect(restarted.read(appProvider).androidGlassTuning, saved);
-
-    final backup = controller.exportConfigJson();
-    await tap('tuning-reset', 0.5);
-    expect(getTuning(), defaults);
-    expect(controller.importConfigJson(backup), isTrue);
-    await tester.pumpAndSettle();
-    expect(getTuning(), saved);
-    controller.setGlassTier(GrassBagGlassTier.solid);
-    await tester.pumpAndSettle();
-    expect(key('reference-profile'), findsNothing);
+      container.read(appProvider).glassOpticalStrength,
+      GrassBagGlassConfig.defaultOpticalStrength,
+    );
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 2));

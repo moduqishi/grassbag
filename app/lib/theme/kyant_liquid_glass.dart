@@ -260,20 +260,20 @@ class KyantLiquidGlassStyle {
             : (t.isDark
                 ? (isFrosted
                     ? const Color(0xFF161C26).withValues(alpha: 0.44)
-                    : Colors.white.withValues(alpha: insideGlass ? 0.09 : 0.065))
+                    : Colors.white.withValues(alpha: insideGlass ? 0.08 : 0.055))
                 : (isFrosted
                     ? const Color(0xFFFAFAFA).withValues(alpha: 0.58)
-                    : Colors.white.withValues(alpha: insideGlass ? 0.24 : 0.20))));
+                    : Colors.white.withValues(alpha: insideGlass ? 0.18 : 0.16))));
     return KyantLiquidGlassStyle(
       blurRadius: isFrosted ? (insideGlass ? 0.0 : 8.0) : (insideGlass || clear ? 0.0 : 1.15),
-      refractionHeight: isFrosted ? 0.0 : (insideGlass ? (9.5 + 3.5 * s) : (11.0 + 7.0 * s)),
-      refractionAmount: isFrosted ? 0.0 : (insideGlass ? (16.0 + 8.0 * s) : (20.0 + 16.0 * s)),
+      refractionHeight: isFrosted ? 0.0 : (insideGlass ? (10.5 + 4.0 * s) : (12.0 + 7.5 * s)),
+      refractionAmount: isFrosted ? 0.0 : (insideGlass ? (18.0 + 9.0 * s) : (22.0 + 17.0 * s)),
       depthEffect: !isFrosted,
       chromaticAberration: (isFrosted || insideGlass)
           ? 0.0
-          : _scaleChromatic(s, 0.21, 0.38, reduceDispersion: reduceDispersion),
+          : _scaleChromatic(s, 0.22, 0.38, reduceDispersion: reduceDispersion),
       brightness: (!t.isDark && !isFrosted && !hasTint && !insideGlass) ? 0.02 : 0.0,
-      contrast: (isFrosted || insideGlass) ? 1.02 : 1.035,
+      contrast: (isFrosted || insideGlass) ? 1.02 : 1.04,
       saturation: isFrosted
           ? 1.12
           : (insideGlass ? 1.08 : (t.isDark ? 1.56 : 1.62)),
@@ -281,14 +281,14 @@ class KyantLiquidGlassStyle {
       tintColor: hasTint ? tint.withValues(alpha: t.isDark ? 0.62 : 0.68) : Colors.transparent,
       highlightKind: KyantHighlightKind.defaultSpecular,
       highlightAlpha: hasTint
-          ? (t.isDark ? 0.78 : 0.90)
-          : (t.isDark ? 0.76 : 0.92),
+          ? (t.isDark ? 0.82 : 0.92)
+          : (t.isDark ? 0.82 : 0.94),
       highlightAngleDeg: 45.0,
-      highlightFalloff: 1.12,
-      highlightWidth: 0.96,
-      highlightBlur: 0.30,
-      ambientEdgeDarken: (!t.isDark && !hasTint) ? (insideGlass ? 0.06 : 0.08) : 0.0,
-      specularSheen: isFrosted ? 0.22 : (hasTint ? 0.80 : (t.isDark ? 0.68 : 0.76)),
+      highlightFalloff: 1.08,
+      highlightWidth: 0.98,
+      highlightBlur: 0.28,
+      ambientEdgeDarken: (!t.isDark && !hasTint) ? (insideGlass ? 0.06 : 0.075) : 0.0,
+      specularSheen: isFrosted ? 0.22 : (hasTint ? 0.84 : (t.isDark ? 0.76 : 0.84)),
       shadows: [
         BoxShadow(
           color: hasTint
@@ -371,8 +371,9 @@ class KyantLiquidGlassStyle {
     final s = opticalStrength.clamp(0.0, 1.0);
     final hasTint = tintColor != null && tintColor.a > 0.001;
     if (!clear && !isFrosted && !hasTint) {
-      // Keep the center calm over text. Above the default strength, progressively
-      // introduce a small amount of color separation at the bevel only.
+      // Calibrated to UiUi GlassMaterialProvider Regular recipe: calm body over text
+      // with authentic curved bevel refraction (`min(m/4, 20)` / `min(m/2, 60)`) and
+      // crisp Key+Fill specular rim catchlights!
       return KyantLiquidGlassStyle(
         regularSamples: reduceDispersion ? 8 : 16,
         diffusion: 0.5,
@@ -383,16 +384,16 @@ class KyantLiquidGlassStyle {
         chromaticAberration: reduceDispersion ? 0.0 : math.max(0.0, s - 0.5) * 0.16,
         contrast: 1.0,
         // UiUi GlassMaterialProvider faceSaturation (dark=1.3, light=1.2) keeps colors vibrant.
-        saturation: t.isDark ? 1.28 : 1.18,
+        saturation: t.isDark ? 1.30 : 1.20,
         surfaceColor: t.isDark
             ? const Color(0xFF343E52).withValues(alpha: 0.76)
             : const Color(0xFFF8F9FC).withValues(alpha: 0.76),
-        highlightAlpha: t.isDark ? 0.13 : 0.14,
-        highlightFalloff: 1.12,
-        highlightWidth: 0.96,
-        highlightBlur: 0.30,
+        highlightAlpha: t.isDark ? 0.142 : 0.148,
+        highlightFalloff: 1.08,
+        highlightWidth: 0.98,
+        highlightBlur: 0.28,
         ambientEdgeDarken: t.isDark ? 0.05 : 0.085,
-        specularSheen: t.isDark ? 0.36 : 0.40,
+        specularSheen: t.isDark ? 0.54 : 0.58,
         shadows: [
           BoxShadow(
             color: Colors.black.withValues(
@@ -409,30 +410,30 @@ class KyantLiquidGlassStyle {
         : (t.isDark
             ? (isFrosted
                 ? const Color(0xFF141820).withValues(alpha: elevated ? 0.52 : 0.42)
-                : const Color(0xFF101622).withValues(alpha: elevated ? 0.26 : 0.14))
+                : const Color(0xFF101622).withValues(alpha: clear ? 0.08 : (elevated ? 0.20 : 0.11)))
             : (isFrosted
                 ? const Color(0xFFFAFAFA).withValues(alpha: elevated ? 0.66 : 0.56)
-                : Colors.white.withValues(alpha: elevated ? 0.26 : 0.18)));
+                : Colors.white.withValues(alpha: clear ? 0.10 : (elevated ? 0.20 : 0.14))));
     return KyantLiquidGlassStyle(
       blurRadius: isFrosted ? 10.0 : (clear ? 0.0 : (elevated ? 2.4 : 1.5)),
-      refractionHeight: isFrosted ? 0.0 : ((elevated ? 14.0 : 12.0) + 8.0 * s),
-      refractionAmount: isFrosted ? 0.0 : ((elevated ? 24.0 : 20.0) + 18.0 * s),
+      refractionHeight: isFrosted ? 0.0 : ((elevated ? 15.0 : 13.0) + 8.0 * s),
+      refractionAmount: isFrosted ? 0.0 : ((elevated ? 26.0 : 22.0) + 18.0 * s),
       depthEffect: !isFrosted,
       chromaticAberration: isFrosted
           ? 0.0
-          : _scaleChromatic(s, 0.18, 0.36, reduceDispersion: reduceDispersion),
+          : _scaleChromatic(s, 0.20, 0.36, reduceDispersion: reduceDispersion),
       brightness: (!t.isDark && !isFrosted) ? 0.02 : 0.0,
-      contrast: isFrosted ? 1.0 : 1.035,
+      contrast: isFrosted ? 1.0 : 1.04,
       saturation: isFrosted ? 1.15 : (t.isDark ? 1.48 : 1.54),
       surfaceColor: surface,
       highlightKind: KyantHighlightKind.defaultSpecular,
-      highlightAlpha: t.isDark ? 0.78 : 0.92,
+      highlightAlpha: t.isDark ? 0.84 : 0.94,
       highlightAngleDeg: 45.0,
-      highlightFalloff: 1.12,
-      highlightWidth: 0.96,
-      highlightBlur: 0.30,
-      ambientEdgeDarken: t.isDark ? 0.0 : 0.08,
-      specularSheen: isFrosted ? 0.22 : (t.isDark ? 0.66 : 0.72),
+      highlightFalloff: 1.08,
+      highlightWidth: 0.98,
+      highlightBlur: 0.28,
+      ambientEdgeDarken: t.isDark ? 0.0 : 0.075,
+      specularSheen: isFrosted ? 0.22 : (t.isDark ? 0.76 : 0.82),
       shadows: [
         BoxShadow(
           color: Colors.black.withValues(
@@ -464,35 +465,35 @@ class KyantLiquidGlassStyle {
     final surface = hasTint
         ? tintColor
         : (t.isDark
-            ? (isFrosted ? const Color(0xFF131A26) : const Color(0xFF273246)).withValues(
-                alpha: isFrosted ? 0.58 : (isDialog ? 0.68 : 0.58),
+            ? (isFrosted ? const Color(0xFF131A26) : const Color(0xFF222C3F)).withValues(
+                alpha: isFrosted ? 0.58 : (isDialog ? 0.62 : 0.52),
               )
             : Colors.white.withValues(
-                alpha: isFrosted ? 0.70 : (isDialog ? 0.72 : 0.62),
+                alpha: isFrosted ? 0.70 : (isDialog ? 0.58 : 0.51),
               ));
     return KyantLiquidGlassStyle(
       diffusion: neutral ? 0.5 : null,
-      blurRadius: isFrosted ? 12.0 : (isDialog ? 5.6 : 4.6),
-      refractionHeight: isFrosted ? 0.0 : height * (neutral ? 0.62 : 1.0),
-      refractionAmount: isFrosted ? 0.0 : amount * (neutral ? 0.60 : 1.0),
+      blurRadius: isFrosted ? 12.0 : (isDialog ? 5.2 : 4.4),
+      refractionHeight: isFrosted ? 0.0 : height * (neutral ? 0.80 : 1.0),
+      refractionAmount: isFrosted ? 0.0 : amount * (neutral ? 0.82 : 1.0),
       depthEffect: !isFrosted && !neutral,
       chromaticAberration: isFrosted
           ? 0.0
           : (neutral
-              ? (reduceDispersion ? 0.0 : math.max(0.0, s - 0.5) * 0.12)
+              ? (reduceDispersion ? 0.0 : math.max(0.0, s - 0.5) * 0.14)
               : _scaleChromatic(s, 0.16, 0.36, reduceDispersion: reduceDispersion)),
       brightness: hasTint && !t.isDark && !isFrosted ? (isDialog ? 0.04 : 0.025) : 0.0,
-      contrast: isFrosted ? 1.0 : 1.03,
-      saturation: isFrosted ? 1.12 : (neutral ? (t.isDark ? 1.32 : 1.24) : (t.isDark ? 1.52 : 1.60)),
+      contrast: isFrosted ? 1.0 : 1.035,
+      saturation: isFrosted ? 1.12 : (neutral ? (t.isDark ? 1.34 : 1.26) : (t.isDark ? 1.52 : 1.60)),
       surfaceColor: surface,
       highlightKind: KyantHighlightKind.defaultSpecular,
-      highlightAlpha: neutral ? (t.isDark ? 0.44 : 0.56) : (t.isDark ? 0.68 : 0.88),
+      highlightAlpha: neutral ? (t.isDark ? 0.60 : 0.72) : (t.isDark ? 0.74 : 0.90),
       highlightAngleDeg: 45.0,
-      highlightFalloff: 1.10,
+      highlightFalloff: 1.08,
       highlightWidth: 1.0,
-      highlightBlur: 0.34,
-      ambientEdgeDarken: t.isDark ? 0.0 : 0.075,
-      specularSheen: isFrosted ? 0.18 : (neutral ? (t.isDark ? 0.44 : 0.48) : (t.isDark ? 0.52 : 0.58)),
+      highlightBlur: 0.30,
+      ambientEdgeDarken: t.isDark ? 0.0 : 0.068,
+      specularSheen: isFrosted ? 0.18 : (neutral ? (t.isDark ? 0.58 : 0.64) : (t.isDark ? 0.64 : 0.70)),
       shadows: [
         BoxShadow(
           color: Colors.black.withValues(alpha: t.isDark ? 0.40 : 0.12),
@@ -558,34 +559,34 @@ class KyantLiquidGlassStyle {
     );
     return KyantLiquidGlassStyle(
       blurRadius: 0.0,
-      refractionHeight: (baseRefractionHeight * (0.85 + 0.35 * s)) * p,
-      refractionAmount: (baseRefractionAmount * (0.85 + 0.40 * s)) * p,
+      refractionHeight: (baseRefractionHeight * (0.95 + 0.35 * s)) * p,
+      refractionAmount: (baseRefractionAmount * (1.05 + 0.45 * s)) * p,
       depthEffect: true,
       chromaticAberration: chromatic * p,
-      brightness: !t.isDark ? 0.03 * p : 0.0,
-      contrast: 1.0 + 0.04 * p,
-      saturation: 1.0 + 0.55 * p,
+      brightness: !t.isDark ? 0.025 * p : 0.0,
+      contrast: 1.0 + 0.05 * p,
+      saturation: 1.0 + 0.42 * p,
       surfaceColor: meltWhiteSurface
-          ? Colors.white.withValues(alpha: (1.0 - p * 0.94).clamp(0.06, 1.0))
-          : Colors.white.withValues(alpha: (t.isDark ? 0.08 : 0.14) * p),
+          ? Colors.white.withValues(alpha: (1.0 - p * 0.97).clamp(0.03, 1.0))
+          : Colors.white.withValues(alpha: (t.isDark ? 0.05 : 0.07) * p),
       highlightKind: highlightKind,
       highlightAlpha: (highlightKind == KyantHighlightKind.ambient
-              ? (t.isDark ? 0.58 : 0.72)
-              : (t.isDark ? 0.72 : 0.92)) *
+              ? (t.isDark ? 0.78 : 0.88)
+              : (t.isDark ? 0.86 : 0.96)) *
           p,
       highlightAngleDeg: 45.0,
-      highlightFalloff: 1.05,
-      highlightWidth: 0.76,
+      highlightFalloff: 1.0,
+      highlightWidth: 0.88,
       highlightBlur: 0.24,
-      innerShadowRadius: 4.5 * p,
-      innerShadowAlpha: 0.78 * p,
-      ambientEdgeDarken: (!t.isDark ? 0.10 : 0.0) * p,
-      specularSheen: 0.78 * p,
+      innerShadowRadius: 3.5 * p,
+      innerShadowAlpha: 0.65 * p,
+      ambientEdgeDarken: (!t.isDark ? 0.08 : 0.0) * p,
+      specularSheen: 0.90 * p,
       shadows: [
         BoxShadow(
-          color: Colors.black.withValues(alpha: t.isDark ? (0.28 * p + 0.14) : (0.10 * p + 0.06)),
-          blurRadius: 4.0 + 8.0 * p,
-          offset: Offset(0, 1.5 + 2.5 * p),
+          color: Colors.black.withValues(alpha: t.isDark ? (0.28 * p + 0.14) : (0.12 * p + 0.06)),
+          blurRadius: 5.0 + 9.0 * p,
+          offset: Offset(0, 1.0 + 3.0 * p),
         ),
       ],
     );
@@ -2819,11 +2820,14 @@ class _KyantInteractiveGlassSurfaceState extends State<KyantInteractiveGlassSurf
   }
 }
 
-/// Faithful Flutter Impeller port of Kyant0 `LiquidToggle.kt`:
-/// - `62×28` capsule track + `38×24` white pill thumb (ZERO GPU shaders at rest!)
-/// - On press/drag, thumb elastically swells (`1.46x` + velocity jelly stretch) and melts its
-///   white fill into a crystal-clear magnifying [KyantLiquidGlass] droplet with 7-band chromatic
-///   rim dispersion refracting the live green/gray track right beneath your finger!
+/// Faithful Flutter Impeller port of `ktiays/UiUi` `SwitchModernVisualElement` +
+/// `LiquidLensView` (`63×28` capsule track, `37×24` resting pill thumb -> `58×38.3` lifted
+/// crystal-clear refracting liquid glass lens on touch/drag/tap):
+/// - Zero GPU shaders at rest (`lift <= 0.005`)
+/// - Immediate press-down lift, 220ms minimum `lensHangTime` on quick taps, exact UiUi
+///   `knobPosition` (`0.30/1.0`) & `wellSpring` (`0.68/0.40`) springs, and `±12pt` (`0.55`)
+///   over-drag rubberband resistance!
+/// - Adapts cleanly across `liquid`, `frosted`, and `solid` tiers + `disableAnimations`.
 class KyantLiquidSwitch extends StatefulWidget {
   const KyantLiquidSwitch({
     super.key,
@@ -2831,6 +2835,7 @@ class KyantLiquidSwitch extends StatefulWidget {
     required this.onChanged,
     this.activeColor,
     this.inactiveColor,
+    this.tier = GrassBagGlassTier.liquid,
     this.opticalStrength = 0.50,
     this.reduceDispersion = false,
   });
@@ -2839,6 +2844,7 @@ class KyantLiquidSwitch extends StatefulWidget {
   final ValueChanged<bool>? onChanged;
   final Color? activeColor;
   final Color? inactiveColor;
+  final GrassBagGlassTier tier;
   final double opticalStrength;
   final bool reduceDispersion;
 
@@ -2848,63 +2854,226 @@ class KyantLiquidSwitch extends StatefulWidget {
 
 class _KyantLiquidSwitchState extends State<KyantLiquidSwitch>
     with TickerProviderStateMixin {
-  static const double _trackWidth = 62.0;
+  // Exact UiUi SwitchModernVisualElement.cpp constants
+  static const double _trackWidth = 63.0;
   static const double _trackHeight = 28.0;
-  static const double _thumbWidth = 38.0;
-  static const double _thumbHeight = 24.0;
-  static const double _pad = 2.0;
-  static const double _travel = _trackWidth - _pad * 2.0 - _thumbWidth;
+  static const double _restingThumbW = 37.0;
+  static const double _restingThumbH = 24.0;
+  static const double _liftedThumbW = 58.0;
+  static const double _liftedThumbH = 115.0 / 3.0;
+  static const double _minCenterX = 20.5;
+  static const double _maxCenterX = 42.5;
+  static const double _centerY = 14.0;
+  static const double _panToggleThreshold = 25.0;
 
-  late final KyantDampedDragController _ctrl;
-  double _dragFraction = 0.0;
+  late final UiUiLiquidLensController _lens;
+  late final UiUiSpringChannel _knobX;
+  late final UiUiSpringChannel _well;
+  late final Ticker _ticker;
+  final _TickBus _bus = _TickBus();
+  late final Listenable _merged;
+
+  Duration? _lastElapsed;
   bool _dragging = false;
+  bool _startedOn = false;
+  bool _pendingOn = false;
+  double _dragStartCenterX = _minCenterX;
+  double _dragAccumDx = 0.0;
+  double _panSegmentDx = 0.0;
+  int? _activePointer;
+  Offset _pointerDownPos = Offset.zero;
+  Timer? _scrollLiftTimer;
+  bool _didInitDirection = false;
+  bool _lastRtl = false;
+
+  double _restCenterFor(bool on, bool isRtl) {
+    final onPos = isRtl ? _minCenterX : _maxCenterX;
+    final offPos = isRtl ? _maxCenterX : _minCenterX;
+    return on ? onPos : offPos;
+  }
 
   @override
   void initState() {
     super.initState();
-    _dragFraction = widget.value ? 1.0 : 0.0;
-    _ctrl = KyantDampedDragController(
+    _lens = UiUiLiquidLensController(
       vsync: this,
-      initialValue: _dragFraction,
-      minValue: 0.0,
-      maxValue: 1.0,
-      initialScale: 1.0,
-      pressedScale: 1.46,
+      style: UiUiLiquidLensStyle.small,
+      hangTimeSeconds: 0.22,
     );
+    _knobX = UiUiSpringChannel(
+      initialValue: widget.value ? _maxCenterX : _minCenterX,
+      spring: UiUiGlassSprings.switchKnob,
+    );
+    _well = UiUiSpringChannel(
+      initialValue: widget.value ? 1.0 : 0.0,
+      spring: UiUiGlassSprings.switchWell(widget.value),
+    );
+    _ticker = createTicker(_onTick);
+    _merged = Listenable.merge([_lens, _bus]);
+    _pendingOn = widget.value;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final isRtl = Directionality.of(context) == TextDirection.rtl;
+    if (!_didInitDirection || _lastRtl != isRtl) {
+      _didInitDirection = true;
+      _lastRtl = isRtl;
+      _knobX.snap(_restCenterFor(widget.value, isRtl));
+      _well.snap(widget.value ? 1.0 : 0.0);
+    }
   }
 
   @override
   void didUpdateWidget(covariant KyantLiquidSwitch oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.value != widget.value && !_dragging) {
-      final target = widget.value ? 1.0 : 0.0;
-      _dragFraction = target;
+      final isRtl = mounted && Directionality.of(context) == TextDirection.rtl;
       final reduce = mounted && MediaQuery.disableAnimationsOf(context);
-      _ctrl.animateToValue(target, reduceMotion: reduce);
+      _pendingOn = widget.value;
+      _animateToState(widget.value, isRtl: isRtl, reduceMotion: reduce, pulseLens: true);
+    }
+  }
+
+  void _ensureTicking() {
+    if (!mounted || _ticker.isActive) return;
+    _lastElapsed = null;
+    _ticker.start();
+  }
+
+  void _stopTicker() {
+    if (_ticker.isActive) {
+      _ticker.stop();
+    }
+    _lastElapsed = null;
+  }
+
+  void _onTick(Duration elapsed) {
+    final dt = _lastElapsed == null
+        ? (1.0 / 60.0)
+        : ((elapsed - _lastElapsed!).inMicroseconds / 1000000.0).clamp(0.001, 0.033);
+    _lastElapsed = elapsed;
+    final knobDone = _knobX.advance(dt, posEps: 0.01, velEps: 0.05);
+    final wellDone = _well.advance(dt, posEps: 0.001, velEps: 0.005);
+    if (knobDone && wellDone && !_dragging) {
+      _stopTicker();
+    }
+    _bus.notify();
+  }
+
+  void _animateToState(
+    bool next, {
+    required bool isRtl,
+    required bool reduceMotion,
+    bool pulseLens = false,
+  }) {
+    final targetX = _restCenterFor(next, isRtl);
+    final targetWell = next ? 1.0 : 0.0;
+    if (reduceMotion) {
+      _stopTicker();
+      _knobX.snap(targetX);
+      _well.snap(targetWell);
+      _lens.forceUnlift();
+      _bus.notify();
+      return;
+    }
+    if (pulseLens) {
+      _lens.pulseTap(reduceMotion: false);
+    }
+    _knobX.retarget(targetX, spring: UiUiGlassSprings.switchKnob);
+    _well.retarget(targetWell, spring: UiUiGlassSprings.switchWell(next));
+    _ensureTicking();
+  }
+
+  void _applySwitchDragDelta(
+    double deltaDx, {
+    required bool isRtl,
+    required bool reduce,
+  }) {
+    _dragAccumDx += deltaDx;
+    _panSegmentDx += isRtl ? -deltaDx : deltaDx;
+
+    final rawCenter = _dragStartCenterX + _dragAccumDx;
+    final rubberCenter = UiUiGlassSprings.rubberbandPoints(
+      rawCenter,
+      _minCenterX,
+      _maxCenterX,
+      limit: 12.0,
+      coefficient: 0.55,
+    );
+
+    // UiUi SwitchMVEGestureTrackingSession: 25pt directional drag or midpoint crossing
+    final midX = (_minCenterX + _maxCenterX) * 0.5;
+    final sideOn = isRtl ? (rawCenter < midX) : (rawCenter >= midX);
+    var nextPending = _pendingOn;
+    if (!_pendingOn && _panSegmentDx > _panToggleThreshold) {
+      nextPending = true;
+      _panSegmentDx = 0.0;
+    } else if (_pendingOn && _panSegmentDx < -_panToggleThreshold) {
+      nextPending = false;
+      _panSegmentDx = 0.0;
+    } else if (sideOn != _pendingOn) {
+      nextPending = sideOn;
+      _panSegmentDx = 0.0;
+    }
+
+    if (nextPending != _pendingOn) {
+      _pendingOn = nextPending;
+      HapticFeedback.selectionClick();
+      if (reduce) {
+        _well.snap(_pendingOn ? 1.0 : 0.0);
+      } else {
+        _well.retarget(
+          _pendingOn ? 1.0 : 0.0,
+          spring: UiUiGlassSprings.switchWell(_pendingOn),
+        );
+      }
+    }
+
+    if (reduce) {
+      _knobX.snap(rubberCenter.clamp(_minCenterX, _maxCenterX));
+      _bus.notify();
+    } else {
+      _knobX.retarget(rubberCenter, spring: UiUiGlassSprings.switchKnob);
+      _ensureTicking();
+    }
+  }
+
+  void _commitValue(bool next, {required bool isRtl, double velocityPxPerSec = 0.0}) {
+    final cb = widget.onChanged;
+    if (cb == null) return;
+    final reduce = mounted && MediaQuery.disableAnimationsOf(context);
+    final targetX = _restCenterFor(next, isRtl);
+    final targetWell = next ? 1.0 : 0.0;
+    if (reduce) {
+      _stopTicker();
+      _knobX.snap(targetX);
+      _well.snap(targetWell);
+      _lens.forceUnlift();
+      _bus.notify();
+    } else {
+      if (velocityPxPerSec.abs() > 10.0) {
+        _knobX.velocity = velocityPxPerSec.clamp(-420.0, 420.0);
+      }
+      _knobX.retarget(targetX, spring: UiUiGlassSprings.switchKnob);
+      _well.retarget(targetWell, spring: UiUiGlassSprings.switchWell(next));
+      _lens.setLifted(false, animated: true, reduceMotion: false);
+      _ensureTicking();
+    }
+    if (next != widget.value) {
+      HapticFeedback.selectionClick();
+      cb(next);
     }
   }
 
   @override
   void dispose() {
-    _ctrl.dispose();
+    _scrollLiftTimer?.cancel();
+    _ticker.dispose();
+    _lens.dispose();
+    _bus.dispose();
     super.dispose();
-  }
-
-  void _commitValue(bool next, {double normalizedVelocity = 0.0}) {
-    final cb = widget.onChanged;
-    if (cb == null) return;
-    final reduce = mounted && MediaQuery.disableAnimationsOf(context);
-    final target = next ? 1.0 : 0.0;
-    _dragFraction = target;
-    HapticFeedback.lightImpact();
-    _ctrl.settleTo(
-      target,
-      normalizedVelocity: normalizedVelocity,
-      reduceMotion: reduce,
-    );
-    if (next != widget.value) {
-      cb(next);
-    }
   }
 
   @override
@@ -2918,16 +3087,30 @@ class _KyantLiquidSwitchState extends State<KyantLiquidSwitch>
         (t.isDark ? const Color(0x5C787880) : const Color(0x33787878));
 
     final body = ListenableBuilder(
-      listenable: _ctrl,
+      listenable: _merged,
       builder: (context, _) {
-        final frac = _ctrl.value.clamp(0.0, 1.0);
-        final press = _ctrl.pressProgress;
-        final velMag = (_ctrl.velocity.abs() / 10.0).clamp(0.0, 1.0);
-        final sx = (_ctrl.scaleX / (1.0 - (velMag * 0.22).clamp(0.0, 0.20))).clamp(0.92, 1.72);
-        final sy = (_ctrl.scaleY * (1.0 - (velMag * 0.14).clamp(0.0, 0.14))).clamp(0.84, 1.56);
-        final visualFrac = isRtl ? (1.0 - frac) : frac;
-        final dx = _pad + _travel * visualFrac;
-        final trackFill = Color.lerp(inactiveColor, activeColor, frac)!;
+        final wellT = _well.position.clamp(0.0, 1.0);
+        final lift = _lens.liftProgress;
+        final exp = _lens.expansionProgress;
+
+        // Solid tier uses subtle horizontal pill elongation (zero lens overflow/transparency);
+        // Liquid & Frosted tiers expand smoothly from 37×24 -> 58×38.33 like UiUi LiquidLensView!
+        final isSolid = widget.tier == GrassBagGlassTier.solid;
+        final double thumbW;
+        final double thumbH;
+        if (isSolid) {
+          thumbW = _restingThumbW + 6.0 * exp.clamp(0.0, 1.0);
+          thumbH = _restingThumbH;
+        } else {
+          thumbW = (_restingThumbW + (_liftedThumbW - _restingThumbW) * exp).clamp(24.0, 68.0);
+          thumbH = (_restingThumbH + (_liftedThumbH - _restingThumbH) * exp).clamp(20.0, 44.0);
+        }
+
+        final centerX = _knobX.position;
+        final left = centerX - thumbW * 0.5;
+        final top = _centerY - thumbH * 0.5;
+
+        final trackFill = Color.lerp(inactiveColor, activeColor, wellT)!;
         final resolvedTrackFill = enabled
             ? trackFill
             : trackFill.withValues(alpha: trackFill.a * 0.45);
@@ -2935,27 +3118,51 @@ class _KyantLiquidSwitchState extends State<KyantLiquidSwitch>
             enabled ? Colors.white : Colors.white.withValues(alpha: 0.55);
 
         final Widget thumbVisual;
-        if (press <= 0.005 || !enabled) {
+        if (lift <= 0.005 || !enabled || isSolid) {
           thumbVisual = DecoratedBox(
             decoration: ShapeDecoration(
               color: resolvedThumbColor,
               shape: const StadiumBorder(),
               shadows: [
                 BoxShadow(
-                  color: Colors.black.withValues(alpha: (t.isDark ? 0.26 : 0.12) * (enabled ? 1.0 : 0.45)),
-                  blurRadius: 4.5,
-                  offset: const Offset(0, 1.5),
+                  color: Colors.black.withValues(
+                    alpha: (t.isDark ? 0.28 : 0.14) * (enabled ? 1.0 : 0.45),
+                  ),
+                  blurRadius: 5.0,
+                  offset: const Offset(0, 1.0),
                 ),
               ],
             ),
-            child: const SizedBox(width: _thumbWidth, height: _thumbHeight),
+            child: SizedBox(width: thumbW, height: thumbH),
+          );
+        } else if (widget.tier == GrassBagGlassTier.frosted) {
+          final restingAlpha = (1.0 - lift * 0.62).clamp(0.38, 1.0);
+          thumbVisual = DecoratedBox(
+            decoration: ShapeDecoration(
+              color: Colors.white.withValues(alpha: restingAlpha),
+              shape: StadiumBorder(
+                side: BorderSide(
+                  color: Colors.white.withValues(alpha: 0.85 * lift),
+                  width: 1.0,
+                ),
+              ),
+              shadows: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: (t.isDark ? 0.30 : 0.14) + 0.08 * lift),
+                  blurRadius: 5.0 + 7.0 * lift,
+                  offset: Offset(0, 1.0 + 2.5 * lift),
+                ),
+              ],
+            ),
+            child: SizedBox(width: thumbW, height: thumbH),
           );
         } else {
+          // Real live KyantLiquidGlass crystal magnifying droplet melting white -> crystal clear!
           final lensStyle = KyantLiquidGlassStyle.liftedLens(
             t,
-            pressProgress: press,
-            baseRefractionHeight: 7.5,
-            baseRefractionAmount: 14.0,
+            pressProgress: lift,
+            baseRefractionHeight: 9.0,
+            baseRefractionAmount: 19.0,
             opticalStrength: widget.opticalStrength,
             reduceDispersion: widget.reduceDispersion,
             meltWhiteSurface: true,
@@ -2965,7 +3172,7 @@ class _KyantLiquidSwitchState extends State<KyantLiquidSwitch>
             style: lensStyle,
             isCapsule: true,
             markAsGlassAncestor: false,
-            child: const SizedBox(width: _thumbWidth, height: _thumbHeight),
+            child: SizedBox(width: thumbW, height: thumbH),
           );
         }
 
@@ -2984,13 +3191,9 @@ class _KyantLiquidSwitchState extends State<KyantLiquidSwitch>
                 ),
               ),
               Positioned(
-                left: dx,
-                top: _pad,
-                child: Transform(
-                  alignment: Alignment.center,
-                  transform: Matrix4.identity()..scaleByDouble(sx, sy, 1.0, 1.0),
-                  child: thumbVisual,
-                ),
+                left: left,
+                top: top,
+                child: thumbVisual,
               ),
             ],
           ),
@@ -2999,7 +3202,7 @@ class _KyantLiquidSwitchState extends State<KyantLiquidSwitch>
     );
 
     final hitBox = ConstrainedBox(
-      constraints: const BoxConstraints(minWidth: _trackWidth, minHeight: 36.0),
+      constraints: const BoxConstraints(minWidth: _trackWidth, minHeight: 38.0),
       child: Center(
         widthFactor: 1.0,
         heightFactor: 1.0,
@@ -3010,74 +3213,145 @@ class _KyantLiquidSwitchState extends State<KyantLiquidSwitch>
     return Semantics(
       toggled: widget.value,
       enabled: enabled,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: enabled
-            ? () {
-                final next = !widget.value;
-                final reduce = mounted && MediaQuery.disableAnimationsOf(context);
-                _dragFraction = next ? 1.0 : 0.0;
-                HapticFeedback.lightImpact();
-                _ctrl.animateToValue(_dragFraction, reduceMotion: reduce);
-                widget.onChanged!(next);
-              }
-            : null,
-        onHorizontalDragStart: enabled
-            ? (_) {
-                _dragging = true;
-                _dragFraction = _ctrl.value.clamp(0.0, 1.0);
-                _ctrl.press(reduceMotion: MediaQuery.disableAnimationsOf(context));
-              }
-            : null,
-        onHorizontalDragUpdate: enabled
-            ? (details) {
-                final delta = (isRtl ? -details.delta.dx : details.delta.dx) / _travel;
-                _dragFraction = (_dragFraction + delta).clamp(0.0, 1.0);
-                _ctrl.updateValue(
-                  _dragFraction,
-                  reduceMotion: MediaQuery.disableAnimationsOf(context),
-                );
-              }
-            : null,
-        onHorizontalDragEnd: enabled
-            ? (details) {
-                _dragging = false;
-                final rawVx = details.primaryVelocity ?? 0.0;
-                final vx = isRtl ? -rawVx : rawVx;
-                final bool next;
-                if (vx > 240.0) {
-                  next = true;
-                } else if (vx < -240.0) {
-                  next = false;
+      child: Listener(
+        behavior: HitTestBehavior.translucent,
+        onPointerDown: enabled
+            ? (e) {
+                if (_activePointer != null) return;
+                _activePointer = e.pointer;
+                _pointerDownPos = e.localPosition;
+                _scrollLiftTimer?.cancel();
+                final reduce = MediaQuery.disableAnimationsOf(context);
+                if (reduce) return;
+                if (Scrollable.maybeOf(context) != null) {
+                  _scrollLiftTimer = Timer(const Duration(milliseconds: 45), () {
+                    if (mounted && _activePointer == e.pointer && !_dragging) {
+                      _lens.setLifted(true, animated: true, reduceMotion: false);
+                    }
+                  });
                 } else {
-                  next = _dragFraction >= 0.5;
+                  _lens.setLifted(true, animated: true, reduceMotion: false);
                 }
-                final normVx = (vx / _travel).clamp(-10.0, 10.0);
-                _commitValue(next, normalizedVelocity: normVx);
               }
             : null,
-        onHorizontalDragCancel: enabled
-            ? () {
-                _dragging = false;
-                final target = widget.value ? 1.0 : 0.0;
-                _dragFraction = target;
-                _ctrl.settleTo(
-                  target,
-                  reduceMotion: MediaQuery.disableAnimationsOf(context),
-                );
+        onPointerMove: enabled
+            ? (e) {
+                if (_activePointer != e.pointer || _dragging) return;
+                final delta = e.localPosition - _pointerDownPos;
+                if (delta.dy.abs() > 8.0 && delta.dy.abs() > delta.dx.abs()) {
+                  _scrollLiftTimer?.cancel();
+                  _lens.setLifted(false, animated: true, reduceMotion: MediaQuery.disableAnimationsOf(context));
+                }
               }
             : null,
-        child: hitBox,
+        onPointerUp: enabled
+            ? (e) {
+                if (_activePointer != e.pointer) return;
+                _activePointer = null;
+                _scrollLiftTimer?.cancel();
+                if (!_dragging) {
+                  _lens.setLifted(
+                    false,
+                    animated: true,
+                    reduceMotion: MediaQuery.disableAnimationsOf(context),
+                  );
+                }
+              }
+            : null,
+        onPointerCancel: enabled
+            ? (e) {
+                if (_activePointer != e.pointer) return;
+                _activePointer = null;
+                _scrollLiftTimer?.cancel();
+                if (!_dragging) {
+                  _lens.setLifted(
+                    false,
+                    animated: true,
+                    reduceMotion: MediaQuery.disableAnimationsOf(context),
+                  );
+                }
+              }
+            : null,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: enabled
+              ? () {
+                  final next = !widget.value;
+                  final reduce = mounted && MediaQuery.disableAnimationsOf(context);
+                  _pendingOn = next;
+                  HapticFeedback.selectionClick();
+                  _animateToState(next, isRtl: isRtl, reduceMotion: reduce, pulseLens: true);
+                  widget.onChanged!(next);
+                }
+              : null,
+          onHorizontalDragStart: enabled
+              ? (details) {
+                  _scrollLiftTimer?.cancel();
+                  _dragging = true;
+                  _startedOn = widget.value;
+                  _pendingOn = widget.value;
+                  _dragStartCenterX = _restCenterFor(_startedOn, isRtl);
+                  _dragAccumDx = 0.0;
+                  _panSegmentDx = 0.0;
+                  final reduce = MediaQuery.disableAnimationsOf(context);
+                  _lens.setLifted(
+                    true,
+                    animated: true,
+                    reduceMotion: reduce,
+                  );
+                  // Preserve initial touch-slop travel so short 63pt switch drags respond immediately.
+                  final initDx = details.localPosition.dx - _pointerDownPos.dx;
+                  if (initDx.abs() > 0.5) {
+                    _applySwitchDragDelta(initDx, isRtl: isRtl, reduce: reduce);
+                  }
+                }
+              : null,
+          onHorizontalDragUpdate: enabled
+              ? (details) {
+                  _applySwitchDragDelta(
+                    details.delta.dx,
+                    isRtl: isRtl,
+                    reduce: MediaQuery.disableAnimationsOf(context),
+                  );
+                }
+              : null,
+          onHorizontalDragEnd: enabled
+              ? (details) {
+                  _dragging = false;
+                  final rawVx = details.primaryVelocity ?? 0.0;
+                  final vx = isRtl ? -rawVx : rawVx;
+                  final bool next;
+                  if (vx > 240.0) {
+                    next = true;
+                  } else if (vx < -240.0) {
+                    next = false;
+                  } else {
+                    next = _pendingOn;
+                  }
+                  _commitValue(next, isRtl: isRtl, velocityPxPerSec: rawVx * 0.25);
+                }
+              : null,
+          onHorizontalDragCancel: enabled
+              ? () {
+                  _dragging = false;
+                  _pendingOn = widget.value;
+                  _commitValue(widget.value, isRtl: isRtl);
+                }
+              : null,
+          child: hitBox,
+        ),
       ),
     );
   }
 }
 
-/// Faithful Flutter Impeller port of Kyant0 `LiquidSlider.kt`:
-/// - `6dp` capsule track + `36×22` white pill thumb (ZERO GPU shaders at rest!)
-/// - On press/drag, thumb swells (`1.48x` + velocity squash-and-stretch) into a crystal-clear
-///   magnifying [KyantLiquidGlass] droplet with 7-band chromatic edge dispersion refracting
-///   the live colored track right beneath your finger!
+/// Faithful Flutter Impeller port of `ktiays/UiUi` `SliderGlassVisualElement` +
+/// `LiquidLensView`:
+/// - `6dp` capsule track + `37×24` white pill thumb (`0` GPU shaders at rest!)
+/// - On touch/drag, thumb lifts immediately into a `1.55×` (`57.35×37.2`) crystal-clear
+///   magnifying [KyantLiquidGlass] droplet with velocity horizontal stretch & 220ms hang time!
+/// - Dragging past 0% or 100% elastically stretches (`+0.73×`) & squishes the track with
+///   UiUi's `12pt / 0.55` rubberband curve and magnetic drift (`0.77×`) + boundary haptics!
 class KyantLiquidSlider extends StatefulWidget {
   const KyantLiquidSlider({
     super.key,
@@ -3089,6 +3363,7 @@ class KyantLiquidSlider extends StatefulWidget {
     this.divisions,
     this.activeColor,
     this.inactiveColor,
+    this.tier = GrassBagGlassTier.liquid,
     this.opticalStrength = 0.50,
     this.reduceDispersion = false,
   });
@@ -3101,6 +3376,7 @@ class KyantLiquidSlider extends StatefulWidget {
   final int? divisions;
   final Color? activeColor;
   final Color? inactiveColor;
+  final GrassBagGlassTier tier;
   final double opticalStrength;
   final bool reduceDispersion;
 
@@ -3110,16 +3386,43 @@ class KyantLiquidSlider extends StatefulWidget {
 
 class _KyantLiquidSliderState extends State<KyantLiquidSlider>
     with TickerProviderStateMixin {
+  // Exact UiUi SliderGlassVisualElement.cpp constants
   static const double _height = 44.0;
   static const double _trackHeight = 6.0;
-  static const double _thumbWidth = 36.0;
-  static const double _thumbHeight = 22.0;
+  static const double _restingThumbW = 37.0;
+  static const double _restingThumbH = 24.0;
+  static const double _liftedScale = 1.55;
+  static const double _stretchLimitPt = 12.0;
+  static const double _rubberbandCoeff = 0.55;
+  static const double _stretchWidthFactor = 0.73;
+  static const double _driftTranslationFactor = 0.77;
+  static const double _releaseProjectionSec = 0.099;
+  static const double _releaseProjectionThresholdPt = 10.0;
 
-  late final KyantDampedDragController _ctrl;
+  late final UiUiLiquidLensController _lens;
+  late final UiUiSpringChannel _normVal;
+  late final UiUiSpringChannel _velStretch;
+  late final Ticker _ticker;
+  final _TickBus _bus = _TickBus();
+  late final Listenable _merged;
+
+  Duration? _lastElapsed;
   bool _dragging = false;
+  double _panTargetU = 0.0;
   int? _lastDivisionTick;
+  int _edgeRegion = 2; // 1 = min, 2 = middle, 3 = max
+  int? _activePointer;
+  Offset _pointerDownPos = Offset.zero;
+  Timer? _scrollLiftTimer;
+  Timer? _velDecayTimer;
 
   double get _safeMax => widget.max > widget.min ? widget.max : widget.min + 1.0;
+
+  double _toNorm(double val) =>
+      ((val - widget.min) / (_safeMax - widget.min)).clamp(0.0, 1.0);
+
+  double _fromNorm(double u) =>
+      (widget.min + u.clamp(0.0, 1.0) * (_safeMax - widget.min)).clamp(widget.min, _safeMax);
 
   double _quantize(double raw) {
     final clamped = raw.clamp(widget.min, _safeMax);
@@ -3130,52 +3433,100 @@ class _KyantLiquidSliderState extends State<KyantLiquidSlider>
     return (widget.min + idx * step).clamp(widget.min, _safeMax);
   }
 
-  void _emitTickIfNeeded(double val) {
+  void _emitFeedbackIfNeeded(double clampedNorm, double val, {required bool interactive}) {
     final divs = widget.divisions;
-    if (divs == null || divs <= 0) return;
-    final tick = ((val - widget.min) / (_safeMax - widget.min) * divs).round();
-    if (_lastDivisionTick != null && _lastDivisionTick != tick) {
-      HapticFeedback.selectionClick();
+    if (divs != null && divs > 0) {
+      final tick = ((val - widget.min) / (_safeMax - widget.min) * divs).round();
+      if (_lastDivisionTick != null && _lastDivisionTick != tick) {
+        HapticFeedback.selectionClick();
+      }
+      _lastDivisionTick = tick;
     }
-    _lastDivisionTick = tick;
+    final nextRegion = clampedNorm <= 0.002 ? 1 : (clampedNorm >= 0.998 ? 3 : 2);
+    if (nextRegion != _edgeRegion) {
+      final prev = _edgeRegion;
+      _edgeRegion = nextRegion;
+      if (interactive && prev != 0 && (nextRegion == 1 || nextRegion == 3)) {
+        HapticFeedback.selectionClick();
+      }
+    }
   }
 
   @override
   void initState() {
     super.initState();
-    _ctrl = KyantDampedDragController(
+    final initNorm = _toNorm(widget.value);
+    _panTargetU = initNorm;
+    _edgeRegion = initNorm <= 0.002 ? 1 : (initNorm >= 0.998 ? 3 : 2);
+    _lens = UiUiLiquidLensController(
       vsync: this,
-      initialValue: widget.value.clamp(widget.min, _safeMax),
-      minValue: widget.min,
-      maxValue: _safeMax,
-      initialScale: 1.0,
-      pressedScale: 1.48,
+      style: UiUiLiquidLensStyle.small,
+      hangTimeSeconds: 0.22,
     );
+    _normVal = UiUiSpringChannel(
+      initialValue: initNorm,
+      spring: UiUiGlassSprings.sliderProgrammatic,
+    );
+    _velStretch = UiUiSpringChannel(
+      initialValue: 0.0,
+      spring: UiUiSpring.fromResponse(0.22, 0.72),
+    );
+    _ticker = createTicker(_onTick);
+    _merged = Listenable.merge([_lens, _bus]);
   }
 
   @override
   void didUpdateWidget(covariant KyantLiquidSlider oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final nextClamped = widget.value.clamp(widget.min, _safeMax);
-    if (oldWidget.min != widget.min || oldWidget.max != widget.max) {
-      _ctrl.updateRange(
-        widget.min,
-        _safeMax,
-        nextClamped,
-        reduceMotion: mounted && MediaQuery.disableAnimationsOf(context),
-      );
-    } else if (!_dragging && (nextClamped - _ctrl.targetValue).abs() > 1e-4) {
-      _ctrl.updateValue(
-        nextClamped,
-        reduceMotion: mounted && MediaQuery.disableAnimationsOf(context),
-        trackVelocity: false,
-      );
+    final nextNorm = _toNorm(widget.value);
+    if (!_dragging && (nextNorm - _normVal.target).abs() > 1e-4) {
+      final reduce = mounted && MediaQuery.disableAnimationsOf(context);
+      _panTargetU = nextNorm;
+      if (reduce) {
+        _stopTicker();
+        _normVal.snap(nextNorm);
+        _velStretch.snap(0.0);
+        _bus.notify();
+      } else {
+        _normVal.retarget(nextNorm, spring: UiUiGlassSprings.sliderProgrammatic);
+        _ensureTicking();
+      }
     }
+  }
+
+  void _ensureTicking() {
+    if (!mounted || _ticker.isActive) return;
+    _lastElapsed = null;
+    _ticker.start();
+  }
+
+  void _stopTicker() {
+    if (_ticker.isActive) {
+      _ticker.stop();
+    }
+    _lastElapsed = null;
+  }
+
+  void _onTick(Duration elapsed) {
+    final dt = _lastElapsed == null
+        ? (1.0 / 60.0)
+        : ((elapsed - _lastElapsed!).inMicroseconds / 1000000.0).clamp(0.001, 0.033);
+    _lastElapsed = elapsed;
+    final valDone = _normVal.advance(dt, posEps: 0.0005, velEps: 0.003);
+    final stretchDone = _velStretch.advance(dt, posEps: 0.001, velEps: 0.005);
+    if (valDone && stretchDone && !_dragging) {
+      _stopTicker();
+    }
+    _bus.notify();
   }
 
   @override
   void dispose() {
-    _ctrl.dispose();
+    _scrollLiftTimer?.cancel();
+    _velDecayTimer?.cancel();
+    _ticker.dispose();
+    _lens.dispose();
+    _bus.dispose();
     super.dispose();
   }
 
@@ -3193,28 +3544,63 @@ class _KyantLiquidSliderState extends State<KyantLiquidSlider>
       child: LayoutBuilder(
         builder: (context, constraints) {
           final totalW = constraints.maxWidth.isFinite ? constraints.maxWidth : 200.0;
-          final usableW = math.max(1.0, totalW - _thumbWidth);
+          final usableW = math.max(1.0, totalW - _restingThumbW);
 
-          double valueFromLocalDx(double dx) {
-            final rawNorm = ((dx - _thumbWidth * 0.5) / usableW).clamp(0.0, 1.0);
-            final norm = isRtl ? (1.0 - rawNorm) : rawNorm;
-            return _quantize(widget.min + norm * (_safeMax - widget.min));
+          double rawNormFromDx(double dx) {
+            final raw = (dx - _restingThumbW * 0.5) / usableW;
+            return isRtl ? (1.0 - raw) : raw;
           }
 
           final visual = ListenableBuilder(
-            listenable: _ctrl,
+            listenable: _merged,
             builder: (context, _) {
-              final progress = _ctrl.progress;
-              final press = _ctrl.pressProgress;
-              final velMag = (_ctrl.velocity.abs() / 10.0).clamp(0.0, 1.0);
-              final sx = (_ctrl.scaleX / (1.0 - (velMag * 0.24).clamp(0.0, 0.20))).clamp(0.92, 1.76);
-              final sy = (_ctrl.scaleY * (1.0 - (velMag * 0.16).clamp(0.0, 0.16))).clamp(0.84, 1.56);
-              final visualProgress = isRtl ? (1.0 - progress) : progress;
-              final thumbLeft = usableW * visualProgress;
-              final activeW = (totalW * progress).clamp(0.0, totalW);
+              final lift = _lens.liftProgress;
+              final exp = _lens.expansionProgress;
+              final isSolid = widget.tier == GrassBagGlassTier.solid;
+
+              // Exact UiUi SliderGlassVisualElement over-drag track stretch & squish
+              final u = UiUiGlassSprings.rubberband(
+                _normVal.position,
+                usableW,
+                stretchLimit: _stretchLimitPt,
+                coefficient: _rubberbandCoeff,
+              );
+              final overflow = u < 0.0 ? u : math.max(u - 1.0, 0.0);
+              final pixelOverflow = usableW * overflow;
+              final absOverflow = pixelOverflow.abs();
+              final stretchedW = math.max(1.0, totalW + _stretchWidthFactor * absOverflow);
+              final tSquish = (absOverflow / _stretchLimitPt).clamp(0.0, 1.0);
+              final squishedTrackH = _trackHeight * (1.0 - tSquish * 0.24);
+              final trackDriftX = (isRtl ? -_driftTranslationFactor : _driftTranslationFactor) * pixelOverflow;
+              final trackLeft = (totalW - stretchedW) * 0.5 + trackDriftX;
+
+              final clampedU = u.clamp(0.0, 1.0);
+              final visualU = isRtl ? (1.0 - clampedU) : clampedU;
+              final activeW = (stretchedW * clampedU).clamp(0.0, stretchedW);
+
+              // Thumb geometry + velocity horizontal stretch
+              final velBoost = _velStretch.position.abs().clamp(0.0, 0.16);
+              final double baseThumbW;
+              final double baseThumbH;
+              if (isSolid) {
+                baseThumbW = _restingThumbW + 4.0 * exp.clamp(0.0, 1.0);
+                baseThumbH = _restingThumbH;
+              } else {
+                final liftedW = _restingThumbW * _liftedScale;
+                final liftedH = _restingThumbH * _liftedScale;
+                baseThumbW = (_restingThumbW + (liftedW - _restingThumbW) * exp).clamp(24.0, 68.0);
+                baseThumbH = (_restingThumbH + (liftedH - _restingThumbH) * exp).clamp(18.0, 44.0);
+              }
+              final thumbW = baseThumbW * (1.0 + velBoost);
+              final thumbH = baseThumbH * (1.0 - velBoost * 0.35);
+
+              final usableStretched = math.max(0.0, stretchedW - _restingThumbW);
+              final thumbCenterX = trackLeft + _restingThumbW * 0.5 + usableStretched * visualU;
+              final thumbLeft = thumbCenterX - thumbW * 0.5;
+              final thumbTop = (_height - thumbH) * 0.5;
 
               final Widget thumbWidget;
-              if (press <= 0.005) {
+              if (lift <= 0.005 || !enabled || isSolid) {
                 thumbWidget = DecoratedBox(
                   decoration: ShapeDecoration(
                     color: enabled ? Colors.white : Colors.white.withValues(alpha: 0.55),
@@ -3223,18 +3609,38 @@ class _KyantLiquidSliderState extends State<KyantLiquidSlider>
                       BoxShadow(
                         color: Colors.black.withValues(alpha: t.isDark ? 0.30 : 0.14),
                         blurRadius: 5.0,
-                        offset: const Offset(0, 1.5),
+                        offset: const Offset(0, 1.0),
                       ),
                     ],
                   ),
-                  child: const SizedBox(width: _thumbWidth, height: _thumbHeight),
+                  child: SizedBox(width: thumbW, height: thumbH),
+                );
+              } else if (widget.tier == GrassBagGlassTier.frosted) {
+                thumbWidget = DecoratedBox(
+                  decoration: ShapeDecoration(
+                    color: Colors.white.withValues(alpha: (1.0 - lift * 0.62).clamp(0.38, 1.0)),
+                    shape: StadiumBorder(
+                      side: BorderSide(
+                        color: Colors.white.withValues(alpha: 0.85 * lift),
+                        width: 1.0,
+                      ),
+                    ),
+                    shadows: [
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: (t.isDark ? 0.30 : 0.14) + 0.08 * lift),
+                        blurRadius: 5.0 + 7.0 * lift,
+                        offset: Offset(0, 1.0 + 2.5 * lift),
+                      ),
+                    ],
+                  ),
+                  child: SizedBox(width: thumbW, height: thumbH),
                 );
               } else {
                 final lensStyle = KyantLiquidGlassStyle.liftedLens(
                   t,
-                  pressProgress: press,
+                  pressProgress: lift,
                   baseRefractionHeight: 9.5,
-                  baseRefractionAmount: 16.0,
+                  baseRefractionAmount: 18.0,
                   opticalStrength: widget.opticalStrength,
                   reduceDispersion: widget.reduceDispersion,
                   meltWhiteSurface: true,
@@ -3244,7 +3650,7 @@ class _KyantLiquidSliderState extends State<KyantLiquidSlider>
                   style: lensStyle,
                   isCapsule: true,
                   markAsGlassAncestor: false,
-                  child: const SizedBox(width: _thumbWidth, height: _thumbHeight),
+                  child: SizedBox(width: thumbW, height: thumbH),
                 );
               }
 
@@ -3253,56 +3659,49 @@ class _KyantLiquidSliderState extends State<KyantLiquidSlider>
                 alignment: Alignment.centerLeft,
                 children: [
                   Positioned(
-                    left: 0,
-                    right: 0,
+                    left: trackLeft,
+                    width: stretchedW,
+                    top: (_height - squishedTrackH) * 0.5,
+                    height: squishedTrackH,
                     child: ClipRRect(
-                      borderRadius: BorderRadius.circular(_trackHeight * 0.5),
-                      child: SizedBox(
-                        height: _trackHeight,
-                        child: Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            ColoredBox(
-                              color: enabled
-                                  ? inactiveColor
-                                  : inactiveColor.withValues(alpha: inactiveColor.a * 0.55),
-                            ),
-                            Align(
-                              alignment: isRtl ? Alignment.centerRight : Alignment.centerLeft,
-                              child: SizedBox(
-                                width: activeW,
-                                height: _trackHeight,
-                                child: DecoratedBox(
-                                  decoration: ShapeDecoration(
-                                    color: enabled
-                                        ? activeColor
-                                        : activeColor.withValues(alpha: activeColor.a * 0.45),
-                                    shape: const StadiumBorder(),
-                                  ),
+                      borderRadius: BorderRadius.circular(squishedTrackH * 0.5),
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          ColoredBox(
+                            color: enabled
+                                ? inactiveColor
+                                : inactiveColor.withValues(alpha: inactiveColor.a * 0.55),
+                          ),
+                          Align(
+                            alignment: isRtl ? Alignment.centerRight : Alignment.centerLeft,
+                            child: SizedBox(
+                              width: activeW,
+                              height: squishedTrackH,
+                              child: DecoratedBox(
+                                decoration: ShapeDecoration(
+                                  color: enabled
+                                      ? activeColor
+                                      : activeColor.withValues(alpha: activeColor.a * 0.45),
+                                  shape: const StadiumBorder(),
                                 ),
                               ),
                             ),
-                          ],
-                        ),
+                          ),
+                        ],
                       ),
                     ),
                   ),
                   Positioned(
                     left: thumbLeft,
-                    top: (_height - _thumbHeight) * 0.5,
-                    child: Transform(
-                      alignment: Alignment.center,
-                      transform: Matrix4.identity()..scaleByDouble(sx, sy, 1.0, 1.0),
-                      child: thumbWidget,
-                    ),
+                    top: thumbTop,
+                    child: thumbWidget,
                   ),
                 ],
               );
             },
           );
 
-          // Announce the committed value, not an intermediate spring frame.
-          // One semantic step is a division, or 5% for a continuous slider.
           final value = widget.value.clamp(widget.min, _safeMax);
           final divisions = widget.divisions ?? 0;
           final step = (_safeMax - widget.min) / (divisions > 0 ? divisions : 20);
@@ -3310,8 +3709,22 @@ class _KyantLiquidSliderState extends State<KyantLiquidSlider>
           final down = _quantize(value - step);
           String percent(double v) =>
               '${((v - widget.min) / (_safeMax - widget.min) * 100).round()}%';
-          void commit(double next) {
-            _ctrl.animateToValue(next, reduceMotion: MediaQuery.disableAnimationsOf(context));
+
+          void commitProgrammatic(double next) {
+            final reduce = MediaQuery.disableAnimationsOf(context);
+            final nextU = _toNorm(next);
+            _panTargetU = nextU;
+            if (reduce) {
+              _stopTicker();
+              _normVal.snap(nextU);
+              _velStretch.snap(0.0);
+              _lens.forceUnlift();
+              _bus.notify();
+            } else {
+              _lens.pulseTap(reduceMotion: false);
+              _normVal.retarget(nextU, spring: UiUiGlassSprings.sliderProgrammatic);
+              _ensureTicking();
+            }
             widget.onChanged?.call(next);
             widget.onChangeEnd?.call(next);
           }
@@ -3322,62 +3735,196 @@ class _KyantLiquidSliderState extends State<KyantLiquidSlider>
             value: percent(value),
             increasedValue: enabled && up > value ? percent(up) : null,
             decreasedValue: enabled && down < value ? percent(down) : null,
-            onIncrease: enabled && up > value ? () => commit(up) : null,
-            onDecrease: enabled && down < value ? () => commit(down) : null,
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTapUp: enabled
-                  ? (details) {
-                      HapticFeedback.selectionClick();
-                      commit(valueFromLocalDx(details.localPosition.dx));
-                    }
-                  : null,
-              onHorizontalDragStart: enabled
-                  ? (details) {
-                      _dragging = true;
-                      _lastDivisionTick = null;
+            onIncrease: enabled && up > value ? () => commitProgrammatic(up) : null,
+            onDecrease: enabled && down < value ? () => commitProgrammatic(down) : null,
+            child: Listener(
+              behavior: HitTestBehavior.translucent,
+              onPointerDown: enabled
+                  ? (e) {
+                      if (_activePointer != null) return;
+                      _activePointer = e.pointer;
+                      _pointerDownPos = e.localPosition;
+                      _scrollLiftTimer?.cancel();
                       final reduce = MediaQuery.disableAnimationsOf(context);
-                      _ctrl.press(reduceMotion: reduce);
-                      final next = valueFromLocalDx(details.localPosition.dx);
-                      _emitTickIfNeeded(next);
-                      _ctrl.updateValue(next, reduceMotion: reduce);
-                      widget.onChanged?.call(next);
+                      if (reduce) return;
+                      if (Scrollable.maybeOf(context) != null) {
+                        _scrollLiftTimer = Timer(const Duration(milliseconds: 45), () {
+                          if (mounted && _activePointer == e.pointer && !_dragging) {
+                            _lens.setLifted(true, animated: true, reduceMotion: false);
+                          }
+                        });
+                      } else {
+                        _lens.setLifted(true, animated: true, reduceMotion: false);
+                      }
                     }
                   : null,
-              onHorizontalDragUpdate: enabled
-                  ? (details) {
-                      final reduce = MediaQuery.disableAnimationsOf(context);
-                      final next = valueFromLocalDx(details.localPosition.dx);
-                      _emitTickIfNeeded(next);
-                      _ctrl.updateValue(next, reduceMotion: reduce);
-                      widget.onChanged?.call(next);
+              onPointerMove: enabled
+                  ? (e) {
+                      if (_activePointer != e.pointer || _dragging) return;
+                      final delta = e.localPosition - _pointerDownPos;
+                      if (delta.dy.abs() > 8.0 && delta.dy.abs() > delta.dx.abs()) {
+                        _scrollLiftTimer?.cancel();
+                        _lens.setLifted(
+                          false,
+                          animated: true,
+                          reduceMotion: MediaQuery.disableAnimationsOf(context),
+                        );
+                      }
                     }
                   : null,
-              onHorizontalDragEnd: enabled
-                  ? (_) {
-                      _dragging = false;
-                      _lastDivisionTick = null;
-                      final finalVal = _quantize(_ctrl.targetValue);
-                      _ctrl.settleTo(
-                        finalVal,
-                        reduceMotion: MediaQuery.disableAnimationsOf(context),
-                      );
-                      widget.onChangeEnd?.call(finalVal);
+              onPointerUp: enabled
+                  ? (e) {
+                      if (_activePointer != e.pointer) return;
+                      _activePointer = null;
+                      _scrollLiftTimer?.cancel();
+                      if (!_dragging) {
+                        _lens.setLifted(
+                          false,
+                          animated: true,
+                          reduceMotion: MediaQuery.disableAnimationsOf(context),
+                        );
+                      }
                     }
                   : null,
-              onHorizontalDragCancel: enabled
-                  ? () {
-                      _dragging = false;
-                      _lastDivisionTick = null;
-                      final finalVal = _quantize(_ctrl.targetValue);
-                      _ctrl.settleTo(
-                        finalVal,
-                        reduceMotion: MediaQuery.disableAnimationsOf(context),
-                      );
-                      widget.onChangeEnd?.call(finalVal);
+              onPointerCancel: enabled
+                  ? (e) {
+                      if (_activePointer != e.pointer) return;
+                      _activePointer = null;
+                      _scrollLiftTimer?.cancel();
+                      if (!_dragging) {
+                        _lens.setLifted(
+                          false,
+                          animated: true,
+                          reduceMotion: MediaQuery.disableAnimationsOf(context),
+                        );
+                      }
                     }
                   : null,
-              child: visual,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTapUp: enabled
+                    ? (details) {
+                        HapticFeedback.selectionClick();
+                        final next = _quantize(_fromNorm(rawNormFromDx(details.localPosition.dx)));
+                        commitProgrammatic(next);
+                      }
+                    : null,
+                onHorizontalDragStart: enabled
+                    ? (details) {
+                        _scrollLiftTimer?.cancel();
+                        _dragging = true;
+                        _lastDivisionTick = null;
+                        final reduce = MediaQuery.disableAnimationsOf(context);
+                        _lens.setLifted(true, animated: true, reduceMotion: reduce);
+                        final rawU = rawNormFromDx(details.localPosition.dx);
+                        _panTargetU = rawU;
+                        final quantized = _quantize(_fromNorm(rawU));
+                        final clampedU = _toNorm(quantized);
+                        _emitFeedbackIfNeeded(clampedU, quantized, interactive: true);
+                        if (reduce) {
+                          _normVal.snap(clampedU);
+                          _bus.notify();
+                        } else {
+                          _normVal.retarget(
+                            widget.divisions != null ? clampedU : rawU,
+                            spring: UiUiGlassSprings.sliderPan,
+                          );
+                          _ensureTicking();
+                        }
+                        widget.onChanged?.call(quantized);
+                      }
+                    : null,
+                onHorizontalDragUpdate: enabled
+                    ? (details) {
+                        final reduce = MediaQuery.disableAnimationsOf(context);
+                        final signedDx = isRtl ? -details.delta.dx : details.delta.dx;
+                        _panTargetU += signedDx / usableW;
+                        final quantized = _quantize(_fromNorm(_panTargetU));
+                        final clampedU = _toNorm(quantized);
+                        _emitFeedbackIfNeeded(clampedU, quantized, interactive: true);
+                        if (reduce) {
+                          _normVal.snap(clampedU);
+                          _bus.notify();
+                        } else {
+                          _normVal.retarget(
+                            widget.divisions != null ? clampedU : _panTargetU,
+                            spring: UiUiGlassSprings.sliderPan,
+                          );
+                          final stretchTarget = (signedDx.abs() / 22.0).clamp(0.0, 0.14);
+                          _velStretch.retarget(stretchTarget);
+                          _velDecayTimer?.cancel();
+                          _velDecayTimer = Timer(const Duration(milliseconds: 55), () {
+                            if (mounted) {
+                              _velStretch.retarget(0.0);
+                              _ensureTicking();
+                            }
+                          });
+                          _ensureTicking();
+                        }
+                        widget.onChanged?.call(quantized);
+                      }
+                    : null,
+                onHorizontalDragEnd: enabled
+                    ? (details) {
+                        _dragging = false;
+                        _lastDivisionTick = null;
+                        _velDecayTimer?.cancel();
+                        final reduce = MediaQuery.disableAnimationsOf(context);
+                        final rawVx = details.primaryVelocity ?? 0.0;
+                        final vNorm = usableW > 0.0 ? ((isRtl ? -rawVx : rawVx) / usableW) : 0.0;
+                        final projected = _normVal.position + _releaseProjectionSec * vNorm;
+                        final useProjection = usableW > 0.0 &&
+                            (projected - _normVal.position).abs() >=
+                                (_releaseProjectionThresholdPt / usableW);
+                        final releaseU = (useProjection ? projected : _panTargetU).clamp(0.0, 1.0);
+                        final finalVal = _quantize(_fromNorm(releaseU));
+                        final finalU = _toNorm(finalVal);
+                        _panTargetU = finalU;
+                        _emitFeedbackIfNeeded(finalU, finalVal, interactive: true);
+                        if (reduce) {
+                          _stopTicker();
+                          _normVal.snap(finalU);
+                          _velStretch.snap(0.0);
+                          _lens.forceUnlift();
+                          _bus.notify();
+                        } else {
+                          _normVal.retarget(finalU, spring: UiUiGlassSprings.sliderPan);
+                          _velStretch.retarget(0.0);
+                          _lens.setLifted(false, animated: true, reduceMotion: false);
+                          _ensureTicking();
+                        }
+                        if ((finalVal - widget.value).abs() > 1e-4) {
+                          widget.onChanged?.call(finalVal);
+                        }
+                        widget.onChangeEnd?.call(finalVal);
+                      }
+                    : null,
+                onHorizontalDragCancel: enabled
+                    ? () {
+                        _dragging = false;
+                        _lastDivisionTick = null;
+                        _velDecayTimer?.cancel();
+                        final reduce = MediaQuery.disableAnimationsOf(context);
+                        final finalVal = _quantize(_fromNorm(_panTargetU));
+                        final finalU = _toNorm(finalVal);
+                        _panTargetU = finalU;
+                        if (reduce) {
+                          _stopTicker();
+                          _normVal.snap(finalU);
+                          _velStretch.snap(0.0);
+                          _lens.forceUnlift();
+                          _bus.notify();
+                        } else {
+                          _normVal.retarget(finalU, spring: UiUiGlassSprings.sliderPan);
+                          _velStretch.retarget(0.0);
+                          _lens.setLifted(false, animated: true, reduceMotion: false);
+                          _ensureTicking();
+                        }
+                        widget.onChangeEnd?.call(finalVal);
+                      }
+                    : null,
+                child: visual,
+              ),
             ),
           );
         },
@@ -3386,13 +3933,14 @@ class _KyantLiquidSliderState extends State<KyantLiquidSlider>
   }
 }
 
-/// Faithful Flutter Impeller port of Kyant0 `LiquidBottomTabs.kt` segmented capsule control:
-/// - Calm translucent capsule track + sliding pill behind segment labels (ZERO GPU shaders at rest!)
-/// - On tap or thumb-drag, the indicator lifts ON TOP OF the labels as a crystal-clear magnifying
-///   [KyantLiquidGlass] lens with 7-band chromatic rim dispersion & velocity jelly squash-and-stretch,
-///   refracting the segment text live beneath your finger!
-/// - Thumb-gated scroll safety: horizontal scrub only engages when touching the currently selected
-///   segment (`±10dp`), so scrolling a vertical page over unselected segments never misfires!
+/// Faithful Flutter Impeller port of `ktiays/UiUi` `SegmentedControl` + `LiquidLensView`:
+/// - Calm resting indicator pill BEHIND segment labels (`0` GPU shaders at rest!)
+/// - On touch-down on selected segment, drag, or tap-to-switch, the indicator smoothly
+///   expands (`+20pt` wide, `+14pt` tall) ON TOP OF the labels as a crystal-clear magnifying
+///   [KyantLiquidGlass] lens with chromatic edge dispersion — physically refracting the text
+///   directly beneath your finger!
+/// - Exact UiUi springs (`segmentedCenter 0.40/0.85`, `segmentedDragged 0.20/0.85`), 220ms
+///   minimum `lensHangTime`, and `12pt / 0.55` edge rubberband resistance!
 class KyantLiquidSegmentedControl extends StatefulWidget {
   const KyantLiquidSegmentedControl({
     super.key,
@@ -3404,6 +3952,7 @@ class KyantLiquidSegmentedControl extends StatefulWidget {
     required this.bgColor,
     required this.indicatorColor,
     this.height = 40.0,
+    this.tier = GrassBagGlassTier.liquid,
     this.opticalStrength = 0.50,
     this.reduceDispersion = false,
   });
@@ -3416,6 +3965,7 @@ class KyantLiquidSegmentedControl extends StatefulWidget {
   final Color bgColor;
   final Color indicatorColor;
   final double height;
+  final GrassBagGlassTier tier;
   final double opticalStrength;
   final bool reduceDispersion;
 
@@ -3426,11 +3976,22 @@ class KyantLiquidSegmentedControl extends StatefulWidget {
 
 class _KyantLiquidSegmentedControlState extends State<KyantLiquidSegmentedControl>
     with TickerProviderStateMixin {
-  static const double _pad = 2.5;
+  static const double _pad = 2.0;
 
-  late final KyantDampedDragController _ctrl;
+  late final UiUiLiquidLensController _lens;
+  late final UiUiSpringChannel _posIdx;
+  late final Ticker _ticker;
+  final _TickBus _bus = _TickBus();
+  late final Listenable _merged;
+
+  Duration? _lastElapsed;
   bool _dragging = false;
+  double _dragStartIdx = 0.0;
+  double _dragAccumDx = 0.0;
   int? _lastHapticIdx;
+  int? _activePointer;
+  Offset _pointerDownPos = Offset.zero;
+  Timer? _scrollLiftTimer;
 
   int get _maxIdx => math.max(0, widget.labels.length - 1);
 
@@ -3438,14 +3999,17 @@ class _KyantLiquidSegmentedControlState extends State<KyantLiquidSegmentedContro
   void initState() {
     super.initState();
     final safeIdx = widget.selectedIndex.clamp(0, _maxIdx);
-    _ctrl = KyantDampedDragController(
+    _lens = UiUiLiquidLensController(
       vsync: this,
-      initialValue: safeIdx.toDouble(),
-      minValue: 0.0,
-      maxValue: _maxIdx.toDouble(),
-      initialScale: 1.0,
-      pressedScale: 1.08,
+      style: UiUiLiquidLensStyle.large,
+      hangTimeSeconds: 0.22,
     );
+    _posIdx = UiUiSpringChannel(
+      initialValue: safeIdx.toDouble(),
+      spring: UiUiGlassSprings.segmentedCenter,
+    );
+    _ticker = createTicker(_onTick);
+    _merged = Listenable.merge([_lens, _bus]);
   }
 
   @override
@@ -3454,15 +4018,62 @@ class _KyantLiquidSegmentedControlState extends State<KyantLiquidSegmentedContro
     final safeIdx = widget.selectedIndex.clamp(0, _maxIdx);
     final reduce = mounted && MediaQuery.disableAnimationsOf(context);
     if (oldWidget.labels.length != widget.labels.length) {
-      _ctrl.updateRange(0.0, _maxIdx.toDouble(), safeIdx.toDouble(), reduceMotion: reduce);
+      _stopTicker();
+      _posIdx.snap(safeIdx.toDouble());
+      _lens.forceUnlift();
+      _bus.notify();
     } else if (!_dragging && oldWidget.selectedIndex != widget.selectedIndex) {
-      _ctrl.animateToValue(safeIdx.toDouble(), reduceMotion: reduce);
+      _animateToIndex(safeIdx, reduceMotion: reduce, pulseLens: true);
     }
+  }
+
+  void _ensureTicking() {
+    if (!mounted || _ticker.isActive) return;
+    _lastElapsed = null;
+    _ticker.start();
+  }
+
+  void _stopTicker() {
+    if (_ticker.isActive) {
+      _ticker.stop();
+    }
+    _lastElapsed = null;
+  }
+
+  void _onTick(Duration elapsed) {
+    final dt = _lastElapsed == null
+        ? (1.0 / 60.0)
+        : ((elapsed - _lastElapsed!).inMicroseconds / 1000000.0).clamp(0.001, 0.033);
+    _lastElapsed = elapsed;
+    final done = _posIdx.advance(dt, posEps: 0.001, velEps: 0.005);
+    if (done && !_dragging) {
+      _stopTicker();
+    }
+    _bus.notify();
+  }
+
+  void _animateToIndex(int idx, {required bool reduceMotion, bool pulseLens = false}) {
+    final clamped = idx.clamp(0, _maxIdx).toDouble();
+    if (reduceMotion) {
+      _stopTicker();
+      _posIdx.snap(clamped);
+      _lens.forceUnlift();
+      _bus.notify();
+      return;
+    }
+    if (pulseLens) {
+      _lens.pulseTap(reduceMotion: false);
+    }
+    _posIdx.retarget(clamped, spring: UiUiGlassSprings.segmentedCenter);
+    _ensureTicking();
   }
 
   @override
   void dispose() {
-    _ctrl.dispose();
+    _scrollLiftTimer?.cancel();
+    _ticker.dispose();
+    _lens.dispose();
+    _bus.dispose();
     super.dispose();
   }
 
@@ -3470,7 +4081,7 @@ class _KyantLiquidSegmentedControlState extends State<KyantLiquidSegmentedContro
     final count = widget.labels.length;
     if (count <= 1 || innerW <= 0) return true;
     final segW = innerW / count;
-    final cur = _ctrl.value.clamp(0.0, _maxIdx.toDouble());
+    final cur = _posIdx.position.clamp(0.0, _maxIdx.toDouble());
     final visualCur = isRtl ? (_maxIdx - cur) : cur;
     final left = _pad + visualCur * segW - 10.0;
     final right = _pad + (visualCur + 1.0) * segW + 10.0;
@@ -3494,93 +4105,204 @@ class _KyantLiquidSegmentedControlState extends State<KyantLiquidSegmentedContro
           final segW = innerW / count;
           final pillH = math.max(12.0, widget.height - _pad * 2.0);
 
-          double indexFromLocalDx(double dx) {
-            final raw = ((dx - _pad) / segW) - 0.5;
-            final clamped = raw.clamp(0.0, _maxIdx.toDouble());
-            return isRtl ? (_maxIdx - clamped) : clamped;
+          double rubberbandIdx(double rawIdx) {
+            if (count <= 1 || segW <= 0.0) return 0.0;
+            final rawPx = rawIdx * segW;
+            final maxPx = _maxIdx * segW;
+            final rbPx = UiUiGlassSprings.rubberbandPoints(
+              rawPx,
+              0.0,
+              maxPx,
+              limit: 12.0,
+              coefficient: 0.55,
+            );
+            return rbPx / segW;
           }
 
-          return GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onHorizontalDragStart: (details) {
-              if (!_isNearSelectedThumb(details.localPosition.dx, innerW, isRtl)) {
+          return Listener(
+            behavior: HitTestBehavior.translucent,
+            onPointerDown: (e) {
+              if (_activePointer != null) return;
+              if (!_isNearSelectedThumb(e.localPosition.dx, innerW, isRtl)) {
                 return;
               }
-              _dragging = true;
-              _lastHapticIdx = safeIdx;
-              _ctrl.press(reduceMotion: MediaQuery.disableAnimationsOf(context));
-            },
-            onHorizontalDragUpdate: (details) {
-              if (!_dragging) return;
-              final nextVal = indexFromLocalDx(details.localPosition.dx);
-              final rounded = nextVal.round().clamp(0, count - 1);
-              if (_lastHapticIdx != rounded) {
-                _lastHapticIdx = rounded;
-                HapticFeedback.selectionClick();
-              }
-              _ctrl.updateValue(
-                nextVal,
-                reduceMotion: MediaQuery.disableAnimationsOf(context),
-              );
-            },
-            onHorizontalDragEnd: (details) {
-              if (!_dragging) return;
-              _dragging = false;
-              _lastHapticIdx = null;
-              final rawVx = details.primaryVelocity ?? 0.0;
-              final vxSeg = segW > 0 ? ((isRtl ? -rawVx : rawVx) / segW) : 0.0;
-              final projected = (_ctrl.targetValue + vxSeg * 0.06).round().clamp(0, count - 1);
-              _ctrl.settleTo(
-                projected.toDouble(),
-                normalizedVelocity: vxSeg.clamp(-8.0, 8.0),
-                reduceMotion: MediaQuery.disableAnimationsOf(context),
-              );
-              if (projected != safeIdx) {
-                widget.onSelected(projected);
+              _activePointer = e.pointer;
+              _pointerDownPos = e.localPosition;
+              _scrollLiftTimer?.cancel();
+              final reduce = MediaQuery.disableAnimationsOf(context);
+              if (reduce) return;
+              if (Scrollable.maybeOf(context) != null) {
+                _scrollLiftTimer = Timer(const Duration(milliseconds: 45), () {
+                  if (mounted && _activePointer == e.pointer && !_dragging) {
+                    _lens.setLifted(true, animated: true, reduceMotion: false);
+                  }
+                });
+              } else {
+                _lens.setLifted(true, animated: true, reduceMotion: false);
               }
             },
-            onHorizontalDragCancel: () {
-              if (!_dragging) return;
-              _dragging = false;
-              _lastHapticIdx = null;
-              _ctrl.settleTo(
-                safeIdx.toDouble(),
-                reduceMotion: MediaQuery.disableAnimationsOf(context),
-              );
+            onPointerMove: (e) {
+              if (_activePointer != e.pointer || _dragging) return;
+              final delta = e.localPosition - _pointerDownPos;
+              if (delta.dy.abs() > 8.0 && delta.dy.abs() > delta.dx.abs()) {
+                _scrollLiftTimer?.cancel();
+                _lens.setLifted(
+                  false,
+                  animated: true,
+                  reduceMotion: MediaQuery.disableAnimationsOf(context),
+                );
+              }
             },
-            child: DecoratedBox(
-              decoration: ShapeDecoration(
-                color: widget.bgColor,
-                shape: const StadiumBorder(),
-              ),
-              child: Padding(
-                padding: const EdgeInsets.all(_pad),
-                child: ListenableBuilder(
-                  listenable: _ctrl,
-                  builder: (context, labelsRow) {
-                    final cur = _ctrl.value.clamp(-0.08, _maxIdx + 0.08);
-                    final visualCur = isRtl ? (_maxIdx - cur) : cur;
-                    final press = _ctrl.pressProgress;
-                    final velMag = (_ctrl.velocity.abs() / 6.0).clamp(0.0, 1.0);
-                    final sx = (_ctrl.scaleX / (1.0 - (velMag * 0.16).clamp(0.0, 0.14)))
-                        .clamp(0.95, 1.24);
-                    final sy = (_ctrl.scaleY * (1.0 - (velMag * 0.10).clamp(0.0, 0.10)))
-                        .clamp(0.90, 1.18);
-                    final restingAlpha = (1.0 - press * 0.85).clamp(0.0, 1.0);
+            onPointerUp: (e) {
+              if (_activePointer != e.pointer) return;
+              _activePointer = null;
+              _scrollLiftTimer?.cancel();
+              if (!_dragging) {
+                _lens.setLifted(
+                  false,
+                  animated: true,
+                  reduceMotion: MediaQuery.disableAnimationsOf(context),
+                );
+              }
+            },
+            onPointerCancel: (e) {
+              if (_activePointer != e.pointer) return;
+              _activePointer = null;
+              _scrollLiftTimer?.cancel();
+              if (!_dragging) {
+                _lens.setLifted(
+                  false,
+                  animated: true,
+                  reduceMotion: MediaQuery.disableAnimationsOf(context),
+                );
+              }
+            },
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onHorizontalDragStart: (details) {
+                if (!_isNearSelectedThumb(_pointerDownPos.dx, innerW, isRtl) &&
+                    !_isNearSelectedThumb(details.localPosition.dx, innerW, isRtl)) {
+                  return;
+                }
+                _scrollLiftTimer?.cancel();
+                _dragging = true;
+                _dragStartIdx = safeIdx.toDouble();
+                _dragAccumDx = 0.0;
+                _lastHapticIdx = safeIdx;
+                final reduce = MediaQuery.disableAnimationsOf(context);
+                _lens.setLifted(
+                  true,
+                  animated: true,
+                  reduceMotion: reduce,
+                );
+                // Preserve initial touch-slop travel for immediate finger-locked glass lens tracking.
+                final initDx = details.localPosition.dx - _pointerDownPos.dx;
+                if (initDx.abs() > 0.5) {
+                  _dragAccumDx += isRtl ? -initDx : initDx;
+                  final rawIdx = _dragStartIdx + (_dragAccumDx / math.max(segW, 1.0));
+                  final rbIdx = rubberbandIdx(rawIdx);
+                  final rounded = rawIdx.round().clamp(0, count - 1);
+                  if (_lastHapticIdx != rounded) {
+                    _lastHapticIdx = rounded;
+                    HapticFeedback.selectionClick();
+                  }
+                  if (reduce) {
+                    _posIdx.snap(rawIdx.clamp(0.0, _maxIdx.toDouble()));
+                    _bus.notify();
+                  } else {
+                    _posIdx.retarget(rbIdx, spring: UiUiGlassSprings.segmentedDragged);
+                    _ensureTicking();
+                  }
+                }
+              },
+              onHorizontalDragUpdate: (details) {
+                if (!_dragging) return;
+                final reduce = MediaQuery.disableAnimationsOf(context);
+                _dragAccumDx += isRtl ? -details.delta.dx : details.delta.dx;
+                final rawIdx = _dragStartIdx + (_dragAccumDx / math.max(segW, 1.0));
+                final rbIdx = rubberbandIdx(rawIdx);
+                final rounded = rawIdx.round().clamp(0, count - 1);
+                if (_lastHapticIdx != rounded) {
+                  _lastHapticIdx = rounded;
+                  HapticFeedback.selectionClick();
+                }
+                if (reduce) {
+                  _posIdx.snap(rawIdx.clamp(0.0, _maxIdx.toDouble()));
+                  _bus.notify();
+                } else {
+                  _posIdx.retarget(rbIdx, spring: UiUiGlassSprings.segmentedDragged);
+                  _ensureTicking();
+                }
+              },
+              onHorizontalDragEnd: (details) {
+                if (!_dragging) return;
+                _dragging = false;
+                _lastHapticIdx = null;
+                final reduce = MediaQuery.disableAnimationsOf(context);
+                final rawVx = details.primaryVelocity ?? 0.0;
+                final vxSeg = segW > 0 ? ((isRtl ? -rawVx : rawVx) / segW) : 0.0;
+                final projected = (_posIdx.target + vxSeg * 0.065).round().clamp(0, count - 1);
+                if (reduce) {
+                  _stopTicker();
+                  _posIdx.snap(projected.toDouble());
+                  _lens.forceUnlift();
+                  _bus.notify();
+                } else {
+                  if (vxSeg.abs() > 0.2) {
+                    _posIdx.velocity = vxSeg.clamp(-8.0, 8.0);
+                  }
+                  _posIdx.retarget(projected.toDouble(), spring: UiUiGlassSprings.segmentedCenter);
+                  _lens.setLifted(false, animated: true, reduceMotion: false);
+                  _ensureTicking();
+                }
+                if (projected != safeIdx) {
+                  widget.onSelected(projected);
+                }
+              },
+              onHorizontalDragCancel: () {
+                if (!_dragging) return;
+                _dragging = false;
+                _lastHapticIdx = null;
+                final reduce = MediaQuery.disableAnimationsOf(context);
+                _animateToIndex(safeIdx, reduceMotion: reduce);
+                _lens.setLifted(false, animated: true, reduceMotion: reduce);
+              },
+              child: DecoratedBox(
+                decoration: ShapeDecoration(
+                  color: widget.bgColor,
+                  shape: const StadiumBorder(),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.all(_pad),
+                  child: ListenableBuilder(
+                    listenable: _merged,
+                    builder: (context, labelsRow) {
+                      final cur = _posIdx.position;
+                      final visualCur = isRtl ? (_maxIdx - cur) : cur;
+                      final lift = _lens.liftProgress;
+                      final exp = _lens.expansionProgress;
+                      final isSolid = widget.tier == GrassBagGlassTier.solid;
+                      final restingAlpha = isSolid ? 1.0 : (1.0 - lift).clamp(0.0, 1.0);
 
-                    return Stack(
-                      clipBehavior: Clip.none,
-                      children: [
-                        // Layer 1: Calm resting pill BEHIND labels (0 GPU shaders at rest!)
-                        if (restingAlpha > 0.01)
-                          Positioned(
-                            left: segW * visualCur,
-                            top: 0,
-                            bottom: 0,
-                            width: segW,
-                            child: Transform(
-                              alignment: Alignment.center,
-                              transform: Matrix4.identity()..scaleByDouble(sx, sy, 1.0, 1.0),
+                      // Exact UiUi SegmentedControl lifted lens outset: expands boldly around
+                      // the segment so the crystal glass lens visibly refracts underlying text!
+                      final outsetX = isSolid ? 0.0 : (10.0 * exp);
+                      final outsetY = isSolid ? 0.0 : (7.0 * exp);
+                      final lensLeft = segW * visualCur - outsetX;
+                      final lensTop = -outsetY;
+                      final lensW = math.max(12.0, segW + outsetX * 2.0);
+                      final lensH = math.max(12.0, pillH + outsetY * 2.0);
+
+                      return Stack(
+                        clipBehavior: Clip.none,
+                        children: [
+                          // Layer 1: Calm resting indicator pill BEHIND labels (0 GPU shaders at rest!)
+                          if (restingAlpha > 0.01)
+                            Positioned(
+                              left: segW * visualCur,
+                              top: 0,
+                              bottom: 0,
+                              width: segW,
                               child: DecoratedBox(
                                 decoration: ShapeDecoration(
                                   color: widget.indicatorColor.withValues(
@@ -3597,84 +4319,106 @@ class _KyantLiquidSegmentedControlState extends State<KyantLiquidSegmentedContro
                                   shadows: [
                                     BoxShadow(
                                       color: Colors.black.withValues(
-                                        alpha: (t.isDark ? 0.24 : 0.10) * restingAlpha,
+                                        alpha: (t.isDark ? 0.24 : 0.11) * restingAlpha,
                                       ),
-                                      blurRadius: 6.0,
+                                      blurRadius: 5.5,
                                       offset: const Offset(0, 1.5),
                                     ),
                                   ],
                                 ),
                               ),
                             ),
-                          ),
-                        // Layer 2: Crisp segment labels
-                        labelsRow!,
-                        // Layer 3: Lifted crystal-clear Kyant0 magnifying droplet ON TOP of labels
-                        // during tap/drag — physically refracting text beneath your finger!
-                        if (press > 0.005)
-                          Positioned(
-                            left: segW * visualCur - 3.0 * press,
-                            top: -2.0 * press,
-                            width: segW + 6.0 * press,
-                            height: pillH + 4.0 * press,
-                            child: IgnorePointer(
-                              child: Transform(
-                                alignment: Alignment.center,
-                                transform: Matrix4.identity()..scaleByDouble(sx, sy, 1.0, 1.0),
-                                child: KyantLiquidGlass(
-                                  style: KyantLiquidGlassStyle.liftedLens(
-                                    t,
-                                    pressProgress: press,
-                                    baseRefractionHeight: 9.5,
-                                    baseRefractionAmount: 16.0,
-                                    opticalStrength: widget.opticalStrength,
-                                    reduceDispersion: widget.reduceDispersion,
-                                    meltWhiteSurface: false,
-                                    highlightKind: KyantHighlightKind.defaultSpecular,
+                          // Layer 2: Crisp segment labels
+                          labelsRow!,
+                          // Layer 3: Lifted crystal-clear UiUi LiquidLens ON TOP of labels
+                          // during press/drag/tap — refracting the text directly beneath your finger!
+                          if (!isSolid && lift > 0.005)
+                            Positioned(
+                              left: lensLeft,
+                              top: lensTop,
+                              width: lensW,
+                              height: lensH,
+                              child: IgnorePointer(
+                                child: widget.tier == GrassBagGlassTier.frosted
+                                    ? DecoratedBox(
+                                        decoration: ShapeDecoration(
+                                          color: Colors.white.withValues(
+                                            alpha: (t.isDark ? 0.16 : 0.34) * lift,
+                                          ),
+                                          shape: StadiumBorder(
+                                            side: BorderSide(
+                                              color: Colors.white.withValues(
+                                                alpha: (t.isDark ? 0.42 : 0.85) * lift,
+                                              ),
+                                              width: 1.0,
+                                            ),
+                                          ),
+                                          shadows: [
+                                            BoxShadow(
+                                              color: Colors.black.withValues(
+                                                alpha: (t.isDark ? 0.24 : 0.10) * lift,
+                                              ),
+                                              blurRadius: 10.0 * lift,
+                                              offset: Offset(0, 2.5 * lift),
+                                            ),
+                                          ],
+                                        ),
+                                      )
+                                    : KyantLiquidGlass(
+                                        style: KyantLiquidGlassStyle.liftedLens(
+                                          t,
+                                          pressProgress: lift,
+                                          baseRefractionHeight: 10.5,
+                                          baseRefractionAmount: 19.0,
+                                          opticalStrength: widget.opticalStrength,
+                                          reduceDispersion: widget.reduceDispersion,
+                                          meltWhiteSurface: false,
+                                          highlightKind: KyantHighlightKind.defaultSpecular,
+                                        ),
+                                        isCapsule: true,
+                                        markAsGlassAncestor: false,
+                                        child: const SizedBox.expand(),
+                                      ),
+                              ),
+                            ),
+                        ],
+                      );
+                    },
+                    child: Row(
+                      children: [
+                        for (var i = 0; i < count; i++)
+                          Expanded(
+                            child: Semantics(
+                              button: true,
+                              selected: i == safeIdx,
+                              label: widget.labels[i],
+                              child: GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                onTap: () {
+                                  if (i == safeIdx) return;
+                                  final reduce = MediaQuery.disableAnimationsOf(context);
+                                  HapticFeedback.selectionClick();
+                                  _animateToIndex(i, reduceMotion: reduce, pulseLens: true);
+                                  widget.onSelected(i);
+                                },
+                                child: Center(
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                                    child: Text(
+                                      widget.labels[i],
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: i == safeIdx
+                                          ? widget.selectedStyle
+                                          : widget.unselectedStyle,
+                                    ),
                                   ),
-                                  isCapsule: true,
-                                  markAsGlassAncestor: false,
-                                  child: const SizedBox.expand(),
                                 ),
                               ),
                             ),
                           ),
                       ],
-                    );
-                  },
-                  child: Row(
-                    children: [
-                      for (var i = 0; i < count; i++)
-                        Expanded(
-                          child: Semantics(
-                            button: true,
-                            selected: i == safeIdx,
-                            label: widget.labels[i],
-                            child: GestureDetector(
-                              behavior: HitTestBehavior.opaque,
-                              onTap: () {
-                                if (i == safeIdx) return;
-                                final reduce = MediaQuery.disableAnimationsOf(context);
-                                _ctrl.animateToValue(i.toDouble(), reduceMotion: reduce);
-                                widget.onSelected(i);
-                              },
-                              child: Center(
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(horizontal: 4),
-                                  child: Text(
-                                    widget.labels[i],
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: i == safeIdx
-                                        ? widget.selectedStyle
-                                        : widget.unselectedStyle,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                    ],
+                    ),
                   ),
                 ),
               ),

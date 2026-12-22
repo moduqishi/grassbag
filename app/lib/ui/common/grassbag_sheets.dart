@@ -1968,15 +1968,23 @@ class _GrassBagSheetRouteTransitionState
   final ValueNotifier<double> _dragDismissProgress = ValueNotifier<double>(0.0);
   final ValueNotifier<bool> _dismissedByDrag = ValueNotifier<bool>(false);
   late CurvedAnimation _curve;
+  late CurvedAnimation _dialogScaleCurve;
   late Animation<Offset> _sheetSlide;
   late Animation<Offset> _dialogSlide;
   late Animation<double> _dialogScale;
 
   void _initAnimations() {
+    // Exact UiUi SheetPresentationController Curve 7 (mass=3, stiffness=1000, duration=0.5s)
+    // for crisp critically damped Apple sheet glide!
     _curve = CurvedAnimation(
       parent: widget.animation,
-      curve: const Cubic(0.22, 1.0, 0.36, 1.0),
+      curve: UiUiGlassSprings.sheetCurve,
       reverseCurve: Curves.easeInCubic,
+    );
+    _dialogScaleCurve = CurvedAnimation(
+      parent: widget.animation,
+      curve: UiUiGlassSprings.morphEjectCurve,
+      reverseCurve: UiUiGlassSprings.morphAbsorbCurve,
     );
     _sheetSlide = Tween<Offset>(
       begin: const Offset(0, 1.0),
@@ -1986,7 +1994,7 @@ class _GrassBagSheetRouteTransitionState
       begin: const Offset(0, 0.03),
       end: Offset.zero,
     ).animate(_curve);
-    _dialogScale = Tween<double>(begin: 0.96, end: 1.0).animate(_curve);
+    _dialogScale = Tween<double>(begin: 0.94, end: 1.0).animate(_dialogScaleCurve);
   }
 
   @override
@@ -2000,6 +2008,7 @@ class _GrassBagSheetRouteTransitionState
     super.didUpdateWidget(oldWidget);
     if (oldWidget.animation != widget.animation) {
       _curve.dispose();
+      _dialogScaleCurve.dispose();
       _initAnimations();
     }
   }
@@ -2009,6 +2018,7 @@ class _GrassBagSheetRouteTransitionState
     _dragDismissProgress.dispose();
     _dismissedByDrag.dispose();
     _curve.dispose();
+    _dialogScaleCurve.dispose();
     super.dispose();
   }
 

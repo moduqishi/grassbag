@@ -884,11 +884,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       _drawerCtrl.value = clamped;
       return;
     }
-    // Critically damped (`bounce: 0.0`) so fast swipe-close NEVER rebounds past 0.0 and
-    // flashes the drawer + backdrop scrim back on screen!
-    final spring = GrassBagMotion.smooth(
-      duration: const Duration(milliseconds: 260),
-    );
+    // Exact UiUi SheetPresentationController critically damped spring (`dampingRatio = 1.0`,
+    // response `~0.34s`) so opening glides smoothly and fast swipe-close NEVER rebounds past 0.0!
+    final spring = UiUiSpring.fromResponse(0.34, 1.0).toSpringDescription();
     final sim = SpringSimulation(
       spring,
       _drawerCtrl.value,

@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/physics.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 
 /// Analytical physical spring and Flex elastic interaction engine for GrassBag's
@@ -389,9 +390,24 @@ abstract final class UiUiGlassSprings {
   /// Touch spotlight center tracking (`Spring::fromResponse(0.15, 1.0)`).
   static final UiUiSpring glowTrack = UiUiSpring.fromResponse(0.15, 1.0);
 
+  /// Switch knob horizontal follow (`SwitchModernVisualElement.cpp:503`).
+  static final UiUiSpring switchKnob = UiUiSpring.fromResponse(0.30, 1.0);
+
   /// Switch well color/position transition (`SwitchModernVisualElement.cpp`).
   static UiUiSpring switchWell(bool towardOn) =>
       UiUiSpring.fromResponse(towardOn ? 0.68 : 0.40, 1.0);
+
+  /// LiquidLensView Small (Switch / Slider) geometry lift & lower (`LiquidLensView.cpp:176`).
+  static final UiUiSpring lensSmallLift = UiUiSpring.fromResponse(0.27, 0.625);
+  static final UiUiSpring lensSmallLower = UiUiSpring.fromResponse(0.50, 0.70);
+
+  /// LiquidLensView Large (SegmentedControl) geometry & material lower (`LiquidLensView.cpp:178,189`).
+  static final UiUiSpring lensLargeGeometry = UiUiSpring.fromResponse(0.25, 1.0);
+  static final UiUiSpring lensLowerMaterial = UiUiSpring.fromResponse(0.40, 1.0);
+
+  /// ContextMenu sliding highlight pill (`ListView.cpp:272-280`).
+  static final UiUiSpring menuHighlightMove = UiUiSpring.fromResponse(0.12, 1.0);
+  static final UiUiSpring menuHighlightFade = UiUiSpring.fromResponse(0.30, 1.0);
 
   /// Slider programmatic value settle (`SliderGlassVisualElement.cpp`).
   static final UiUiSpring sliderProgrammatic = UiUiSpring.fromResponse(0.40, 0.80);
@@ -412,6 +428,17 @@ abstract final class UiUiGlassSprings {
   static final UiUiSpring morphEject = UiUiSpring.fromResponse(0.50 * 0.7, 0.75);
   static final UiUiSpring morphAbsorb = UiUiSpring.fromResponse(0.70 * 0.7, 0.80);
 
+  /// Analytical [Curve] adapters for Flutter transitions (zero per-frame allocation).
+  static final Curve morphEjectCurve = UiUiSpringCurve(
+    spring: morphEject,
+    durationSeconds: 0.42,
+  );
+  static final Curve morphAbsorbCurve = UiUiSpringCurve(
+    spring: morphAbsorb,
+    durationSeconds: 0.34,
+  );
+  static const Curve sheetCurve = UiUiSheetCurveSeven();
+
   /// UiUi `SliderGlassVisualElement.cpp` over-drag rubberband curve (`stretchLimit=12pt, coeff=0.55`).
   static double rubberband(
     double rawU,
@@ -430,6 +457,252 @@ abstract final class UiUiGlassSprings {
       return -s * (1.0 - 1.0 / (coefficient * (excess / s) + 1.0));
     }
     return rawU;
+  }
+
+  /// UiUi `SwitchModernVisualElement.cpp:433` & `SegmentedControl.cpp:872` point-space rubberband.
+  static double rubberbandPoints(
+    double raw,
+    double minVal,
+    double maxVal, {
+    double limit = 12.0,
+    double coefficient = 0.55,
+  }) {
+    if (maxVal <= minVal) return minVal;
+    final clamped = raw.clamp(minVal, maxVal);
+    if (raw == clamped || limit <= 0.0) return clamped;
+    final signedLimit = raw < minVal ? -limit : limit;
+    return clamped + signedLimit * (1.0 - 1.0 / ((raw - clamped) / signedLimit * coefficient + 1.0));
+  }
+}
+
+/// Exact analytical [Curve] wrapping any [UiUiSpring] for Flutter's [AnimationController] /
+/// [CurvedAnimation] (supports smooth natural spring overshoot on menu & popover entrances).
+class UiUiSpringCurve extends Curve {
+  UiUiSpringCurve({
+    required this.spring,
+    double? durationSeconds,
+  })  : _duration = durationSeconds ??
+            spring.settlingDuration(target: 1.0, epsilon: 0.004).clamp(0.15, 1.5),
+        _endVal = spring.value(
+          1.0,
+          durationSeconds ??
+              spring.settlingDuration(target: 1.0, epsilon: 0.004).clamp(0.15, 1.5),
+        );
+
+  final UiUiSpring spring;
+  final double _duration;
+  final double _endVal;
+
+  @override
+  double transformInternal(double t) {
+    if (t <= 0.0) return 0.0;
+    if (t >= 1.0) return 1.0;
+    final raw = spring.value(1.0, t * _duration);
+    if (_endVal.abs() < 1e-6) return raw;
+    // Blend endpoint smoothly over the final 10% so t=1.0 lands on exact 1.0 with zero snap.
+    final tail = ((t - 0.90) / 0.10).clamp(0.0, 1.0);
+    return raw + (1.0 - _endVal) * tail * tail;
+  }
+}
+
+/// Exact Apple UIKit Curve 7 from `UiUi/SheetPresentationController.cpp:30-47`
+/// (`mass = 3.0`, `stiffness = 1000.0`, `duration = 0.5s`, critically damped).
+class UiUiSheetCurveSeven extends Curve {
+  const UiUiSheetCurveSeven();
+
+  static const double _omega = 18.257418583505537; // sqrt(1000.0 / 3.0)
+  static const double _duration = 0.5;
+
+  @override
+  double transformInternal(double t) {
+    if (t <= 0.0) return 0.0;
+    if (t >= 1.0) return 1.0;
+    final arg = _omega * (_duration * t);
+    return 1.0 - math.exp(-arg) * (1.0 + arg);
+  }
+}
+
+/// Lens style matching `UiUi/Include/UiUi/Views/LiquidLens/LiquidLensView.h`.
+enum UiUiLiquidLensStyle {
+  /// Switch & Slider droplet (`0.27/0.625` lift with `0.032` impulse, `0.50/0.70` lower with `0.016`).
+  small,
+
+  /// SegmentedControl & TabBar lens (`0.25/1.0` geometry, `0.40/1.0` material lower).
+  large,
+}
+
+/// Zero-allocation exact port of `UiUi/Source/Views/LiquidLens/LiquidLensView.cpp`:
+/// - Independent [expansionProgress] (geometry swell) and [liftProgress] (crystal lens material blend)
+/// - Enforces UiUi's exact `220ms` (`lensHangTime = 0.22`) minimum hang time on quick taps
+///   so even a fast tap visibly blooms into the refracting liquid glass lens before lowering!
+/// - Drives one single [Ticker] that stops automatically when settled (zero idle CPU/battery).
+class UiUiLiquidLensController extends ChangeNotifier {
+  UiUiLiquidLensController({
+    required TickerProvider vsync,
+    this.style = UiUiLiquidLensStyle.small,
+    this.hangTimeSeconds = 0.22,
+  })  : _expansion = UiUiSpringChannel(
+          initialValue: 0.0,
+          spring: style == UiUiLiquidLensStyle.small
+              ? UiUiGlassSprings.lensSmallLift
+              : UiUiGlassSprings.lensLargeGeometry,
+        ),
+        _lift = UiUiSpringChannel(
+          initialValue: 0.0,
+          spring: style == UiUiLiquidLensStyle.small
+              ? UiUiGlassSprings.lensSmallLift
+              : UiUiGlassSprings.lensLargeGeometry,
+        ) {
+    _ticker = vsync.createTicker(_onTick);
+  }
+
+  final UiUiLiquidLensStyle style;
+  final double hangTimeSeconds;
+
+  final UiUiSpringChannel _expansion;
+  final UiUiSpringChannel _lift;
+  late final Ticker _ticker;
+
+  Duration? _lastElapsed;
+  double _clockSec = 0.0;
+  double? _liftStartSec;
+  double? _pendingLowerAtSec;
+  bool _lifted = false;
+  bool _disposed = false;
+
+  bool get isLifted => _lifted;
+  double get expansionProgress => _expansion.position.clamp(0.0, 1.35);
+  double get liftProgress => _lift.position.clamp(0.0, 1.0);
+  bool get isActive =>
+      _lifted ||
+      _pendingLowerAtSec != null ||
+      _expansion.position > 0.002 ||
+      _lift.position > 0.002;
+
+  void _ensureTicking() {
+    if (_disposed || _ticker.isActive) return;
+    _lastElapsed = null;
+    _ticker.start();
+  }
+
+  void _retarget(bool lifted) {
+    _lifted = lifted;
+    final UiUiSpring geomSpring;
+    final double impulse;
+    if (style == UiUiLiquidLensStyle.small) {
+      geomSpring = lifted ? UiUiGlassSprings.lensSmallLift : UiUiGlassSprings.lensSmallLower;
+      impulse = lifted ? 0.032 : 0.016;
+    } else {
+      geomSpring = UiUiGlassSprings.lensLargeGeometry;
+      impulse = 0.0;
+    }
+    _expansion.retarget(lifted ? 1.0 : 0.0, spring: geomSpring, retargetImpulse: impulse);
+    _lift.retarget(
+      lifted ? 1.0 : 0.0,
+      spring: lifted ? geomSpring : UiUiGlassSprings.lensLowerMaterial,
+      retargetImpulse: lifted ? impulse : 0.0,
+    );
+  }
+
+  /// Requests animated (or immediate when `animated == false` / `reduceMotion == true`)
+  /// lens lift or lower, enforcing UiUi's `lensHangTime = 0.22s` when lowered early.
+  void setLifted(
+    bool lifted, {
+    bool animated = true,
+    bool reduceMotion = false,
+  }) {
+    if (_disposed) return;
+    if (reduceMotion || !animated) {
+      _pendingLowerAtSec = null;
+      _liftStartSec = null;
+      _lifted = lifted;
+      _expansion.snap(lifted ? 1.0 : 0.0);
+      _lift.snap(lifted ? 1.0 : 0.0);
+      if (_ticker.isActive) {
+        _ticker.stop();
+        _lastElapsed = null;
+      }
+      notifyListeners();
+      return;
+    }
+    if (lifted == _lifted && _pendingLowerAtSec == null) {
+      return;
+    }
+    _pendingLowerAtSec = null;
+    if (lifted) {
+      _liftStartSec = _clockSec;
+      _retarget(true);
+      _ensureTicking();
+      notifyListeners();
+      return;
+    }
+    // Lowering: if lifted recently, defer lowering until `hangTimeSeconds` (220ms) has elapsed!
+    final started = _liftStartSec;
+    if (started != null && hangTimeSeconds > 0.0) {
+      final elapsedSinceLift = _clockSec - started;
+      if (elapsedSinceLift < hangTimeSeconds) {
+        _pendingLowerAtSec = started + hangTimeSeconds;
+        _ensureTicking();
+        return;
+      }
+    }
+    _retarget(false);
+    _ensureTicking();
+    notifyListeners();
+  }
+
+  /// Triggers a complete tap bloom (`setLifted(true)` immediately followed by deferred
+  /// `setLifted(false)` after `hangTimeSeconds`), matching UiUi's tap-to-switch lens flash.
+  void pulseTap({bool reduceMotion = false}) {
+    if (reduceMotion) return;
+    setLifted(true, animated: true, reduceMotion: false);
+    setLifted(false, animated: true, reduceMotion: false);
+  }
+
+  void forceUnlift() => setLifted(false, animated: false);
+
+  void _onTick(Duration elapsed) {
+    if (_disposed) {
+      _ticker.stop();
+      return;
+    }
+    final double dt;
+    if (_lastElapsed == null) {
+      dt = 1.0 / 60.0;
+    } else {
+      dt = ((elapsed - _lastElapsed!).inMicroseconds / 1000000.0).clamp(0.001, 0.033);
+    }
+    _lastElapsed = elapsed;
+    _clockSec += dt;
+
+    var stepDt = dt;
+    final deadline = _pendingLowerAtSec;
+    if (deadline != null && _clockSec >= deadline) {
+      final before = (deadline - (_clockSec - dt)).clamp(0.0, dt);
+      if (before > 0.0) {
+        _expansion.advance(before, posEps: 1e-4, velEps: 1e-3);
+        _lift.advance(before, posEps: 1e-4, velEps: 1e-3);
+      }
+      _pendingLowerAtSec = null;
+      _retarget(false);
+      stepDt = (dt - before).clamp(0.0, dt);
+    }
+
+    final expSettled = _expansion.advance(stepDt, posEps: 1e-4, velEps: 1e-3);
+    final liftSettled = _lift.advance(stepDt, posEps: 1e-4, velEps: 1e-3);
+
+    if (!_lifted && _pendingLowerAtSec == null && expSettled && liftSettled) {
+      _ticker.stop();
+      _lastElapsed = null;
+    }
+    notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _ticker.dispose();
+    super.dispose();
   }
 }
 
@@ -529,21 +802,21 @@ class UiUiFlexSpec {
 
     if (variant == UiUiFlexVariant.ultraSmall ||
         (variant == UiUiFlexVariant.automatic && maxDim < 120.0)) {
-      // Refined Apple-calibrated lift & crisp controlled damping so compact circular
-      // toolbar buttons feel buoyant and responsive without rubbery over-oscillation.
+      // Exact UiUi FlexInteraction.cpp UltraSmall calibration (`threshold=2000`, `littleGlow=1.0`,
+      // `bigGlow=1.0`, crisp buoyant lift & controlled Apple spring rebound).
       return const UiUiFlexSpec(
-        lift: 5.5,
-        threshold: 2200.0,
+        lift: 7.2,
+        threshold: 2000.0,
         movement: 10.0,
-        minimum: 0.92,
+        minimum: 0.90,
         maximum: 1.10,
-        response: 0.34,
-        damping: 0.62,
-        trackingResponse: 0.22,
-        trackingDamping: 0.72,
-        bigGlow: 0.85,
+        response: 0.36,
+        damping: 0.52,
+        trackingResponse: 0.24,
+        trackingDamping: 0.64,
+        bigGlow: 1.0,
         littleGlow: 1.0,
-        retargetImpulse: 0.012,
+        retargetImpulse: 0.016,
       );
     }
 
@@ -559,18 +832,18 @@ class UiUiFlexSpec {
             : ((maxDim - 44.0) / 116.0).clamp(0.0, 1.0));
 
     return UiUiFlexSpec(
-      lift: _lerp(7.5, 3.2, t),
-      threshold: _lerp(5600.0, 22000.0, t),
+      lift: _lerp(12.0, 4.0, t),
+      threshold: _lerp(6000.0, 24000.0, t),
       movement: _lerp(10.0, 5.0, t),
-      minimum: 0.92,
+      minimum: 0.90,
       maximum: 1.10,
-      response: _lerp(0.36, 0.34, springT),
-      damping: _lerp(0.64, 0.76, springT),
-      trackingResponse: _lerp(0.24, 0.29, springT),
-      trackingDamping: 0.72,
-      bigGlow: _lerp(0.85, 0.15, t),
-      littleGlow: _lerp(0.45, 0.28, t),
-      retargetImpulse: 0.010,
+      response: _lerp(0.38, 0.35, springT),
+      damping: _lerp(0.55, 0.68, springT),
+      trackingResponse: _lerp(0.25, 0.30, springT),
+      trackingDamping: 0.66,
+      bigGlow: _lerp(0.95, 0.12, t),
+      littleGlow: _lerp(0.45, 0.25, t),
+      retargetImpulse: 0.012,
     );
   }
 

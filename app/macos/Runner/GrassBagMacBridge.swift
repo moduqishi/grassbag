@@ -75,7 +75,8 @@ internal func gbMakeDirectNoRedirectURLSession(
   timeoutIntervalForRequest: TimeInterval,
   timeoutIntervalForResource: TimeInterval? = nil,
   httpMaximumConnectionsPerHost: Int? = nil,
-  protocolClasses: [AnyClass]? = nil
+  protocolClasses: [AnyClass]? = nil,
+  delegate: URLSessionDelegate? = nil
 ) -> URLSession {
   let cfg = URLSessionConfiguration.ephemeral
   cfg.connectionProxyDictionary = [:]
@@ -93,7 +94,7 @@ internal func gbMakeDirectNoRedirectURLSession(
   if let protocolClasses = protocolClasses {
     cfg.protocolClasses = protocolClasses
   }
-  return URLSession(configuration: cfg, delegate: GbNoRedirectSessionDelegate(), delegateQueue: nil)
+  return URLSession(configuration: cfg, delegate: delegate ?? GbNoRedirectSessionDelegate(), delegateQueue: nil)
 }
 
 internal struct GbSyncHttpProbeResponse {
@@ -586,6 +587,1027 @@ internal func gbValidateMacAudioSource(
     return .rejected(reason: "本地音频路径必须为受控目录内的绝对路径")
   }
   return validateLocalFile(URL(fileURLWithPath: trimmed))
+}
+
+// MARK: - Protected Atomic File I/O & Locked Fallback Vault (R50-A5)
+
+internal enum GbProtectedFileError: Error, Equatable {
+  case invalidPath
+  case parentDirectoryInvalid
+  case symlinkNotAllowed
+  case notRegularFile
+  case ioFailed(Int32)
+}
+
+private func gbStripTrailingSlashes(_ path: String) -> String {
+  var p = path
+  while p.count > 1 && p.hasSuffix("/") {
+    p.removeLast()
+  }
+  return p
+}
+
+internal func gbEnsureProtectedDirectory(_ directoryURL: URL) throws {
+  guard directoryURL.isFileURL else {
+    throw GbProtectedFileError.invalidPath
+  }
+  let dirPath = gbStripTrailingSlashes(directoryURL.path)
+  guard !dirPath.isEmpty else {
+    throw GbProtectedFileError.invalidPath
+  }
+
+  var st = stat()
+  if Darwin.lstat(dirPath, &st) == 0 {
+    let modeType = st.st_mode & S_IFMT
+    if modeType == S_IFLNK {
+      throw GbProtectedFileError.symlinkNotAllowed
+    }
+    guard modeType == S_IFDIR else {
+      throw GbProtectedFileError.parentDirectoryInvalid
+    }
+    if (st.st_mode & 0o777) != 0o700 {
+      guard Darwin.chmod(dirPath, mode_t(0o700)) == 0 else {
+        throw GbProtectedFileError.ioFailed(errno)
+      }
+    }
+    return
+  }
+
+  let initialErr = errno
+  guard initialErr == ENOENT else {
+    throw GbProtectedFileError.ioFailed(initialErr)
+  }
+
+  let parentURL = directoryURL.deletingLastPathComponent()
+  let parentPath = gbStripTrailingSlashes(parentURL.path)
+  if !parentPath.isEmpty && parentPath != dirPath {
+    do {
+      try FileManager.default.createDirectory(at: parentURL, withIntermediateDirectories: true)
+    } catch {
+      throw GbProtectedFileError.parentDirectoryInvalid
+    }
+  }
+
+  if Darwin.mkdir(dirPath, mode_t(0o700)) != 0 {
+    let mkdirErr = errno
+    if mkdirErr != EEXIST {
+      throw GbProtectedFileError.ioFailed(mkdirErr)
+    }
+  }
+
+  var postSt = stat()
+  guard Darwin.lstat(dirPath, &postSt) == 0 else {
+    throw GbProtectedFileError.ioFailed(errno)
+  }
+  let postType = postSt.st_mode & S_IFMT
+  if postType == S_IFLNK {
+    throw GbProtectedFileError.symlinkNotAllowed
+  }
+  guard postType == S_IFDIR else {
+    throw GbProtectedFileError.parentDirectoryInvalid
+  }
+  if (postSt.st_mode & 0o777) != 0o700 {
+    guard Darwin.chmod(dirPath, mode_t(0o700)) == 0 else {
+      throw GbProtectedFileError.ioFailed(errno)
+    }
+  }
+}
+
+internal func gbWriteProtectedFileAtomic(data: Data, to destinationURL: URL) throws {
+  guard destinationURL.isFileURL else {
+    throw GbProtectedFileError.invalidPath
+  }
+  let destPath = gbStripTrailingSlashes(destinationURL.path)
+  guard !destPath.isEmpty, destPath != "/" else {
+    throw GbProtectedFileError.invalidPath
+  }
+
+  let parentURL = destinationURL.deletingLastPathComponent()
+  let parentPath = gbStripTrailingSlashes(parentURL.path)
+  var parentSt = stat()
+  guard Darwin.lstat(parentPath, &parentSt) == 0 else {
+    throw GbProtectedFileError.parentDirectoryInvalid
+  }
+  let parentType = parentSt.st_mode & S_IFMT
+  if parentType == S_IFLNK {
+    throw GbProtectedFileError.symlinkNotAllowed
+  }
+  guard parentType == S_IFDIR else {
+    throw GbProtectedFileError.parentDirectoryInvalid
+  }
+
+  var destSt = stat()
+  if Darwin.lstat(destPath, &destSt) == 0 {
+    let destType = destSt.st_mode & S_IFMT
+    if destType == S_IFLNK {
+      throw GbProtectedFileError.symlinkNotAllowed
+    }
+    guard destType == S_IFREG else {
+      throw GbProtectedFileError.notRegularFile
+    }
+  } else {
+    let err = errno
+    if err != ENOENT {
+      throw GbProtectedFileError.ioFailed(err)
+    }
+  }
+
+  let tmpName = ".\(destinationURL.lastPathComponent).tmp.\(UUID().uuidString)"
+  let tmpPath = parentURL.appendingPathComponent(tmpName).path
+  let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
+  guard fd >= 0 else {
+    throw GbProtectedFileError.ioFailed(errno)
+  }
+
+  var shouldUnlinkTmp = true
+  defer {
+    if shouldUnlinkTmp {
+      _ = Darwin.unlink(tmpPath)
+    }
+  }
+
+  do {
+    try data.withUnsafeBytes { rawBuf in
+      guard let base = rawBuf.baseAddress, rawBuf.count > 0 else { return }
+      var offset = 0
+      while offset < rawBuf.count {
+        let written = Darwin.write(fd, base.advanced(by: offset), rawBuf.count - offset)
+        if written < 0 {
+          let err = errno
+          if err == EINTR { continue }
+          throw GbProtectedFileError.ioFailed(err)
+        }
+        if written == 0 {
+          throw GbProtectedFileError.ioFailed(EIO)
+        }
+        offset += written
+      }
+    }
+    if Darwin.fchmod(fd, mode_t(0o600)) != 0 {
+      throw GbProtectedFileError.ioFailed(errno)
+    }
+    if Darwin.fsync(fd) != 0 {
+      throw GbProtectedFileError.ioFailed(errno)
+    }
+  } catch {
+    _ = Darwin.close(fd)
+    throw error
+  }
+
+  if Darwin.close(fd) != 0 {
+    throw GbProtectedFileError.ioFailed(errno)
+  }
+
+  var postDestSt = stat()
+  if Darwin.lstat(destPath, &postDestSt) == 0 {
+    let destType = postDestSt.st_mode & S_IFMT
+    if destType == S_IFLNK {
+      throw GbProtectedFileError.symlinkNotAllowed
+    }
+    guard destType == S_IFREG else {
+      throw GbProtectedFileError.notRegularFile
+    }
+  } else {
+    let err = errno
+    if err != ENOENT {
+      throw GbProtectedFileError.ioFailed(err)
+    }
+  }
+
+  guard Darwin.rename(tmpPath, destPath) == 0 else {
+    throw GbProtectedFileError.ioFailed(errno)
+  }
+  shouldUnlinkTmp = false
+}
+
+internal func gbReadProtectedFile(at fileURL: URL, maxBytes: Int = 16 * 1024 * 1024) throws -> Data {
+  guard fileURL.isFileURL else {
+    throw GbProtectedFileError.invalidPath
+  }
+  let filePath = gbStripTrailingSlashes(fileURL.path)
+  guard !filePath.isEmpty else {
+    throw GbProtectedFileError.invalidPath
+  }
+
+  var st = stat()
+  guard Darwin.lstat(filePath, &st) == 0 else {
+    throw GbProtectedFileError.ioFailed(errno)
+  }
+  let modeType = st.st_mode & S_IFMT
+  if modeType == S_IFLNK {
+    throw GbProtectedFileError.symlinkNotAllowed
+  }
+  guard modeType == S_IFREG else {
+    throw GbProtectedFileError.notRegularFile
+  }
+
+  let fd = Darwin.open(filePath, O_RDONLY | O_NOFOLLOW)
+  guard fd >= 0 else {
+    let err = errno
+    if err == ELOOP {
+      throw GbProtectedFileError.symlinkNotAllowed
+    }
+    throw GbProtectedFileError.ioFailed(err)
+  }
+  defer { _ = Darwin.close(fd) }
+
+  var fst = stat()
+  guard Darwin.fstat(fd, &fst) == 0 else {
+    throw GbProtectedFileError.ioFailed(errno)
+  }
+  guard (fst.st_mode & S_IFMT) == S_IFREG else {
+    throw GbProtectedFileError.notRegularFile
+  }
+  if (fst.st_mode & 0o777) != 0o600 {
+    _ = Darwin.fchmod(fd, mode_t(0o600))
+  }
+  if maxBytes > 0 && Int64(fst.st_size) > Int64(maxBytes) {
+    throw GbProtectedFileError.ioFailed(EFBIG)
+  }
+
+  var result = Data()
+  let chunkSize = 64 * 1024
+  var buf = [UInt8](repeating: 0, count: chunkSize)
+  while true {
+    let n = Darwin.read(fd, &buf, chunkSize)
+    if n < 0 {
+      let err = errno
+      if err == EINTR { continue }
+      throw GbProtectedFileError.ioFailed(err)
+    }
+    if n == 0 {
+      break
+    }
+    if maxBytes > 0 && result.count + n > maxBytes {
+      throw GbProtectedFileError.ioFailed(EFBIG)
+    }
+    result.append(buf, count: n)
+  }
+  return result
+}
+
+internal final class GbFallbackVaultStore {
+  private enum MapReadResult {
+    case map([String: String])
+    case missing
+    case invalidCiphertext
+    case securityRejected
+  }
+
+  private let lock = NSLock()
+  private let directoryProvider: () -> URL
+
+  internal init(directoryProvider: @escaping () -> URL) {
+    self.directoryProvider = directoryProvider
+  }
+
+  internal func put(key: String, value: String) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    guard let dir = ensureDirectoryLocked() else { return false }
+    guard let symKey = loadOrCreateKeyLocked(in: dir) else { return false }
+    let existing = readMapLocked(in: dir, using: symKey)
+    var map: [String: String]
+    switch existing {
+    case .map(let loaded):
+      map = loaded
+    case .missing, .invalidCiphertext:
+      map = [:]
+    case .securityRejected:
+      return false
+    }
+    map[key] = value
+    return writeMapLocked(map, in: dir, using: symKey)
+  }
+
+  internal func get(key: String) -> String? {
+    lock.lock()
+    defer { lock.unlock() }
+    guard let dir = ensureDirectoryLocked() else { return nil }
+    guard let symKey = loadExistingKeyLocked(in: dir) else { return nil }
+    guard case .map(let map) = readMapLocked(in: dir, using: symKey) else {
+      return nil
+    }
+    return map[key]
+  }
+
+  internal func delete(key: String) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    guard let dir = ensureDirectoryLocked() else { return false }
+    guard let symKey = loadExistingKeyLocked(in: dir) else { return true }
+    switch readMapLocked(in: dir, using: symKey) {
+    case .map(var map):
+      if map.removeValue(forKey: key) != nil {
+        return writeMapLocked(map, in: dir, using: symKey)
+      }
+      return true
+    case .missing:
+      return true
+    case .invalidCiphertext, .securityRejected:
+      return false
+    }
+  }
+
+  private func ensureDirectoryLocked() -> URL? {
+    let dir = directoryProvider()
+    do {
+      try gbEnsureProtectedDirectory(dir)
+      return dir
+    } catch {
+      return nil
+    }
+  }
+
+  private func keyFileURL(in dir: URL) -> URL {
+    return dir.appendingPathComponent(".vault_key.bin")
+  }
+
+  private func storeFileURL(in dir: URL) -> URL {
+    return dir.appendingPathComponent(".vault_store.enc")
+  }
+
+  private func loadExistingKeyLocked(in dir: URL) -> SymmetricKey? {
+    let keyURL = keyFileURL(in: dir)
+    guard let data = try? gbReadProtectedFile(at: keyURL, maxBytes: 1024),
+          data.count == 32 else {
+      return nil
+    }
+    return SymmetricKey(data: data)
+  }
+
+  private func loadOrCreateKeyLocked(in dir: URL) -> SymmetricKey? {
+    let keyURL = keyFileURL(in: dir)
+    do {
+      let data = try gbReadProtectedFile(at: keyURL, maxBytes: 1024)
+      if data.count == 32 {
+        return SymmetricKey(data: data)
+      }
+      // Corrupted key file length on a verified regular file: regenerate atomically
+    } catch GbProtectedFileError.ioFailed(let err) where err == ENOENT {
+      // First-time initialization
+    } catch {
+      // Fail closed on symlink, non-regular file, or I/O error
+      return nil
+    }
+
+    let key = SymmetricKey(size: .bits256)
+    let raw = key.withUnsafeBytes { Data($0) }
+    do {
+      try gbWriteProtectedFileAtomic(data: raw, to: keyURL)
+      return key
+    } catch {
+      return nil
+    }
+  }
+
+  private func readMapLocked(in dir: URL, using key: SymmetricKey) -> MapReadResult {
+    let storeURL = storeFileURL(in: dir)
+    let sealedData: Data
+    do {
+      sealedData = try gbReadProtectedFile(at: storeURL)
+    } catch GbProtectedFileError.ioFailed(let err) where err == ENOENT {
+      return .missing
+    } catch {
+      return .securityRejected
+    }
+
+    guard let box = try? AES.GCM.SealedBox(combined: sealedData),
+          let clear = try? AES.GCM.open(box, using: key),
+          let dict = try? JSONSerialization.jsonObject(with: clear) as? [String: String] else {
+      return .invalidCiphertext
+    }
+    return .map(dict)
+  }
+
+  private func writeMapLocked(_ map: [String: String], in dir: URL, using key: SymmetricKey) -> Bool {
+    guard let clear = try? JSONSerialization.data(withJSONObject: map),
+          let box = try? AES.GCM.seal(clear, using: key),
+          let combined = box.combined else {
+      return false
+    }
+    do {
+      try gbWriteProtectedFileAtomic(data: combined, to: storeFileURL(in: dir))
+      return true
+    } catch {
+      return false
+    }
+  }
+}
+
+// MARK: - Remote Audio DNS Validation & Anti-Redirect SSRF Prefetch (R50-A5)
+
+internal let gbMacAudioMaxRedirects = 3
+internal let gbMacAudioMaxDownloadBytes = 32 * 1024 * 1024
+internal let gbMacAudioRequestTimeoutSeconds: TimeInterval = 15.0
+internal let gbMacAudioResourceTimeoutSeconds: TimeInterval = 30.0
+
+internal enum GbMacAudioDnsValidationResult: Equatable {
+  case allowed(resolvedAddresses: [String])
+  case rejected(reason: String)
+}
+
+internal enum GbMacAudioDownloadResult: Equatable {
+  case downloaded(fileURL: URL, finalURL: URL, bytes: Int)
+  case rejected(reason: String)
+  case cancelled
+}
+
+internal typealias GbMacAudioDnsResolver = (_ host: String) -> Result<[String], Error>
+
+internal func gbDefaultMacAudioTempDirectory() -> URL {
+  return FileManager.default.temporaryDirectory.appendingPathComponent("grassbag_audio_cache", isDirectory: true)
+}
+
+internal func gbIsAllowedPublicIpLiteral(_ rawIp: String) -> Bool {
+  var ip = rawIp.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !ip.isEmpty else { return false }
+  if ip.hasPrefix("[") && ip.hasSuffix("]") && ip.count >= 2 {
+    ip = String(ip.dropFirst().dropLast())
+  }
+  if let pctIdx = ip.firstIndex(of: "%") {
+    ip = String(ip[..<pctIdx])
+  }
+  guard !ip.isEmpty else { return false }
+
+  var addr4 = in_addr()
+  if ip.withCString({ inet_pton(AF_INET, $0, &addr4) }) == 1 {
+    let bytes = withUnsafeBytes(of: &addr4) { Array($0) }
+    return !gbIsRestrictedIpv4Bytes(bytes)
+  }
+
+  var addr6 = in6_addr()
+  if ip.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1 {
+    let bytes = withUnsafeBytes(of: &addr6) { Array($0) }
+    return !gbIsRestrictedIpv6Bytes(bytes)
+  }
+
+  return false
+}
+
+internal func gbResolveHostAddressesWithGetaddrinfo(_ rawHost: String) -> Result<[String], Error> {
+  var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+  if host.hasPrefix("[") && host.hasSuffix("]") && host.count >= 2 {
+    host = String(host.dropFirst().dropLast())
+  }
+  guard !host.isEmpty else {
+    return .failure(NSError(domain: "GbMacAudioDns", code: Int(EAI_NONAME), userInfo: [NSLocalizedDescriptionKey: "Empty host"]))
+  }
+
+  var hints = addrinfo()
+  hints.ai_family = AF_UNSPEC
+  hints.ai_socktype = SOCK_STREAM
+  var resultPtr: UnsafeMutablePointer<addrinfo>?
+  let rc = host.withCString { cHost in
+    getaddrinfo(cHost, nil, &hints, &resultPtr)
+  }
+  guard rc == 0, let first = resultPtr else {
+    let msg = String(cString: gai_strerror(rc))
+    return .failure(NSError(domain: "GbMacAudioDns", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: msg]))
+  }
+  defer { freeaddrinfo(first) }
+
+  var addresses: [String] = []
+  var seen = Set<String>()
+  var cursor: UnsafeMutablePointer<addrinfo>? = first
+  while let current = cursor {
+    let ai = current.pointee
+    if let sa = ai.ai_addr {
+      if ai.ai_family == AF_INET {
+        var sin = sockaddr_in()
+        memcpy(&sin, sa, min(Int(ai.ai_addrlen), MemoryLayout<sockaddr_in>.size))
+        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        if inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+          let ip = String(cString: buf)
+          if seen.insert(ip).inserted {
+            addresses.append(ip)
+          }
+        }
+      } else if ai.ai_family == AF_INET6 {
+        var sin6 = sockaddr_in6()
+        memcpy(&sin6, sa, min(Int(ai.ai_addrlen), MemoryLayout<sockaddr_in6>.size))
+        var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        if inet_ntop(AF_INET6, &sin6.sin6_addr, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil {
+          let ip = String(cString: buf)
+          if seen.insert(ip).inserted {
+            addresses.append(ip)
+          }
+        }
+      }
+    }
+    cursor = ai.ai_next
+  }
+  return .success(addresses)
+}
+
+internal func gbValidateMacAudioResolvedHost(
+  _ rawHost: String,
+  dnsResolver: GbMacAudioDnsResolver = gbResolveHostAddressesWithGetaddrinfo
+) -> GbMacAudioDnsValidationResult {
+  if gbIsRestrictedMacAudioHost(rawHost) {
+    return .rejected(reason: "远程音频 URL 目标主机受限，禁止访问回环、内网或元数据地址")
+  }
+  let normalized = gbNormalizeMacAudioHostLiteral(rawHost)
+  guard !normalized.isEmpty else {
+    return .rejected(reason: "远程音频 URL 缺少有效主机名")
+  }
+
+  switch dnsResolver(normalized) {
+  case .failure:
+    return .rejected(reason: "远程音频 URL 主机 DNS 解析失败")
+  case .success(let addresses):
+    guard !addresses.isEmpty else {
+      return .rejected(reason: "远程音频 URL 主机未解析到有效公网 IP 地址")
+    }
+    for ip in addresses {
+      if !gbIsAllowedPublicIpLiteral(ip) {
+        return .rejected(reason: "远程音频 URL 主机解析到受限回环、内网或元数据 IP 地址")
+      }
+    }
+    return .allowed(resolvedAddresses: addresses)
+  }
+}
+
+internal func gbSanitizeMacAudioTempExtension(url: URL, mimeType: String?) -> String {
+  let allowedExtensions: Set<String> = [
+    "mp3", "m4a", "aac", "wav", "caf", "aif", "aiff", "flac",
+    "ogg", "opus", "mp4", "m4r", "3gp", "amr", "au", "ac3", "eac3", "alac",
+  ]
+  let urlExt = url.pathExtension.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  if !urlExt.isEmpty && allowedExtensions.contains(urlExt) {
+    return urlExt
+  }
+  if let rawMime = mimeType?.split(separator: ";").first {
+    let cleanMime = String(rawMime).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    switch cleanMime {
+    case "audio/mpeg", "audio/mp3": return "mp3"
+    case "audio/wav", "audio/x-wav", "audio/wave": return "wav"
+    case "audio/mp4", "audio/x-m4a", "audio/m4a": return "m4a"
+    case "audio/aac", "audio/aacp": return "aac"
+    case "audio/flac", "audio/x-flac": return "flac"
+    case "audio/ogg", "application/ogg": return "ogg"
+    case "audio/opus": return "opus"
+    case "audio/aiff", "audio/x-aiff": return "aiff"
+    case "audio/x-caf": return "caf"
+    default:
+      if let ut = UTType(mimeType: cleanMime),
+         let ext = ut.preferredFilenameExtension?.lowercased(),
+         allowedExtensions.contains(ext) {
+        return ext
+      }
+    }
+  }
+  return ""
+}
+
+internal func gbExtractHttpRedirectLocation(from response: HTTPURLResponse) -> String? {
+  if #available(macOS 10.15, *) {
+    if let val = response.value(forHTTPHeaderField: "Location") {
+      return val
+    }
+  }
+  for (key, value) in response.allHeaderFields {
+    if let k = key as? String, k.caseInsensitiveCompare("Location") == .orderedSame {
+      if let v = value as? String { return v }
+      return String(describing: value)
+    }
+  }
+  return nil
+}
+
+private enum GbSingleHopAudioDownloadOutcome {
+  case downloaded(fileURL: URL, finalURL: URL, bytes: Int)
+  case redirect(HTTPURLResponse)
+  case rejected(reason: String)
+  case cancelled
+}
+
+private final class GbSafeRemoteAudioDownloadDelegate: NSObject, URLSessionDataDelegate {
+  private let requestURL: URL
+  private let maxBytes: Int
+  private let tempDirectory: URL
+  private let enforceRemoteAddressPolicy: Bool
+  private let isCancelled: () -> Bool
+
+  private let lock = NSLock()
+  private var completed = false
+  private var onComplete: ((GbSingleHopAudioDownloadOutcome) -> Void)?
+  private var httpResponse: HTTPURLResponse?
+  private var capturedRedirectResponse: HTTPURLResponse?
+  private var fileDescriptor: Int32 = -1
+  private var tempFileURL: URL?
+  private var bytesWritten: Int = 0
+  private var failureReason: String?
+  private var blockedRemoteAddress: String?
+
+  init(
+    requestURL: URL,
+    maxBytes: Int,
+    tempDirectory: URL,
+    enforceRemoteAddressPolicy: Bool,
+    isCancelled: @escaping () -> Bool,
+    onComplete: @escaping (GbSingleHopAudioDownloadOutcome) -> Void
+  ) {
+    self.requestURL = requestURL
+    self.maxBytes = maxBytes
+    self.tempDirectory = tempDirectory
+    self.enforceRemoteAddressPolicy = enforceRemoteAddressPolicy
+    self.isCancelled = isCancelled
+    self.onComplete = onComplete
+  }
+
+  private static func isRedirectStatus(_ statusCode: Int) -> Bool {
+    return statusCode == 301 || statusCode == 302 || statusCode == 303 || statusCode == 307 || statusCode == 308
+  }
+
+  private func closeFdLocked() {
+    if fileDescriptor >= 0 {
+      _ = Darwin.close(fileDescriptor)
+      fileDescriptor = -1
+    }
+  }
+
+  private func unlinkTempFileLocked() {
+    closeFdLocked()
+    if let url = tempFileURL {
+      _ = Darwin.unlink(url.path)
+      tempFileURL = nil
+    }
+  }
+
+  private func finish(_ outcome: GbSingleHopAudioDownloadOutcome) {
+    lock.lock()
+    if completed {
+      lock.unlock()
+      return
+    }
+    completed = true
+    let callback = onComplete
+    onComplete = nil
+    lock.unlock()
+    callback?(outcome)
+  }
+
+  func urlSession(
+    _ session: URLSession,
+    task: URLSessionTask,
+    willPerformHTTPRedirection response: HTTPURLResponse,
+    newRequest request: URLRequest,
+    completionHandler: @escaping (URLRequest?) -> Void
+  ) {
+    lock.lock()
+    if capturedRedirectResponse == nil {
+      capturedRedirectResponse = response
+    }
+    lock.unlock()
+    completionHandler(nil)
+  }
+
+  func urlSession(
+    _ session: URLSession,
+    dataTask: URLSessionDataTask,
+    didReceive response: URLResponse,
+    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+  ) {
+    if isCancelled() {
+      completionHandler(.cancel)
+      return
+    }
+    guard let httpResp = response as? HTTPURLResponse else {
+      lock.lock()
+      failureReason = "远程音频响应格式无效"
+      lock.unlock()
+      completionHandler(.cancel)
+      return
+    }
+
+    lock.lock()
+    httpResponse = httpResp
+    if Self.isRedirectStatus(httpResp.statusCode) {
+      if capturedRedirectResponse == nil {
+        capturedRedirectResponse = httpResp
+      }
+      lock.unlock()
+      completionHandler(.cancel)
+      return
+    }
+    guard (200...299).contains(httpResp.statusCode) else {
+      failureReason = "远程音频请求失败（HTTP \(httpResp.statusCode)）"
+      lock.unlock()
+      completionHandler(.cancel)
+      return
+    }
+    if httpResp.expectedContentLength > Int64(maxBytes) {
+      let maxMiB = max(1, maxBytes / (1024 * 1024))
+      failureReason = "远程音频体积超出上限（最大 \(maxMiB) MiB）"
+      lock.unlock()
+      completionHandler(.cancel)
+      return
+    }
+
+    do {
+      try gbEnsureProtectedDirectory(tempDirectory)
+      let ext = gbSanitizeMacAudioTempExtension(url: httpResp.url ?? requestURL, mimeType: httpResp.mimeType)
+      let fileName = ext.isEmpty ? "audio_\(UUID().uuidString)" : "audio_\(UUID().uuidString).\(ext)"
+      let fileURL = tempDirectory.appendingPathComponent(fileName)
+      let fd = Darwin.open(fileURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
+      guard fd >= 0 else {
+        failureReason = "无法创建受保护的音频临时文件"
+        lock.unlock()
+        completionHandler(.cancel)
+        return
+      }
+      _ = Darwin.fchmod(fd, mode_t(0o600))
+      fileDescriptor = fd
+      tempFileURL = fileURL
+      bytesWritten = 0
+      lock.unlock()
+      completionHandler(.allow)
+    } catch {
+      failureReason = "无法准备受保护的音频缓存目录"
+      lock.unlock()
+      completionHandler(.cancel)
+    }
+  }
+
+  func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+    if isCancelled() {
+      lock.lock()
+      unlinkTempFileLocked()
+      lock.unlock()
+      dataTask.cancel()
+      return
+    }
+
+    lock.lock()
+    guard fileDescriptor >= 0 else {
+      lock.unlock()
+      return
+    }
+    if bytesWritten + data.count > maxBytes {
+      let maxMiB = max(1, maxBytes / (1024 * 1024))
+      failureReason = "远程音频体积超出上限（最大 \(maxMiB) MiB）"
+      unlinkTempFileLocked()
+      lock.unlock()
+      dataTask.cancel()
+      return
+    }
+    let fd = fileDescriptor
+    let writeOk: Bool = data.withUnsafeBytes { rawBuf in
+      guard let base = rawBuf.baseAddress, rawBuf.count > 0 else { return true }
+      var offset = 0
+      while offset < rawBuf.count {
+        let written = Darwin.write(fd, base.advanced(by: offset), rawBuf.count - offset)
+        if written < 0 {
+          if errno == EINTR { continue }
+          return false
+        }
+        if written == 0 {
+          return false
+        }
+        offset += written
+      }
+      return true
+    }
+    if !writeOk {
+      failureReason = "写入音频临时文件失败"
+      unlinkTempFileLocked()
+      lock.unlock()
+      dataTask.cancel()
+      return
+    }
+    bytesWritten += data.count
+    lock.unlock()
+  }
+
+  func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+    guard enforceRemoteAddressPolicy else { return }
+    if #available(macOS 10.15, *) {
+      for tx in metrics.transactionMetrics {
+        if let remoteAddr = tx.remoteAddress, !remoteAddr.isEmpty {
+          if !gbIsAllowedPublicIpLiteral(remoteAddr) {
+            lock.lock()
+            if blockedRemoteAddress == nil {
+              blockedRemoteAddress = remoteAddr
+            }
+            lock.unlock()
+            return
+          }
+        }
+      }
+    }
+  }
+
+  func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    lock.lock()
+    closeFdLocked()
+    let cancelled = isCancelled()
+    let blockedIp = blockedRemoteAddress
+    let redirectResp = capturedRedirectResponse
+    let failMsg = failureReason
+    let finalURL = httpResponse?.url ?? requestURL
+    let outFile = tempFileURL
+    let outBytes = bytesWritten
+
+    if cancelled {
+      unlinkTempFileLocked()
+      lock.unlock()
+      finish(.cancelled)
+      return
+    }
+    if blockedIp != nil {
+      unlinkTempFileLocked()
+      lock.unlock()
+      finish(.rejected(reason: "远程音频实际连接目标解析到受限回环、内网或元数据 IP 地址"))
+      return
+    }
+    if let redirectResp = redirectResp {
+      unlinkTempFileLocked()
+      lock.unlock()
+      finish(.redirect(redirectResp))
+      return
+    }
+    if let failMsg = failMsg {
+      unlinkTempFileLocked()
+      lock.unlock()
+      finish(.rejected(reason: failMsg))
+      return
+    }
+    if let error = error {
+      unlinkTempFileLocked()
+      lock.unlock()
+      let nsErr = error as NSError
+      if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+        finish(.cancelled)
+      } else {
+        finish(.rejected(reason: "远程音频下载失败: \(error.localizedDescription)"))
+      }
+      return
+    }
+    guard let fileURL = outFile, outBytes > 0 else {
+      unlinkTempFileLocked()
+      lock.unlock()
+      finish(.rejected(reason: "远程音频内容为空"))
+      return
+    }
+    // Ownership of temp file transfers to caller
+    tempFileURL = nil
+    lock.unlock()
+    finish(.downloaded(fileURL: fileURL, finalURL: finalURL, bytes: outBytes))
+  }
+}
+
+internal func gbDownloadSafeRemoteMacAudio(
+  url: URL,
+  maxRedirects: Int = gbMacAudioMaxRedirects,
+  maxBytes: Int = gbMacAudioMaxDownloadBytes,
+  requestTimeout: TimeInterval = gbMacAudioRequestTimeoutSeconds,
+  resourceTimeout: TimeInterval = gbMacAudioResourceTimeoutSeconds,
+  tempDirectory: URL = gbDefaultMacAudioTempDirectory(),
+  protocolClasses: [AnyClass]? = nil,
+  dnsResolver: @escaping GbMacAudioDnsResolver = gbResolveHostAddressesWithGetaddrinfo,
+  urlValidator: @escaping (String) -> GbMacAudioSourceValidationResult = { gbValidateMacAudioSource($0, allowedLocalRoots: []) },
+  validateInitialHop: Bool = true,
+  enforceConnectedRemoteAddressPolicy: Bool = true,
+  workQueue: DispatchQueue = DispatchQueue.global(qos: .userInitiated),
+  isCancelled: @escaping () -> Bool = { false },
+  onActiveTask: ((URLSessionTask?) -> Void)? = nil,
+  completion: @escaping (GbMacAudioDownloadResult) -> Void
+) {
+  let safeMaxRedirects = max(0, maxRedirects)
+  let safeMaxBytes = max(1, maxBytes)
+
+  func performHop(currentURL: URL, hop: Int) {
+    workQueue.async {
+      if isCancelled() {
+        onActiveTask?(nil)
+        completion(.cancelled)
+        return
+      }
+
+      let validatedURL: URL
+      if hop > 0 || validateInitialHop {
+        switch urlValidator(currentURL.absoluteString) {
+        case .allowed(let valid):
+          guard let scheme = valid.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            onActiveTask?(nil)
+            completion(.rejected(reason: "远程音频仅支持 http/https 协议"))
+            return
+          }
+          guard let host = valid.host?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty else {
+            onActiveTask?(nil)
+            completion(.rejected(reason: "远程音频 URL 缺少有效主机名"))
+            return
+          }
+          switch gbValidateMacAudioResolvedHost(host, dnsResolver: dnsResolver) {
+          case .allowed:
+            validatedURL = valid
+          case .rejected(let reason):
+            onActiveTask?(nil)
+            completion(.rejected(reason: reason))
+            return
+          }
+        case .rejected(let reason):
+          onActiveTask?(nil)
+          completion(.rejected(reason: reason))
+          return
+        }
+      } else {
+        validatedURL = currentURL
+      }
+
+      if isCancelled() {
+        onActiveTask?(nil)
+        completion(.cancelled)
+        return
+      }
+
+      var sessionRef: URLSession?
+      let delegate = GbSafeRemoteAudioDownloadDelegate(
+        requestURL: validatedURL,
+        maxBytes: safeMaxBytes,
+        tempDirectory: tempDirectory,
+        enforceRemoteAddressPolicy: enforceConnectedRemoteAddressPolicy,
+        isCancelled: isCancelled
+      ) { outcome in
+        sessionRef?.finishTasksAndInvalidate()
+        sessionRef = nil
+        onActiveTask?(nil)
+
+        switch outcome {
+        case .downloaded(let fileURL, let finalURL, let bytes):
+          if isCancelled() {
+            _ = Darwin.unlink(fileURL.path)
+            completion(.cancelled)
+          } else {
+            completion(.downloaded(fileURL: fileURL, finalURL: finalURL, bytes: bytes))
+          }
+        case .redirect(let redirectResp):
+          if isCancelled() {
+            completion(.cancelled)
+            return
+          }
+          guard hop < safeMaxRedirects else {
+            completion(.rejected(reason: "远程音频重定向次数超过上限（最多 \(safeMaxRedirects) 跳）"))
+            return
+          }
+          guard let rawLocation = gbExtractHttpRedirectLocation(from: redirectResp) else {
+            completion(.rejected(reason: "远程音频重定向缺少有效的 Location 目标地址"))
+            return
+          }
+          for scalar in rawLocation.unicodeScalars {
+            if scalar.value == 0 || scalar.value < 0x20 || scalar.value == 0x7F || CharacterSet.controlCharacters.contains(scalar) {
+              completion(.rejected(reason: "远程音频重定向 Location 包含非法控制字符"))
+              return
+            }
+          }
+          let trimmedLocation = rawLocation.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+          guard !trimmedLocation.isEmpty,
+                trimmedLocation.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+                !trimmedLocation.contains("\\"),
+                let nextURL = URL(string: trimmedLocation, relativeTo: validatedURL)?.absoluteURL else {
+            completion(.rejected(reason: "远程音频重定向 Location 地址无效"))
+            return
+          }
+          performHop(currentURL: nextURL, hop: hop + 1)
+        case .rejected(let reason):
+          completion(.rejected(reason: reason))
+        case .cancelled:
+          completion(.cancelled)
+        }
+      }
+
+      let session = gbMakeDirectNoRedirectURLSession(
+        timeoutIntervalForRequest: requestTimeout,
+        timeoutIntervalForResource: resourceTimeout,
+        httpMaximumConnectionsPerHost: 2,
+        protocolClasses: protocolClasses,
+        delegate: delegate
+      )
+      sessionRef = session
+
+      var req = URLRequest(url: validatedURL)
+      req.httpMethod = "GET"
+      req.cachePolicy = .reloadIgnoringLocalCacheData
+      req.httpShouldHandleCookies = false
+      let task = session.dataTask(with: req)
+
+      if isCancelled() {
+        onActiveTask?(nil)
+        session.invalidateAndCancel()
+        sessionRef = nil
+        completion(.cancelled)
+        return
+      }
+      onActiveTask?(task)
+      task.resume()
+      if isCancelled() {
+        task.cancel()
+      }
+    }
+  }
+
+  performHop(currentURL: url, hop: 0)
 }
 
 internal func gbRunAudioEngineStartWithTapCleanup(
@@ -1943,6 +2965,13 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
 
   // Native Audio Player & CoreLocation
   private var mediaPlayer: AVPlayer?
+  private var mediaPlayerEndObserver: NSObjectProtocol?
+  internal private(set) var activeRemoteAudioTempFileURL: URL?
+  private var activeAudioDownloadTask: URLSessionTask?
+  private var pendingAudioPlayCancel: (() -> Void)?
+  internal private(set) var audioPlaybackGen: UInt64 = 0
+  private let audioStateLock = NSLock()
+  private let audioDownloadQueue = DispatchQueue(label: "dev.grassbag.mac.audio-download", qos: .userInitiated)
   private var locationManager: CLLocationManager?
   private var pendingLocationResults: [FlutterResult] = []
   private var locationTimeoutWork: DispatchWorkItem?
@@ -2036,6 +3065,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     }
     locationTimeoutWork?.cancel()
     locationTimeoutWork = nil
+    cleanupAudioResourcesOnTeardown()
     for (_, sess) in ptySessions {
       sess.close()
     }
@@ -2515,8 +3545,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
       mediaPlayer?.play()
       result(mediaPlayer != nil)
     case "audio.stop":
-      mediaPlayer?.pause()
-      mediaPlayer = nil
+      stopAudioMac()
       result(true)
     case "audio.setVolume":
       let vol = Float((args["volume"] as? NSNumber)?.doubleValue ?? 1.0)
@@ -2735,57 +3764,27 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
   // MARK: - Keychain + Protected AES-GCM Vault
 
   private let vaultService = "dev.grassbag.grassbag.vault"
+  private let vaultLock = NSLock()
+  private lazy var fallbackVaultStore: GbFallbackVaultStore = GbFallbackVaultStore { [weak self] in
+    return self?.appSupportDir() ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+      .appendingPathComponent("dev.grassbag.grassbag", isDirectory: true)
+  }
 
   private func appSupportDir() -> URL {
     let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
     let dir = base.appendingPathComponent("dev.grassbag.grassbag", isDirectory: true)
-    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    try? gbEnsureProtectedDirectory(dir)
     return dir
-  }
-
-  private func fallbackVaultFile() -> URL {
-    return appSupportDir().appendingPathComponent(".vault_store.enc")
-  }
-
-  private func fallbackVaultKey() -> SymmetricKey {
-    let keyURL = appSupportDir().appendingPathComponent(".vault_key.bin")
-    if let data = try? Data(contentsOf: keyURL), data.count == 32 {
-      return SymmetricKey(data: data)
-    }
-    let key = SymmetricKey(size: .bits256)
-    let raw = key.withUnsafeBytes { Data($0) }
-    try? raw.write(to: keyURL, options: [.atomic])
-    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
-    return key
-  }
-
-  private func readFallbackVaultMap() -> [String: String] {
-    guard let sealedData = try? Data(contentsOf: fallbackVaultFile()),
-          let box = try? AES.GCM.SealedBox(combined: sealedData),
-          let clear = try? AES.GCM.open(box, using: fallbackVaultKey()),
-          let dict = try? JSONSerialization.jsonObject(with: clear) as? [String: String] else {
-      return [:]
-    }
-    return dict
-  }
-
-  private func writeFallbackVaultMap(_ map: [String: String]) -> Bool {
-    guard let clear = try? JSONSerialization.data(withJSONObject: map),
-          let box = try? AES.GCM.seal(clear, using: fallbackVaultKey()),
-          let combined = box.combined else {
-      return false
-    }
-    do {
-      try combined.write(to: fallbackVaultFile(), options: [.atomic])
-      try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fallbackVaultFile().path)
-      return true
-    } catch {
-      return false
-    }
   }
 
   private func vaultPut(key: String, value: String) -> Bool {
     guard let data = value.data(using: .utf8) else { return false }
+    vaultLock.lock()
+    defer { vaultLock.unlock() }
+    return vaultPutLocked(key: key, value: value, data: data)
+  }
+
+  private func vaultPutLocked(key: String, value: String, data: Data) -> Bool {
     var query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: vaultService,
@@ -2800,13 +3799,17 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
       return true
     }
     // Ad-hoc unsigned macOS builds lack keychain-access-groups entitlement for DataProtectionKeychain;
-    // use AES-256-GCM 0600 file in Application Support rather than triggering legacy keychain password modals.
-    var map = readFallbackVaultMap()
-    map[key] = value
-    return writeFallbackVaultMap(map)
+    // use locked AES-256-GCM atomic 0600 file in 0700 Application Support directory.
+    return fallbackVaultStore.put(key: key, value: value)
   }
 
   private func vaultGet(key: String) -> String? {
+    vaultLock.lock()
+    defer { vaultLock.unlock() }
+    return vaultGetLocked(key: key)
+  }
+
+  private func vaultGetLocked(key: String) -> String? {
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: vaultService,
@@ -2820,10 +3823,16 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     if status == errSecSuccess, let data = item as? Data, let str = String(data: data, encoding: .utf8) {
       return str
     }
-    return readFallbackVaultMap()[key]
+    return fallbackVaultStore.get(key: key)
   }
 
   private func vaultDelete(key: String) -> Bool {
+    vaultLock.lock()
+    defer { vaultLock.unlock() }
+    return vaultDeleteLocked(key: key)
+  }
+
+  private func vaultDeleteLocked(key: String) -> Bool {
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: vaultService,
@@ -2831,10 +3840,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
       kSecUseDataProtectionKeychain as String: true,
     ]
     SecItemDelete(query as CFDictionary)
-    var map = readFallbackVaultMap()
-    if map.removeValue(forKey: key) != nil {
-      _ = writeFallbackVaultMap(map)
-    }
+    _ = fallbackVaultStore.delete(key: key)
     return true
   }
 
@@ -3284,6 +4290,18 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
   private func clearTempFiles() {
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("grassbag_ephemeral")
     try? FileManager.default.removeItem(at: tmp)
+
+    audioStateLock.lock()
+    let activePath = activeRemoteAudioTempFileURL?.standardizedFileURL.path
+    audioStateLock.unlock()
+
+    let audioCacheDir = gbDefaultMacAudioTempDirectory()
+    if let items = try? FileManager.default.contentsOfDirectory(at: audioCacheDir, includingPropertiesForKeys: nil) {
+      for item in items {
+        if item.standardizedFileURL.path == activePath { continue }
+        _ = Darwin.unlink(item.path)
+      }
+    }
   }
 
   private static func computeClampedPdfRenderSize(
@@ -5914,24 +6932,269 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
 
   // MARK: - Native Audio Player & CoreLocation (macOS)
 
-  private func playAudioMac(args: [String: Any], result: @escaping FlutterResult) {
+  private func currentAudioGen() -> UInt64 {
+    audioStateLock.lock()
+    defer { audioStateLock.unlock() }
+    return audioPlaybackGen
+  }
+
+  private func makeOneShotAudioResult(_ result: @escaping FlutterResult) -> ([String: Any]) -> Void {
+    let lock = NSLock()
+    var settled = false
+    return { payload in
+      lock.lock()
+      let already = settled
+      settled = true
+      lock.unlock()
+      guard !already else { return }
+      if Thread.isMainThread {
+        result(payload)
+      } else {
+        DispatchQueue.main.async {
+          result(payload)
+        }
+      }
+    }
+  }
+
+  private func cleanupAudioResourcesOnTeardown() {
+    audioStateLock.lock()
+    audioPlaybackGen &+= 1
+    let task = activeAudioDownloadTask
+    activeAudioDownloadTask = nil
+    let pendingCancel = pendingAudioPlayCancel
+    pendingAudioPlayCancel = nil
+    let tempFile = activeRemoteAudioTempFileURL
+    activeRemoteAudioTempFileURL = nil
+    let observer = mediaPlayerEndObserver
+    mediaPlayerEndObserver = nil
+    let player = mediaPlayer
+    mediaPlayer = nil
+    audioStateLock.unlock()
+
+    task?.cancel()
+    if let observer = observer {
+      NotificationCenter.default.removeObserver(observer)
+    }
+    player?.pause()
+    player?.replaceCurrentItem(with: nil)
+    if let tempFile = tempFile {
+      _ = Darwin.unlink(tempFile.path)
+    }
+    pendingCancel?()
+  }
+
+  @discardableResult
+  private func resetAudioPlaybackState(bumpGeneration: Bool = true) -> UInt64 {
+    audioStateLock.lock()
+    if bumpGeneration {
+      audioPlaybackGen &+= 1
+    }
+    let gen = audioPlaybackGen
+    let task = activeAudioDownloadTask
+    activeAudioDownloadTask = nil
+    let pendingCancel = pendingAudioPlayCancel
+    pendingAudioPlayCancel = nil
+    let tempFile = activeRemoteAudioTempFileURL
+    activeRemoteAudioTempFileURL = nil
+    let observer = mediaPlayerEndObserver
+    mediaPlayerEndObserver = nil
+    let player = mediaPlayer
+    mediaPlayer = nil
+    audioStateLock.unlock()
+
+    task?.cancel()
+    if let observer = observer {
+      NotificationCenter.default.removeObserver(observer)
+    }
+    player?.pause()
+    player?.replaceCurrentItem(with: nil)
+    if let tempFile = tempFile {
+      _ = Darwin.unlink(tempFile.path)
+    }
+    pendingCancel?()
+    return gen
+  }
+
+  internal func stopAudioMac() {
+    _ = resetAudioPlaybackState(bumpGeneration: true)
+  }
+
+  private func startPlaybackWithValidatedLocalURL(
+    _ localURL: URL,
+    volume: Float?,
+    expectedGen: UInt64,
+    isManagedRemoteTempFile: Bool,
+    playerStarter: ((URL, Float?, UInt64, Bool) -> Void)?
+  ) {
+    if let starter = playerStarter {
+      audioStateLock.lock()
+      activeRemoteAudioTempFileURL = isManagedRemoteTempFile ? localURL : nil
+      audioStateLock.unlock()
+      starter(localURL, volume, expectedGen, isManagedRemoteTempFile)
+      return
+    }
+
+    let player = AVPlayer(url: localURL)
+    if let vol = volume {
+      player.volume = max(0.0, min(1.0, vol))
+    }
+    var observer: NSObjectProtocol?
+    if isManagedRemoteTempFile, let item = player.currentItem {
+      observer = NotificationCenter.default.addObserver(
+        forName: .AVPlayerItemDidPlayToEndTime,
+        object: item,
+        queue: .main
+      ) { [weak self] _ in
+        guard let self = self else { return }
+        self.audioStateLock.lock()
+        guard self.audioPlaybackGen == expectedGen else {
+          self.audioStateLock.unlock()
+          return
+        }
+        let obs = self.mediaPlayerEndObserver
+        self.mediaPlayerEndObserver = nil
+        let finishedPlayer = self.mediaPlayer
+        self.mediaPlayer = nil
+        let finishedTemp = self.activeRemoteAudioTempFileURL
+        self.activeRemoteAudioTempFileURL = nil
+        self.audioStateLock.unlock()
+
+        if let obs = obs {
+          NotificationCenter.default.removeObserver(obs)
+        }
+        finishedPlayer?.pause()
+        finishedPlayer?.replaceCurrentItem(with: nil)
+        if let finishedTemp = finishedTemp {
+          _ = Darwin.unlink(finishedTemp.path)
+        }
+      }
+    }
+
+    audioStateLock.lock()
+    mediaPlayer = player
+    mediaPlayerEndObserver = observer
+    activeRemoteAudioTempFileURL = isManagedRemoteTempFile ? localURL : nil
+    audioStateLock.unlock()
+
+    player.play()
+  }
+
+  internal func playAudioMac(
+    args: [String: Any],
+    allowedLocalRoots: [URL] = gbDefaultMacAudioAllowedLocalRoots(),
+    remoteAudioFetcher: ((URL, @escaping () -> Bool, @escaping (URLSessionTask?) -> Void, @escaping (GbMacAudioDownloadResult) -> Void) -> Void)? = nil,
+    playerStarter: ((URL, Float?, UInt64, Bool) -> Void)? = nil,
+    result: @escaping FlutterResult
+  ) {
     let raw = (args["source"] as? String) ?? (args["url"] as? String)
     let url: URL
-    switch gbValidateMacAudioSource(raw) {
+    switch gbValidateMacAudioSource(raw, allowedLocalRoots: allowedLocalRoots) {
     case .allowed(let validUrl):
       url = validUrl
     case .rejected(let reason):
       result(["ok": false, "error": reason])
       return
     }
-    mediaPlayer?.pause()
-    let player = AVPlayer(url: url)
-    if let vol = (args["volume"] as? NSNumber)?.floatValue {
-      player.volume = max(0.0, min(1.0, vol))
+
+    let volume = (args["volume"] as? NSNumber)?.floatValue
+    let gen = resetAudioPlaybackState(bumpGeneration: true)
+
+    if url.isFileURL {
+      startPlaybackWithValidatedLocalURL(
+        url,
+        volume: volume,
+        expectedGen: gen,
+        isManagedRemoteTempFile: false,
+        playerStarter: playerStarter
+      )
+      result(["ok": true, "source": url.absoluteString])
+      return
     }
-    player.play()
-    mediaPlayer = player
-    result(["ok": true, "source": url.absoluteString])
+
+    let settleResult = makeOneShotAudioResult(result)
+    audioStateLock.lock()
+    pendingAudioPlayCancel = {
+      settleResult(["ok": false, "error": "音频播放已取消"])
+    }
+    audioStateLock.unlock()
+
+    let isCancelled: () -> Bool = { [weak self] in
+      guard let self = self else { return true }
+      return self.currentAudioGen() != gen
+    }
+
+    let setActiveTask: (URLSessionTask?) -> Void = { [weak self] task in
+      guard let self = self else {
+        task?.cancel()
+        return
+      }
+      self.audioStateLock.lock()
+      let stale = (self.audioPlaybackGen != gen)
+      if !stale {
+        self.activeAudioDownloadTask = task
+      }
+      self.audioStateLock.unlock()
+      if stale {
+        task?.cancel()
+      }
+    }
+
+    let handleDownloadResult: (GbMacAudioDownloadResult) -> Void = { [weak self] downloadResult in
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self else {
+          if case .downloaded(let tempFileURL, _, _) = downloadResult {
+            _ = Darwin.unlink(tempFileURL.path)
+          }
+          settleResult(["ok": false, "error": "音频播放已取消"])
+          return
+        }
+
+        self.audioStateLock.lock()
+        let isCurrent = (self.audioPlaybackGen == gen)
+        if isCurrent {
+          self.activeAudioDownloadTask = nil
+          self.pendingAudioPlayCancel = nil
+        }
+        self.audioStateLock.unlock()
+
+        guard isCurrent else {
+          if case .downloaded(let tempFileURL, _, _) = downloadResult {
+            _ = Darwin.unlink(tempFileURL.path)
+          }
+          settleResult(["ok": false, "error": "音频播放已取消"])
+          return
+        }
+
+        switch downloadResult {
+        case .downloaded(let tempFileURL, _, _):
+          self.startPlaybackWithValidatedLocalURL(
+            tempFileURL,
+            volume: volume,
+            expectedGen: gen,
+            isManagedRemoteTempFile: true,
+            playerStarter: playerStarter
+          )
+          settleResult(["ok": true, "source": url.absoluteString])
+        case .rejected(let reason):
+          settleResult(["ok": false, "error": reason])
+        case .cancelled:
+          settleResult(["ok": false, "error": "音频播放已取消"])
+        }
+      }
+    }
+
+    if let fetcher = remoteAudioFetcher {
+      fetcher(url, isCancelled, setActiveTask, handleDownloadResult)
+    } else {
+      gbDownloadSafeRemoteMacAudio(
+        url: url,
+        workQueue: audioDownloadQueue,
+        isCancelled: isCancelled,
+        onActiveTask: setActiveTask,
+        completion: handleDownloadResult
+      )
+    }
   }
 
   private func ensureLocationManager() -> CLLocationManager {

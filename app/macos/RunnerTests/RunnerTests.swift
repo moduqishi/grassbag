@@ -906,6 +906,542 @@ final class RunnerTests: XCTestCase {
       )
     }
   }
+
+  // MARK: - 7. Atomic 0600 Protected File I/O & Locked Fallback Vault (R50-A5)
+
+  func testWriteProtectedFileAtomicCreatesStrict0600AndRejectsSymlinks() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("gb_vault_atomic_\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+
+    // 1. gbEnsureProtectedDirectory creates 0700 dir, tightens loose 0755 dir, and rejects symlink dir
+    let protectedDir = root.appendingPathComponent("protected_dir", isDirectory: true)
+    try gbEnsureProtectedDirectory(protectedDir)
+    var dirSt = stat()
+    XCTAssertEqual(Darwin.lstat(protectedDir.path, &dirSt), 0)
+    XCTAssertEqual(dirSt.st_mode & S_IFMT, S_IFDIR)
+    XCTAssertEqual(dirSt.st_mode & 0o777, 0o700, "Protected directory must be created with strict 0700 permissions")
+
+    let looseDir = root.appendingPathComponent("loose_dir", isDirectory: true)
+    try fm.createDirectory(at: looseDir, withIntermediateDirectories: true)
+    XCTAssertEqual(Darwin.chmod(looseDir.path, 0o755), 0)
+    try gbEnsureProtectedDirectory(looseDir)
+    var looseSt = stat()
+    XCTAssertEqual(Darwin.lstat(looseDir.path, &looseSt), 0)
+    XCTAssertEqual(looseSt.st_mode & 0o777, 0o700, "Existing loose directory must be tightened to 0700")
+
+    let symlinkDir = root.appendingPathComponent("symlink_dir", isDirectory: true)
+    try fm.createSymbolicLink(at: symlinkDir, withDestinationURL: protectedDir)
+    XCTAssertThrowsError(try gbEnsureProtectedDirectory(symlinkDir)) { err in
+      XCTAssertEqual(err as? GbProtectedFileError, .symlinkNotAllowed)
+    }
+
+    // 2. gbWriteProtectedFileAtomic writes strict 0600 file with intact payload and leaves no temp files
+    let secretFile = protectedDir.appendingPathComponent(".vault_key.bin")
+    let payload1 = Data((0..<32).map { UInt8($0) })
+    try gbWriteProtectedFileAtomic(data: payload1, to: secretFile)
+
+    var fileSt = stat()
+    XCTAssertEqual(Darwin.lstat(secretFile.path, &fileSt), 0)
+    XCTAssertEqual(fileSt.st_mode & S_IFMT, S_IFREG)
+    XCTAssertEqual(fileSt.st_mode & 0o777, 0o600, "Atomic protected write must create strict 0600 file")
+    XCTAssertEqual(try gbReadProtectedFile(at: secretFile), payload1)
+
+    // Overwrite atomically and confirm no stale temp files remain
+    let payload2 = Data("updated-secret-vault-blob-1234567890".utf8)
+    try gbWriteProtectedFileAtomic(data: payload2, to: secretFile)
+    XCTAssertEqual(Darwin.lstat(secretFile.path, &fileSt), 0)
+    XCTAssertEqual(fileSt.st_mode & 0o777, 0o600)
+    XCTAssertEqual(try gbReadProtectedFile(at: secretFile), payload2)
+    let dirEntries = try fm.contentsOfDirectory(atPath: protectedDir.path)
+    XCTAssertEqual(dirEntries, [".vault_key.bin"], "No leftover .tmp files should remain after atomic rename")
+
+    // 3. Reject symlink destination without touching target file
+    let victimFile = root.appendingPathComponent("victim.txt")
+    let victimOriginal = Data("do-not-overwrite".utf8)
+    try victimOriginal.write(to: victimFile)
+    let symlinkTarget = protectedDir.appendingPathComponent("link_target.bin")
+    try fm.createSymbolicLink(at: symlinkTarget, withDestinationURL: victimFile)
+
+    XCTAssertThrowsError(try gbWriteProtectedFileAtomic(data: Data("evil".utf8), to: symlinkTarget)) { err in
+      XCTAssertEqual(err as? GbProtectedFileError, .symlinkNotAllowed)
+    }
+    XCTAssertEqual(try Data(contentsOf: victimFile), victimOriginal, "Symlink destination target must remain unmodified")
+
+    // 4. gbReadProtectedFile rejects symlinks and directories
+    XCTAssertThrowsError(try gbReadProtectedFile(at: symlinkTarget)) { err in
+      XCTAssertEqual(err as? GbProtectedFileError, .symlinkNotAllowed)
+    }
+    XCTAssertThrowsError(try gbReadProtectedFile(at: protectedDir)) { err in
+      XCTAssertEqual(err as? GbProtectedFileError, .notRegularFile)
+    }
+  }
+
+  func testFallbackVaultConcurrentInitAndReadModifyWriteHasZeroKeyLossOrCorruption() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("gb_vault_race_\(UUID().uuidString)", isDirectory: true)
+    let vaultDir = root.appendingPathComponent("vault_home", isDirectory: true)
+    defer { try? fm.removeItem(at: root) }
+
+    let store = GbFallbackVaultStore { vaultDir }
+    let workerCount = 10
+    let keysPerWorker = 12
+    let startGate = DispatchGroup()
+    startGate.enter()
+    let doneGroup = DispatchGroup()
+    let failureLock = NSLock()
+    var failures: [String] = []
+
+    func recordFailure(_ msg: String) {
+      failureLock.lock()
+      failures.append(msg)
+      failureLock.unlock()
+    }
+
+    for worker in 0..<workerCount {
+      doneGroup.enter()
+      DispatchQueue.global(qos: .userInitiated).async {
+        startGate.wait()
+        for idx in 0..<keysPerWorker {
+          let key = "w\(worker)_k\(idx)"
+          let val = "value-\(worker)-\(idx)-payload"
+          if !store.put(key: key, value: val) {
+            recordFailure("put failed for \(key)")
+          }
+          if store.get(key: key) != val {
+            recordFailure("immediate get mismatch for \(key)")
+          }
+          let ephemeralKey = "w\(worker)_tmp_\(idx)"
+          if !store.put(key: ephemeralKey, value: "tmp") {
+            recordFailure("ephemeral put failed for \(ephemeralKey)")
+          }
+          if !store.delete(key: ephemeralKey) {
+            recordFailure("ephemeral delete failed for \(ephemeralKey)")
+          }
+        }
+        doneGroup.leave()
+      }
+    }
+
+    // Concurrent readers racing against initial key creation and writes
+    for reader in 0..<4 {
+      doneGroup.enter()
+      DispatchQueue.global(qos: .userInitiated).async {
+        startGate.wait()
+        for i in 0..<60 {
+          _ = store.get(key: "w\(reader % workerCount)_k\(i % keysPerWorker)")
+        }
+        doneGroup.leave()
+      }
+    }
+
+    // Release all threads at once to stress first-time key creation + RMW locking
+    startGate.leave()
+    doneGroup.wait()
+
+    XCTAssertTrue(failures.isEmpty, "Unexpected concurrent vault failures: \(failures)")
+
+    // Verify permissions on vault directory, key file, and encrypted store file
+    var dirSt = stat()
+    XCTAssertEqual(Darwin.lstat(vaultDir.path, &dirSt), 0)
+    XCTAssertEqual(dirSt.st_mode & 0o777, 0o700)
+
+    let keyFile = vaultDir.appendingPathComponent(".vault_key.bin")
+    let storeFile = vaultDir.appendingPathComponent(".vault_store.enc")
+    var keySt = stat()
+    var storeSt = stat()
+    XCTAssertEqual(Darwin.lstat(keyFile.path, &keySt), 0)
+    XCTAssertEqual(keySt.st_mode & 0o777, 0o600)
+    XCTAssertEqual(keySt.st_size, 32)
+    XCTAssertEqual(Darwin.lstat(storeFile.path, &storeSt), 0)
+    XCTAssertEqual(storeSt.st_mode & 0o777, 0o600)
+
+    // Every single persistent key must survive with exact value; every ephemeral key must be deleted
+    for worker in 0..<workerCount {
+      for idx in 0..<keysPerWorker {
+        let key = "w\(worker)_k\(idx)"
+        let expected = "value-\(worker)-\(idx)-payload"
+        XCTAssertEqual(store.get(key: key), expected, "Missing or corrupted key after concurrent writes: \(key)")
+        XCTAssertNil(store.get(key: "w\(worker)_tmp_\(idx)"))
+      }
+    }
+
+    // Symlink hardening on vault files: replace .vault_store.enc with symlink -> must fail closed
+    let outsideSecret = root.appendingPathComponent("outside.txt")
+    try Data("outside-original".utf8).write(to: outsideSecret)
+    try fm.removeItem(at: storeFile)
+    try fm.createSymbolicLink(at: storeFile, withDestinationURL: outsideSecret)
+    XCTAssertFalse(store.put(key: "after_symlink", value: "should_fail"))
+    XCTAssertNil(store.get(key: "w0_k0"))
+    XCTAssertEqual(try Data(contentsOf: outsideSecret), Data("outside-original".utf8))
+  }
+
+  // MARK: - 8. Remote Audio DNS Validation & Anti-Redirect SSRF Prefetch (R50-A5)
+
+  func testRemoteAudioDnsValidationRejectsLoopbackPrivateMetadataAndMixedIps() {
+    let blockedCases: [(String, [String])] = [
+      ("loopback-v4.example.com", ["127.0.0.1"]),
+      ("loopback-v6.example.com", ["::1"]),
+      ("private-10.example.com", ["10.0.0.8"]),
+      ("private-172.example.com", ["172.16.4.2"]),
+      ("private-192.example.com", ["192.168.1.50"]),
+      ("imds-aws.example.com", ["169.254.169.254"]),
+      ("imds-ali.example.com", ["100.100.100.200"]),
+      ("imds-v6.example.com", ["fd00:ec2::254"]),
+      ("linklocal-v6.example.com", ["fe80::1"]),
+      ("mapped-loopback.example.com", ["::ffff:127.0.0.1"]),
+      ("mapped-imds.example.com", ["::ffff:169.254.169.254"]),
+      ("mixed-public-and-private.example.com", ["93.184.216.34", "10.0.0.1"]),
+      ("mixed-public-and-loopback-v6.example.com", ["1.1.1.1", "::1"]),
+      ("empty-dns.example.com", []),
+    ]
+
+    for (host, ips) in blockedCases {
+      let res = gbValidateMacAudioResolvedHost(host) { _ in .success(ips) }
+      if case .allowed = res {
+        XCTFail("Expected host \(host) resolving to \(ips) to be rejected")
+      }
+    }
+
+    // DNS failure must fail closed
+    let dnsErr = NSError(domain: "TestDns", code: -1)
+    if case .allowed = gbValidateMacAudioResolvedHost("nxdomain.example.com", dnsResolver: { _ in .failure(dnsErr) }) {
+      XCTFail("Expected DNS resolution failure to fail closed")
+    }
+
+    // Public IPv4 / IPv6 addresses must be allowed
+    let allowedRes = gbValidateMacAudioResolvedHost("cdn.example.com") { _ in
+      .success(["93.184.216.34", "2606:4700:4700::1111"])
+    }
+    XCTAssertEqual(allowedRes, .allowed(resolvedAddresses: ["93.184.216.34", "2606:4700:4700::1111"]))
+
+    // Real getaddrinfo check on loopback literal
+    if case .success(let resolved) = gbResolveHostAddressesWithGetaddrinfo("127.0.0.1") {
+      XCTAssertTrue(resolved.contains("127.0.0.1"))
+    } else {
+      XCTFail("Expected getaddrinfo to resolve 127.0.0.1")
+    }
+    if case .allowed = gbValidateMacAudioResolvedHost("127.0.0.1") {
+      XCTFail("Expected 127.0.0.1 to be rejected")
+    }
+  }
+
+  func testRemoteAudioDownloadBlocks302RedirectToLoopbackAndMetadataDns() throws {
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appendingPathComponent("gb_audio_ssrf_\(UUID().uuidString)", isDirectory: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    // 1. Real loopback ephemeral HTTP server returning 302 -> loopback trap server
+    let trapServer = try GbLoopbackHttpServer { _ in
+      return "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: 4\r\nConnection: close\r\n\r\nRIFF"
+    }
+    defer { trapServer.stop() }
+
+    let primaryServer = try GbLoopbackHttpServer { _ in
+      return "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:\(trapServer.port)/internal-secret.wav\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    }
+    defer { primaryServer.stop() }
+
+    let redirectExp = expectation(description: "302 redirect to loopback is blocked")
+    var redirectOutcome: GbMacAudioDownloadResult?
+    let startURL = URL(string: "http://127.0.0.1:\(primaryServer.port)/audio.wav")!
+
+    gbDownloadSafeRemoteMacAudio(
+      url: startURL,
+      tempDirectory: tempDir,
+      validateInitialHop: false,
+      enforceConnectedRemoteAddressPolicy: false
+    ) { result in
+      redirectOutcome = result
+      redirectExp.fulfill()
+    }
+
+    wait(for: [redirectExp], timeout: 5.0)
+    if case .rejected = redirectOutcome {
+      // expected
+    } else {
+      XCTFail("Expected 302 redirect to 127.0.0.1 to be rejected, got: \(String(describing: redirectOutcome))")
+    }
+    XCTAssertEqual(primaryServer.receivedRequests().count, 1)
+    XCTAssertTrue(
+      trapServer.receivedRequests().isEmpty,
+      "Loopback redirect target must never be contacted"
+    )
+
+    // 2. 302 redirect to domain whose DNS resolves to cloud metadata IP 169.254.169.254
+    let metadataRedirectServer = try GbLoopbackHttpServer { _ in
+      return "HTTP/1.1 302 Found\r\nLocation: http://rebind-meta.example.com/audio.mp3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    }
+    defer { metadataRedirectServer.stop() }
+
+    let metaExp = expectation(description: "302 redirect to metadata DNS is blocked")
+    var metaOutcome: GbMacAudioDownloadResult?
+    gbDownloadSafeRemoteMacAudio(
+      url: URL(string: "http://127.0.0.1:\(metadataRedirectServer.port)/start.mp3")!,
+      tempDirectory: tempDir,
+      dnsResolver: { host in
+        if host == "rebind-meta.example.com" {
+          return .success(["169.254.169.254"])
+        }
+        return .success(["93.184.216.34"])
+      },
+      validateInitialHop: false,
+      enforceConnectedRemoteAddressPolicy: false
+    ) { result in
+      metaOutcome = result
+      metaExp.fulfill()
+    }
+
+    wait(for: [metaExp], timeout: 5.0)
+    if case .rejected = metaOutcome {
+      // expected
+    } else {
+      XCTFail("Expected 302 redirect resolving to 169.254.169.254 to be rejected, got: \(String(describing: metaOutcome))")
+    }
+
+    // 3. Real loopback server returning 200 OK is still blocked when connected remoteAddress policy is enabled (DNS rebinding guard)
+    let rebindServer = try GbLoopbackHttpServer { _ in
+      return "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 8\r\nConnection: close\r\n\r\nID3AUDIO"
+    }
+    defer { rebindServer.stop() }
+
+    let rebindExp = expectation(description: "Connected loopback remoteAddress rejected")
+    var rebindOutcome: GbMacAudioDownloadResult?
+    gbDownloadSafeRemoteMacAudio(
+      url: URL(string: "http://127.0.0.1:\(rebindServer.port)/rebound.mp3")!,
+      tempDirectory: tempDir,
+      validateInitialHop: false,
+      enforceConnectedRemoteAddressPolicy: true
+    ) { result in
+      rebindOutcome = result
+      rebindExp.fulfill()
+    }
+
+    wait(for: [rebindExp], timeout: 5.0)
+    if case .rejected = rebindOutcome {
+      // expected
+    } else {
+      XCTFail("Expected connected loopback remoteAddress to be rejected, got: \(String(describing: rebindOutcome))")
+    }
+    let leftoverFiles = (try? fm.contentsOfDirectory(atPath: tempDir.path)) ?? []
+    XCTAssertTrue(leftoverFiles.isEmpty, "Rejected download must not leave temp files behind: \(leftoverFiles)")
+  }
+
+  func testRemoteAudioDownloadAllowsValidPublicDirectAndRedirectAndEnforcesLimits() throws {
+    GbProbeMockURLProtocol.reset()
+    defer { GbProbeMockURLProtocol.reset() }
+
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appendingPathComponent("gb_audio_ok_\(UUID().uuidString)", isDirectory: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    let audioPayload = Data("ID3-valid-remote-mp3-payload".utf8)
+    GbProbeMockURLProtocol.setHandler { req in
+      let path = req.url?.path ?? ""
+      if path == "/direct.mp3" {
+        return .respond(statusCode: 200, body: audioPayload, delay: 0)
+      }
+      if path == "/hop1" {
+        return .redirect(statusCode: 302, location: URL(string: "https://media.example.com/final.m4a")!)
+      }
+      if path == "/final.m4a" {
+        return .respond(statusCode: 200, body: audioPayload, delay: 0)
+      }
+      if path == "/loop" {
+        return .redirect(statusCode: 302, location: URL(string: "https://cdn.example.com/loop")!)
+      }
+      if path == "/huge.mp3" {
+        return .respond(statusCode: 200, body: Data(repeating: 0x41, count: 256), delay: 0)
+      }
+      return .respond(statusCode: 404, body: Data(), delay: 0)
+    }
+
+    let publicDns: GbMacAudioDnsResolver = { _ in .success(["93.184.216.34"]) }
+
+    // 1. Valid direct public download
+    let directExp = expectation(description: "Valid direct public audio download succeeds")
+    var directResult: GbMacAudioDownloadResult?
+    gbDownloadSafeRemoteMacAudio(
+      url: URL(string: "https://cdn.example.com/direct.mp3")!,
+      tempDirectory: tempDir,
+      protocolClasses: [GbProbeMockURLProtocol.self],
+      dnsResolver: publicDns
+    ) { res in
+      directResult = res
+      directExp.fulfill()
+    }
+    wait(for: [directExp], timeout: 5.0)
+    guard case .downloaded(let directFile, _, let directBytes) = directResult else {
+      XCTFail("Expected valid direct download to succeed, got: \(String(describing: directResult))")
+      return
+    }
+    XCTAssertEqual(directBytes, audioPayload.count)
+    XCTAssertEqual(directFile.pathExtension, "mp3")
+    XCTAssertEqual(try Data(contentsOf: directFile), audioPayload)
+    var dirSt = stat()
+    var fileSt = stat()
+    XCTAssertEqual(Darwin.lstat(tempDir.path, &dirSt), 0)
+    XCTAssertEqual(dirSt.st_mode & 0o777, 0o700)
+    XCTAssertEqual(Darwin.lstat(directFile.path, &fileSt), 0)
+    XCTAssertEqual(fileSt.st_mode & 0o777, 0o600)
+    try? fm.removeItem(at: directFile)
+
+    // 2. Valid public 302 redirect preserves final extension
+    let redirectExp = expectation(description: "Valid public redirect succeeds")
+    var redirectResult: GbMacAudioDownloadResult?
+    gbDownloadSafeRemoteMacAudio(
+      url: URL(string: "https://cdn.example.com/hop1")!,
+      tempDirectory: tempDir,
+      protocolClasses: [GbProbeMockURLProtocol.self],
+      dnsResolver: publicDns
+    ) { res in
+      redirectResult = res
+      redirectExp.fulfill()
+    }
+    wait(for: [redirectExp], timeout: 5.0)
+    guard case .downloaded(let redirectedFile, let finalURL, _) = redirectResult else {
+      XCTFail("Expected valid public redirect to succeed, got: \(String(describing: redirectResult))")
+      return
+    }
+    XCTAssertEqual(finalURL.absoluteString, "https://media.example.com/final.m4a")
+    XCTAssertEqual(redirectedFile.pathExtension, "m4a")
+    try? fm.removeItem(at: redirectedFile)
+
+    // 3. Excessive redirect hops (> maxRedirects) rejected
+    let tooManyExp = expectation(description: "Excessive redirect chain rejected")
+    var tooManyResult: GbMacAudioDownloadResult?
+    gbDownloadSafeRemoteMacAudio(
+      url: URL(string: "https://cdn.example.com/loop")!,
+      maxRedirects: 2,
+      tempDirectory: tempDir,
+      protocolClasses: [GbProbeMockURLProtocol.self],
+      dnsResolver: publicDns
+    ) { res in
+      tooManyResult = res
+      tooManyExp.fulfill()
+    }
+    wait(for: [tooManyExp], timeout: 5.0)
+    if case .rejected = tooManyResult {
+      // expected
+    } else {
+      XCTFail("Expected excessive redirect chain to be rejected, got: \(String(describing: tooManyResult))")
+    }
+
+    // 4. Oversized audio payload rejected and temp file removed
+    let hugeExp = expectation(description: "Oversized audio rejected")
+    var hugeResult: GbMacAudioDownloadResult?
+    gbDownloadSafeRemoteMacAudio(
+      url: URL(string: "https://cdn.example.com/huge.mp3")!,
+      maxBytes: 64,
+      tempDirectory: tempDir,
+      protocolClasses: [GbProbeMockURLProtocol.self],
+      dnsResolver: publicDns
+    ) { res in
+      hugeResult = res
+      hugeExp.fulfill()
+    }
+    wait(for: [hugeExp], timeout: 5.0)
+    if case .rejected = hugeResult {
+      // expected
+    } else {
+      XCTFail("Expected oversized audio payload to be rejected, got: \(String(describing: hugeResult))")
+    }
+    let remaining = (try? fm.contentsOfDirectory(atPath: tempDir.path)) ?? []
+    XCTAssertTrue(remaining.isEmpty, "Oversized download must clean up temp file immediately")
+  }
+
+  func testPlayAudioMacCancelsStaleRemoteDownloadAndDeletesTempFilesOnReplaceAndStop() throws {
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appendingPathComponent("gb_audio_lifecycle_\(UUID().uuidString)", isDirectory: true)
+    try gbEnsureProtectedDirectory(tempDir)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    let bridge = GrassBagMacBridge()
+    var firstFetchComplete: ((GbMacAudioDownloadResult) -> Void)?
+    var startedURLs: [URL] = []
+    var firstResult: [String: Any]?
+    let firstExp = expectation(description: "First playAudioMac cancelled by stop")
+
+    bridge.playAudioMac(
+      args: ["source": "https://cdn.example.com/first.mp3", "volume": 0.5],
+      remoteAudioFetcher: { _, _, _, completion in
+        firstFetchComplete = completion
+      },
+      playerStarter: { url, _, _, _ in
+        startedURLs.append(url)
+      },
+      result: { res in
+        firstResult = res as? [String: Any]
+        firstExp.fulfill()
+      }
+    )
+
+    bridge.stopAudioMac()
+    wait(for: [firstExp], timeout: 5.0)
+    XCTAssertEqual(firstResult?["ok"] as? Bool, false)
+
+    // Late completion after stop must delete its downloaded temp file and must not start playback
+    let staleTemp = tempDir.appendingPathComponent("stale.mp3")
+    try gbWriteProtectedFileAtomic(data: Data("stale-audio".utf8), to: staleTemp)
+    firstFetchComplete?(.downloaded(fileURL: staleTemp, finalURL: URL(string: "https://cdn.example.com/first.mp3")!, bytes: 11))
+
+    let drainExp = expectation(description: "Drain main queue after late completion")
+    DispatchQueue.main.async { drainExp.fulfill() }
+    wait(for: [drainExp], timeout: 5.0)
+
+    XCTAssertTrue(startedURLs.isEmpty, "Cancelled download must never start player")
+    XCTAssertFalse(fm.fileExists(atPath: staleTemp.path), "Stale temp audio file must be deleted on late completion")
+
+    // Track A plays -> replaced by Track B -> Track A temp file deleted -> stop deletes Track B temp file
+    let trackA = tempDir.appendingPathComponent("trackA.mp3")
+    let trackB = tempDir.appendingPathComponent("trackB.mp3")
+    try gbWriteProtectedFileAtomic(data: Data("audio-A".utf8), to: trackA)
+    try gbWriteProtectedFileAtomic(data: Data("audio-B".utf8), to: trackB)
+
+    let expA = expectation(description: "Track A started")
+    var resA: [String: Any]?
+    bridge.playAudioMac(
+      args: ["source": "https://cdn.example.com/a.mp3"],
+      remoteAudioFetcher: { url, _, _, completion in
+        completion(.downloaded(fileURL: trackA, finalURL: url, bytes: 7))
+      },
+      playerStarter: { url, _, _, _ in
+        startedURLs.append(url)
+      },
+      result: { res in
+        resA = res as? [String: Any]
+        expA.fulfill()
+      }
+    )
+    wait(for: [expA], timeout: 5.0)
+    XCTAssertEqual(resA?["ok"] as? Bool, true)
+    XCTAssertEqual(resA?["source"] as? String, "https://cdn.example.com/a.mp3")
+    XCTAssertTrue(fm.fileExists(atPath: trackA.path))
+
+    let expB = expectation(description: "Track B replaced Track A")
+    var resB: [String: Any]?
+    bridge.playAudioMac(
+      args: ["source": "https://cdn.example.com/b.mp3"],
+      remoteAudioFetcher: { url, _, _, completion in
+        completion(.downloaded(fileURL: trackB, finalURL: url, bytes: 7))
+      },
+      playerStarter: { url, _, _, _ in
+        startedURLs.append(url)
+      },
+      result: { res in
+        resB = res as? [String: Any]
+        expB.fulfill()
+      }
+    )
+    wait(for: [expB], timeout: 5.0)
+    XCTAssertEqual(resB?["ok"] as? Bool, true)
+    XCTAssertFalse(fm.fileExists(atPath: trackA.path), "Previous remote audio temp file must be deleted when replaced")
+    XCTAssertTrue(fm.fileExists(atPath: trackB.path))
+
+    bridge.stopAudioMac()
+    XCTAssertFalse(fm.fileExists(atPath: trackB.path), "Active remote audio temp file must be deleted on stop")
+  }
 }
 
 private enum GbProbeMockAction {
@@ -992,6 +1528,13 @@ private final class GbProbeMockURLProtocol: URLProtocol {
       nextReq.httpMethod = request.httpMethod
       nextReq.allHTTPHeaderFields = request.allHTTPHeaderFields
       client?.urlProtocol(self, wasRedirectedTo: nextReq, redirectResponse: redirectResp)
+      stopLock.lock()
+      let isStopped = stopped
+      stopLock.unlock()
+      if !isStopped {
+        client?.urlProtocol(self, didReceive: redirectResp, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocolDidFinishLoading(self)
+      }
 
     case .slow(let delay, let statusCode, let body, let onCancel, let onLateAttempt):
       stopLock.lock()

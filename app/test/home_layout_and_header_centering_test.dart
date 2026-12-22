@@ -227,8 +227,8 @@ void main() {
 
         final midX = narrowPhone.width / 2.0;
 
-        // 1. Hero display headline centered
-        final heroHeadlineRect = tester.getRect(find.text('今天想做点什么？'));
+        // 1. Hero poetic headline centered
+        final heroHeadlineRect = tester.getRect(find.text('静候此刻，想从哪里开始？'));
         expect(heroHeadlineRect.center.dx, closeTo(midX, 1.0));
 
         // 2. Content-hugging Workspace crystal pill sits cleanly centered below hero

@@ -245,18 +245,18 @@ void main() {
 
       await tester.pumpWidget(buildStage(0.0));
       await tester.pump(const Duration(milliseconds: 200));
-      expect(find.text('今天想做点什么？'), findsOneWidget);
+      expect(find.text('静候此刻，想从哪里开始？'), findsOneWidget);
       expect(find.text('看看工作区'), findsNothing);
-      final restingHeroDy = tester.getTopLeft(find.text('今天想做点什么？')).dy;
+      final restingHeroDy = tester.getTopLeft(find.text('静候此刻，想从哪里开始？')).dy;
       final restingDockDy =
           tester.getTopLeft(find.byKey(const ValueKey('empty-quiet-context-dock'))).dy;
       expect(restingDockDy, greaterThan(restingHeroDy));
 
       await tester.pumpWidget(buildStage(1.0));
       await tester.pump(const Duration(milliseconds: 200));
-      expect(find.text('今天想做点什么？'), findsOneWidget);
+      expect(find.text('静候此刻，想从哪里开始？'), findsOneWidget);
       expect(find.byKey(const ValueKey('empty-quiet-context-dock')), findsOneWidget);
-      final openHeroDy = tester.getTopLeft(find.text('今天想做点什么？')).dy;
+      final openHeroDy = tester.getTopLeft(find.text('静候此刻，想从哪里开始？')).dy;
       final openDockDy =
           tester.getTopLeft(find.byKey(const ValueKey('empty-quiet-context-dock'))).dy;
       expect(openHeroDy, lessThan(restingHeroDy));
@@ -400,7 +400,7 @@ void main() {
         await tester.pumpWidget(buildShell(0.0));
         await tester.pumpAndSettle();
 
-        final heroFinder = find.text('今天想做点什么？');
+        final heroFinder = find.text('静候此刻，想从哪里开始？');
         final composerFinder = find.byType(TextField);
         expect(heroFinder, findsOneWidget);
 

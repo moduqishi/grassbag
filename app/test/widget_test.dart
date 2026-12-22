@@ -67,7 +67,7 @@ void main() {
 
       // Zero fake placeholder sessions or turns on fresh disconnected launch
       expect(find.text('修复导出 PDF 模糊问题'), findsNothing);
-      expect(find.text('今天想做点什么？'), findsOneWidget);
+      expect(find.text('静候此刻，想从哪里开始？'), findsOneWidget);
       expect(find.text('标准模式'), findsOneWidget);
       expect(find.text('工作区内修改'), findsOneWidget);
 

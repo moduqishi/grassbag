@@ -43,11 +43,17 @@ Future<void> _loadRealChineseFonts() async {
     }
   }
 
+  final songti = <String>[
+    '/System/Library/Fonts/Supplemental/Songti.ttc',
+    '/System/Library/AssetsV2/com_apple_MobileAsset_Font8/6372627020b45393e500bb1661c460d4a93aff49.asset/AssetData/LiSongPro.ttf',
+  ];
   final cjk = <String>[
     '/System/Library/Fonts/Hiragino Sans GB.ttc',
     '/System/Library/Fonts/STHeiti Medium.ttc',
     '/System/Library/Fonts/STHeiti Light.ttc',
   ];
+  await tryLoad('Songti SC', songti);
+  await tryLoad('STSong', songti);
   await tryLoad('SFPro', ['/System/Library/Fonts/SFNS.ttf']);
   await tryLoad('Hiragino Sans GB', cjk);
   await tryLoad('HiraginoSansGB', cjk);
@@ -229,9 +235,9 @@ void main() {
     GrassBagController.disableAutoAppUpdateCheck = false;
   });
 
-  group('Apple Minimal Home Welcome Redesign', () {
+  group('Quiet Zen Gallery Home Welcome Redesign (Concept E Native Palette)', () {
     testWidgets(
-      'renders crystal Liquid Glass mascot emblem, centered dual floating glass capsules, and zero suggestion cards',
+      'renders frameless floating mascot, Songti poetic headline, single workspace glass capsule, borderless mist micro-row, and zero suggestion cards',
       (tester) async {
         tester.view.physicalSize = const Size(393, 852);
         tester.view.devicePixelRatio = 1.0;
@@ -277,7 +283,7 @@ void main() {
         }
         expect(find.byTooltip('轻点切换使用提示'), findsNothing);
 
-        // 2. Crystal Liquid Glass mascot emblem houses GrassBagMascot
+        // 2. Frameless floating GrassBagMascot (NO glass box / squircle tray)
         final mascotFinder = find.descendant(
           of: find.byType(ChatEmptyState),
           matching: find.byType(GrassBagMascot),
@@ -288,14 +294,16 @@ void main() {
             of: mascotFinder,
             matching: find.byType(GrassBagFresnelGlassSurface),
           ),
-          findsOneWidget,
+          findsNothing,
         );
 
-        // 3. Apple Keynote display headline typography (w500, refined letter-spacing)
-        final headlineFinder = find.text('今天想做点什么？');
+        // 3. Poetic Songti editorial headline typography (w400, Songti SC fallback)
+        final headlineFinder = find.text('静候此刻，想从哪里开始？');
         expect(headlineFinder, findsOneWidget);
         final headlineWidget = tester.widget<Text>(headlineFinder);
-        expect(headlineWidget.style?.fontWeight, FontWeight.w500);
+        expect(headlineWidget.style?.fontWeight, FontWeight.w400);
+        expect(headlineWidget.style?.fontFamily, 'Songti SC');
+        expect(headlineWidget.style?.fontFamilyFallback, contains('Songti SC'));
 
         // 4. Poised golden-horizon composition: balanced sky & floor, generous Toast clearance
         final mascotRect = tester.getRect(mascotFinder);
@@ -306,20 +314,37 @@ void main() {
         final composerRect = tester.getRect(
           find.byKey(const ValueKey('composer-pill')),
         );
-        expect(mascotRect.center.dy, inInclusiveRange(220.0, 340.0));
-        expect(dockRect.top - headlineRect.bottom, inInclusiveRange(18.0, 40.0));
+        expect(mascotRect.center.dy, inInclusiveRange(220.0, 360.0));
+        expect(dockRect.top - headlineRect.bottom, inInclusiveRange(22.0, 56.0));
         expect(dockRect.bottom, lessThan(composerRect.top));
         expect(composerRect.top - dockRect.bottom, greaterThan(100.0));
 
-        // 5. Two-tier Liquid Glass capsules: 40px Hero Workspace pill above 38px secondary segmented pill
-        final wsRect =
-            tester.getRect(find.byKey(const ValueKey('empty-workspace-anchor')));
-        final presetRect =
-            tester.getRect(find.byKey(const ValueKey('empty-chat-preset')));
-        final permRect =
-            tester.getRect(find.byKey(const ValueKey('empty-chat-permission')));
-        final tempRect =
-            tester.getRect(find.byKey(const ValueKey('empty-temp-chat-toggle')));
+        // 5. Single sleek workspace Liquid Glass capsule above borderless weightless mist micro-row
+        final wsAnchor = find.byKey(const ValueKey('empty-workspace-anchor'));
+        final presetFinder = find.byKey(const ValueKey('empty-chat-preset'));
+        final permFinder = find.byKey(const ValueKey('empty-chat-permission'));
+        final tempFinder = find.byKey(const ValueKey('empty-temp-chat-toggle'));
+
+        expect(
+          find.descendant(
+            of: wsAnchor,
+            matching: find.byType(GrassBagFresnelGlassSurface),
+          ),
+          findsOneWidget,
+        );
+        // Mist row has ZERO outer glass box at rest
+        expect(
+          find.ancestor(
+            of: presetFinder,
+            matching: find.byType(GrassBagFresnelGlassSurface),
+          ),
+          findsNothing,
+        );
+
+        final wsRect = tester.getRect(wsAnchor);
+        final presetRect = tester.getRect(presetFinder);
+        final permRect = tester.getRect(permFinder);
+        final tempRect = tester.getRect(tempFinder);
 
         expect(wsRect.width, lessThan(200.0));
         expect(wsRect.center.dx, closeTo(393.0 / 2.0, 1.5));
@@ -379,10 +404,11 @@ void main() {
         Navigator.of(tester.element(find.byType(ChatEmptyState))).pop();
         await tester.pumpAndSettle();
 
-        // Tap temporary chat segment -> activates incognito state + concentric lit pill
+        // Tap temporary chat item -> activates incognito state + tinted micro-pill
         await tester.tap(find.byKey(const ValueKey('empty-temp-chat-toggle')));
         await tester.pumpAndSettle();
         expect(container.read(appProvider).isTemporaryChat, isTrue);
+        expect(find.text('片刻私语，阅后无痕'), findsOneWidget);
         expect(find.text('临时聊天'), findsWidgets);
         expect(find.text('退出临时聊天'), findsOneWidget);
         expect(find.textContaining('原件不删，工作区外的修改不撤回'), findsOneWidget);
@@ -391,7 +417,7 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('empty-workspace-anchor')));
         await tester.pumpAndSettle();
         expect(container.read(appProvider).isTemporaryChat, isFalse);
-        expect(find.text('今天想做点什么？'), findsOneWidget);
+        expect(find.text('静候此刻，想从哪里开始？'), findsOneWidget);
         expect(suggestionCalls, 0);
         expect(tester.takeException(), isNull);
         // Drain auto-dismiss toast timers cleanly
@@ -467,7 +493,7 @@ void main() {
           );
           await tester.pumpAndSettle();
           expect(tester.takeException(), isNull);
-          expect(find.text('今天想做点什么？'), findsOneWidget);
+          expect(find.text('静候此刻，想从哪里开始？'), findsOneWidget);
           expect(find.byKey(const ValueKey('empty-workspace-anchor')), findsOneWidget);
           await tester.pumpWidget(const SizedBox.shrink());
           container.dispose();

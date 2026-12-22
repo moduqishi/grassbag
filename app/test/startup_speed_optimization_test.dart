@@ -596,12 +596,12 @@ void main() {
           }
         }
         expect(find.byKey(const ValueKey('splash_overlay')), findsNothing);
-        expect(find.text('今天想做点什么？'), findsOneWidget);
+        expect(find.text('静候此刻，想从哪里开始？'), findsOneWidget);
         expect(find.byKey(const ValueKey('empty-workspace-anchor')), findsOneWidget);
         expect(find.text('看看工作区'), findsNothing);
 
         // Record exact Y positions on the VERY FIRST FRAME after the splash animation finishes!
-        final initialHeroDy = tester.getTopLeft(find.text('今天想做点什么？')).dy;
+        final initialHeroDy = tester.getTopLeft(find.text('静候此刻，想从哪里开始？')).dy;
         final initialDockDy =
             tester.getTopLeft(find.byKey(const ValueKey('empty-quiet-context-dock'))).dy;
         final initialComposerDy = tester.getTopLeft(find.byType(TextField)).dy;
@@ -609,7 +609,7 @@ void main() {
         // Pump 10 post-splash frames -> ZERO delayed measurement bounce!
         for (int i = 0; i < 10; i++) {
           await tester.pump(const Duration(milliseconds: 16));
-          expect((tester.getTopLeft(find.text('今天想做点什么？')).dy - initialHeroDy).abs(), lessThanOrEqualTo(0.5));
+          expect((tester.getTopLeft(find.text('静候此刻，想从哪里开始？')).dy - initialHeroDy).abs(), lessThanOrEqualTo(0.5));
           expect((tester.getTopLeft(find.byKey(const ValueKey('empty-quiet-context-dock'))).dy - initialDockDy).abs(), lessThanOrEqualTo(0.5));
           expect((tester.getTopLeft(find.byType(TextField)).dy - initialComposerDy).abs(), lessThanOrEqualTo(0.5));
         }
@@ -629,7 +629,7 @@ void main() {
         );
         for (int i = 0; i < 15; i++) {
           await tester.pump(const Duration(milliseconds: 16));
-          expect((tester.getTopLeft(find.text('今天想做点什么？')).dy - initialHeroDy).abs(), lessThanOrEqualTo(0.5));
+          expect((tester.getTopLeft(find.text('静候此刻，想从哪里开始？')).dy - initialHeroDy).abs(), lessThanOrEqualTo(0.5));
           expect((tester.getTopLeft(find.byKey(const ValueKey('empty-quiet-context-dock'))).dy - initialDockDy).abs(), lessThanOrEqualTo(0.5));
           expect((tester.getTopLeft(find.byType(TextField)).dy - initialComposerDy).abs(), lessThanOrEqualTo(0.5));
         }

@@ -254,19 +254,30 @@ void main() {
         expect(find.text('跑一遍测试'), findsNothing);
         expect(find.byTooltip('轻点切换使用提示'), findsNothing);
 
-        // 5. Toggling Temporary Chat on narrow 360dp phone keeps segmented capsule aligned with zero overflow
+        // 5. Toggling Temporary Chat on narrow 360dp phone omits the middle exit/workspace capsule
+        // and keeps the mist row aligned with zero overflow; tapping '临时聊天' again exits cleanly.
         await tester.tap(find.byKey(const ValueKey('empty-temp-chat-toggle')));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
         expect(tester.takeException(), isNull);
-        expect(find.text('退出临时聊天'), findsWidgets);
+        expect(find.text('片刻私语，阅后无痕'), findsOneWidget);
+        expect(find.text('退出临时聊天'), findsNothing);
+        expect(find.byKey(const ValueKey('empty-workspace-anchor')), findsNothing);
 
         final presetAfter = tester.getRect(find.byKey(const ValueKey('empty-chat-preset')));
         final tempAfter = tester.getRect(find.byKey(const ValueKey('empty-temp-chat-toggle')));
         expect((presetAfter.center.dy - tempAfter.center.dy).abs(), lessThan(1.5));
 
-        // Drain auto-dismiss toast timer cleanly
-        await tester.pump(const Duration(seconds: 4));
+        await tester.tap(find.byKey(const ValueKey('empty-temp-chat-toggle')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(tester.takeException(), isNull);
+        expect(find.text('静候此刻，想从哪里开始？'), findsOneWidget);
+        expect(find.byKey(const ValueKey('empty-workspace-anchor')), findsOneWidget);
+
+        // Drain auto-dismiss toast and temporary-chat cleanup timers cleanly
+        await tester.pump(const Duration(seconds: 7));
+        await tester.pump(const Duration(seconds: 6));
       },
     );
   });

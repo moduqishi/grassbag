@@ -183,12 +183,15 @@ class ChatEmptyState extends ConsumerWidget {
     final narrowScreen = mediaSize.width < 378.0;
 
     // Quiet Zen Gallery vertical rhythm:
-    // 56px Frameless Mascot -> 23px -> 22.5px Songti Poetic Headline -> 13px -> 26x0.9px Hairline -> 26px (+4px hit inset = 30px visual) -> 36px Glass Capsule -> 13px -> Weightless Mist Row
+    // Normal: 56px Frameless Mascot -> 23px -> 22.5px Songti Poetic Headline -> 13px -> 26x0.9px Hairline -> 26px (+4px hit inset = 30px visual) -> 36px Glass Capsule -> 13px -> Weightless Mist Row
+    // Temporary: 56px Frameless Mascot (dusk badge) -> 23px -> 22.5px Songti Headline -> 13px -> 26x0.9px Hairline -> 12px -> Quiet Cleanup Notice -> 22px (+6px hit inset = 28px visual) -> Weightless Mist Row (omits middle capsule)
     final mascotSize = ultraCompactStage ? 46.0 : (compactStage ? 52.0 : 56.0);
     final heroTitleSize = ultraCompactStage ? 19.5 : (compactStage ? 21.0 : 22.5);
     final afterMascotGap = ultraCompactStage ? 14.0 : (compactStage ? 19.0 : 23.0);
     final headlineToHairlineGap = ultraCompactStage ? 10.0 : 13.0;
-    final heroToControlsGap = ultraCompactStage ? 16.0 : (compactStage ? 22.0 : 26.0);
+    final heroToControlsGap = state.isTemporaryChat
+        ? (ultraCompactStage ? 14.0 : (compactStage ? 18.0 : 22.0))
+        : (ultraCompactStage ? 16.0 : (compactStage ? 22.0 : 26.0));
 
     final lightHeadlineInk = highContrast
         ? t.text
@@ -268,7 +271,7 @@ class ChatEmptyState extends ConsumerWidget {
             ),
             if (state.isTemporaryChat)
               Padding(
-                padding: const EdgeInsets.only(top: 10.0),
+                padding: EdgeInsets.only(top: ultraCompactStage ? 9.0 : 12.0),
                 child: Text(
                   '退出时清理聊天、附件和临时工作区。\n原件不删，工作区外的修改不撤回。',
                   textAlign: TextAlign.center,
@@ -504,37 +507,34 @@ class ChatEmptyState extends ConsumerWidget {
       return const SizedBox.shrink();
     }
 
-    // ─── 4. Weightless Two-Row Artisan Control Cluster ───────────────────────
-    // Row 1: Single sleek 36px Liquid Glass Workspace Micro-Capsule (44px hit target)
+    // ─── 4. Weightless Artisan Control Cluster ───────────────────────────────
+    // Row 1 (normal mode only): Single sleek 36px Liquid Glass Workspace Micro-Capsule (44px hit target).
+    // Omitted in temporary chat mode (temporary chat runs in an isolated workspace and cannot switch workspaces;
+    // users exit cleanly via the highlighted「临时聊天」mist chip below or top-bar controls).
     // Row 2: Borderless weightless mist micro-label row (标准模式 · 工作区内修改 · 临时聊天)
     final workspaceConnecting = !state.isTemporaryChat &&
         (isLocalTransientBooting ||
             isHostTransientConnecting ||
             state.hydratingDomains);
-    final workspaceLabel = state.isTemporaryChat
-        ? '退出临时聊天'
-        : (state.activeWorkspace.isEmpty
-            ? (workspaceConnecting
-                ? (state.hostIsLocal ? '连接本机…' : '连接 ${state.hostName}…')
-                : '选择工作区')
-            : (state.hostIsLocal
-                ? state.activeWorkspace
-                : '${state.activeWorkspace} · ${state.hostName}'));
+    final workspaceLabel = state.activeWorkspace.isEmpty
+        ? (workspaceConnecting
+            ? (state.hostIsLocal ? '连接本机…' : '连接 ${state.hostName}…')
+            : '选择工作区')
+        : (state.hostIsLocal
+            ? state.activeWorkspace
+            : '${state.activeWorkspace} · ${state.hostName}');
 
     final workspaceMicroCapsule = _WorkspaceZenCapsule(
       key: const ValueKey('empty-workspace-anchor'),
       label: workspaceLabel,
       tier: effectiveTier,
       highContrast: highContrast,
-      isTemporaryChat: state.isTemporaryChat,
       isConnecting: workspaceConnecting && state.activeWorkspace.isNotEmpty,
-      tooltip: state.isTemporaryChat ? '退出临时聊天并清理临时内容' : '切换当前工作区',
-      onTap: state.isTemporaryChat
-          ? () => ctrl.exitTemporaryChat()
-          : () => (state.activeWorkspace.isEmpty &&
-                  (isHostTransientConnecting || state.hydratingDomains))
-              ? showHostQuickSheet(context, ref)
-              : showWorkspaceSheet(context, ref),
+      tooltip: '切换当前工作区',
+      onTap: () => (state.activeWorkspace.isEmpty &&
+              (isHostTransientConnecting || state.hydratingDomains))
+          ? showHostQuickSheet(context, ref)
+          : showWorkspaceSheet(context, ref),
     );
 
     final mistTextScale = MediaQuery.textScalerOf(context).scale(12.5) / 12.5;
@@ -618,8 +618,10 @@ class ChatEmptyState extends ConsumerWidget {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
-          workspaceMicroCapsule,
-          SizedBox(height: ultraCompactStage ? 4.0 : 6.0),
+          if (!state.isTemporaryChat) ...[
+            workspaceMicroCapsule,
+            SizedBox(height: ultraCompactStage ? 4.0 : 6.0),
+          ],
           weightlessMistRow,
         ],
       ),
@@ -1625,7 +1627,6 @@ class _WorkspaceZenCapsule extends StatelessWidget {
     required this.label,
     required this.tier,
     required this.highContrast,
-    required this.isTemporaryChat,
     required this.isConnecting,
     required this.tooltip,
     required this.onTap,
@@ -1634,7 +1635,6 @@ class _WorkspaceZenCapsule extends StatelessWidget {
   final String label;
   final GrassBagGlassTier tier;
   final bool highContrast;
-  final bool isTemporaryChat;
   final bool isConnecting;
   final String tooltip;
   final VoidCallback onTap;
@@ -1644,60 +1644,37 @@ class _WorkspaceZenCapsule extends StatelessWidget {
     final t = GrassBagTokens.of(context);
     final isSolid = tier == GrassBagGlassTier.solid;
     final isFrosted = tier == GrassBagGlassTier.frosted;
-    final accent = isTemporaryChat ? t.dusk : t.primary;
+    final accent = t.primary;
 
     final Color fill;
     if (highContrast || isSolid) {
-      fill = isTemporaryChat
-          ? Color.alphaBlend(
-              t.dusk.withValues(alpha: t.isDark ? 0.22 : 0.12),
-              t.cardSolid,
-            )
-          : t.cardSolid;
-    } else if (isTemporaryChat) {
-      fill = t.dusk.withValues(
-        alpha: t.isDark
-            ? (isFrosted ? 0.24 : 0.17)
-            : (isFrosted ? 0.16 : 0.10),
-      );
+      fill = t.cardSolid;
     } else if (t.isDark) {
       fill = Colors.white.withValues(alpha: isFrosted ? 0.13 : 0.075);
     } else {
       fill = Colors.white.withValues(alpha: isFrosted ? 0.92 : 0.78);
     }
 
-    final Color fg = isTemporaryChat
-        ? (t.isDark ? Colors.white.withValues(alpha: 0.95) : t.dusk)
-        : (highContrast
-            ? t.text
-            : (t.isDark
-                ? const Color(0xFFEAF2FC)
-                : Color.lerp(t.text, const Color(0xFF142434), 0.22)!));
-    final Color iconColor = isTemporaryChat
-        ? (t.isDark ? Colors.white.withValues(alpha: 0.92) : t.dusk)
-        : (highContrast
-            ? t.text
-            : (t.isDark
-                ? Color.lerp(t.primaryHi, Colors.white, 0.34)!
-                    .withValues(alpha: 0.84)
-                : Color.lerp(t.primary, t.text2, 0.35)!
-                    .withValues(alpha: 0.82)));
-    final Color chevronColor = isTemporaryChat
-        ? (t.isDark
-            ? Colors.white.withValues(alpha: 0.72)
-            : t.dusk.withValues(alpha: 0.72))
-        : (highContrast
-            ? t.text2
-            : t.text.withValues(alpha: t.isDark ? 0.44 : 0.38));
+    final Color fg = highContrast
+        ? t.text
+        : (t.isDark
+            ? const Color(0xFFEAF2FC)
+            : Color.lerp(t.text, const Color(0xFF142434), 0.22)!);
+    final Color iconColor = highContrast
+        ? t.text
+        : (t.isDark
+            ? Color.lerp(t.primaryHi, Colors.white, 0.34)!.withValues(alpha: 0.84)
+            : Color.lerp(t.primary, t.text2, 0.35)!.withValues(alpha: 0.82));
+    final Color chevronColor = highContrast
+        ? t.text2
+        : t.text.withValues(alpha: t.isDark ? 0.44 : 0.38);
 
     final scaleFactor = MediaQuery.textScalerOf(context).scale(13.5) / 13.5;
     final innerRow = Row(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.center,
       children: [
-        if (isTemporaryChat)
-          Icon(CupertinoIcons.eye_slash_fill, size: 13.0, color: iconColor)
-        else if (isConnecting)
+        if (isConnecting)
           GrassBagStatusDot(color: t.primary, pulsing: true, size: 6.5)
         else
           Icon(CupertinoIcons.folder, size: 13.0, color: iconColor),
@@ -1723,7 +1700,7 @@ class _WorkspaceZenCapsule extends StatelessWidget {
         ),
         const SizedBox(width: 6.0),
         Icon(
-          isTemporaryChat ? CupertinoIcons.xmark : CupertinoIcons.chevron_down,
+          CupertinoIcons.chevron_down,
           size: 11.0,
           color: chevronColor,
         ),

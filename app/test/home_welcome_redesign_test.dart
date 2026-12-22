@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
 
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -354,6 +355,39 @@ void main() {
         expect(permRect.left, greaterThan(presetRect.right));
         expect(tempRect.left, greaterThan(permRect.right));
 
+        // 6. Temporary chat welcome omits redundant middle '退出临时聊天' / workspace capsule,
+        // keeps balanced vertical rhythm, and exits cleanly via either mist chip or top bar
+        await tester.tap(tempFinder);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(tester.takeException(), isNull);
+        expect(container.read(appProvider).isTemporaryChat, isTrue);
+        expect(find.text('片刻私语，阅后无痕'), findsOneWidget);
+        expect(find.text('退出临时聊天'), findsNothing);
+        expect(wsAnchor, findsNothing);
+        final tempMascotRect = tester.getRect(mascotFinder);
+        expect((tempMascotRect.center.dy - mascotRect.center.dy).abs(), lessThan(14.0));
+
+        // Exit via highlighted '临时聊天' mist chip
+        await tester.tap(tempFinder);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(container.read(appProvider).isTemporaryChat, isFalse);
+        expect(wsAnchor, findsOneWidget);
+
+        // Re-enter temporary chat and exit via top-bar new-chat button
+        await tester.tap(tempFinder);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(container.read(appProvider).isTemporaryChat, isTrue);
+        await tester.tap(find.byIcon(CupertinoIcons.square_pencil).first);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(container.read(appProvider).isTemporaryChat, isFalse);
+        expect(find.text('静候此刻，想从哪里开始？'), findsOneWidget);
+        expect(wsAnchor, findsOneWidget);
+
+        await tester.pump(const Duration(seconds: 6));
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(milliseconds: 200));
       },
@@ -404,20 +438,27 @@ void main() {
         Navigator.of(tester.element(find.byType(ChatEmptyState))).pop();
         await tester.pumpAndSettle();
 
-        // Tap temporary chat item -> activates incognito state + tinted micro-pill
+        // Tap temporary chat item -> activates incognito state + tinted micro-pill,
+        // omitting the middle workspace capsule (no redundant '退出临时聊天' button).
+        final mascotBeforeTemp = tester.getRect(find.byType(GrassBagMascot));
         await tester.tap(find.byKey(const ValueKey('empty-temp-chat-toggle')));
         await tester.pumpAndSettle();
         expect(container.read(appProvider).isTemporaryChat, isTrue);
         expect(find.text('片刻私语，阅后无痕'), findsOneWidget);
         expect(find.text('临时聊天'), findsWidgets);
-        expect(find.text('退出临时聊天'), findsOneWidget);
+        expect(find.text('退出临时聊天'), findsNothing);
+        expect(find.byKey(const ValueKey('empty-workspace-anchor')), findsNothing);
         expect(find.textContaining('原件不删，工作区外的修改不撤回'), findsOneWidget);
+        // Vertical rhythm stays optically balanced with normal mode (minimal mascot shift)
+        final mascotInTemp = tester.getRect(find.byType(GrassBagMascot));
+        expect((mascotInTemp.center.dy - mascotBeforeTemp.center.dy).abs(), lessThan(14.0));
 
-        // Tap workspace anchor ('退出临时聊天') -> exits temporary chat
-        await tester.tap(find.byKey(const ValueKey('empty-workspace-anchor')));
+        // Tap highlighted '临时聊天' mist chip again -> exits temporary chat cleanly
+        await tester.tap(find.byKey(const ValueKey('empty-temp-chat-toggle')));
         await tester.pumpAndSettle();
         expect(container.read(appProvider).isTemporaryChat, isFalse);
         expect(find.text('静候此刻，想从哪里开始？'), findsOneWidget);
+        expect(find.byKey(const ValueKey('empty-workspace-anchor')), findsOneWidget);
         expect(suggestionCalls, 0);
         expect(tester.takeException(), isNull);
         // Drain auto-dismiss toast timers cleanly

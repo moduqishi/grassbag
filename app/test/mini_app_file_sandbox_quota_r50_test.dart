@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -544,5 +545,276 @@ void main() {
       expect(outsideSecret.existsSync(), isTrue);
       expect(outsideSecret.readAsStringSync(), 'SAFE');
     });
+  });
+
+  group('MiniAppFileSandbox.syncPackageFiles sync microtask, atomic write & TOCTOU guards (R51-A3)', () {
+    List<String> findTempFilesSync(String rootPath) {
+      final root = Directory(rootPath);
+      if (FileSystemEntity.typeSync(rootPath, followLinks: false) !=
+          FileSystemEntityType.directory) {
+        return const <String>[];
+      }
+      final found = <String>[];
+      final stack = <Directory>[root];
+      while (stack.isNotEmpty) {
+        final dir = stack.removeLast();
+        for (final entity in dir.listSync(recursive: false, followLinks: false)) {
+          final type = FileSystemEntity.typeSync(entity.path, followLinks: false);
+          final name = entity.path.replaceAll('\\', '/').split('/').last;
+          if (name.startsWith('.gb_sync_') || name.endsWith('.tmp')) {
+            found.add(entity.path);
+          }
+          if (type == FileSystemEntityType.directory) {
+            stack.add(Directory(entity.path));
+          }
+        }
+      }
+      return found;
+    }
+
+    testWidgets(
+      'syncPackageFiles completes inside FakeAsync without tester.runAsync and leaves no temp files',
+      (tester) async {
+        final sandbox = MiniAppFileSandbox(
+          uniqueAppId('r51_fake_async'),
+          maxSingleFileBytes: 1024,
+          maxSandboxTotalBytes: 4096,
+        );
+        addTearDown(() {
+          final root = Directory(sandbox.rootPath);
+          if (root.existsSync()) {
+            root.deleteSync(recursive: true);
+          }
+        });
+
+        final iconBytes = Uint8List.fromList(<int>[0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+        var completed = false;
+        Object? caughtError;
+        sandbox.syncPackageFiles(<String, String>{
+          'index.tsx': 'export default function App() { return null; }',
+          'assets/icons/app.png':
+              'data:image/png;base64,${base64Encode(iconBytes)}',
+        }).then((_) {
+          completed = true;
+        }, onError: (Object error) {
+          caughtError = error;
+        });
+
+        // A single FakeAsync pump must resolve syncPackageFiles without tester.runAsync.
+        await tester.pump();
+        expect(caughtError, isNull);
+        expect(completed, isTrue);
+        expect(
+          sandbox.readAsStringSync('index.tsx'),
+          'export default function App() { return null; }',
+        );
+        expect(sandbox.readAsBytesSync('assets/icons/app.png'), equals(iconBytes));
+        expect(findTempFilesSync(sandbox.rootPath), isEmpty);
+
+        // Direct await for re-sync overwrite inside FakeAsync must also complete immediately.
+        await sandbox.syncPackageFiles(<String, String>{
+          'index.tsx': 'export default function App() { return "v2"; }',
+        });
+        expect(
+          sandbox.readAsStringSync('index.tsx'),
+          'export default function App() { return "v2"; }',
+        );
+        expect(findTempFilesSync(sandbox.rootPath), isEmpty);
+      },
+    );
+
+    test(
+      'syncPackageFiles resolves in the invoking microtask before subsequent scheduled microtasks',
+      () async {
+        final sandbox = MiniAppFileSandbox(
+          uniqueAppId('r51_microtask'),
+          maxSingleFileBytes: 1024,
+          maxSandboxTotalBytes: 4096,
+        );
+        addTearDown(() async => sandbox.purgeSandbox());
+
+        final order = <String>[];
+        final future = sandbox.syncPackageFiles(<String, String>{
+          'a/b/main.tsx': 'console.log("hi");',
+        }).then((_) {
+          order.add('sync_done');
+        });
+        scheduleMicrotask(() => order.add('after_sync'));
+
+        await future;
+        // Let the follow-up microtask flush as well.
+        await Future<void>.microtask(() {});
+        expect(order, <String>['sync_done', 'after_sync']);
+        expect(sandbox.readAsStringSync('a/b/main.tsx'), 'console.log("hi");');
+        expect(findTempFilesSync(sandbox.rootPath), isEmpty);
+      },
+    );
+
+    test(
+      'syncPackageFiles preserves original file and cleans up temp file on mid-write interruption',
+      () async {
+        final sandbox = MiniAppFileSandbox(
+          uniqueAppId('r51_interrupt'),
+          maxSingleFileBytes: 1024,
+          maxSandboxTotalBytes: 4096,
+        );
+        addTearDown(() async => sandbox.purgeSandbox());
+
+        await sandbox.syncPackageFiles(<String, String>{
+          'app.tsx': 'ORIGINAL_V1',
+        });
+        expect(sandbox.readAsStringSync('app.tsx'), 'ORIGINAL_V1');
+
+        String? observedTempPath;
+        sandbox.debugBeforeAtomicRename = (String targetPath, String tempPath) {
+          observedTempPath = tempPath;
+          expect(File(tempPath).existsSync(), isTrue);
+          expect(File(tempPath).parent.path, File(targetPath).parent.path);
+          expect(File(tempPath).readAsStringSync(), 'CORRUPTED_V2');
+          // Original target must still contain V1 until atomic rename completes.
+          expect(File(targetPath).readAsStringSync(), 'ORIGINAL_V1');
+          throw const FileSystemException('simulated write interruption');
+        };
+
+        await expectLater(
+          () => sandbox.syncPackageFiles(<String, String>{
+            'app.tsx': 'CORRUPTED_V2',
+          }),
+          throwsA(isA<FileSystemException>()),
+        );
+
+        expect(observedTempPath, isNotNull);
+        expect(
+          FileSystemEntity.typeSync(observedTempPath!, followLinks: false),
+          FileSystemEntityType.notFound,
+        );
+        expect(sandbox.readAsStringSync('app.tsx'), 'ORIGINAL_V1');
+        expect(findTempFilesSync(sandbox.rootPath), isEmpty);
+      },
+    );
+
+    test(
+      'syncPackageFiles blocks TOCTOU symlink and directory swaps before atomic rename without leaking temp files',
+      () async {
+        final sandbox = MiniAppFileSandbox(
+          uniqueAppId('r51_toctou'),
+          maxSingleFileBytes: 1024,
+          maxSandboxTotalBytes: 4096,
+        );
+        final outsideDir = await Directory.systemTemp.createTemp('gb_r51_toctou_out_');
+        addTearDown(() async {
+          await sandbox.purgeSandbox();
+          if (await outsideDir.exists()) {
+            await outsideDir.delete(recursive: true);
+          }
+        });
+
+        final outsideSecret = File('${outsideDir.path}/secret.txt')
+          ..writeAsStringSync('OUTSIDE_SAFE');
+
+        // Case A: target replaced with a symlink right before rename.
+        var symlinkSupported = true;
+        final probeLink = Link('${outsideDir.path}/probe_link');
+        try {
+          probeLink.createSync(outsideSecret.path);
+          probeLink.deleteSync();
+        } on FileSystemException {
+          symlinkSupported = false;
+        }
+
+        if (symlinkSupported) {
+          await sandbox.syncPackageFiles(<String, String>{
+            'target.txt': 'INITIAL',
+          });
+          sandbox.debugBeforeAtomicRename = (String targetPath, String tempPath) {
+            File(targetPath).deleteSync();
+            Link(targetPath).createSync(outsideSecret.path);
+          };
+
+          await expectLater(
+            () => sandbox.syncPackageFiles(<String, String>{
+              'target.txt': 'OVERWRITTEN',
+            }),
+            throwsA(isA<FileSystemException>()),
+          );
+          expect(outsideSecret.readAsStringSync(), 'OUTSIDE_SAFE');
+          expect(
+            FileSystemEntity.typeSync('${sandbox.rootPath}/target.txt', followLinks: false),
+            FileSystemEntityType.link,
+          );
+          expect(findTempFilesSync(sandbox.rootPath), isEmpty);
+        }
+
+        // Case B: target replaced with a directory right before rename.
+        sandbox.debugBeforeAtomicRename = null;
+        await sandbox.syncPackageFiles(<String, String>{
+          'dir_race.txt': 'BEFORE_DIR',
+        });
+        sandbox.debugBeforeAtomicRename = (String targetPath, String tempPath) {
+          File(targetPath).deleteSync();
+          Directory(targetPath).createSync();
+        };
+
+        await expectLater(
+          () => sandbox.syncPackageFiles(<String, String>{
+            'dir_race.txt': 'AFTER_DIR',
+          }),
+          throwsA(isA<FileSystemException>()),
+        );
+        expect(
+          FileSystemEntity.typeSync('${sandbox.rootPath}/dir_race.txt', followLinks: false),
+          FileSystemEntityType.directory,
+        );
+        expect(findTempFilesSync(sandbox.rootPath), isEmpty);
+      },
+    );
+
+    test(
+      'syncPackageFiles rejects symlink parent directories before writing any file in the batch',
+      () async {
+        final sandbox = MiniAppFileSandbox(
+          uniqueAppId('r51_parent_symlink'),
+          maxSingleFileBytes: 1024,
+          maxSandboxTotalBytes: 4096,
+        );
+        final outsideDir = await Directory.systemTemp.createTemp('gb_r51_parent_out_');
+        addTearDown(() async {
+          await sandbox.purgeSandbox();
+          if (await outsideDir.exists()) {
+            await outsideDir.delete(recursive: true);
+          }
+        });
+
+        await sandbox.createDirectory('Documents');
+        try {
+          Link('${sandbox.rootPath}/ext_parent').createSync(outsideDir.path);
+          Link('${sandbox.rootPath}/in_parent').createSync(sandbox.documentsPath);
+        } on FileSystemException {
+          return;
+        }
+
+        await expectLater(
+          () => sandbox.syncPackageFiles(<String, String>{
+            'clean.txt': 'should_not_be_written',
+            'ext_parent/pwn.txt': 'escaped',
+          }),
+          throwsA(isA<FileSystemException>()),
+        );
+        expect(sandbox.existsSync('clean.txt'), isFalse);
+        expect(File('${outsideDir.path}/pwn.txt').existsSync(), isFalse);
+        expect(findTempFilesSync(sandbox.rootPath), isEmpty);
+
+        await expectLater(
+          () => sandbox.syncPackageFiles(<String, String>{
+            'clean2.txt': 'should_not_be_written',
+            'in_parent/nested/file.txt': 'via_symlink_parent',
+          }),
+          throwsA(isA<FileSystemException>()),
+        );
+        expect(sandbox.existsSync('clean2.txt'), isFalse);
+        expect(sandbox.existsSync('Documents/nested/file.txt'), isFalse);
+        expect(findTempFilesSync(sandbox.rootPath), isEmpty);
+      },
+    );
   });
 }

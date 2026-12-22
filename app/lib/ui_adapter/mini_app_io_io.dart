@@ -1820,6 +1820,11 @@ class MiniAppFileSandbox {
   /// Maximum total regular-file bytes allowed across this mini-app's sandbox directory.
   final int maxSandboxTotalBytes;
 
+  /// Optional test hook invoked after a temp file is written and flushed in
+  /// [syncPackageFiles], immediately before final target-type verification and
+  /// atomic rename. Intended exclusively for deterministic TOCTOU and failure tests.
+  void Function(String targetPath, String tempPath)? debugBeforeAtomicRename;
+
   static String get _basePath =>
       '${_stripTrailingSlash(_normalizeSlashes(Directory.systemTemp.path))}/grassbag_miniapps';
 
@@ -2591,6 +2596,22 @@ class MiniAppFileSandbox {
   }
 
   void _ensureBaseSync() {
+    final rootType = FileSystemEntity.typeSync(_rootDir.path, followLinks: false);
+    if (rootType == FileSystemEntityType.link) {
+      throw FileSystemException('安全策略拦截：沙盒根目录为符号链接', _rootDir.path);
+    }
+    if (rootType != FileSystemEntityType.notFound &&
+        rootType != FileSystemEntityType.directory) {
+      throw FileSystemException('沙盒根目录不是目录', _rootDir.path);
+    }
+    final docsType = FileSystemEntity.typeSync(documentsPath, followLinks: false);
+    if (docsType == FileSystemEntityType.link) {
+      throw FileSystemException('安全策略拦截：沙盒 Documents 目录为符号链接', documentsPath);
+    }
+    final tmpType = FileSystemEntity.typeSync(tempPath, followLinks: false);
+    if (tmpType == FileSystemEntityType.link) {
+      throw FileSystemException('安全策略拦截：沙盒 tmp 目录为符号链接', tempPath);
+    }
     Directory(documentsPath).createSync(recursive: true);
     Directory(tempPath).createSync(recursive: true);
   }
@@ -2862,11 +2883,220 @@ class MiniAppFileSandbox {
     };
   }
 
+  void _assertExistingParentsNoSymlinkSync(
+    String resolvedFilePath,
+    String displayPath,
+  ) {
+    final root = _stripTrailingSlash(_normalizeSlashes(_rootDir.path));
+    final normalizedTarget = _stripTrailingSlash(_normalizeSlashes(resolvedFilePath));
+    if (normalizedTarget == root || !normalizedTarget.startsWith('$root/')) {
+      throw FileSystemException('目标路径不是普通文件', displayPath);
+    }
+    final rootType = FileSystemEntity.typeSync(root, followLinks: false);
+    if (rootType == FileSystemEntityType.link) {
+      throw FileSystemException('安全策略拦截：沙盒根目录为符号链接', displayPath);
+    }
+    if (rootType != FileSystemEntityType.notFound &&
+        rootType != FileSystemEntityType.directory) {
+      throw FileSystemException('沙盒根目录不是目录', displayPath);
+    }
+    if (rootType == FileSystemEntityType.notFound) return;
+
+    final relPath = normalizedTarget.substring(root.length + 1);
+    final parts = relPath.split('/').where((s) => s.isNotEmpty).toList();
+    if (parts.isEmpty) {
+      throw FileSystemException('目标路径不是普通文件', displayPath);
+    }
+    var cursor = root;
+    for (var i = 0; i < parts.length - 1; i++) {
+      cursor = '$cursor/${parts[i]}';
+      final segType = FileSystemEntity.typeSync(cursor, followLinks: false);
+      if (segType == FileSystemEntityType.notFound) {
+        break;
+      }
+      if (segType == FileSystemEntityType.link) {
+        throw FileSystemException('安全策略拦截：父目录包含符号链接', displayPath);
+      }
+      if (segType != FileSystemEntityType.directory) {
+        throw FileSystemException('目标父路径不是目录', displayPath);
+      }
+    }
+  }
+
+  String _ensureParentDirectoryNoSymlinkSync(
+    String resolvedFilePath,
+    String displayPath,
+  ) {
+    final root = _stripTrailingSlash(_normalizeSlashes(_rootDir.path));
+    final normalizedTarget = _stripTrailingSlash(_normalizeSlashes(resolvedFilePath));
+    if (normalizedTarget == root || !normalizedTarget.startsWith('$root/')) {
+      throw FileSystemException('目标路径不是普通文件', displayPath);
+    }
+
+    final rootType = FileSystemEntity.typeSync(root, followLinks: false);
+    if (rootType == FileSystemEntityType.link) {
+      throw FileSystemException('安全策略拦截：沙盒根目录为符号链接', displayPath);
+    }
+    if (rootType == FileSystemEntityType.notFound) {
+      Directory(root).createSync(recursive: true);
+    } else if (rootType != FileSystemEntityType.directory) {
+      throw FileSystemException('沙盒根目录不是目录', displayPath);
+    }
+
+    final relPath = normalizedTarget.substring(root.length + 1);
+    final parts = relPath.split('/').where((s) => s.isNotEmpty).toList();
+    if (parts.isEmpty) {
+      throw FileSystemException('目标路径不是普通文件', displayPath);
+    }
+
+    var cursor = root;
+    for (var i = 0; i < parts.length - 1; i++) {
+      cursor = '$cursor/${parts[i]}';
+      final segType = FileSystemEntity.typeSync(cursor, followLinks: false);
+      if (segType == FileSystemEntityType.link) {
+        throw FileSystemException('安全策略拦截：父目录包含符号链接', displayPath);
+      }
+      if (segType == FileSystemEntityType.notFound) {
+        try {
+          Directory(cursor).createSync(recursive: false);
+        } on FileSystemException {
+          if (FileSystemEntity.typeSync(cursor, followLinks: false) !=
+              FileSystemEntityType.directory) {
+            rethrow;
+          }
+        }
+        if (FileSystemEntity.typeSync(cursor, followLinks: false) !=
+            FileSystemEntityType.directory) {
+          throw FileSystemException('安全策略拦截：父目录创建后类型异常', displayPath);
+        }
+      } else if (segType != FileSystemEntityType.directory) {
+        throw FileSystemException('目标父路径不是目录', displayPath);
+      }
+    }
+
+    final canonicalRoot =
+        _stripTrailingSlash(_normalizeSlashes(_rootDir.resolveSymbolicLinksSync()));
+    final canonicalParent =
+        _stripTrailingSlash(_normalizeSlashes(Directory(cursor).resolveSymbolicLinksSync()));
+    if (canonicalParent != canonicalRoot &&
+        !_isWithinCanonicalRoot(canonicalParent, canonicalRoot)) {
+      throw FileSystemException('安全策略拦截：父目录真实路径越界', displayPath);
+    }
+    return cursor;
+  }
+
+  File _createExclusiveTempFileSync(
+    String parentDir, {
+    String prefix = '.gb_sync_',
+  }) {
+    final random = Random.secure();
+    for (var attempt = 0; attempt < 16; attempt++) {
+      final token = List<int>.generate(12, (_) => random.nextInt(256))
+          .map((b) => b.toRadixString(16).padLeft(2, '0'))
+          .join();
+      final candidate = File('$parentDir/$prefix${pid}_$token.tmp');
+      try {
+        candidate.createSync(recursive: false, exclusive: true);
+        return candidate;
+      } on PathExistsException {
+        continue;
+      } on FileSystemException {
+        if (FileSystemEntity.typeSync(candidate.path, followLinks: false) !=
+            FileSystemEntityType.notFound) {
+          continue;
+        }
+        rethrow;
+      }
+    }
+    throw FileSystemException('无法独占创建安全临时写入文件', parentDir);
+  }
+
+  void _writeFileAtomicSync(
+    String resolvedPath,
+    String displayPath,
+    Uint8List bytes,
+  ) {
+    final parentDir = _ensureParentDirectoryNoSymlinkSync(resolvedPath, displayPath);
+
+    final preType = FileSystemEntity.typeSync(resolvedPath, followLinks: false);
+    if (preType == FileSystemEntityType.link) {
+      throw FileSystemException('安全策略拦截：拒绝写入符号链接目标', displayPath);
+    }
+    if (preType != FileSystemEntityType.notFound &&
+        preType != FileSystemEntityType.file) {
+      throw FileSystemException('目标路径不是普通文件', displayPath);
+    }
+
+    RandomAccessFile? tmpRaf;
+    File? tmpFile;
+    try {
+      tmpFile = _createExclusiveTempFileSync(parentDir);
+      tmpRaf = tmpFile.openSync(mode: FileMode.writeOnly);
+      if (bytes.isNotEmpty) {
+        tmpRaf.writeFromSync(bytes);
+      }
+      tmpRaf.flushSync();
+      tmpRaf.closeSync();
+      tmpRaf = null;
+
+      debugBeforeAtomicRename?.call(resolvedPath, tmpFile.path);
+
+      if (FileSystemEntity.typeSync(parentDir, followLinks: false) !=
+          FileSystemEntityType.directory) {
+        throw FileSystemException('安全策略拦截：父目录状态异常', displayPath);
+      }
+      final canonicalRoot =
+          _stripTrailingSlash(_normalizeSlashes(_rootDir.resolveSymbolicLinksSync()));
+      final canonicalParent = _stripTrailingSlash(
+        _normalizeSlashes(Directory(parentDir).resolveSymbolicLinksSync()),
+      );
+      if (canonicalParent != canonicalRoot &&
+          !_isWithinCanonicalRoot(canonicalParent, canonicalRoot)) {
+        throw FileSystemException('安全策略拦截：父目录真实路径越界', displayPath);
+      }
+
+      final postType = FileSystemEntity.typeSync(resolvedPath, followLinks: false);
+      if (postType == FileSystemEntityType.link) {
+        throw FileSystemException('安全策略拦截：拒绝写入符号链接目标', displayPath);
+      }
+      if (postType != FileSystemEntityType.notFound &&
+          postType != FileSystemEntityType.file) {
+        throw FileSystemException('目标路径不是普通文件', displayPath);
+      }
+
+      if (FileSystemEntity.typeSync(tmpFile.path, followLinks: false) !=
+          FileSystemEntityType.file) {
+        throw FileSystemException('安全策略拦截：临时文件状态异常', displayPath);
+      }
+
+      tmpFile.renameSync(resolvedPath);
+      tmpFile = null;
+    } finally {
+      if (tmpRaf != null) {
+        try {
+          tmpRaf.closeSync();
+        } catch (_) {}
+      }
+      if (tmpFile != null) {
+        try {
+          if (FileSystemEntity.typeSync(tmpFile.path, followLinks: false) ==
+              FileSystemEntityType.file) {
+            tmpFile.deleteSync();
+          }
+        } catch (_) {}
+      }
+    }
+  }
+
   /// Extracts bundled package files (source + binary data-URL assets) into `Script.directory`
   /// so real exported `.scripting` scripts accessing `Path.join(Script.directory, ...)` work seamlessly!
+  ///
+  /// Runs synchronously within the calling microtask (without suspending on real `dart:io`
+  /// threadpool futures) while enforcing single-file/total-sandbox quotas, symlink checks,
+  /// and same-directory exclusive temp-file + rename atomic replacement.
   Future<void> syncPackageFiles(Map<String, String> packageFiles) async {
     if (packageFiles.isEmpty) return;
-    await _ensureBase();
+    _ensureBaseSync();
 
     final plannedWrites = <String, ({String target, Uint8List bytes, int existingBytes})>{};
     final maxBase64Chars = ((maxSingleFileBytes + 2) ~/ 3) * 4;
@@ -2877,7 +3107,8 @@ class MiniAppFileSandbox {
       final val = entry.value;
       final target = '$rootPath/$rel';
       final resolved = _resolveInsideSandbox(target);
-      final existingBytes = await _existingRegularFileSizeForWrite(resolved, target);
+      _assertExistingParentsNoSymlinkSync(resolved, target);
+      final existingBytes = _existingRegularFileSizeForWriteSync(resolved, target);
 
       Uint8List? bytes;
       if (val.startsWith('data:') && val.contains(';base64,')) {
@@ -2919,7 +3150,7 @@ class MiniAppFileSandbox {
 
     if (plannedWrites.isEmpty) return;
 
-    final currentTotal = await _calculateSandboxUsageBytes();
+    final currentTotal = _calculateSandboxUsageBytesSync();
     var replacedExistingBytes = 0;
     var incomingNewBytes = 0;
     for (final item in plannedWrites.values) {
@@ -2944,17 +3175,11 @@ class MiniAppFileSandbox {
       });
 
     for (final entry in orderedEntries) {
-      final file = File(entry.key);
-      await file.parent.create(recursive: true);
-      final postType = FileSystemEntity.typeSync(entry.key, followLinks: false);
-      if (postType == FileSystemEntityType.link) {
-        throw FileSystemException('安全策略拦截：拒绝写入符号链接目标', entry.value.target);
-      }
-      if (postType != FileSystemEntityType.notFound &&
-          postType != FileSystemEntityType.file) {
-        throw FileSystemException('目标路径不是普通文件', entry.value.target);
-      }
-      await file.writeAsBytes(entry.value.bytes);
+      _writeFileAtomicSync(
+        entry.key,
+        entry.value.target,
+        entry.value.bytes,
+      );
     }
   }
 

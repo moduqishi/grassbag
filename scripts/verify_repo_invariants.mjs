@@ -7,7 +7,7 @@
  *   2. 运行时锁文件元数据完整性（runtime/runtime-lock.json & runtime/ios-runtime-lock.json）
  *   3. Android / iOS / macOS 运行时打包脚本与 packages/dsh-gbridge 核心资产同步及 *.test.mjs 排除守卫
  *   4. AndroidManifest.xml 安全基线守卫（定时闹钟与开机广播接收器隔离）
- *   5. 内核连接层架构边界守卫（禁止 UI/State/Services 绕过 AgentKernelPort 直接耦合 DSH/Cordis）
+ *   5. 内核连接层架构边界守卫（覆盖全 app/lib，禁止绕过 AgentKernelPort 直接耦合 DSH/Cordis）
  *
  * 用法：
  *   node scripts/verify_repo_invariants.mjs [--root <repoRoot>]
@@ -1312,15 +1312,23 @@ export function checkAndroidManifestSecurity(rootDir = ROOT_DIR) {
  * 5. 内核连接层架构边界守卫（Kernel Boundary Invariant Guard）
  *
  * 红线：围绕 DSH 深度优化但严禁在连接层之外硬耦合。
- * - `app/lib/ui/**`、`app/lib/state/**`、`app/lib/services/**`（自动跳过 `app/lib/kernel/**`）
+ * - 覆盖全 `app/lib/**`（包括 `ui`、`state`、`services`、`ui_adapter`、`data`、`theme`、`main.dart`
+ *   及未来新增目录/文件，自动跳过 `app/lib/kernel/**`）
  *   及内核抽象契约文件（`agent_kernel_port.dart` / `kernel_models.dart`）：
- *   5a. 禁止直接 `import`/`export` 具体 DSH 适配器（`.../kernel/dsh/...`），仅极少数过渡入口允许显式登记；
+ *   5a. 禁止直接 `import`/`export` 具体 DSH 适配器（`.../kernel/dsh/...`），仅极少数过渡入口与组合根允许显式登记；
  *   5b. 禁止在已解耦模块与任何新创建文件中引入 DSH/Cordis/Schemastery 私有协议字面量。
  */
 export const KERNEL_BOUNDARY_SCAN_DIRS = [
   'app/lib/ui',
   'app/lib/state',
   'app/lib/services',
+  'app/lib/ui_adapter',
+  'app/lib/data',
+  'app/lib/theme',
+];
+
+export const KERNEL_BOUNDARY_SCAN_FILES = [
+  'app/lib/main.dart',
 ];
 
 export const KERNEL_CONTRACT_FILES = [
@@ -1529,17 +1537,33 @@ export function checkKernelBoundary(rootDir = ROOT_DIR) {
   const targetFiles = [];
   const seenRel = new Set();
 
+  const addBoundaryFile = (absFile) => {
+    const file = relPath(rootDir, absFile);
+    // 自动跳过 app/lib/kernel/**（由具体内核适配层承接私有协议细节）
+    if (file.startsWith('app/lib/kernel/')) return;
+    if (!seenRel.has(file)) {
+      seenRel.add(file);
+      targetFiles.push({ absFile, file, isContract: false });
+    }
+  };
+
   for (const relDir of KERNEL_BOUNDARY_SCAN_DIRS) {
     const absDir = path.join(rootDir, relDir);
     for (const absFile of walkDartFiles(absDir)) {
-      const file = relPath(rootDir, absFile);
-      // 自动跳过 app/lib/kernel/**（由具体内核适配层承接私有协议细节）
-      if (file.startsWith('app/lib/kernel/')) continue;
-      if (!seenRel.has(file)) {
-        seenRel.add(file);
-        targetFiles.push({ absFile, file, isContract: false });
-      }
+      addBoundaryFile(absFile);
     }
+  }
+
+  for (const relFile of KERNEL_BOUNDARY_SCAN_FILES) {
+    const absFile = path.join(rootDir, relFile);
+    if (fs.existsSync(absFile) && fs.statSync(absFile).isFile()) {
+      addBoundaryFile(absFile);
+    }
+  }
+
+  // 全量兜底扫描 app/lib/**，确保未来新增顶层目录或源码文件同样受内核边界守卫约束（自动跳过 app/lib/kernel/**）
+  for (const absFile of walkDartFiles(appLibDir)) {
+    addBoundaryFile(absFile);
   }
 
   for (const contractRel of KERNEL_CONTRACT_FILES) {
@@ -1656,7 +1680,7 @@ function main() {
         '  ✓ 运行时锁文件元数据完整性（runtime-lock.json / ios-runtime-lock.json）',
         '  ✓ Android/iOS/macOS 打包脚本与 packages/dsh-gbridge 核心资产同步及 *.test.mjs 排除',
         '  ✓ AndroidManifest.xml 安全基线（GrassBagScheduleAlarmReceiver / GrassBagBootReceiver）',
-        '  ✓ 内核连接层架构边界守卫（禁止 UI/State/Services 绕过 AgentKernelPort 硬耦合 DSH/Cordis）',
+        '  ✓ 内核连接层架构边界守卫（覆盖全 app/lib，禁止绕过 AgentKernelPort 硬耦合 DSH/Cordis）',
       ].join('\n') + '\n',
     );
     return;

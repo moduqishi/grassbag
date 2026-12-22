@@ -13,6 +13,9 @@ import {
   checkRuntimeLocks,
   checkWorkflows,
   formatViolations,
+  KERNEL_BOUNDARY_SCAN_DIRS,
+  KERNEL_BOUNDARY_SCAN_FILES,
+  LEGACY_KERNEL_DSH_IMPORT_ALLOWLIST,
   LEGACY_KERNEL_LITERAL_ALLOWLIST,
   verifyRepoInvariants,
 } from './verify_repo_invariants.mjs';
@@ -284,6 +287,26 @@ function createValidRepoFixture() {
     dir,
     'app/lib/services/dsh_registry_update.dart',
     "import '../kernel/kernel_models.dart';\nclass DshRegistryUpdate {}\n",
+  );
+  writeFixtureFile(
+    dir,
+    'app/lib/ui_adapter/mini_app_ai_skill.dart',
+    "import '../kernel/agent_kernel_port.dart';\nclass GbMiniAppAiSkill {}\n",
+  );
+  writeFixtureFile(
+    dir,
+    'app/lib/data/grassbag_storage.dart',
+    'class GrassBagStorage {}\n',
+  );
+  writeFixtureFile(
+    dir,
+    'app/lib/theme/grassbag_theme.dart',
+    'class GrassBagTheme {}\n',
+  );
+  writeFixtureFile(
+    dir,
+    'app/lib/main.dart',
+    "import 'ui_adapter/mini_app_ai_skill.dart';\nvoid main() {}\n",
   );
 
   return dir;
@@ -982,6 +1005,142 @@ test('LEGACY_KERNEL_LITERAL_ALLOWLIST is permanently zero (A7 milestone) and rej
         (v) => v.file === 'app/lib/ui/settings/settings_page.dart' && /~\/\.dsh\//.test(v.message),
       ),
     );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('checkKernelBoundary covers ui_adapter, data, theme, main.dart and any new app/lib directory (R48-A5)', () => {
+  assert.ok(KERNEL_BOUNDARY_SCAN_DIRS.includes('app/lib/ui_adapter'));
+  assert.ok(KERNEL_BOUNDARY_SCAN_DIRS.includes('app/lib/data'));
+  assert.ok(KERNEL_BOUNDARY_SCAN_DIRS.includes('app/lib/theme'));
+  assert.ok(KERNEL_BOUNDARY_SCAN_FILES.includes('app/lib/main.dart'));
+  assert.equal(LEGACY_KERNEL_DSH_IMPORT_ALLOWLIST.has('app/lib/main.dart'), false);
+  assert.equal(LEGACY_KERNEL_DSH_IMPORT_ALLOWLIST.has('app/lib/ui_adapter/mini_app_io_io.dart'), false);
+  assert.equal(LEGACY_KERNEL_DSH_IMPORT_ALLOWLIST.has('app/lib/ui_adapter/mini_app_ai_skill.dart'), false);
+
+  const dir = createValidRepoFixture();
+  try {
+    writeFixtureFile(
+      dir,
+      'app/lib/ui_adapter/mini_app_io_io.dart',
+      [
+        "import '../kernel/dsh/dsh_runtime_descriptor.dart';",
+        'void bad() {}',
+        '',
+      ].join('\n'),
+    );
+    writeFixtureFile(
+      dir,
+      'app/lib/ui_adapter/mini_app_ai_skill.dart',
+      [
+        "import 'package:grassbag/kernel/dsh/dsh_runtime_descriptor.dart';",
+        "const leakedPath = '~/.dsh/skills';",
+        '',
+      ].join('\n'),
+    );
+    writeFixtureFile(
+      dir,
+      'app/lib/data/bad_storage.dart',
+      [
+        "import '../kernel/dsh/dsh_kernel_adapter.dart';",
+        'class BadStorage {}',
+        '',
+      ].join('\n'),
+    );
+    writeFixtureFile(
+      dir,
+      'app/lib/theme/bad_theme.dart',
+      [
+        "const ns = 'ui-theme';",
+        'class BadTheme {}',
+        '',
+      ].join('\n'),
+    );
+    writeFixtureFile(
+      dir,
+      'app/lib/main.dart',
+      [
+        "import 'kernel/dsh/dsh_kernel_adapter.dart';",
+        'void main() {}',
+        '',
+      ].join('\n'),
+    );
+    writeFixtureFile(
+      dir,
+      'app/lib/future_layer/rogue_client.dart',
+      [
+        "import '../kernel/dsh/dsh_provider_codec.dart';",
+        'class RogueClient {}',
+        '',
+      ].join('\n'),
+    );
+
+    const res = verifyRepoInvariants(dir);
+    assert.equal(res.ok, false);
+    const violations = res.checks.kernelBoundary;
+
+    assert.ok(
+      violations.some(
+        (v) =>
+          v.file === 'app/lib/ui_adapter/mini_app_io_io.dart' &&
+          v.line === 1 &&
+          /dsh_runtime_descriptor\.dart/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) =>
+          v.file === 'app/lib/ui_adapter/mini_app_ai_skill.dart' &&
+          v.line === 1 &&
+          /dsh_runtime_descriptor\.dart/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) =>
+          v.file === 'app/lib/ui_adapter/mini_app_ai_skill.dart' &&
+          v.line === 2 &&
+          /~\/\.dsh\//.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) =>
+          v.file === 'app/lib/data/bad_storage.dart' &&
+          v.line === 1 &&
+          /dsh_kernel_adapter\.dart/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) =>
+          v.file === 'app/lib/theme/bad_theme.dart' &&
+          v.line === 1 &&
+          /ui-theme/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) =>
+          v.file === 'app/lib/main.dart' &&
+          v.line === 1 &&
+          /dsh_kernel_adapter\.dart/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) =>
+          v.file === 'app/lib/future_layer/rogue_client.dart' &&
+          v.line === 1 &&
+          /dsh_provider_codec\.dart/.test(v.message),
+      ),
+    );
+
+    const cli = spawnSync(process.execPath, [SCRIPT_PATH, '--root', dir], { encoding: 'utf8' });
+    assert.equal(cli.status, 1);
+    assert.match(cli.stderr, /mini_app_io_io\.dart:1/);
+    assert.match(cli.stderr, /mini_app_ai_skill\.dart:1/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

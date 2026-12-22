@@ -1,6 +1,6 @@
 import 'dart:convert';
 
-import '../kernel/dsh/dsh_runtime_descriptor.dart';
+import '../kernel/agent_kernel_port.dart';
 import 'mini_app_edit_scope.dart';
 import 'mini_app_io.dart';
 import 'mini_app_test_runner.dart';
@@ -1066,32 +1066,41 @@ export function runTests() {
     return list;
   }
 
-  /// Installs the built-in Skill into the local DSH runtime skills directory
-  /// resolved via [DshRuntimeDescriptor.resolveLocalBaseDir] on desktop hosts.
-  static Future<({bool ok, String path, String? error})> installToLocalDsh({
+  /// Installs the built-in Skill into the active kernel's local runtime skills
+  /// directory resolved via [kernel] (or an explicit [baseDirOverride] /
+  /// [resolveBaseDir]) on desktop hosts.
+  static Future<({bool ok, String path, String? error})> installToLocalKernel({
+    AgentKernelPort? kernel,
     Map<String, String>? environment,
-  }) async {
-    if (!miniAppSupportsLocalSkillInstall) {
-      return miniAppInstallLocalSkill(
-        baseDir: '',
-        skillName: skillName,
-        markdown: skillMarkdown,
-      );
-    }
-    final baseDir = DshRuntimeDescriptor.resolveLocalBaseDir(
-      environment: environment ?? miniAppPlatformEnvironment(),
-    );
-    if (baseDir == null) {
-      return (
-        ok: false,
-        path: '',
-        error: '无法定位本机服务核心目录（服务核心数据目录或 HOME 环境变量未设置或非法）',
-      );
-    }
-    return miniAppInstallLocalSkill(
-      baseDir: baseDir,
+    String? baseDirOverride,
+    String? Function({Map<String, String>? environment})? resolveBaseDir,
+  }) {
+    return miniAppInstallLocalKernelSkill(
+      kernel: kernel,
       skillName: skillName,
       markdown: skillMarkdown,
+      environment: environment ?? miniAppPlatformEnvironment(),
+      baseDirOverride: baseDirOverride,
+      resolveBaseDir: resolveBaseDir,
+    );
+  }
+
+  /// Backward-compatible wrapper delegating to [installToLocalKernel].
+  ///
+  /// Callers must supply [kernel], [baseDirOverride], or [resolveBaseDir] so
+  /// this layer remains decoupled from any concrete kernel adapter.
+  @Deprecated('Use installToLocalKernel with an AgentKernelPort instead.')
+  static Future<({bool ok, String path, String? error})> installToLocalDsh({
+    AgentKernelPort? kernel,
+    Map<String, String>? environment,
+    String? baseDirOverride,
+    String? Function({Map<String, String>? environment})? resolveBaseDir,
+  }) {
+    return installToLocalKernel(
+      kernel: kernel,
+      environment: environment,
+      baseDirOverride: baseDirOverride,
+      resolveBaseDir: resolveBaseDir,
     );
   }
 

@@ -963,7 +963,9 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                     height: 40,
                     tier: tier,
                     onTap: () async {
-                      final res = await GbMiniAppAiSkill.installToLocalDsh();
+                      final res = await GbMiniAppAiSkill.installToLocalKernel(
+                        kernel: ref.read(appProvider).kernel,
+                      );
                       if (sheetCtx.mounted) Navigator.of(sheetCtx).pop();
                       if (res.ok) {
                         appCtrl.showToast('已安装 Skill 到 ${res.path}', tone: ToastTone.ok);

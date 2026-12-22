@@ -1775,9 +1775,36 @@ String _sanitizeSandboxAppId(String appId) {
 }
 
 /// Real sandboxed filesystem rooted under `<systemTemp>/grassbag_miniapps/<safeAppId>/`
-/// with strict path-traversal containment so Mini-Apps can read/write files safely.
+/// with strict path-traversal containment, per-file/total disk quotas, bounded I/O,
+/// and non-following symlink guards so Mini-Apps can read/write files safely.
 class MiniAppFileSandbox {
-  MiniAppFileSandbox(String appId) : _safeId = _sanitizeSandboxAppId(appId) {
+  /// Default maximum size permitted for a single sandbox file (16 MiB).
+  static const int defaultMaxSingleFileBytes = 16 * 1024 * 1024;
+
+  /// Default maximum total regular-file disk usage per mini-app sandbox (64 MiB).
+  static const int defaultMaxSandboxTotalBytes = 64 * 1024 * 1024;
+
+  static const int _ioChunkSize = 64 * 1024;
+
+  MiniAppFileSandbox(
+    String appId, {
+    this.maxSingleFileBytes = defaultMaxSingleFileBytes,
+    this.maxSandboxTotalBytes = defaultMaxSandboxTotalBytes,
+  }) : _safeId = _sanitizeSandboxAppId(appId) {
+    if (maxSingleFileBytes <= 0) {
+      throw ArgumentError.value(
+        maxSingleFileBytes,
+        'maxSingleFileBytes',
+        '单文件大小上限必须大于 0',
+      );
+    }
+    if (maxSandboxTotalBytes <= 0) {
+      throw ArgumentError.value(
+        maxSandboxTotalBytes,
+        'maxSandboxTotalBytes',
+        '沙盒总配额上限必须大于 0',
+      );
+    }
     final normBase = _lexicalNormalizePosix(_stripTrailingSlash(_normalizeSlashes(_baseDir.path)));
     final normRoot = _lexicalNormalizePosix(_stripTrailingSlash(_normalizeSlashes(_rootDir.path)));
     if (normRoot == normBase || !_isWithinCanonicalRoot(normRoot, normBase)) {
@@ -1786,6 +1813,12 @@ class MiniAppFileSandbox {
   }
 
   final String _safeId;
+
+  /// Maximum bytes allowed for any single file read, written, appended, copied, or synced.
+  final int maxSingleFileBytes;
+
+  /// Maximum total regular-file bytes allowed across this mini-app's sandbox directory.
+  final int maxSandboxTotalBytes;
 
   static String get _basePath =>
       '${_stripTrailingSlash(_normalizeSlashes(Directory.systemTemp.path))}/grassbag_miniapps';
@@ -1798,7 +1831,10 @@ class MiniAppFileSandbox {
   String get documentsPath => '${_rootDir.path}/Documents';
   String get tempPath => '${_rootDir.path}/tmp';
 
-  String _resolveInsideSandbox(String rawPath) {
+  String _resolveInsideSandbox(
+    String rawPath, {
+    bool allowLeafSymlinkOutside = false,
+  }) {
     if (rawPath.contains('\u0000')) {
       throw FileSystemException('路径包含非法空字节', rawPath);
     }
@@ -1835,13 +1871,20 @@ class MiniAppFileSandbox {
     // so neither an existing symlink nor a dangling symlink can escape `canonicalRoot`.
     if (rootExists) {
       var cursor = root;
-      for (final seg in safeParts) {
+      for (var i = 0; i < safeParts.length; i++) {
+        final seg = safeParts[i];
+        final isLeaf = i == safeParts.length - 1;
         cursor = '$cursor/$seg';
         final entityType = FileSystemEntity.typeSync(cursor, followLinks: false);
         if (entityType == FileSystemEntityType.notFound) {
           break;
         }
         if (entityType == FileSystemEntityType.link) {
+          if (allowLeafSymlinkOutside && isLeaf) {
+            // Caller (remove / removeSync) checks followLinks: false and unlinks
+            // only the symlink node itself without following its external target.
+            continue;
+          }
           final targetExists =
               FileSystemEntity.typeSync(cursor, followLinks: true) != FileSystemEntityType.notFound;
           if (targetExists) {
@@ -1876,6 +1919,279 @@ class MiniAppFileSandbox {
     return resolved;
   }
 
+  /// Sums regular file sizes inside `_rootDir` without ever following symbolic links.
+  int _calculateSandboxUsageBytesSync() {
+    if (FileSystemEntity.typeSync(_rootDir.path, followLinks: false) !=
+        FileSystemEntityType.directory) {
+      return 0;
+    }
+    var total = 0;
+    final stack = <Directory>[_rootDir];
+    while (stack.isNotEmpty) {
+      final dir = stack.removeLast();
+      if (FileSystemEntity.typeSync(dir.path, followLinks: false) !=
+          FileSystemEntityType.directory) {
+        continue;
+      }
+      List<FileSystemEntity> entries;
+      try {
+        entries = dir.listSync(recursive: false, followLinks: false);
+      } on FileSystemException {
+        continue;
+      }
+      for (final entity in entries) {
+        final type = FileSystemEntity.typeSync(entity.path, followLinks: false);
+        if (type == FileSystemEntityType.directory) {
+          stack.add(Directory(entity.path));
+        } else if (type == FileSystemEntityType.file) {
+          try {
+            total += File(entity.path).lengthSync();
+          } on FileSystemException {
+            // Ignore files concurrently removed during scan.
+          }
+        }
+      }
+    }
+    return total;
+  }
+
+  /// Async equivalent of [_calculateSandboxUsageBytesSync], strictly `followLinks: false`.
+  Future<int> _calculateSandboxUsageBytes() async {
+    if (FileSystemEntity.typeSync(_rootDir.path, followLinks: false) !=
+        FileSystemEntityType.directory) {
+      return 0;
+    }
+    var total = 0;
+    final stack = <Directory>[_rootDir];
+    while (stack.isNotEmpty) {
+      final dir = stack.removeLast();
+      if (FileSystemEntity.typeSync(dir.path, followLinks: false) !=
+          FileSystemEntityType.directory) {
+        continue;
+      }
+      try {
+        await for (final entity in dir.list(recursive: false, followLinks: false)) {
+          final type = FileSystemEntity.typeSync(entity.path, followLinks: false);
+          if (type == FileSystemEntityType.directory) {
+            stack.add(Directory(entity.path));
+          } else if (type == FileSystemEntityType.file) {
+            try {
+              total += await File(entity.path).length();
+            } on FileSystemException {
+              // Ignore files concurrently removed during scan.
+            }
+          }
+        }
+      } on FileSystemException {
+        continue;
+      }
+    }
+    return total;
+  }
+
+  int _existingRegularFileSizeForWriteSync(String resolved, String displayPath) {
+    final entityType = FileSystemEntity.typeSync(resolved, followLinks: false);
+    if (entityType == FileSystemEntityType.notFound) {
+      return 0;
+    }
+    if (entityType == FileSystemEntityType.link) {
+      throw FileSystemException('安全策略拦截：拒绝写入符号链接目标', displayPath);
+    }
+    if (entityType != FileSystemEntityType.file) {
+      throw FileSystemException('目标路径不是普通文件', displayPath);
+    }
+    return File(resolved).lengthSync();
+  }
+
+  Future<int> _existingRegularFileSizeForWrite(String resolved, String displayPath) async {
+    final entityType = FileSystemEntity.typeSync(resolved, followLinks: false);
+    if (entityType == FileSystemEntityType.notFound) {
+      return 0;
+    }
+    if (entityType == FileSystemEntityType.link) {
+      throw FileSystemException('安全策略拦截：拒绝写入符号链接目标', displayPath);
+    }
+    if (entityType != FileSystemEntityType.file) {
+      throw FileSystemException('目标路径不是普通文件', displayPath);
+    }
+    return File(resolved).length();
+  }
+
+  Uint8List _readFileBytesBoundedSync(String resolved, String displayPath) {
+    final entityType = FileSystemEntity.typeSync(resolved, followLinks: false);
+    if (entityType == FileSystemEntityType.notFound) {
+      throw FileSystemException('文件不存在', displayPath);
+    }
+    if (entityType == FileSystemEntityType.link) {
+      throw FileSystemException('安全策略拦截：拒绝读取符号链接文件', displayPath);
+    }
+    if (entityType != FileSystemEntityType.file) {
+      throw FileSystemException('目标路径不是普通文件', displayPath);
+    }
+    final raf = File(resolved).openSync(mode: FileMode.read);
+    try {
+      final declaredLength = raf.lengthSync();
+      if (declaredLength > maxSingleFileBytes) {
+        throw FileSystemException(
+          '文件大小超过单文件上限 ($declaredLength > $maxSingleFileBytes bytes)',
+          displayPath,
+        );
+      }
+      final builder = BytesBuilder(copy: false);
+      final buffer = Uint8List(_ioChunkSize);
+      var totalRead = 0;
+      while (true) {
+        final remaining = maxSingleFileBytes - totalRead;
+        final toRead = remaining > 0
+            ? (remaining + 1 < buffer.length ? remaining + 1 : buffer.length)
+            : 1;
+        final n = raf.readIntoSync(buffer, 0, toRead);
+        if (n <= 0) break;
+        totalRead += n;
+        if (totalRead > maxSingleFileBytes) {
+          throw FileSystemException(
+            '文件读取超过单文件上限 ($maxSingleFileBytes bytes)',
+            displayPath,
+          );
+        }
+        builder.add(buffer.sublist(0, n));
+      }
+      return builder.takeBytes();
+    } finally {
+      try {
+        raf.closeSync();
+      } catch (_) {}
+    }
+  }
+
+  Future<Uint8List> _readFileBytesBounded(String resolved, String displayPath) async {
+    final entityType = FileSystemEntity.typeSync(resolved, followLinks: false);
+    if (entityType == FileSystemEntityType.notFound) {
+      throw FileSystemException('文件不存在', displayPath);
+    }
+    if (entityType == FileSystemEntityType.link) {
+      throw FileSystemException('安全策略拦截：拒绝读取符号链接文件', displayPath);
+    }
+    if (entityType != FileSystemEntityType.file) {
+      throw FileSystemException('目标路径不是普通文件', displayPath);
+    }
+    final raf = await File(resolved).open(mode: FileMode.read);
+    try {
+      final declaredLength = await raf.length();
+      if (declaredLength > maxSingleFileBytes) {
+        throw FileSystemException(
+          '文件大小超过单文件上限 ($declaredLength > $maxSingleFileBytes bytes)',
+          displayPath,
+        );
+      }
+      final builder = BytesBuilder(copy: false);
+      final buffer = Uint8List(_ioChunkSize);
+      var totalRead = 0;
+      while (true) {
+        final remaining = maxSingleFileBytes - totalRead;
+        final toRead = remaining > 0
+            ? (remaining + 1 < buffer.length ? remaining + 1 : buffer.length)
+            : 1;
+        final n = await raf.readInto(buffer, 0, toRead);
+        if (n <= 0) break;
+        totalRead += n;
+        if (totalRead > maxSingleFileBytes) {
+          throw FileSystemException(
+            '文件读取超过单文件上限 ($maxSingleFileBytes bytes)',
+            displayPath,
+          );
+        }
+        builder.add(buffer.sublist(0, n));
+      }
+      return builder.takeBytes();
+    } finally {
+      try {
+        await raf.close();
+      } catch (_) {}
+    }
+  }
+
+  String _createCopyTempPathSync(String parentDir) {
+    final random = Random.secure();
+    for (var attempt = 0; attempt < 8; attempt++) {
+      final token = List<int>.generate(12, (_) => random.nextInt(256))
+          .map((b) => b.toRadixString(16).padLeft(2, '0'))
+          .join();
+      final candidate = '$parentDir/.gb_copy_${pid}_$token.tmp';
+      if (FileSystemEntity.typeSync(candidate, followLinks: false) ==
+          FileSystemEntityType.notFound) {
+        return candidate;
+      }
+    }
+    throw FileSystemException('无法分配安全临时拷贝路径', parentDir);
+  }
+
+  Future<void> _deleteDirectoryNoFollow(String dirPath) async {
+    final stack = <(String path, bool visited)>[(dirPath, false)];
+    while (stack.isNotEmpty) {
+      final (currentPath, visited) = stack.removeLast();
+      final type = FileSystemEntity.typeSync(currentPath, followLinks: false);
+      if (type == FileSystemEntityType.notFound) continue;
+      if (type == FileSystemEntityType.link) {
+        await Link(currentPath).delete();
+        continue;
+      }
+      if (type != FileSystemEntityType.directory) {
+        await File(currentPath).delete();
+        continue;
+      }
+      if (visited) {
+        await Directory(currentPath).delete(recursive: false);
+        continue;
+      }
+      stack.add((currentPath, true));
+      await for (final child
+          in Directory(currentPath).list(recursive: false, followLinks: false)) {
+        final childType = FileSystemEntity.typeSync(child.path, followLinks: false);
+        if (childType == FileSystemEntityType.link) {
+          await Link(child.path).delete();
+        } else if (childType == FileSystemEntityType.directory) {
+          stack.add((child.path, false));
+        } else if (childType != FileSystemEntityType.notFound) {
+          await File(child.path).delete();
+        }
+      }
+    }
+  }
+
+  void _deleteDirectoryNoFollowSync(String dirPath) {
+    final stack = <(String path, bool visited)>[(dirPath, false)];
+    while (stack.isNotEmpty) {
+      final (currentPath, visited) = stack.removeLast();
+      final type = FileSystemEntity.typeSync(currentPath, followLinks: false);
+      if (type == FileSystemEntityType.notFound) continue;
+      if (type == FileSystemEntityType.link) {
+        Link(currentPath).deleteSync();
+        continue;
+      }
+      if (type != FileSystemEntityType.directory) {
+        File(currentPath).deleteSync();
+        continue;
+      }
+      if (visited) {
+        Directory(currentPath).deleteSync(recursive: false);
+        continue;
+      }
+      stack.add((currentPath, true));
+      for (final child
+          in Directory(currentPath).listSync(recursive: false, followLinks: false)) {
+        final childType = FileSystemEntity.typeSync(child.path, followLinks: false);
+        if (childType == FileSystemEntityType.link) {
+          Link(child.path).deleteSync();
+        } else if (childType == FileSystemEntityType.directory) {
+          stack.add((child.path, false));
+        } else if (childType != FileSystemEntityType.notFound) {
+          File(child.path).deleteSync();
+        }
+      }
+    }
+  }
+
   Future<void> _ensureBase() async {
     await Directory(documentsPath).create(recursive: true);
     await Directory(tempPath).create(recursive: true);
@@ -1891,38 +2207,82 @@ class MiniAppFileSandbox {
   }
 
   Future<String> readAsString(String path) async {
-    final file = File(_resolveInsideSandbox(path));
-    if (!await file.exists()) {
-      throw FileSystemException('文件不存在', path);
-    }
-    return file.readAsString();
+    final bytes = await readAsBytes(path);
+    return utf8.decode(bytes);
   }
 
   Future<Uint8List> readAsBytes(String path) async {
-    final file = File(_resolveInsideSandbox(path));
-    if (!await file.exists()) {
-      throw FileSystemException('文件不存在', path);
-    }
-    return file.readAsBytes();
+    final resolved = _resolveInsideSandbox(path);
+    return _readFileBytesBounded(resolved, path);
   }
 
   Future<void> writeAsString(String path, String content) async {
-    await _ensureBase();
-    final file = File(_resolveInsideSandbox(path));
-    await file.parent.create(recursive: true);
-    await file.writeAsString(content);
+    if (content.length > maxSingleFileBytes) {
+      throw FileSystemException(
+        '写入内容超过单文件上限 (${content.length} > $maxSingleFileBytes bytes)',
+        path,
+      );
+    }
+    await writeAsBytes(path, utf8.encode(content));
   }
 
   Future<void> appendText(String path, String content) async {
+    if (content.length > maxSingleFileBytes) {
+      throw FileSystemException(
+        '追加内容超过单文件上限 (${content.length} > $maxSingleFileBytes bytes)',
+        path,
+      );
+    }
+    final appendBytes = utf8.encode(content);
+    if (appendBytes.length > maxSingleFileBytes) {
+      throw FileSystemException(
+        '追加内容超过单文件上限 (${appendBytes.length} > $maxSingleFileBytes bytes)',
+        path,
+      );
+    }
     await _ensureBase();
-    final file = File(_resolveInsideSandbox(path));
+    final resolved = _resolveInsideSandbox(path);
+    final existingBytes = await _existingRegularFileSizeForWrite(resolved, path);
+    final projectedFileBytes = existingBytes + appendBytes.length;
+    if (projectedFileBytes > maxSingleFileBytes) {
+      throw FileSystemException(
+        '追加后文件大小超过单文件上限 ($projectedFileBytes > $maxSingleFileBytes bytes)',
+        path,
+      );
+    }
+    final currentTotal = await _calculateSandboxUsageBytes();
+    final projectedTotal = currentTotal + appendBytes.length;
+    if (projectedTotal > maxSandboxTotalBytes) {
+      throw FileSystemException(
+        '追加后沙盒磁盘总配额超限 ($projectedTotal > $maxSandboxTotalBytes bytes)',
+        path,
+      );
+    }
+    final file = File(resolved);
     await file.parent.create(recursive: true);
-    await file.writeAsString(content, mode: FileMode.append);
+    await file.writeAsBytes(appendBytes, mode: FileMode.append);
   }
 
   Future<void> writeAsBytes(String path, Uint8List bytes) async {
+    if (bytes.length > maxSingleFileBytes) {
+      throw FileSystemException(
+        '写入大小超过单文件上限 (${bytes.length} > $maxSingleFileBytes bytes)',
+        path,
+      );
+    }
     await _ensureBase();
-    final file = File(_resolveInsideSandbox(path));
+    final resolved = _resolveInsideSandbox(path);
+    final existingBytes = await _existingRegularFileSizeForWrite(resolved, path);
+    final currentTotal = await _calculateSandboxUsageBytes();
+    final baseTotal = currentTotal >= existingBytes ? currentTotal - existingBytes : 0;
+    final projectedTotal = baseTotal + bytes.length;
+    if (projectedTotal > maxSandboxTotalBytes) {
+      throw FileSystemException(
+        '写入后沙盒磁盘总配额超限 ($projectedTotal > $maxSandboxTotalBytes bytes)',
+        path,
+      );
+    }
+    final file = File(resolved);
     await file.parent.create(recursive: true);
     await file.writeAsBytes(bytes);
   }
@@ -2028,17 +2388,19 @@ class MiniAppFileSandbox {
   }
 
   Future<void> remove(String path) async {
-    final resolved = _resolveInsideSandbox(path);
+    final resolved = _resolveInsideSandbox(path, allowLeafSymlinkOutside: true);
     if (_isProtectedSandboxRootSync(resolved)) return;
-    final f = File(resolved);
-    if (await f.exists()) {
-      await f.delete();
+    final entityType = FileSystemEntity.typeSync(resolved, followLinks: false);
+    if (entityType == FileSystemEntityType.notFound) return;
+    if (entityType == FileSystemEntityType.link) {
+      await Link(resolved).delete();
       return;
     }
-    final d = Directory(resolved);
-    if (await d.exists()) {
-      await d.delete(recursive: true);
+    if (entityType == FileSystemEntityType.directory) {
+      await _deleteDirectoryNoFollow(resolved);
+      return;
     }
+    await File(resolved).delete();
   }
 
   /// Asynchronously deletes the entire `<appId>` sandbox root directory after strict
@@ -2092,7 +2454,7 @@ class MiniAppFileSandbox {
 
     try {
       if (entityType == FileSystemEntityType.directory) {
-        await rootDir.delete(recursive: true);
+        await _deleteDirectoryNoFollow(rootDir.path);
       } else if (entityType == FileSystemEntityType.file) {
         await File(rootDir.path).delete();
       }
@@ -2105,8 +2467,114 @@ class MiniAppFileSandbox {
   }
 
   Future<void> copyFile(String src, String dst) async {
-    final bytes = await readAsBytes(src);
-    await writeAsBytes(dst, bytes);
+    await _ensureBase();
+    final resolvedSrc = _resolveInsideSandbox(src);
+    final resolvedDst = _resolveInsideSandbox(dst);
+    final srcType = FileSystemEntity.typeSync(resolvedSrc, followLinks: false);
+    if (srcType == FileSystemEntityType.notFound) {
+      throw FileSystemException('文件不存在', src);
+    }
+    if (srcType == FileSystemEntityType.link) {
+      throw FileSystemException('安全策略拦截：拒绝拷贝符号链接文件', src);
+    }
+    if (srcType != FileSystemEntityType.file) {
+      throw FileSystemException('源路径不是普通文件', src);
+    }
+
+    final srcRaf = await File(resolvedSrc).open(mode: FileMode.read);
+    RandomAccessFile? tmpRaf;
+    File? tmpFile;
+    try {
+      final declaredSrcSize = await srcRaf.length();
+      if (declaredSrcSize > maxSingleFileBytes) {
+        throw FileSystemException(
+          '源文件大小超过单文件上限 ($declaredSrcSize > $maxSingleFileBytes bytes)',
+          src,
+        );
+      }
+
+      final existingDstBytes = await _existingRegularFileSizeForWrite(resolvedDst, dst);
+
+      if (_isSameFilePathSync(resolvedSrc, resolvedDst)) {
+        final currentTotal = await _calculateSandboxUsageBytes();
+        if (currentTotal > maxSandboxTotalBytes) {
+          throw FileSystemException(
+            '沙盒磁盘总配额超限 ($currentTotal > $maxSandboxTotalBytes bytes)',
+            dst,
+          );
+        }
+        return;
+      }
+
+      final currentTotal = await _calculateSandboxUsageBytes();
+      final baseTotal = currentTotal >= existingDstBytes ? currentTotal - existingDstBytes : 0;
+      final remainingQuota = maxSandboxTotalBytes - baseTotal;
+      if (remainingQuota < 0 || declaredSrcSize > remainingQuota) {
+        throw FileSystemException(
+          '沙盒磁盘总配额不足 (${baseTotal + declaredSrcSize} > $maxSandboxTotalBytes bytes)',
+          dst,
+        );
+      }
+      final effectiveLimit =
+          remainingQuota < maxSingleFileBytes ? remainingQuota : maxSingleFileBytes;
+
+      final dstFile = File(resolvedDst);
+      await dstFile.parent.create(recursive: true);
+      tmpFile = File(_createCopyTempPathSync(dstFile.parent.path));
+      tmpRaf = await tmpFile.open(mode: FileMode.writeOnly);
+
+      final buffer = Uint8List(_ioChunkSize);
+      var copiedBytes = 0;
+      while (true) {
+        final remaining = effectiveLimit - copiedBytes;
+        final toRead = remaining > 0
+            ? (remaining + 1 < buffer.length ? remaining + 1 : buffer.length)
+            : 1;
+        final n = await srcRaf.readInto(buffer, 0, toRead);
+        if (n <= 0) break;
+        copiedBytes += n;
+        if (copiedBytes > effectiveLimit) {
+          throw FileSystemException(
+            '文件拷贝期间体积超过允许上限 ($effectiveLimit bytes)',
+            dst,
+          );
+        }
+        await tmpRaf.writeFrom(buffer, 0, n);
+      }
+
+      await tmpRaf.flush();
+      await tmpRaf.close();
+      tmpRaf = null;
+
+      final postDstType = FileSystemEntity.typeSync(resolvedDst, followLinks: false);
+      if (postDstType == FileSystemEntityType.link) {
+        throw FileSystemException('安全策略拦截：拒绝写入符号链接目标', dst);
+      }
+      if (postDstType != FileSystemEntityType.notFound &&
+          postDstType != FileSystemEntityType.file) {
+        throw FileSystemException('目标路径不是普通文件', dst);
+      }
+
+      await tmpFile.rename(resolvedDst);
+      tmpFile = null;
+    } finally {
+      try {
+        await srcRaf.close();
+      } catch (_) {}
+      if (tmpRaf != null) {
+        try {
+          await tmpRaf.close();
+        } catch (_) {}
+      }
+      if (tmpFile != null) {
+        try {
+          if (FileSystemEntity.typeSync(tmpFile.path, followLinks: false) ==
+              FileSystemEntityType.file) {
+            await tmpFile.delete();
+          }
+        } catch (_) {}
+      }
+    }
   }
 
   Future<void> moveFile(String src, String dst) async {
@@ -2135,38 +2603,82 @@ class MiniAppFileSandbox {
   bool isDirectorySync(String path) => Directory(_resolveInsideSandbox(path)).existsSync();
 
   String readAsStringSync(String path) {
-    final file = File(_resolveInsideSandbox(path));
-    if (!file.existsSync()) {
-      throw FileSystemException('文件不存在', path);
-    }
-    return file.readAsStringSync();
+    final bytes = readAsBytesSync(path);
+    return utf8.decode(bytes);
   }
 
   Uint8List readAsBytesSync(String path) {
-    final file = File(_resolveInsideSandbox(path));
-    if (!file.existsSync()) {
-      throw FileSystemException('文件不存在', path);
-    }
-    return file.readAsBytesSync();
+    final resolved = _resolveInsideSandbox(path);
+    return _readFileBytesBoundedSync(resolved, path);
   }
 
   void writeAsStringSync(String path, String content) {
-    _ensureBaseSync();
-    final file = File(_resolveInsideSandbox(path));
-    file.parent.createSync(recursive: true);
-    file.writeAsStringSync(content);
+    if (content.length > maxSingleFileBytes) {
+      throw FileSystemException(
+        '写入内容超过单文件上限 (${content.length} > $maxSingleFileBytes bytes)',
+        path,
+      );
+    }
+    writeAsBytesSync(path, utf8.encode(content));
   }
 
   void appendTextSync(String path, String content) {
+    if (content.length > maxSingleFileBytes) {
+      throw FileSystemException(
+        '追加内容超过单文件上限 (${content.length} > $maxSingleFileBytes bytes)',
+        path,
+      );
+    }
+    final appendBytes = utf8.encode(content);
+    if (appendBytes.length > maxSingleFileBytes) {
+      throw FileSystemException(
+        '追加内容超过单文件上限 (${appendBytes.length} > $maxSingleFileBytes bytes)',
+        path,
+      );
+    }
     _ensureBaseSync();
-    final file = File(_resolveInsideSandbox(path));
+    final resolved = _resolveInsideSandbox(path);
+    final existingBytes = _existingRegularFileSizeForWriteSync(resolved, path);
+    final projectedFileBytes = existingBytes + appendBytes.length;
+    if (projectedFileBytes > maxSingleFileBytes) {
+      throw FileSystemException(
+        '追加后文件大小超过单文件上限 ($projectedFileBytes > $maxSingleFileBytes bytes)',
+        path,
+      );
+    }
+    final currentTotal = _calculateSandboxUsageBytesSync();
+    final projectedTotal = currentTotal + appendBytes.length;
+    if (projectedTotal > maxSandboxTotalBytes) {
+      throw FileSystemException(
+        '追加后沙盒磁盘总配额超限 ($projectedTotal > $maxSandboxTotalBytes bytes)',
+        path,
+      );
+    }
+    final file = File(resolved);
     file.parent.createSync(recursive: true);
-    file.writeAsStringSync(content, mode: FileMode.append);
+    file.writeAsBytesSync(appendBytes, mode: FileMode.append);
   }
 
   void writeAsBytesSync(String path, Uint8List bytes) {
+    if (bytes.length > maxSingleFileBytes) {
+      throw FileSystemException(
+        '写入大小超过单文件上限 (${bytes.length} > $maxSingleFileBytes bytes)',
+        path,
+      );
+    }
     _ensureBaseSync();
-    final file = File(_resolveInsideSandbox(path));
+    final resolved = _resolveInsideSandbox(path);
+    final existingBytes = _existingRegularFileSizeForWriteSync(resolved, path);
+    final currentTotal = _calculateSandboxUsageBytesSync();
+    final baseTotal = currentTotal >= existingBytes ? currentTotal - existingBytes : 0;
+    final projectedTotal = baseTotal + bytes.length;
+    if (projectedTotal > maxSandboxTotalBytes) {
+      throw FileSystemException(
+        '写入后沙盒磁盘总配额超限 ($projectedTotal > $maxSandboxTotalBytes bytes)',
+        path,
+      );
+    }
+    final file = File(resolved);
     file.parent.createSync(recursive: true);
     file.writeAsBytesSync(bytes);
   }
@@ -2190,21 +2702,130 @@ class MiniAppFileSandbox {
   }
 
   void removeSync(String path) {
-    final resolved = _resolveInsideSandbox(path);
+    final resolved = _resolveInsideSandbox(path, allowLeafSymlinkOutside: true);
     if (_isProtectedSandboxRootSync(resolved)) return;
-    final f = File(resolved);
-    if (f.existsSync()) {
-      f.deleteSync();
+    final entityType = FileSystemEntity.typeSync(resolved, followLinks: false);
+    if (entityType == FileSystemEntityType.notFound) return;
+    if (entityType == FileSystemEntityType.link) {
+      Link(resolved).deleteSync();
       return;
     }
-    final d = Directory(resolved);
-    if (d.existsSync()) {
-      d.deleteSync(recursive: true);
+    if (entityType == FileSystemEntityType.directory) {
+      _deleteDirectoryNoFollowSync(resolved);
+      return;
     }
+    File(resolved).deleteSync();
   }
 
   void copyFileSync(String src, String dst) {
-    writeAsBytesSync(dst, readAsBytesSync(src));
+    _ensureBaseSync();
+    final resolvedSrc = _resolveInsideSandbox(src);
+    final resolvedDst = _resolveInsideSandbox(dst);
+    final srcType = FileSystemEntity.typeSync(resolvedSrc, followLinks: false);
+    if (srcType == FileSystemEntityType.notFound) {
+      throw FileSystemException('文件不存在', src);
+    }
+    if (srcType == FileSystemEntityType.link) {
+      throw FileSystemException('安全策略拦截：拒绝拷贝符号链接文件', src);
+    }
+    if (srcType != FileSystemEntityType.file) {
+      throw FileSystemException('源路径不是普通文件', src);
+    }
+
+    final srcRaf = File(resolvedSrc).openSync(mode: FileMode.read);
+    RandomAccessFile? tmpRaf;
+    File? tmpFile;
+    try {
+      final declaredSrcSize = srcRaf.lengthSync();
+      if (declaredSrcSize > maxSingleFileBytes) {
+        throw FileSystemException(
+          '源文件大小超过单文件上限 ($declaredSrcSize > $maxSingleFileBytes bytes)',
+          src,
+        );
+      }
+
+      final existingDstBytes = _existingRegularFileSizeForWriteSync(resolvedDst, dst);
+
+      if (_isSameFilePathSync(resolvedSrc, resolvedDst)) {
+        final currentTotal = _calculateSandboxUsageBytesSync();
+        if (currentTotal > maxSandboxTotalBytes) {
+          throw FileSystemException(
+            '沙盒磁盘总配额超限 ($currentTotal > $maxSandboxTotalBytes bytes)',
+            dst,
+          );
+        }
+        return;
+      }
+
+      final currentTotal = _calculateSandboxUsageBytesSync();
+      final baseTotal = currentTotal >= existingDstBytes ? currentTotal - existingDstBytes : 0;
+      final remainingQuota = maxSandboxTotalBytes - baseTotal;
+      if (remainingQuota < 0 || declaredSrcSize > remainingQuota) {
+        throw FileSystemException(
+          '沙盒磁盘总配额不足 (${baseTotal + declaredSrcSize} > $maxSandboxTotalBytes bytes)',
+          dst,
+        );
+      }
+      final effectiveLimit =
+          remainingQuota < maxSingleFileBytes ? remainingQuota : maxSingleFileBytes;
+
+      final dstFile = File(resolvedDst);
+      dstFile.parent.createSync(recursive: true);
+      tmpFile = File(_createCopyTempPathSync(dstFile.parent.path));
+      tmpRaf = tmpFile.openSync(mode: FileMode.writeOnly);
+
+      final buffer = Uint8List(_ioChunkSize);
+      var copiedBytes = 0;
+      while (true) {
+        final remaining = effectiveLimit - copiedBytes;
+        final toRead = remaining > 0
+            ? (remaining + 1 < buffer.length ? remaining + 1 : buffer.length)
+            : 1;
+        final n = srcRaf.readIntoSync(buffer, 0, toRead);
+        if (n <= 0) break;
+        copiedBytes += n;
+        if (copiedBytes > effectiveLimit) {
+          throw FileSystemException(
+            '文件拷贝期间体积超过允许上限 ($effectiveLimit bytes)',
+            dst,
+          );
+        }
+        tmpRaf.writeFromSync(buffer, 0, n);
+      }
+
+      tmpRaf.flushSync();
+      tmpRaf.closeSync();
+      tmpRaf = null;
+
+      final postDstType = FileSystemEntity.typeSync(resolvedDst, followLinks: false);
+      if (postDstType == FileSystemEntityType.link) {
+        throw FileSystemException('安全策略拦截：拒绝写入符号链接目标', dst);
+      }
+      if (postDstType != FileSystemEntityType.notFound &&
+          postDstType != FileSystemEntityType.file) {
+        throw FileSystemException('目标路径不是普通文件', dst);
+      }
+
+      tmpFile.renameSync(resolvedDst);
+      tmpFile = null;
+    } finally {
+      try {
+        srcRaf.closeSync();
+      } catch (_) {}
+      if (tmpRaf != null) {
+        try {
+          tmpRaf.closeSync();
+        } catch (_) {}
+      }
+      if (tmpFile != null) {
+        try {
+          if (FileSystemEntity.typeSync(tmpFile.path, followLinks: false) ==
+              FileSystemEntityType.file) {
+            tmpFile.deleteSync();
+          }
+        } catch (_) {}
+      }
+    }
   }
 
   void moveFileSync(String src, String dst) {
@@ -2245,22 +2866,95 @@ class MiniAppFileSandbox {
   /// so real exported `.scripting` scripts accessing `Path.join(Script.directory, ...)` work seamlessly!
   Future<void> syncPackageFiles(Map<String, String> packageFiles) async {
     if (packageFiles.isEmpty) return;
-    _ensureBaseSync();
+    await _ensureBase();
+
+    final plannedWrites = <String, ({String target, Uint8List bytes, int existingBytes})>{};
+    final maxBase64Chars = ((maxSingleFileBytes + 2) ~/ 3) * 4;
+
     for (final entry in packageFiles.entries) {
       final rel = entry.key.trim();
       if (rel.isEmpty) continue;
       final val = entry.value;
       final target = '$rootPath/$rel';
+      final resolved = _resolveInsideSandbox(target);
+      final existingBytes = await _existingRegularFileSizeForWrite(resolved, target);
+
+      Uint8List? bytes;
       if (val.startsWith('data:') && val.contains(';base64,')) {
+        final b64 = val.substring(val.indexOf(';base64,') + 8);
+        if (b64.length > maxBase64Chars) {
+          throw FileSystemException(
+            '包资源大小超过单文件上限 ($maxSingleFileBytes bytes)',
+            target,
+          );
+        }
         try {
-          final b64 = val.substring(val.indexOf(';base64,') + 8);
-          writeAsBytesSync(target, base64Decode(b64));
-          continue;
-        } catch (_) {
-          // Fall through to text write
+          bytes = base64Decode(b64);
+        } on FormatException {
+          // Fall through to text write when payload is not valid base64.
+          bytes = null;
         }
       }
-      writeAsStringSync(target, val);
+      if (bytes == null) {
+        if (val.length > maxSingleFileBytes) {
+          throw FileSystemException(
+            '包文件大小超过单文件上限 (${val.length} > $maxSingleFileBytes bytes)',
+            target,
+          );
+        }
+        bytes = utf8.encode(val);
+      }
+      if (bytes.length > maxSingleFileBytes) {
+        throw FileSystemException(
+          '包文件大小超过单文件上限 (${bytes.length} > $maxSingleFileBytes bytes)',
+          target,
+        );
+      }
+      plannedWrites[resolved] = (
+        target: target,
+        bytes: bytes,
+        existingBytes: existingBytes,
+      );
+    }
+
+    if (plannedWrites.isEmpty) return;
+
+    final currentTotal = await _calculateSandboxUsageBytes();
+    var replacedExistingBytes = 0;
+    var incomingNewBytes = 0;
+    for (final item in plannedWrites.values) {
+      replacedExistingBytes += item.existingBytes;
+      incomingNewBytes += item.bytes.length;
+    }
+    final baseTotal =
+        currentTotal >= replacedExistingBytes ? currentTotal - replacedExistingBytes : 0;
+    final projectedTotal = baseTotal + incomingNewBytes;
+    if (projectedTotal > maxSandboxTotalBytes) {
+      throw FileSystemException(
+        '包同步超出沙盒磁盘总配额 ($projectedTotal > $maxSandboxTotalBytes bytes)',
+        rootPath,
+      );
+    }
+
+    final orderedEntries = plannedWrites.entries.toList()
+      ..sort((a, b) {
+        final deltaA = a.value.bytes.length - a.value.existingBytes;
+        final deltaB = b.value.bytes.length - b.value.existingBytes;
+        return deltaA.compareTo(deltaB);
+      });
+
+    for (final entry in orderedEntries) {
+      final file = File(entry.key);
+      await file.parent.create(recursive: true);
+      final postType = FileSystemEntity.typeSync(entry.key, followLinks: false);
+      if (postType == FileSystemEntityType.link) {
+        throw FileSystemException('安全策略拦截：拒绝写入符号链接目标', entry.value.target);
+      }
+      if (postType != FileSystemEntityType.notFound &&
+          postType != FileSystemEntityType.file) {
+        throw FileSystemException('目标路径不是普通文件', entry.value.target);
+      }
+      await file.writeAsBytes(entry.value.bytes);
     }
   }
 

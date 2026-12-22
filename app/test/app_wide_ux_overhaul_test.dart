@@ -127,7 +127,7 @@ void main() {
       expect(find.text('测试弹窗'), findsOneWidget);
     });
 
-    testWidgets('Pushed SettingsPage Appearance optical strength slider updates live, and onboarding preserves OS theme following', (tester) async {
+    testWidgets('Pushed SettingsPage Appearance locks single Liquid Glass preset, and onboarding preserves OS theme following', (tester) async {
       tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -153,7 +153,7 @@ void main() {
       ctrl.syncSystemBrightness(Brightness.light);
       expect(container.read(appProvider).isDark, isTrue);
 
-      // 2. SettingsPage pushed onto Navigator rebuilds optical strength readout immediately!
+      // 2. SettingsPage pushed onto Navigator renders streamlined material selector without custom sliders.
       await tester.pumpWidget(
         _wrapTestApp(
           Builder(
@@ -178,15 +178,16 @@ void main() {
       await tester.tap(find.text('打开外观设置'));
       await tester.pumpAndSettle();
 
-      final sliderFinder = find.byKey(const ValueKey('glass-optical-strength-slider'));
-      expect(sliderFinder, findsOneWidget);
+      expect(find.byKey(const ValueKey('appearance-glass-tier-control')), findsOneWidget);
+      expect(find.byKey(const ValueKey('glass-optical-strength-slider')), findsNothing);
       expect(find.text('恢复默认'), findsNothing);
 
       ctrl.setGlassOpticalStrength(0.82);
       await tester.pumpAndSettle();
-      expect(find.text('82%'), findsOneWidget);
-      expect(find.text('恢复默认'), findsOneWidget);
-      // Drain the 180ms _persistPrefs debounce timer cleanly now that the header has zero jump animation.
+      expect(
+        container.read(appProvider).glassOpticalStrength,
+        GrassBagGlassConfig.defaultOpticalStrength,
+      );
       await tester.pump(const Duration(milliseconds: 220));
     });
 

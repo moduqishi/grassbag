@@ -7804,6 +7804,7 @@ class GrassBagUnifiedHeader extends StatelessWidget {
     this.trailing,
     this.platformViewBackdrop = false,
     this.glassTitlePill = true,
+    this.alignTitleLeading = false,
     this.floating = true,
     this.wideTrailing,
     this.minTrailingSlots,
@@ -7818,6 +7819,7 @@ class GrassBagUnifiedHeader extends StatelessWidget {
   final Widget? trailing;
   final bool platformViewBackdrop;
   final bool glassTitlePill;
+  final bool alignTitleLeading;
   final bool floating;
   final bool? wideTrailing;
   final int? minTrailingSlots;
@@ -7883,35 +7885,46 @@ class GrassBagUnifiedHeader extends StatelessWidget {
         MediaQuery.textScalerOf(context).clamp(maxScaleFactor: 1.15);
     // Apply `textScaler` directly on each Text instead of wrapping `MediaQuery.of(context)`
     // so IME `viewInsets` ticks NEVER rebuild every glass header at 120Hz!
+    final bool useLeadingPlainTitle = alignTitleLeading && !glassTitlePill;
     final titleContent = AnimatedSwitcher(
       duration: GrassBagMotion.duration(context, const Duration(milliseconds: 210)),
       switchInCurve: GrassBagMotion.nonOverlappingInCurve,
       switchOutCurve: GrassBagMotion.nonOverlappingOutCurve,
       child: Column(
-        key: ValueKey('$title|${subtitle ?? ''}'),
+        key: ValueKey('$title|${subtitle ?? ''}|$useLeadingPlainTitle'),
         mainAxisSize: MainAxisSize.min,
         mainAxisAlignment: MainAxisAlignment.center,
+        crossAxisAlignment:
+            useLeadingPlainTitle ? CrossAxisAlignment.start : CrossAxisAlignment.center,
         children: [
           Text(
             title,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            textAlign: TextAlign.center,
+            textAlign: useLeadingPlainTitle ? TextAlign.start : TextAlign.center,
             textScaler: clampedTitleScaler,
-            style: TextStyle(
-              fontSize: subtitle != null && subtitle!.isNotEmpty ? 13.5 : 15,
-              fontWeight: FontWeight.w600,
-              letterSpacing: -0.2,
-              height: 1.15,
-              color: t.text,
-            ),
+            style: useLeadingPlainTitle
+                ? TextStyle(
+                    fontSize: 25,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: -0.55,
+                    height: 1.1,
+                    color: t.text,
+                  )
+                : TextStyle(
+                    fontSize: subtitle != null && subtitle!.isNotEmpty ? 13.5 : 15,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: -0.2,
+                    height: 1.15,
+                    color: t.text,
+                  ),
           ),
           if (subtitle != null && subtitle!.isNotEmpty)
             Text(
               subtitle!,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              textAlign: TextAlign.center,
+              textAlign: useLeadingPlainTitle ? TextAlign.start : TextAlign.center,
               textScaler: clampedTitleScaler,
               style: TextStyle(
                 fontSize: 11.0,
@@ -7931,7 +7944,33 @@ class GrassBagUnifiedHeader extends StatelessWidget {
         child: GrassBagGlassBarLayer(
           tier: tier,
           platformViewBackdrop: platformViewBackdrop,
-          child: LayoutBuilder(
+          child: useLeadingPlainTitle
+              ? Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    GrassBagGlassCircleButton(
+                      icon: CupertinoIcons.chevron_back,
+                      tooltip: '返回',
+                      tier: tier,
+                      iconSize: 20.5,
+                      useOwnLayer: false,
+                      platformViewBackdrop: platformViewBackdrop,
+                      onTap: onBack,
+                    ),
+                    const SizedBox(width: 13),
+                    Expanded(
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: titleContent,
+                      ),
+                    ),
+                    if (trailing != null) ...[
+                      const SizedBox(width: 8),
+                      trailing!,
+                    ],
+                  ],
+                )
+              : LayoutBuilder(
             builder: (context, constraints) {
               // Keep title pill dead-center whenever viewport width accommodates symmetric margins;
               // gracefully widen right clearance for 2-3 trailing action buttons so pills NEVER collide!
@@ -8066,6 +8105,43 @@ class GrassBagUnifiedHeader extends StatelessWidget {
             scrollProgressListenable: scrollProgressListenable,
           ),
         ),
+        if (useLeadingPlainTitle && scrollProgressListenable != null)
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            child: ValueListenableBuilder<double>(
+              valueListenable: scrollProgressListenable!,
+              builder: (_, p, __) {
+                final clamped = p.clamp(0.0, 1.0);
+                if (clamped <= 0.005) return const SizedBox.shrink();
+                final headerBottom = topMargin + 44.0;
+                final veilH = headerBottom + 28.0;
+                final sSolid = ((headerBottom + 2.0) / veilH).clamp(0.0, 0.90);
+                final sMid = ((headerBottom + 14.0) / veilH).clamp(sSolid + 0.02, 0.96);
+                return IgnorePointer(
+                  child: SizedBox(
+                    height: veilH,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [
+                            t.bgTop.withValues(alpha: 0.99 * clamped),
+                            t.bgTop.withValues(alpha: 0.97 * clamped),
+                            t.bgTop.withValues(alpha: 0.52 * clamped),
+                            t.bgTop.withValues(alpha: 0.0),
+                          ],
+                          stops: [0.0, sSolid, sMid, 1.0],
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
         headerRow,
       ],
     );

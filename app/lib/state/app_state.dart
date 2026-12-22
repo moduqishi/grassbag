@@ -6580,10 +6580,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       (g) => g.name == p?['glassTier']?.toString(),
       orElse: () => GrassBagGlassTier.liquid,
     );
-    final rawOpticalStrength = p?['glassOpticalStrength'];
-    final initialOpticalStrength = rawOpticalStrength is num
-        ? rawOpticalStrength.toDouble().clamp(0.0, 1.0)
-        : 0.50;
+    // Lock Liquid Glass strictly to the single built-in calibrated preset,
+    // normalizing any legacy custom optical strength or tuning values on load.
+    const initialOpticalStrength = GrassBagGlassConfig.defaultOpticalStrength;
     final initialOnboarding =
         p?['onboardingCompleted'] is bool ? p!['onboardingCompleted'] as bool : false;
     final initialAutoFold =
@@ -6714,7 +6713,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       accent: initialAccent,
       glassTier: initialTier,
       glassOpticalStrength: initialOpticalStrength,
-      androidGlassTuning: AndroidGlassTuning.defaults.merge(p?['androidGlassTuning']),
+      androidGlassTuning: AndroidGlassTuning.defaults,
       autoFoldSteps: initialAutoFold,
       enterToSendOverride: initialEnterToSend,
       codeBlockWrap: initialCodeBlockWrap,
@@ -8176,13 +8175,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 orElse: () => nextState.glassTier,
               )
             : nextState.glassTier,
-        glassOpticalStrength: (!_userEditedGlassOpticalStrength &&
-                prefs?['glassOpticalStrength'] is num)
-            ? (prefs!['glassOpticalStrength'] as num).toDouble().clamp(0.0, 1.0)
-            : nextState.glassOpticalStrength,
-        androidGlassTuning: _userEditedAndroidGlassTuning
-            ? nextState.androidGlassTuning
-            : nextState.androidGlassTuning.merge(prefs?['androidGlassTuning']),
+        glassOpticalStrength: GrassBagGlassConfig.defaultOpticalStrength,
+        androidGlassTuning: AndroidGlassTuning.defaults,
         autoFoldSteps: prefs?['autoFoldSteps'] is bool
             ? prefs!['autoFoldSteps'] as bool
             : nextState.autoFoldSteps,
@@ -10778,8 +10772,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _syncNativeThemePalette(accent: accent);
   }
 
-  bool _userEditedGlassOpticalStrength = false;
-  bool _userEditedAndroidGlassTuning = false;
   bool _userEditedEnterToSend = false;
   bool _userEditedCodeBlockWrap = false;
 
@@ -10835,20 +10827,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   void setAndroidGlassTuning(AndroidGlassTuning value, {bool persistImmediately = false}) {
-    _userEditedAndroidGlassTuning = true;
-    final changed = state.androidGlassTuning != value;
-    if (changed) state = state.copyWith(androidGlassTuning: value);
+    final changed = state.androidGlassTuning != AndroidGlassTuning.defaults;
+    if (changed) state = state.copyWith(androidGlassTuning: AndroidGlassTuning.defaults);
     if (changed || persistImmediately) {
       _persistPrefs(immediate: persistImmediately);
     }
   }
 
   void setGlassOpticalStrength(double strength, {bool persistImmediately = false}) {
-    final normalized = (strength.clamp(0.0, 1.0) * 100.0).round() / 100.0;
-    _userEditedGlassOpticalStrength = true;
-    final changed = (state.glassOpticalStrength - normalized).abs() >= 0.0005;
+    const locked = GrassBagGlassConfig.defaultOpticalStrength;
+    final changed = (state.glassOpticalStrength - locked).abs() >= 0.0005;
     if (changed) {
-      state = state.copyWith(glassOpticalStrength: normalized);
+      state = state.copyWith(glassOpticalStrength: locked);
     }
     if (changed || persistImmediately) {
       _persistPrefs(immediate: persistImmediately);
@@ -21069,10 +21059,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                   orElse: () => state.glassTier,
                 )
               : state.glassTier,
-          glassOpticalStrength: prefs['glassOpticalStrength'] is num
-              ? (prefs['glassOpticalStrength'] as num).toDouble().clamp(0.0, 1.0)
-              : state.glassOpticalStrength,
-          androidGlassTuning: state.androidGlassTuning.merge(prefs['androidGlassTuning']),
+          glassOpticalStrength: GrassBagGlassConfig.defaultOpticalStrength,
+          androidGlassTuning: AndroidGlassTuning.defaults,
           autoFoldSteps: prefs['autoFoldSteps'] is bool
               ? prefs['autoFoldSteps'] as bool
               : state.autoFoldSteps,

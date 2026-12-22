@@ -13,7 +13,6 @@ import '../../services/app_update_service.dart' show LocalBridgeReleaseCheck;
 import '../../services/diagnostics_report.dart';
 import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
-import '../../theme/android_glass_tuning.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_ios27_primitives.dart';
 import '../../theme/grassbag_theme.dart';
@@ -543,8 +542,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     }
 
     // Phone / Compact Single-Column Settings: scrolled content passes directly beneath the
-    // floating Liquid Glass header pills for live refraction, while GrassBagUnifiedHeader reveals
-    // its compact title smoothly as the large Apple Settings title scrolls up.
+    // single-row floating Liquid Glass header (`<` back button aligned level with `'设置'`).
     return ValueListenableBuilder<String>(
       valueListenable: _queryNotifier,
       builder: (_, activeQuery, __) => PopScope(
@@ -568,7 +566,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                       selected: _selected,
                       query: activeQuery,
                       searchCtrl: _searchCtrl,
-                      topInsetPadding: metrics.contentTopClearance - 2.0,
+                      topInsetPadding: metrics.contentTopClearance,
                       scrollProgressListenable: scrollProgress,
                       onQueryChanged: (q) => _queryNotifier.value = q,
                       onSelect: _selectSection,
@@ -582,8 +580,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                       child: GrassBagUnifiedHeader(
                         title: '设置',
                         tier: state.glassTier,
+                        glassTitlePill: false,
+                        alignTitleLeading: true,
                         scrollProgressListenable: scrollProgress,
-                        revealTitleOnScroll: true,
                         onBack: () => Navigator.of(context).pop(),
                       ),
                     ),
@@ -982,7 +981,7 @@ class _SettingsNavList extends ConsumerWidget {
         CupertinoIcons.paintbrush_fill,
         t.isDark ? const Color(0xFF8C98F2) : const Color(0xFF535EC0),
         '外观与主题',
-        '${state.accent.label} · ${state.glassTier.label}',
+        '${state.accent.label} · ${state.glassTier == GrassBagGlassTier.liquid ? '液态玻璃' : state.glassTier.label}',
         false,
       ),
       (
@@ -1139,11 +1138,6 @@ class _SettingsNavList extends ConsumerWidget {
       ),
       children: [
         if (!isSplit) ...[
-          GrassBagLargeScrollTitle(
-            title: '设置',
-            padding: const EdgeInsets.fromLTRB(4, 2, 4, 12),
-            scrollProgressListenable: scrollProgressListenable,
-          ),
           // Layer-1 Fresnel search capsule inside scrolling ListView (zero scrolling GPU readback!)
           GrassBagGlassSearchBar(
             controller: searchCtrl,
@@ -1958,9 +1952,12 @@ class _SettingsNavList extends ConsumerWidget {
               Positioned(
                 top: 0, left: 0, right: 0,
                 child: GrassBagUnifiedHeader(
-                  title: '设置', tier: state.glassTier, onBack: goBack,
+                  title: '设置',
+                  tier: state.glassTier,
+                  glassTitlePill: false,
+                  alignTitleLeading: true,
+                  onBack: goBack,
                   scrollProgressListenable: scrollProgressListenable,
-                  revealTitleOnScroll: true,
                 ),
               ),
             ]);
@@ -2053,9 +2050,9 @@ class _SettingsNavList extends ConsumerWidget {
       try {
         final tree = GbSurfaceTree(GbElementNode(id: const GbNodeId('settings'), kind: GbElement.page,
             props: {
-              if (!isSplit) 'navigationTitle': '设置',
               if (nativeBar) ...{
                 'nativeBack': true,
+                'barTitle': '设置',
                 'barTop': GbViewportMetrics.of(context).effectiveTopInset + 12,
               },
             },
@@ -2146,7 +2143,6 @@ class _SettingsDetailBody extends ConsumerWidget {
                 s.isDark,
                 s.accent,
                 s.glassTier,
-                s.glassOpticalStrength,
                 s.hapticsEnabled,
                 s.useAppleNativeUi,
                 s.thermalGlassThrottled,
@@ -2533,32 +2529,57 @@ class _SettingsDetailBody extends ConsumerWidget {
         return const DshMcpSettingsView();
 
       case SettingsSection.appearance:
-        final tierHint = switch (state.glassTier) {
-          GrassBagGlassTier.liquid => '光学折射与高光',
-          GrassBagGlassTier.frosted => '轻量毛玻璃',
-          GrassBagGlassTier.solid => '纯色实底，最省电',
-        };
+        final effectiveTier = resolveEffectiveGlassTier(context, state.glassTier);
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // Interactive Live Liquid Glass Studio Diorama:
-            // Unified Impeller SDF metaball glass stage + live tier & optical strength studio!
-            _InteractiveGlassDiorama(
-              accent: state.accent,
-              glassTier: state.glassTier,
-              opticalStrength: state.glassOpticalStrength,
-              isDark: state.isDark,
-              tierHint: tierHint,
-              onSelectTier: ctrl.setGlassTier,
-              onCycleAccent: () {
-                final vals = GrassBagAccent.values;
-                final nextIdx = (vals.indexOf(state.accent) + 1) % vals.length;
-                ctrl.setAccent(vals[nextIdx]);
-              },
-              onToggleDark: () => ctrl.setDark(!state.isDark),
-              onOpticalStrengthChanged: ctrl.setGlassOpticalStrength,
-              onOpticalStrengthChangeEnd: (v) =>
-                  ctrl.setGlassOpticalStrength(v, persistImmediately: true),
+            Padding(
+              padding: const EdgeInsets.only(left: 12, bottom: 8),
+              child: Text(
+                '界面材质',
+                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: t.text3),
+              ),
+            ),
+            GrassBagSegmentedControl(
+              key: const ValueKey('appearance-glass-tier-control'),
+              labels: const ['液态玻璃', '磨砂', '纯色'],
+              selectedIndex: GrassBagGlassTier.values.indexOf(state.glassTier),
+              tier: state.glassTier,
+              height: 42,
+              onSelected: (idx) => ctrl.setGlassTier(GrassBagGlassTier.values[idx]),
+            ),
+            Padding(
+              padding: const EdgeInsets.only(left: 12, right: 12, top: 7),
+              child: AnimatedSize(
+                duration: GrassBagMotion.duration(context, const Duration(milliseconds: 180)),
+                curve: Curves.easeOutCubic,
+                alignment: Alignment.topLeft,
+                child: AnimatedSwitcher(
+                  duration: GrassBagMotion.duration(context, const Duration(milliseconds: 180)),
+                  switchInCurve: Curves.easeOutCubic,
+                  switchOutCurve: Curves.easeInCubic,
+                  layoutBuilder: (currentChild, previousChildren) => Stack(
+                    alignment: Alignment.topLeft,
+                    children: [
+                      for (final prev in previousChildren)
+                        Positioned(top: 0, left: 0, right: 0, child: prev),
+                      if (currentChild != null) currentChild,
+                    ],
+                  ),
+                  child: Align(
+                    key: ValueKey(effectiveTier),
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      switch (effectiveTier) {
+                        GrassBagGlassTier.liquid => '内置液态玻璃质感，兼具光学折射与通透高光。',
+                        GrassBagGlassTier.frosted => '轻量毛玻璃，兼顾流畅与通透。',
+                        GrassBagGlassTier.solid => '纯色表面，零模糊开销，最省电。',
+                      },
+                      style: TextStyle(fontSize: 11.5, height: 1.4, color: t.text3),
+                    ),
+                  ),
+                ),
+              ),
             ),
             const SizedBox(height: 18),
             _SettingsNeutralGroupCard(
@@ -4090,836 +4111,6 @@ class _SettingsNeutralGroupCard extends StatelessWidget {
       ],
     );
   }
-}
-
-/// Interactive Live Liquid Glass Studio Diorama:
-/// - Tap the top-left glass pill to cycle theme accents with live swell & glow
-/// - Tap the top-right sun/moon glass droplet to toggle Light / Dark mode live
-/// - Drag the bottom refractive lens capsule across the caustic waves & prism rings
-///   to experience real-time 120fps spherical refraction with elastic spring return!
-class _InteractiveGlassDiorama extends StatefulWidget {
-  const _InteractiveGlassDiorama({
-    required this.accent,
-    required this.glassTier,
-    required this.opticalStrength,
-    required this.isDark,
-    required this.tierHint,
-    required this.onSelectTier,
-    required this.onCycleAccent,
-    required this.onToggleDark,
-    required this.onOpticalStrengthChanged,
-    required this.onOpticalStrengthChangeEnd,
-  });
-
-  final GrassBagAccent accent;
-  final GrassBagGlassTier glassTier;
-  final double opticalStrength;
-  final bool isDark;
-  final String tierHint;
-  final ValueChanged<GrassBagGlassTier> onSelectTier;
-  final VoidCallback onCycleAccent;
-  final VoidCallback onToggleDark;
-  final ValueChanged<double> onOpticalStrengthChanged;
-  final ValueChanged<double> onOpticalStrengthChangeEnd;
-
-  @override
-  State<_InteractiveGlassDiorama> createState() => _InteractiveGlassDioramaState();
-}
-
-class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
-    with TickerProviderStateMixin {
-  late final SingleSpringController _dragX;
-  late final SingleSpringController _dragY;
-  late final SingleSpringController _pressLift;
-  late final Listenable _dragMerged;
-  double _rawDragX = 0.0;
-  double _rawDragY = 0.0;
-  bool _previewChatScene = false;
-  double? _lastSliderVal;
-
-  static double _rubberClamp(double v, double minSoft, double maxSoft) {
-    if (v >= minSoft && v <= maxSoft) return v;
-    final excess = v < minSoft ? (v - minSoft) : (v - maxSoft);
-    final e2x = math.exp(2.0 * (excess / 28.0).clamp(-4.0, 4.0));
-    final damp = 14.0 * ((e2x - 1.0) / (e2x + 1.0));
-    return (v < minSoft ? minSoft : maxSoft) + damp;
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    final spring = GlassSpring.smooth(duration: const Duration(milliseconds: 280));
-    _dragX = SingleSpringController(vsync: this, spring: spring, initialValue: 0.0);
-    _dragY = SingleSpringController(vsync: this, spring: spring, initialValue: 0.0);
-    _pressLift = SingleSpringController(
-      vsync: this,
-      spring: GlassSpring.smooth(duration: const Duration(milliseconds: 200)),
-      initialValue: 0.0,
-    );
-    _dragMerged = Listenable.merge([_dragX, _dragY, _pressLift]);
-  }
-
-  @override
-  void didUpdateWidget(covariant _InteractiveGlassDiorama oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.glassTier != widget.glassTier &&
-        widget.glassTier == GrassBagGlassTier.solid) {
-      _rawDragX = 0.0;
-      _rawDragY = 0.0;
-      _dragX.setValue(0.0);
-      _dragY.setValue(0.0);
-      _pressLift.setValue(0.0);
-    }
-  }
-
-  @override
-  void dispose() {
-    _dragX.dispose();
-    _dragY.dispose();
-    _pressLift.dispose();
-    super.dispose();
-  }
-
-  void _snapBack([Offset velocity = Offset.zero]) {
-    _rawDragX = 0.0;
-    _rawDragY = 0.0;
-    if (mounted && MediaQuery.disableAnimationsOf(context)) {
-      _dragX.setValue(0.0);
-      _dragY.setValue(0.0);
-      _pressLift.setValue(0.0);
-      return;
-    }
-    _pressLift.animateTo(0.0);
-    _dragX.animateTo(0.0, fromVelocity: velocity.dx * 0.25);
-    _dragY.animateTo(0.0, fromVelocity: velocity.dy * 0.25);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final t = GrassBagTokens.of(context);
-    // This demo creates a raw lens, bypassing the normal component routing.
-    // Apply the same system/thermal overrides as the controls being previewed.
-    final previewTier = GrassBagGlassConfig.useKyantLiquidEngine
-        ? resolveEffectiveGlassTier(context, widget.glassTier)
-        : widget.glassTier;
-    final isSolid = previewTier == GrassBagGlassTier.solid;
-    final isLiquid = previewTier == GrassBagGlassTier.liquid;
-    final opticalStrength = widget.opticalStrength.clamp(0.0, 1.0);
-    final opticalPct = (opticalStrength * 100).round();
-    final isModified =
-        (opticalStrength - GrassBagGlassConfig.defaultOpticalStrength).abs() >= 0.015;
-
-    // Draggable Kyant0 continuous Lamé superellipse crystal prism lens capsule
-    // driven directly by the global persisted `opticalStrength` setting (7-band corner dispersion!).
-    final prismStyle = KyantLiquidGlassStyle.prismShowcase(
-      t,
-      previewTier,
-      blurRadius: 0.0,
-      refractionHeight: 14.0 + 10.0 * opticalStrength,
-      refractionAmount: 20.0 + 26.0 * opticalStrength,
-      chromaticAberration:
-          opticalStrength <= 0.001 ? 0.0 : (0.20 + 0.90 * opticalStrength),
-      reduceDispersion: GrassBagGlassConfig.shouldReduceKyantDispersion,
-    );
-
-    final draggableLensCard = GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onHorizontalDragStart: isSolid
-          ? null
-          : (_) {
-              HapticFeedback.selectionClick();
-              _rawDragX = _dragX.value;
-              _rawDragY = _dragY.value;
-              if (!GrassBagMotion.reduceMotion(context)) {
-                _pressLift.animateTo(1.0);
-              }
-            },
-      onHorizontalDragUpdate: isSolid
-          ? null
-          : (d) {
-              _rawDragX += d.delta.dx;
-              _rawDragY += d.delta.dy;
-              _dragX.setValue(_rubberClamp(_rawDragX, -36.0, 36.0));
-              _dragY.setValue(_rubberClamp(_rawDragY, -56.0, 26.0));
-            },
-      onHorizontalDragEnd: isSolid ? null : (d) => _snapBack(d.velocity.pixelsPerSecond),
-      onHorizontalDragCancel: isSolid ? null : _snapBack,
-      onLongPressStart: isSolid
-          ? null
-          : (_) {
-              HapticFeedback.selectionClick();
-              _rawDragX = _dragX.value;
-              _rawDragY = _dragY.value;
-              if (!GrassBagMotion.reduceMotion(context)) {
-                _pressLift.animateTo(1.0);
-              }
-            },
-      onLongPressMoveUpdate: isSolid
-          ? null
-          : (d) {
-              _rawDragX = d.offsetFromOrigin.dx;
-              _rawDragY = d.offsetFromOrigin.dy;
-              _dragX.setValue(_rubberClamp(_rawDragX, -36.0, 36.0));
-              _dragY.setValue(_rubberClamp(_rawDragY, -56.0, 26.0));
-            },
-      onLongPressEnd: isSolid ? null : (d) => _snapBack(d.velocity.pixelsPerSecond),
-      onLongPressCancel: isSolid ? null : _snapBack,
-      child: ListenableBuilder(
-        listenable: _dragMerged,
-        child: isSolid
-            ? GrassBagGlass(
-                tier: widget.glassTier,
-                borderRadius: 22,
-                padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 12),
-                child: Row(
-                  children: [
-                    GrassBagStatusDot(color: t.ok, size: 8, pulsing: false),
-                    const SizedBox(width: 9),
-                    Expanded(
-                      child: Text(
-                        widget.tierHint,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: t.text),
-                      ),
-                    ),
-                  ],
-                ),
-              )
-            : KyantLiquidGlass(
-                borderRadius: BorderRadius.circular(22),
-                style: prismStyle,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 12),
-                  child: Row(
-                    children: [
-                      GrassBagStatusDot(color: t.ok, size: 8, pulsing: false),
-                      const SizedBox(width: 9),
-                      Expanded(
-                        child: Text(
-                          widget.tierHint,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w600,
-                            color: t.text,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Icon(
-                        CupertinoIcons.move,
-                        size: 13.5,
-                        color: t.text2.withValues(alpha: 0.78),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-        builder: (_, child) {
-          final dx = _dragX.value;
-          final dy = _dragY.value;
-          final lift = ((dx.abs() + dy.abs()) / 90.0).clamp(0.0, 1.0);
-          final press = _pressLift.value.clamp(0.0, 1.2);
-          return Transform.translate(
-            offset: Offset(dx, dy),
-            child: Transform.scale(
-              scale: 1.0 + 0.028 * press + 0.028 * lift,
-              child: child,
-            ),
-          );
-        },
-      ),
-    );
-
-    // Wrap ONLY the top pill Row inside GrassBagGlassBarLayer (`blendAmount: 0.0`) so sibling
-    // 36dp buttons stay razor-crisp, while the draggable bottom prism lens owns its own
-    // optical crystal layer (`AdaptiveGlass(useOwnLayer: true)`) with ZERO nested glass layers!
-    final pills = Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-      children: [
-        GrassBagGlassBarLayer(
-          tier: widget.glassTier,
-          blendAmount: 0.0,
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Flexible(
-                child: Tooltip(
-                  message: '轻点切换主题色',
-                  child: GrassBagGlassPillButton(
-                    tier: widget.glassTier,
-                    height: 36,
-                    useOwnLayer: false,
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
-                    onTap: widget.onCycleAccent,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(CupertinoIcons.sparkles, size: 14, color: t.primary),
-                        const SizedBox(width: 6),
-                        Flexible(
-                          child: Text(
-                            '${widget.accent.label} · ${isSolid ? '纯色质感' : '${previewTier.label}玻璃'}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
-                              letterSpacing: -0.15,
-                              color: t.text,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  GrassBagGlassCircleButton(
-                    tier: widget.glassTier,
-                    size: 36,
-                    iconSize: 15,
-                    useOwnLayer: false,
-                    icon: _previewChatScene
-                        ? CupertinoIcons.sparkles
-                        : CupertinoIcons.doc_text,
-                    iconColor: t.text2,
-                    tooltip: _previewChatScene ? '切回光学棱镜背景' : '预览对话与代码清晰度',
-                    onTap: () => setState(() => _previewChatScene = !_previewChatScene),
-                  ),
-                  const SizedBox(width: 8),
-                  GrassBagGlassCircleButton(
-                    tier: widget.glassTier,
-                    size: 36,
-                    iconSize: 16,
-                    useOwnLayer: false,
-                    icon: widget.isDark
-                        ? CupertinoIcons.moon_stars_fill
-                        : CupertinoIcons.sun_max_fill,
-                    iconColor: t.primary,
-                    tooltip: widget.isDark ? '切换浅色' : '切换深色',
-                    onTap: widget.onToggleDark,
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-        draggableLensCard,
-      ],
-    );
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        RepaintBoundary(
-          child: CustomPaint(
-            foregroundPainter: isSolid
-                ? null
-                : GrassBagFresnelRimPainter(
-                    isDark: t.isDark,
-                    borderRadius: 28,
-                    accent: t.primaryHi,
-                    paintTopSheen: false,
-                  ),
-            child: ClipRSuperellipse(
-              borderRadius: BorderRadius.circular(28),
-              child: SizedBox(
-                height: 190,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    TweenAnimationBuilder<double>(
-                      duration: GrassBagMotion.duration(
-                        context,
-                        const Duration(milliseconds: 220),
-                      ),
-                      curve: Curves.easeOutCubic,
-                      tween: Tween<double>(end: widget.isDark ? 1.0 : 0.0),
-                      builder: (_, darkProgress, __) => CustomPaint(
-                        painter: _DioramaOpticsBackdropPainter(
-                          darkProgress: darkProgress,
-                          bgTop: t.bgTop,
-                          bgSolid: t.bgSolid,
-                          bgBottom: t.bgBottom,
-                          primary: t.primary,
-                          primaryHi: t.primaryHi,
-                          dusk: t.dusk,
-                          ok: t.ok,
-                        ),
-                      ),
-                    ),
-                    AnimatedOpacity(
-                      opacity: _previewChatScene ? 1.0 : 0.0,
-                      duration: GrassBagMotion.duration(
-                        context,
-                        const Duration(milliseconds: 200),
-                      ),
-                      child: IgnorePointer(
-                        child: Padding(
-                          padding: const EdgeInsets.fromLTRB(16, 56, 16, 14),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              Align(
-                                alignment: Alignment.centerRight,
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-                                  decoration: ShapeDecoration(
-                                    color: t.userBubble,
-                                    shape: RoundedSuperellipseBorder(
-                                      borderRadius: BorderRadius.circular(14),
-                                    ),
-                                  ),
-                                  child: Text(
-                                    '请对比液态玻璃在代码与正文上的折射层次',
-                                    style: TextStyle(fontSize: 11.5, color: t.text),
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(height: 8),
-                              Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-                                decoration: ShapeDecoration(
-                                  color: t.codeBg,
-                                  shape: RoundedSuperellipseBorder(
-                                    borderRadius: BorderRadius.circular(12),
-                                    side: BorderSide(color: t.sep, width: 0.5),
-                                  ),
-                                ),
-                                child: Text(
-                                  'const glass = LiquidGlassSettings(ior: 1.24, frost: 14);\n// 拖动下方胶囊即可实时检验边缘折射与融球效果',
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontFamily: 'monospace',
-                                    fontSize: 10.8,
-                                    height: 1.45,
-                                    color: t.codeFg,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.all(14),
-                      child: pills,
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
-        const SizedBox(height: 14),
-        // Glass Tier selector directly below Diorama so switching tiers never causes layout jump!
-        GrassBagSegmentedControl(
-          labels: [for (final tier in GrassBagGlassTier.values) tier.label],
-          selectedIndex: GrassBagGlassTier.values.indexOf(widget.glassTier),
-          tier: widget.glassTier,
-          height: 42,
-          onSelected: (idx) => widget.onSelectTier(GrassBagGlassTier.values[idx]),
-        ),
-        Padding(
-          padding: const EdgeInsets.only(left: 12, right: 12, top: 6),
-          child: AnimatedSize(
-            duration: GrassBagMotion.duration(context, const Duration(milliseconds: 180)),
-            curve: Curves.easeOutCubic,
-            alignment: Alignment.topLeft,
-            child: AnimatedSwitcher(
-              duration: GrassBagMotion.duration(context, const Duration(milliseconds: 180)),
-              switchInCurve: Curves.easeOutCubic,
-              switchOutCurve: Curves.easeInCubic,
-              layoutBuilder: (currentChild, previousChildren) => Stack(
-                alignment: Alignment.topLeft,
-                children: [
-                  for (final prev in previousChildren)
-                    Positioned(top: 0, left: 0, right: 0, child: prev),
-                  if (currentChild != null) currentChild,
-                ],
-              ),
-              child: Align(
-                key: ValueKey(previewTier),
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  switch (previewTier) {
-                    GrassBagGlassTier.liquid => GrassBagGlassConfig.useKyantLiquidEngine
-                        ? '点上方图标可切换背景，对比文字与图片效果。'
-                        : '光学折射与镜面高光，拖动棱镜可预览。',
-                    GrassBagGlassTier.frosted => '轻量毛玻璃，兼顾流畅与通透。',
-                    GrassBagGlassTier.solid => '纯色表面，零模糊开销，最省电。',
-                  },
-                  style: TextStyle(fontSize: 11.5, height: 1.4, color: t.text3),
-                ),
-              ),
-            ),
-          ),
-        ),
-        GrassBagSmoothDisclosure(
-          expanded: isLiquid,
-          // Never wrap live `GrassBagGlassSlider` in a fractional `OpacityLayer` during expand/collapse!
-          fade: false,
-          child: Padding(
-            padding: const EdgeInsets.only(top: 12),
-            child: GrassBagCard(
-              borderRadius: 22,
-              padding: const EdgeInsets.fromLTRB(15, 11, 15, 9),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(minHeight: 24),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            '折射与色散强度',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
-                              color: t.text,
-                            ),
-                          ),
-                        ),
-                        if (isModified) ...[
-                          const SizedBox(width: 8),
-                          GrassBagSpringTap(
-                            key: const ValueKey('glass-optical-strength-reset'),
-                            borderRadius: 999,
-                            onTap: () {
-                              widget.onOpticalStrengthChangeEnd(
-                                GrassBagGlassConfig.defaultOpticalStrength,
-                              );
-                            },
-                            pressedScale: 0.94,
-                            enablePointerGlow: false,
-                            haptic: true,
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                              decoration: ShapeDecoration(
-                                color: t.fill1,
-                                shape: const StadiumBorder(),
-                              ),
-                              child: Text(
-                                '恢复默认',
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w600,
-                                  color: GrassBagTokens.of(context).text2,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ],
-                        const SizedBox(width: 8),
-                        Text(
-                          key: const ValueKey('glass-optical-strength-label'),
-                          opticalPct == 0 ? '关闭' : '$opticalPct%',
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w600,
-                            fontFeatures: const [FontFeature.tabularFigures()],
-                            color: t.primary,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  GrassBagGlassSlider(
-                    key: const ValueKey('glass-optical-strength-slider'),
-                    value: opticalStrength,
-                    min: 0.0,
-                    max: 1.0,
-                    tier: widget.glassTier,
-                    onChanged: (v) {
-                      final prev = _lastSliderVal;
-                      if (prev != null) {
-                        const def = GrassBagGlassConfig.defaultOpticalStrength;
-                        if ((prev < def && v >= def) || (prev > def && v <= def)) {
-                          GrassBagHaptics.selection();
-                        }
-                      }
-                      _lastSliderVal = v;
-                      widget.onOpticalStrengthChanged(v);
-                    },
-                    onChangeEnd: (v) {
-                      _lastSliderVal = null;
-                      widget.onOpticalStrengthChangeEnd(v);
-                    },
-                  ),
-                  if (GrassBagGlassConfig.useKyantLiquidEngine && isLiquid)
-                    const _AndroidGlassControls(),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-/// The original optical slider still controls refraction and dispersion.
-class _AndroidGlassControls extends ConsumerWidget {
-  const _AndroidGlassControls();
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final tokens = GrassBagTokens.of(context);
-    final tuning = ref.watch(appProvider.select((s) => s.androidGlassTuning));
-    final controller = ref.read(appProvider.notifier);
-
-    Widget adjustment(String name, String label, double value,
-        AndroidGlassTuning Function(AndroidGlassTuning, double) update) {
-      void set(double next, {bool flush = false}) {
-        // Read at gesture time so simultaneous drags cannot undo each other.
-        final current = ref.read(appProvider).androidGlassTuning;
-        controller.setAndroidGlassTuning(update(current, next), persistImmediately: flush);
-      }
-
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              Expanded(
-                child: Text(label, style: TextStyle(
-                  fontSize: 13, fontWeight: FontWeight.w600, color: tokens.text,
-                )),
-              ),
-              Text(
-                value == 0.5 ? '标准' : '${(value * 100).round()}%',
-                key: ValueKey('glass-$name-label'),
-                style: TextStyle(
-                  fontSize: 12.5, fontWeight: FontWeight.w600,
-                  fontFeatures: const [FontFeature.tabularFigures()], color: tokens.primary,
-                ),
-              ),
-            ],
-          ),
-          Semantics(
-            label: label,
-            child: GrassBagGlassSlider(
-              key: ValueKey('glass-$name-slider'),
-              tier: GrassBagGlassTier.liquid,
-              value: value,
-              min: 0.0,
-              max: 1.0,
-              onChanged: set,
-              onChangeEnd: (v) => set(v, flush: true),
-            ),
-          ),
-        ],
-      );
-    }
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        GrassBagSegmentedControl(
-          key: const ValueKey('glass-reference-profile'),
-          labels: const ['参考 iOS 26', '参考 iOS 27'],
-          selectedIndex: tuning.profile.index,
-          onSelected: (i) => controller.setAndroidGlassTuning(
-            tuning.copyWith(profile: AndroidGlassProfile.values[i]),
-            persistImmediately: true,
-          ),
-          tier: GrassBagGlassTier.liquid,
-        ),
-        const SizedBox(height: 8),
-        if (tuning.profile == AndroidGlassProfile.ios26) ...[
-          GrassBagSegmentedControl(
-            key: const ValueKey('glass-classic-tint'),
-            labels: const ['通透', '着色'],
-            selectedIndex: tuning.classicTinted ? 1 : 0,
-            onSelected: (i) => controller.setAndroidGlassTuning(
-              tuning.copyWith(classicTinted: i == 1),
-              persistImmediately: true,
-            ),
-            tier: GrassBagGlassTier.liquid,
-          ),
-          const SizedBox(height: 8),
-        ] else
-          adjustment('tint', '玻璃着色', tuning.tint,
-              (t, v) => t.copyWith(tint: v)),
-        adjustment('diffusion', '背景柔化', tuning.diffusion,
-            (t, v) => t.copyWith(diffusion: v)),
-        adjustment('highlights', '边缘高光', tuning.highlights,
-            (t, v) => t.copyWith(highlights: v)),
-        Text(
-          '0% 关闭中心柔化，调高淡化背景；图片预览不受影响。',
-          style: TextStyle(fontSize: 11, color: tokens.text3, height: 1.4),
-        ),
-        if (tuning != AndroidGlassTuning.defaults)
-          Align(
-            alignment: AlignmentDirectional.centerEnd,
-            child: TextButton(
-              key: const ValueKey('glass-tuning-reset'),
-              onPressed: () => controller.setAndroidGlassTuning(
-                AndroidGlassTuning.defaults, persistImmediately: true,
-              ),
-              child: const Text('重置参考风格与材质'),
-            ),
-          ),
-      ],
-    );
-  }
-}
-
-/// Smooth feathered optical stage painted behind the Appearance Studio Liquid Glass pills:
-/// luminous organic caustic blobs + sweeping prism ribbons + razor-fine optical grid arcs
-/// that bend visibly across the curved glass bevel without hard rectangle seams.
-class _DioramaOpticsBackdropPainter extends CustomPainter {
-  const _DioramaOpticsBackdropPainter({
-    required this.darkProgress,
-    required this.bgTop,
-    required this.bgSolid,
-    required this.bgBottom,
-    required this.primary,
-    required this.primaryHi,
-    required this.dusk,
-    required this.ok,
-  });
-
-  final double darkProgress;
-  final Color bgTop;
-  final Color bgSolid;
-  final Color bgBottom;
-  final Color primary;
-  final Color primaryHi;
-  final Color dusk;
-  final Color ok;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final w = size.width;
-    final h = size.height;
-    final rect = Offset.zero & size;
-    final d = darkProgress.clamp(0.0, 1.0);
-
-    // 1. Deep tonal prism base — continuous lerp eliminates 2-stage Light/Dark flash!
-    final lightC0 = Color.lerp(bgTop, Colors.white, 0.28)!;
-    final lightC1 = Color.lerp(bgSolid, primaryHi, 0.24)!;
-    final lightC2 = Color.lerp(bgBottom, dusk, 0.18)!;
-    final darkC0 = Color.lerp(bgTop, primary, 0.28)!;
-    final darkC1 = bgSolid;
-    final darkC2 = Color.lerp(bgBottom, dusk, 0.28)!;
-    canvas.drawRect(
-      rect,
-      Paint()
-        ..shader = LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [
-            Color.lerp(lightC0, darkC0, d)!,
-            Color.lerp(lightC1, darkC1, d)!,
-            Color.lerp(lightC2, darkC2, d)!,
-          ],
-        ).createShader(rect),
-    );
-
-    // 2. Three rich organic caustic orbs placed directly behind the glass pill edges
-    void drawOrb(Offset c, double r, Color col, double peakAlpha) {
-      canvas.drawCircle(
-        c,
-        r,
-        Paint()
-          ..shader = RadialGradient(
-            colors: [
-              col.withValues(alpha: peakAlpha),
-              col.withValues(alpha: peakAlpha * 0.36),
-              Colors.transparent,
-            ],
-            stops: const [0.0, 0.50, 1.0],
-          ).createShader(Rect.fromCircle(center: c, radius: r)),
-      );
-    }
-
-    drawOrb(Offset(w * 0.16, h * 0.26), w * 0.36, primaryHi, 0.44 + 0.08 * d);
-    drawOrb(Offset(w * 0.84, h * 0.30), w * 0.28, primary, 0.46 + 0.16 * d);
-    drawOrb(Offset(w * 0.66, h * 0.84), w * 0.34, ok, 0.32 + 0.04 * d);
-    drawOrb(Offset(w * 0.28, h * 0.86), w * 0.30, dusk, 0.30 + 0.10 * d);
-
-    // 3. Sweeping luminous silk caustic wave (feathered vertical & horizontal gradient — zero hard edges!)
-    final wavePath = Path()
-      ..moveTo(-w * 0.05, h * 0.56)
-      ..cubicTo(w * 0.26, h * 0.18, w * 0.62, h * 0.86, w * 1.05, h * 0.40)
-      ..lineTo(w * 1.05, h * 0.66)
-      ..cubicTo(w * 0.62, h * 1.05, w * 0.26, h * 0.42, -w * 0.05, h * 0.82)
-      ..close();
-    canvas.drawPath(
-      wavePath,
-      Paint()
-        ..blendMode = d > 0.5 ? BlendMode.plus : BlendMode.srcOver
-        ..shader = LinearGradient(
-          begin: Alignment.centerLeft,
-          end: Alignment.centerRight,
-          colors: [
-            Colors.transparent,
-            primaryHi.withValues(alpha: 0.28 - 0.04 * d),
-            Colors.white.withValues(alpha: 0.42 - 0.26 * d),
-            ok.withValues(alpha: 0.22 - 0.02 * d),
-            Colors.transparent,
-          ],
-          stops: const [0.0, 0.24, 0.52, 0.78, 1.0],
-        ).createShader(rect),
-    );
-
-    // 4. Crisp Kyant-style optical refraction grid + concentric caustic rings
-    // so curved 32pt glass bevels visibly bend lines without harsh diagonal bars.
-    final gridPaint = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 0.85
-      ..color = Colors.white.withValues(alpha: 0.24 - 0.11 * d);
-    const cols = 10;
-    for (var i = 1; i < cols; i++) {
-      final gx = w * (i / cols);
-      canvas.drawLine(Offset(gx, h * 0.14), Offset(gx, h * 0.90), gridPaint);
-    }
-    for (var j = 1; j <= 3; j++) {
-      final gy = h * (0.20 + j * 0.20);
-      canvas.drawLine(Offset(w * 0.06, gy), Offset(w * 0.94, gy), gridPaint);
-    }
-    final arcPaint = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.35
-      ..color = Colors.white.withValues(alpha: 0.56 + (0.22 - 0.56) * d);
-    canvas.drawCircle(Offset(w * 0.80, h * 0.30), 34, arcPaint);
-    canvas.drawCircle(
-      Offset(w * 0.80, h * 0.30),
-      56,
-      arcPaint..color = Colors.white.withValues(alpha: 0.36 + (0.14 - 0.36) * d),
-    );
-    canvas.drawCircle(
-      Offset(w * 0.20, h * 0.80),
-      46,
-      arcPaint..color = primaryHi.withValues(alpha: 0.44 + (0.32 - 0.44) * d),
-    );
-  }
-
-  @override
-  bool shouldRepaint(covariant _DioramaOpticsBackdropPainter old) =>
-      old.darkProgress != darkProgress ||
-      old.bgTop != bgTop ||
-      old.bgSolid != bgSolid ||
-      old.bgBottom != bgBottom ||
-      old.primary != primary ||
-      old.primaryHi != primaryHi ||
-      old.dusk != dusk ||
-      old.ok != ok;
 }
 
 class _HostDetailSection extends ConsumerStatefulWidget {

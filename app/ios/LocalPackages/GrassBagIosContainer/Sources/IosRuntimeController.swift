@@ -1,6 +1,7 @@
-import CryptoKit
 import Darwin
 import Foundation
+#if canImport(UIKit)
+import CryptoKit
 import ImageIO
 import Network
 import UIKit
@@ -320,13 +321,33 @@ public final class IosRuntimeController {
   /// Directory-boundary-aware path prefix stripping.
   /// Returns `""` on exact match, relative suffix when `path` is strictly under `prefixDir/`, or `nil`.
   private static func stripPathPrefix(_ path: String, prefixDir: String) -> String? {
-    let cleanPrefix = prefixDir.count > 1 && prefixDir.hasSuffix("/")
-      ? String(prefixDir.dropLast())
-      : prefixDir
-    if path == cleanPrefix { return "" }
-    let prefixWithSlash = cleanPrefix.hasSuffix("/") ? cleanPrefix : (cleanPrefix + "/")
-    guard path.hasPrefix(prefixWithSlash) else { return nil }
-    return String(path.dropFirst(prefixWithSlash.count))
+    return IosOffloadAndProxyHardening.stripPathPrefix(path, prefixDir: prefixDir)
+  }
+
+  internal static func resolveAllowedGuestPath(
+    _ rawPath: String,
+    homeDir: URL,
+    sharedDocumentsDir: URL
+  ) -> URL? {
+    return IosOffloadAndProxyHardening.resolveAllowedGuestPath(
+      rawPath,
+      homeDir: homeDir,
+      sharedDocumentsDir: sharedDocumentsDir
+    )
+  }
+
+  internal static func mapPlainOffloadNodeArgs(
+    _ args: [String],
+    hostCwd: URL,
+    homeDir: URL,
+    sharedDocumentsDir: URL
+  ) -> Result<[String], IosOffloadAndProxyHardening.PathAccessError> {
+    return IosOffloadAndProxyHardening.mapPlainOffloadNodeArgs(
+      args,
+      hostCwd: hostCwd,
+      homeDir: homeDir,
+      sharedDocumentsDir: sharedDocumentsDir
+    )
   }
 
   private func isAllowedRemoteUpgradeURL(_ url: URL, manifest: [String: Any]?) -> Bool {
@@ -2494,22 +2515,8 @@ public final class IosRuntimeController {
     return true
   }
 
-  internal static func normalizeSystemProxyUrl(rawHost: String?, port: Int) -> String {
-    guard port >= 1 && port <= 65535 else { return "" }
-    var host = (rawHost ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !host.isEmpty else { return "" }
-    if let range = host.range(of: "^https?://", options: [.regularExpression, .caseInsensitive]) {
-      host.removeSubrange(range)
-    }
-    while host.hasSuffix("/") {
-      host.removeLast()
-    }
-    guard !host.isEmpty else { return "" }
-    if host.contains("/") || host.contains("@") || host.rangeOfCharacter(from: .whitespacesAndNewlines) != nil {
-      return ""
-    }
-    let formattedHost = (host.contains(":") && !host.hasPrefix("[")) ? "[\(host)]" : host
-    return "http://\(formattedHost):\(port)"
+  internal static func normalizeSystemProxyUrl(rawHost: String?, port: Int) -> String? {
+    return IosOffloadAndProxyHardening.normalizeSystemProxyUrl(rawHost: rawHost, port: port)
   }
 
   internal static func buildNoProxyList(_ exceptions: [String]?) -> String {
@@ -2539,16 +2546,14 @@ public final class IosRuntimeController {
     if (settings[kCFNetworkProxiesHTTPEnable as String] as? NSNumber)?.boolValue == true,
        let host = settings[kCFNetworkProxiesHTTPProxy as String] as? String,
        let port = settings[kCFNetworkProxiesHTTPPort as String] as? NSNumber {
-      let url = Self.normalizeSystemProxyUrl(rawHost: host, port: port.intValue)
-      if !url.isEmpty {
+      if let url = Self.normalizeSystemProxyUrl(rawHost: host, port: port.intValue) {
         return (url, noProxy)
       }
     }
     if (settings["HTTPSEnable"] as? NSNumber)?.boolValue == true,
        let host = settings["HTTPSProxy"] as? String,
        let port = settings["HTTPSPort"] as? NSNumber {
-      let url = Self.normalizeSystemProxyUrl(rawHost: host, port: port.intValue)
-      if !url.isEmpty {
+      if let url = Self.normalizeSystemProxyUrl(rawHost: host, port: port.intValue) {
         return (url, noProxy)
       }
     }
@@ -3466,55 +3471,11 @@ public final class IosRuntimeController {
   }
 
   private static func readBoundedRegularFileData(at url: URL, maxBytes: Int, rejectSymlink: Bool = true) -> Data? {
-    guard maxBytes >= 0 else { return nil }
-    if rejectSymlink {
-      var lst = stat()
-      guard lstat(url.path, &lst) == 0, (lst.st_mode & S_IFMT) == S_IFREG else {
-        return nil
-      }
-      if Int64(lst.st_size) > Int64(maxBytes) {
-        return nil
-      }
-    } else {
-      var st = stat()
-      guard stat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
-        return nil
-      }
-      if Int64(st.st_size) > Int64(maxBytes) {
-        return nil
-      }
-    }
-
-    let flags = O_RDONLY | (rejectSymlink ? O_NOFOLLOW : 0)
-    let fd = open(url.path, flags)
-    guard fd >= 0 else { return nil }
-    var fst = stat()
-    if fstat(fd, &fst) != 0 || (fst.st_mode & S_IFMT) != S_IFREG || Int64(fst.st_size) > Int64(maxBytes) {
-      Darwin.close(fd)
-      return nil
-    }
-    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-    defer { try? handle.close() }
-
-    var buffer = Data()
-    let chunkSize = 256 * 1024
-    do {
-      while true {
-        let remaining = (maxBytes + 1) - buffer.count
-        guard remaining > 0 else { break }
-        let toRead = min(chunkSize, remaining)
-        guard let chunk = try handle.read(upToCount: toRead), !chunk.isEmpty else {
-          break
-        }
-        buffer.append(chunk)
-        if buffer.count > maxBytes {
-          return nil
-        }
-      }
-      return buffer
-    } catch {
-      return nil
-    }
+    return IosOffloadAndProxyHardening.readBoundedRegularFileData(
+      at: url,
+      maxBytes: maxBytes,
+      rejectSymlink: rejectSymlink
+    )
   }
 
   private func readValidatedBackupArchiveData(atPath path: String) throws -> Data {
@@ -4221,28 +4182,33 @@ public final class IosRuntimeController {
       }
     }
 
-    let hostCwd: String
-    if let rel = Self.stripPathPrefix(guestCwd, prefixDir: "/root") {
-      hostCwd = rel.isEmpty ? homeDir.path : homeDir.appendingPathComponent(rel).path
-    } else if let rel = Self.stripPathPrefix(guestCwd, prefixDir: "/var/grassbag/documents") {
-      hostCwd = rel.isEmpty ? sharedDocumentsDir.path : sharedDocumentsDir.appendingPathComponent(rel).path
-    } else {
-      hostCwd = workspaceDir.path
-    }
-
     switch action {
     case "node":
-      // Delegate `node` inside Alpine directly to native ARM64 NodeMobile 24 Worker!
-      let mappedArgs = args.map { a -> String in
-        if let rel = Self.stripPathPrefix(a, prefixDir: "/root") {
-          return rel.isEmpty ? homeDir.path : homeDir.appendingPathComponent(rel).path
-        }
-        return a
+      // Delegate `node` inside Alpine directly to native ARM64 NodeMobile 24 Worker.
+      // Strictly validate working directory and path arguments against allowed container roots.
+      guard let hostCwdURL = Self.resolveAllowedGuestPath(
+        guestCwd,
+        homeDir: homeDir,
+        sharedDocumentsDir: sharedDocumentsDir
+      ) else {
+        return .text(403, "Access denied: working directory outside allowed container paths: \(guestCwd)\n")
+      }
+      let mappedArgs: [String]
+      switch Self.mapPlainOffloadNodeArgs(
+        args,
+        hostCwd: hostCwdURL,
+        homeDir: homeDir,
+        sharedDocumentsDir: sharedDocumentsDir
+      ) {
+      case let .success(resolvedArgs):
+        mappedArgs = resolvedArgs
+      case let .failure(.rejectedPath(badPath)):
+        return .text(403, "Access denied: path outside allowed container paths: \(badPath)\n")
       }
       if let res = callSupervisor(
         method: "POST",
         path: "/v1/worker/exec-node",
-        body: ["argv": mappedArgs, "cwd": hostCwd, "stdinText": stdinText],
+        body: ["argv": mappedArgs, "cwd": hostCwdURL.path, "stdinText": stdinText],
         timeoutSec: 120.0
       ) {
         let out = (res["stdout"] as? String) ?? ""
@@ -4253,7 +4219,19 @@ public final class IosRuntimeController {
       return .text(500, "NodeMobile worker execution unavailable\n")
 
     case "rg":
-      return .text(200, runFallbackSearch(args: args, cwd: hostCwd))
+      guard let hostCwdURL = Self.resolveAllowedGuestPath(
+        guestCwd,
+        homeDir: homeDir,
+        sharedDocumentsDir: sharedDocumentsDir
+      ) else {
+        return .text(403, "Access denied: working directory outside allowed container paths: \(guestCwd)\n")
+      }
+      switch runFallbackSearch(args: args, cwd: hostCwdURL.path) {
+      case let .success(output):
+        return .text(200, output)
+      case let .failure(.rejectedPath(badPath)):
+        return .text(403, "Access denied: search path outside allowed container paths: \(badPath)\n")
+      }
 
     case "info":
       let info = offloadDelegate?.offloadDeviceInfo() ?? ["platform": "iOS", "arch": "arm64"]
@@ -4310,73 +4288,788 @@ public final class IosRuntimeController {
     return String(data: d, encoding: .utf8)
   }
 
-  private func runFallbackSearch(args: [String], cwd: String) -> String {
-    // Fast native recursive regex search fallback when Alpine `ripgrep` hasn't been installed yet via `apk add ripgrep`.
-    var patternStr: String?
-    var searchPaths: [String] = []
-    var filesOnly = false
-    var caseInsensitive = false
-    var skipNext = false
+  private func runFallbackSearch(
+    args: [String],
+    cwd: String
+  ) -> Result<String, IosOffloadAndProxyHardening.PathAccessError> {
+    return IosOffloadAndProxyHardening.runFallbackSearch(
+      args: args,
+      cwd: cwd,
+      homeDir: homeDir,
+      sharedDocumentsDir: sharedDocumentsDir,
+      fm: fm
+    )
+  }
+}
+#endif
 
-    for (i, a) in args.enumerated() {
-      if skipNext { skipNext = false; continue }
-      if a == "--files" { filesOnly = true; continue }
-      if a == "-i" || a == "--ignore-case" { caseInsensitive = true; continue }
-      if ["-g", "--glob", "-t", "--type", "-m", "--max-count", "-A", "-B", "-C"].contains(a) {
-        skipNext = (i + 1 < args.count)
-        continue
+// MARK: - Platform-Independent Offload Path, Fallback Search & Proxy URL Hardening (iOS + macOS testable)
+
+internal enum IosOffloadAndProxyHardening {
+  internal enum PathAccessError: Error, Equatable {
+    case rejectedPath(String)
+  }
+
+  internal static let fallbackSearchMaxSingleFileBytes = 2 * 1024 * 1024
+  internal static let fallbackSearchMaxTotalReadBytes = 16 * 1024 * 1024
+  internal static let fallbackSearchMaxLines = 500
+
+  /// Directory-boundary-aware path prefix stripping.
+  /// Returns `""` on exact match, relative suffix when `path` is strictly under `prefixDir/`, or `nil`.
+  internal static func stripPathPrefix(_ path: String, prefixDir: String) -> String? {
+    let cleanPrefix = prefixDir.count > 1 && prefixDir.hasSuffix("/")
+      ? String(prefixDir.dropLast())
+      : prefixDir
+    if path == cleanPrefix { return "" }
+    let prefixWithSlash = cleanPrefix.hasSuffix("/") ? cleanPrefix : (cleanPrefix + "/")
+    guard path.hasPrefix(prefixWithSlash) else { return nil }
+    return String(path.dropFirst(prefixWithSlash.count))
+  }
+
+  internal static func readBoundedRegularFileData(
+    at url: URL,
+    maxBytes: Int,
+    rejectSymlink: Bool = true
+  ) -> Data? {
+    guard maxBytes >= 0 else { return nil }
+    if rejectSymlink {
+      var lst = stat()
+      guard lstat(url.path, &lst) == 0, (lst.st_mode & S_IFMT) == S_IFREG else {
+        return nil
       }
-      if a.hasPrefix("-") { continue }
-      if !filesOnly && patternStr == nil {
-        patternStr = a
-      } else {
-        let mapped: String
-        if let rel = Self.stripPathPrefix(a, prefixDir: "/root") {
-          mapped = rel.isEmpty ? homeDir.path : homeDir.appendingPathComponent(rel).path
-        } else if a.hasPrefix("/") {
-          mapped = a
-        } else {
-          mapped = URL(fileURLWithPath: cwd).appendingPathComponent(a).path
-        }
-        searchPaths.append(mapped)
+      if Int64(lst.st_size) > Int64(maxBytes) {
+        return nil
+      }
+    } else {
+      var st = stat()
+      guard stat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+        return nil
+      }
+      if Int64(st.st_size) > Int64(maxBytes) {
+        return nil
       }
     }
-    if searchPaths.isEmpty { searchPaths = [cwd] }
 
-    var lines: [String] = []
-    let regexOpts: NSRegularExpression.Options = caseInsensitive ? [.caseInsensitive] : []
-    let regex = patternStr.flatMap { try? NSRegularExpression(pattern: $0, options: regexOpts) }
+    let flags = O_RDONLY | (rejectSymlink ? O_NOFOLLOW : 0)
+    let fd = open(url.path, flags)
+    guard fd >= 0 else { return nil }
+    var fst = stat()
+    if fstat(fd, &fst) != 0 || (fst.st_mode & S_IFMT) != S_IFREG || Int64(fst.st_size) > Int64(maxBytes) {
+      Darwin.close(fd)
+      return nil
+    }
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    defer { try? handle.close() }
 
-    for root in searchPaths {
-      let rootURL = URL(fileURLWithPath: root)
-      guard let enumerator = fm.enumerator(at: rootURL, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else {
+    var buffer = Data()
+    let chunkSize = 256 * 1024
+    do {
+      while true {
+        let remaining = (maxBytes + 1) - buffer.count
+        guard remaining > 0 else { break }
+        let toRead = min(chunkSize, remaining)
+        guard let chunk = try handle.read(upToCount: toRead), !chunk.isEmpty else {
+          break
+        }
+        buffer.append(chunk)
+        if buffer.count > maxBytes {
+          return nil
+        }
+      }
+      return buffer
+    } catch {
+      return nil
+    }
+  }
+
+  /// Resolves a root directory URL to its canonical real path (handling `/var` -> `/private/var`
+  /// consistently even when the leaf directory has not yet been created).
+  internal static func canonicalizeDirectoryRoot(_ url: URL) -> URL {
+    let standardized = url.standardizedFileURL
+    var cur = standardized
+    var trailing: [String] = []
+    let fm = FileManager.default
+    while !fm.fileExists(atPath: cur.path) {
+      let parent = cur.deletingLastPathComponent()
+      if parent.path == cur.path {
+        break
+      }
+      trailing.append(cur.lastPathComponent)
+      cur = parent
+    }
+    var resolved = cur.resolvingSymlinksInPath().standardizedFileURL
+    for comp in trailing.reversed() {
+      resolved = resolved.appendingPathComponent(comp)
+    }
+    return resolved.standardizedFileURL
+  }
+
+  /// Lexically normalizes an absolute POSIX path (collapsing redundant slashes, `.` and `..`).
+  internal static func normalizePosixAbsolutePath(_ rawPath: String) -> String? {
+    guard !rawPath.isEmpty, rawPath.hasPrefix("/"), !rawPath.contains("\0") else {
+      return nil
+    }
+    var stack: [String] = []
+    for part in rawPath.split(separator: "/", omittingEmptySubsequences: true) {
+      if part == "." {
         continue
       }
-      for case let fileURL as URL in enumerator {
-        if lines.count >= 500 { break }
-        if fileURL.path.contains("/node_modules/") || fileURL.path.contains("/.git/") { continue }
-        guard (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { continue }
-        let displayPath: String
-        if let rel = Self.stripPathPrefix(fileURL.path, prefixDir: homeDir.path) {
-          displayPath = rel.isEmpty ? "/root" : "/root/\(rel)"
-        } else {
-          displayPath = fileURL.path
+      if part == ".." {
+        if !stack.isEmpty {
+          stack.removeLast()
         }
-        if filesOnly {
-          lines.append(displayPath)
+        continue
+      }
+      stack.append(String(part))
+    }
+    return "/" + stack.joined(separator: "/")
+  }
+
+  private static func isWithinAnyCanonicalRoot(_ path: String, roots: [URL]) -> Bool {
+    for root in roots {
+      if stripPathPrefix(path, prefixDir: root.path) != nil {
+        return true
+      }
+    }
+    return false
+  }
+
+  /// Walks every path component from a canonical allowed root, rejecting dangling symlinks,
+  /// symlink loops, and any symlink whose resolved target escapes the allowed canonical roots.
+  private static func verifyContainedTarget(
+    canonicalRoot: URL,
+    relComponents: [String],
+    allowedCanonicalRoots: [URL]
+  ) -> URL? {
+    var cursor = canonicalRoot
+    for (idx, comp) in relComponents.enumerated() {
+      cursor = cursor.appendingPathComponent(comp)
+      var lst = stat()
+      if lstat(cursor.path, &lst) == 0 {
+        if (lst.st_mode & S_IFMT) == S_IFLNK {
+          // Reject dangling symlinks and symlink loops (stat fails with ENOENT / ELOOP).
+          var st = stat()
+          guard stat(cursor.path, &st) == 0 else {
+            return nil
+          }
+          let resolvedStep = cursor.resolvingSymlinksInPath().standardizedFileURL
+          guard isWithinAnyCanonicalRoot(resolvedStep.path, roots: allowedCanonicalRoots) else {
+            return nil
+          }
+          cursor = resolvedStep
+        }
+      } else {
+        let err = errno
+        guard err == ENOENT else {
+          return nil
+        }
+        // Remaining components do not exist yet; append lexically normalized tail and verify root containment.
+        if idx + 1 < relComponents.count {
+          for rest in relComponents[(idx + 1)...] {
+            cursor = cursor.appendingPathComponent(rest)
+          }
+        }
+        let nonExistentResolved = cursor.standardizedFileURL
+        guard isWithinAnyCanonicalRoot(nonExistentResolved.path, roots: allowedCanonicalRoots) else {
+          return nil
+        }
+        return nonExistentResolved
+      }
+    }
+
+    let finalResolved = cursor.resolvingSymlinksInPath().standardizedFileURL
+    guard isWithinAnyCanonicalRoot(finalResolved.path, roots: allowedCanonicalRoots) else {
+      return nil
+    }
+    return finalResolved
+  }
+
+  /// Strictly maps a container guest path (`/root` or `/var/grassbag/documents`) to a canonical
+  /// host URL inside `homeDir` or `sharedDocumentsDir`. Rejects `..` escapes, unknown absolute
+  /// paths, escaping symlinks, and dangling symlinks by returning `nil`.
+  internal static func resolveAllowedGuestPath(
+    _ rawPath: String,
+    homeDir: URL,
+    sharedDocumentsDir: URL
+  ) -> URL? {
+    guard let normalizedGuest = normalizePosixAbsolutePath(rawPath) else {
+      return nil
+    }
+    let canonHome = canonicalizeDirectoryRoot(homeDir)
+    let canonDocs = canonicalizeDirectoryRoot(sharedDocumentsDir)
+    let allowedRoots = [canonHome, canonDocs]
+
+    let matchedRoot: URL
+    let rel: String
+    if let r = stripPathPrefix(normalizedGuest, prefixDir: "/root") {
+      matchedRoot = canonHome
+      rel = r
+    } else if let r = stripPathPrefix(normalizedGuest, prefixDir: "/var/grassbag/documents") {
+      matchedRoot = canonDocs
+      rel = r
+    } else {
+      return nil
+    }
+
+    let relComponents = rel.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+    return verifyContainedTarget(
+      canonicalRoot: matchedRoot,
+      relComponents: relComponents,
+      allowedCanonicalRoots: allowedRoots
+    )
+  }
+
+  /// Validates a host path (or guest container path) as strictly contained inside `homeDir`
+  /// or `sharedDocumentsDir`.
+  internal static func resolveAllowedHostOrGuestPath(
+    _ rawPath: String,
+    homeDir: URL,
+    sharedDocumentsDir: URL
+  ) -> URL? {
+    guard let normalized = normalizePosixAbsolutePath(rawPath) else {
+      return nil
+    }
+    let canonHome = canonicalizeDirectoryRoot(homeDir)
+    let canonDocs = canonicalizeDirectoryRoot(sharedDocumentsDir)
+    let allowedRoots = [canonHome, canonDocs]
+
+    let rawHome = homeDir.standardizedFileURL.path
+    let rawDocs = sharedDocumentsDir.standardizedFileURL.path
+
+    if let r = stripPathPrefix(normalized, prefixDir: canonHome.path)
+      ?? stripPathPrefix(normalized, prefixDir: rawHome) {
+      let comps = r.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+      return verifyContainedTarget(canonicalRoot: canonHome, relComponents: comps, allowedCanonicalRoots: allowedRoots)
+    }
+    if let r = stripPathPrefix(normalized, prefixDir: canonDocs.path)
+      ?? stripPathPrefix(normalized, prefixDir: rawDocs) {
+      let comps = r.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+      return verifyContainedTarget(canonicalRoot: canonDocs, relComponents: comps, allowedCanonicalRoots: allowedRoots)
+    }
+    return resolveAllowedGuestPath(normalized, homeDir: homeDir, sharedDocumentsDir: sharedDocumentsDir)
+  }
+
+  /// Resolves a relative path against a validated `baseHostDir` while ensuring the result cannot
+  /// traverse or symlink outside `homeDir` / `sharedDocumentsDir`.
+  internal static func resolveAllowedRelativePath(
+    _ rawRelativePath: String,
+    baseHostDir: URL,
+    homeDir: URL,
+    sharedDocumentsDir: URL
+  ) -> URL? {
+    guard !rawRelativePath.isEmpty,
+          !rawRelativePath.hasPrefix("/"),
+          !rawRelativePath.contains("\0") else {
+      return nil
+    }
+    guard let canonBase = resolveAllowedHostOrGuestPath(
+      baseHostDir.path,
+      homeDir: homeDir,
+      sharedDocumentsDir: sharedDocumentsDir
+    ) else {
+      return nil
+    }
+    let canonHome = canonicalizeDirectoryRoot(homeDir)
+    let canonDocs = canonicalizeDirectoryRoot(sharedDocumentsDir)
+    let allowedRoots = [canonHome, canonDocs]
+
+    let matchedRoot: URL
+    let baseRel: String
+    if let r = stripPathPrefix(canonBase.path, prefixDir: canonHome.path) {
+      matchedRoot = canonHome
+      baseRel = r
+    } else if let r = stripPathPrefix(canonBase.path, prefixDir: canonDocs.path) {
+      matchedRoot = canonDocs
+      baseRel = r
+    } else {
+      return nil
+    }
+
+    var stack = baseRel.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+    for part in rawRelativePath.split(separator: "/", omittingEmptySubsequences: true) {
+      if part == "." {
+        continue
+      }
+      if part == ".." {
+        guard !stack.isEmpty else {
+          return nil
+        }
+        stack.removeLast()
+        continue
+      }
+      stack.append(String(part))
+    }
+
+    return verifyContainedTarget(
+      canonicalRoot: matchedRoot,
+      relComponents: stack,
+      allowedCanonicalRoots: allowedRoots
+    )
+  }
+
+  private static func containsDotDotSegment(_ path: String) -> Bool {
+    return path.split(separator: "/", omittingEmptySubsequences: true).contains("..")
+  }
+
+  /// Safely maps arguments passed to `handlePlainOffload` (`action == "node"`), converting allowed
+  /// container paths to canonical host paths and rejecting any out-of-sandbox or escaping paths.
+  internal static func mapPlainOffloadNodeArgs(
+    _ args: [String],
+    hostCwd: URL,
+    homeDir: URL,
+    sharedDocumentsDir: URL
+  ) -> Result<[String], PathAccessError> {
+    guard let validatedCwd = resolveAllowedHostOrGuestPath(
+      hostCwd.path,
+      homeDir: homeDir,
+      sharedDocumentsDir: sharedDocumentsDir
+    ) else {
+      return .failure(.rejectedPath(hostCwd.path))
+    }
+
+    let codeOptionFlags: Set<String> = ["-e", "--eval", "-p", "--print"]
+    let pathOptionPrefixes = [
+      "--require=",
+      "--import=",
+      "--env-file=",
+      "--env-file-if-exists=",
+      "--loader=",
+      "--experimental-loader=",
+    ]
+
+    var mapped: [String] = []
+    mapped.reserveCapacity(args.count)
+    var nextArgIsInlineCode = false
+    var afterDoubleDash = false
+
+    for arg in args {
+      if arg.contains("\0") {
+        return .failure(.rejectedPath(arg))
+      }
+      if nextArgIsInlineCode {
+        nextArgIsInlineCode = false
+        mapped.append(arg)
+        continue
+      }
+      if !afterDoubleDash {
+        if arg == "--" {
+          afterDoubleDash = true
+          mapped.append(arg)
           continue
         }
-        guard let regex,
-              let content = try? String(contentsOf: fileURL, encoding: .utf8) else { continue }
-        for (idx, line) in content.components(separatedBy: .newlines).enumerated() {
-          let range = NSRange(line.startIndex..<line.endIndex, in: line)
-          if regex.firstMatch(in: line, options: [], range: range) != nil {
-            lines.append("\(displayPath):\(idx + 1):\(line)")
-            if lines.count >= 500 { break }
+        if codeOptionFlags.contains(arg) {
+          nextArgIsInlineCode = true
+          mapped.append(arg)
+          continue
+        }
+        if arg.hasPrefix("--eval=") || arg.hasPrefix("--print=") || arg.hasPrefix("-e=") || arg.hasPrefix("-p=") {
+          mapped.append(arg)
+          continue
+        }
+        if arg.hasPrefix("--"), let eqIdx = arg.firstIndex(of: "=") {
+          let flagPrefix = String(arg[...eqIdx])
+          let value = String(arg[arg.index(after: eqIdx)...])
+          let isExplicitPathFlag = pathOptionPrefixes.contains(flagPrefix)
+          if value.hasPrefix("/") {
+            guard let resolved = resolveAllowedGuestPath(
+              value,
+              homeDir: homeDir,
+              sharedDocumentsDir: sharedDocumentsDir
+            ) else {
+              return .failure(.rejectedPath(value))
+            }
+            mapped.append(flagPrefix + resolved.path)
+            continue
+          }
+          if isExplicitPathFlag || value.hasPrefix("./") || containsDotDotSegment(value) {
+            guard let resolved = resolveAllowedRelativePath(
+              value,
+              baseHostDir: validatedCwd,
+              homeDir: homeDir,
+              sharedDocumentsDir: sharedDocumentsDir
+            ) else {
+              return .failure(.rejectedPath(value))
+            }
+            mapped.append(flagPrefix + resolved.path)
+            continue
+          }
+          mapped.append(arg)
+          continue
+        }
+        if arg.hasPrefix("-") && arg != "-" {
+          mapped.append(arg)
+          continue
+        }
+      }
+
+      if arg.hasPrefix("/") {
+        guard let resolved = resolveAllowedGuestPath(
+          arg,
+          homeDir: homeDir,
+          sharedDocumentsDir: sharedDocumentsDir
+        ) else {
+          return .failure(.rejectedPath(arg))
+        }
+        mapped.append(resolved.path)
+        continue
+      }
+
+      if arg.hasPrefix("./") || containsDotDotSegment(arg) {
+        guard let resolved = resolveAllowedRelativePath(
+          arg,
+          baseHostDir: validatedCwd,
+          homeDir: homeDir,
+          sharedDocumentsDir: sharedDocumentsDir
+        ) else {
+          return .failure(.rejectedPath(arg))
+        }
+        mapped.append(resolved.path)
+        continue
+      }
+
+      // If a plain relative argument references an existing entry in `validatedCwd` (including
+      // a symlink or dangling symlink), verify it does not escape allowed roots.
+      if let firstComp = arg.split(separator: "/", omittingEmptySubsequences: true).first {
+        let probePath = validatedCwd.appendingPathComponent(String(firstComp)).path
+        var lst = stat()
+        if lstat(probePath, &lst) == 0 {
+          guard resolveAllowedRelativePath(
+            arg,
+            baseHostDir: validatedCwd,
+            homeDir: homeDir,
+            sharedDocumentsDir: sharedDocumentsDir
+          ) != nil else {
+            return .failure(.rejectedPath(arg))
           }
         }
       }
+      mapped.append(arg)
     }
-    return lines.isEmpty ? "" : (lines.joined(separator: "\n") + "\n")
+
+    return .success(mapped)
+  }
+
+  /// Hardened native recursive regex search fallback (`action == "rg"`):
+  /// - Restricts `cwd` and all search targets to `homeDir` / `sharedDocumentsDir`
+  /// - Skips symlinks (including symlinked directories) and non-regular files
+  /// - Verifies every file's canonical real path remains within allowed roots
+  /// - Enforces per-file and cumulative read byte budgets via `readBoundedRegularFileData`
+  internal static func runFallbackSearch(
+    args: [String],
+    cwd: String,
+    homeDir: URL,
+    sharedDocumentsDir: URL,
+    maxSingleFileBytes: Int = fallbackSearchMaxSingleFileBytes,
+    maxTotalReadBytes: Int = fallbackSearchMaxTotalReadBytes,
+    maxLines: Int = fallbackSearchMaxLines,
+    fm: FileManager = .default
+  ) -> Result<String, PathAccessError> {
+    guard let validatedCwd = resolveAllowedHostOrGuestPath(
+      cwd,
+      homeDir: homeDir,
+      sharedDocumentsDir: sharedDocumentsDir
+    ) else {
+      return .failure(.rejectedPath(cwd))
+    }
+
+    var patternStr: String?
+    var searchRoots: [URL] = []
+    var filesOnly = false
+    var caseInsensitive = false
+    var skipNext = false
+    var nextIsPattern = false
+    var afterDoubleDash = false
+
+    for (i, a) in args.enumerated() {
+      if skipNext { skipNext = false; continue }
+      if nextIsPattern {
+        nextIsPattern = false
+        if patternStr == nil { patternStr = a }
+        continue
+      }
+      if !afterDoubleDash {
+        if a == "--" { afterDoubleDash = true; continue }
+        if a == "--files" { filesOnly = true; continue }
+        if a == "-i" || a == "--ignore-case" { caseInsensitive = true; continue }
+        if a == "-e" || a == "--regexp" {
+          nextIsPattern = (i + 1 < args.count)
+          continue
+        }
+        if ["-g", "--glob", "-t", "--type", "-m", "--max-count", "-A", "-B", "-C"].contains(a) {
+          skipNext = (i + 1 < args.count)
+          continue
+        }
+        if a.hasPrefix("-") { continue }
+      }
+      if !filesOnly && patternStr == nil {
+        patternStr = a
+      } else {
+        let resolvedTarget: URL?
+        if a.hasPrefix("/") {
+          resolvedTarget = resolveAllowedGuestPath(
+            a,
+            homeDir: homeDir,
+            sharedDocumentsDir: sharedDocumentsDir
+          )
+        } else {
+          resolvedTarget = resolveAllowedRelativePath(
+            a,
+            baseHostDir: validatedCwd,
+            homeDir: homeDir,
+            sharedDocumentsDir: sharedDocumentsDir
+          )
+        }
+        guard let mapped = resolvedTarget else {
+          return .failure(.rejectedPath(a))
+        }
+        searchRoots.append(mapped)
+      }
+    }
+    if searchRoots.isEmpty { searchRoots = [validatedCwd] }
+
+    let canonHome = canonicalizeDirectoryRoot(homeDir)
+    let canonDocs = canonicalizeDirectoryRoot(sharedDocumentsDir)
+    let effectiveSingleMax = max(0, maxSingleFileBytes)
+    let effectiveTotalMax = max(0, maxTotalReadBytes)
+    let effectiveMaxLines = max(0, maxLines)
+
+    var lines: [String] = []
+    var totalReadBytes = 0
+    let regexOpts: NSRegularExpression.Options = caseInsensitive ? [.caseInsensitive] : []
+    let regex = patternStr.flatMap { try? NSRegularExpression(pattern: $0, options: regexOpts) }
+
+    func displayPathForCanonical(_ canonPath: String) -> String? {
+      if let rel = stripPathPrefix(canonPath, prefixDir: canonHome.path) {
+        return rel.isEmpty ? "/root" : "/root/\(rel)"
+      }
+      if let rel = stripPathPrefix(canonPath, prefixDir: canonDocs.path) {
+        return rel.isEmpty ? "/var/grassbag/documents" : "/var/grassbag/documents/\(rel)"
+      }
+      return nil
+    }
+
+    func processRegularFile(_ fileURL: URL, knownFileSize: Int?) {
+      if lines.count >= effectiveMaxLines { return }
+      var lst = stat()
+      guard lstat(fileURL.path, &lst) == 0, (lst.st_mode & S_IFMT) == S_IFREG else {
+        return
+      }
+      let fileCanonPath = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+      guard let displayPath = displayPathForCanonical(fileCanonPath) else {
+        return
+      }
+      if filesOnly {
+        lines.append(displayPath)
+        return
+      }
+      guard let regex else { return }
+      let remainingBudget = effectiveTotalMax - totalReadBytes
+      guard remainingBudget > 0 else { return }
+      if let size = knownFileSize {
+        if size < 0 || size > effectiveSingleMax || size > remainingBudget {
+          return
+        }
+      }
+      if Int64(lst.st_size) > Int64(effectiveSingleMax) || Int64(lst.st_size) > Int64(remainingBudget) {
+        return
+      }
+      let maxAllowedForFile = min(effectiveSingleMax, remainingBudget)
+      guard let data = readBoundedRegularFileData(
+        at: fileURL,
+        maxBytes: maxAllowedForFile,
+        rejectSymlink: true
+      ) else {
+        return
+      }
+      totalReadBytes += data.count
+      guard let content = String(data: data, encoding: .utf8) else { return }
+      for (idx, line) in content.components(separatedBy: .newlines).enumerated() {
+        let range = NSRange(line.startIndex..<line.endIndex, in: line)
+        if regex.firstMatch(in: line, options: [], range: range) != nil {
+          lines.append("\(displayPath):\(idx + 1):\(line)")
+          if lines.count >= effectiveMaxLines { break }
+        }
+      }
+    }
+
+    let enumKeys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .isDirectoryKey, .fileSizeKey]
+    let enumKeySet = Set(enumKeys)
+
+    for rootURL in searchRoots {
+      if lines.count >= effectiveMaxLines || (!filesOnly && totalReadBytes >= effectiveTotalMax) {
+        break
+      }
+      var rootLst = stat()
+      guard lstat(rootURL.path, &rootLst) == 0 else { continue }
+      let rootMode = rootLst.st_mode & S_IFMT
+      if rootMode == S_IFLNK { continue }
+      if rootMode == S_IFREG {
+        let vals = try? rootURL.resourceValues(forKeys: enumKeySet)
+        if vals?.isSymbolicLink != true, vals?.isRegularFile == true {
+          processRegularFile(rootURL, knownFileSize: vals?.fileSize)
+        }
+        continue
+      }
+      guard rootMode == S_IFDIR else { continue }
+      guard let enumerator = fm.enumerator(
+        at: rootURL,
+        includingPropertiesForKeys: enumKeys,
+        options: [.skipsHiddenFiles]
+      ) else {
+        continue
+      }
+      for case let fileURL as URL in enumerator {
+        if lines.count >= effectiveMaxLines || (!filesOnly && totalReadBytes >= effectiveTotalMax) {
+          break
+        }
+        autoreleasepool {
+          var lst = stat()
+          if lstat(fileURL.path, &lst) == 0 && (lst.st_mode & S_IFMT) == S_IFLNK {
+            enumerator.skipDescendants()
+            return
+          }
+          guard let vals = try? fileURL.resourceValues(forKeys: enumKeySet) else {
+            return
+          }
+          if vals.isSymbolicLink == true {
+            enumerator.skipDescendants()
+            return
+          }
+          let fileCanonPath = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+          guard displayPathForCanonical(fileCanonPath) != nil else {
+            if vals.isDirectory == true {
+              enumerator.skipDescendants()
+            }
+            return
+          }
+          if vals.isDirectory == true {
+            let name = fileURL.lastPathComponent
+            if name == "node_modules" || name == ".git" {
+              enumerator.skipDescendants()
+            }
+            return
+          }
+          if fileCanonPath.contains("/node_modules/") || fileCanonPath.contains("/.git/") {
+            return
+          }
+          guard vals.isRegularFile == true else { return }
+          processRegularFile(fileURL, knownFileSize: vals.fileSize)
+        }
+      }
+    }
+
+    return .success(lines.isEmpty ? "" : (lines.joined(separator: "\n") + "\n"))
+  }
+
+  private static func isValidPortNumberString(_ value: String) -> Bool {
+    guard !value.isEmpty, value.count <= 5 else { return false }
+    for u in value.unicodeScalars {
+      if u.value < 48 || u.value > 57 { return false }
+    }
+    guard let parsed = Int(value) else { return false }
+    return (1...65535).contains(parsed)
+  }
+
+  private static func isValidIpv6Literal(_ value: String) -> Bool {
+    guard !value.isEmpty, value.contains(":") else { return false }
+    var addr = in6_addr()
+    return value.withCString { cstr in
+      inet_pton(AF_INET6, cstr, &addr) == 1
+    }
+  }
+
+  private static func isValidHostnameOrIpv4(_ value: String) -> Bool {
+    guard !value.isEmpty, value.count <= 253 else { return false }
+    if value.hasPrefix(".") || value.hasSuffix(".") || value.contains("..") {
+      return false
+    }
+    let labels = value.split(separator: ".", omittingEmptySubsequences: false)
+    guard !labels.isEmpty else { return false }
+    for label in labels {
+      guard !label.isEmpty, label.count <= 63 else { return false }
+      if label.hasPrefix("-") || label.hasSuffix("-") { return false }
+      for u in label.unicodeScalars {
+        let ok =
+          (u.value >= 48 && u.value <= 57) || // 0-9
+          (u.value >= 65 && u.value <= 90) || // A-Z
+          (u.value >= 97 && u.value <= 122) || // a-z
+          u == "-"
+        if !ok { return false }
+      }
+    }
+    return true
+  }
+
+  /// Strictly parses and normalizes a system proxy host + port into `http://<host>:<port>`.
+  /// Rejects control chars, whitespace, query/fragment/userinfo/path injection, malformed brackets,
+  /// and invalid ports by returning `nil`.
+  internal static func normalizeSystemProxyUrl(rawHost: String?, port: Int) -> String? {
+    guard (1...65535).contains(port) else { return nil }
+    guard let rawHost else { return nil }
+
+    // Trim horizontal ASCII spaces only so embedded or trailing CR/LF/NUL control chars are rejected.
+    var host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+    guard !host.isEmpty else { return nil }
+
+    for u in host.unicodeScalars {
+      if u.value < 0x20 || u.value == 0x7F || CharacterSet.controlCharacters.contains(u) {
+        return nil
+      }
+      if u.properties.isWhitespace || CharacterSet.whitespacesAndNewlines.contains(u) {
+        return nil
+      }
+    }
+
+    if let range = host.range(of: "^https?://", options: [.regularExpression, .caseInsensitive]) {
+      host.removeSubrange(range)
+    }
+    while host.hasSuffix("/") {
+      host.removeLast()
+    }
+    guard !host.isEmpty else { return nil }
+
+    if host.contains("/") || host.contains("\\") || host.contains("?") || host.contains("#") || host.contains("@") {
+      return nil
+    }
+
+    let formattedHost: String
+    if host.contains("[") || host.contains("]") {
+      guard host.hasPrefix("[") else { return nil }
+      let openCount = host.filter { $0 == "[" }.count
+      let closeCount = host.filter { $0 == "]" }.count
+      guard openCount == 1, closeCount == 1, let closeIdx = host.firstIndex(of: "]") else {
+        return nil
+      }
+      let inside = String(host[host.index(after: host.startIndex)..<closeIdx])
+      let suffix = String(host[host.index(after: closeIdx)...])
+      guard isValidIpv6Literal(inside) else { return nil }
+      if !suffix.isEmpty {
+        guard suffix.hasPrefix(":"), isValidPortNumberString(String(suffix.dropFirst())) else {
+          return nil
+        }
+      }
+      formattedHost = "[\(inside)]"
+    } else {
+      let colonCount = host.filter { $0 == ":" }.count
+      if colonCount == 0 {
+        guard isValidHostnameOrIpv4(host) else { return nil }
+        formattedHost = host
+      } else if colonCount == 1 {
+        guard let colonIdx = host.firstIndex(of: ":") else { return nil }
+        let baseHost = String(host[..<colonIdx])
+        let existingPort = String(host[host.index(after: colonIdx)...])
+        guard isValidHostnameOrIpv4(baseHost), isValidPortNumberString(existingPort) else {
+          return nil
+        }
+        formattedHost = baseHost
+      } else {
+        guard isValidIpv6Literal(host) else { return nil }
+        formattedHost = "[\(host)]"
+      }
+    }
+
+    let normalized = "http://\(formattedHost):\(port)"
+    guard URL(string: normalized) != nil else { return nil }
+    return normalized
   }
 }

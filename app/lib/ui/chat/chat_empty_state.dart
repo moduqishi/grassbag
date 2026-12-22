@@ -77,15 +77,24 @@ class ChatEmptyState extends ConsumerWidget {
   /// Kept for caller compatibility (reports 0 when no suggestion deck exists).
   final ValueChanged<double>? onDeckHeightChanged;
 
-  static const List<String> _editorialSerifFallback = <String>[
+  /// Strict Simplified-Chinese-first editorial Songti fallback chain:
+  /// - Deliberately excludes Japanese (`Hiragino Mincho ProN`), Traditional (`Songti TC`,
+  ///   `LiSongPro`), and generic Latin `'Georgia'` / `'serif'` aliases so a Simplified
+  ///   Chinese headline can never mix serif and sans-serif glyphs (e.g. `语` / `阅` / `开`)
+  ///   on macOS, iOS, or Android (e.g. ColorOS / AOSP without NotoSerifCJK).
+  /// - Always paired with `locale: const Locale('zh', 'Hans')` so multi-region CJK
+  ///   collections resolve Simplified Chinese glyph shapes consistently.
+  static const List<String> editorialSerifFallback = <String>[
     'Songti SC',
     'STSong',
     'Noto Serif CJK SC',
     'Source Han Serif SC',
+    'SimSun',
     'PingFang SC',
-    'Georgia',
-    'serif',
+    'Noto Sans CJK SC',
   ];
+
+  static const Locale _simplifiedChineseLocale = Locale('zh', 'Hans');
 
   GrassBagGlassTier _resolveEffectiveTier(
     BuildContext context,
@@ -214,10 +223,12 @@ class ChatEmptyState extends ConsumerWidget {
     final headlineText = Text(
       headlineLabel,
       key: const ValueKey('empty-hero-headline'),
+      locale: _simplifiedChineseLocale,
       textAlign: TextAlign.center,
       style: TextStyle(
         fontFamily: 'Songti SC',
-        fontFamilyFallback: _editorialSerifFallback,
+        fontFamilyFallback: editorialSerifFallback,
+        locale: _simplifiedChineseLocale,
         fontSize: heroTitleSize,
         fontWeight: FontWeight.w400,
         letterSpacing: narrowScreen ? 1.2 : 1.65,
@@ -274,8 +285,10 @@ class ChatEmptyState extends ConsumerWidget {
                 padding: EdgeInsets.only(top: ultraCompactStage ? 9.0 : 12.0),
                 child: Text(
                   '退出时清理聊天、附件和临时工作区。\n原件不删，工作区外的修改不撤回。',
+                  locale: _simplifiedChineseLocale,
                   textAlign: TextAlign.center,
                   style: TextStyle(
+                    locale: _simplifiedChineseLocale,
                     fontSize: 12.0,
                     height: 1.44,
                     letterSpacing: 0.12,

@@ -19,7 +19,7 @@ import {
 import { lstat, mkdir, readdir, readFile, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, join, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
 import {
   filterSurvivingSqliteAttachmentDigestsAsync,
@@ -1510,7 +1510,9 @@ export class EphemeralSessionManager {
     if (byId) {
       return { sessionId: byId.sessionId, workDir: byId.workDir, token: byId.token };
     }
-    const maybePath = trimmed.startsWith('/') ? safeRealpathLocal(trimmed) : '';
+    const maybePath = (isAbsolute(trimmed) || trimmed.startsWith('/'))
+      ? safeRealpathLocal(trimmed)
+      : '';
     for (const rec of this.records.values()) {
       if (rec.childSessionIds.has(trimmed)) {
         return { sessionId: rec.sessionId, workDir: rec.workDir, token: rec.token };

@@ -239,3 +239,57 @@ test('miniapp_package rejects disk write with NO_WORKSPACE_ROOT when no workspac
     rmSync(tempHome, { recursive: true, force: true });
   }
 });
+
+test('miniapp_package writes outputPath into active ephemeral scratch workDir instead of persistent workspaceRoot', async () => {
+  const tempHome = mkdtempSync(join(tmpdir(), 'gb-miniapp-ephem-home-'));
+  const persistentRoot = mkdtempSync(join(tmpdir(), 'gb-miniapp-persist-ws-'));
+  const ephemWorkDir = mkdtempSync(join(tmpdir(), 'gb-miniapp-ephem-wd-'));
+  try {
+    const { ctx, registeredTools } = createMockCtx();
+    let expired = false;
+    const mockHub = {
+      clients: new Map(),
+      publish() {},
+      ephemeralSessions: {
+        isClosedOrDeletedSession: () => false,
+        isEphemeralSession: (sid) => sid === 'ephem-mini-1',
+        ensureWorkDir: (sid) =>
+          sid === 'ephem-mini-1'
+            ? (expired
+                ? { ok: false, expired: true, recreated: false, workDir: '' }
+                : { ok: true, expired: false, recreated: false, workDir: ephemWorkDir })
+            : { ok: true, expired: false, recreated: false, workDir: '' },
+        resolveActiveSessionRecord: (sid) =>
+          sid === 'ephem-mini-1' && !expired ? { sessionId: sid, workDir: ephemWorkDir } : null,
+      },
+    };
+    const state = mountMiniAppTools(ctx, { hub: mockHub, dshHome: tempHome, workspaceRoot: persistentRoot });
+    const pkgTool = registeredTools.get('miniapp_package');
+    const files = { 'index.tsx': 'export default function App() { return null; }' };
+
+    const okRes = await pkgTool.execute(
+      { files, outputPath: 'dist/temp-app.scripting' },
+      { agent: { session: { id: 'ephem-mini-1', header: { cwd: ephemWorkDir } }, cwd: ephemWorkDir } },
+    );
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.outputPath, 'dist/temp-app.scripting');
+    assert.equal(existsSync(join(ephemWorkDir, 'dist', 'temp-app.scripting')), true, 'must write into ephemeral scratch dir');
+    assert.equal(existsSync(join(persistentRoot, 'dist', 'temp-app.scripting')), false, 'must NEVER leak into persistent workspaceRoot');
+
+    // Once expired, must reject with EPHEMERAL_EXPIRED instead of falling back to persistentRoot
+    expired = true;
+    const expiredRes = await pkgTool.execute(
+      { files, outputPath: 'dist/after-exit.scripting' },
+      { agent: { session: { id: 'ephem-mini-1', header: { cwd: ephemWorkDir } }, cwd: ephemWorkDir } },
+    );
+    assert.equal(expiredRes.ok, false);
+    assert.equal(expiredRes.code, 'EPHEMERAL_EXPIRED');
+    assert.equal(existsSync(join(persistentRoot, 'dist', 'after-exit.scripting')), false);
+
+    state.dispose();
+  } finally {
+    rmSync(tempHome, { recursive: true, force: true });
+    rmSync(persistentRoot, { recursive: true, force: true });
+    rmSync(ephemWorkDir, { recursive: true, force: true });
+  }
+});

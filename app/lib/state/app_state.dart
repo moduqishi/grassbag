@@ -12148,6 +12148,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           }.take(30).toSet();
     Future<TurnsPage> loadPage() =>
         client.getSessionTurns(sessionId, limit: 40, checkRequestIds: probes);
+    final isTempBundle = state.isTemporaryChat || isEphemeralSessionId(sessionId);
+    final fetchWorkspaceTree =
+        (includeWorkbench && !lightPostTurnSync) || (lightPostTurnSync && isTempBundle);
     try {
       final results = (includeWorkbench && !lightPostTurnSync)
           ? await Future.wait([
@@ -12156,6 +12159,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                   .getWorkspaceFileTree(
                     fileScopeId,
                     path: currentRelPath.isEmpty ? '.' : currentRelPath,
+                    sessionId: sessionId,
                   )
                   .catchError((_) => const <String, dynamic>{}),
               client
@@ -12179,6 +12183,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               ? <dynamic>[
                   ...(await Future.wait([
                     loadPage(),
+                    fetchWorkspaceTree
+                        ? client
+                            .getWorkspaceFileTree(
+                              fileScopeId,
+                              path: currentRelPath.isEmpty ? '.' : currentRelPath,
+                              sessionId: sessionId,
+                            )
+                            .catchError((_) => const <String, dynamic>{})
+                        : Future<Map<String, dynamic>>.value(const <String, dynamic>{}),
                     client
                         .getWorkspaceFileChanges(
                           fileScopeId,
@@ -12189,13 +12202,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                     client
                         .listJobs(sessionId: sessionId)
                         .catchError((_) => const <String, dynamic>{}),
-                  ]).then((triple) => <dynamic>[
-                        triple[0],
+                  ]).then((quad) => <dynamic>[
+                        quad[0],
+                        quad[1],
+                        quad[2],
                         const <String, dynamic>{},
-                        triple[1],
                         const <String, dynamic>{},
-                        const <String, dynamic>{},
-                        triple[2],
+                        quad[3],
                       ])),
                 ]
               : <dynamic>[
@@ -12240,18 +12253,40 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       // immediately after delivering the complete turn over the live stream.
       // An empty history snapshot is NOT a deletion event for this private UI.
       if (state.isTemporaryChat && page.turns.isEmpty && prevTurns.isNotEmpty) {
-        // An in-memory inbox still exists on a non-persisting host. Positive
-        // evidence survives the empty page; never wipe the streamed history
-        // or an inbox already advanced by a newer live event.
+        // An in-memory inbox and scratch workspace still exist on a non-persisting
+        // host. Positive evidence survives the empty page; never wipe streamed
+        // history, and still commit freshly fetched temporary workspace files/diffs.
+        final parsedTempFiles = (fetchWorkspaceTree && treeResp.containsKey('entries'))
+            ? _parseFileTreeResponse(treeResp, basePath: currentRelPath)
+            : state.workspaceFiles;
+        final parsedTempDiffs = ((includeWorkbench || lightPostTurnSync) && diffResp.containsKey('changes'))
+            ? _parseDiffsResponse(diffResp)
+            : state.workspaceDiffs;
+        final nextTempFiles = _workspaceFilesEqual(parsedTempFiles, state.workspaceFiles)
+            ? state.workspaceFiles
+            : parsedTempFiles;
+        final nextTempDiffs = listEquals(parsedTempDiffs, state.workspaceDiffs)
+            ? state.workspaceDiffs
+            : parsedTempDiffs;
+        final filesOrDiffsChanged = !identical(nextTempFiles, state.workspaceFiles) ||
+            !identical(nextTempDiffs, state.workspaceDiffs);
         final inbox = _parseQueueWireList(page.queue);
         if (page.sessionId == sessionId && inbox != null && inbox.isNotEmpty &&
             (_sessionStreamSeq[sessionId] ?? 0) == startStreamSeq) {
           state = state.copyWith(
             loadingSession: false,
+            workspaceFiles: nextTempFiles,
+            workspaceCurrentPath: currentRelPath,
+            workspaceDiffs: nextTempDiffs,
             queuedMessages: _reconcileAuthoritativeQueue(sessionId, inbox, current: state.queuedMessages),
           );
-        } else if (state.loadingSession) {
-          state = state.copyWith(loadingSession: false);
+        } else if (state.loadingSession || filesOrDiffsChanged) {
+          state = state.copyWith(
+            loadingSession: false,
+            workspaceFiles: nextTempFiles,
+            workspaceCurrentPath: currentRelPath,
+            workspaceDiffs: nextTempDiffs,
+          );
         }
         return;
       }
@@ -12682,11 +12717,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             );
 
       // Parse real workspace files (preserve user's current directory inside Workbench!)
-      final parsedFiles = (includeWorkbench && !lightPostTurnSync)
+      final parsedFiles = (fetchWorkspaceTree && treeResp.containsKey('entries'))
           ? _parseFileTreeResponse(treeResp, basePath: currentRelPath)
           : state.workspaceFiles;
       // Parse real diffs
-      final parsedDiffs = (includeWorkbench || lightPostTurnSync)
+      final parsedDiffs = ((includeWorkbench || lightPostTurnSync) && diffResp.containsKey('changes'))
           ? _parseDiffsResponse(diffResp)
           : state.workspaceDiffs;
       // Parse real goals (prefer goals/get, fall back to durable `projections.values.goal` on cold sessions!)
@@ -13196,10 +13231,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (client == null) return null;
     final scope = _resolveWorkspaceFileScope();
     if (scope.scopeId.isEmpty) return null;
+    final normalizedPath = normalizeWorkspaceFileRequestPath(
+      filePath,
+      workspaceRoot: _activeWorkspaceRootPath(),
+    );
     try {
       final resp = await client.listWorkspaceArchive(
         scope.scopeId,
-        filePath,
+        normalizedPath,
         sessionId: scope.sessionId,
         maxEntries: maxEntries,
       );
@@ -13221,10 +13260,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (client == null) return null;
     final scope = _resolveWorkspaceFileScope();
     if (scope.scopeId.isEmpty) return null;
+    final normalizedPath = normalizeWorkspaceFileRequestPath(
+      filePath,
+      workspaceRoot: _activeWorkspaceRootPath(),
+    );
     try {
       return await client.readWorkspaceArchiveEntry(
         scope.scopeId,
-        filePath,
+        normalizedPath,
         entry: entryPath,
         sessionId: scope.sessionId,
       );
@@ -13283,13 +13326,44 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             }
           }
         }
-        if (isTempScope || out.isNotEmpty) return out;
+        if (out.isNotEmpty) return out;
       } catch (_) {
-        if (isTempScope) return const [];
+        // Fall through to strictly scoped temporary workspace tree fallback below.
       }
     }
     if (isTempScope) {
-      return const [];
+      final scope = _resolveWorkspaceFileScope();
+      if (client == null || scope.scopeId.isEmpty) return const [];
+      try {
+        final tree = await client.getWorkspaceFileTree(
+          scope.scopeId,
+          sessionId: scope.sessionId,
+        );
+        final tempFiles = <Map<String, String>>[];
+        final q = query.trim().toLowerCase();
+        void collectTemp(dynamic node) {
+          if (tempFiles.length >= 20) return;
+          if (node is List) {
+            for (final item in node) {
+              collectTemp(item);
+            }
+          } else if (node is Map) {
+            final kind = (node['kind'] ?? node['type'] ?? '').toString();
+            final p = (node['path'] ?? node['relativePath'] ?? node['name'])?.toString() ?? '';
+            final isDir = kind == 'directory' || kind == 'dir' || node['isDir'] == true;
+            if (!isDir && p.isNotEmpty && (q.isEmpty || p.toLowerCase().contains(q))) {
+              tempFiles.add({'path': p, 'kind': 'file'});
+            }
+            if (node['children'] is List) collectTemp(node['children']);
+            if (node['entries'] is List) collectTemp(node['entries']);
+            if (node['files'] is List) collectTemp(node['files']);
+          }
+        }
+        collectTemp(tree['entries'] ?? tree['children'] ?? tree['files'] ?? tree['tree']);
+        return tempFiles;
+      } catch (_) {
+        return const [];
+      }
     }
 
     // Fallback for New Chat (no active session yet) or offline workspace file lookup:
@@ -16370,14 +16444,26 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (scope.scopeId.isEmpty) {
       return (ok: false, mtimeMs: null, error: '未选择工作区');
     }
+    final normalizedPath = normalizeWorkspaceFileRequestPath(
+      filePath,
+      workspaceRoot: _activeWorkspaceRootPath(),
+    );
     try {
       final resp = await client.writeWorkspaceFile(
         scope.scopeId,
-        path: filePath,
+        path: normalizedPath,
         content: content,
         expectedMtimeMs: expectedMtimeMs,
         sessionId: scope.sessionId,
       );
+      if (state.isTemporaryChat) {
+        unawaited(
+          loadWorkspaceDirectory(
+            path: state.workspaceCurrentPath.isEmpty ? '.' : state.workspaceCurrentPath,
+            silent: true,
+          ),
+        );
+      }
       unawaited(refreshWorkspaceDiffs(silent: true));
       return (ok: true, mtimeMs: resp['mtimeMs'] as num?, error: null);
     } catch (e) {
@@ -16404,12 +16490,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       showToast('当前未挂载工作区目录', tone: ToastTone.warn);
       return false;
     }
+    final wsRoot = _activeWorkspaceRootPath();
+    final normalizedPath = normalizeWorkspaceFileRequestPath(path, workspaceRoot: wsRoot);
+    final normalizedNewPath = newPath == null
+        ? null
+        : normalizeWorkspaceFileRequestPath(newPath, workspaceRoot: wsRoot);
     try {
       await client.mutateWorkspaceFile(
         scope.scopeId,
         action: action,
-        path: path,
-        newPath: newPath,
+        path: normalizedPath,
+        newPath: normalizedNewPath,
         content: content,
         overwrite: overwrite,
         sessionId: scope.sessionId,
@@ -30400,12 +30491,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       // only fetch workspace file tree/diffs/jobs/commands/goals when the turn actually executed tools!
       final ranAnyTool = completedTurn != null &&
           completedTurn.steps.any((s) => s is ToolStep);
+      final isTempTurn = state.isTemporaryChat || isEphemeralSessionId(sid);
       unawaited(
         _syncLiveSessionBundle(
           sid,
           jumpToBottomOnLoad: false,
-          includeWorkbench: ranAnyTool && state.tabletWorkbenchOpen,
-          lightPostTurnSync: ranAnyTool && !state.tabletWorkbenchOpen,
+          includeWorkbench: (ranAnyTool || isTempTurn) && state.tabletWorkbenchOpen,
+          lightPostTurnSync: (ranAnyTool || isTempTurn) && !state.tabletWorkbenchOpen,
         ),
       );
     }

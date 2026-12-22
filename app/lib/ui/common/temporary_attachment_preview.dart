@@ -201,7 +201,9 @@ class _TemporaryAttachmentPreviewState
     try {
       final data = await fetch();
       if (!_hasOwner) return;
-      if (data == null || data.isEmpty) throw const FormatException();
+      if (data == null || (widget.kind == PreviewFileKind.rasterImage && data.isEmpty)) {
+        throw const FormatException();
+      }
       if (data.lengthInBytes > temporaryAttachmentMaxInputBytes) {
         _rejectLarge();
         return;

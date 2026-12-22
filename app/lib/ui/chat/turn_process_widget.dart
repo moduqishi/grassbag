@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
+import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -997,6 +998,107 @@ ScrollableState? _findNearestVerticalScrollable(BuildContext context) {
   return found;
 }
 
+/// Dispatches a coordinated viewport action up to `GrassBagShell`, falling back
+/// cleanly to the nearest vertical [Scrollable] when hosted standalone (e.g. unit
+/// tests or embedded preview surfaces).
+void _dispatchThinkingViewportAction(
+  BuildContext context, {
+  required ThinkingViewportAction action,
+  GlobalKey? anchorKey,
+  bool isStreamingTurn = false,
+}) {
+  final notification = ThinkingViewportNotification(
+    action: action,
+    anchorKey: anchorKey,
+    isStreamingTurn: isStreamingTurn,
+  );
+  notification.dispatch(context);
+  if (notification.handled) return;
+
+  final verticalScrollable = _findNearestVerticalScrollable(context);
+  if (verticalScrollable == null) return;
+  final reduceMotion = GrassBagMotion.reduceMotion(context);
+
+  if (action == ThinkingViewportAction.followLiveTail) {
+    void glideToTail({required int remainingPasses}) {
+      if (!verticalScrollable.mounted) return;
+      final pos = verticalScrollable.position;
+      if (!pos.hasPixels || !pos.hasContentDimensions) return;
+      // Respect user drag/fling ownership even in standalone scrollables.
+      if (pos.isScrollingNotifier.value && pos.userScrollDirection != ScrollDirection.idle) {
+        return;
+      }
+      final target = pos.maxScrollExtent;
+      final gap = target - pos.pixels;
+      if (gap > 1.5) {
+        if (reduceMotion) {
+          pos.jumpTo(target);
+        } else {
+          unawaited(
+            pos.animateTo(
+              target,
+              duration: const Duration(milliseconds: 260),
+              curve: Curves.easeOutCubic,
+            ),
+          );
+        }
+      }
+      if (remainingPasses > 0 && !reduceMotion) {
+        Future<void>.delayed(const Duration(milliseconds: 140), () {
+          glideToTail(remainingPasses: remainingPasses - 1);
+        });
+      }
+    }
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      glideToTail(remainingPasses: 2);
+    });
+  } else if (action == ThinkingViewportAction.ensureExpandedVisible && anchorKey != null) {
+    void nudgeVisible() {
+      if (!verticalScrollable.mounted) return;
+      final ro = anchorKey.currentContext?.findRenderObject();
+      final scrollRo = verticalScrollable.context.findRenderObject();
+      if (ro is! RenderBox ||
+          !ro.hasSize ||
+          !ro.attached ||
+          scrollRo is! RenderBox ||
+          !scrollRo.hasSize ||
+          !scrollRo.attached) {
+        return;
+      }
+      final pos = verticalScrollable.position;
+      if (!pos.hasPixels || !pos.hasContentDimensions) return;
+      final vpTop = scrollRo.localToGlobal(Offset.zero).dy;
+      final vpBottom = vpTop + scrollRo.size.height - 16.0;
+      final itemTop = ro.localToGlobal(Offset.zero).dy;
+      final itemBottom = itemTop + ro.size.height;
+      if (itemBottom <= vpBottom) return;
+      final maxShift = math.max(0.0, itemTop - (vpTop + 12.0));
+      final shift = math.min(itemBottom - vpBottom, maxShift);
+      if (shift <= 4.0) return;
+      final target = (pos.pixels + shift).clamp(pos.minScrollExtent, pos.maxScrollExtent);
+      if ((target - pos.pixels).abs() <= 4.0) return;
+      if (reduceMotion) {
+        pos.jumpTo(target);
+      } else {
+        unawaited(
+          pos.animateTo(
+            target,
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOutCubic,
+          ),
+        );
+      }
+    }
+
+    if (reduceMotion) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => nudgeVisible());
+    } else {
+      Future<void>.delayed(const Duration(milliseconds: 250), nudgeVisible);
+    }
+  }
+}
+
 /// Collapses an expanded card/timeline from its bottom button while smoothly compensating
 /// the vertical scroll offset whenever [headerKey] has scrolled above the top reading safe
 /// zone, keeping the collapsed summary row and following reply anchored right in view.
@@ -1004,7 +1106,19 @@ void _collapseWithViewportAnchor({
   required BuildContext context,
   required GlobalKey headerKey,
   required VoidCallback onCollapse,
+  bool isStreamingTurn = false,
 }) {
+  final notification = ThinkingViewportNotification(
+    action: ThinkingViewportAction.anchorAfterCollapse,
+    anchorKey: headerKey,
+    isStreamingTurn: isStreamingTurn,
+  );
+  notification.dispatch(context);
+  if (notification.handled) {
+    onCollapse();
+    return;
+  }
+
   final verticalScrollable = _findNearestVerticalScrollable(context);
   final headerRo = headerKey.currentContext?.findRenderObject();
   double? preHeaderTopGlobal;
@@ -1048,7 +1162,17 @@ void _collapseWithViewportAnchor({
       final fixTarget = (livePos.pixels + (postTop - desiredGlobalY))
           .clamp(livePos.minScrollExtent, livePos.maxScrollExtent);
       if ((fixTarget - livePos.pixels).abs() > 2.0) {
-        livePos.jumpTo(fixTarget);
+        if (reduceMotion) {
+          livePos.jumpTo(fixTarget);
+        } else {
+          unawaited(
+            livePos.animateTo(
+              fixTarget,
+              duration: const Duration(milliseconds: 120),
+              curve: Curves.easeOutCubic,
+            ),
+          );
+        }
       }
     }
   }
@@ -4624,12 +4748,14 @@ class _TurnProcessBlock extends StatefulWidget {
 }
 
 class _TurnProcessBlockState extends State<_TurnProcessBlock> {
+  final GlobalKey _blockKey = GlobalKey();
   final GlobalKey _headerKey = GlobalKey();
   bool _copiedReasoning = false;
   final Set<String> _collapsedReasonIds = <String>{};
   final Set<String> _expandedStreamingReasonIds = <String>{};
   bool _settledAutoCollapsePending = false;
   int _settleGen = 0;
+  ({String text, bool isError})? _cachedLivePreview;
 
   NormalizedTurn get turn => widget.turn;
   List<NormalizedStep> get visibleSteps => widget.visibleSteps;
@@ -4653,6 +4779,7 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
       _collapsedReasonIds.clear();
       _expandedStreamingReasonIds.clear();
       _settledAutoCollapsePending = false;
+      _cachedLivePreview = null;
       _settleGen++;
       return;
     }
@@ -4668,11 +4795,12 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
         final gen = ++_settleGen;
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted || gen != _settleGen) return;
-          if (_settledAutoCollapsePending) {
-            setState(() => _settledAutoCollapsePending = false);
-          }
+          // Invoke provider fold BEFORE clearing `_settledAutoCollapsePending` so
+          // there is zero 1-frame reopen flash while `widget.open` flips to false.
           if (widget.open) {
             widget.onAutoFoldAfterStream?.call();
+          } else if (_settledAutoCollapsePending) {
+            setState(() => _settledAutoCollapsePending = false);
           }
         });
       }
@@ -4681,14 +4809,41 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
 
   void _handleHeaderTap() {
     _settleGen++;
+    final segStreaming = turn.isStreaming && isLiveSegment;
     if (_settledAutoCollapsePending) {
       setState(() => _settledAutoCollapsePending = false);
       if (!widget.open) {
         onToggleOpen();
       }
+      _dispatchThinkingViewportAction(
+        context,
+        action: segStreaming
+            ? ThinkingViewportAction.followLiveTail
+            : ThinkingViewportAction.ensureExpandedVisible,
+        anchorKey: _blockKey,
+        isStreamingTurn: segStreaming,
+      );
       return;
     }
-    onToggleOpen();
+    final willOpen = !widget.open;
+    if (willOpen) {
+      onToggleOpen();
+      _dispatchThinkingViewportAction(
+        context,
+        action: segStreaming
+            ? ThinkingViewportAction.followLiveTail
+            : ThinkingViewportAction.ensureExpandedVisible,
+        anchorKey: _blockKey,
+        isStreamingTurn: segStreaming,
+      );
+    } else {
+      _collapseWithViewportAnchor(
+        context: context,
+        headerKey: _headerKey,
+        isStreamingTurn: segStreaming,
+        onCollapse: onToggleOpen,
+      );
+    }
   }
 
   void _toggleReasoningSegment(String stepId, {required bool segStreaming}) {
@@ -4899,8 +5054,12 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
             verbFor: _shortVerbForTool,
           )
         : null;
+    if (liveCollapsedPreview != null) {
+      _cachedLivePreview = liveCollapsedPreview;
+    }
 
     return Column(
+      key: _blockKey,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         SelectionContainer.disabled(
@@ -4914,7 +5073,7 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
                   pressedScale: 0.99,
                   enablePointerGlow: false,
                   haptic: true,
-                  minHitHeight: 40,
+                  minHitHeight: 42,
                   child: Padding(
                     padding: const EdgeInsets.symmetric(vertical: 7.0),
                     child: Row(
@@ -5037,8 +5196,8 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
                       pressedScale: 0.92,
                       enablePointerGlow: false,
                       haptic: true,
-                      minHitWidth: 34,
-                      minHitHeight: 36,
+                      minHitWidth: 38,
+                      minHitHeight: 40,
                       child: Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
                         child: GrassBagCopyMorphIcon(
@@ -5051,7 +5210,8 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
                     ),
                   ),
                 ],
-                if (showFullscreenBtn)
+                if (showFullscreenBtn) ...[
+                  const SizedBox(width: 4),
                   Semantics(
                     button: true,
                     label: '全屏查看思考',
@@ -5061,8 +5221,8 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
                       pressedScale: 0.92,
                       enablePointerGlow: false,
                       haptic: true,
-                      minHitWidth: 34,
-                      minHitHeight: 36,
+                      minHitWidth: 38,
+                      minHitHeight: 40,
                       child: Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
                         child: Icon(
@@ -5073,6 +5233,7 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
                       ),
                     ),
                   ),
+                ],
               ],
             ],
           ),
@@ -5080,7 +5241,7 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
         _SmoothDisclosure(
           expanded: liveCollapsedPreview != null,
           builder: () {
-            final preview = liveCollapsedPreview;
+            final preview = liveCollapsedPreview ?? _cachedLivePreview;
             if (preview == null) return const SizedBox.shrink();
             return SelectionContainer.disabled(
               child: GrassBagSpringTap(
@@ -5088,6 +5249,7 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
                 pressedScale: 0.992,
                 enablePointerGlow: false,
                 haptic: true,
+                minHitHeight: 40,
                 child: Padding(
                   key: ValueKey('process-live-preview-${widget.segmentKey}'),
                   padding: const EdgeInsets.only(top: 1, bottom: 4),
@@ -5205,7 +5367,7 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
                     SelectionContainer.disabled(
                       child: Padding(
                         key: ValueKey('process-bottom-bar-${widget.segmentKey}'),
-                        padding: const EdgeInsets.only(top: 6, bottom: 1),
+                        padding: const EdgeInsets.only(top: 7, bottom: 2),
                         child: DecoratedBox(
                           decoration: BoxDecoration(
                             border: Border(
@@ -5239,7 +5401,7 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
                                   ),
                                 ],
                                 if (showFullscreenBtn) ...[
-                                  const SizedBox(width: 4),
+                                  const SizedBox(width: 8),
                                   ThinkingFramelessAction(
                                     tapKey: ValueKey('process-bottom-fullscreen-${widget.segmentKey}'),
                                     semanticsLabel: '全屏查看思考',
@@ -5268,7 +5430,16 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
                                   onTap: () => _collapseWithViewportAnchor(
                                     context: context,
                                     headerKey: _headerKey,
-                                    onCollapse: _handleHeaderTap,
+                                    isStreamingTurn: segStreaming,
+                                    onCollapse: () {
+                                      _settleGen++;
+                                      if (_settledAutoCollapsePending) {
+                                        setState(() => _settledAutoCollapsePending = false);
+                                      }
+                                      if (widget.open) {
+                                        onToggleOpen();
+                                      }
+                                    },
                                   ),
                                 ),
                               ],
@@ -5392,7 +5563,7 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
           final burstSteps = visibleSteps.sublist(i, j).cast<ToolStep>();
           out.add(
             _ToolBurstGroupRow(
-              key: ValueKey('burst-${turn.stableKey}-${burstSteps.first.callId}-${burstSteps.length}'),
+              key: ValueKey('burst-${turn.stableKey}-${burstSteps.first.callId}'),
               steps: burstSteps,
               isStreaming: segStreaming,
               onToggleStep: onToggleStep,
@@ -5576,7 +5747,7 @@ class _ToolBurstGroupRowState extends ConsumerState<_ToolBurstGroupRow> {
               pressedScale: 0.985,
               enablePointerGlow: false,
               haptic: true,
-              minHitHeight: 34,
+              minHitHeight: 40,
               onTap: () {
                 if (effectiveOpen) {
                   setState(() => _open = false);
@@ -6088,11 +6259,15 @@ class _ThinkingStepRow extends ConsumerStatefulWidget {
 
 class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
   final GlobalKey _anchorKey = GlobalKey();
+  final GlobalKey _segHeaderKey = GlobalKey();
+  final GlobalKey _segContainerKey = GlobalKey();
   final ScrollController _thinkScrollCtrl = ScrollController();
   bool _scrollScheduled = false;
   int _lastLiveTextLen = 0;
+  int _liveTickerSliceStart = 0;
   bool _inlineFullExpanded = false;
   bool _liveExpanded = false;
+  bool _justExpandedLive = false;
   String _selectedPlainText = '';
 
   @override
@@ -6100,10 +6275,13 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.step.id != widget.step.id) {
       _lastLiveTextLen = 0;
+      _liveTickerSliceStart = 0;
       _inlineFullExpanded = false;
       _liveExpanded = false;
+      _justExpandedLive = false;
     } else if (oldWidget.isActivelyThinking && !widget.isActivelyThinking) {
       _liveExpanded = false;
+      _justExpandedLive = false;
     }
   }
 
@@ -6135,12 +6313,12 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
           if (max > 0 && delta > 1.5) {
             if (GrassBagGlassConfig.thermalReliefLevel == 0 &&
                 !GrassBagMotion.reduceMotion(context) &&
-                delta < 48.0) {
+                delta < 140.0) {
               unawaited(
                 _thinkScrollCtrl.animateTo(
                   max,
-                  duration: const Duration(milliseconds: 80),
-                  curve: Curves.easeOut,
+                  duration: const Duration(milliseconds: 110),
+                  curve: Curves.easeOutCubic,
                 ),
               );
             } else {
@@ -6152,6 +6330,35 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
     } else {
       _lastLiveTextLen = textLen;
     }
+  }
+
+  String _stableLiveTickerWindow(String raw) {
+    final trimmed = raw.trimRight();
+    if (_liveTickerSliceStart > trimmed.length) {
+      _liveTickerSliceStart = 0;
+    }
+    // Hysteresis slicing on clean newline/space boundaries: only advance the
+    // slice head when buffered tail exceeds 560 chars, keeping ~360 chars so
+    // existing lines NEVER re-wrap jitterily on every arriving streaming token!
+    if (trimmed.length - _liveTickerSliceStart > 560) {
+      var cut = trimmed.length - 360;
+      final nl = trimmed.indexOf('\n', cut);
+      if (nl >= 0 && nl < trimmed.length - 60) {
+        cut = nl + 1;
+      } else {
+        final sp = trimmed.indexOf(' ', cut);
+        if (sp >= 0 && sp < cut + 24 && sp < trimmed.length - 40) {
+          cut = sp + 1;
+        }
+      }
+      if (cut > 0 && cut < trimmed.length) {
+        final cu = trimmed.codeUnitAt(cut);
+        if (cu >= 0xDC00 && cu <= 0xDFFF) cut++;
+      }
+      _liveTickerSliceStart = cut.clamp(0, trimmed.length);
+    }
+    if (_liveTickerSliceStart <= 0) return trimmed;
+    return '…${trimmed.substring(_liveTickerSliceStart)}';
   }
 
   static String _compactReasoningSnippet(ReasoningStep step) {
@@ -6192,22 +6399,14 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
     if (showLiveTicker) {
       // State 1 · Streaming compact 2-3 line living ticker directly on the optical rail
       // (ZERO nested "思考中" sub-header, ZERO box, pure Alpha ShaderMask fade when >3 lines).
-      String tickerText = bodyText.trimRight();
-      if (tickerText.length > 280) {
-        var cut = tickerText.length - 240;
-        final nl = tickerText.indexOf('\n', cut);
-        if (nl >= 0 && nl < tickerText.length - 40) {
-          cut = nl + 1;
-        }
-        tickerText = '…${tickerText.substring(cut)}';
-      }
+      final tickerText = _stableLiveTickerWindow(bodyText);
       final lineCount = '\n'.allMatches(tickerText).length + 1;
       final needsAlphaFade =
           (lineCount > 3 || tickerText.length > 95) &&
           GrassBagGlassConfig.thermalReliefLevel < 2;
 
       Widget proseWindow = ConstrainedBox(
-        constraints: const BoxConstraints(maxHeight: 62),
+        constraints: const BoxConstraints(maxHeight: 64),
         child: IgnorePointer(
           child: SingleChildScrollView(
             controller: _thinkScrollCtrl,
@@ -6252,7 +6451,19 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
           pressedScale: 0.992,
           enablePointerGlow: false,
           haptic: true,
-          onTap: () => setState(() => _liveExpanded = true),
+          minHitHeight: 40,
+          onTap: () {
+            setState(() {
+              _liveExpanded = true;
+              _justExpandedLive = true;
+            });
+            _dispatchThinkingViewportAction(
+              context,
+              action: ThinkingViewportAction.followLiveTail,
+              anchorKey: _anchorKey,
+              isStreamingTurn: true,
+            );
+          },
           child: proseWindow,
         ),
       );
@@ -6260,9 +6471,29 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
 
     // Build editorial thinking prose body (ZERO Container, ZERO Divider, ZERO Fresnel rim).
     Widget buildProseBody() {
-      final clipped = _inlineFullExpanded
-          ? (text: cleanBody, clipped: false, totalLines: 0)
-          : _clipInlinePreview(cleanBody, maxLines: 18, maxChars: 1400);
+      // During live expanded streaming, NEVER hide the newest arriving tokens behind
+      // a 18-line head clip! Keep the live tail fully visible so auto-follow tracks
+      // the latest thinking tokens seamlessly.
+      final ({String text, bool clipped, int totalLines}) clipped;
+      if (userExpandedLive) {
+        const liveDisplayBudget = 24000;
+        if (cleanBody.length > liveDisplayBudget) {
+          var cut = cleanBody.length - liveDisplayBudget;
+          final nl = cleanBody.indexOf('\n', cut);
+          if (nl >= 0 && nl < cleanBody.length - 100) cut = nl + 1;
+          clipped = (
+            text: '…\n${cleanBody.substring(cut)}',
+            clipped: false,
+            totalLines: 0,
+          );
+        } else {
+          clipped = (text: cleanBody, clipped: false, totalLines: 0);
+        }
+      } else if (_inlineFullExpanded) {
+        clipped = (text: cleanBody, clipped: false, totalLines: 0);
+      } else {
+        clipped = _clipInlinePreview(cleanBody, maxLines: 18, maxChars: 1400);
+      }
       final displayBody = clipped.text;
 
       return Padding(
@@ -6328,9 +6559,19 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
                           color: ink.accent,
                           fontSize: 11.6,
                           fontWeight: FontWeight.w500,
-                          minHitHeight: 38.0,
+                          minHitHeight: 40.0,
                           padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 7),
-                          onTap: () => setState(() => _inlineFullExpanded = true),
+                          onTap: () {
+                            setState(() => _inlineFullExpanded = true);
+                            _dispatchThinkingViewportAction(
+                              context,
+                              action: widget.isStreaming
+                                  ? ThinkingViewportAction.followLiveTail
+                                  : ThinkingViewportAction.ensureExpandedVisible,
+                              anchorKey: _anchorKey,
+                              isStreamingTurn: widget.isStreaming,
+                            );
+                          },
                         )
                       else if (_inlineFullExpanded)
                         ThinkingFramelessAction(
@@ -6341,11 +6582,12 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
                           color: ink.metaQuiet,
                           fontSize: 11.6,
                           fontWeight: FontWeight.w500,
-                          minHitHeight: 38.0,
+                          minHitHeight: 40.0,
                           padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 7),
                           onTap: () => _collapseWithViewportAnchor(
                             context: context,
                             headerKey: _anchorKey,
+                            isStreamingTurn: widget.isStreaming,
                             onCollapse: () {
                               if (mounted) setState(() => _inlineFullExpanded = false);
                             },
@@ -6360,14 +6602,24 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
                           color: ink.metaQuiet,
                           fontSize: 11.6,
                           fontWeight: FontWeight.w500,
-                          minHitHeight: 38.0,
+                          minHitHeight: 40.0,
                           padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 7),
-                          onTap: () {
-                            setState(() => _liveExpanded = false);
-                            if (forceStepExpanded) {
-                              widget.onToggleExpand();
-                            }
-                          },
+                          onTap: () => _collapseWithViewportAnchor(
+                            context: context,
+                            headerKey: _anchorKey,
+                            isStreamingTurn: true,
+                            onCollapse: () {
+                              if (mounted) {
+                                setState(() {
+                                  _liveExpanded = false;
+                                  _justExpandedLive = false;
+                                });
+                              }
+                              if (forceStepExpanded) {
+                                widget.onToggleExpand();
+                              }
+                            },
+                          ),
                         ),
                       if (widget.totalReasoningSegments >= 2 &&
                           !isLiveThinking &&
@@ -6380,11 +6632,12 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
                           color: ink.metaQuiet,
                           fontSize: 11.4,
                           fontWeight: FontWeight.w500,
-                          minHitHeight: 38.0,
+                          minHitHeight: 40.0,
                           padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 7),
                           onTap: () => _collapseWithViewportAnchor(
                             context: context,
-                            headerKey: _anchorKey,
+                            headerKey: _segHeaderKey,
+                            isStreamingTurn: widget.isStreaming,
                             onCollapse: widget.onToggleSegment ?? widget.onToggleExpand,
                           ),
                         ),
@@ -6403,6 +6656,13 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
     final showSegmentToggle =
         !isLiveThinking && (widget.totalReasoningSegments >= 2 || widget.isStreaming);
     if (!showSegmentToggle) {
+      if (userExpandedLive && _justExpandedLive) {
+        return _SmoothDisclosure(
+          expanded: true,
+          animateOnMount: true,
+          builder: buildProseBody,
+        );
+      }
       return buildProseBody();
     }
 
@@ -6418,18 +6678,39 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
     return Padding(
       padding: EdgeInsets.only(top: (widget.segmentOrdinal ?? 1) > 1 ? 4 : 0),
       child: Column(
+        key: _segContainerKey,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,
         children: [
           SelectionContainer.disabled(
-            child: GrassBagSpringTap(
-              key: ValueKey('thinking-seg-toggle-${step.id}'),
-              onTap: widget.onToggleSegment ?? widget.onToggleExpand,
-              pressedScale: 0.99,
-              enablePointerGlow: false,
-              haptic: true,
-              minHitHeight: 34,
-              child: Padding(
+            child: KeyedSubtree(
+              key: _segHeaderKey,
+              child: GrassBagSpringTap(
+                key: ValueKey('thinking-seg-toggle-${step.id}'),
+                onTap: () {
+                  final toggleFn = widget.onToggleSegment ?? widget.onToggleExpand;
+                  if (segOpen) {
+                    _collapseWithViewportAnchor(
+                      context: context,
+                      headerKey: _segHeaderKey,
+                      isStreamingTurn: widget.isStreaming,
+                      onCollapse: toggleFn,
+                    );
+                  } else {
+                    toggleFn();
+                    _dispatchThinkingViewportAction(
+                      context,
+                      action: ThinkingViewportAction.ensureExpandedVisible,
+                      anchorKey: _segContainerKey,
+                      isStreamingTurn: widget.isStreaming,
+                    );
+                  }
+                },
+                pressedScale: 0.99,
+                enablePointerGlow: false,
+                haptic: true,
+                minHitHeight: 40,
+                child: Padding(
                 padding: const EdgeInsets.symmetric(vertical: 5.5),
                 child: Row(
                   children: [
@@ -6496,6 +6777,7 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
                 ),
               ),
             ),
+          ),
           ),
           _SmoothDisclosure(
             expanded: segOpen,
@@ -6672,6 +6954,7 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
   static const int _kDetailCacheMaxTotalChars = 4 * 1024 * 1024; // ~8 MiB UTF-16 budget
   static const int _kDetailCacheMaxSingleChars = 1536 * 1024;
   static final Map<String, int> _toolStartedAtMs = <String, int>{};
+  final GlobalKey _rowContainerKey = GlobalKey();
   final GlobalKey _headerKey = GlobalKey();
   String _selectedPlainText = '';
 
@@ -7566,11 +7849,18 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
               _collapseWithViewportAnchor(
                 context: context,
                 headerKey: _headerKey,
+                isStreamingTurn: widget.isStreaming,
                 onCollapse: widget.onToggleExpand,
               );
             } else {
               widget.onToggleExpand();
               _ensureLoaded();
+              _dispatchThinkingViewportAction(
+                context,
+                action: ThinkingViewportAction.ensureExpandedVisible,
+                anchorKey: _rowContainerKey,
+                isStreamingTurn: widget.isStreaming,
+              );
             }
           },
           child: () {
@@ -8976,7 +9266,7 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                             GrassBagSpringTap(
                               haptic: true,
                               enablePointerGlow: false,
-                              minHitHeight: 36,
+                              minHitHeight: 40,
                               onTap: () => copyText(effectiveOutput),
                               child: Padding(
                                 padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
@@ -9008,7 +9298,7 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                               GrassBagSpringTap(
                                 haptic: true,
                                 enablePointerGlow: false,
-                                minHitHeight: 36,
+                                minHitHeight: 40,
                                 onTap: () => _ensureLoaded(forceRefresh: true),
                                 child: Padding(
                                   padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
@@ -9034,7 +9324,7 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                               GrassBagSpringTap(
                                 haptic: true,
                                 enablePointerGlow: false,
-                                minHitHeight: 36,
+                                minHitHeight: 40,
                                 onTap: () => _openFullOutputSheet(
                                   context,
                                   isCmd: false,
@@ -9069,7 +9359,7 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                               GrassBagSpringTap(
                                 haptic: true,
                                 enablePointerGlow: false,
-                                minHitHeight: 36,
+                                minHitHeight: 40,
                                 onTap: () => showWorkspaceFilePreviewSheet(
                                   context,
                                   path: resolvedFilePath,
@@ -9097,7 +9387,7 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                               GrassBagSpringTap(
                                 haptic: true,
                                 enablePointerGlow: false,
-                                minHitHeight: 36,
+                                minHitHeight: 40,
                                 onTap: () => showDiffSheet(
                                   context,
                                   resolvedFilePath.isNotEmpty ? resolvedFilePath : rawDisplayTitle,
@@ -9126,7 +9416,7 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                               GrassBagSpringTap(
                                 haptic: true,
                                 enablePointerGlow: false,
-                                minHitHeight: 36,
+                                minHitHeight: 40,
                                 onTap: () => ref.read(appProvider.notifier).openSubagentSession(
                                       step.subagentSessionId!,
                                       childTitle: step.title,
@@ -9158,7 +9448,7 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                                   key: ValueKey('tool-live-preview-${step.callId}-${target.port}'),
                                   haptic: true,
                                   enablePointerGlow: false,
-                                  minHitHeight: 36,
+                                  minHitHeight: 40,
                                   onTap: () => showLivePortPreviewSheet(
                                     context,
                                     initialPort: target.port,
@@ -9197,10 +9487,11 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                           key: ValueKey('tool-bottom-collapse-${step.callId}'),
                           haptic: true,
                           enablePointerGlow: false,
-                          minHitHeight: 36,
+                          minHitHeight: 40,
                           onTap: () => _collapseWithViewportAnchor(
                             context: context,
                             headerKey: _headerKey,
+                            isStreamingTurn: widget.isStreaming,
                             onCollapse: widget.onToggleExpand,
                           ),
                           child: Padding(
@@ -9235,19 +9526,25 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
     );
 
     if (!isCmd) {
-      return Column(
-        key: ValueKey('tool-frameless-${step.callId}'),
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          headerWidget,
-          expandedDisclosure,
-        ],
+      return KeyedSubtree(
+        key: _rowContainerKey,
+        child: Column(
+          key: ValueKey('tool-frameless-${step.callId}'),
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            headerWidget,
+            expandedDisclosure,
+          ],
+        ),
       );
     }
 
-    return buildUnifiedCard(
-      header: headerWidget,
-      expandedBody: expandedDisclosure,
+    return KeyedSubtree(
+      key: _rowContainerKey,
+      child: buildUnifiedCard(
+        header: headerWidget,
+        expandedBody: expandedDisclosure,
+      ),
     );
   }
 }

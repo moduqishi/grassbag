@@ -3139,7 +3139,13 @@ class ScriptingEngine extends ChangeNotifier {
       }),
       'asinh': ScriptingHostFunction.sync((a) {
         final x = _jsToNumber(a.firstOrNull).toDouble();
-        return math.log(x + math.sqrt(x * x + 1.0));
+        if (x.isNaN || x == 0.0 || x.isInfinite) return x;
+        final absX = x.abs();
+        if (absX < 1e-8) return x;
+        final mag = absX >= 1e150
+            ? (math.log(absX) + math.ln2)
+            : math.log(absX + math.sqrt(absX * absX + 1.0));
+        return x.isNegative ? -mag : mag;
       }),
       'acosh': ScriptingHostFunction.sync((a) {
         final x = _jsToNumber(a.firstOrNull).toDouble();
@@ -3234,7 +3240,7 @@ class ScriptingEngine extends ChangeNotifier {
       }),
       'fromEntries': ScriptingHostFunction.sync((a) {
         final src = a.firstOrNull;
-        final iterable = _extractIterable(src) ?? (src is String ? src.split('') : null);
+        final iterable = _extractIterable(src) ?? (src is String ? _iterateStringCodePoints(src) : null);
         if (iterable == null) {
           _throwJsTypeError('Object.fromEntries requires an iterable argument');
         }
@@ -3273,7 +3279,7 @@ class ScriptingEngine extends ChangeNotifier {
       }),
       'groupBy': ScriptingHostFunction.sync((a) {
         final src = a.isNotEmpty ? a[0] : null;
-        final items = _extractIterable(src) ?? (src is String ? src.split('') : null);
+        final items = _extractIterable(src) ?? (src is String ? _iterateStringCodePoints(src) : null);
         if (items == null) {
           throw _JsThrown(<String, Object?>{
             '__gb_error__': true,
@@ -3334,6 +3340,7 @@ class ScriptingEngine extends ChangeNotifier {
             if (thisObj.containsKey('__gb_set__')) return '[object Set]';
             if (thisObj.containsKey('__gb_weakmap__')) return '[object WeakMap]';
             if (thisObj.containsKey('__gb_weakset__')) return '[object WeakSet]';
+            if (thisObj.containsKey('__gb_uint8_clamped__')) return '[object Uint8ClampedArray]';
             if (thisObj.containsKey('__gb_uint8__')) return '[object Uint8Array]';
             if (thisObj['__gb_error__'] == true) return '[object Error]';
             return '[object Object]';
@@ -3396,7 +3403,7 @@ class ScriptingEngine extends ChangeNotifier {
         if (extracted != null) {
           list = List<Object?>.from(extracted);
         } else if (src is String) {
-          list = <Object?>[for (final r in src.runes) String.fromCharCode(r)];
+          list = _iterateStringCodePoints(src);
         } else if (src is Map || src is _ScProxy || src is ScriptingCallable) {
           final rawLength = _getProperty(src, 'length');
           final len = _toSafeInt(rawLength, fallback: 0, min: 0, max: 10000);
@@ -3537,7 +3544,7 @@ class ScriptingEngine extends ChangeNotifier {
         );
 
     List<Object?>? extractPromiseIterable(Object? raw) {
-      if (raw is String) return raw.split('');
+      if (raw is String) return _iterateStringCodePoints(raw);
       return _extractIterable(raw);
     }
 
@@ -3948,7 +3955,7 @@ class ScriptingEngine extends ChangeNotifier {
       '__ctor__': ScriptingHostFunction.sync((a) => _createJsMap(a.firstOrNull)),
       'groupBy': ScriptingHostFunction.sync((a) {
         final src = a.isNotEmpty ? a[0] : null;
-        final items = _extractIterable(src) ?? (src is String ? src.split('') : null);
+        final items = _extractIterable(src) ?? (src is String ? _iterateStringCodePoints(src) : null);
         if (items == null) {
           _throwJsTypeError('Map.groupBy requires an iterable first argument');
         }
@@ -4290,14 +4297,52 @@ class ScriptingEngine extends ChangeNotifier {
         final byteLength = args.length > 2 && args[2] != null
             ? _toSafeInt(args[2], min: 0, max: bytes.length - byteOffset)
             : bytes.length - byteOffset;
-        int at(int off) {
-          final idx = byteOffset + off;
-          return (idx >= 0 && idx < bytes.length) ? (bytes[idx] & 0xFF) : 0;
+        int checkOffset(Object? rawOffset, int width) {
+          final int off;
+          if (rawOffset == null) {
+            off = 0;
+          } else {
+            final n = _jsToNumber(rawOffset);
+            if (n.isNaN) {
+              off = 0;
+            } else if (!n.isFinite) {
+              _throwJsRangeError('Offset is outside the bounds of the DataView');
+            } else {
+              final trunc = n.truncateToDouble();
+              if (trunc < 0 || trunc > 9007199254740991.0) {
+                _throwJsRangeError('Offset is outside the bounds of the DataView');
+              }
+              off = trunc.toInt();
+            }
+          }
+          if (off < 0 || off + width > byteLength || byteOffset + off + width > bytes.length) {
+            _throwJsRangeError('Offset is outside the bounds of the DataView');
+          }
+          return off;
         }
 
+        int at(int off) => bytes[byteOffset + off] & 0xFF;
+
         void put(int off, int val) {
-          final idx = byteOffset + off;
-          if (idx >= 0 && idx < bytes.length) bytes[idx] = val & 0xFF;
+          bytes[byteOffset + off] = val & 0xFF;
+        }
+
+        ByteData readBytes(Object? rawOffset, int width) {
+          final o = checkOffset(rawOffset, width);
+          final bd = ByteData(width);
+          for (var i = 0; i < width; i++) {
+            bd.setUint8(i, at(o + i));
+          }
+          return bd;
+        }
+
+        void writeBytes(Object? rawOffset, int width, void Function(ByteData bd) fill) {
+          final o = checkOffset(rawOffset, width);
+          final bd = ByteData(width);
+          fill(bd);
+          for (var i = 0; i < width; i++) {
+            put(o + i, bd.getUint8(i));
+          }
         }
 
         return <String, Object?>{
@@ -4305,18 +4350,51 @@ class ScriptingEngine extends ChangeNotifier {
           'buffer': rawBuf,
           'byteOffset': byteOffset,
           'byteLength': byteLength,
-          'getUint8': ScriptingHostFunction.sync((a) => at(a.isNotEmpty ? _toSafeInt(a[0]) : 0)),
+          'getInt8': ScriptingHostFunction.sync((a) {
+            final o = checkOffset(a.firstOrNull, 1);
+            final u = at(o);
+            return u >= 0x80 ? u - 0x100 : u;
+          }),
+          'setInt8': ScriptingHostFunction.sync((a) {
+            final o = checkOffset(a.firstOrNull, 1);
+            put(o, a.length > 1 ? _toByte(a[1]) : 0);
+            return null;
+          }),
+          'getUint8': ScriptingHostFunction.sync((a) {
+            final o = checkOffset(a.firstOrNull, 1);
+            return at(o);
+          }),
           'setUint8': ScriptingHostFunction.sync((a) {
-            put(a.isNotEmpty ? _toSafeInt(a[0]) : 0, a.length > 1 ? _toByte(a[1]) : 0);
+            final o = checkOffset(a.firstOrNull, 1);
+            put(o, a.length > 1 ? _toByte(a[1]) : 0);
+            return null;
+          }),
+          'getInt16': ScriptingHostFunction.sync((a) {
+            final o = checkOffset(a.firstOrNull, 2);
+            final le = a.length > 1 && _isTruthy(a[1]);
+            final u = le ? (at(o) | (at(o + 1) << 8)) : ((at(o) << 8) | at(o + 1));
+            return u >= 0x8000 ? u - 0x10000 : u;
+          }),
+          'setInt16': ScriptingHostFunction.sync((a) {
+            final o = checkOffset(a.firstOrNull, 2);
+            final v = a.length > 1 ? (_toUint32(_jsToNumber(a[1])) & 0xFFFF) : 0;
+            final le = a.length > 2 && _isTruthy(a[2]);
+            if (le) {
+              put(o, v & 0xFF);
+              put(o + 1, (v >> 8) & 0xFF);
+            } else {
+              put(o, (v >> 8) & 0xFF);
+              put(o + 1, v & 0xFF);
+            }
             return null;
           }),
           'getUint16': ScriptingHostFunction.sync((a) {
-            final o = a.isNotEmpty ? _toSafeInt(a[0]) : 0;
+            final o = checkOffset(a.firstOrNull, 2);
             final le = a.length > 1 && _isTruthy(a[1]);
             return le ? (at(o) | (at(o + 1) << 8)) : ((at(o) << 8) | at(o + 1));
           }),
           'setUint16': ScriptingHostFunction.sync((a) {
-            final o = a.isNotEmpty ? _toSafeInt(a[0]) : 0;
+            final o = checkOffset(a.firstOrNull, 2);
             final v = a.length > 1 ? (_toUint32(_jsToNumber(a[1])) & 0xFFFF) : 0;
             final le = a.length > 2 && _isTruthy(a[2]);
             if (le) {
@@ -4329,14 +4407,14 @@ class ScriptingEngine extends ChangeNotifier {
             return null;
           }),
           'getUint32': ScriptingHostFunction.sync((a) {
-            final o = a.isNotEmpty ? _toSafeInt(a[0]) : 0;
+            final o = checkOffset(a.firstOrNull, 4);
             final le = a.length > 1 && _isTruthy(a[1]);
             return le
                 ? (at(o) | (at(o + 1) << 8) | (at(o + 2) << 16) | (at(o + 3) << 24))
                 : ((at(o) << 24) | (at(o + 1) << 16) | (at(o + 2) << 8) | at(o + 3));
           }),
           'setUint32': ScriptingHostFunction.sync((a) {
-            final o = a.isNotEmpty ? _toSafeInt(a[0]) : 0;
+            final o = checkOffset(a.firstOrNull, 4);
             final v = a.length > 1 ? _toUint32(_jsToNumber(a[1])) : 0;
             final le = a.length > 2 && _isTruthy(a[2]);
             if (le) {
@@ -4353,12 +4431,51 @@ class ScriptingEngine extends ChangeNotifier {
             return null;
           }),
           'getInt32': ScriptingHostFunction.sync((a) {
-            final o = a.isNotEmpty ? _toSafeInt(a[0]) : 0;
+            final o = checkOffset(a.firstOrNull, 4);
             final le = a.length > 1 && _isTruthy(a[1]);
             final u = le
                 ? (at(o) | (at(o + 1) << 8) | (at(o + 2) << 16) | (at(o + 3) << 24))
                 : ((at(o) << 24) | (at(o + 1) << 16) | (at(o + 2) << 8) | at(o + 3));
             return u >= 0x80000000 ? u - 0x100000000 : u;
+          }),
+          'setInt32': ScriptingHostFunction.sync((a) {
+            final o = checkOffset(a.firstOrNull, 4);
+            final v = a.length > 1 ? _toUint32(_jsToNumber(a[1])) : 0;
+            final le = a.length > 2 && _isTruthy(a[2]);
+            if (le) {
+              put(o, v & 0xFF);
+              put(o + 1, (v >> 8) & 0xFF);
+              put(o + 2, (v >> 16) & 0xFF);
+              put(o + 3, (v >> 24) & 0xFF);
+            } else {
+              put(o, (v >> 24) & 0xFF);
+              put(o + 1, (v >> 16) & 0xFF);
+              put(o + 2, (v >> 8) & 0xFF);
+              put(o + 3, v & 0xFF);
+            }
+            return null;
+          }),
+          'getFloat32': ScriptingHostFunction.sync((a) {
+            final bd = readBytes(a.firstOrNull, 4);
+            final le = a.length > 1 && _isTruthy(a[1]);
+            return bd.getFloat32(0, le ? Endian.little : Endian.big);
+          }),
+          'setFloat32': ScriptingHostFunction.sync((a) {
+            final v = _jsToNumber(a.length > 1 ? a[1] : null).toDouble();
+            final le = a.length > 2 && _isTruthy(a[2]);
+            writeBytes(a.firstOrNull, 4, (bd) => bd.setFloat32(0, v, le ? Endian.little : Endian.big));
+            return null;
+          }),
+          'getFloat64': ScriptingHostFunction.sync((a) {
+            final bd = readBytes(a.firstOrNull, 8);
+            final le = a.length > 1 && _isTruthy(a[1]);
+            return bd.getFloat64(0, le ? Endian.little : Endian.big);
+          }),
+          'setFloat64': ScriptingHostFunction.sync((a) {
+            final v = _jsToNumber(a.length > 1 ? a[1] : null).toDouble();
+            final le = a.length > 2 && _isTruthy(a[2]);
+            writeBytes(a.firstOrNull, 8, (bd) => bd.setFloat64(0, v, le ? Endian.little : Endian.big));
+            return null;
           }),
         };
       }),
@@ -4487,8 +4604,26 @@ class ScriptingEngine extends ChangeNotifier {
     env.define('Uint8ClampedArray', <String, Object?>{
       '__gb_builtin_type__': 'Uint8ClampedArray',
       'BYTES_PER_ELEMENT': 1,
-      'from': ScriptingHostFunction.sync((a) => _createUint8Array(a.firstOrNull)),
-      '__ctor__': ScriptingHostFunction.sync((a) => _createUint8Array(a.firstOrNull)),
+      'from': ScriptingHostFunction.sync((a) {
+        final raw = a.firstOrNull;
+        final mapFn = a.length > 1 && a[1] != null ? _asCallable(a[1]) : null;
+        if (a.length > 1 && a[1] != null && mapFn == null) {
+          _throwJsTypeError('${_toJsString(a[1])} is not a function');
+        }
+        final thisArg = a.length > 2 ? a[2] : null;
+        final items = _extractIterable(raw) ?? (raw is String ? _iterateStringCodePoints(raw) : null);
+        if (items == null) return _createUint8ClampedArray(raw);
+        if (mapFn != null) {
+          final mapped = <Object?>[
+            for (var i = 0; i < items.length; i++)
+              mapFn.callSync(<Object?>[items[i], i], thisObj: thisArg),
+          ];
+          return _createUint8ClampedArray(mapped);
+        }
+        return _createUint8ClampedArray(items);
+      }),
+      'of': ScriptingHostFunction.sync((a) => _createUint8ClampedArray(a)),
+      '__ctor__': ScriptingHostFunction.sync((a) => _createUint8ClampedArray(a.firstOrNull)),
     });
 
     env.define('Intl', <String, Object?>{
@@ -6081,6 +6216,29 @@ class ScriptingEngine extends ChangeNotifier {
     return obj;
   }
 
+  /// Iterates a JS string by Unicode code points (preserving surrogate pairs
+  /// and lone surrogates in order) per ECMA-262 `%StringIteratorPrototype%`.
+  static List<Object?> _iterateStringCodePoints(String s) {
+    if (s.isEmpty) return <Object?>[];
+    final out = <Object?>[];
+    final len = s.length;
+    var i = 0;
+    while (i < len) {
+      final first = s.codeUnitAt(i);
+      if (first >= 0xD800 && first <= 0xDBFF && i + 1 < len) {
+        final second = s.codeUnitAt(i + 1);
+        if (second >= 0xDC00 && second <= 0xDFFF) {
+          out.add(s.substring(i, i + 2));
+          i += 2;
+          continue;
+        }
+      }
+      out.add(s[i]);
+      i += 1;
+    }
+    return out;
+  }
+
   static List<Object?>? _extractIterable(Object? raw) {
     if (raw == null) return null;
     if (raw is List) return raw.cast<Object?>();
@@ -6636,7 +6794,8 @@ class ScriptingEngine extends ChangeNotifier {
         }
         if (value['__gb_uint8__'] is List<int>) {
           final rawBytes = value['__gb_uint8__'] as List<int>;
-          final clonedTyped = createJsUint8Array(List<int>.from(rawBytes));
+          final isClamped = value['__gb_uint8_clamped__'] == true;
+          final clonedTyped = createJsUint8Array(List<int>.from(rawBytes), clamped: isClamped);
           if (value.containsKey('__gb_array_buffer__')) {
             clonedTyped['__gb_array_buffer__'] = clonedTyped['__gb_uint8__'];
           }
@@ -6684,7 +6843,7 @@ class ScriptingEngine extends ChangeNotifier {
   Map<String, Object?> _createJsMap(Object? init) {
     final store = <Object?, Object?>{};
     if (init != null) {
-      final items = _extractIterable(init) ?? (init is String ? init.split('') : null);
+      final items = _extractIterable(init) ?? (init is String ? _iterateStringCodePoints(init) : null);
       if (items == null) {
         _throwJsTypeError('Map constructor argument is not iterable');
       }
@@ -6791,7 +6950,7 @@ class ScriptingEngine extends ChangeNotifier {
         return out;
       }
     }
-    final extracted = _extractIterable(iter) ?? (iter is String ? iter.split('') : null);
+    final extracted = _extractIterable(iter) ?? (iter is String ? _iterateStringCodePoints(iter) : null);
     if (extracted != null) return extracted;
     _throwJsTypeError('Set-like keys() did not return an iterator');
   }
@@ -6804,7 +6963,7 @@ class ScriptingEngine extends ChangeNotifier {
     }
 
     if (init != null) {
-      final initial = _extractIterable(init) ?? (init is String ? init.split('') : null);
+      final initial = _extractIterable(init) ?? (init is String ? _iterateStringCodePoints(init) : null);
       if (initial == null) {
         _throwJsTypeError('Set constructor argument is not iterable');
       }
@@ -7745,8 +7904,12 @@ class ScriptingEngine extends ChangeNotifier {
 
   Map<String, Object?> _createUint8Array(Object? init) => createJsUint8Array(init);
 
-  /// Creates a Web/Scripting-standard `Uint8Array` JS object.
-  static Map<String, Object?> createJsUint8Array(Object? init) {
+  Map<String, Object?> _createUint8ClampedArray(Object? init) =>
+      createJsUint8Array(init, clamped: true);
+
+  /// Creates a Web/Scripting-standard `Uint8Array` (or `Uint8ClampedArray`) JS object.
+  static Map<String, Object?> createJsUint8Array(Object? init, {bool clamped = false}) {
+    final coerce = clamped ? _toUint8Clamp : _toByte;
     final bytes = <int>[];
     if (init is num) {
       final n = _toSafeInt(init, min: 0, max: 1024 * 1024);
@@ -7755,18 +7918,19 @@ class ScriptingEngine extends ChangeNotifier {
       final iter = _extractIterable(init);
       if (iter != null) {
         for (final v in iter) {
-          bytes.add(_toByte(v));
+          bytes.add(coerce(v));
         }
       }
     }
     late final Map<String, Object?> obj;
     obj = <String, Object?>{
       '__gb_uint8__': bytes,
+      if (clamped) '__gb_uint8_clamped__': true,
       'buffer': bytes,
       'byteOffset': 0,
       'byteLength': bytes.length,
       'fill': ScriptingHostFunction.sync((a) {
-        final val = a.isNotEmpty ? _toByte(a[0]) : 0;
+        final val = a.isNotEmpty ? coerce(a[0]) : 0;
         final len = bytes.length;
         var s = a.length > 1 && a[1] != null ? _toSafeInt(a[1], min: -len, max: len) : 0;
         var e = a.length > 2 && a[2] != null ? _toSafeInt(a[2], min: -len, max: len) : len;
@@ -7787,7 +7951,7 @@ class ScriptingEngine extends ChangeNotifier {
         if (e < 0) e = (len + e).clamp(0, len);
         s = s.clamp(0, len);
         e = e.clamp(s, len);
-        return createJsUint8Array(bytes.sublist(s, e));
+        return createJsUint8Array(bytes.sublist(s, e), clamped: clamped);
       }),
       'subarray': ScriptingHostFunction.sync((a) {
         final len = bytes.length;
@@ -7797,26 +7961,40 @@ class ScriptingEngine extends ChangeNotifier {
         if (e < 0) e = (len + e).clamp(0, len);
         s = s.clamp(0, len);
         e = e.clamp(s, len);
-        return createJsUint8Array(bytes.sublist(s, e));
+        return createJsUint8Array(bytes.sublist(s, e), clamped: clamped);
       }),
       'set': ScriptingHostFunction.sync((a) {
         final src = _extractIterable(a.firstOrNull);
         final offset = a.length > 1 ? _toSafeInt(a[1], min: 0, max: bytes.length) : 0;
         if (src != null) {
           for (var i = 0; i < src.length && offset + i < bytes.length; i++) {
-            bytes[offset + i] = _toByte(src[i]);
+            bytes[offset + i] = coerce(src[i]);
           }
         }
         return null;
       }),
       'indexOf': ScriptingHostFunction.sync((a) {
         if (a.isEmpty) return -1;
-        final needle = _toByte(a[0]);
         final from = a.length > 1 ? _toSafeInt(a[1], min: 0, max: bytes.length) : 0;
+        if (clamped) {
+          final raw = a[0];
+          if (raw is! num || raw.isNaN || raw != raw.truncateToDouble() || raw < 0 || raw > 255) {
+            return -1;
+          }
+          return bytes.indexOf(raw.toInt(), from);
+        }
+        final needle = _toByte(a[0]);
         return bytes.indexOf(needle, from);
       }),
       'includes': ScriptingHostFunction.sync((a) {
         if (a.isEmpty) return false;
+        if (clamped) {
+          final raw = a[0];
+          if (raw is! num || raw.isNaN || raw != raw.truncateToDouble() || raw < 0 || raw > 255) {
+            return false;
+          }
+          return bytes.contains(raw.toInt());
+        }
         final needle = _toByte(a[0]);
         return bytes.contains(needle);
       }),
@@ -7835,12 +8013,12 @@ class ScriptingEngine extends ChangeNotifier {
       }),
       'map': ScriptingHostFunction.sync((a) {
         final fn = a.firstOrNull;
-        if (fn is! ScriptingCallable) return createJsUint8Array(bytes);
+        if (fn is! ScriptingCallable) return createJsUint8Array(bytes, clamped: clamped);
         final out = <int>[];
         for (var i = 0; i < bytes.length; i++) {
-          out.add(_toByte(fn.callSync([bytes[i], i, obj])));
+          out.add(coerce(fn.callSync([bytes[i], i, obj])));
         }
-        return createJsUint8Array(out);
+        return createJsUint8Array(out, clamped: clamped);
       }),
       'every': ScriptingHostFunction.sync((a) {
         final fn = a.firstOrNull;
@@ -8541,7 +8719,11 @@ class ScriptingEngine extends ChangeNotifier {
           final v = evalGenExpr(e.expr, env, yieldResults, cursor);
           if (e.isSpread) {
             final iter = _extractIterable(v);
-            if (iter != null) out.addAll(iter);
+            if (iter != null) {
+              out.addAll(iter);
+            } else if (v is String) {
+              out.addAll(_iterateStringCodePoints(v));
+            }
           } else {
             out.add(v);
           }
@@ -8902,7 +9084,7 @@ class ScriptingEngine extends ChangeNotifier {
               final rhs = _evalSync(stmt.right, top.env);
               final items = stmt.isIn
                   ? _enumerableKeysOf(rhs)
-                  : (_extractIterable(rhs) ?? (rhs is String ? rhs.split('') : const <Object?>[]));
+                  : (_extractIterable(rhs) ?? (rhs is String ? _iterateStringCodePoints(rhs) : const <Object?>[]));
               stack.add(_SyncForOfFrame(stmt, items.toList(), top.env));
               continue;
             }
@@ -8922,7 +9104,7 @@ class ScriptingEngine extends ChangeNotifier {
               final res = (sub['Symbol(Symbol.iterator)'] as ScriptingCallable).callSync(const [], thisObj: sub);
               if (res is Map<String, Object?>) subIter = res;
             } else {
-              final list = _extractIterable(sub) ?? (sub is String ? sub.split('') : const <Object?>[]);
+              final list = _extractIterable(sub) ?? (sub is String ? _iterateStringCodePoints(sub) : const <Object?>[]);
               var idx = 0;
               subIter = <String, Object?>{
                 'next': ScriptingHostFunction.sync((_) {
@@ -9035,7 +9217,7 @@ class ScriptingEngine extends ChangeNotifier {
         }
       }
     }
-    final list = _extractIterable(sub) ?? (sub is String ? sub.split('') : const <Object?>[]);
+    final list = _extractIterable(sub) ?? (sub is String ? _iterateStringCodePoints(sub) : const <Object?>[]);
     for (final item in list) {
       await ctx.yieldValue(await unwrap(item));
     }
@@ -9444,7 +9626,7 @@ class ScriptingEngine extends ChangeNotifier {
       final src = (value == null && pat.defaultValue != null)
           ? _evalSync(pat.defaultValue!, env)
           : value;
-      final list = src is List ? src : const <Object?>[];
+      final list = _extractIterable(src) ?? (src is String ? _iterateStringCodePoints(src) : const <Object?>[]);
       for (var i = 0; i < pat.elements.length; i++) {
         final el = pat.elements[i];
         if (el != null) {
@@ -9789,7 +9971,7 @@ class ScriptingEngine extends ChangeNotifier {
         }
       }
       final Iterable<Object?> items =
-          _extractIterable(rhs) ?? (rhs is String ? rhs.split('') : const <Object?>[]);
+          _extractIterable(rhs) ?? (rhs is String ? _iterateStringCodePoints(rhs) : const <Object?>[]);
       for (final item in items) {
         _tickStep();
         final iterEnv = _JsEnv(env);
@@ -9838,7 +10020,7 @@ class ScriptingEngine extends ChangeNotifier {
           if (iter != null) {
             out.addAll(iter);
           } else if (val is String) {
-            out.addAll(val.split(''));
+            out.addAll(_iterateStringCodePoints(val));
           }
         } else {
           out.add(val);
@@ -10012,7 +10194,7 @@ class ScriptingEngine extends ChangeNotifier {
         if (iter != null) {
           out.addAll(iter);
         } else if (val is String) {
-          out.addAll(val.split(''));
+          out.addAll(_iterateStringCodePoints(val));
         }
       } else {
         out.add(val);
@@ -10095,7 +10277,7 @@ class ScriptingEngine extends ChangeNotifier {
       return;
     }
     if (target is ScArrayExpr) {
-      final list = _extractIterable(value) ?? const <Object?>[];
+      final list = _extractIterable(value) ?? (value is String ? _iterateStringCodePoints(value) : const <Object?>[]);
       for (var i = 0; i < target.elements.length; i++) {
         final el = target.elements[i];
         if (el.isSpread) {
@@ -10179,7 +10361,7 @@ class ScriptingEngine extends ChangeNotifier {
       final src = (value == null && pat.defaultValue != null)
           ? await _evalAsync(pat.defaultValue!, env)
           : value;
-      final list = src is List ? src : const <Object?>[];
+      final list = _extractIterable(src) ?? (src is String ? _iterateStringCodePoints(src) : const <Object?>[]);
       for (var i = 0; i < pat.elements.length; i++) {
         final el = pat.elements[i];
         if (el != null) {
@@ -10606,7 +10788,7 @@ class ScriptingEngine extends ChangeNotifier {
       }
 
       final Iterable<Object?> items =
-          _extractIterable(rhs) ?? (rhs is String ? rhs.split('') : const <Object?>[]);
+          _extractIterable(rhs) ?? (rhs is String ? _iterateStringCodePoints(rhs) : const <Object?>[]);
       for (final rawItem in items) {
         _tickStep();
         final item = stmt.isAwait ? await unwrapPromise(rawItem) : rawItem;
@@ -10671,7 +10853,7 @@ class ScriptingEngine extends ChangeNotifier {
           if (iter != null) {
             out.addAll(iter);
           } else if (val is String) {
-            out.addAll(val.split(''));
+            out.addAll(_iterateStringCodePoints(val));
           }
         } else {
           out.add(val);
@@ -10801,7 +10983,7 @@ class ScriptingEngine extends ChangeNotifier {
             if (iter != null) {
               args.addAll(iter);
             } else if (val is String) {
-              args.addAll(val.split(''));
+              args.addAll(_iterateStringCodePoints(val));
             }
           } else {
             args.add(val);
@@ -10827,7 +11009,7 @@ class ScriptingEngine extends ChangeNotifier {
           if (iter != null) {
             args.addAll(iter);
           } else if (val is String) {
-            args.addAll(val.split(''));
+            args.addAll(_iterateStringCodePoints(val));
           }
         } else {
           args.add(val);
@@ -10846,7 +11028,7 @@ class ScriptingEngine extends ChangeNotifier {
           if (iter != null) {
             args.addAll(iter);
           } else if (val is String) {
-            args.addAll(val.split(''));
+            args.addAll(_iterateStringCodePoints(val));
           }
         } else {
           args.add(val);
@@ -10879,7 +11061,7 @@ class ScriptingEngine extends ChangeNotifier {
       return;
     }
     if (target is ScArrayExpr) {
-      final list = _extractIterable(value) ?? const <Object?>[];
+      final list = _extractIterable(value) ?? (value is String ? _iterateStringCodePoints(value) : const <Object?>[]);
       for (var i = 0; i < target.elements.length; i++) {
         final el = target.elements[i];
         if (el.isSpread) {
@@ -11223,7 +11405,8 @@ class ScriptingEngine extends ChangeNotifier {
         final bytes = obj['__gb_uint8__'] as List<int>;
         final idx = _toIndexOrNull(prop);
         if (idx != null && idx >= 0 && idx < bytes.length) {
-          bytes[idx] = _toByte(value);
+          final isClamped = obj['__gb_uint8_clamped__'] == true;
+          bytes[idx] = isClamped ? _toUint8Clamp(value) : _toByte(value);
         }
         return;
       }
@@ -11490,6 +11673,7 @@ class ScriptingEngine extends ChangeNotifier {
       case 'flat':
         return ScriptingHostFunction.sync((a) {
           const maxFlatDepth = 1024;
+          const maxFlatElements = 100000;
           var depth = 1;
           if (a.isNotEmpty && a[0] != null) {
             final raw = _jsToNumber(a[0]);
@@ -11501,29 +11685,53 @@ class ScriptingEngine extends ChangeNotifier {
               depth = raw.truncate();
             }
           }
-          List<Object?> flatten(List<Object?> src, int d) {
-            final out = <Object?>[];
+          final out = <Object?>[];
+          void flatten(List<Object?> src, int d) {
+            _tickStep();
             for (final e in src) {
+              _tickStep();
               if (d > 0 && e is List) {
-                out.addAll(flatten(e.cast<Object?>(), d - 1));
+                flatten(e.cast<Object?>(), d - 1);
               } else {
+                if (out.length >= maxFlatElements) {
+                  _throwJsRangeError(
+                    'Array.prototype.flat: maximum flattened array length exceeded',
+                  );
+                }
                 out.add(e);
               }
             }
-            return out;
           }
 
-          return flatten(list, depth);
+          flatten(list, depth);
+          return out;
         });
       case 'flatMap':
         return ScriptingHostFunction.sync((a) {
+          const maxFlatElements = 100000;
           final fn = _requireCallable(a.firstOrNull, 'Array.prototype.flatMap');
+          final thisArg = a.length > 1 ? a[1] : null;
           final out = <Object?>[];
-          for (var i = 0; i < list.length; i++) {
-            final res = fn.callSync([list[i], i, list]);
+          final len = list.length;
+          for (var i = 0; i < len && i < list.length; i++) {
+            _tickStep();
+            final res = fn.callSync([list[i], i, list], thisObj: thisArg);
             if (res is List) {
-              out.addAll(res);
+              if (out.length + res.length > maxFlatElements) {
+                _throwJsRangeError(
+                  'Array.prototype.flatMap: maximum flattened array length exceeded',
+                );
+              }
+              for (final item in res) {
+                _tickStep();
+                out.add(item);
+              }
             } else {
+              if (out.length >= maxFlatElements) {
+                _throwJsRangeError(
+                  'Array.prototype.flatMap: maximum flattened array length exceeded',
+                );
+              }
               out.add(res);
             }
           }
@@ -12053,6 +12261,22 @@ class ScriptingEngine extends ChangeNotifier {
             for (final m in re.allMatches(s)) _ScRegExpMatch.fromDartMatch(m, s),
           ];
         });
+      case 'Symbol(Symbol.iterator)':
+        return ScriptingHostFunction.sync((_) {
+          final chars = _iterateStringCodePoints(s);
+          var idx = 0;
+          late final Map<String, Object?> iter;
+          iter = <String, Object?>{
+            'next': ScriptingHostFunction.sync((_) {
+              if (idx < chars.length) {
+                return <String, Object?>{'value': chars[idx++], 'done': false};
+              }
+              return const <String, Object?>{'value': null, 'done': true};
+            }),
+            'Symbol(Symbol.iterator)': ScriptingHostFunction.sync((_) => iter),
+          };
+          return iter;
+        });
       default:
         return null;
     }
@@ -12452,8 +12676,10 @@ class ScriptingEngine extends ChangeNotifier {
       'WeakSet' => instance is Map && instance.containsKey('__gb_weakset__'),
       'URL' => instance is Map && instance.containsKey('__gb_url__'),
       'URLSearchParams' => instance is Map && instance.containsKey('__gb_usp__'),
+      'Uint8ClampedArray' => instance is Map && instance['__gb_uint8_clamped__'] == true,
       'Uint8Array' => instance is Map &&
           instance.containsKey('__gb_uint8__') &&
+          instance['__gb_uint8_clamped__'] != true &&
           !instance.containsKey('__gb_array_buffer__'),
       'ArrayBuffer' => instance is Map &&
           (instance.containsKey('__gb_array_buffer__') ||
@@ -12899,6 +13125,19 @@ class ScriptingEngine extends ChangeNotifier {
     final d = n.truncateToDouble();
     final mod = d.remainder(256.0).toInt();
     return mod & 0xFF;
+  }
+
+  /// ECMA-262 `ToUint8Clamp`: NaN/<=0 -> 0, >=255 -> 255, round-half-to-even.
+  static int _toUint8Clamp(Object? raw) {
+    final n = _jsToNumber(raw);
+    if (n.isNaN || n <= 0) return 0;
+    if (n >= 255) return 255;
+    final d = n.toDouble();
+    final f = d.floor();
+    final diff = d - f;
+    if (diff < 0.5) return f;
+    if (diff > 0.5) return f + 1;
+    return f.isOdd ? f + 1 : f;
   }
 
   static int? _toIndexOrNull(Object? raw) {

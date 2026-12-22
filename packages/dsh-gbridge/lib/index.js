@@ -1848,18 +1848,22 @@ export function createGbridgeCore(ctx, options = {}) {
 function scheduleUdsTeardown(socketPath, expectedGen) {
   const entry = activeUdsListeners.get(socketPath);
   if (!entry || entry.gen !== expectedGen) return;
-  const closeNow = () => {
+  if (entry.closeTimer) {
+    clearTimeout(entry.closeTimer);
     entry.closeTimer = null;
-    if (entry.readyPoller) {
-      clearInterval(entry.readyPoller);
-      entry.readyPoller = null;
-    }
-    if (entry.retryTimer) {
-      clearTimeout(entry.retryTimer);
-      entry.retryTimer = null;
-    }
+  }
+  const closeNow = () => {
     const cur = activeUdsListeners.get(socketPath);
     if (!cur || cur.gen !== expectedGen) return;
+    cur.closeTimer = null;
+    if (cur.readyPoller) {
+      clearInterval(cur.readyPoller);
+      cur.readyPoller = null;
+    }
+    if (cur.retryTimer) {
+      clearTimeout(cur.retryTimer);
+      cur.retryTimer = null;
+    }
     activeUdsListeners.delete(socketPath);
     try { cur.server?.closeAllConnections?.(); } catch (err) { ignoreCleanupError(err); }
     try {
@@ -2001,22 +2005,6 @@ function startUdsListener(core, socketPath, bearerToken, logger) {
       }
       const { pathname } = parseUrl(req, PREFIX);
       if (pathname !== '/stream') {
-        const lanCtx = entry.core.gateway?.ctx ?? {};
-        const wsInfo = resolveLocalWebServerInfo(lanCtx);
-        if (wsInfo.canProxyOnLan) {
-          const auth = admitRequest(req, {
-            mode: 'lan',
-            ctx: lanCtx,
-            bearerToken: entry.bearerToken,
-            lanPort: entry.boundPort,
-          });
-          if (!auth.ok) {
-            rejectUpgrade(socket, auth.status, auth.status === 401 ? 'Unauthorized' : 'Forbidden');
-            return;
-          }
-          void proxyUpgradeToLocalWebServer(req, socket, head, entry, lanCtx, wsInfo);
-          return;
-        }
         rejectUpgrade(socket, 404, 'Not Found');
         return;
       }

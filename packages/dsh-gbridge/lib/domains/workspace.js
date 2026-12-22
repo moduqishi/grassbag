@@ -1,11 +1,10 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { copyFile, lstat, mkdir, open, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
-import { createReadStream, existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+import { copyFile, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { constants as fsConstants, existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { createInterface } from 'node:readline';
 import { Transform } from 'node:stream';
 import { promisify } from 'node:util';
 import { DEFAULT_MAX_UPLOAD_BYTES, GbridgeError, readJsonBody, readRawBody, securityHeaders, sendBinary, sendJson } from '../http-util.js';
@@ -26,6 +25,541 @@ function loadArchiveInspector() {
 }
 
 const execFileAsync = promisify(execFile);
+
+const OPEN_NOFOLLOW_FLAG = fsConstants.O_NOFOLLOW || 0;
+const OPEN_NONBLOCK_FLAG = fsConstants.O_NONBLOCK || 0;
+const OPEN_READ_REGULAR_FLAGS = fsConstants.O_RDONLY | OPEN_NOFOLLOW_FLAG | OPEN_NONBLOCK_FLAG;
+const OPEN_WRITE_EXCLUSIVE_FLAGS = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | OPEN_NOFOLLOW_FLAG;
+
+const MAX_DIFF_PREVIEW_BYTES = 64 * 1024;
+const MAX_BINARY_READ_BYTES = 16 * 1024 * 1024;
+const MAX_SMALL_TEXT_READ_BYTES = 2 * 1024 * 1024;
+const MAX_STREAMED_TEXT_READ_BYTES = 64 * 1024 * 1024;
+const LARGE_FILE_PROBE_BYTES = 4096;
+const MAX_STREAMED_LINE_CHARS = 256 * 1024;
+const MAX_STREAMED_WINDOW_CHARS = 2 * 1024 * 1024;
+const BOUNDED_READ_CHUNK_BYTES = 64 * 1024;
+
+function isSymlinkOpenError(err) {
+  return err?.code === 'ELOOP' || err?.code === 'EMLINK' || err?.code === 'EFTYPE';
+}
+
+async function openRegularWorkspaceFile(fullPath) {
+  // On platforms without kernel O_NOFOLLOW (e.g. Windows), pre-check via lstat so symlinks are still rejected.
+  if (!OPEN_NOFOLLOW_FLAG) {
+    let lst;
+    try {
+      lst = await lstat(fullPath);
+    } catch (err) {
+      if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+        throw new GbridgeError(404, 'gbridge/file_not_found', 'requested file does not exist');
+      }
+      if (err?.code === 'EACCES' || err?.code === 'EPERM') {
+        throw new GbridgeError(403, 'gbridge/file_access_denied', 'permission denied reading file');
+      }
+      throw err;
+    }
+    if (lst.isSymbolicLink()) {
+      throw new GbridgeError(403, 'gbridge/symlink_not_allowed', 'refusing to follow symbolic link');
+    }
+  }
+  let fh;
+  try {
+    fh = await open(fullPath, OPEN_READ_REGULAR_FLAGS);
+  } catch (err) {
+    if (isSymlinkOpenError(err)) {
+      throw new GbridgeError(403, 'gbridge/symlink_not_allowed', 'refusing to follow symbolic link');
+    }
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      throw new GbridgeError(404, 'gbridge/file_not_found', 'requested file does not exist');
+    }
+    if (err?.code === 'EACCES' || err?.code === 'EPERM') {
+      throw new GbridgeError(403, 'gbridge/file_access_denied', 'permission denied reading file');
+    }
+    if (err?.code === 'EISDIR') {
+      throw new GbridgeError(400, 'gbridge/not_a_regular_file', 'requested path is not a regular file');
+    }
+    throw err;
+  }
+  try {
+    const fdStat = await fh.stat();
+    if (!fdStat.isFile()) {
+      throw new GbridgeError(400, 'gbridge/not_a_regular_file', 'requested path is not a regular file');
+    }
+    return { fh, stat: fdStat };
+  } catch (err) {
+    await fh.close().catch(ignoreCleanupError);
+    throw err;
+  }
+}
+
+export async function readRegularWorkspaceFileBounded(
+  fullPath,
+  maxBytes,
+  { rejectIfExceeds = true, withStat = false, tooLargeMessage = null } = {},
+) {
+  const limitBytes = Math.max(0, Math.floor(Number(maxBytes) || 0));
+  const { fh, stat: fdStat } = await openRegularWorkspaceFile(fullPath);
+  try {
+    if (rejectIfExceeds && fdStat.size > limitBytes) {
+      throw new GbridgeError(
+        413,
+        'gbridge/file_too_large',
+        tooLargeMessage || `file exceeds ${limitBytes} bytes read cap`,
+        { details: { size: fdStat.size, maxBytes: limitBytes } },
+      );
+    }
+    const readCap = rejectIfExceeds ? limitBytes + 1 : limitBytes;
+    if (readCap === 0) {
+      const empty = Buffer.alloc(0);
+      return withStat ? { buffer: empty, stat: fdStat } : empty;
+    }
+    const chunkSize = Math.min(BOUNDED_READ_CHUNK_BYTES, readCap);
+    const scratch = Buffer.allocUnsafe(chunkSize);
+    const chunks = [];
+    let total = 0;
+    while (total < readCap) {
+      const toRead = Math.min(scratch.length, readCap - total);
+      const { bytesRead } = await fh.read(scratch, 0, toRead, total);
+      if (bytesRead <= 0) break;
+      total += bytesRead;
+      if (rejectIfExceeds && total > limitBytes) {
+        throw new GbridgeError(
+          413,
+          'gbridge/file_too_large',
+          tooLargeMessage || `file exceeds ${limitBytes} bytes read cap`,
+          { details: { size: total, maxBytes: limitBytes } },
+        );
+      }
+      chunks.push(Buffer.from(scratch.subarray(0, bytesRead)));
+    }
+    const buffer = chunks.length === 0
+      ? Buffer.alloc(0)
+      : (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total));
+    return withStat ? { buffer, stat: fdStat } : buffer;
+  } finally {
+    await fh.close().catch(ignoreCleanupError);
+  }
+}
+
+export function createUtf16BeSwapTransform() {
+  let carry = null;
+  const swapper = new Transform({
+    transform(chunk, _enc, cb) {
+      try {
+        const raw = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        const buf = carry ? Buffer.concat([carry, raw]) : raw;
+        const evenLen = buf.length & ~1;
+        carry = evenLen < buf.length ? Buffer.from(buf.subarray(evenLen)) : null;
+        if (evenLen > 0) {
+          const body = Buffer.from(buf.subarray(0, evenLen));
+          body.swap16();
+          this.push(body);
+        }
+        cb();
+      } catch (err) {
+        cb(err);
+      }
+    },
+    flush(cb) {
+      carry = null;
+      cb();
+    },
+  });
+  swapper.setEncoding('utf16le');
+  return swapper;
+}
+
+function findNextLineBreak(str, fromIndex) {
+  const lf = str.indexOf('\n', fromIndex);
+  const cr = str.indexOf('\r', fromIndex);
+  if (lf === -1) return cr;
+  if (cr === -1) return lf;
+  return lf < cr ? lf : cr;
+}
+
+export async function readBoundedLineWindowFromStream(
+  lineStream,
+  {
+    offset = 1,
+    limit = 400,
+    maxLineChars = MAX_STREAMED_LINE_CHARS,
+    maxWindowChars = MAX_STREAMED_WINDOW_CHARS,
+  } = {},
+) {
+  const safeOffset = Math.max(1, Math.floor(Number(offset) || 1));
+  const safeLimit = Math.max(1, Math.floor(Number(limit) || 400));
+  const safeMaxLineChars = Math.max(1, Math.floor(Number(maxLineChars) || MAX_STREAMED_LINE_CHARS));
+  const safeMaxWindowChars = Math.max(1, Math.floor(Number(maxWindowChars) || MAX_STREAMED_WINDOW_CHARS));
+
+  const slice = [];
+  let lineNo = 0;
+  let curLine = '';
+  let curLineTruncated = false;
+  let hasPendingLineData = false;
+  let pendingCR = false;
+  let windowChars = 0;
+  let hasMoreAfter = false;
+  let truncated = false;
+  let stopReading = false;
+
+  const trimDanglingHighSurrogate = (s) => {
+    if (!s) return s;
+    const lastCode = s.charCodeAt(s.length - 1);
+    return (lastCode >= 0xd800 && lastCode <= 0xdbff) ? s.slice(0, -1) : s;
+  };
+
+  const finalizeCurrentLine = () => {
+    lineNo += 1;
+    const isTargetLine = lineNo >= safeOffset && slice.length < safeLimit;
+    if (isTargetLine) {
+      let text = lineNo === 1 ? curLine.replace(/^\uFEFF/, '') : curLine;
+      if (curLineTruncated) {
+        text = trimDanglingHighSurrogate(text);
+        truncated = true;
+      }
+      const sepCost = slice.length > 0 ? 1 : 0;
+      const remainingWindow = safeMaxWindowChars - windowChars - sepCost;
+      if (remainingWindow <= 0) {
+        truncated = true;
+        hasMoreAfter = true;
+        stopReading = true;
+      } else {
+        if (text.length > remainingWindow) {
+          text = trimDanglingHighSurrogate(text.slice(0, remainingWindow));
+          truncated = true;
+          hasMoreAfter = true;
+          stopReading = true;
+        }
+        slice.push(text);
+        windowChars += sepCost + text.length;
+      }
+    }
+    curLine = '';
+    curLineTruncated = false;
+    hasPendingLineData = false;
+  };
+
+  const appendSegment = (str, start, end) => {
+    if (end <= start) return;
+    const currentLineIndex = lineNo + 1;
+    if (slice.length >= safeLimit) {
+      hasMoreAfter = true;
+      stopReading = true;
+      return;
+    }
+    hasPendingLineData = true;
+    if (currentLineIndex < safeOffset) {
+      return;
+    }
+    const sepCost = slice.length > 0 ? 1 : 0;
+    const remainingWindowForLine = safeMaxWindowChars - windowChars - sepCost - curLine.length;
+    if (remainingWindowForLine <= 0) {
+      truncated = true;
+      if (curLine.length > 0) {
+        const text = trimDanglingHighSurrogate(currentLineIndex === 1 ? curLine.replace(/^\uFEFF/, '') : curLine);
+        slice.push(text);
+        windowChars += sepCost + text.length;
+        curLine = '';
+      }
+      hasPendingLineData = false;
+      hasMoreAfter = true;
+      stopReading = true;
+      return;
+    }
+    const remainingLineBudget = safeMaxLineChars - curLine.length;
+    if (remainingLineBudget <= 0) {
+      curLineTruncated = true;
+      truncated = true;
+      return;
+    }
+    const stripLeadingBom = currentLineIndex === 1 && curLine.length === 0 && str.charCodeAt(start) === 0xfeff;
+    const effStart = stripLeadingBom ? start + 1 : start;
+    const effLen = end - effStart;
+    if (effLen <= 0) return;
+    const maxAllowed = Math.min(remainingLineBudget, remainingWindowForLine);
+    if (effLen <= maxAllowed) {
+      curLine += str.slice(effStart, end);
+    } else {
+      curLine += str.slice(effStart, effStart + maxAllowed);
+      curLineTruncated = true;
+      truncated = true;
+      if (remainingWindowForLine <= remainingLineBudget) {
+        const finalText = trimDanglingHighSurrogate(curLine);
+        slice.push(finalText);
+        windowChars += sepCost + finalText.length;
+        curLine = '';
+        hasPendingLineData = false;
+        hasMoreAfter = true;
+        stopReading = true;
+      }
+    }
+  };
+
+  for await (const rawChunk of lineStream) {
+    const chunk = typeof rawChunk === 'string' ? rawChunk : rawChunk.toString('utf8');
+    if (!chunk) continue;
+    let pos = 0;
+    if (pendingCR) {
+      pendingCR = false;
+      if (chunk.charCodeAt(0) === 0x0a) {
+        pos = 1;
+      }
+    }
+    while (pos < chunk.length) {
+      if (slice.length >= safeLimit) {
+        hasMoreAfter = true;
+        stopReading = true;
+        break;
+      }
+      const nlIdx = findNextLineBreak(chunk, pos);
+      if (nlIdx === -1) {
+        appendSegment(chunk, pos, chunk.length);
+        break;
+      }
+      if (nlIdx > pos) {
+        appendSegment(chunk, pos, nlIdx);
+        if (stopReading) break;
+      }
+      finalizeCurrentLine();
+      if (stopReading) break;
+      if (chunk.charCodeAt(nlIdx) === 0x0d) {
+        if (nlIdx + 1 < chunk.length) {
+          pos = chunk.charCodeAt(nlIdx + 1) === 0x0a ? nlIdx + 2 : nlIdx + 1;
+        } else {
+          pendingCR = true;
+          pos = nlIdx + 1;
+        }
+      } else {
+        pos = nlIdx + 1;
+      }
+    }
+    if (stopReading) break;
+  }
+
+  if (!stopReading && hasPendingLineData) {
+    if (slice.length >= safeLimit) {
+      hasMoreAfter = true;
+    } else {
+      finalizeCurrentLine();
+    }
+  }
+
+  return {
+    text: slice.join('\n'),
+    lines: slice.length,
+    eof: !hasMoreAfter,
+    truncated,
+  };
+}
+
+function waitForStreamClose(stream) {
+  if (!stream || stream.closed || typeof stream.once !== 'function') {
+    return Promise.resolve();
+  }
+  return new Promise((resolveClose) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      stream.off?.('close', finish);
+      resolveClose();
+    };
+    const timer = setTimeout(finish, 250);
+    timer.unref?.();
+    stream.once('close', finish);
+  });
+}
+
+export async function readBoundedLineWindowWithEncoding(
+  rs,
+  {
+    encoding = 'utf8',
+    offset = 1,
+    limit = 400,
+    maxLineChars = MAX_STREAMED_LINE_CHARS,
+    maxWindowChars = MAX_STREAMED_WINDOW_CHARS,
+  } = {},
+) {
+  let swapper = null;
+  let onRsError = null;
+  try {
+    let lineStream = rs;
+    if (encoding === 'utf16be') {
+      swapper = createUtf16BeSwapTransform();
+      onRsError = (err) => {
+        if (swapper && !swapper.destroyed) {
+          swapper.destroy(err);
+        }
+      };
+      rs.on('error', onRsError);
+      rs.pipe(swapper);
+      lineStream = swapper;
+    }
+    return await readBoundedLineWindowFromStream(lineStream, {
+      offset,
+      limit,
+      maxLineChars,
+      maxWindowChars,
+    });
+  } finally {
+    if (swapper) {
+      if (onRsError) rs?.off?.('error', onRsError);
+      rs?.unpipe?.(swapper);
+      if (typeof swapper.listenerCount === 'function' && swapper.listenerCount('error') === 0) {
+        swapper.on('error', ignoreCleanupError);
+      }
+      if (!swapper.destroyed) swapper.destroy();
+    }
+    if (rs) {
+      const closeWait = waitForStreamClose(rs);
+      if (typeof rs.listenerCount === 'function' && rs.listenerCount('error') === 0) {
+        rs.on('error', ignoreCleanupError);
+      }
+      if (!rs.destroyed) rs.destroy();
+      await closeWait;
+    }
+  }
+}
+
+export async function readRegularWorkspaceFileWindow(
+  fullPath,
+  {
+    encoding = 'utf8',
+    offset = 1,
+    limit = 400,
+    maxFileBytes = MAX_STREAMED_TEXT_READ_BYTES,
+    maxLineChars = MAX_STREAMED_LINE_CHARS,
+    maxWindowChars = MAX_STREAMED_WINDOW_CHARS,
+  } = {},
+) {
+  let fh = null;
+  let fhOwnedByStream = false;
+  try {
+    const opened = await openRegularWorkspaceFile(fullPath);
+    fh = opened.fh;
+    const fdStat = opened.stat;
+    if (fdStat.size > maxFileBytes) {
+      throw new GbridgeError(413, 'gbridge/file_too_large', 'file exceeds 64MB streamed preview cap');
+    }
+    const streamOpts = encoding === 'utf16be'
+      ? { autoClose: true, highWaterMark: BOUNDED_READ_CHUNK_BYTES, start: 2 }
+      : encoding === 'utf16le'
+        ? { autoClose: true, highWaterMark: BOUNDED_READ_CHUNK_BYTES, start: 2, encoding: 'utf16le' }
+        : { autoClose: true, highWaterMark: BOUNDED_READ_CHUNK_BYTES, encoding: 'utf8' };
+    const rs = fh.createReadStream(streamOpts);
+    fhOwnedByStream = true;
+    const windowResult = await readBoundedLineWindowWithEncoding(rs, {
+      encoding,
+      offset,
+      limit,
+      maxLineChars,
+      maxWindowChars,
+    });
+    return { ...windowResult, stat: fdStat };
+  } finally {
+    if (fh && !fhOwnedByStream) {
+      await fh.close().catch(ignoreCleanupError);
+    }
+  }
+}
+
+export async function atomicWriteContainedFile(realBase, fullPath, dataBuffer, { createParents = true } = {}) {
+  const canonicalBase = typeof realBase === 'string' && realBase
+    ? await realpath(realBase).catch(() => '')
+    : '';
+  if (!canonicalBase) {
+    throw new GbridgeError(400, 'gbridge/validation_error', 'workspace base directory could not be resolved');
+  }
+  const parentDir = dirname(fullPath);
+  const leafName = basename(fullPath);
+  const preRealParent = resolveRealpathUncached(parentDir);
+  if (!preRealParent || !isWithinRoot(preRealParent, canonicalBase)) {
+    throw new GbridgeError(403, 'gbridge/path_outside_workspace', 'parent directory escapes workspace root');
+  }
+  if (createParents) {
+    await mkdir(parentDir, { recursive: true });
+  }
+  let verifiedParent;
+  try {
+    verifiedParent = await realpath(parentDir);
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      throw new GbridgeError(404, 'gbridge/file_not_found', 'parent directory does not exist');
+    }
+    throw err;
+  }
+  if (!isWithinRoot(verifiedParent, canonicalBase)) {
+    throw new GbridgeError(403, 'gbridge/path_outside_workspace', 'parent directory escapes workspace root');
+  }
+  const verifiedTargetPath = join(verifiedParent, leafName);
+  let existingMode = 0o666;
+  let hasExplicitMode = false;
+  try {
+    const curSt = await lstat(verifiedTargetPath);
+    if (curSt.isSymbolicLink()) {
+      throw new GbridgeError(403, 'gbridge/symlink_not_allowed', 'refusing to write through symbolic link');
+    }
+    if (curSt.isDirectory()) {
+      throw new GbridgeError(400, 'gbridge/not_a_regular_file', 'target path is a directory');
+    }
+    if (!curSt.isFile()) {
+      throw new GbridgeError(400, 'gbridge/not_a_regular_file', 'target path is not a regular file');
+    }
+    existingMode = curSt.mode & 0o777;
+    hasExplicitMode = true;
+  } catch (err) {
+    if (err instanceof GbridgeError) throw err;
+    if (err?.code !== 'ENOENT') throw err;
+  }
+  const tmpPath = join(verifiedParent, `.${leafName}.gb-write-${randomUUID().slice(0, 12)}.tmp`);
+  const payload = Buffer.isBuffer(dataBuffer) ? dataBuffer : Buffer.from(dataBuffer ?? '');
+  let fh = null;
+  let createdTmp = false;
+  try {
+    fh = await open(tmpPath, OPEN_WRITE_EXCLUSIVE_FLAGS, hasExplicitMode ? existingMode : 0o666);
+    createdTmp = true;
+    let written = 0;
+    while (written < payload.length) {
+      const { bytesWritten } = await fh.write(payload, written, payload.length - written);
+      if (bytesWritten <= 0) {
+        throw new Error('short write while writing temporary workspace file');
+      }
+      written += bytesWritten;
+    }
+    await fh.close();
+    fh = null;
+    try {
+      const preRenameSt = await lstat(verifiedTargetPath);
+      if (preRenameSt.isSymbolicLink()) {
+        throw new GbridgeError(403, 'gbridge/symlink_not_allowed', 'refusing to write through symbolic link');
+      }
+      if (preRenameSt.isDirectory()) {
+        throw new GbridgeError(400, 'gbridge/not_a_regular_file', 'target path is a directory');
+      }
+      if (!preRenameSt.isFile()) {
+        throw new GbridgeError(400, 'gbridge/not_a_regular_file', 'target path is not a regular file');
+      }
+    } catch (err) {
+      if (err instanceof GbridgeError) throw err;
+      if (err?.code !== 'ENOENT') throw err;
+    }
+    await rename(tmpPath, verifiedTargetPath);
+    createdTmp = false;
+  } catch (err) {
+    if (fh) {
+      await fh.close().catch(ignoreCleanupError);
+      fh = null;
+    }
+    if (createdTmp) {
+      await unlink(tmpPath).catch(ignoreCleanupError);
+    }
+    throw err;
+  }
+  SAFE_REALPATH_CACHE.clear();
+  return lstat(verifiedTargetPath);
+}
 
 function resolveContainedCandidate(baseDir, requestedPath, options = {}) {
   // Security boundary check: always resolve live realpaths without touching SAFE_REALPATH_CACHE
@@ -617,31 +1151,31 @@ export async function fallbackEphemeralScratchDiff(dirPath, scope = 'uncommitted
     let oversized = false;
     let additions = 0;
     try {
-      const { fullPath } = assertContainedWorkspacePath(realBase, item.path);
-      const lst = lstatSync(fullPath);
-      if (lst.isSymbolicLink()) {
+      assertContainedWorkspacePath(realBase, item.path);
+      const { fullPath } = assertContainedWorkspaceLeafPath(realBase, item.path);
+      const buf = await readRegularWorkspaceFileBounded(fullPath, MAX_DIFF_PREVIEW_BYTES);
+      if (buf.includes(0)) {
+        binary = true;
+        patch = 'Binary file added';
+      } else {
+        const textStr = buf.toString('utf8');
+        const textLines = textStr.length === 0 ? [] : textStr.split('\n');
+        additions = textLines.length;
+        const preview = textLines.slice(0, 120).map((l) => `+${l}`);
+        if (textLines.length > 120) preview.push(`... (+${textLines.length - 120} more lines)`);
+        patch = textLines.length === 0
+          ? '@@ -0,0 +0,0 @@'
+          : `@@ -0,0 +1,${textLines.length} @@\n${preview.join('\n')}`;
+      }
+    } catch (err) {
+      if (err instanceof GbridgeError && err.code === 'gbridge/symlink_not_allowed') {
         patch = 'Symlink added';
-      } else if (lst.isFile() && lst.size > 64 * 1024) {
+      } else if (err instanceof GbridgeError && err.code === 'gbridge/file_too_large') {
         oversized = true;
         patch = 'File exceeds 64 KB preview limit';
-      } else if (lst.isFile()) {
-        const buf = await readFile(fullPath);
-        if (buf.includes(0)) {
-          binary = true;
-          patch = 'Binary file added';
-        } else {
-          const textStr = buf.toString('utf8');
-          const textLines = textStr.length === 0 ? [] : textStr.split('\n');
-          additions = textLines.length;
-          const preview = textLines.slice(0, 120).map((l) => `+${l}`);
-          if (textLines.length > 120) preview.push(`... (+${textLines.length - 120} more lines)`);
-          patch = textLines.length === 0
-            ? '@@ -0,0 +0,0 @@'
-            : `@@ -0,0 +1,${textLines.length} @@\n${preview.join('\n')}`;
-        }
+      } else {
+        continue;
       }
-    } catch {
-      continue;
     }
     files.push({
       path: item.path,
@@ -731,27 +1265,25 @@ export async function fallbackGitDiff(dirPath, scope = 'uncommitted') {
     let deletions = 0;
     if (untracked) {
       try {
-        const { fullPath } = assertContainedWorkspacePath(dir, filePath);
-        const lst = lstatSync(fullPath);
-        if (lst.isSymbolicLink()) {
+        const { fullPath } = assertContainedWorkspaceLeafPath(dir, filePath);
+        const buf = await readRegularWorkspaceFileBounded(fullPath, MAX_DIFF_PREVIEW_BYTES);
+        if (buf.includes(0)) {
+          binary = true;
+          patch = 'Binary file added';
+        } else {
+          const textLines = buf.toString('utf8').split('\n');
+          additions = textLines.length;
+          const preview = textLines.slice(0, 120).map((l) => `+${l}`);
+          if (textLines.length > 120) preview.push(`... (+${textLines.length - 120} more lines)`);
+          patch = `@@ -0,0 +1,${textLines.length} @@\n${preview.join('\n')}`;
+        }
+      } catch (err) {
+        if (err instanceof GbridgeError && err.code === 'gbridge/symlink_not_allowed') {
           patch = 'Symlink added';
-        } else if (lst.isFile() && lst.size > 64 * 1024) {
+        } else if (err instanceof GbridgeError && err.code === 'gbridge/file_too_large') {
           oversized = true;
           patch = 'File exceeds 64 KB preview limit';
-        } else if (lst.isFile()) {
-          const buf = await readFile(fullPath);
-          if (buf.includes(0)) {
-            binary = true;
-            patch = 'Binary file added';
-          } else {
-            const textLines = buf.toString('utf8').split('\n');
-            additions = textLines.length;
-            const preview = textLines.slice(0, 120).map((l) => `+${l}`);
-            if (textLines.length > 120) preview.push(`... (+${textLines.length - 120} more lines)`);
-            patch = `@@ -0,0 +1,${textLines.length} @@\n${preview.join('\n')}`;
-          }
         }
-      } catch (_untrackedReadErr) {
         // Untracked file removed or unreadable mid-diff; emit status metadata without inline patch.
       }
     } else {
@@ -1469,43 +2001,41 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     if (!dirPath) {
       throw new GbridgeError(403, 'gbridge/workspace_not_allowed', 'requested workspace path is outside allowed roots');
     }
-    const { realBase, fullPath } = assertContainedWorkspacePath(dirPath, rpcPath);
-    let st;
-    try {
-      st = await stat(fullPath);
-    } catch (err) {
-      if (err?.code === 'ENOENT') {
-        throw new GbridgeError(404, 'gbridge/file_not_found', 'requested file does not exist');
-      }
-      if (err?.code === 'EACCES' || err?.code === 'EPERM') {
-        throw new GbridgeError(403, 'gbridge/file_access_denied', 'permission denied reading file');
-      }
-      throw err;
-    }
-    if (!st.isFile()) {
-      throw new GbridgeError(400, 'gbridge/not_a_regular_file', 'requested path is not a regular file');
-    }
+    const trimmedPath = typeof path === 'string' ? path.trim() : '';
+    const localPathInput = process.platform === 'win32' ? trimmedPath : trimmedPath.replace(/\\/g, '/');
+    const { realBase, fullPath } = assertContainedWorkspaceLeafPath(dirPath, localPathInput);
     if (binary) {
-      if (st.size > 16 * 1024 * 1024) {
-        throw new GbridgeError(413, 'gbridge/file_too_large', 'binary file exceeds 16MB preview cap');
-      }
-      sendBinary(res, 200, await readFile(fullPath));
+      const rawBytes = await readRegularWorkspaceFileBounded(fullPath, MAX_BINARY_READ_BYTES, {
+        tooLargeMessage: 'binary file exceeds 16MB preview cap',
+      });
+      sendBinary(res, 200, rawBytes);
       return;
     }
     const relPathClean = relative(realBase, fullPath).replace(/\\/g, '/');
-    if (st.size > 2 * 1024 * 1024) {
-      if (st.size > 64 * 1024 * 1024) {
+    let smallRead = null;
+    try {
+      smallRead = await readRegularWorkspaceFileBounded(fullPath, MAX_SMALL_TEXT_READ_BYTES, {
+        withStat: true,
+        tooLargeMessage: 'text file exceeds 2MB inline read cap',
+      });
+    } catch (err) {
+      if (!(err instanceof GbridgeError && err.code === 'gbridge/file_too_large')) {
+        throw err;
+      }
+      if (Number(err?.details?.size) > MAX_STREAMED_TEXT_READ_BYTES) {
         throw new GbridgeError(413, 'gbridge/file_too_large', 'file exceeds 64MB streamed preview cap');
       }
-      // Probe first 4KB for binary / UTF-16 BOM before streaming line window!
-      const probeBuf = await new Promise((resolveProbe, rejectProbe) => {
-        const chunks = [];
-        let got = 0;
-        const rs = createReadStream(fullPath, { start: 0, end: Math.min(4095, st.size - 1) });
-        rs.on('data', (c) => { chunks.push(c); got += c.length; });
-        rs.on('error', rejectProbe);
-        rs.on('end', () => resolveProbe(Buffer.concat(chunks, got)));
-      });
+    }
+    if (!smallRead) {
+      // Probe first 4KB via fd-level O_NOFOLLOW bounded read before streaming line window!
+      const { buffer: probeBuf, stat: probeStat } = await readRegularWorkspaceFileBounded(
+        fullPath,
+        LARGE_FILE_PROBE_BYTES,
+        { rejectIfExceeds: false, withStat: true },
+      );
+      if (probeStat.size > MAX_STREAMED_TEXT_READ_BYTES) {
+        throw new GbridgeError(413, 'gbridge/file_too_large', 'file exceeds 64MB streamed preview cap');
+      }
       const isUtf16Le = probeBuf.length >= 2 && probeBuf[0] === 0xff && probeBuf[1] === 0xfe;
       const isUtf16Be = probeBuf.length >= 2 && probeBuf[0] === 0xfe && probeBuf[1] === 0xff;
       if (!isUtf16Le && !isUtf16Be && probeBuf.includes(0)) {
@@ -1514,7 +2044,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
           file: {
             path: relPathClean,
             binary: true,
-            bytes: st.size,
+            bytes: probeStat.size,
             text: '',
             lines: 0,
             totalLines: 0,
@@ -1525,64 +2055,32 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
         });
         return;
       }
-      // Stream ONLY the requested `[offset, offset + limit)` line window for large UTF-8 logs/text!
-      const slice = [];
-      let lineNo = 0;
-      let hasMoreAfter = false;
-      const rs = isUtf16Be
-        ? createReadStream(fullPath, { start: 2 })
-        : createReadStream(fullPath, { encoding: isUtf16Le ? 'utf16le' : 'utf8' });
-      let lineStream = rs;
-      if (isUtf16Be) {
-        let carry = null;
-        const swapper = new Transform({
-          transform(chunk, _enc, cb) {
-            const buf = carry ? Buffer.concat([carry, chunk]) : Buffer.from(chunk);
-            const evenLen = buf.length & ~1;
-            carry = evenLen < buf.length ? Buffer.from(buf.subarray(evenLen)) : null;
-            if (evenLen > 0) {
-              const body = buf.subarray(0, evenLen);
-              body.swap16();
-              this.push(body.toString('utf16le'));
-            }
-            cb();
-          },
-        });
-        rs.pipe(swapper);
-        lineStream = swapper;
-      }
-      const rl = createInterface({ input: lineStream, crlfDelay: Infinity });
-      try {
-        for await (const line of rl) {
-          lineNo += 1;
-          if (lineNo < offset) continue;
-          if (slice.length < limit) {
-            slice.push(lineNo === 1 ? line.replace(/^\uFEFF/, '') : line);
-          } else {
-            hasMoreAfter = true;
-            break;
-          }
-        }
-      } finally {
-        rl.close();
-        rs.destroy();
-      }
+      const encoding = isUtf16Be ? 'utf16be' : (isUtf16Le ? 'utf16le' : 'utf8');
+      const streamed = await readRegularWorkspaceFileWindow(fullPath, {
+        encoding,
+        offset,
+        limit,
+        maxFileBytes: MAX_STREAMED_TEXT_READ_BYTES,
+        maxLineChars: MAX_STREAMED_LINE_CHARS,
+        maxWindowChars: MAX_STREAMED_WINDOW_CHARS,
+      });
       sendJson(res, 200, {
         v: 1,
         file: {
           path: relPathClean,
-          bytes: st.size,
-          mtimeMs: st.mtimeMs,
-          text: slice.join('\n'),
-          lines: slice.length,
+          bytes: streamed.stat.size,
+          mtimeMs: streamed.stat.mtimeMs,
+          text: streamed.text,
+          lines: streamed.lines,
           offset,
           limit,
-          eof: !hasMoreAfter,
+          eof: streamed.eof,
+          truncated: streamed.truncated,
         },
       });
       return;
     }
-    const rawBuf = await readFile(fullPath);
+    const { buffer: rawBuf, stat: st } = smallRead;
     const isUtf16Le = rawBuf.length >= 2 && rawBuf[0] === 0xff && rawBuf[1] === 0xfe;
     const isUtf16Be = rawBuf.length >= 2 && rawBuf[0] === 0xfe && rawBuf[1] === 0xff;
     const sample = rawBuf.subarray(0, Math.min(rawBuf.length, 8192));
@@ -1646,33 +2144,6 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     return rel;
   }
 
-  async function atomicWriteContainedFile(fullPath, dataBuffer, { createParents = true } = {}) {
-    const parentDir = dirname(fullPath);
-    if (createParents) {
-      await mkdir(parentDir, { recursive: true });
-    }
-    const tmpPath = join(parentDir, `.${basename(fullPath)}.gb-write-${randomUUID().slice(0, 8)}.tmp`);
-    let existingMode = undefined;
-    try {
-      const curSt = await stat(fullPath);
-      if (curSt.isDirectory()) {
-        throw new GbridgeError(400, 'gbridge/not_a_regular_file', 'target path is a directory');
-      }
-      existingMode = curSt.mode & 0o777;
-    } catch (err) {
-      if (err instanceof GbridgeError) throw err;
-    }
-    try {
-      await writeFile(tmpPath, dataBuffer, existingMode ? { mode: existingMode } : undefined);
-      await rename(tmpPath, fullPath);
-    } catch (err) {
-      await unlink(tmpPath).catch(() => {});
-      throw err;
-    }
-    SAFE_REALPATH_CACHE.clear();
-    return stat(fullPath);
-  }
-
   router.put('/workspaces/:id/files/content', async (req, res, { params, searchParams, peer }) => {
     const body = await readJsonBody(req, 16 * 1024 * 1024);
     const reqPath = String(body.path ?? searchParams.get('path') ?? '').trim();
@@ -1686,11 +2157,16 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     if (!dirPath) {
       throw new GbridgeError(403, 'gbridge/workspace_not_allowed', 'requested workspace path is outside allowed roots');
     }
-    const { realBase, fullPath } = assertContainedWorkspacePath(dirPath, reqPath);
+    const { realBase, fullPath: resolvedFullPath } = assertContainedWorkspacePath(dirPath, reqPath);
+    assertNotProtectedGitInternal(realBase, resolvedFullPath);
+    const { fullPath } = assertContainedWorkspaceLeafPath(dirPath, reqPath);
     const relPathClean = assertNotProtectedGitInternal(realBase, fullPath);
     if (body.expectedMtimeMs != null && Number.isFinite(Number(body.expectedMtimeMs))) {
       try {
-        const curSt = await stat(fullPath);
+        const curSt = await lstat(fullPath);
+        if (curSt.isSymbolicLink()) {
+          throw new GbridgeError(403, 'gbridge/symlink_not_allowed', 'refusing to write through symbolic link');
+        }
         if (Math.abs(curSt.mtimeMs - Number(body.expectedMtimeMs)) > 50) {
           throw new GbridgeError(409, 'gbridge/file_conflict', 'file was modified on disk since it was opened', {
             details: { currentMtimeMs: curSt.mtimeMs },
@@ -1703,7 +2179,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     const buf = body.encoding === 'base64'
       ? Buffer.from(body.content, 'base64')
       : Buffer.from(body.content, 'utf8');
-    const nextSt = await atomicWriteContainedFile(fullPath, buf, {
+    const nextSt = await atomicWriteContainedFile(realBase, fullPath, buf, {
       createParents: body.createParents !== false,
     });
     sendJson(res, 200, {
@@ -1726,23 +2202,50 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     if (!dirPath) {
       throw new GbridgeError(403, 'gbridge/workspace_not_allowed', 'requested workspace path is outside allowed roots');
     }
-    const useLeafPath = action === 'delete' || action === 'rename';
-    const { realBase, fullPath } = useLeafPath
-      ? assertContainedWorkspaceLeafPath(dirPath, reqPath)
-      : assertContainedWorkspacePath(dirPath, reqPath);
+    const useLeafOnly = action === 'delete' || action === 'rename';
+    if (!useLeafOnly) {
+      const { realBase: resolvedBase, fullPath: resolvedFullPath } = assertContainedWorkspacePath(dirPath, reqPath);
+      assertNotProtectedGitInternal(resolvedBase, resolvedFullPath);
+    }
+    const { realBase, fullPath } = assertContainedWorkspaceLeafPath(dirPath, reqPath);
     const relPathClean = assertNotProtectedGitInternal(realBase, fullPath);
 
     if (action === 'create') {
-      if (!body.overwrite && existsSync(fullPath)) {
-        throw new GbridgeError(409, 'gbridge/file_exists', `path already exists: ${relPathClean}`);
+      let existingStat = null;
+      try {
+        existingStat = await lstat(fullPath);
+      } catch (err) {
+        if (err?.code !== 'ENOENT') throw err;
+      }
+      if (existingStat) {
+        if (!body.overwrite) {
+          throw new GbridgeError(409, 'gbridge/file_exists', `path already exists: ${relPathClean}`);
+        }
+        if (existingStat.isSymbolicLink()) {
+          throw new GbridgeError(403, 'gbridge/symlink_not_allowed', 'refusing to overwrite symbolic link');
+        }
       }
       const initial = typeof body.content === 'string' ? Buffer.from(body.content, 'utf8') : Buffer.alloc(0);
-      const st = await atomicWriteContainedFile(fullPath, initial, { createParents: true });
+      const st = await atomicWriteContainedFile(realBase, fullPath, initial, { createParents: true });
       sendJson(res, 201, { v: 1, action, path: relPathClean, bytes: st.size, mtimeMs: st.mtimeMs });
       return;
     }
     if (action === 'mkdir') {
+      try {
+        const existingStat = await lstat(fullPath);
+        if (existingStat.isSymbolicLink()) {
+          throw new GbridgeError(403, 'gbridge/symlink_not_allowed', 'refusing to mkdir on symbolic link');
+        }
+      } catch (err) {
+        if (err instanceof GbridgeError) throw err;
+        if (err?.code !== 'ENOENT') throw err;
+      }
       await mkdir(fullPath, { recursive: true });
+      const realCreated = await realpath(fullPath);
+      const realParentDir = await realpath(dirname(fullPath));
+      if (!isWithinRoot(realCreated, realBase) || !isWithinRoot(realParentDir, realBase)) {
+        throw new GbridgeError(403, 'gbridge/path_outside_workspace', 'created directory escapes workspace root');
+      }
       SAFE_REALPATH_CACHE.clear();
       sendJson(res, 201, { v: 1, action, path: relPathClean, created: true });
       return;
@@ -1780,8 +2283,15 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
           throw new GbridgeError(409, 'gbridge/file_exists', `destination already exists: ${destRelClean}`);
         }
       }
-      await mkdir(dirname(destFull), { recursive: true });
-      await rename(fullPath, destFull);
+      const destParent = dirname(destFull);
+      await mkdir(destParent, { recursive: true });
+      const realDestParent = await realpath(destParent);
+      if (!isWithinRoot(realDestParent, realBase)) {
+        throw new GbridgeError(403, 'gbridge/path_outside_workspace', 'destination parent directory escapes workspace root');
+      }
+      const verifiedDestFull = join(realDestParent, basename(destFull));
+      assertNotProtectedGitInternal(realBase, verifiedDestFull);
+      await rename(fullPath, verifiedDestFull);
       SAFE_REALPATH_CACHE.clear();
       sendJson(res, 200, { v: 1, action, path: relPathClean, newPath: destRelClean, renamed: true });
       return;
@@ -2434,19 +2944,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
   }
 
   async function readBoundedFileHead(fullPath, maxReadBytes) {
-    const fh = await open(fullPath, 'r');
-    try {
-      const buf = Buffer.allocUnsafe(maxReadBytes);
-      let total = 0;
-      while (total < maxReadBytes) {
-        const { bytesRead } = await fh.read(buf, total, maxReadBytes - total, total);
-        if (bytesRead <= 0) break;
-        total += bytesRead;
-      }
-      return buf.subarray(0, total);
-    } finally {
-      await fh.close().catch(() => {});
-    }
+    return readRegularWorkspaceFileBounded(fullPath, maxReadBytes, { rejectIfExceeds: false });
   }
 
   router.get('/workspaces/:id/checkpoints', async (_req, res, { params, searchParams, peer }) => {

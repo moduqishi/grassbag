@@ -404,52 +404,52 @@ abstract final class GrassBagGlassConfig {
 
     if (t.isDark) {
       return LiquidGlassSettings(
-        glassColor: const Color(0xFFFFFFFF).withValues(alpha: elevated ? 0.11 : 0.065),
-        blur: elevated ? 1.30 : 1.05,
+        glassColor: const Color(0xFFFFFFFF).withValues(alpha: elevated ? 0.18 : 0.065),
+        blur: elevated ? 1.85 : 1.05,
         blurWeight: 2.5,
-        frost: elevated ? 10.5 : 6.5,
-        frostOpacity: elevated ? 0.42 : 0.18,
-        frostClamp: -0.42,
+        frost: elevated ? 12.5 : 6.5,
+        frostOpacity: elevated ? 0.72 : 0.18,
+        frostClamp: -0.45,
         frostWeight: 0.5,
         thickness: thickness,
         refractiveIndex: ior,
         lensModel: GlassLensModel.paraxial,
         chromaticAberration: ca,
-        saturation: elevated ? 1.34 : 1.42,
+        saturation: elevated ? 1.36 : 1.42,
         lightAngle: 0.75 * math.pi,
         lightIntensity: 0.18,
         ambientStrength: 0.035,
         ambientRim: 0.0,
         fresnelStrength: 0.30,
         edgeAbsorption: 0.032,
-        rimShade: elevated ? 0.60 : 0.48,
+        rimShade: elevated ? 0.62 : 0.48,
         rimShadeEnds: 0.0,
         rimLight: 1.00,
-        bodyShade: elevated ? 0.20 : 0.12,
+        bodyShade: elevated ? 0.32 : 0.12,
         specularSharpness: GlassSpecularSharpness.medium,
         shadow: const [],
       );
     }
 
     return LiquidGlassSettings(
-      glassColor: const Color(0xFFFBFBFF).withValues(alpha: elevated ? 0.26 : 0.16),
-      blur: elevated ? 1.35 : 1.15,
+      glassColor: const Color(0xFFFBFBFF).withValues(alpha: elevated ? 0.38 : 0.16),
+      blur: elevated ? 1.85 : 1.15,
       blurWeight: 0.8,
-      frost: elevated ? 10.5 : 6.5,
-      frostOpacity: elevated ? 0.38 : 0.16,
+      frost: elevated ? 12.5 : 6.5,
+      frostOpacity: elevated ? 0.68 : 0.16,
       frostClamp: 0.40,
       frostWeight: 2.0,
       thickness: thickness,
       refractiveIndex: ior,
       lensModel: GlassLensModel.paraxial,
       chromaticAberration: ca,
-      saturation: elevated ? 1.38 : 1.46,
+      saturation: elevated ? 1.42 : 1.46,
       lightAngle: 0.75 * math.pi,
       lightIntensity: 0.16,
       ambientStrength: 0.025,
       ambientRim: 0.0,
       fresnelStrength: 0.30,
-      whitenStrength: elevated ? 0.04 : 0.045,
+      whitenStrength: elevated ? 0.09 : 0.045,
       whitenGated: true,
       edgeAbsorption: 0.028,
       rimShade: elevated ? 0.56 : 0.48,
@@ -617,13 +617,16 @@ abstract final class GrassBagGlassConfig {
     final ca = scaleChromatic(s, 0.028, 0.085);
 
     if (t.isDark) {
+      // Apple HIG Regular Liquid Glass for text-overlapping floating navigation bars:
+      // velvety frost + dark luminance compression (`bodyShade: 0.30`, `frostClamp: -0.45`)
+      // dissolves scrolled glyphs behind the title pill while keeping curved edge refraction crisp.
       return LiquidGlassSettings(
-        glassColor: const Color(0xFFFFFFFF).withValues(alpha: 0.085),
-        blur: 1.15,
+        glassColor: const Color(0xFFFFFFFF).withValues(alpha: 0.15),
+        blur: 1.85,
         blurWeight: 2.5,
-        frost: 9.0,
-        frostOpacity: 0.34,
-        frostClamp: -0.42,
+        frost: 12.0,
+        frostOpacity: 0.66,
+        frostClamp: -0.45,
         frostWeight: 0.5,
         thickness: thickness,
         refractiveIndex: ior,
@@ -639,18 +642,18 @@ abstract final class GrassBagGlassConfig {
         rimShade: 0.64,
         rimShadeEnds: 0.0,
         rimLight: 1.00,
-        bodyShade: 0.18,
+        bodyShade: 0.30,
         specularSharpness: GlassSpecularSharpness.medium,
         shadow: const [],
       );
     }
 
     return LiquidGlassSettings(
-      glassColor: const Color(0xFFFBFBFF).withValues(alpha: 0.20),
-      blur: 1.25,
+      glassColor: const Color(0xFFFBFBFF).withValues(alpha: 0.34),
+      blur: 1.85,
       blurWeight: 0.8,
-      frost: 9.0,
-      frostOpacity: 0.30,
+      frost: 12.0,
+      frostOpacity: 0.62,
       frostClamp: 0.40,
       frostWeight: 2.0,
       thickness: thickness,
@@ -663,7 +666,7 @@ abstract final class GrassBagGlassConfig {
       ambientStrength: 0.025,
       ambientRim: 0.0,
       fresnelStrength: 0.30,
-      whitenStrength: 0.045,
+      whitenStrength: 0.085,
       whitenGated: true,
       edgeAbsorption: 0.028,
       rimShade: 0.56,
@@ -778,7 +781,7 @@ abstract final class GrassBagGlassConfig {
           : const Color(0xFFFBFBFF).withValues(alpha: isDialog ? 0.62 : 0.50),
       blur: isDialog ? 1.5 : 1.15,
       blurWeight: t.isDark ? 2.5 : 0.8,
-      frost: isDialog ? 14.5 : 12.5,
+      frost: isDialog ? 15.5 : 14.0,
       frostOpacity: isDialog ? 1.0 : (t.isDark ? 0.94 : 0.92),
       frostClamp: t.isDark ? -0.45 : 0.40,
       frostWeight: t.isDark ? 0.5 : 2.0,
@@ -2539,7 +2542,12 @@ class GrassBagGlass extends StatelessWidget {
       if (androidForegroundLegibility &&
           (kyantStyle.regularSamples > 0 || (useSheetSettings && !isDialog))) {
         kyantStyle = kyantStyle.copyWith(
-          surfaceColor: kyantStyle.surfaceColor.withValues(alpha: 0.80),
+          blurRadius: kyantStyle.regularSamples > 0
+              ? math.max(kyantStyle.blurRadius, 5.2)
+              : kyantStyle.blurRadius,
+          surfaceColor: kyantStyle.surfaceColor.withValues(
+            alpha: t.isDark ? 0.86 : 0.84,
+          ),
         );
       }
       if (height != null && height! <= 52.0 && kyantStyle.refractionHeight > height! * 0.42) {
@@ -3040,6 +3048,7 @@ class GrassBagGlassCircleButton extends StatelessWidget {
         tint: tintColor,
         regular: !clearGlass,
         clear: clearGlass,
+        textBackdropBlur: !clearGlass,
         opticalStrength: opticalStrength,
         reduceDispersion: GrassBagGlassConfig.shouldReduceKyantDispersion,
       );
@@ -3389,6 +3398,7 @@ class GrassBagGlassPillButton extends StatelessWidget {
         elevated: prominent,
         regular: !clearGlass,
         clear: clearGlass,
+        textBackdropBlur: !clearGlass,
         opticalStrength: opticalStrength,
         reduceDispersion: GrassBagGlassConfig.shouldReduceKyantDispersion,
       );
@@ -8005,42 +8015,44 @@ class GrassBagScrollEdgeMist extends StatelessWidget {
     final hasStatusBar = topPad > 4.0;
     final baseTop = hasStatusBar ? topPad : 0.0;
     final extra = extraHeight.clamp(0.0, 240.0);
-    // Apple HIG `.scrollEdgeEffectStyle(.soft / .hard)` edge legibility curtain:
-    // At rest (`p == 0`), paints only a whisper-light veil so the canvas breathes;
-    // as content scrolls under the floating chrome (`p -> 1`), smoothly thickens across the
-    // chrome band + soft feather tail so scrolled text never clashes with floating pills.
-    final capH = baseTop + (isSolid ? 76.0 : 82.0) + extra * 0.85;
+    // Apple HIG `.scrollEdgeEffectStyle(.soft / .hard)` + UiUi `ScrollEdgeEffectView`:
+    // At rest (`p == 0`, including Home Layout E empty gallery), stays whisper-clear so the
+    // canvas breathes untouched; as content scrolls underneath (`p -> 1`), smoothly extends
+    // `effectOverhang = 40pt` below the floating bar to feather sharp scrolled text away before
+    // it reaches the Regular Liquid Glass title pill — zero hard seam, zero muddy bar!
+    final capH = baseTop + (isSolid ? 76.0 : 94.0) + extra * 0.85;
     final sStatus = ((baseTop + 4.0) / capH).clamp(0.14, 0.44);
-    final sMidBar = ((baseTop + 36.0 + extra * (hard ? 0.48 : 0.35)) / capH)
+    final sMidBar = ((baseTop + 42.0 + extra * (hard ? 0.48 : 0.35)) / capH)
         .clamp(sStatus + 0.14, 0.72);
-    final sBelowBar = ((baseTop + 58.0 + extra * (hard ? 0.76 : 0.65)) / capH)
+    final sBelowBar = ((baseTop + 68.0 + extra * (hard ? 0.76 : 0.65)) / capH)
         .clamp(sMidBar + 0.10, 0.90);
     final isLiquid = effectiveTier == GrassBagGlassTier.liquid;
     final restAlphas = isSolid
         ? const [0.68, 0.42, 0.14, 0.0, 0.0]
         : isLiquid
             ? (t.isDark
-                ? const [0.16, 0.06, 0.01, 0.0, 0.0]
-                : const [0.14, 0.05, 0.01, 0.0, 0.0])
+                ? const [0.10, 0.03, 0.0, 0.0, 0.0]
+                : const [0.08, 0.02, 0.0, 0.0, 0.0])
             : (t.isDark
                 ? const [0.36, 0.18, 0.05, 0.0, 0.0]
                 : const [0.30, 0.14, 0.04, 0.0, 0.0]);
     final scrolledAlphas = protectStatusBar && isLiquid && hasStatusBar
-        ? const [0.96, 0.91, 0.37, 0.035, 0.0]
+        ? const [0.96, 0.90, 0.46, 0.14, 0.0]
         : isSolid
         ? (t.isDark
             ? const [0.96, 0.88, 0.62, 0.22, 0.0]
             : const [0.97, 0.90, 0.64, 0.24, 0.0])
         : isLiquid
-            // Keep scrolled chat bubbles & code vivid directly beneath the floating Liquid Glass
-            // pills so SDF bevel refraction and chromatic dispersion shine instead of hitting flat bgTop!
+            // Apple UIScrollEdgeEffect.Style.soft / .hard feathering behind Regular Liquid Glass:
+            // softens scrolling prose cleanly behind the floating bar while preserving ambient
+            // color warmth for bevel refraction!
             ? (hard
                 ? (t.isDark
-                    ? const [0.46, 0.26, 0.10, 0.02, 0.0]
-                    : const [0.44, 0.24, 0.09, 0.02, 0.0])
+                    ? const [0.50, 0.42, 0.30, 0.10, 0.0]
+                    : const [0.48, 0.40, 0.28, 0.09, 0.0])
                 : (t.isDark
-                    ? const [0.34, 0.15, 0.04, 0.0, 0.0]
-                    : const [0.32, 0.14, 0.04, 0.0, 0.0]))
+                    ? const [0.48, 0.38, 0.24, 0.07, 0.0]
+                    : const [0.46, 0.36, 0.22, 0.06, 0.0]))
             : hard
                 ? (t.isDark
                     ? const [0.95, 0.86, 0.56, 0.20, 0.0]

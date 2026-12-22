@@ -464,5 +464,97 @@ void main() {
       expect(glass.visibility, closeTo(0.5, 1e-6));
       expect(ink.opacity, closeTo(0.5, 1e-6));
     });
+
+    testWidgets(
+      'Apple HIG Regular vs Clear calibration: top nav bar & composer blur scrolled text while lifted lenses stay crystal clear',
+      (tester) async {
+        GrassBagGlassConfig.kyantLiquidEngineOverrideForTesting = true;
+        GrassBagGlassConfig.webOpticalEngineOverrideForTesting = false;
+
+        for (final brightness in Brightness.values) {
+          final tokens = GrassBagTokens.resolve(GrassBagAccent.teal, brightness);
+          final navBar = GrassBagGlassConfig.navBarSettings(tokens, GrassBagGlassTier.liquid);
+          expect(navBar.frost, greaterThanOrEqualTo(12.0));
+          expect(navBar.frostOpacity, greaterThanOrEqualTo(0.60));
+          expect(navBar.blur, lessThanOrEqualTo(2.0));
+
+          final regChrome = KyantLiquidGlassStyle.chrome(
+            tokens,
+            GrassBagGlassTier.liquid,
+            textBackdropBlur: true,
+          );
+          expect(regChrome.regularSamples, 16);
+          expect(regChrome.blurRadius, greaterThanOrEqualTo(5.0));
+          expect(regChrome.surfaceColor.a, greaterThanOrEqualTo(0.84));
+
+          final mediaClear = KyantLiquidGlassStyle.chrome(
+            tokens,
+            GrassBagGlassTier.liquid,
+            clear: true,
+          );
+          expect(mediaClear.regularSamples, 0);
+          expect(mediaClear.blurRadius, 0.0);
+
+          final lens = KyantLiquidGlassStyle.liftedLens(tokens, pressProgress: 1.0);
+          expect(lens.regularSamples, 0);
+          expect(lens.blurRadius, 0.0);
+        }
+
+        await tester.pumpWidget(
+          _wrapHost(
+            Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                GrassBagGlassPillButton(
+                  tier: GrassBagGlassTier.liquid,
+                  onTap: () {},
+                  child: const Text('MacBook Pro · 标题栏'),
+                ),
+                GrassBagGlassCircleButton(
+                  icon: Icons.add,
+                  tier: GrassBagGlassTier.liquid,
+                  onTap: () {},
+                ),
+                GrassBagGlassPillButton(
+                  tier: GrassBagGlassTier.liquid,
+                  clearGlass: true,
+                  onTap: () {},
+                  child: const Text('媒体全屏'),
+                ),
+              ],
+            ),
+          ),
+        );
+        await tester.pump();
+
+        final navPill = tester.widget<KyantLiquidGlass>(
+          find.ancestor(
+            of: find.text('MacBook Pro · 标题栏'),
+            matching: find.byType(KyantLiquidGlass),
+          ),
+        );
+        expect(navPill.style.regularSamples, 16);
+        expect(navPill.style.blurRadius, greaterThanOrEqualTo(5.0));
+        expect(navPill.style.surfaceColor.a, greaterThanOrEqualTo(0.84));
+
+        final navOrb = tester.widget<KyantLiquidGlass>(
+          find.ancestor(
+            of: find.byIcon(Icons.add),
+            matching: find.byType(KyantLiquidGlass),
+          ),
+        );
+        expect(navOrb.style.regularSamples, 16);
+        expect(navOrb.style.blurRadius, greaterThanOrEqualTo(5.0));
+
+        final clearPill = tester.widget<KyantLiquidGlass>(
+          find.ancestor(
+            of: find.text('媒体全屏'),
+            matching: find.byType(KyantLiquidGlass),
+          ),
+        );
+        expect(clearPill.style.regularSamples, 0);
+        expect(clearPill.style.blurRadius, 0.0);
+      },
+    );
   });
 }

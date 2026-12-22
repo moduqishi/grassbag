@@ -239,6 +239,7 @@ class KyantLiquidGlassStyle {
     bool insideGlass = false,
     bool regular = false,
     bool clear = false,
+    bool textBackdropBlur = false,
     double opticalStrength = 0.50,
     bool reduceDispersion = false,
   }) {
@@ -250,6 +251,7 @@ class KyantLiquidGlassStyle {
         t,
         tier,
         elevated: elevated,
+        textBackdropBlur: textBackdropBlur,
         opticalStrength: s,
         reduceDispersion: reduceDispersion,
       );
@@ -358,11 +360,19 @@ class KyantLiquidGlassStyle {
 
   /// Untinted persistent controls use Regular. Media, tinted surfaces and
   /// transient lenses keep their clear optics. Both paths use one backdrop.
+  ///
+  /// When [textBackdropBlur] is `true` (floating navigation title bars, top chrome orbs,
+  /// and floating text composer bars where scrolling text passes directly underneath),
+  /// enables Apple HIG Regular + UiUi `GlassMaterialProvider.cpp` `resolveRegular`
+  /// `blurRadius = 5.2pt` Gaussian bokeh + adaptive luminance backing (`alpha 0.84/0.85`)
+  /// so underlying sharp glyphs dissolve smoothly while preserving curved bevel refraction
+  /// and crisp Key+Fill specular catchlights.
   static KyantLiquidGlassStyle chrome(
     GrassBagTokens t,
     GrassBagGlassTier tier, {
     bool elevated = false,
     bool clear = false,
+    bool textBackdropBlur = false,
     Color? tintColor,
     double opticalStrength = 0.50,
     bool reduceDispersion = false,
@@ -377,7 +387,7 @@ class KyantLiquidGlassStyle {
       return KyantLiquidGlassStyle(
         regularSamples: reduceDispersion ? 8 : 16,
         diffusion: 0.5,
-        blurRadius: elevated ? 2.4 : 1.5, // Non-Impeller fallback only.
+        blurRadius: textBackdropBlur ? 5.2 : (elevated ? 2.4 : 1.5),
         refractionHeight: (elevated ? 7.28 : 6.24) + 4.16 * s,
         refractionAmount: (elevated ? 12.96 : 10.80) + 9.72 * s,
         depthEffect: false,
@@ -385,9 +395,13 @@ class KyantLiquidGlassStyle {
         contrast: 1.0,
         // UiUi GlassMaterialProvider faceSaturation (dark=1.3, light=1.2) keeps colors vibrant.
         saturation: t.isDark ? 1.30 : 1.20,
-        surfaceColor: t.isDark
-            ? const Color(0xFF343E52).withValues(alpha: 0.76)
-            : const Color(0xFFF8F9FC).withValues(alpha: 0.76),
+        surfaceColor: textBackdropBlur
+            ? (t.isDark
+                ? const Color(0xFF283244).withValues(alpha: 0.85)
+                : const Color(0xFFFAFBFD).withValues(alpha: 0.84))
+            : (t.isDark
+                ? const Color(0xFF343E52).withValues(alpha: 0.76)
+                : const Color(0xFFF8F9FC).withValues(alpha: 0.76)),
         highlightAlpha: t.isDark ? 0.142 : 0.148,
         highlightFalloff: 1.08,
         highlightWidth: 0.98,

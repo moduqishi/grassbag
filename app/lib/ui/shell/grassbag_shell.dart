@@ -2884,12 +2884,13 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       opticalStrength: resolveAmbientGlassOpticalStrength(context),
     );
     return base.copyWith(
-      bodyMode: GlassBodyMode.clear,
       glassColor: t.isDark
           ? Color.lerp(t.cardSolid, const Color(0xFF101929), 0.25)!
-              .withValues(alpha: 0.36)
-          : Colors.white.withValues(alpha: 0.50),
-      blur: 0.0,
+              .withValues(alpha: 0.44)
+          : Colors.white.withValues(alpha: 0.62),
+      blur: 1.85,
+      frost: 12.0,
+      frostOpacity: t.isDark ? 0.66 : 0.62,
       shadow: const [],
     );
   }
@@ -4096,58 +4097,38 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                     top: 0,
                     left: 0,
                     right: 0,
-                    // Android phone: fade chat into its original canvas under
-                    // transparent OS glyphs. The tablet split stage is not at
-                    // the canvas origin; keep its existing edge treatment.
-                    child: immersiveChrome && !isTab && topPad > 0.0
-                        ? GrassBagCanvasStatusDissolve(statusInset: topPad)
-                        : ValueListenableBuilder<double>(
-                            valueListenable: _topBannerStackHeight,
-                            builder: (_, bannerH, __) {
-                              final effectiveMistTier = resolveEffectiveGlassTier(
-                                context,
-                                shellSlice.glassTier,
-                              );
-                              if (effectiveMistTier != GrassBagGlassTier.solid) {
-                                // Keep scrolled chat bubbles & code vivid directly behind the
-                                // floating Liquid Glass nav pills while gently protecting status glyphs.
-                                return ValueListenableBuilder<double>(
-                                  valueListenable: _topScrollEdgeProgress,
-                                  builder: (_, p, __) {
-                                    final a = (0.06 + 0.20 * p.clamp(0.0, 1.0));
-                                    return IgnorePointer(
-                                      child: SizedBox(
-                                        height: (topPad > 4.0 ? topPad : 0.0) + 52.0,
-                                        width: double.infinity,
-                                        child: DecoratedBox(
-                                          decoration: BoxDecoration(
-                                            gradient: LinearGradient(
-                                              begin: Alignment.topCenter,
-                                              end: Alignment.bottomCenter,
-                                              colors: [
-                                                t.bgTop.withValues(alpha: a),
-                                                t.bgTop.withValues(alpha: a * 0.30),
-                                                t.bgTop.withValues(alpha: 0.0),
-                                              ],
-                                              stops: const [0.0, 0.55, 1.0],
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                    );
-                                  },
-                                );
-                              }
-                              return GrassBagScrollEdgeMist(
-                                tier: shellSlice.glassTier,
-                                topPad: topPad,
-                                extraHeight: bannerH > 0.5 ? bannerH + 10.0 : 0.0,
-                                scrollProgress: 0.0,
-                                scrollProgressListenable: _topScrollEdgeProgress,
-                                protectStatusBar: immersiveChrome,
-                              );
-                            },
-                          ),
+                    // Apple UIScrollEdgeEffect.Style.soft + UiUi ScrollEdgeEffectView:
+                    // - On Android phone, keep exact GrassBagCanvasStatusDissolve under OS glyphs
+                    //   and softly layer scroll-coupled feathering ONLY when content scrolls under
+                    //   the floating header (0.0 at rest / Home Layout E pure gallery!).
+                    // - On tablet/iOS/macOS, route cleanly through GrassBagScrollEdgeMist(.soft).
+                    child: ValueListenableBuilder<double>(
+                      valueListenable: _topBannerStackHeight,
+                      builder: (_, bannerH, __) {
+                        final mist = GrassBagScrollEdgeMist(
+                          tier: shellSlice.glassTier,
+                          topPad: topPad,
+                          extraHeight: bannerH > 0.5 ? bannerH + 10.0 : 0.0,
+                          scrollProgress: 0.0,
+                          scrollProgressListenable: _topScrollEdgeProgress,
+                          protectStatusBar: immersiveChrome,
+                        );
+                        if (immersiveChrome && !isTab && topPad > 0.0) {
+                          return Stack(
+                            children: [
+                              GrassBagCanvasStatusDissolve(statusInset: topPad),
+                              ValueListenableBuilder<double>(
+                                valueListenable: _topScrollEdgeProgress,
+                                builder: (_, p, __) => p <= 0.001
+                                    ? const SizedBox.shrink()
+                                    : mist,
+                              ),
+                            ],
+                          );
+                        }
+                        return mist;
+                      },
+                    ),
                   ),
                   // Smooth bottom progressive edge feather behind the composer coupled to
                   // scroll depth, live composer height, AND soft keyboard insets!
@@ -7197,18 +7178,25 @@ class _KeyboardAwareBottomScrim extends StatelessWidget {
     final effectiveTier = resolveEffectiveGlassTier(context, tier);
     final ime = _ImeMotionScope.of(context);
     if (effectiveTier == GrassBagGlassTier.liquid && !kIsWeb) {
-      // Keep the composer on live content, not on a full-width scrim.
-      // Only the OS gesture bar (or actual IME edge) needs protection.
-      if (!protectSystemEdgeOnly) return const SizedBox.shrink();
-      Widget edge(double kbInset, double progress) {
-        if (progress <= 0.001) return const SizedBox.shrink();
+      // Apple UIScrollEdgeEffect.Style.soft bottom feather behind the floating composer:
+      // 100% invisible (0.0 alpha) at rest / empty Home Layout E canvas; smoothly feathers
+      // scrolled chat text passing behind the Regular Liquid Glass composer pill & OS bar.
+      Widget edge(double kbInset, double progress, double composerH) {
+        final p = progress.clamp(0.0, 1.0);
+        if (p <= 0.001) return const SizedBox.shrink();
         final open = kbInset > 0.5;
         final tint = open ? Color.lerp(t.bgSolid, t.bgBottom, 0.26)! : t.bgBottom;
+        final totalH = open
+            ? (composerH + 34.0).clamp(58.0, 148.0)
+            : (baseComposerBottom + composerH + 38.0).clamp(64.0, 188.0);
+        final peak = protectSystemEdgeOnly
+            ? (open ? 0.72 : 0.88)
+            : (open ? 0.50 : 0.58);
         return Transform.translate(
           offset: Offset(0, -kbInset),
           child: IgnorePointer(
             child: SizedBox(
-              height: open ? 17 : (baseComposerBottom + 5.0).clamp(18.0, 46.0),
+              height: totalH,
               width: double.infinity,
               child: DecoratedBox(
                 decoration: BoxDecoration(
@@ -7216,12 +7204,12 @@ class _KeyboardAwareBottomScrim extends StatelessWidget {
                     begin: Alignment.bottomCenter,
                     end: Alignment.topCenter,
                     colors: [
-                      tint.withValues(alpha: (open ? 0.76 : 0.94) * progress),
-                      tint.withValues(alpha: 0.63 * progress),
-                      tint.withValues(alpha: 0.15 * progress),
+                      tint.withValues(alpha: peak * p),
+                      tint.withValues(alpha: (peak * 0.56) * p),
+                      tint.withValues(alpha: (peak * 0.22) * p),
                       tint.withValues(alpha: 0.0),
                     ],
-                    stops: const [0.0, 0.38, 0.71, 1.0],
+                    stops: const [0.0, 0.34, 0.68, 1.0],
                   ),
                 ),
               ),
@@ -7232,12 +7220,17 @@ class _KeyboardAwareBottomScrim extends StatelessWidget {
 
       Widget atInset(double inset) {
         final scroll = scrollProgressListenable;
-        return scroll == null
-            ? edge(inset, 0)
-            : ValueListenableBuilder<double>(
-                valueListenable: scroll,
-                builder: (_, p, __) => edge(inset, p),
-              );
+        return ValueListenableBuilder<double>(
+          valueListenable: composerHeightNotifier,
+          builder: (_, composerH, __) {
+            return scroll == null
+                ? edge(inset, 0.0, composerH)
+                : ValueListenableBuilder<double>(
+                    valueListenable: scroll,
+                    builder: (_, p, __) => edge(inset, p, composerH),
+                  );
+          },
+        );
       }
 
       return ime == null

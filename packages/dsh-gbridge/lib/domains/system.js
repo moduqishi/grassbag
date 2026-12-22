@@ -1,6 +1,6 @@
 import { lookup as dnsLookupAsync } from 'node:dns/promises';
 import { constants as fsConstants, existsSync, readFileSync, realpathSync } from 'node:fs';
-import { lstat, mkdir, open, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises';
 import { request as httpsRequestDefault } from 'node:https';
 import { isIP } from 'node:net';
 import { homedir } from 'node:os';
@@ -736,6 +736,7 @@ export async function resolveBundlePackageAsync(bundleName, roots) {
 }
 
 const MAX_BUNDLE_README_BYTES = 2 * 1024 * 1024;
+const MAX_DETAIL_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_CLIENT_ENTRY_SCAN_BYTES = 256_000;
 const PROTOTYPE_POLLUTION_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const PLUGIN_UPDATE_OPTION_URL_KEYS = new Set([
@@ -771,7 +772,7 @@ function sanitizeOptionsValue(value, depth = 0) {
   return value;
 }
 
-async function readRegularFileUtf8Bounded(
+export async function readRegularFileBytesBounded(
   filePath,
   maxBytes,
   { rejectIfExceeds = true, expectedStat = null } = {},
@@ -779,17 +780,29 @@ async function readRegularFileUtf8Bounded(
   const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0) | (fsConstants.O_NONBLOCK || 0);
   let fh = null;
   try {
-    fh = await open(filePath, openFlags);
+    try {
+      fh = await open(filePath, openFlags);
+    } catch (err) {
+      if (err?.code === 'EISDIR') {
+        throw new GbridgeError(400, 'gbridge/validation_error', 'detail asset must be a regular file');
+      }
+      if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR' || err?.code === 'ELOOP' || err?.code === 'EMLINK') {
+        throw new GbridgeError(404, 'gbridge/not_found', 'detail asset not found');
+      }
+      throw err;
+    }
     const fdStat = await fh.stat();
-    if (!fdStat.isFile()) return null;
+    if (!fdStat.isFile()) {
+      throw new GbridgeError(400, 'gbridge/validation_error', 'detail asset must be a regular file');
+    }
     if (expectedStat && (fdStat.dev !== expectedStat.dev || fdStat.ino !== expectedStat.ino)) {
-      return null;
+      throw new GbridgeError(404, 'gbridge/not_found', 'detail asset not found');
     }
     if (rejectIfExceeds && fdStat.size > maxBytes) {
-      return null;
+      throw new GbridgeError(413, 'gbridge/file_too_large', 'detail asset exceeds 2 MiB limit');
     }
     const readCap = rejectIfExceeds ? maxBytes + 1 : maxBytes;
-    if (readCap <= 0) return '';
+    if (readCap <= 0) return Buffer.alloc(0);
     const chunkSize = Math.min(65_536, readCap);
     const buf = Buffer.allocUnsafe(chunkSize);
     const chunks = [];
@@ -800,18 +813,34 @@ async function readRegularFileUtf8Bounded(
       if (bytesRead === 0) break;
       total += bytesRead;
       if (rejectIfExceeds && total > maxBytes) {
-        return null;
+        throw new GbridgeError(413, 'gbridge/file_too_large', 'detail asset exceeds 2 MiB limit');
       }
       chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
     }
-    const data = chunks.length === 0
+    return chunks.length === 0
       ? Buffer.alloc(0)
       : (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total));
-    return data.toString('utf8');
   } finally {
     if (fh) {
       await fh.close().catch(ignoreCleanupError);
     }
+  }
+}
+
+async function readRegularFileUtf8Bounded(
+  filePath,
+  maxBytes,
+  { rejectIfExceeds = true, expectedStat = null } = {},
+) {
+  try {
+    const data = await readRegularFileBytesBounded(filePath, maxBytes, {
+      rejectIfExceeds,
+      expectedStat,
+    });
+    return data.toString('utf8');
+  } catch (err) {
+    if (err instanceof GbridgeError) return null;
+    throw err;
   }
 }
 
@@ -1125,39 +1154,125 @@ export function registerSystemDomain(router, {
   const npmHttpsRequest = httpsRequestImpl !== undefined ? httpsRequestImpl : httpsRequestDefault;
   const hasExplicitNpmTransport = dnsLookupImpl !== undefined || httpsRequestImpl !== undefined || dnsLookup !== undefined;
   const validateMarketUrl = (raw) => validateHttpMarketUrlWithDns(raw, { lookup: effectiveDnsLookup });
-  const validatePluginTargetBody = async (body) => {
-    if (!isPlainObject(body)) return body;
-    const out = { ...body };
-    const validateOptionalUrlField = async (val, fieldName) => {
-      if (val === undefined || val === null) return val;
-      if (typeof val !== 'string') {
-        throw new GbridgeError(400, 'gbridge/validation_error', `无效的 ${fieldName} URL`);
+  const validateNestedPluginUrls = async (value, pathLabel = '') => {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) {
+        await validateNestedPluginUrls(value[i], `${pathLabel}[${i}]`);
       }
-      if (hasControlChars(val) || val.trim() !== '') {
-        return validateMarketUrl(val);
+      return value;
+    }
+    if (!isPlainObject(value)) return value;
+    for (const key of Object.keys(value)) {
+      const fieldPath = pathLabel ? `${pathLabel}.${key}` : key;
+      const val = value[key];
+      if (PLUGIN_UPDATE_OPTION_URL_KEYS.has(key)) {
+        if (val === null || val === undefined || val === '') {
+          delete value[key];
+          continue;
+        }
+        if (typeof val !== 'string' || hasControlChars(val) || val.trim() === '') {
+          throw new GbridgeError(400, 'gbridge/validation_error', `无效的 ${fieldPath} URL`);
+        }
+        value[key] = await validateMarketUrl(val);
+      } else if (key === 'registries') {
+        if (val === null || val === undefined) {
+          delete value[key];
+          continue;
+        }
+        if (!Array.isArray(val)) {
+          throw new GbridgeError(400, 'gbridge/validation_error', `无效的 ${fieldPath} 参数`);
+        }
+        const validatedList = [];
+        for (const item of val) {
+          if (typeof item !== 'string' || hasControlChars(item) || item.trim() === '') {
+            throw new GbridgeError(400, 'gbridge/validation_error', `无效的 ${fieldPath} URL`);
+          }
+          validatedList.push(await validateMarketUrl(item));
+        }
+        value[key] = validatedList;
+      } else if (isPlainObject(val) || Array.isArray(val)) {
+        await validateNestedPluginUrls(val, fieldPath);
       }
-      return val;
-    };
-    if ('registry' in out) {
-      out.registry = await validateOptionalUrlField(out.registry, 'registry');
     }
-    if ('url' in out) {
-      out.url = await validateOptionalUrlField(out.url, 'url');
+    return value;
+  };
+  const isLocalPathSpec = (s) => (
+    s === '.' ||
+    s === '..' ||
+    s === '~' ||
+    s.startsWith('/') ||
+    s.startsWith('./') ||
+    s.startsWith('../') ||
+    s.startsWith('~/') ||
+    s.startsWith('~\\') ||
+    s.includes('\\') ||
+    /^[a-zA-Z]:/.test(s) ||
+    /^file:/i.test(s)
+  );
+  const isSchemeOrProtocolRelative = (s) => (
+    /^[a-z][a-z0-9+.-]*:/i.test(s) || s.startsWith('//')
+  );
+  const validatePluginSpec = async (rawSpec) => {
+    if (typeof rawSpec !== 'string' || hasControlChars(rawSpec)) {
+      throw new GbridgeError(400, 'gbridge/validation_error', '无效的插件 spec');
     }
-    if (isPlainObject(out.options) && 'registry' in out.options) {
-      out.options = {
-        ...out.options,
-        registry: await validateOptionalUrlField(out.options.registry, 'options.registry'),
-      };
+    const trimmedSpec = rawSpec.trim();
+    if (!trimmedSpec || trimmedSpec.startsWith('-')) {
+      throw new GbridgeError(400, 'gbridge/validation_error', '无效的插件 spec');
     }
-    if ('spec' in out && out.spec !== undefined && out.spec !== null) {
-      if (typeof out.spec !== 'string' || hasControlChars(out.spec)) {
+    if (isLocalPathSpec(trimmedSpec)) {
+      throw new GbridgeError(400, 'gbridge/validation_error', '插件 spec 不允许使用本地文件路径');
+    }
+    if (isSchemeOrProtocolRelative(trimmedSpec)) {
+      return validateMarketUrl(trimmedSpec);
+    }
+    const atIdx = trimmedSpec.startsWith('@')
+      ? trimmedSpec.indexOf('@', 1)
+      : trimmedSpec.indexOf('@');
+    if (atIdx !== -1) {
+      const namePart = trimmedSpec.slice(0, atIdx);
+      const rawTargetPart = trimmedSpec.slice(atIdx + 1);
+      const targetPart = rawTargetPart.trim();
+      if (!isValidNpmBundleName(namePart) || !targetPart || rawTargetPart !== targetPart) {
         throw new GbridgeError(400, 'gbridge/validation_error', '无效的插件 spec');
       }
-      const trimmedSpec = out.spec.trim();
-      if (/^[a-z][a-z0-9+.-]*:/i.test(trimmedSpec) || trimmedSpec.startsWith('//')) {
-        out.spec = await validateMarketUrl(trimmedSpec);
+      if (isLocalPathSpec(targetPart)) {
+        throw new GbridgeError(400, 'gbridge/validation_error', '插件 spec 不允许使用本地文件路径');
       }
+      if (isSchemeOrProtocolRelative(targetPart) || targetPart.includes('://')) {
+        const validatedTarget = await validateMarketUrl(targetPart);
+        return `${namePart}@${validatedTarget}`;
+      }
+      if (
+        targetPart.length > 128 ||
+        /\s/.test(targetPart) ||
+        targetPart.startsWith('-') ||
+        targetPart.includes('..') ||
+        targetPart.includes('/') ||
+        targetPart.includes('\\') ||
+        targetPart.includes(':') ||
+        targetPart.includes('@')
+      ) {
+        throw new GbridgeError(400, 'gbridge/validation_error', '无效的插件 spec');
+      }
+      return `${namePart}@${targetPart}`;
+    }
+    if (!isValidNpmBundleName(trimmedSpec)) {
+      throw new GbridgeError(400, 'gbridge/validation_error', '无效的插件 spec');
+    }
+    return trimmedSpec;
+  };
+  const validatePluginTargetBody = async (body) => {
+    if (!isPlainObject(body)) {
+      throw new GbridgeError(400, 'gbridge/validation_error', '无效的请求体，必须是对象');
+    }
+    const out = sanitizeOptionsValue(body);
+    if ('options' in out && !isPlainObject(out.options)) {
+      throw new GbridgeError(400, 'gbridge/validation_error', '无效的 options 参数，必须是对象');
+    }
+    await validateNestedPluginUrls(out);
+    if ('spec' in out && out.spec !== null) {
+      out.spec = await validatePluginSpec(out.spec);
     }
     return out;
   };
@@ -1841,30 +1956,40 @@ export function registerSystemDomain(router, {
     ) {
       throw new GbridgeError(400, 'gbridge/validation_error', 'valid bundle and relative path are required');
     }
+    const normalizedDoc = docPath.replace(/^\/+/, '');
+    if (!normalizedDoc) {
+      throw new GbridgeError(400, 'gbridge/validation_error', 'valid bundle and relative path are required');
+    }
     const roots = collectNodeModulesRoots(ctx);
     const dir = resolveBundleDirectory(bundleName, roots);
     if (!dir) {
       throw new GbridgeError(404, 'gbridge/not_found', `bundle "${bundleName}" directory not found`);
     }
     const realDir = await realpath(dir).catch(() => null);
-    const baseDir = dirname(resolve(dir, docPath.replace(/^\/+/, '')));
-    const targetFile = resolve(baseDir, relPath);
-    const realTarget = realDir ? await realpath(targetFile).catch(() => null) : null;
-    if (!realDir || !realTarget || !realTarget.startsWith(`${realDir}${sep}`)) {
+    if (!realDir) {
       throw new GbridgeError(404, 'gbridge/not_found', 'detail asset not found');
     }
-    const st = await stat(realTarget).catch(() => null);
-    if (!st) {
+    const baseDir = dirname(resolve(realDir, normalizedDoc));
+    const realBaseDir = await realpath(baseDir).catch(() => null);
+    if (!realBaseDir || (realBaseDir !== realDir && !isWithinRoot(realBaseDir, realDir))) {
       throw new GbridgeError(404, 'gbridge/not_found', 'detail asset not found');
     }
-    if (!st.isFile()) {
+    const targetFile = resolve(realBaseDir, relPath);
+    const lst = await lstat(targetFile).catch(() => null);
+    if (!lst || lst.isSymbolicLink()) {
+      throw new GbridgeError(404, 'gbridge/not_found', 'detail asset not found');
+    }
+    const realTarget = await realpath(targetFile).catch(() => null);
+    if (!realTarget || !isWithinRoot(realTarget, realDir)) {
+      throw new GbridgeError(404, 'gbridge/not_found', 'detail asset not found');
+    }
+    if (!lst.isFile()) {
       throw new GbridgeError(400, 'gbridge/validation_error', 'detail asset must be a regular file');
     }
-    const MAX_DETAIL_FILE_BYTES = 2 * 1024 * 1024;
-    if (st.size > MAX_DETAIL_FILE_BYTES) {
-      throw new GbridgeError(413, 'gbridge/file_too_large', 'detail asset exceeds 2 MiB limit');
-    }
-    const bytes = await readFile(realTarget);
+    const bytes = await readRegularFileBytesBounded(realTarget, MAX_DETAIL_FILE_BYTES, {
+      rejectIfExceeds: true,
+      expectedStat: lst,
+    });
     sendBinary(res, 200, bytes, guessMimeForDetailFile(realTarget), {
       'content-disposition': 'inline',
       'cache-control': 'private, max-age=300',
@@ -2226,43 +2351,7 @@ export function registerSystemDomain(router, {
       throw new GbridgeError(400, 'gbridge/validation_error', '无效的 options 参数，必须是对象');
     }
     const sanitized = sanitizeOptionsValue(rawOptions);
-    for (const key of Object.keys(sanitized)) {
-      if (PLUGIN_UPDATE_OPTION_URL_KEYS.has(key)) {
-        const val = sanitized[key];
-        if (val === null || val === undefined) {
-          delete sanitized[key];
-          continue;
-        }
-        if (typeof val !== 'string') {
-          throw new GbridgeError(400, 'gbridge/validation_error', `无效的 options.${key} URL`);
-        }
-        if (val === '') {
-          delete sanitized[key];
-          continue;
-        }
-        if (hasControlChars(val) || val.trim() === '') {
-          throw new GbridgeError(400, 'gbridge/validation_error', `无效的 options.${key} URL`);
-        }
-        sanitized[key] = await validateMarketUrl(val);
-      } else if (key === 'registries') {
-        const list = sanitized[key];
-        if (list === null || list === undefined) {
-          delete sanitized[key];
-          continue;
-        }
-        if (!Array.isArray(list)) {
-          throw new GbridgeError(400, 'gbridge/validation_error', '无效的 options.registries 参数');
-        }
-        const validatedList = [];
-        for (const item of list) {
-          if (typeof item !== 'string' || hasControlChars(item) || item.trim() === '') {
-            throw new GbridgeError(400, 'gbridge/validation_error', '无效的 options.registries URL');
-          }
-          validatedList.push(await validateMarketUrl(item));
-        }
-        sanitized[key] = validatedList;
-      }
-    }
+    await validateNestedPluginUrls(sanitized, 'options');
     return sanitized;
   };
 

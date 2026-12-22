@@ -42,7 +42,6 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
-import android.os.Process
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -52,6 +51,8 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.system.Os
+import android.system.OsConstants
 import android.util.Base64
 import android.util.Log
 import android.view.DragEvent
@@ -74,6 +75,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
@@ -87,6 +89,10 @@ import java.net.URI
 import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
@@ -923,19 +929,16 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                             replySafe(result) { it.success(false) }
                             return@runBg
                         }
-                        val sanitizedName = sanitizeSafeFileName(rawName, "GrassBag-Backup.gbag.enc")
-                        val safeName = if (sanitizedName.endsWith(".gbag.enc")) {
-                            sanitizedName
-                        } else {
-                            "$sanitizedName.gbag.enc"
-                        }
-                        val shareDir = File(activity.cacheDir, "share").apply { mkdirs() }
-                        val dest = File(shareDir, safeName)
-                        if (dest.canonicalFile.parentFile != shareDir.canonicalFile) {
+                        val writeRes = prepareSafeBackupShareFile(
+                            cacheDir = activity.cacheDir,
+                            sourceFile = src,
+                            rawFileName = rawName,
+                        )
+                        val dest = writeRes.file ?: run {
                             replySafe(result) { it.success(false) }
                             return@runBg
                         }
-                        src.copyTo(dest, overwrite = true)
+                        val safeName = dest.name
                         val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", dest)
                         val intent = Intent(Intent.ACTION_SEND).apply {
                             type = "application/octet-stream"
@@ -1051,8 +1054,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     } else {
                         val lock = storageLocks.computeIfAbsent(name) { Any() }
                         synchronized(lock) {
-                            val f = File(File(activity.applicationContext.filesDir, "gb_cache"), name)
-                            runCatching { if (f.isFile) f.readText(Charsets.UTF_8) else null }.getOrNull()
+                            readSafeJsonCache(activity.applicationContext.filesDir, name)
                         }
                     }
                     replySafe(result) { it.success(content) }
@@ -1067,21 +1069,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     } else {
                         val lock = storageLocks.computeIfAbsent(name) { Any() }
                         synchronized(lock) {
-                            runCatching {
-                                val dir = File(activity.applicationContext.filesDir, "gb_cache").apply { mkdirs() }
-                                val target = File(dir, name)
-                                val tmp = File(dir, "$name.${Process.myTid()}.tmp")
-                                tmp.outputStream().use { out ->
-                                    out.write(data.toByteArray(Charsets.UTF_8))
-                                    out.flush()
-                                    runCatching { out.fd.sync() }
-                                }
-                                if (!tmp.renameTo(target)) {
-                                    target.writeText(data, Charsets.UTF_8)
-                                    runCatching { tmp.delete() }
-                                }
-                                true
-                            }.getOrDefault(false)
+                            writeSafeJsonCache(activity.applicationContext.filesDir, name, data)
                         }
                     }
                     replySafe(result) { it.success(ok) }
@@ -1090,14 +1078,15 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             "storage.deleteJson" -> {
                 val name = sanitizeCacheFileName(call.argument<String>("name"))
                 runBg(result) {
-                    if (name != null) {
+                    val ok = if (name == null) {
+                        false
+                    } else {
                         val lock = storageLocks.computeIfAbsent(name) { Any() }
                         synchronized(lock) {
-                            val f = File(File(activity.applicationContext.filesDir, "gb_cache"), name)
-                            runCatching { if (f.exists()) f.delete() }
+                            deleteSafeJsonCache(activity.applicationContext.filesDir, name)
                         }
                     }
-                    replySafe(result) { it.success(true) }
+                    replySafe(result) { it.success(ok) }
                 }
             }
 
@@ -1569,19 +1558,16 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 val command = call.argument<String>("command") ?: ""
                 val timeoutMs = (call.argument<Number>("timeoutMs")?.toLong() ?: 22_000L).coerceIn(1_500L, 120_000L)
                 runBg(result) {
-                    val execRes = AdbPrivilegeController.execPrivilegedShellSync(command, timeoutMs = timeoutMs)
-                    replySafe(result) {
-                        it.success(
-                            mapOf(
-                                "ok" to execRes.ok,
-                                "exitCode" to execRes.exitCode,
-                                "stdout" to execRes.stdout,
-                                "stderr" to execRes.stderr,
-                                "channel" to execRes.channel,
-                                "error" to execRes.error
-                            )
-                        )
-                    }
+                    val a11y = GrassBagAccessibilityService.current()
+                    val fgPkg = a11y?.currentForegroundPackage()
+                    val blockedWin = a11y?.findBlockedVisibleWindowPackage(ignoreSelf = true)
+                    val response = executeGatedAdbShell(
+                        command = command,
+                        timeoutMs = timeoutMs,
+                        foregroundPackage = fgPkg,
+                        blockedVisibleWindow = blockedWin,
+                    )
+                    replySafe(result) { it.success(response) }
                 }
             }
 
@@ -1635,9 +1621,16 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                         val utf8 = text.toByteArray(Charsets.UTF_8)
                         val intent = if (utf8.size > 96 * 1024) {
                             // Large session exports exceed Android Binder's 1MB IPC buffer: share as a FileProvider attachment.
-                            val shareDir = File(activity.cacheDir, if (temporary) "ephemeral_share" else "share").apply { mkdirs() }
-                            val file = File(shareDir, "grassbag-export-${System.currentTimeMillis()}.md")
-                            file.writeBytes(utf8)
+                            val writeRes = prepareSafeShareFile(
+                                cacheDir = activity.cacheDir,
+                                rawName = "grassbag-export-${System.currentTimeMillis()}.md",
+                                payload = utf8,
+                                temporary = temporary,
+                            )
+                            val file = writeRes.file ?: run {
+                                replySafe(result) { it.success(false) }
+                                return@runBg
+                            }
                             val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", file)
                             Intent(Intent.ACTION_SEND).apply {
                                 type = "text/markdown"
@@ -1684,7 +1677,12 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                         if (rawBytes == null || rawBytes.isEmpty()) {
                             return@runCatching mapOf("ok" to false, "error" to "PDF 数据为空")
                         }
-                        val pdfDir = File(activity.cacheDir, "pdf_preview").apply { mkdirs() }
+                        if (rawBytes.size > MAX_BRIDGE_FILE_BYTES) {
+                            return@runCatching mapOf(
+                                "ok" to false,
+                                "error" to "PDF 文件过大（上限 ${MAX_BRIDGE_FILE_BYTES / (1024 * 1024)} MiB）"
+                            )
+                        }
                         val docId = synchronized(pdfLock) {
                             while (openPdfDocs.size >= 3) {
                                 val oldest = openPdfDocs.keys.firstOrNull() ?: break
@@ -1692,8 +1690,11 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                             }
                             "pdf-${++pdfSeq}-${System.currentTimeMillis()}"
                         }
-                        val tmpFile = File(pdfDir, "$docId.pdf")
-                        tmpFile.writeBytes(rawBytes)
+                        val writeRes = prepareSafePdfPreviewFile(activity.cacheDir, docId, rawBytes)
+                        val tmpFile = writeRes.file ?: return@runCatching mapOf(
+                            "ok" to false,
+                            "error" to (writeRes.error ?: "无法安全写入 PDF 预览缓存")
+                        )
                         val pfd = ParcelFileDescriptor.open(tmpFile, ParcelFileDescriptor.MODE_READ_ONLY)
                         val renderer = try {
                             PdfRenderer(pfd)
@@ -1794,18 +1795,41 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     ?: "application/octet-stream"
                 runBg(result) {
                     runCatching {
+                        if (rawBytes == null && rawText != null && rawText.length > MAX_BRIDGE_FILE_BYTES) {
+                            replySafe(result) {
+                                it.error(
+                                    "payload_too_large",
+                                    "分享文件过大（上限 ${MAX_BRIDGE_FILE_BYTES / (1024 * 1024)} MiB）",
+                                    null
+                                )
+                            }
+                            return@runBg
+                        }
                         val payload = rawBytes ?: rawText?.toByteArray(Charsets.UTF_8) ?: run {
                             replySafe(result) { it.success(false) }
                             return@runBg
                         }
-                        val safeName = sanitizeSafeFileName(rawName, "grassbag-file.bin")
-                        val shareDir = File(activity.cacheDir, if (temporary) "ephemeral_share" else "share").apply { mkdirs() }
-                        val file = File(shareDir, safeName)
-                        if (file.canonicalFile.parentFile != shareDir.canonicalFile) {
-                            replySafe(result) { it.success(false) }
+                        val writeRes = prepareSafeShareFile(
+                            cacheDir = activity.cacheDir,
+                            rawName = rawName,
+                            payload = payload,
+                            temporary = temporary,
+                        )
+                        val file = writeRes.file ?: run {
+                            if (writeRes.rejectedTooLarge) {
+                                replySafe(result) {
+                                    it.error(
+                                        "payload_too_large",
+                                        writeRes.error ?: "分享文件过大（上限 ${MAX_BRIDGE_FILE_BYTES / (1024 * 1024)} MiB）",
+                                        null
+                                    )
+                                }
+                            } else {
+                                replySafe(result) { it.success(false) }
+                            }
                             return@runBg
                         }
-                        file.writeBytes(payload)
+                        val safeName = file.name
                         val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", file)
                         val intent = Intent(Intent.ACTION_SEND).apply {
                             type = mimeType
@@ -4456,8 +4480,383 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     companion object {
         const val METHOD_CHANNEL = "dev.grassbag/native"
         const val EVENT_CHANNEL = "dev.grassbag/native_events"
+        internal const val MAX_BRIDGE_FILE_BYTES = 64 * 1024 * 1024 // 64 MiB (aligned with iOS gbMaxShareFileBytes)
         private val SAFE_CACHE_NAME_REGEX = Regex("""^[A-Za-z0-9._-]+\.json$""")
         private val UNSAFE_FILE_CHARS_REGEX = Regex("""[/\\:*?"<>|\r\n]+""")
+
+        internal data class SafeFileWriteResult(
+            val file: File?,
+            val error: String? = null,
+            val rejectedTooLarge: Boolean = false,
+        )
+
+        internal fun executeGatedAdbShell(
+            command: String,
+            timeoutMs: Long,
+            foregroundPackage: String?,
+            blockedVisibleWindow: String?,
+            executor: (String, Long) -> AdbPrivilegeController.ShellExecResult = { cmd, timeout ->
+                AdbPrivilegeController.execPrivilegedShellSync(cmd, timeoutMs = timeout)
+            }
+        ): Map<String, Any?> {
+            val gate = DroidBridgeDaemon.evaluateAdbExecGate(command, foregroundPackage, blockedVisibleWindow)
+            if (!gate.allowed) {
+                runCatching { Log.w("GrassBagBridgePlugin", "adb.execShell blocked by SafetyGate: ${gate.reason}") }
+                return mapOf(
+                    "ok" to false,
+                    "exitCode" to gate.exitCode,
+                    "stdout" to "",
+                    "stderr" to gate.reason,
+                    "channel" to "none",
+                    "error" to gate.reason,
+                )
+            }
+            val execRes = executor(command, timeoutMs)
+            return mapOf(
+                "ok" to execRes.ok,
+                "exitCode" to execRes.exitCode,
+                "stdout" to execRes.stdout,
+                "stderr" to execRes.stderr,
+                "channel" to execRes.channel,
+                "error" to execRes.error,
+            )
+        }
+
+        internal fun isSymbolicLinkNoFollow(file: File): Boolean {
+            val lstat = runCatching { Os.lstat(file.absolutePath) }.getOrNull()
+            if (lstat != null) {
+                return OsConstants.S_ISLNK(lstat.st_mode)
+            }
+            return runCatching {
+                Files.isSymbolicLink(file.toPath())
+            }.getOrDefault(true)
+        }
+
+        private fun isDirectoryNoFollow(file: File): Boolean {
+            val lstat = runCatching { Os.lstat(file.absolutePath) }.getOrNull()
+            if (lstat != null) {
+                return OsConstants.S_ISDIR(lstat.st_mode)
+            }
+            return runCatching {
+                Files.isDirectory(file.toPath(), LinkOption.NOFOLLOW_LINKS)
+            }.getOrDefault(false)
+        }
+
+        private fun isRegularFileNoFollow(file: File): Boolean {
+            val lstat = runCatching { Os.lstat(file.absolutePath) }.getOrNull()
+            if (lstat != null) {
+                return OsConstants.S_ISREG(lstat.st_mode)
+            }
+            return runCatching {
+                Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)
+            }.getOrDefault(false)
+        }
+
+        private fun existsNoFollow(file: File): Boolean {
+            val lstat = runCatching { Os.lstat(file.absolutePath) }.getOrNull()
+            if (lstat != null) return true
+            return runCatching {
+                Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS)
+            }.getOrDefault(true)
+        }
+
+        internal fun resolveSafeSubdirectory(
+            rootDir: File,
+            subDirPath: String,
+            createIfMissing: Boolean,
+        ): File? {
+            if (subDirPath.isBlank() ||
+                subDirPath.indexOf('\u0000') >= 0 ||
+                subDirPath.indexOf('\\') >= 0 ||
+                subDirPath.startsWith('/')
+            ) {
+                return null
+            }
+            val segments = subDirPath.split('/')
+            if (segments.isEmpty() || segments.any { it.isEmpty() || it == "." || it == ".." }) {
+                return null
+            }
+            if (isSymbolicLinkNoFollow(rootDir)) return null
+            if (!existsNoFollow(rootDir)) {
+                if (!createIfMissing) return null
+                runCatching { Files.createDirectories(rootDir.toPath()) }.getOrNull() ?: return null
+            }
+            if (isSymbolicLinkNoFollow(rootDir) || !isDirectoryNoFollow(rootDir)) return null
+
+            val canonicalRoot = runCatching { rootDir.canonicalFile }.getOrNull() ?: return null
+            val canonicalRootPath = canonicalRoot.toPath().normalize()
+            var current = canonicalRoot
+            for (seg in segments) {
+                current = File(current, seg)
+                if (isSymbolicLinkNoFollow(current)) return null
+                if (existsNoFollow(current)) {
+                    if (!isDirectoryNoFollow(current)) return null
+                } else {
+                    if (!createIfMissing) return null
+                    runCatching { Files.createDirectory(current.toPath()) }.getOrNull() ?: return null
+                    if (isSymbolicLinkNoFollow(current) || !isDirectoryNoFollow(current)) return null
+                }
+                val currentCanonical = runCatching { current.canonicalFile }.getOrNull() ?: return null
+                val currentCanonicalPath = currentCanonical.toPath().normalize()
+                if (!currentCanonicalPath.startsWith(canonicalRootPath) || currentCanonicalPath == canonicalRootPath) {
+                    return null
+                }
+            }
+            return runCatching { current.canonicalFile }.getOrNull()
+        }
+
+        internal fun resolveSafeDirectChildFile(
+            baseDir: File,
+            childName: String,
+            allowCreateBaseDir: Boolean = false,
+        ): File? {
+            if (childName.isEmpty() ||
+                childName == "." ||
+                childName == ".." ||
+                childName.indexOf('\u0000') >= 0 ||
+                childName.indexOf('/') >= 0 ||
+                childName.indexOf('\\') >= 0
+            ) {
+                return null
+            }
+            if (isSymbolicLinkNoFollow(baseDir)) return null
+            if (!existsNoFollow(baseDir)) {
+                if (!allowCreateBaseDir) return null
+                runCatching { Files.createDirectories(baseDir.toPath()) }.getOrNull() ?: return null
+            }
+            if (isSymbolicLinkNoFollow(baseDir) || !isDirectoryNoFollow(baseDir)) return null
+
+            val canonicalBase = runCatching { baseDir.canonicalFile }.getOrNull() ?: return null
+            val canonicalBasePath = canonicalBase.toPath().normalize()
+            val rawCandidate = File(baseDir, childName)
+            val candidate = File(canonicalBase, childName)
+            // Reject both live symlinks and dangling symlinks before any canonicalization/open.
+            if (isSymbolicLinkNoFollow(rawCandidate) || isSymbolicLinkNoFollow(candidate)) {
+                return null
+            }
+            if (existsNoFollow(candidate) && isDirectoryNoFollow(candidate)) {
+                return null
+            }
+            val canonicalTarget = runCatching { candidate.canonicalFile }.getOrNull() ?: return null
+            val canonicalTargetPath = canonicalTarget.toPath().normalize()
+            if (canonicalTarget.parentFile != canonicalBase ||
+                canonicalTargetPath.parent != canonicalBasePath ||
+                !canonicalTargetPath.startsWith(canonicalBasePath) ||
+                canonicalTargetPath == canonicalBasePath ||
+                canonicalTarget.name != childName
+            ) {
+                return null
+            }
+            return candidate
+        }
+
+        private fun moveTempFileAtomicallyNoFollow(
+            tmpPath: java.nio.file.Path,
+            parentDir: File,
+            target: File,
+        ): Boolean {
+            if (isSymbolicLinkNoFollow(parentDir) || isSymbolicLinkNoFollow(target) || isDirectoryNoFollow(target)) {
+                return false
+            }
+            val targetPath = target.toPath()
+            return try {
+                Files.move(
+                    tmpPath,
+                    targetPath,
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+                true
+            } catch (_: AtomicMoveNotSupportedException) {
+                if (isSymbolicLinkNoFollow(parentDir) || isSymbolicLinkNoFollow(target) || isDirectoryNoFollow(target)) {
+                    false
+                } else {
+                    Files.move(
+                        tmpPath,
+                        targetPath,
+                        StandardCopyOption.REPLACE_EXISTING,
+                    )
+                    true
+                }
+            }
+        }
+
+        internal fun writeBytesAtomicallyToSafeChild(
+            baseDir: File,
+            childName: String,
+            bytes: ByteArray,
+            maxBytes: Int? = null,
+            syncFd: Boolean = false,
+            tooLargeMessage: String? = null,
+        ): SafeFileWriteResult {
+            if (maxBytes != null && bytes.size > maxBytes) {
+                val msg = tooLargeMessage ?: "文件过大（上限 ${maxBytes / (1024 * 1024)} MiB）"
+                return SafeFileWriteResult(file = null, error = msg, rejectedTooLarge = true)
+            }
+            val target = resolveSafeDirectChildFile(baseDir, childName, allowCreateBaseDir = true)
+                ?: return SafeFileWriteResult(file = null, error = "目标文件路径不安全")
+            val parentDir = target.parentFile
+                ?: return SafeFileWriteResult(file = null, error = "目标目录无效")
+            val tmpPath = runCatching {
+                Files.createTempFile(parentDir.toPath(), ".gb-", ".tmp")
+            }.getOrNull() ?: return SafeFileWriteResult(file = null, error = "无法创建安全临时文件")
+            return try {
+                FileOutputStream(tmpPath.toFile()).use { out ->
+                    out.write(bytes)
+                    out.flush()
+                    if (syncFd) {
+                        runCatching { out.fd.sync() }
+                    }
+                }
+                if (!moveTempFileAtomicallyNoFollow(tmpPath, parentDir, target)) {
+                    SafeFileWriteResult(file = null, error = "拒绝覆盖符号链接或目录目标")
+                } else {
+                    SafeFileWriteResult(file = target)
+                }
+            } catch (t: Throwable) {
+                SafeFileWriteResult(file = null, error = t.message ?: "安全写入失败")
+            } finally {
+                runCatching { Files.deleteIfExists(tmpPath) }
+            }
+        }
+
+        internal fun copyFileAtomicallyToSafeChild(
+            baseDir: File,
+            childName: String,
+            sourceFile: File,
+        ): SafeFileWriteResult {
+            if (isSymbolicLinkNoFollow(sourceFile) || !isRegularFileNoFollow(sourceFile)) {
+                return SafeFileWriteResult(file = null, error = "源文件不可用或为符号链接")
+            }
+            val target = resolveSafeDirectChildFile(baseDir, childName, allowCreateBaseDir = true)
+                ?: return SafeFileWriteResult(file = null, error = "目标文件路径不安全")
+            val parentDir = target.parentFile
+                ?: return SafeFileWriteResult(file = null, error = "目标目录无效")
+            val tmpPath = runCatching {
+                Files.createTempFile(parentDir.toPath(), ".gb-copy-", ".tmp")
+            }.getOrNull() ?: return SafeFileWriteResult(file = null, error = "无法创建安全临时文件")
+            return try {
+                FileInputStream(sourceFile).use { input ->
+                    FileOutputStream(tmpPath.toFile()).use { out ->
+                        input.copyTo(out)
+                        out.flush()
+                    }
+                }
+                if (!moveTempFileAtomicallyNoFollow(tmpPath, parentDir, target)) {
+                    SafeFileWriteResult(file = null, error = "拒绝覆盖符号链接或目录目标")
+                } else {
+                    SafeFileWriteResult(file = target)
+                }
+            } catch (t: Throwable) {
+                SafeFileWriteResult(file = null, error = t.message ?: "安全复制失败")
+            } finally {
+                runCatching { Files.deleteIfExists(tmpPath) }
+            }
+        }
+
+        internal fun readSafeJsonCache(filesDir: File, rawName: String?): String? {
+            val name = sanitizeCacheFileName(rawName) ?: return null
+            val dir = resolveSafeSubdirectory(filesDir, "gb_cache", createIfMissing = false) ?: return null
+            val target = resolveSafeDirectChildFile(dir, name, allowCreateBaseDir = false) ?: return null
+            if (!isRegularFileNoFollow(target)) return null
+            return runCatching { target.readText(Charsets.UTF_8) }.getOrNull()
+        }
+
+        internal fun writeSafeJsonCache(filesDir: File, rawName: String?, data: String?): Boolean {
+            val name = sanitizeCacheFileName(rawName) ?: return false
+            if (data == null) return false
+            val dir = resolveSafeSubdirectory(filesDir, "gb_cache", createIfMissing = true) ?: return false
+            val res = writeBytesAtomicallyToSafeChild(
+                baseDir = dir,
+                childName = name,
+                bytes = data.toByteArray(Charsets.UTF_8),
+                syncFd = true,
+            )
+            return res.file != null
+        }
+
+        internal fun deleteSafeJsonCache(filesDir: File, rawName: String?): Boolean {
+            val name = sanitizeCacheFileName(rawName) ?: return false
+            if (isSymbolicLinkNoFollow(filesDir)) return false
+            val rawDir = File(filesDir, "gb_cache")
+            if (isSymbolicLinkNoFollow(rawDir)) return false
+            if (!existsNoFollow(rawDir)) return true
+            val dir = resolveSafeSubdirectory(filesDir, "gb_cache", createIfMissing = false) ?: return false
+            val target = resolveSafeDirectChildFile(dir, name, allowCreateBaseDir = false) ?: return false
+            if (!existsNoFollow(target)) return true
+            if (isSymbolicLinkNoFollow(target) || !isRegularFileNoFollow(target)) return false
+            return runCatching { Files.deleteIfExists(target.toPath()) }.getOrDefault(false)
+        }
+
+        internal fun prepareSafeShareFile(
+            cacheDir: File,
+            rawName: String?,
+            payload: ByteArray,
+            temporary: Boolean,
+            maxBytes: Int = MAX_BRIDGE_FILE_BYTES,
+        ): SafeFileWriteResult {
+            val limitMiB = maxOf(1, maxBytes / (1024 * 1024))
+            val tooLargeMsg = "分享文件过大（上限 $limitMiB MiB）"
+            if (payload.size > maxBytes) {
+                return SafeFileWriteResult(file = null, error = tooLargeMsg, rejectedTooLarge = true)
+            }
+            val safeName = sanitizeSafeFileName(rawName, "grassbag-file.bin")
+            val subDirName = if (temporary) "ephemeral_share" else "share"
+            val shareDir = resolveSafeSubdirectory(cacheDir, subDirName, createIfMissing = true)
+                ?: return SafeFileWriteResult(file = null, error = "分享缓存目录不安全")
+            return writeBytesAtomicallyToSafeChild(
+                baseDir = shareDir,
+                childName = safeName,
+                bytes = payload,
+                maxBytes = maxBytes,
+                tooLargeMessage = tooLargeMsg,
+            )
+        }
+
+        internal fun prepareSafeBackupShareFile(
+            cacheDir: File,
+            sourceFile: File,
+            rawFileName: String?,
+        ): SafeFileWriteResult {
+            val sanitizedName = sanitizeSafeFileName(rawFileName, "GrassBag-Backup.gbag.enc")
+            val safeName = if (sanitizedName.endsWith(".gbag.enc")) {
+                sanitizedName
+            } else {
+                "$sanitizedName.gbag.enc"
+            }
+            val shareDir = resolveSafeSubdirectory(cacheDir, "share", createIfMissing = true)
+                ?: return SafeFileWriteResult(file = null, error = "分享缓存目录不安全")
+            return copyFileAtomicallyToSafeChild(
+                baseDir = shareDir,
+                childName = safeName,
+                sourceFile = sourceFile,
+            )
+        }
+
+        internal fun prepareSafePdfPreviewFile(
+            cacheDir: File,
+            docId: String,
+            rawBytes: ByteArray?,
+            maxBytes: Int = MAX_BRIDGE_FILE_BYTES,
+        ): SafeFileWriteResult {
+            if (rawBytes == null || rawBytes.isEmpty()) {
+                return SafeFileWriteResult(file = null, error = "PDF 数据为空")
+            }
+            val limitMiB = maxOf(1, maxBytes / (1024 * 1024))
+            val tooLargeMsg = "PDF 文件过大（上限 $limitMiB MiB）"
+            if (rawBytes.size > maxBytes) {
+                return SafeFileWriteResult(file = null, error = tooLargeMsg, rejectedTooLarge = true)
+            }
+            val pdfDir = resolveSafeSubdirectory(cacheDir, "pdf_preview", createIfMissing = true)
+                ?: return SafeFileWriteResult(file = null, error = "PDF 预览缓存目录不安全")
+            return writeBytesAtomicallyToSafeChild(
+                baseDir = pdfDir,
+                childName = "$docId.pdf",
+                bytes = rawBytes,
+                maxBytes = maxBytes,
+                tooLargeMessage = tooLargeMsg,
+            )
+        }
 
         internal data class ValidatedAudioSource(
             val dataSource: String,

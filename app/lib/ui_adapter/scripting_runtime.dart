@@ -321,6 +321,99 @@ class _ScRegExpMatch extends ListBase<Object?> {
   }
 }
 
+enum _ScTypedArrayKind {
+  int8('Int8Array', 1, false),
+  int16('Int16Array', 2, false),
+  uint16('Uint16Array', 2, false),
+  int32('Int32Array', 4, false),
+  uint32('Uint32Array', 4, false),
+  float32('Float32Array', 4, true),
+  float64('Float64Array', 8, true);
+
+  const _ScTypedArrayKind(this.typeName, this.bytesPerElement, this.isFloat);
+
+  final String typeName;
+  final int bytesPerElement;
+  final bool isFloat;
+}
+
+/// Fixed-length ECMA-262 numeric TypedArray (`Int8Array`, `Int16Array`,
+/// `Uint16Array`, `Int32Array`, `Uint32Array`, `Float32Array`, `Float64Array`)
+/// exposing safe coerced element writes and Dart [List] interoperability.
+class _ScTypedArray extends ListBase<Object?> {
+  _ScTypedArray.filled(this.kind, int length)
+      : _intData = kind.isFloat ? null : List<int>.filled(length, 0),
+        _doubleData = kind.isFloat ? List<double>.filled(length, 0.0) : null;
+
+  _ScTypedArray.fromCoercedInts(this.kind, List<int> data)
+      : _intData = data,
+        _doubleData = null;
+
+  _ScTypedArray.fromCoercedDoubles(this.kind, List<double> data)
+      : _intData = null,
+        _doubleData = data;
+
+  final _ScTypedArrayKind kind;
+  final List<int>? _intData;
+  final List<double>? _doubleData;
+
+  int get bytesPerElement => kind.bytesPerElement;
+  int get byteOffset => 0;
+  int get byteLength => length * kind.bytesPerElement;
+
+  _ScTypedArray clone() {
+    if (_intData != null) {
+      return _ScTypedArray.fromCoercedInts(kind, List<int>.of(_intData, growable: false));
+    }
+    return _ScTypedArray.fromCoercedDoubles(kind, List<double>.of(_doubleData!, growable: false));
+  }
+
+  _ScTypedArray sliceRange(int start, int end) {
+    final count = end - start;
+    if (_intData != null) {
+      final out = List<int>.filled(count, 0);
+      for (var i = 0; i < count; i++) {
+        out[i] = _intData[start + i];
+      }
+      return _ScTypedArray.fromCoercedInts(kind, out);
+    }
+    final src = _doubleData!;
+    final out = List<double>.filled(count, 0.0);
+    for (var i = 0; i < count; i++) {
+      out[i] = src[start + i];
+    }
+    return _ScTypedArray.fromCoercedDoubles(kind, out);
+  }
+
+  @override
+  int get length => _intData?.length ?? _doubleData!.length;
+
+  @override
+  set length(int newLength) {
+    ScriptingEngine._throwJsTypeError(
+      'Cannot redefine property: length on ${kind.typeName}',
+    );
+  }
+
+  @override
+  num operator [](int index) {
+    final ints = _intData;
+    if (ints != null) return ints[index];
+    return _doubleData![index];
+  }
+
+  @override
+  void operator []=(int index, Object? value) {
+    if (index < 0 || index >= length) return;
+    final ints = _intData;
+    if (ints != null) {
+      ints[index] = ScriptingEngine._coerceTypedArrayInt(kind, value);
+    } else {
+      _doubleData![index] = ScriptingEngine._jsToNumber(value).toDouble();
+    }
+  }
+}
+
 /// JS-compatible RegExp wrapper preserving flags (`d`, `g`, `i`, `m`, `s`, `u`, `v`, `y`) alongside Dart's [RegExp].
 class _ScRegExp {
   _ScRegExp(String source, this.flags)
@@ -3390,6 +3483,7 @@ class ScriptingEngine extends ChangeNotifier {
         }),
         'toString': ScriptingHostFunction.withThis((thisObj, _) {
           if (thisObj == null) return '[object Null]';
+          if (thisObj is _ScTypedArray) return '[object ${thisObj.kind.typeName}]';
           if (thisObj is List) return '[object Array]';
           if (thisObj is String) return '[object String]';
           if (thisObj is num) return '[object Number]';
@@ -3446,9 +3540,10 @@ class ScriptingEngine extends ChangeNotifier {
 
     env.define('Array', <String, Object?>{
       '__gb_builtin_type__': 'Array',
-      'isArray': ScriptingHostFunction.sync((a) => a.isNotEmpty && a.first is List),
+      'isArray': ScriptingHostFunction.sync((a) => a.isNotEmpty && a.first is List && a.first is! _ScTypedArray),
       'of': ScriptingHostFunction.sync((a) => List<Object?>.from(a)),
       'from': ScriptingHostFunction.sync((a) {
+        _tickStep();
         if (a.isEmpty || a.first == null) {
           _throwJsTypeError('Cannot convert undefined or null to object');
         }
@@ -3464,14 +3559,22 @@ class ScriptingEngine extends ChangeNotifier {
         List<Object?> list;
         final extracted = _extractIterable(src);
         if (extracted != null) {
+          if (extracted.length > _maxArrayLength) {
+            _throwJsRangeError('Array.from: maximum array length exceeded');
+          }
+          _consumeSteps(extracted.length >> 4);
           list = List<Object?>.from(extracted);
         } else if (src is String) {
-          list = _iterateStringCodePoints(src);
+          list = _iterateStringCodePoints(src, methodName: 'Array.from');
         } else if (src is Map || src is _ScProxy || src is ScriptingCallable) {
           final rawLength = _getProperty(src, 'length');
           final len = _toSafeInt(rawLength, fallback: 0, min: 0, max: 10000);
           list = <Object?>[
-            for (var i = 0; i < len; i++) _getProperty(src, '$i'),
+            for (var i = 0; i < len; i++)
+              () {
+                _tickStep();
+                return _getProperty(src, '$i');
+              }(),
           ];
         } else {
           list = <Object?>[];
@@ -3479,7 +3582,10 @@ class ScriptingEngine extends ChangeNotifier {
         if (mapper != null) {
           return <Object?>[
             for (var i = 0; i < list.length; i++)
-              mapper.callSync(<Object?>[list[i], i], thisObj: thisArg),
+              () {
+                _tickStep();
+                return mapper!.callSync(<Object?>[list[i], i], thisObj: thisArg);
+              }(),
           ];
         }
         return list;
@@ -4572,6 +4678,7 @@ class ScriptingEngine extends ChangeNotifier {
       '__gb_builtin_type__': 'ArrayBuffer',
       'isView': ScriptingHostFunction.sync((a) {
         final v = a.firstOrNull;
+        if (v is _ScTypedArray) return true;
         if (v is! Map) return false;
         if (v.containsKey('__gb_array_buffer__') || v.containsKey('__gb_arraybuffer__')) {
           return false;
@@ -4579,107 +4686,61 @@ class ScriptingEngine extends ChangeNotifier {
         return v.containsKey('__gb_uint8__') || v.containsKey('__gb_data_view__');
       }),
       '__ctor__': ScriptingHostFunction.sync((a) {
-        final ab = _createUint8Array(a.isNotEmpty ? _toSafeInt(a.first, min: 0, max: 1 << 20) : 0);
+        final len = a.isNotEmpty ? _resolveBufferLength(a.first, 'ArrayBuffer') : 0;
+        final ab = _createUint8Array(len);
         ab['__gb_array_buffer__'] = ab['__gb_uint8__'];
         return ab;
       }),
     });
-    env.define('Float32Array', <String, Object?>{
-      '__gb_builtin_type__': 'Float32Array',
-      'from': ScriptingHostFunction.sync((a) => _extractIterable(a.firstOrNull)?.map((e) => _jsToNumber(e).toDouble()).toList() ?? <double>[]),
-      '__ctor__': ScriptingHostFunction.sync((a) {
-        final raw = a.firstOrNull;
-        if (raw is num) return List<double>.filled(_toSafeInt(raw, min: 0, max: 1 << 18), 0.0);
-        return _extractIterable(raw)?.map((e) => _jsToNumber(e).toDouble()).toList() ?? <double>[];
-      }),
-    });
-    env.define('Float64Array', <String, Object?>{
-      '__gb_builtin_type__': 'Float64Array',
-      'from': ScriptingHostFunction.sync((a) => _extractIterable(a.firstOrNull)?.map((e) => _jsToNumber(e).toDouble()).toList() ?? <double>[]),
-      '__ctor__': ScriptingHostFunction.sync((a) {
-        final raw = a.firstOrNull;
-        if (raw is num) return List<double>.filled(_toSafeInt(raw, min: 0, max: 1 << 18), 0.0);
-        return _extractIterable(raw)?.map((e) => _jsToNumber(e).toDouble()).toList() ?? <double>[];
-      }),
-    });
-    env.define('Int32Array', <String, Object?>{
-      '__gb_builtin_type__': 'Int32Array',
-      'BYTES_PER_ELEMENT': 4,
-      'from': ScriptingHostFunction.sync((a) => _extractIterable(a.firstOrNull)?.map((e) => _toInt32(_jsToNumber(e))).toList() ?? <int>[]),
-      '__ctor__': ScriptingHostFunction.sync((a) {
-        final raw = a.firstOrNull;
-        if (raw is num) return List<int>.filled(_toSafeInt(raw, min: 0, max: 1 << 18), 0);
-        return _extractIterable(raw)?.map((e) => _toInt32(_jsToNumber(e))).toList() ?? <int>[];
-      }),
-    });
-    env.define('Uint32Array', <String, Object?>{
-      '__gb_builtin_type__': 'Uint32Array',
-      'BYTES_PER_ELEMENT': 4,
-      'from': ScriptingHostFunction.sync((a) => _extractIterable(a.firstOrNull)?.map((e) => _toUint32(_jsToNumber(e))).toList() ?? <int>[]),
-      '__ctor__': ScriptingHostFunction.sync((a) {
-        final raw = a.firstOrNull;
-        if (raw is num) return List<int>.filled(_toSafeInt(raw, min: 0, max: 1 << 18), 0);
-        return _extractIterable(raw)?.map((e) => _toUint32(_jsToNumber(e))).toList() ?? <int>[];
-      }),
-    });
-    env.define('Uint16Array', <String, Object?>{
-      '__gb_builtin_type__': 'Uint16Array',
-      'BYTES_PER_ELEMENT': 2,
-      'from': ScriptingHostFunction.sync((a) => _extractIterable(a.firstOrNull)?.map((e) => _toUint32(_jsToNumber(e)) & 0xFFFF).toList() ?? <int>[]),
-      '__ctor__': ScriptingHostFunction.sync((a) {
-        final raw = a.firstOrNull;
-        if (raw is num) return List<int>.filled(_toSafeInt(raw, min: 0, max: 1 << 18), 0);
-        return _extractIterable(raw)?.map((e) => _toUint32(_jsToNumber(e)) & 0xFFFF).toList() ?? <int>[];
-      }),
-    });
-    env.define('Int16Array', <String, Object?>{
-      '__gb_builtin_type__': 'Int16Array',
-      'BYTES_PER_ELEMENT': 2,
-      'from': ScriptingHostFunction.sync((a) => _extractIterable(a.firstOrNull)?.map((e) {
-            final v = _toUint32(_jsToNumber(e)) & 0xFFFF;
-            return v >= 0x8000 ? v - 0x10000 : v;
-          }).toList() ?? <int>[]),
-      '__ctor__': ScriptingHostFunction.sync((a) {
-        final raw = a.firstOrNull;
-        if (raw is num) return List<int>.filled(_toSafeInt(raw, min: 0, max: 1 << 18), 0);
-        return _extractIterable(raw)?.map((e) {
-              final v = _toUint32(_jsToNumber(e)) & 0xFFFF;
-              return v >= 0x8000 ? v - 0x10000 : v;
-            }).toList() ?? <int>[];
-      }),
-    });
-    env.define('Int8Array', <String, Object?>{
-      '__gb_builtin_type__': 'Int8Array',
-      'BYTES_PER_ELEMENT': 1,
-      'from': ScriptingHostFunction.sync((a) => _extractIterable(a.firstOrNull)?.map((e) {
-            final v = _toByte(e);
-            return v >= 0x80 ? v - 0x100 : v;
-          }).toList() ?? <int>[]),
-      '__ctor__': ScriptingHostFunction.sync((a) {
-        final raw = a.firstOrNull;
-        if (raw is num) return List<int>.filled(_toSafeInt(raw, min: 0, max: 1 << 18), 0);
-        return _extractIterable(raw)?.map((e) {
-              final v = _toByte(e);
-              return v >= 0x80 ? v - 0x100 : v;
-            }).toList() ?? <int>[];
-      }),
-    });
+    for (final kind in _ScTypedArrayKind.values) {
+      env.define(kind.typeName, <String, Object?>{
+        '__gb_builtin_type__': kind.typeName,
+        'BYTES_PER_ELEMENT': kind.bytesPerElement,
+        'from': ScriptingHostFunction.sync((a) {
+          final raw = a.firstOrNull;
+          final mapFn = a.length > 1 && a[1] != null ? _asCallable(a[1]) : null;
+          if (a.length > 1 && a[1] != null && mapFn == null) {
+            _throwJsTypeError('${_toJsString(a[1])} is not a function');
+          }
+          final thisArg = a.length > 2 ? a[2] : null;
+          return _createNumericTypedArray(
+            kind,
+            raw,
+            fromMode: true,
+            mapFn: mapFn,
+            thisArg: thisArg,
+          );
+        }),
+        'of': ScriptingHostFunction.sync((a) => _createNumericTypedArray(kind, a, fromMode: true)),
+        '__ctor__': ScriptingHostFunction.sync((a) => _createNumericTypedArray(kind, a.firstOrNull)),
+      });
+    }
     env.define('Uint8ClampedArray', <String, Object?>{
       '__gb_builtin_type__': 'Uint8ClampedArray',
       'BYTES_PER_ELEMENT': 1,
       'from': ScriptingHostFunction.sync((a) {
+        _tickStep();
         final raw = a.firstOrNull;
         final mapFn = a.length > 1 && a[1] != null ? _asCallable(a[1]) : null;
         if (a.length > 1 && a[1] != null && mapFn == null) {
           _throwJsTypeError('${_toJsString(a[1])} is not a function');
         }
         final thisArg = a.length > 2 ? a[2] : null;
-        final items = _extractIterable(raw) ?? (raw is String ? _iterateStringCodePoints(raw) : null);
+        final items = _extractIterable(raw) ??
+            (raw is String
+                ? _iterateStringCodePoints(raw, methodName: 'Uint8ClampedArray.from')
+                : null);
         if (items == null) return _createUint8ClampedArray(raw);
+        if (items.length > _maxBufferLength) {
+          _throwJsRangeError('Uint8ClampedArray.from: maximum buffer length exceeded');
+        }
         if (mapFn != null) {
           final mapped = <Object?>[
             for (var i = 0; i < items.length; i++)
-              mapFn.callSync(<Object?>[items[i], i], thisObj: thisArg),
+              () {
+                _tickStep();
+                return mapFn.callSync(<Object?>[items[i], i], thisObj: thisArg);
+              }(),
           ];
           return _createUint8ClampedArray(mapped);
         }
@@ -5426,27 +5487,45 @@ class ScriptingEngine extends ChangeNotifier {
         return <String, Object?>{
           'Buffer': <String, Object?>{
             'from': ScriptingHostFunction.sync((a) {
+              _tickStep();
               final first = a.firstOrNull;
               final enc = a.length > 1 ? (a[1]?.toString().toLowerCase() ?? 'utf8') : 'utf8';
               if (first is String) {
                 if (enc == 'base64' || enc == 'base64url') {
+                  _consumeSteps(1 + (first.length >> 6));
                   return _createUint8Array(
                     _decodeBase64Bytes(first, isUrl: enc == 'base64url'),
                   );
                 }
                 if (enc == 'hex') {
+                  final byteLen = first.length ~/ 2;
+                  if (byteLen > _maxBufferLength) {
+                    _throwJsRangeError('Buffer.from: maximum buffer length exceeded');
+                  }
+                  _consumeSteps(1 + (byteLen >> 6));
                   final out = <int>[];
                   for (var i = 0; i + 1 < first.length; i += 2) {
                     out.add(int.tryParse(first.substring(i, i + 2), radix: 16) ?? 0);
                   }
                   return _createUint8Array(out);
                 }
-                return _createUint8Array(utf8.encode(first));
+                _consumeSteps(1 + (first.length >> 6));
+                final encoded = utf8.encode(first);
+                if (encoded.length > _maxBufferLength) {
+                  _throwJsRangeError('Buffer.from: maximum buffer length exceeded');
+                }
+                return _createUint8Array(encoded);
               }
               return _createUint8Array(first);
             }),
-            'alloc': ScriptingHostFunction.sync((a) => _createUint8Array(a.isNotEmpty ? _toSafeInt(a.first, min: 0, max: _maxBufferLength) : 0)),
-            'allocUnsafe': ScriptingHostFunction.sync((a) => _createUint8Array(a.isNotEmpty ? _toSafeInt(a.first, min: 0, max: _maxBufferLength) : 0)),
+            'alloc': ScriptingHostFunction.sync((a) {
+              final len = a.isNotEmpty ? _resolveBufferLength(a.first, 'Buffer.alloc') : 0;
+              return _createUint8Array(len);
+            }),
+            'allocUnsafe': ScriptingHostFunction.sync((a) {
+              final len = a.isNotEmpty ? _resolveBufferLength(a.first, 'Buffer.allocUnsafe') : 0;
+              return _createUint8Array(len);
+            }),
             'concat': ScriptingHostFunction.sync((a) {
               _tickStep();
               final list = a.isNotEmpty && a.first is List ? a.first as List : const <Object?>[];
@@ -6336,13 +6415,40 @@ class ScriptingEngine extends ChangeNotifier {
   }
 
   /// Iterates a JS string by Unicode code points (preserving surrogate pairs
-  /// and lone surrogates in order) per ECMA-262 `%StringIteratorPrototype%`.
-  static List<Object?> _iterateStringCodePoints(String s) {
+  /// and lone surrogates in order) per ECMA-262 `%StringIteratorPrototype%`,
+  /// bounded by [_maxArrayLength] and engine step accounting.
+  List<Object?> _iterateStringCodePoints(
+    String s, {
+    String methodName = 'String[Symbol.iterator]',
+  }) =>
+      _iterateStringCodePointsBounded(
+        s,
+        maxLength: _maxArrayLength,
+        consumeSteps: _consumeSteps,
+        methodName: methodName,
+      );
+
+  static List<Object?> _iterateStringCodePointsBounded(
+    String s, {
+    int? maxLength = _maxArrayLength,
+    void Function(int)? consumeSteps,
+    String methodName = 'String[Symbol.iterator]',
+  }) {
+    consumeSteps?.call(1);
     if (s.isEmpty) return <Object?>[];
-    final out = <Object?>[];
     final len = s.length;
+    if (maxLength != null && (len + 1) ~/ 2 > maxLength) {
+      _throwJsRangeError('$methodName: maximum array length exceeded');
+    }
+    final out = <Object?>[];
     var i = 0;
     while (i < len) {
+      if (maxLength != null && out.length >= maxLength) {
+        _throwJsRangeError('$methodName: maximum array length exceeded');
+      }
+      if ((out.length & 0xF) == 0) {
+        consumeSteps?.call(1);
+      }
       final first = s.codeUnitAt(i);
       if (first >= 0xD800 && first <= 0xDBFF && i + 1 < len) {
         final second = s.codeUnitAt(i + 1);
@@ -6890,6 +6996,12 @@ class ScriptingEngine extends ChangeNotifier {
         seen[value] = copy;
         return copy;
       }
+      if (value is _ScTypedArray) {
+        _consumeSteps(1 + (value.length >> 6));
+        final cloned = value.clone();
+        seen[value] = cloned;
+        return cloned;
+      }
       if (value is List) {
         final out = <Object?>[];
         seen[value] = out;
@@ -7073,7 +7185,8 @@ class ScriptingEngine extends ChangeNotifier {
         return out;
       }
     }
-    final extracted = _extractIterable(iter) ?? (iter is String ? _iterateStringCodePoints(iter) : null);
+    final extracted = _extractIterable(iter) ??
+        (iter is String ? _iterateStringCodePointsBounded(iter) : null);
     if (extracted != null) return extracted;
     _throwJsTypeError('Set-like keys() did not return an iterator');
   }
@@ -8025,11 +8138,260 @@ class ScriptingEngine extends ChangeNotifier {
     return obj;
   }
 
+  _ScTypedArray _createNumericTypedArray(
+    _ScTypedArrayKind kind,
+    Object? raw, {
+    bool fromMode = false,
+    ScriptingCallable? mapFn,
+    Object? thisArg,
+  }) {
+    if (raw == null) {
+      _tickStep();
+      return _ScTypedArray.filled(kind, 0);
+    }
+    if (!fromMode && (raw is num || raw is String)) {
+      final len = _resolveTypedArrayLength(raw, kind.typeName);
+      _consumeSteps(1 + (len >> 6));
+      return _ScTypedArray.filled(kind, len);
+    }
+    final items = _extractIterable(raw) ??
+        (fromMode && raw is String
+            ? _iterateStringCodePoints(raw, methodName: '${kind.typeName}.from')
+            : null);
+    if (items == null) {
+      _tickStep();
+      return _ScTypedArray.filled(kind, 0);
+    }
+    if (items.length > _maxArrayLength) {
+      _throwJsRangeError('${kind.typeName}: maximum array length exceeded');
+    }
+    _consumeSteps(1 + (items.length >> 6));
+    if (kind.isFloat) {
+      final data = List<double>.filled(items.length, 0.0);
+      for (var i = 0; i < items.length; i++) {
+        final v = mapFn != null
+            ? () {
+                _tickStep();
+                return mapFn.callSync(<Object?>[items[i], i], thisObj: thisArg);
+              }()
+            : items[i];
+        data[i] = _jsToNumber(v).toDouble();
+      }
+      return _ScTypedArray.fromCoercedDoubles(kind, data);
+    }
+    final data = List<int>.filled(items.length, 0);
+    for (var i = 0; i < items.length; i++) {
+      final v = mapFn != null
+          ? () {
+              _tickStep();
+              return mapFn.callSync(<Object?>[items[i], i], thisObj: thisArg);
+            }()
+          : items[i];
+      data[i] = _coerceTypedArrayInt(kind, v);
+    }
+    return _ScTypedArray.fromCoercedInts(kind, data);
+  }
+
   Map<String, Object?> _createUint8Array(Object? init) =>
       createJsUint8Array(init, consumeSteps: _consumeSteps);
 
   Map<String, Object?> _createUint8ClampedArray(Object? init) =>
       createJsUint8Array(init, clamped: true, consumeSteps: _consumeSteps);
+
+  static ScriptingHostFunction? _buildUint8ArrayMethod(
+    Map<String, Object?> obj,
+    List<int> bytes,
+    String name, {
+    required bool clamped,
+    void Function(int)? consumeSteps,
+  }) {
+    final coerce = clamped ? _toUint8Clamp : _toByte;
+    switch (name) {
+      case 'fill':
+        return ScriptingHostFunction.sync((a) {
+          final val = a.isNotEmpty ? coerce(a[0]) : 0;
+          final len = bytes.length;
+          var s = a.length > 1 && a[1] != null ? _toSafeInt(a[1], min: -len, max: len) : 0;
+          var e = a.length > 2 && a[2] != null ? _toSafeInt(a[2], min: -len, max: len) : len;
+          if (s < 0) s = (len + s).clamp(0, len);
+          if (e < 0) e = (len + e).clamp(0, len);
+          s = s.clamp(0, len);
+          e = e.clamp(s, len);
+          consumeSteps?.call(1 + ((e - s) >> 6));
+          for (var i = s; i < e; i++) {
+            bytes[i] = val;
+          }
+          return obj;
+        });
+      case 'slice':
+      case 'subarray':
+        return ScriptingHostFunction.sync((a) {
+          final len = bytes.length;
+          var s = a.isNotEmpty ? _toSafeInt(a[0], min: -len, max: len) : 0;
+          var e = a.length > 1 && a[1] != null ? _toSafeInt(a[1], min: -len, max: len) : len;
+          if (s < 0) s = (len + s).clamp(0, len);
+          if (e < 0) e = (len + e).clamp(0, len);
+          s = s.clamp(0, len);
+          e = e.clamp(s, len);
+          consumeSteps?.call(1 + ((e - s) >> 6));
+          return createJsUint8Array(
+            bytes.sublist(s, e),
+            clamped: clamped,
+            consumeSteps: consumeSteps,
+          );
+        });
+      case 'set':
+        return ScriptingHostFunction.sync((a) {
+          final src = _extractIterable(a.firstOrNull);
+          final offset = a.length > 1 ? _toSafeInt(a[1], min: 0, max: bytes.length) : 0;
+          if (src != null) {
+            final count = math.min(src.length, bytes.length - offset);
+            consumeSteps?.call(1 + (count >> 6));
+            for (var i = 0; i < count; i++) {
+              bytes[offset + i] = coerce(src[i]);
+            }
+          } else {
+            consumeSteps?.call(1);
+          }
+          return null;
+        });
+      case 'indexOf':
+        return ScriptingHostFunction.sync((a) {
+          consumeSteps?.call(1);
+          if (a.isEmpty) return -1;
+          final from = _resolveArrayFromIndex(a, bytes.length);
+          if (from == null) return -1;
+          final needle = _toUint8SearchTarget(a[0]);
+          if (needle == null) return -1;
+          consumeSteps?.call((bytes.length - from) >> 6);
+          return bytes.indexOf(needle, from);
+        });
+      case 'includes':
+        return ScriptingHostFunction.sync((a) {
+          consumeSteps?.call(1);
+          if (a.isEmpty) return false;
+          final from = _resolveArrayFromIndex(a, bytes.length);
+          if (from == null) return false;
+          final needle = _toUint8SearchTarget(a[0]);
+          if (needle == null) return false;
+          consumeSteps?.call((bytes.length - from) >> 6);
+          return bytes.indexOf(needle, from) != -1;
+        });
+      case 'join':
+        return ScriptingHostFunction.sync((a) {
+          final sep = a.isNotEmpty && a.first != null
+              ? _toJsString(
+                  a.first,
+                  onStep: consumeSteps != null ? () => consumeSteps(1) : null,
+                )
+              : ',';
+          return _joinJsUint8Array(
+            bytes,
+            sep,
+            methodName: 'Uint8Array.prototype.join',
+            consumeSteps: consumeSteps,
+          );
+        });
+      case 'forEach':
+        return ScriptingHostFunction.sync((a) {
+          consumeSteps?.call(1);
+          final fn = _asCallable(a.firstOrNull);
+          if (fn != null) {
+            for (var i = 0; i < bytes.length; i++) {
+              consumeSteps?.call(1);
+              fn.callSync([bytes[i], i, obj]);
+            }
+          }
+          return null;
+        });
+      case 'map':
+        return ScriptingHostFunction.sync((a) {
+          consumeSteps?.call(1);
+          final fn = _asCallable(a.firstOrNull);
+          if (fn == null) {
+            return createJsUint8Array(
+              bytes,
+              clamped: clamped,
+              consumeSteps: consumeSteps,
+            );
+          }
+          final out = <int>[];
+          for (var i = 0; i < bytes.length; i++) {
+            consumeSteps?.call(1);
+            out.add(coerce(fn.callSync([bytes[i], i, obj])));
+          }
+          return createJsUint8Array(
+            out,
+            clamped: clamped,
+            consumeSteps: consumeSteps,
+          );
+        });
+      case 'filter':
+        return ScriptingHostFunction.sync((a) {
+          consumeSteps?.call(1);
+          final fn = _asCallable(a.firstOrNull);
+          if (fn == null) {
+            return createJsUint8Array(
+              const <int>[],
+              clamped: clamped,
+              consumeSteps: consumeSteps,
+            );
+          }
+          final out = <int>[];
+          for (var i = 0; i < bytes.length; i++) {
+            consumeSteps?.call(1);
+            if (_isTruthy(fn.callSync([bytes[i], i, obj]))) {
+              out.add(bytes[i]);
+            }
+          }
+          return createJsUint8Array(
+            out,
+            clamped: clamped,
+            consumeSteps: consumeSteps,
+          );
+        });
+      case 'every':
+        return ScriptingHostFunction.sync((a) {
+          consumeSteps?.call(1);
+          final fn = _asCallable(a.firstOrNull);
+          if (fn == null) return true;
+          for (var i = 0; i < bytes.length; i++) {
+            consumeSteps?.call(1);
+            if (!_isTruthy(fn.callSync([bytes[i], i, obj]))) return false;
+          }
+          return true;
+        });
+      case 'some':
+        return ScriptingHostFunction.sync((a) {
+          consumeSteps?.call(1);
+          final fn = _asCallable(a.firstOrNull);
+          if (fn == null) return false;
+          for (var i = 0; i < bytes.length; i++) {
+            consumeSteps?.call(1);
+            if (_isTruthy(fn.callSync([bytes[i], i, obj]))) return true;
+          }
+          return false;
+        });
+      case 'at':
+        return ScriptingHostFunction.sync((a) {
+          consumeSteps?.call(1);
+          final idx = a.isNotEmpty ? _toSafeInt(a[0]) : 0;
+          final norm = idx < 0 ? bytes.length + idx : idx;
+          return (norm >= 0 && norm < bytes.length) ? bytes[norm] : null;
+        });
+      case 'toString':
+        return ScriptingHostFunction.sync(
+          (_) => _joinJsUint8Array(
+            bytes,
+            ',',
+            methodName: 'Uint8Array.prototype.toString',
+            consumeSteps: consumeSteps,
+          ),
+        );
+      default:
+        return null;
+    }
+  }
 
   /// Creates a Web/Scripting-standard `Uint8Array` (or `Uint8ClampedArray`) JS object.
   static Map<String, Object?> createJsUint8Array(
@@ -8037,167 +8399,59 @@ class ScriptingEngine extends ChangeNotifier {
     bool clamped = false,
     void Function(int)? consumeSteps,
   }) {
+    final typeName = clamped ? 'Uint8ClampedArray' : 'Uint8Array';
     final coerce = clamped ? _toUint8Clamp : _toByte;
     final bytes = <int>[];
     if (init is num) {
-      final n = _toSafeInt(init, min: 0, max: 1024 * 1024);
+      final n = _resolveBufferLength(init, typeName);
+      consumeSteps?.call(1 + (n >> 6));
       bytes.addAll(List<int>.filled(n, 0));
     } else {
       final iter = _extractIterable(init);
       if (iter != null) {
+        if (iter.length > _maxBufferLength) {
+          _throwJsRangeError('$typeName: maximum buffer length exceeded');
+        }
+        consumeSteps?.call(1 + (iter.length >> 6));
         for (final v in iter) {
           bytes.add(coerce(v));
         }
+      } else {
+        consumeSteps?.call(1);
       }
     }
-    late final Map<String, Object?> obj;
-    obj = <String, Object?>{
+    final obj = <String, Object?>{
       '__gb_uint8__': bytes,
       if (clamped) '__gb_uint8_clamped__': true,
       if (consumeSteps != null) '__gb_uint8_step_bound__': true,
       'buffer': bytes,
       'byteOffset': 0,
       'byteLength': bytes.length,
-      'fill': ScriptingHostFunction.sync((a) {
-        final val = a.isNotEmpty ? coerce(a[0]) : 0;
-        final len = bytes.length;
-        var s = a.length > 1 && a[1] != null ? _toSafeInt(a[1], min: -len, max: len) : 0;
-        var e = a.length > 2 && a[2] != null ? _toSafeInt(a[2], min: -len, max: len) : len;
-        if (s < 0) s = (len + s).clamp(0, len);
-        if (e < 0) e = (len + e).clamp(0, len);
-        s = s.clamp(0, len);
-        e = e.clamp(s, len);
-        for (var i = s; i < e; i++) {
-          bytes[i] = val;
-        }
-        return obj;
-      }),
-      'slice': ScriptingHostFunction.sync((a) {
-        final len = bytes.length;
-        var s = a.isNotEmpty ? _toSafeInt(a[0], min: -len, max: len) : 0;
-        var e = a.length > 1 && a[1] != null ? _toSafeInt(a[1], min: -len, max: len) : len;
-        if (s < 0) s = (len + s).clamp(0, len);
-        if (e < 0) e = (len + e).clamp(0, len);
-        s = s.clamp(0, len);
-        e = e.clamp(s, len);
-        return createJsUint8Array(
-          bytes.sublist(s, e),
-          clamped: clamped,
-          consumeSteps: consumeSteps,
-        );
-      }),
-      'subarray': ScriptingHostFunction.sync((a) {
-        final len = bytes.length;
-        var s = a.isNotEmpty ? _toSafeInt(a[0], min: -len, max: len) : 0;
-        var e = a.length > 1 && a[1] != null ? _toSafeInt(a[1], min: -len, max: len) : len;
-        if (s < 0) s = (len + s).clamp(0, len);
-        if (e < 0) e = (len + e).clamp(0, len);
-        s = s.clamp(0, len);
-        e = e.clamp(s, len);
-        return createJsUint8Array(
-          bytes.sublist(s, e),
-          clamped: clamped,
-          consumeSteps: consumeSteps,
-        );
-      }),
-      'set': ScriptingHostFunction.sync((a) {
-        final src = _extractIterable(a.firstOrNull);
-        final offset = a.length > 1 ? _toSafeInt(a[1], min: 0, max: bytes.length) : 0;
-        if (src != null) {
-          for (var i = 0; i < src.length && offset + i < bytes.length; i++) {
-            bytes[offset + i] = coerce(src[i]);
-          }
-        }
-        return null;
-      }),
-      'indexOf': ScriptingHostFunction.sync((a) {
-        if (a.isEmpty) return -1;
-        final from = _resolveArrayFromIndex(a, bytes.length);
-        if (from == null) return -1;
-        final needle = _toUint8SearchTarget(a[0]);
-        if (needle == null) return -1;
-        return bytes.indexOf(needle, from);
-      }),
-      'includes': ScriptingHostFunction.sync((a) {
-        if (a.isEmpty) return false;
-        final from = _resolveArrayFromIndex(a, bytes.length);
-        if (from == null) return false;
-        final needle = _toUint8SearchTarget(a[0]);
-        if (needle == null) return false;
-        return bytes.indexOf(needle, from) != -1;
-      }),
-      'join': ScriptingHostFunction.sync((a) {
-        final sep = a.isNotEmpty && a.first != null
-            ? _toJsString(
-                a.first,
-                onStep: consumeSteps != null ? () => consumeSteps(1) : null,
-              )
-            : ',';
-        return _joinJsUint8Array(
-          bytes,
-          sep,
-          methodName: 'Uint8Array.prototype.join',
-          consumeSteps: consumeSteps,
-        );
-      }),
-      'forEach': ScriptingHostFunction.sync((a) {
-        final fn = a.firstOrNull;
-        if (fn is ScriptingCallable) {
-          for (var i = 0; i < bytes.length; i++) {
-            fn.callSync([bytes[i], i, obj]);
-          }
-        }
-        return null;
-      }),
-      'map': ScriptingHostFunction.sync((a) {
-        final fn = a.firstOrNull;
-        if (fn is! ScriptingCallable) {
-          return createJsUint8Array(
-            bytes,
-            clamped: clamped,
-            consumeSteps: consumeSteps,
-          );
-        }
-        final out = <int>[];
-        for (var i = 0; i < bytes.length; i++) {
-          out.add(coerce(fn.callSync([bytes[i], i, obj])));
-        }
-        return createJsUint8Array(
-          out,
-          clamped: clamped,
-          consumeSteps: consumeSteps,
-        );
-      }),
-      'every': ScriptingHostFunction.sync((a) {
-        final fn = a.firstOrNull;
-        if (fn is! ScriptingCallable) return true;
-        for (var i = 0; i < bytes.length; i++) {
-          if (!_isTruthy(fn.callSync([bytes[i], i, obj]))) return false;
-        }
-        return true;
-      }),
-      'some': ScriptingHostFunction.sync((a) {
-        final fn = a.firstOrNull;
-        if (fn is! ScriptingCallable) return false;
-        for (var i = 0; i < bytes.length; i++) {
-          if (_isTruthy(fn.callSync([bytes[i], i, obj]))) return true;
-        }
-        return false;
-      }),
-      'at': ScriptingHostFunction.sync((a) {
-        final idx = a.isNotEmpty ? _toSafeInt(a[0]) : 0;
-        final norm = idx < 0 ? bytes.length + idx : idx;
-        return (norm >= 0 && norm < bytes.length) ? bytes[norm] : null;
-      }),
-      'toString': ScriptingHostFunction.sync(
-        (_) => _joinJsUint8Array(
-          bytes,
-          ',',
-          methodName: 'Uint8Array.prototype.toString',
-          consumeSteps: consumeSteps,
-        ),
-      ),
     };
+    for (final methodName in const <String>[
+      'fill',
+      'slice',
+      'subarray',
+      'set',
+      'indexOf',
+      'includes',
+      'join',
+      'forEach',
+      'map',
+      'filter',
+      'every',
+      'some',
+      'at',
+      'toString',
+    ]) {
+      obj[methodName] = _buildUint8ArrayMethod(
+        obj,
+        bytes,
+        methodName,
+        clamped: clamped,
+        consumeSteps: consumeSteps,
+      );
+    }
     return obj;
   }
 
@@ -8931,11 +9185,22 @@ class ScriptingEngine extends ChangeNotifier {
           if (e.isSpread) {
             final iter = _extractIterable(v);
             if (iter != null) {
+              if (out.length + iter.length > _maxArrayLength) {
+                _throwJsRangeError('Array literal: maximum array length exceeded');
+              }
+              _consumeSteps(iter.length >> 4);
               out.addAll(iter);
             } else if (v is String) {
-              out.addAll(_iterateStringCodePoints(v));
+              final cps = _iterateStringCodePoints(v, methodName: 'Array literal');
+              if (out.length + cps.length > _maxArrayLength) {
+                _throwJsRangeError('Array literal: maximum array length exceeded');
+              }
+              out.addAll(cps);
             }
           } else {
+            if (out.length >= _maxArrayLength) {
+              _throwJsRangeError('Array literal: maximum array length exceeded');
+            }
             out.add(v);
           }
         }
@@ -10254,11 +10519,22 @@ class ScriptingEngine extends ChangeNotifier {
         if (e.isSpread) {
           final iter = _extractIterable(val);
           if (iter != null) {
+            if (out.length + iter.length > _maxArrayLength) {
+              _throwJsRangeError('Array literal: maximum array length exceeded');
+            }
+            _consumeSteps(iter.length >> 4);
             out.addAll(iter);
           } else if (val is String) {
-            out.addAll(_iterateStringCodePoints(val));
+            final cps = _iterateStringCodePoints(val, methodName: 'Array literal');
+            if (out.length + cps.length > _maxArrayLength) {
+              _throwJsRangeError('Array literal: maximum array length exceeded');
+            }
+            out.addAll(cps);
           }
         } else {
+          if (out.length >= _maxArrayLength) {
+            _throwJsRangeError('Array literal: maximum array length exceeded');
+          }
           out.add(val);
         }
       }
@@ -11099,11 +11375,22 @@ class ScriptingEngine extends ChangeNotifier {
         if (e.isSpread) {
           final iter = _extractIterable(val);
           if (iter != null) {
+            if (out.length + iter.length > _maxArrayLength) {
+              _throwJsRangeError('Array literal: maximum array length exceeded');
+            }
+            _consumeSteps(iter.length >> 4);
             out.addAll(iter);
           } else if (val is String) {
-            out.addAll(_iterateStringCodePoints(val));
+            final cps = _iterateStringCodePoints(val, methodName: 'Array literal');
+            if (out.length + cps.length > _maxArrayLength) {
+              _throwJsRangeError('Array literal: maximum array length exceeded');
+            }
+            out.addAll(cps);
           }
         } else {
+          if (out.length >= _maxArrayLength) {
+            _throwJsRangeError('Array literal: maximum array length exceeded');
+          }
           out.add(val);
         }
       }
@@ -11430,29 +11717,14 @@ class ScriptingEngine extends ChangeNotifier {
         final idx = _toIndexOrNull(prop);
         if (idx != null) return (idx >= 0 && idx < bytes.length) ? bytes[idx] : null;
         if (obj['__gb_uint8_step_bound__'] != true) {
-          if (key == 'join') {
-            return ScriptingHostFunction.sync((a) {
-              final sep = a.isNotEmpty && a.first != null
-                  ? _toJsString(a.first, onStep: _tickStep)
-                  : ',';
-              return _joinJsUint8Array(
-                bytes,
-                sep,
-                methodName: 'Uint8Array.prototype.join',
-                consumeSteps: _consumeSteps,
-              );
-            });
-          }
-          if (key == 'toString') {
-            return ScriptingHostFunction.sync(
-              (_) => _joinJsUint8Array(
-                bytes,
-                ',',
-                methodName: 'Uint8Array.prototype.toString',
-                consumeSteps: _consumeSteps,
-              ),
-            );
-          }
+          final boundMethod = _buildUint8ArrayMethod(
+            obj as Map<String, Object?>,
+            bytes,
+            key,
+            clamped: obj['__gb_uint8_clamped__'] == true,
+            consumeSteps: _consumeSteps,
+          );
+          if (boundMethod != null) return boundMethod;
         }
       }
       if (obj.containsKey('__gb_super__')) {
@@ -11517,6 +11789,15 @@ class ScriptingEngine extends ChangeNotifier {
       if (key == 'groups') return obj.groups;
       if (key == 'index') return obj.index;
       if (key == 'input') return obj.input;
+    }
+    if (obj is _ScTypedArray) {
+      if (key == 'length') return obj.length;
+      if (key == 'byteLength') return obj.byteLength;
+      if (key == 'byteOffset') return obj.byteOffset;
+      if (key == 'BYTES_PER_ELEMENT') return obj.bytesPerElement;
+      final idx = _toIndexOrNull(prop);
+      if (idx != null) return (idx >= 0 && idx < obj.length) ? obj[idx] : null;
+      return _typedArrayMethod(obj, key);
     }
     if (obj is List) {
       if (key == 'length') return obj.length;
@@ -11712,6 +11993,13 @@ class ScriptingEngine extends ChangeNotifier {
       obj[key] = value;
       return;
     }
+    if (obj is _ScTypedArray) {
+      final idx = _toIndexOrNull(prop);
+      if (idx != null && idx >= 0 && idx < obj.length) {
+        obj[idx] = value;
+      }
+      return;
+    }
     if (obj is List) {
       if (prop?.toString() == 'length') {
         final rawLen = _jsToNumber(value).toDouble();
@@ -11757,25 +12045,376 @@ class ScriptingEngine extends ChangeNotifier {
     }
   }
 
+  ScriptingHostFunction? _typedArrayMethod(_ScTypedArray arr, String name) {
+    switch (name) {
+      case 'fill':
+        return ScriptingHostFunction.sync((a) {
+          _tickStep();
+          final val = a.firstOrNull;
+          final len = arr.length;
+          var s = a.length > 1 && a[1] != null ? _toSafeInt(a[1], min: -len, max: len) : 0;
+          var e = a.length > 2 && a[2] != null ? _toSafeInt(a[2], min: -len, max: len) : len;
+          if (s < 0) s = (len + s).clamp(0, len);
+          if (e < 0) e = (len + e).clamp(0, len);
+          s = s.clamp(0, len);
+          e = e.clamp(s, len);
+          _consumeSteps((e - s) >> 6);
+          for (var i = s; i < e; i++) {
+            arr[i] = val;
+          }
+          return arr;
+        });
+      case 'subarray':
+      case 'slice':
+        return ScriptingHostFunction.sync((a) {
+          _tickStep();
+          final len = arr.length;
+          var start = a.isNotEmpty ? _toSafeInt(a[0], min: -len, max: len) : 0;
+          var end = a.length > 1 && a[1] != null ? _toSafeInt(a[1], min: -len, max: len) : len;
+          if (start < 0) start = (len + start).clamp(0, len);
+          if (end < 0) end = (len + end).clamp(0, len);
+          start = start.clamp(0, len);
+          end = end.clamp(start, len);
+          _consumeSteps((end - start) >> 6);
+          return arr.sliceRange(start, end);
+        });
+      case 'set':
+        return ScriptingHostFunction.sync((a) {
+          _tickStep();
+          final src = _extractIterable(a.firstOrNull);
+          final offset = a.length > 1 ? _toSafeInt(a[1], min: 0, max: arr.length) : 0;
+          if (src != null) {
+            final count = math.min(src.length, arr.length - offset);
+            _consumeSteps(count >> 6);
+            for (var i = 0; i < count; i++) {
+              arr[offset + i] = src[i];
+            }
+          }
+          return null;
+        });
+      case 'copyWithin':
+        return ScriptingHostFunction.sync((a) {
+          _tickStep();
+          final len = arr.length;
+          if (len == 0) return arr;
+          final relTarget = _toSafeInt(a.firstOrNull, min: -len, max: len);
+          final to = relTarget < 0 ? (len + relTarget).clamp(0, len) : relTarget.clamp(0, len);
+          final relStart = a.length > 1 ? _toSafeInt(a[1], min: -len, max: len) : 0;
+          final from = relStart < 0 ? (len + relStart).clamp(0, len) : relStart.clamp(0, len);
+          final relEnd = a.length > 2 && a[2] != null ? _toSafeInt(a[2], min: -len, max: len) : len;
+          final finalEnd = relEnd < 0 ? (len + relEnd).clamp(0, len) : relEnd.clamp(0, len);
+          var count = math.min(finalEnd - from, len - to);
+          if (count > 0) {
+            _consumeSteps(count >> 6);
+            var direction = 1;
+            var fromIdx = from;
+            var toIdx = to;
+            if (from < to && to < from + count) {
+              direction = -1;
+              fromIdx = from + count - 1;
+              toIdx = to + count - 1;
+            }
+            while (count > 0) {
+              arr[toIdx] = arr[fromIdx];
+              fromIdx += direction;
+              toIdx += direction;
+              count--;
+            }
+          }
+          return arr;
+        });
+      case 'reverse':
+        return ScriptingHostFunction.sync((_) {
+          _tickStep();
+          _consumeSteps(arr.length >> 4);
+          for (var l = 0, r = arr.length - 1; l < r; l++, r--) {
+            final tmp = arr[l];
+            arr[l] = arr[r];
+            arr[r] = tmp;
+          }
+          return arr;
+        });
+      case 'toReversed':
+        return ScriptingHostFunction.sync((_) {
+          _tickStep();
+          _consumeSteps(arr.length >> 4);
+          final copy = arr.clone();
+          for (var l = 0, r = copy.length - 1; l < r; l++, r--) {
+            final tmp = copy[l];
+            copy[l] = copy[r];
+            copy[r] = tmp;
+          }
+          return copy;
+        });
+      case 'with':
+        return ScriptingHostFunction.sync((a) {
+          _tickStep();
+          final len = arr.length;
+          final idx = _toSafeInt(a.firstOrNull);
+          final resolved = idx < 0 ? idx + len : idx;
+          if (resolved < 0 || resolved >= len) {
+            _throwJsRangeError('Invalid index : $idx');
+          }
+          _consumeSteps(len >> 4);
+          final copy = arr.clone();
+          copy[resolved] = a.length > 1 ? a[1] : null;
+          return copy;
+        });
+      case 'indexOf':
+        return ScriptingHostFunction.sync((a) {
+          _tickStep();
+          final start = _resolveArrayFromIndex(a, arr.length);
+          if (start == null) return -1;
+          final target = a.firstOrNull;
+          if (target is! num) return -1;
+          for (var i = start; i < arr.length; i++) {
+            if ((i & 0x3F) == 0) _tickStep();
+            if (_strictEq(arr[i], target)) return i;
+          }
+          return -1;
+        });
+      case 'lastIndexOf':
+        return ScriptingHostFunction.sync((a) {
+          _tickStep();
+          final start = _resolveArrayLastFromIndex(a, arr.length);
+          if (start == null) return -1;
+          final target = a.firstOrNull;
+          if (target is! num) return -1;
+          for (var i = start; i >= 0; i--) {
+            if ((i & 0x3F) == 0) _tickStep();
+            if (_strictEq(arr[i], target)) return i;
+          }
+          return -1;
+        });
+      case 'includes':
+        return ScriptingHostFunction.sync((a) {
+          _tickStep();
+          final start = _resolveArrayFromIndex(a, arr.length);
+          if (start == null) return false;
+          final target = a.firstOrNull;
+          if (target is! num) return false;
+          for (var i = start; i < arr.length; i++) {
+            if ((i & 0x3F) == 0) _tickStep();
+            if (_sameValueZero(arr[i], target)) return true;
+          }
+          return false;
+        });
+      case 'map':
+        return ScriptingHostFunction.sync((a) {
+          _tickStep();
+          final fn = _requireCallable(a.firstOrNull, '${arr.kind.typeName}.prototype.map');
+          final out = _ScTypedArray.filled(arr.kind, arr.length);
+          for (var i = 0; i < arr.length; i++) {
+            _tickStep();
+            out[i] = fn.callSync([arr[i], i, arr]);
+          }
+          return out;
+        });
+      case 'filter':
+        return ScriptingHostFunction.sync((a) {
+          _tickStep();
+          final fn = _requireCallable(a.firstOrNull, '${arr.kind.typeName}.prototype.filter');
+          final kept = <Object?>[];
+          for (var i = 0; i < arr.length; i++) {
+            _tickStep();
+            if (_isTruthy(fn.callSync([arr[i], i, arr]))) {
+              kept.add(arr[i]);
+            }
+          }
+          return _createNumericTypedArray(arr.kind, kept, fromMode: true);
+        });
+      case 'forEach':
+        return ScriptingHostFunction.sync((a) {
+          _tickStep();
+          final fn = _requireCallable(a.firstOrNull, '${arr.kind.typeName}.prototype.forEach');
+          for (var i = 0; i < arr.length; i++) {
+            _tickStep();
+            fn.callSync([arr[i], i, arr]);
+          }
+          return null;
+        });
+      case 'reduce':
+        return ScriptingHostFunction.sync((a) {
+          _tickStep();
+          final fn = _requireCallable(a.firstOrNull, '${arr.kind.typeName}.prototype.reduce');
+          final hasInit = a.length > 1;
+          if (!hasInit && arr.isEmpty) {
+            _throwJsTypeError('Reduce of empty array with no initial value');
+          }
+          Object? acc = hasInit ? a[1] : arr.first;
+          for (var i = hasInit ? 0 : 1; i < arr.length; i++) {
+            _tickStep();
+            acc = fn.callSync([acc, arr[i], i, arr]);
+          }
+          return acc;
+        });
+      case 'reduceRight':
+        return ScriptingHostFunction.sync((a) {
+          _tickStep();
+          final fn = _requireCallable(a.firstOrNull, '${arr.kind.typeName}.prototype.reduceRight');
+          final hasInit = a.length > 1;
+          if (!hasInit && arr.isEmpty) {
+            _throwJsTypeError('Reduce of empty array with no initial value');
+          }
+          Object? acc = hasInit ? a[1] : arr.last;
+          for (var i = hasInit ? arr.length - 1 : arr.length - 2; i >= 0; i--) {
+            _tickStep();
+            acc = fn.callSync([acc, arr[i], i, arr]);
+          }
+          return acc;
+        });
+      case 'find':
+        return ScriptingHostFunction.sync((a) {
+          _tickStep();
+          final fn = _requireCallable(a.firstOrNull, '${arr.kind.typeName}.prototype.find');
+          for (var i = 0; i < arr.length; i++) {
+            _tickStep();
+            if (_isTruthy(fn.callSync([arr[i], i, arr]))) return arr[i];
+          }
+          return null;
+        });
+      case 'findIndex':
+        return ScriptingHostFunction.sync((a) {
+          _tickStep();
+          final fn = _requireCallable(a.firstOrNull, '${arr.kind.typeName}.prototype.findIndex');
+          for (var i = 0; i < arr.length; i++) {
+            _tickStep();
+            if (_isTruthy(fn.callSync([arr[i], i, arr]))) return i;
+          }
+          return -1;
+        });
+      case 'findLast':
+        return ScriptingHostFunction.sync((a) {
+          _tickStep();
+          final fn = _requireCallable(a.firstOrNull, '${arr.kind.typeName}.prototype.findLast');
+          for (var i = arr.length - 1; i >= 0; i--) {
+            _tickStep();
+            if (_isTruthy(fn.callSync([arr[i], i, arr]))) return arr[i];
+          }
+          return null;
+        });
+      case 'findLastIndex':
+        return ScriptingHostFunction.sync((a) {
+          _tickStep();
+          final fn = _requireCallable(a.firstOrNull, '${arr.kind.typeName}.prototype.findLastIndex');
+          for (var i = arr.length - 1; i >= 0; i--) {
+            _tickStep();
+            if (_isTruthy(fn.callSync([arr[i], i, arr]))) return i;
+          }
+          return -1;
+        });
+      case 'some':
+        return ScriptingHostFunction.sync((a) {
+          _tickStep();
+          final fn = _requireCallable(a.firstOrNull, '${arr.kind.typeName}.prototype.some');
+          for (var i = 0; i < arr.length; i++) {
+            _tickStep();
+            if (_isTruthy(fn.callSync([arr[i], i, arr]))) return true;
+          }
+          return false;
+        });
+      case 'every':
+        return ScriptingHostFunction.sync((a) {
+          _tickStep();
+          final fn = _requireCallable(a.firstOrNull, '${arr.kind.typeName}.prototype.every');
+          for (var i = 0; i < arr.length; i++) {
+            _tickStep();
+            if (!_isTruthy(fn.callSync([arr[i], i, arr]))) return false;
+          }
+          return true;
+        });
+      case 'at':
+        return ScriptingHostFunction.sync((a) {
+          _tickStep();
+          final idx = _toSafeInt(a.firstOrNull);
+          final resolved = idx < 0 ? arr.length + idx : idx;
+          return (resolved >= 0 && resolved < arr.length) ? arr[resolved] : null;
+        });
+      case 'keys':
+        return ScriptingHostFunction.sync((_) {
+          _tickStep();
+          _consumeSteps(arr.length >> 4);
+          return <Object?>[for (var i = 0; i < arr.length; i++) i];
+        });
+      case 'values':
+        return ScriptingHostFunction.sync((_) {
+          _tickStep();
+          _consumeSteps(arr.length >> 4);
+          return <Object?>[for (var i = 0; i < arr.length; i++) arr[i]];
+        });
+      case 'entries':
+        return ScriptingHostFunction.sync((_) {
+          _tickStep();
+          _consumeSteps(arr.length >> 4);
+          return <Object?>[for (var i = 0; i < arr.length; i++) <Object?>[i, arr[i]]];
+        });
+      case 'sort':
+        return ScriptingHostFunction.sync((a) {
+          _tickStep();
+          final rawCmp = a.firstOrNull;
+          final cmp = _asCallable(rawCmp);
+          if (rawCmp != null && cmp == null) {
+            _throwJsTypeError('The comparison function must be either a function or undefined');
+          }
+          _consumeSteps(arr.length >> 4);
+          _stableSortJsList(arr, cmp, numericDefault: true);
+          return arr;
+        });
+      case 'toSorted':
+        return ScriptingHostFunction.sync((a) {
+          _tickStep();
+          final rawCmp = a.firstOrNull;
+          final cmp = _asCallable(rawCmp);
+          if (rawCmp != null && cmp == null) {
+            _throwJsTypeError('The comparison function must be either a function or undefined');
+          }
+          _consumeSteps(arr.length >> 4);
+          final copy = arr.clone();
+          _stableSortJsList(copy, cmp, numericDefault: true);
+          return copy;
+        });
+      case 'join':
+        return ScriptingHostFunction.sync((a) {
+          final sep = a.isNotEmpty && a[0] != null ? _toJsString(a[0], onStep: _tickStep) : ',';
+          return _joinJsArray(arr, sep, onStep: _tickStep);
+        });
+      case 'toString':
+        return ScriptingHostFunction.sync((_) => _joinJsArray(arr, ',', onStep: _tickStep));
+      default:
+        return null;
+    }
+  }
+
   ScriptingHostFunction? _arrayMethod(List<Object?> list, String name) {
     switch (name) {
       case 'map':
         return ScriptingHostFunction.sync((a) {
+          _tickStep();
           final fn = _requireCallable(a.firstOrNull, 'Array.prototype.map');
           return <Object?>[
-            for (var i = 0; i < list.length; i++) fn.callSync([list[i], i, list]),
+            for (var i = 0; i < list.length; i++)
+              () {
+                _tickStep();
+                return fn.callSync([list[i], i, list]);
+              }(),
           ];
         });
       case 'filter':
         return ScriptingHostFunction.sync((a) {
+          _tickStep();
           final fn = _requireCallable(a.firstOrNull, 'Array.prototype.filter');
           return <Object?>[
             for (var i = 0; i < list.length; i++)
-              if (_isTruthy(fn.callSync([list[i], i, list]))) list[i],
+              if (() {
+                _tickStep();
+                return _isTruthy(fn.callSync([list[i], i, list]));
+              }())
+                list[i],
           ];
         });
       case 'reduce':
         return ScriptingHostFunction.sync((a) {
+          _tickStep();
           final fn = _requireCallable(a.firstOrNull, 'Array.prototype.reduce');
           final hasInit = a.length > 1;
           if (!hasInit && list.isEmpty) {
@@ -11783,66 +12422,81 @@ class ScriptingEngine extends ChangeNotifier {
           }
           var acc = hasInit ? a[1] : list.first;
           for (var i = hasInit ? 0 : 1; i < list.length; i++) {
+            _tickStep();
             acc = fn.callSync([acc, list[i], i, list]);
           }
           return acc;
         });
       case 'forEach':
         return ScriptingHostFunction.sync((a) {
+          _tickStep();
           final fn = _requireCallable(a.firstOrNull, 'Array.prototype.forEach');
           for (var i = 0; i < list.length; i++) {
+            _tickStep();
             fn.callSync([list[i], i, list]);
           }
           return null;
         });
       case 'find':
         return ScriptingHostFunction.sync((a) {
+          _tickStep();
           final fn = _requireCallable(a.firstOrNull, 'Array.prototype.find');
           for (var i = 0; i < list.length; i++) {
+            _tickStep();
             if (_isTruthy(fn.callSync([list[i], i, list]))) return list[i];
           }
           return null;
         });
       case 'findIndex':
         return ScriptingHostFunction.sync((a) {
+          _tickStep();
           final fn = _requireCallable(a.firstOrNull, 'Array.prototype.findIndex');
           for (var i = 0; i < list.length; i++) {
+            _tickStep();
             if (_isTruthy(fn.callSync([list[i], i, list]))) return i;
           }
           return -1;
         });
       case 'some':
         return ScriptingHostFunction.sync((a) {
+          _tickStep();
           final fn = _requireCallable(a.firstOrNull, 'Array.prototype.some');
           for (var i = 0; i < list.length; i++) {
+            _tickStep();
             if (_isTruthy(fn.callSync([list[i], i, list]))) return true;
           }
           return false;
         });
       case 'every':
         return ScriptingHostFunction.sync((a) {
+          _tickStep();
           final fn = _requireCallable(a.firstOrNull, 'Array.prototype.every');
           for (var i = 0; i < list.length; i++) {
+            _tickStep();
             if (!_isTruthy(fn.callSync([list[i], i, list]))) return false;
           }
           return true;
         });
       case 'includes':
         return ScriptingHostFunction.sync((a) {
+          _tickStep();
           final start = _resolveArrayFromIndex(a, list.length);
           if (start == null) return false;
           final target = a.firstOrNull;
           for (var i = start; i < list.length; i++) {
+            if (((i - start) & 0xF) == 0) _tickStep();
             if (_sameValueZero(list[i], target)) return true;
           }
           return false;
         });
       case 'indexOf':
         return ScriptingHostFunction.sync((a) {
+          _tickStep();
           final start = _resolveArrayFromIndex(a, list.length);
           if (start == null) return -1;
           final target = a.firstOrNull;
           for (var i = start; i < list.length; i++) {
+            if (((i - start) & 0xF) == 0) _tickStep();
             if (_strictEq(list[i], target)) return i;
           }
           return -1;
@@ -11854,6 +12508,7 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'copyWithin':
         return ScriptingHostFunction.sync((a) {
+          _tickStep();
           final len = list.length;
           if (len == 0) return list;
           final relTarget = _toSafeInt(a.firstOrNull, min: -len, max: len);
@@ -11874,6 +12529,7 @@ class ScriptingEngine extends ChangeNotifier {
               : relEnd.clamp(0, len);
           var count = math.min(finalEnd - from, len - to);
           if (count > 0) {
+            _consumeSteps(count >> 4);
             var direction = 1;
             var fromIdx = from;
             var toIdx = to;
@@ -11893,6 +12549,7 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'fill':
         return ScriptingHostFunction.sync((a) {
+          _tickStep();
           final val = a.firstOrNull;
           final len = list.length;
           var s = a.length > 1 && a[1] != null ? _toSafeInt(a[1], min: -len, max: len) : 0;
@@ -11901,6 +12558,7 @@ class ScriptingEngine extends ChangeNotifier {
           if (e < 0) e = (len + e).clamp(0, len);
           s = s.clamp(0, len);
           e = e.clamp(s, len);
+          _consumeSteps((e - s) >> 4);
           for (var i = s; i < e; i++) {
             list[i] = val;
           }
@@ -11909,6 +12567,7 @@ class ScriptingEngine extends ChangeNotifier {
       case 'subarray':
       case 'slice':
         return ScriptingHostFunction.sync((a) {
+          _tickStep();
           final len = list.length;
           var start = a.isNotEmpty ? _toSafeInt(a[0], min: -len, max: len) : 0;
           var end = a.length > 1 && a[1] != null ? _toSafeInt(a[1], min: -len, max: len) : len;
@@ -11916,6 +12575,7 @@ class ScriptingEngine extends ChangeNotifier {
           if (end < 0) end = (len + end).clamp(0, len);
           start = start.clamp(0, len);
           end = end.clamp(start, len);
+          _consumeSteps((end - start) >> 4);
           return list.sublist(start, end);
         });
       case 'concat':
@@ -11962,9 +12622,17 @@ class ScriptingEngine extends ChangeNotifier {
           return list.length;
         });
       case 'pop':
-        return ScriptingHostFunction.sync((_) => list.isEmpty ? null : list.removeLast());
+        return ScriptingHostFunction.sync((_) {
+          _tickStep();
+          return list.isEmpty ? null : list.removeLast();
+        });
       case 'shift':
-        return ScriptingHostFunction.sync((_) => list.isEmpty ? null : list.removeAt(0));
+        return ScriptingHostFunction.sync((_) {
+          _tickStep();
+          if (list.isEmpty) return null;
+          _consumeSteps(list.length >> 4);
+          return list.removeAt(0);
+        });
       case 'unshift':
         return ScriptingHostFunction.sync((a) {
           _tickStep();
@@ -12009,19 +12677,24 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'reverse':
         return ScriptingHostFunction.sync((_) {
-          final rev = list.reversed.toList();
-          list
-            ..clear()
-            ..addAll(rev);
+          _tickStep();
+          _consumeSteps(list.length >> 4);
+          for (var l = 0, r = list.length - 1; l < r; l++, r--) {
+            final tmp = list[l];
+            list[l] = list[r];
+            list[r] = tmp;
+          }
           return list;
         });
       case 'sort':
         return ScriptingHostFunction.sync((a) {
+          _tickStep();
           final rawCmp = a.firstOrNull;
           final cmp = _asCallable(rawCmp);
           if (rawCmp != null && cmp == null) {
             _throwJsTypeError('The comparison function must be either a function or undefined');
           }
+          _consumeSteps(list.length >> 4);
           _stableSortJsList(list, cmp);
           return list;
         });
@@ -12094,32 +12767,39 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'findLast':
         return ScriptingHostFunction.sync((a) {
+          _tickStep();
           final fn = _requireCallable(a.firstOrNull, 'Array.prototype.findLast');
           for (var i = list.length - 1; i >= 0; i--) {
+            _tickStep();
             if (_isTruthy(fn.callSync([list[i], i, list]))) return list[i];
           }
           return null;
         });
       case 'findLastIndex':
         return ScriptingHostFunction.sync((a) {
+          _tickStep();
           final fn = _requireCallable(a.firstOrNull, 'Array.prototype.findLastIndex');
           for (var i = list.length - 1; i >= 0; i--) {
+            _tickStep();
             if (_isTruthy(fn.callSync([list[i], i, list]))) return i;
           }
           return -1;
         });
       case 'lastIndexOf':
         return ScriptingHostFunction.sync((a) {
+          _tickStep();
           final start = _resolveArrayLastFromIndex(a, list.length);
           if (start == null) return -1;
           final target = a.firstOrNull;
           for (var i = start; i >= 0; i--) {
+            if (((start - i) & 0xF) == 0) _tickStep();
             if (_strictEq(list[i], target)) return i;
           }
           return -1;
         });
       case 'reduceRight':
         return ScriptingHostFunction.sync((a) {
+          _tickStep();
           final fn = _requireCallable(a.firstOrNull, 'Array.prototype.reduceRight');
           final hasInit = a.length > 1;
           if (!hasInit && list.isEmpty) {
@@ -12127,23 +12807,30 @@ class ScriptingEngine extends ChangeNotifier {
           }
           var acc = hasInit ? a[1] : list.last;
           for (var i = hasInit ? list.length - 1 : list.length - 2; i >= 0; i--) {
+            _tickStep();
             acc = fn.callSync([acc, list[i], i, list]);
           }
           return acc;
         });
       case 'toSorted':
         return ScriptingHostFunction.sync((a) {
+          _tickStep();
           final rawCmp = a.firstOrNull;
           final cmp = _asCallable(rawCmp);
           if (rawCmp != null && cmp == null) {
             _throwJsTypeError('The comparison function must be either a function or undefined');
           }
+          _consumeSteps(list.length >> 4);
           final copy = List<Object?>.from(list);
           _stableSortJsList(copy, cmp);
           return copy;
         });
       case 'toReversed':
-        return ScriptingHostFunction.sync((_) => list.reversed.toList());
+        return ScriptingHostFunction.sync((_) {
+          _tickStep();
+          _consumeSteps(list.length >> 4);
+          return list.reversed.toList();
+        });
       case 'at':
         return ScriptingHostFunction.sync((a) {
           final idx = _toSafeInt(a.firstOrNull);
@@ -12151,11 +12838,23 @@ class ScriptingEngine extends ChangeNotifier {
           return (resolved >= 0 && resolved < list.length) ? list[resolved] : null;
         });
       case 'keys':
-        return ScriptingHostFunction.sync((_) => <Object?>[for (var i = 0; i < list.length; i++) i]);
+        return ScriptingHostFunction.sync((_) {
+          _tickStep();
+          _consumeSteps(list.length >> 4);
+          return <Object?>[for (var i = 0; i < list.length; i++) i];
+        });
       case 'values':
-        return ScriptingHostFunction.sync((_) => List<Object?>.from(list));
+        return ScriptingHostFunction.sync((_) {
+          _tickStep();
+          _consumeSteps(list.length >> 4);
+          return List<Object?>.from(list);
+        });
       case 'entries':
-        return ScriptingHostFunction.sync((_) => <Object?>[for (var i = 0; i < list.length; i++) <Object?>[i, list[i]]]);
+        return ScriptingHostFunction.sync((_) {
+          _tickStep();
+          _consumeSteps(list.length >> 4);
+          return <Object?>[for (var i = 0; i < list.length; i++) <Object?>[i, list[i]]];
+        });
       case 'toSpliced':
         return ScriptingHostFunction.sync((a) {
           _tickStep();
@@ -12184,12 +12883,15 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'with':
         return ScriptingHostFunction.sync((a) {
-          final copy = List<Object?>.from(list);
+          _tickStep();
+          final len = list.length;
           final idx = _toSafeInt(a.firstOrNull);
-          final resolved = idx < 0 ? idx + copy.length : idx;
-          if (resolved < 0 || resolved >= copy.length) {
+          final resolved = idx < 0 ? idx + len : idx;
+          if (resolved < 0 || resolved >= len) {
             _throwJsRangeError('Invalid index : $idx');
           }
+          _consumeSteps(len >> 4);
+          final copy = List<Object?>.from(list);
           copy[resolved] = a.length > 1 ? a[1] : null;
           return copy;
         });
@@ -12737,16 +13439,32 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'match':
         return ScriptingHostFunction.sync((a) {
+          _consumeSteps(1 + (s.length >> 6));
           final arg = a.firstOrNull;
           if (arg is _ScRegExp && arg.global) {
             arg.lastIndex = 0;
             if (arg.sticky) {
-              final matches = _collectStickyMatches(arg, s);
+              final matches = _collectStickyMatches(
+                arg,
+                s,
+                onStep: _tickStep,
+                maxMatches: _maxArrayLength,
+                methodName: 'String.prototype.match',
+              );
               arg.lastIndex = 0;
               if (matches.isEmpty) return null;
               return <Object?>[for (final m in matches) m.group(0)];
             }
-            final all = arg.regex.allMatches(s).map((m) => m.group(0)).toList();
+            final all = <Object?>[];
+            for (final m in arg.regex.allMatches(s)) {
+              _tickStep();
+              if (all.length >= _maxArrayLength) {
+                _throwJsRangeError(
+                  'String.prototype.match: maximum array length exceeded',
+                );
+              }
+              all.add(m.group(0));
+            }
             return all.isEmpty ? null : all;
           }
           if (arg is _ScRegExp && arg.sticky) {
@@ -12772,19 +13490,35 @@ class ScriptingEngine extends ChangeNotifier {
             }
             final rawLastIndex = arg.lastIndex;
             if (rawLastIndex > s.length) {
+              _tickStep();
               return <Object?>[];
             }
             final startIndex = rawLastIndex < 0 ? 0 : rawLastIndex;
+            _consumeSteps(1 + ((s.length - startIndex) >> 6));
             if (arg.sticky) {
-              final matches = _collectStickyMatches(arg, s, startIndex: startIndex);
+              final matches = _collectStickyMatches(
+                arg,
+                s,
+                startIndex: startIndex,
+                onStep: _tickStep,
+                maxMatches: _maxArrayLength,
+                methodName: 'String.prototype.matchAll',
+              );
               return <Object?>[
                 for (final m in matches) _ScRegExpMatch.fromDartMatch(m, s),
               ];
             }
-            return [
-              for (final m in arg.regex.allMatches(s, startIndex))
-                _ScRegExpMatch.fromDartMatch(m, s),
-            ];
+            final out = <Object?>[];
+            for (final m in arg.regex.allMatches(s, startIndex)) {
+              _tickStep();
+              if (out.length >= _maxArrayLength) {
+                _throwJsRangeError(
+                  'String.prototype.matchAll: maximum array length exceeded',
+                );
+              }
+              out.add(_ScRegExpMatch.fromDartMatch(m, s));
+            }
+            return out;
           }
           final RegExp re;
           if (arg is RegExp) {
@@ -12801,13 +13535,22 @@ class ScriptingEngine extends ChangeNotifier {
               });
             }
           }
-          return [
-            for (final m in re.allMatches(s)) _ScRegExpMatch.fromDartMatch(m, s),
-          ];
+          _consumeSteps(1 + (s.length >> 6));
+          final out = <Object?>[];
+          for (final m in re.allMatches(s)) {
+            _tickStep();
+            if (out.length >= _maxArrayLength) {
+              _throwJsRangeError(
+                'String.prototype.matchAll: maximum array length exceeded',
+              );
+            }
+            out.add(_ScRegExpMatch.fromDartMatch(m, s));
+          }
+          return out;
         });
       case 'Symbol(Symbol.iterator)':
         return ScriptingHostFunction.sync((_) {
-          final chars = _iterateStringCodePoints(s);
+          final chars = _iterateStringCodePoints(s, methodName: 'String[Symbol.iterator]');
           var idx = 0;
           late final Map<String, Object?> iter;
           iter = <String, Object?>{
@@ -13321,7 +14064,14 @@ class ScriptingEngine extends ChangeNotifier {
     }
     final builtin = ctor['__gb_builtin_type__']?.toString();
     return switch (builtin) {
-      'Array' => instance is List,
+      'Array' => instance is List && instance is! _ScTypedArray,
+      'Float32Array' => instance is _ScTypedArray && instance.kind == _ScTypedArrayKind.float32,
+      'Float64Array' => instance is _ScTypedArray && instance.kind == _ScTypedArrayKind.float64,
+      'Int32Array' => instance is _ScTypedArray && instance.kind == _ScTypedArrayKind.int32,
+      'Uint32Array' => instance is _ScTypedArray && instance.kind == _ScTypedArrayKind.uint32,
+      'Uint16Array' => instance is _ScTypedArray && instance.kind == _ScTypedArrayKind.uint16,
+      'Int16Array' => instance is _ScTypedArray && instance.kind == _ScTypedArrayKind.int16,
+      'Int8Array' => instance is _ScTypedArray && instance.kind == _ScTypedArrayKind.int8,
       'RegExp' => instance is _ScRegExp || instance is RegExp,
       'Date' => instance is Map && instance.containsKey('__gb_date__'),
       'Map' => instance is Map && instance.containsKey('__gb_map__'),
@@ -13831,6 +14581,49 @@ class ScriptingEngine extends ChangeNotifier {
     return u >= 0x80000000 ? u - 0x100000000 : u;
   }
 
+  static int _toInt8(Object? raw) {
+    final v = _toByte(raw);
+    return v >= 0x80 ? v - 0x100 : v;
+  }
+
+  static int _toUint16(Object? raw) => _toUint32(_jsToNumber(raw)) & 0xFFFF;
+
+  static int _toInt16(Object? raw) {
+    final v = _toUint16(raw);
+    return v >= 0x8000 ? v - 0x10000 : v;
+  }
+
+  static int _coerceTypedArrayInt(_ScTypedArrayKind kind, Object? raw) {
+    return switch (kind) {
+      _ScTypedArrayKind.int8 => _toInt8(raw),
+      _ScTypedArrayKind.int16 => _toInt16(raw),
+      _ScTypedArrayKind.uint16 => _toUint16(raw),
+      _ScTypedArrayKind.int32 => _toInt32(_jsToNumber(raw)),
+      _ScTypedArrayKind.uint32 => _toUint32(_jsToNumber(raw)),
+      _ScTypedArrayKind.float32 || _ScTypedArrayKind.float64 => 0,
+    };
+  }
+
+  static int _resolveBufferLength(Object? raw, String typeName) {
+    if (raw == null) return 0;
+    final n = _jsToNumber(raw).toDouble();
+    if (n.isNaN || n <= 0) return 0;
+    if (n.isInfinite || n.truncateToDouble() > _maxBufferLength) {
+      _throwJsRangeError('$typeName: maximum buffer length exceeded');
+    }
+    return n.truncate();
+  }
+
+  static int _resolveTypedArrayLength(Object? raw, String typeName) {
+    if (raw == null) return 0;
+    final n = _jsToNumber(raw).toDouble();
+    if (n.isNaN || n <= 0) return 0;
+    if (n.isInfinite || n.truncateToDouble() > _maxArrayLength) {
+      _throwJsRangeError('$typeName: maximum array length exceeded');
+    }
+    return n.truncate();
+  }
+
   static num _jsMathFloor(num v) {
     if (!v.isFinite || v == 0) return v;
     if (v is int) return v;
@@ -14213,7 +15006,9 @@ class ScriptingEngine extends ChangeNotifier {
     _ScRegExp re,
     String s, {
     int startIndex = 0,
+    int? maxMatches,
     void Function()? onStep,
+    String methodName = 'String.prototype.match',
   }) {
     final matches = <RegExpMatch>[];
     final unicode = re.unicode || re.unicodeSets;
@@ -14222,6 +15017,9 @@ class ScriptingEngine extends ChangeNotifier {
       onStep?.call();
       final m = re.regex.matchAsPrefix(s, pos) as RegExpMatch?;
       if (m == null) break;
+      if (maxMatches != null && matches.length >= maxMatches) {
+        _throwJsRangeError('$methodName: maximum array length exceeded');
+      }
       matches.add(m);
       if (m.end == m.start) {
         pos = _advanceRegExpIndex(s, pos, unicode);
@@ -14588,7 +15386,11 @@ class ScriptingEngine extends ChangeNotifier {
     return v < 0 ? -1 : 1;
   }
 
-  static void _stableSortJsList(List<Object?> target, ScriptingCallable? cmp) {
+  static void _stableSortJsList(
+    List<Object?> target,
+    ScriptingCallable? cmp, {
+    bool numericDefault = false,
+  }) {
     final len = target.length;
     if (len <= 1) return;
 
@@ -14598,6 +15400,20 @@ class ScriptingEngine extends ChangeNotifier {
       if (y == null) return -1;
       if (cmp != null) {
         return _compareResultToSign(_jsToNumber(cmp.callSync([x, y])));
+      }
+      if (numericDefault) {
+        final nx = _jsToNumber(x).toDouble();
+        final ny = _jsToNumber(y).toDouble();
+        if (nx.isNaN && ny.isNaN) return 0;
+        if (nx.isNaN) return 1;
+        if (ny.isNaN) return -1;
+        if (nx < ny) return -1;
+        if (nx > ny) return 1;
+        if (nx == 0 && ny == 0) {
+          if (nx.isNegative && !ny.isNegative) return -1;
+          if (!nx.isNegative && ny.isNegative) return 1;
+        }
+        return 0;
       }
       return _toJsString(x).compareTo(_toJsString(y));
     }
@@ -14634,9 +15450,15 @@ class ScriptingEngine extends ChangeNotifier {
     }
 
     mergeSort(0, len);
-    target
-      ..clear()
-      ..addAll(work);
+    if (target is _ScTypedArray) {
+      for (var i = 0; i < len; i++) {
+        target[i] = work[i];
+      }
+    } else {
+      target
+        ..clear()
+        ..addAll(work);
+    }
   }
 
   static int _clampJsStringIndex(num raw, int len) {

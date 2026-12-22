@@ -23,6 +23,39 @@ class _ScriptingResourceLimitError extends ScriptingRuntimeError {
   const _ScriptingResourceLimitError(super.message);
 }
 
+class _TraversalBudget {
+  _TraversalBudget({
+    required this.maxNodes,
+    this.maxOutputLength,
+    this.onStep,
+  });
+
+  final int maxNodes;
+  final int? maxOutputLength;
+  final void Function()? onStep;
+  int nodes = 0;
+  int outputLength = 0;
+
+  void visitNode(String context) {
+    onStep?.call();
+    if (++nodes > maxNodes) {
+      ScriptingEngine._throwJsRangeError(
+        '$context: maximum traversal node limit exceeded',
+      );
+    }
+  }
+
+  void addOutputLength(int delta, String context) {
+    if (delta <= 0) return;
+    outputLength += delta;
+    if (maxOutputLength != null && outputLength > maxOutputLength!) {
+      ScriptingEngine._throwJsRangeError(
+        '$context: maximum string length exceeded',
+      );
+    }
+  }
+}
+
 /// Live console log record emitted by `console.log/info/warn/error/debug` inside a Mini-App.
 class ScriptingConsoleEntry {
   const ScriptingConsoleEntry({
@@ -807,6 +840,10 @@ class ScriptingEngine extends ChangeNotifier {
   }
 
   static const int _maxSteps = 500000;
+  static const int _maxStringLength = 1 << 20;
+  static const int _maxArrayLength = 100000;
+  static const int _maxBufferLength = 1 << 20;
+  static const int _maxTraversalNodes = 65536;
   static const int maxActiveTimers = 256;
   int _steps = 0;
   int _lastRenderSteps = 0;
@@ -1058,9 +1095,26 @@ class ScriptingEngine extends ChangeNotifier {
   int _consoleErrorCount = 0;
   int get consoleErrorCount => _consoleErrorCount;
 
-  void logConsole(String level, List<Object?> args) {
+  void logConsole(
+    String level,
+    List<Object?> args, {
+    bool countSteps = false,
+  }) {
     if (level == 'error') _consoleErrorCount++;
-    final msg = args.map(_formatJsValue).join(' ');
+    final stepFn = countSteps ? _tickStep : null;
+    final sb = StringBuffer();
+    for (var i = 0; i < args.length; i++) {
+      if (i > 0) sb.write(' ');
+      final part = _formatJsValue(args[i], onStep: stepFn);
+      if (sb.length + part.length > _maxStringLength) {
+        final remain = _maxStringLength - sb.length;
+        if (remain > 0) sb.write(part.substring(0, remain));
+        sb.write('...[truncated]');
+        break;
+      }
+      sb.write(part);
+    }
+    final msg = sb.toString();
     _console.add(
       ScriptingConsoleEntry(
         level: level,
@@ -2943,23 +2997,23 @@ class ScriptingEngine extends ChangeNotifier {
 
     env.define('console', <String, Object?>{
       'log': ScriptingHostFunction.sync((args) {
-        logConsole('log', args);
+        logConsole('log', args, countSteps: true);
         return null;
       }),
       'info': ScriptingHostFunction.sync((args) {
-        logConsole('info', args);
+        logConsole('info', args, countSteps: true);
         return null;
       }),
       'warn': ScriptingHostFunction.sync((args) {
-        logConsole('warn', args);
+        logConsole('warn', args, countSteps: true);
         return null;
       }),
       'error': ScriptingHostFunction.sync((args) {
-        logConsole('error', args);
+        logConsole('error', args, countSteps: true);
         return null;
       }),
       'debug': ScriptingHostFunction.sync((args) {
-        logConsole('debug', args);
+        logConsole('debug', args, countSteps: true);
         return null;
       }),
       'clear': ScriptingHostFunction.sync((_) {
@@ -2970,20 +3024,20 @@ class ScriptingEngine extends ChangeNotifier {
       'dismiss': ScriptingHostFunction.sync((_) => null),
       'show': ScriptingHostFunction.async((_) async => null),
       'table': ScriptingHostFunction.sync((args) {
-        logConsole('log', args);
+        logConsole('log', args, countSteps: true);
         return null;
       }),
       'dir': ScriptingHostFunction.sync((args) {
-        logConsole('log', args);
+        logConsole('log', args, countSteps: true);
         return null;
       }),
       'trace': ScriptingHostFunction.sync((args) {
-        logConsole('debug', args);
+        logConsole('debug', args, countSteps: true);
         return null;
       }),
       'assert': ScriptingHostFunction.sync((args) {
         if (args.isNotEmpty && !_isTruthy(args.first)) {
-          logConsole('error', ['Assertion failed:', ...args.skip(1)]);
+          logConsole('error', ['Assertion failed:', ...args.skip(1)], countSteps: true);
         }
         return null;
       }),
@@ -3042,6 +3096,7 @@ class ScriptingEngine extends ChangeNotifier {
           indent = spaceArg.length > 10 ? spaceArg.substring(0, 10) : spaceArg;
         }
         final enc = indent != null ? JsonEncoder.withIndent(indent) : const JsonEncoder();
+        final indentStep = indent?.length ?? 0;
         if (replacerFn != null || whitelist != null) {
           final holder = <String, Object?>{'': value};
           final prepared = _prepareJsonValue(
@@ -3050,11 +3105,17 @@ class ScriptingEngine extends ChangeNotifier {
             value,
             replacerFn: replacerFn,
             whitelist: whitelist,
+            onStep: _tickStep,
+            indentStep: indentStep,
           );
           if (identical(prepared, _jsonOmitSentinel)) return null;
           return enc.convert(prepared);
         }
-        final prepared = _toJsonSafe(value);
+        final prepared = _toJsonSafe(
+          value,
+          onStep: _tickStep,
+          indentStep: indentStep,
+        );
         if (identical(prepared, _jsonOmitSentinel)) return null;
         return enc.convert(prepared);
       }),
@@ -3147,18 +3208,20 @@ class ScriptingEngine extends ChangeNotifier {
             : math.log(absX + math.sqrt(absX * absX + 1.0));
         return x.isNegative ? -mag : mag;
       }),
-      'acosh': ScriptingHostFunction.sync((a) {
-        final x = _jsToNumber(a.firstOrNull).toDouble();
-        return math.log(x + math.sqrt(x * x - 1.0));
-      }),
-      'atanh': ScriptingHostFunction.sync((a) {
-        final x = _jsToNumber(a.firstOrNull).toDouble();
-        return 0.5 * math.log((1.0 + x) / (1.0 - x));
-      }),
+      'acosh': ScriptingHostFunction.sync(
+        (a) => _jsMathAcosh(_jsToNumber(a.firstOrNull).toDouble()),
+      ),
+      'atanh': ScriptingHostFunction.sync(
+        (a) => _jsMathAtanh(_jsToNumber(a.firstOrNull).toDouble()),
+      ),
       'exp': ScriptingHostFunction.sync((a) => math.exp(_jsToNumber(a.firstOrNull))),
-      'expm1': ScriptingHostFunction.sync((a) => math.exp(_jsToNumber(a.firstOrNull).toDouble()) - 1.0),
+      'expm1': ScriptingHostFunction.sync(
+        (a) => _jsMathExpm1(_jsToNumber(a.firstOrNull).toDouble()),
+      ),
       'log': ScriptingHostFunction.sync((a) => math.log(_jsToNumber(a.firstOrNull))),
-      'log1p': ScriptingHostFunction.sync((a) => math.log(1.0 + _jsToNumber(a.firstOrNull).toDouble())),
+      'log1p': ScriptingHostFunction.sync(
+        (a) => _jsMathLog1p(_jsToNumber(a.firstOrNull).toDouble()),
+      ),
       'log10': ScriptingHostFunction.sync((a) => math.log(_jsToNumber(a.firstOrNull)) / math.ln10),
       'log2': ScriptingHostFunction.sync((a) => math.log(_jsToNumber(a.firstOrNull)) / math.ln2),
       'imul': ScriptingHostFunction.sync((a) {
@@ -3800,8 +3863,8 @@ class ScriptingEngine extends ChangeNotifier {
       'parseFloat': ScriptingHostFunction.sync((a) => _jsParseFloat(a.firstOrNull)),
     });
     env.define('String', <String, Object?>{
-      '__call__': ScriptingHostFunction.sync((a) => _toJsString(a.firstOrNull)),
-      '__ctor__': ScriptingHostFunction.sync((a) => _toJsString(a.firstOrNull)),
+      '__call__': ScriptingHostFunction.sync((a) => _toJsString(a.firstOrNull, onStep: _tickStep)),
+      '__ctor__': ScriptingHostFunction.sync((a) => _toJsString(a.firstOrNull, onStep: _tickStep)),
       'fromCharCode': ScriptingHostFunction.sync(
         (a) => String.fromCharCodes([for (final c in a) _toUint32(_jsToNumber(c)) & 0xFFFF]),
       ),
@@ -4661,7 +4724,7 @@ class ScriptingEngine extends ChangeNotifier {
     env.define('Response', <String, Object?>{
       '__gb_builtin_type__': 'Response',
       'json': ScriptingHostFunction.sync((a) {
-        final safe = a.isNotEmpty ? _toJsonSafe(a[0]) : null;
+        final safe = a.isNotEmpty ? _toJsonSafe(a[0], onStep: _tickStep) : null;
         final payload = identical(safe, _jsonOmitSentinel) ? 'null' : jsonEncode(safe);
         final init = a.length > 1 && a[1] is Map
             ? Map<String, Object?>.from(a[1] as Map)
@@ -5382,17 +5445,69 @@ class ScriptingEngine extends ChangeNotifier {
               }
               return _createUint8Array(first);
             }),
-            'alloc': ScriptingHostFunction.sync((a) => _createUint8Array(a.isNotEmpty ? _toSafeInt(a.first, min: 0, max: 1 << 20) : 0)),
-            'allocUnsafe': ScriptingHostFunction.sync((a) => _createUint8Array(a.isNotEmpty ? _toSafeInt(a.first, min: 0, max: 1 << 20) : 0)),
+            'alloc': ScriptingHostFunction.sync((a) => _createUint8Array(a.isNotEmpty ? _toSafeInt(a.first, min: 0, max: _maxBufferLength) : 0)),
+            'allocUnsafe': ScriptingHostFunction.sync((a) => _createUint8Array(a.isNotEmpty ? _toSafeInt(a.first, min: 0, max: _maxBufferLength) : 0)),
             'concat': ScriptingHostFunction.sync((a) {
+              _tickStep();
               final list = a.isNotEmpty && a.first is List ? a.first as List : const <Object?>[];
+              int? explicitTotal;
+              if (a.length > 1 && a[1] != null) {
+                final rawTotal = _jsToNumber(a[1]).toDouble();
+                if (rawTotal.isNaN || rawTotal < 0 || rawTotal.isInfinite) {
+                  _throwJsRangeError(
+                    'Buffer.concat: invalid totalLength value: $rawTotal',
+                  );
+                }
+                final truncTotal = rawTotal.truncateToDouble();
+                if (truncTotal > _maxBufferLength) {
+                  _throwJsRangeError(
+                    'Buffer.concat: maximum buffer length exceeded',
+                  );
+                }
+                explicitTotal = truncTotal.toInt();
+              }
+              var totalBytes = 0;
+              for (final item in list) {
+                _tickStep();
+                var itemLen = 0;
+                if (item is Map && item['__gb_uint8__'] is List<int>) {
+                  itemLen = (item['__gb_uint8__'] as List<int>).length;
+                } else if (item is List) {
+                  itemLen = item.length;
+                }
+                if (explicitTotal == null && totalBytes + itemLen > _maxBufferLength) {
+                  _throwJsRangeError(
+                    'Buffer.concat: maximum buffer length exceeded',
+                  );
+                }
+                totalBytes += itemLen;
+                if (explicitTotal != null && totalBytes >= explicitTotal) {
+                  break;
+                }
+              }
+              final targetLen = explicitTotal ?? totalBytes;
+              if (targetLen > _maxBufferLength) {
+                _throwJsRangeError(
+                  'Buffer.concat: maximum buffer length exceeded',
+                );
+              }
+              _consumeSteps(targetLen >> 6);
               final merged = <int>[];
               for (final item in list) {
+                if (merged.length >= targetLen) break;
                 if (item is Map && item['__gb_uint8__'] is List<int>) {
-                  merged.addAll(item['__gb_uint8__'] as List<int>);
+                  final bytes = item['__gb_uint8__'] as List<int>;
+                  final take = math.min(bytes.length, targetLen - merged.length);
+                  merged.addAll(take == bytes.length ? bytes : bytes.sublist(0, take));
                 } else if (item is List) {
-                  merged.addAll(item.map(_toByte));
+                  final take = math.min(item.length, targetLen - merged.length);
+                  for (var i = 0; i < take; i++) {
+                    merged.add(_toByte(item[i]));
+                  }
                 }
+              }
+              if (explicitTotal != null && merged.length < explicitTotal) {
+                merged.addAll(List<int>.filled(explicitTotal - merged.length, 0));
               }
               return _createUint8Array(merged);
             }),
@@ -5411,8 +5526,12 @@ class ScriptingEngine extends ChangeNotifier {
         return <String, Object?>{
           'TextEncoder': _globalEnv.get('TextEncoder'),
           'TextDecoder': _globalEnv.get('TextDecoder'),
-          'format': ScriptingHostFunction.sync((a) => a.map(_formatJsValue).join(' ')),
-          'inspect': ScriptingHostFunction.sync((a) => _formatJsValue(a.firstOrNull)),
+          'format': ScriptingHostFunction.sync(
+            (a) => a.map((v) => _formatJsValue(v, onStep: _tickStep)).join(' '),
+          ),
+          'inspect': ScriptingHostFunction.sync(
+            (a) => _formatJsValue(a.firstOrNull, onStep: _tickStep),
+          ),
           'promisify': ScriptingHostFunction.sync((a) => a.firstOrNull),
         };
       case 'fs':
@@ -8694,7 +8813,7 @@ class ScriptingEngine extends ChangeNotifier {
         final l = evalGenExpr(expr.left, env, yieldResults, cursor);
         final r = evalGenExpr(expr.right, env, yieldResults, cursor);
         if (expr.op == 'in') return _hasProperty(r, l);
-        return _applyBinary(expr.op, l, r);
+        return _applyBinary(expr.op, l, r, onStep: _tickStep);
       }
       if (expr is ScUnaryExpr) {
         return _applyUnary(expr.op, evalGenExpr(expr.argument, env, yieldResults, cursor));
@@ -8709,7 +8828,12 @@ class ScriptingEngine extends ChangeNotifier {
         final rhs = evalGenExpr(expr.right, env, yieldResults, cursor);
         final next = expr.op == '='
             ? rhs
-            : _applyCompoundAssign(expr.op, evalGenExpr(expr.left, env, yieldResults, cursor), () => rhs);
+            : _applyCompoundAssign(
+                expr.op,
+                evalGenExpr(expr.left, env, yieldResults, cursor),
+                () => rhs,
+                onStep: _tickStep,
+              );
         _assignTargetSync(expr.left, next, env);
         return next;
       }
@@ -8740,11 +8864,21 @@ class ScriptingEngine extends ChangeNotifier {
       if (expr is ScTemplateLiteralExpr) {
         final sb = StringBuffer();
         for (final p in expr.parts) {
+          final String part;
           if (p.text != null) {
-            sb.write(p.text);
+            part = p.text!;
           } else if (p.expr != null) {
-            sb.write(_toJsString(evalGenExpr(p.expr!, env, yieldResults, cursor)));
+            part = _toJsString(
+              evalGenExpr(p.expr!, env, yieldResults, cursor),
+              onStep: _tickStep,
+            );
+          } else {
+            continue;
           }
+          if (sb.length + part.length > _maxStringLength) {
+            _throwJsRangeError('Invalid string length');
+          }
+          sb.write(part);
         }
         return sb.toString();
       }
@@ -9566,6 +9700,14 @@ class ScriptingEngine extends ChangeNotifier {
     }
   }
 
+  void _consumeSteps(int count) {
+    if (count <= 0) return;
+    _steps += count;
+    if (_steps > _maxSteps) {
+      throw const _ScriptingResourceLimitError('脚本执行步数超过安全上限（可能存在死循环），已自动中止');
+    }
+  }
+
   Map<String, Object?> _buildSuperProxy(_ScClassDef superDef, Object? thisObj) {
     return <String, Object?>{
       '__gb_super__': superDef,
@@ -10003,11 +10145,18 @@ class ScriptingEngine extends ChangeNotifier {
     if (expr is ScTemplateLiteralExpr) {
       final sb = StringBuffer();
       for (final p in expr.parts) {
+        final String part;
         if (p.text != null) {
-          sb.write(p.text);
+          part = p.text!;
         } else if (p.expr != null) {
-          sb.write(_toJsString(_evalSync(p.expr!, env)));
+          part = _toJsString(_evalSync(p.expr!, env), onStep: _tickStep);
+        } else {
+          continue;
         }
+        if (sb.length + part.length > _maxStringLength) {
+          _throwJsRangeError('Invalid string length');
+        }
+        sb.write(part);
       }
       return sb.toString();
     }
@@ -10110,7 +10259,7 @@ class ScriptingEngine extends ChangeNotifier {
       final l = _evalSync(expr.left, env);
       final r = _evalSync(expr.right, env);
       if (expr.op == 'in') return _hasProperty(r, l);
-      return _applyBinary(expr.op, l, r);
+      return _applyBinary(expr.op, l, r, onStep: _tickStep);
     }
     if (expr is ScConditionalExpr) {
       return _isTruthy(_evalSync(expr.test, env))
@@ -10123,7 +10272,12 @@ class ScriptingEngine extends ChangeNotifier {
         next = _evalSync(expr.right, env);
       } else {
         final prev = _evalSync(expr.left, env);
-        next = _applyCompoundAssign(expr.op, prev, () => _evalSync(expr.right, env));
+        next = _applyCompoundAssign(
+          expr.op,
+          prev,
+          () => _evalSync(expr.right, env),
+          onStep: _tickStep,
+        );
       }
       _assignTargetSync(expr.left, next, env);
       return next;
@@ -10836,11 +10990,18 @@ class ScriptingEngine extends ChangeNotifier {
     if (expr is ScTemplateLiteralExpr) {
       final sb = StringBuffer();
       for (final p in expr.parts) {
+        final String part;
         if (p.text != null) {
-          sb.write(p.text);
+          part = p.text!;
         } else if (p.expr != null) {
-          sb.write(_toJsString(await _evalAsync(p.expr!, env)));
+          part = _toJsString(await _evalAsync(p.expr!, env), onStep: _tickStep);
+        } else {
+          continue;
         }
+        if (sb.length + part.length > _maxStringLength) {
+          _throwJsRangeError('Invalid string length');
+        }
+        sb.write(part);
       }
       return sb.toString();
     }
@@ -10933,7 +11094,7 @@ class ScriptingEngine extends ChangeNotifier {
       final l = await _evalAsync(expr.left, env);
       final r = await _evalAsync(expr.right, env);
       if (expr.op == 'in') return _hasProperty(r, l);
-      return _applyBinary(expr.op, l, r);
+      return _applyBinary(expr.op, l, r, onStep: _tickStep);
     }
     if (expr is ScConditionalExpr) {
       return _isTruthy(await _evalAsync(expr.test, env))
@@ -10947,7 +11108,7 @@ class ScriptingEngine extends ChangeNotifier {
       } else {
         final prev = await _evalAsync(expr.left, env);
         final rhs = await _evalAsync(expr.right, env);
-        next = _applyCompoundAssign(expr.op, prev, () => rhs);
+        next = _applyCompoundAssign(expr.op, prev, () => rhs, onStep: _tickStep);
       }
       await _assignTargetAsync(expr.left, next, env);
       return next;
@@ -11542,8 +11703,8 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'join':
         return ScriptingHostFunction.sync((a) {
-          final sep = a.isNotEmpty && a[0] != null ? _toJsString(a[0]) : ',';
-          return _joinJsArray(list, sep);
+          final sep = a.isNotEmpty && a[0] != null ? _toJsString(a[0], onStep: _tickStep) : ',';
+          return _joinJsArray(list, sep, onStep: _tickStep);
         });
       case 'copyWithin':
         return ScriptingHostFunction.sync((a) {
@@ -11613,6 +11774,24 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'concat':
         return ScriptingHostFunction.sync((a) {
+          _tickStep();
+          var totalLen = list.length;
+          if (totalLen > _maxArrayLength) {
+            _throwJsRangeError(
+              'Array.prototype.concat: maximum array length exceeded',
+            );
+          }
+          for (final item in a) {
+            _tickStep();
+            final addLen = item is List ? item.length : 1;
+            if (totalLen + addLen > _maxArrayLength) {
+              _throwJsRangeError(
+                'Array.prototype.concat: maximum array length exceeded',
+              );
+            }
+            totalLen += addLen;
+          }
+          _consumeSteps(totalLen >> 4);
           final out = List<Object?>.from(list);
           for (final item in a) {
             if (item is List) {
@@ -11673,7 +11852,7 @@ class ScriptingEngine extends ChangeNotifier {
       case 'flat':
         return ScriptingHostFunction.sync((a) {
           const maxFlatDepth = 1024;
-          const maxFlatElements = 100000;
+          const maxFlatElements = _maxArrayLength;
           var depth = 1;
           if (a.isNotEmpty && a[0] != null) {
             final raw = _jsToNumber(a[0]);
@@ -11708,7 +11887,7 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'flatMap':
         return ScriptingHostFunction.sync((a) {
-          const maxFlatElements = 100000;
+          const maxFlatElements = _maxArrayLength;
           final fn = _requireCallable(a.firstOrNull, 'Array.prototype.flatMap');
           final thisArg = a.length > 1 ? a[1] : null;
           final out = <Object?>[];
@@ -11828,7 +12007,7 @@ class ScriptingEngine extends ChangeNotifier {
           return copy;
         });
       case 'toString':
-        return ScriptingHostFunction.sync((_) => _joinJsArray(list, ','));
+        return ScriptingHostFunction.sync((_) => _joinJsArray(list, ',', onStep: _tickStep));
       default:
         return null;
     }
@@ -11855,7 +12034,27 @@ class ScriptingEngine extends ChangeNotifier {
       case 'localeCompare':
         return ScriptingHostFunction.sync((a) => s.compareTo(_toJsString(a.firstOrNull)));
       case 'concat':
-        return ScriptingHostFunction.sync((a) => s + a.map(_toJsString).join());
+        return ScriptingHostFunction.sync((a) {
+          _tickStep();
+          if (s.length > _maxStringLength) {
+            _throwJsRangeError(
+              'String.prototype.concat: maximum string length exceeded',
+            );
+          }
+          final sb = StringBuffer(s);
+          for (final arg in a) {
+            _tickStep();
+            final part = _toJsString(arg, onStep: _tickStep);
+            if (sb.length + part.length > _maxStringLength) {
+              _throwJsRangeError(
+                'String.prototype.concat: maximum string length exceeded',
+              );
+            }
+            sb.write(part);
+          }
+          _consumeSteps(sb.length >> 6);
+          return sb.toString();
+        });
       case 'toString':
       case 'valueOf':
         return ScriptingHostFunction.sync((_) => s);
@@ -12023,11 +12222,15 @@ class ScriptingEngine extends ChangeNotifier {
         });
       case 'replace':
         return ScriptingHostFunction.sync((a) {
+          _tickStep();
           if (a.isEmpty) return s;
           final target = a[0];
           final repArg = a.length > 1 ? a[1] : null;
           final repFn = _asCallable(repArg);
-          String evalRep(Match m) {
+          final staticRepStr = repFn == null
+              ? (repArg == null ? 'undefined' : _toJsString(repArg, onStep: _tickStep))
+              : null;
+          String evalRep(Match m, int maxLen) {
             if (repFn != null) {
               final groups = <Object?>[
                 for (var i = 0; i <= m.groupCount; i++) m.group(i),
@@ -12040,18 +12243,34 @@ class ScriptingEngine extends ChangeNotifier {
                 });
               }
               final res = repFn.callSync(groups);
-              return res == null ? 'undefined' : _toJsString(res);
+              final out = res == null ? 'undefined' : _toJsString(res, onStep: _tickStep);
+              if (out.length > maxLen) {
+                _throwJsRangeError('String.prototype.replace: maximum string length exceeded');
+              }
+              return out;
             }
-            final repStr = repArg == null ? 'undefined' : _toJsString(repArg);
-            return _expandReplacePattern(repStr, m, s);
+            return _expandReplacePattern(
+              staticRepStr!,
+              m,
+              s,
+              maxLength: maxLen,
+              onStep: _tickStep,
+              methodName: 'String.prototype.replace',
+            );
           }
 
           if (target is _ScRegExp) {
             if (target.global && target.sticky) {
               target.lastIndex = 0;
-              final matches = _collectStickyMatches(target, s);
+              final matches = _collectStickyMatches(target, s, onStep: _tickStep);
               target.lastIndex = 0;
-              return _applyRegExpMatchesReplacement(s, matches, evalRep);
+              return _applyRegExpMatchesReplacement(
+                s,
+                matches,
+                evalRep,
+                onStep: _tickStep,
+                methodName: 'String.prototype.replace',
+              );
             }
             if (target.sticky) {
               final startIndex = target.lastIndex < 0 ? 0 : target.lastIndex;
@@ -12065,22 +12284,52 @@ class ScriptingEngine extends ChangeNotifier {
                 return s;
               }
               target.lastIndex = m.end;
-              final replacement = evalRep(m);
+              final fixedLen = m.start + (s.length - m.end);
+              if (fixedLen > _maxStringLength) {
+                _throwJsRangeError('String.prototype.replace: maximum string length exceeded');
+              }
+              final replacement = evalRep(m, _maxStringLength - fixedLen);
+              final totalLen = fixedLen + replacement.length;
+              if (totalLen > _maxStringLength) {
+                _throwJsRangeError('String.prototype.replace: maximum string length exceeded');
+              }
+              _consumeSteps(totalLen >> 6);
               return '${s.substring(0, m.start)}$replacement${s.substring(m.end)}';
             }
             if (target.global) {
               target.lastIndex = 0;
-              return s.replaceAllMapped(target.regex, evalRep);
+              return _boundedReplaceAllMapped(
+                s,
+                target.regex,
+                evalRep,
+                methodName: 'String.prototype.replace',
+              );
             }
-            return s.replaceFirstMapped(target.regex, evalRep);
+            return _boundedReplaceFirstMapped(
+              s,
+              target.regex,
+              evalRep,
+              methodName: 'String.prototype.replace',
+            );
           }
           if (target is RegExp) {
-            return s.replaceFirstMapped(target, evalRep);
+            return _boundedReplaceFirstMapped(
+              s,
+              target,
+              evalRep,
+              methodName: 'String.prototype.replace',
+            );
           }
-          return s.replaceFirstMapped(_toJsString(target), evalRep);
+          return _boundedReplaceFirstMapped(
+            s,
+            _toJsString(target, onStep: _tickStep),
+            evalRep,
+            methodName: 'String.prototype.replace',
+          );
         });
       case 'replaceAll':
         return ScriptingHostFunction.sync((a) {
+          _tickStep();
           if (a.isNotEmpty && a[0] is _ScRegExp && !(a[0] as _ScRegExp).global) {
             throw _JsThrown(const <String, Object?>{
               '__gb_error__': true,
@@ -12092,7 +12341,10 @@ class ScriptingEngine extends ChangeNotifier {
           final target = a[0];
           final repArg = a.length > 1 ? a[1] : null;
           final repFn = _asCallable(repArg);
-          String evalRep(Match m) {
+          final staticRepStr = repFn == null
+              ? (repArg == null ? 'undefined' : _toJsString(repArg, onStep: _tickStep))
+              : null;
+          String evalRep(Match m, int maxLen) {
             if (repFn != null) {
               final groups = <Object?>[
                 for (var i = 0; i <= m.groupCount; i++) m.group(i),
@@ -12105,23 +12357,56 @@ class ScriptingEngine extends ChangeNotifier {
                 });
               }
               final res = repFn.callSync(groups);
-              return res == null ? 'undefined' : _toJsString(res);
+              final out = res == null ? 'undefined' : _toJsString(res, onStep: _tickStep);
+              if (out.length > maxLen) {
+                _throwJsRangeError('String.prototype.replaceAll: maximum string length exceeded');
+              }
+              return out;
             }
-            final repStr = repArg == null ? 'undefined' : _toJsString(repArg);
-            return _expandReplacePattern(repStr, m, s);
+            return _expandReplacePattern(
+              staticRepStr!,
+              m,
+              s,
+              maxLength: maxLen,
+              onStep: _tickStep,
+              methodName: 'String.prototype.replaceAll',
+            );
           }
 
           if (target is _ScRegExp) {
             target.lastIndex = 0;
             if (target.sticky) {
-              final matches = _collectStickyMatches(target, s);
+              final matches = _collectStickyMatches(target, s, onStep: _tickStep);
               target.lastIndex = 0;
-              return _applyRegExpMatchesReplacement(s, matches, evalRep);
+              return _applyRegExpMatchesReplacement(
+                s,
+                matches,
+                evalRep,
+                onStep: _tickStep,
+                methodName: 'String.prototype.replaceAll',
+              );
             }
-            return s.replaceAllMapped(target.regex, evalRep);
+            return _boundedReplaceAllMapped(
+              s,
+              target.regex,
+              evalRep,
+              methodName: 'String.prototype.replaceAll',
+            );
           }
-          if (target is RegExp) return s.replaceAllMapped(target, evalRep);
-          return s.replaceAllMapped(_toJsString(target), evalRep);
+          if (target is RegExp) {
+            return _boundedReplaceAllMapped(
+              s,
+              target,
+              evalRep,
+              methodName: 'String.prototype.replaceAll',
+            );
+          }
+          return _boundedReplaceAllMapped(
+            s,
+            _toJsString(target, onStep: _tickStep),
+            evalRep,
+            methodName: 'String.prototype.replaceAll',
+          );
         });
       case 'padStart':
         return ScriptingHostFunction.sync((a) => _jsPadString(s, a, start: true));
@@ -12129,8 +12414,9 @@ class ScriptingEngine extends ChangeNotifier {
         return ScriptingHostFunction.sync((a) => _jsPadString(s, a, start: false));
       case 'repeat':
         return ScriptingHostFunction.sync((a) {
+          _tickStep();
           if (a.isEmpty || a.first == null) return '';
-          final raw = _jsToNumber(a.first);
+          final raw = _jsToNumber(a.first).toDouble();
           if (raw.isNaN) return '';
           if (raw.isInfinite) {
             _throwJsRangeError('Invalid count value: $raw');
@@ -12140,7 +12426,19 @@ class ScriptingEngine extends ChangeNotifier {
             _throwJsRangeError('Invalid count value: $raw');
           }
           if (trunc == 0 || s.isEmpty) return '';
-          final count = trunc >= 1000 ? 1000 : trunc.toInt();
+          if (trunc > _maxStringLength) {
+            _throwJsRangeError(
+              'String.prototype.repeat: maximum string length exceeded',
+            );
+          }
+          final count = trunc.toInt();
+          if (count > _maxStringLength ~/ s.length) {
+            _throwJsRangeError(
+              'String.prototype.repeat: maximum string length exceeded',
+            );
+          }
+          final resultLen = count * s.length;
+          _consumeSteps(1 + (resultLen >> 6));
           return s * count;
         });
       case 'charAt':
@@ -12439,29 +12737,118 @@ class ScriptingEngine extends ChangeNotifier {
     }
   }
 
-  static String _expandReplacePattern(String template, Match m, String input) {
-    if (!template.contains(r'$')) return template;
+  String _boundedReplaceAllMapped(
+    String s,
+    Pattern pattern,
+    String Function(Match, int) evalRep, {
+    required String methodName,
+  }) {
+    _tickStep();
     final sb = StringBuffer();
+    var nextSourcePos = 0;
+    for (final m in pattern.allMatches(s)) {
+      _tickStep();
+      if (m.start >= nextSourcePos) {
+        final unchangedLen = m.start - nextSourcePos;
+        if (sb.length + unchangedLen > _maxStringLength) {
+          _throwJsRangeError('$methodName: maximum string length exceeded');
+        }
+        if (unchangedLen > 0) {
+          sb.write(s.substring(nextSourcePos, m.start));
+        }
+        final remaining = _maxStringLength - sb.length;
+        final replacement = evalRep(m, remaining);
+        if (sb.length + replacement.length > _maxStringLength) {
+          _throwJsRangeError('$methodName: maximum string length exceeded');
+        }
+        sb.write(replacement);
+        nextSourcePos = m.end;
+      }
+    }
+    final tailLen = s.length - nextSourcePos;
+    if (sb.length + tailLen > _maxStringLength) {
+      _throwJsRangeError('$methodName: maximum string length exceeded');
+    }
+    if (tailLen > 0) {
+      sb.write(s.substring(nextSourcePos));
+    }
+    _consumeSteps(sb.length >> 6);
+    return sb.toString();
+  }
+
+  String _boundedReplaceFirstMapped(
+    String s,
+    Pattern pattern,
+    String Function(Match, int) evalRep, {
+    required String methodName,
+  }) {
+    _tickStep();
+    final it = pattern.allMatches(s).iterator;
+    if (!it.moveNext()) return s;
+    final m = it.current;
+    final fixedLen = m.start + (s.length - m.end);
+    if (fixedLen > _maxStringLength) {
+      _throwJsRangeError('$methodName: maximum string length exceeded');
+    }
+    final replacement = evalRep(m, _maxStringLength - fixedLen);
+    final totalLen = fixedLen + replacement.length;
+    if (totalLen > _maxStringLength) {
+      _throwJsRangeError('$methodName: maximum string length exceeded');
+    }
+    _consumeSteps(totalLen >> 6);
+    return '${s.substring(0, m.start)}$replacement${s.substring(m.end)}';
+  }
+
+  static String _expandReplacePattern(
+    String template,
+    Match m,
+    String input, {
+    int maxLength = _maxStringLength,
+    void Function()? onStep,
+    String methodName = 'String.prototype.replace',
+  }) {
+    if (!template.contains(r'$')) {
+      if (template.length > maxLength) {
+        _throwJsRangeError('$methodName: maximum string length exceeded');
+      }
+      return template;
+    }
+    final sb = StringBuffer();
+    void appendBounded(String chunk) {
+      if (sb.length + chunk.length > maxLength) {
+        _throwJsRangeError('$methodName: maximum string length exceeded');
+      }
+      sb.write(chunk);
+    }
+
     var i = 0;
     while (i < template.length) {
       if (template.codeUnitAt(i) == 0x24 /* $ */ && i + 1 < template.length) {
+        onStep?.call();
         final next = template[i + 1];
         if (next == r'$') {
-          sb.write(r'$');
+          appendBounded(r'$');
           i += 2;
           continue;
         }
         if (next == '&') {
-          sb.write(m.group(0) ?? '');
+          appendBounded(m.group(0) ?? '');
           i += 2;
           continue;
         }
         if (next == '`') {
+          if (sb.length + m.start > maxLength) {
+            _throwJsRangeError('$methodName: maximum string length exceeded');
+          }
           sb.write(input.substring(0, m.start));
           i += 2;
           continue;
         }
         if (next == "'") {
+          final tailLen = input.length - m.end;
+          if (sb.length + tailLen > maxLength) {
+            _throwJsRangeError('$methodName: maximum string length exceeded');
+          }
           sb.write(input.substring(m.end));
           i += 2;
           continue;
@@ -12471,7 +12858,7 @@ class ScriptingEngine extends ChangeNotifier {
           if (close >= i + 2) {
             final groupName = template.substring(i + 2, close);
             if (m.groupNames.contains(groupName)) {
-              sb.write(m.namedGroup(groupName) ?? '');
+              appendBounded(m.namedGroup(groupName) ?? '');
             }
             i = close + 1;
             continue;
@@ -12489,11 +12876,14 @@ class ScriptingEngine extends ChangeNotifier {
             }
           }
           if (numIdx > 0 && numIdx <= m.groupCount) {
-            sb.write(m.group(numIdx) ?? '');
+            appendBounded(m.group(numIdx) ?? '');
             i += consumed;
             continue;
           }
         }
+      }
+      if (sb.length + 1 > maxLength) {
+        _throwJsRangeError('$methodName: maximum string length exceeded');
       }
       sb.write(template[i]);
       i++;
@@ -12538,17 +12928,35 @@ class ScriptingEngine extends ChangeNotifier {
     }
   }
 
-  static Object? _applyBinary(String op, Object? l, Object? r) {
+  static Object? _applyBinary(
+    String op,
+    Object? l,
+    Object? r, {
+    void Function()? onStep,
+  }) {
     switch (op) {
       case '+':
         final lp = (l is List || l is Map)
-            ? _toPrimitive(l, preferString: l is Map && l.containsKey('__gb_date__'))
+            ? _toPrimitive(
+                l,
+                preferString: l is Map && l.containsKey('__gb_date__'),
+                onStep: onStep,
+              )
             : l;
         final rp = (r is List || r is Map)
-            ? _toPrimitive(r, preferString: r is Map && r.containsKey('__gb_date__'))
+            ? _toPrimitive(
+                r,
+                preferString: r is Map && r.containsKey('__gb_date__'),
+                onStep: onStep,
+              )
             : r;
         if (lp is String || rp is String) {
-          return '${_toJsString(lp)}${_toJsString(rp)}';
+          final ls = _toJsString(lp, onStep: onStep);
+          final rs = _toJsString(rp, onStep: onStep);
+          if (ls.length + rs.length > _maxStringLength) {
+            _throwJsRangeError('Invalid string length');
+          }
+          return '$ls$rs';
         }
         return _jsToNumber(lp) + _jsToNumber(rp);
       case '-':
@@ -12700,7 +13108,12 @@ class ScriptingEngine extends ChangeNotifier {
     };
   }
 
-  static Object? _applyCompoundAssign(String op, Object? prev, Object? Function() rhsFn) {
+  static Object? _applyCompoundAssign(
+    String op,
+    Object? prev,
+    Object? Function() rhsFn, {
+    void Function()? onStep,
+  }) {
     switch (op) {
       case '??=':
         return prev ?? rhsFn();
@@ -12709,7 +13122,7 @@ class ScriptingEngine extends ChangeNotifier {
       case '&&=':
         return _isTruthy(prev) ? rhsFn() : prev;
       case '+=':
-        return _applyBinary('+', prev, rhsFn());
+        return _applyBinary('+', prev, rhsFn(), onStep: onStep);
       case '-=':
         return _applyBinary('-', prev, rhsFn());
       case '*=':
@@ -13013,10 +13426,14 @@ class ScriptingEngine extends ChangeNotifier {
     return fn;
   }
 
-  static Object? _toPrimitive(Object? v, {bool preferString = false}) {
+  static Object? _toPrimitive(
+    Object? v, {
+    bool preferString = false,
+    void Function()? onStep,
+  }) {
     if (v == null || v is bool || v is num || v is String) return v;
     if (v is List) {
-      return _joinJsArray(v, ',');
+      return _joinJsArray(v, ',', onStep: onStep);
     }
     if (v is Map) {
       ScriptingCallable? lookupMethod(String name) {
@@ -13550,11 +13967,13 @@ class ScriptingEngine extends ChangeNotifier {
     _ScRegExp re,
     String s, {
     int startIndex = 0,
+    void Function()? onStep,
   }) {
     final matches = <RegExpMatch>[];
     final unicode = re.unicode || re.unicodeSets;
     var pos = startIndex;
     while (pos <= s.length) {
+      onStep?.call();
       final m = re.regex.matchAsPrefix(s, pos) as RegExpMatch?;
       if (m == null) break;
       matches.add(m);
@@ -13570,19 +13989,39 @@ class ScriptingEngine extends ChangeNotifier {
   static String _applyRegExpMatchesReplacement(
     String s,
     List<RegExpMatch> matches,
-    String Function(Match) evalRep,
-  ) {
+    String Function(Match, int) evalRep, {
+    void Function()? onStep,
+    String methodName = 'String.prototype.replace',
+  }) {
     if (matches.isEmpty) return s;
     final sb = StringBuffer();
     var nextSourcePos = 0;
     for (final m in matches) {
+      onStep?.call();
       if (m.start >= nextSourcePos) {
-        sb.write(s.substring(nextSourcePos, m.start));
-        sb.write(evalRep(m));
+        final unchangedLen = m.start - nextSourcePos;
+        if (sb.length + unchangedLen > _maxStringLength) {
+          _throwJsRangeError('$methodName: maximum string length exceeded');
+        }
+        if (unchangedLen > 0) {
+          sb.write(s.substring(nextSourcePos, m.start));
+        }
+        final remaining = _maxStringLength - sb.length;
+        final replacement = evalRep(m, remaining);
+        if (sb.length + replacement.length > _maxStringLength) {
+          _throwJsRangeError('$methodName: maximum string length exceeded');
+        }
+        sb.write(replacement);
         nextSourcePos = m.end;
       }
     }
-    sb.write(s.substring(nextSourcePos));
+    final tailLen = s.length - nextSourcePos;
+    if (sb.length + tailLen > _maxStringLength) {
+      _throwJsRangeError('$methodName: maximum string length exceeded');
+    }
+    if (tailLen > 0) {
+      sb.write(s.substring(nextSourcePos));
+    }
     return sb.toString();
   }
 
@@ -13616,7 +14055,17 @@ class ScriptingEngine extends ChangeNotifier {
     List<String>? whitelist,
     int depth = 0,
     Set<Object>? activeAncestors,
+    _TraversalBudget? budget,
+    void Function()? onStep,
+    int indentStep = 0,
   }) {
+    final b = budget ??
+        _TraversalBudget(
+          maxNodes: _maxTraversalNodes,
+          maxOutputLength: _maxStringLength,
+          onStep: onStep,
+        );
+    b.visitNode('JSON.stringify');
     if (depth > 64) return null;
     var val = rawVal;
     if (val is Map) {
@@ -13636,12 +14085,21 @@ class ScriptingEngine extends ChangeNotifier {
       }
     }
     if (_isJsFunction(val)) return _jsonOmitSentinel;
-    if (val == null || val is bool || val is String) return val;
+    if (val is String) {
+      b.addOutputLength(val.length + 2, 'JSON.stringify');
+      return val;
+    }
+    if (val == null || val is bool) {
+      b.addOutputLength(5, 'JSON.stringify');
+      return val;
+    }
     if (val is num) {
+      b.addOutputLength(8, 'JSON.stringify');
       if (val is double && (val.isNaN || val.isInfinite)) return null;
       return val;
     }
     if (val is _ScRegExp || val is RegExp) {
+      b.addOutputLength(2, 'JSON.stringify');
       return <String, Object?>{};
     }
     final ancestors = activeAncestors ?? Set<Object>.identity();
@@ -13649,9 +14107,12 @@ class ScriptingEngine extends ChangeNotifier {
       if (!ancestors.add(val)) {
         _throwJsTypeError('Converting circular structure to JSON');
       }
+      b.addOutputLength(2, 'JSON.stringify');
       try {
         final out = <Object?>[];
+        final perItemOverhead = indentStep > 0 ? 2 + indentStep * (depth + 1) : 1;
         for (var i = 0; i < val.length; i++) {
+          b.addOutputLength(perItemOverhead, 'JSON.stringify');
           final el = _prepareJsonValue(
             val,
             '$i',
@@ -13660,6 +14121,8 @@ class ScriptingEngine extends ChangeNotifier {
             whitelist: whitelist,
             depth: depth + 1,
             activeAncestors: ancestors,
+            budget: b,
+            indentStep: indentStep,
           );
           out.add(identical(el, _jsonOmitSentinel) ? null : el);
         }
@@ -13673,12 +14136,15 @@ class ScriptingEngine extends ChangeNotifier {
       if (!ancestors.add(mapVal)) {
         _throwJsTypeError('Converting circular structure to JSON');
       }
+      b.addOutputLength(2, 'JSON.stringify');
       try {
         final out = <String, Object?>{};
         final Iterable<String> keys = whitelist != null
             ? whitelist.where((k) => mapVal.containsKey(k) && !k.startsWith('__gb_'))
             : mapVal.keys.map((k) => k.toString()).where((k) => !k.startsWith('__gb_'));
+        final indentOverhead = indentStep > 0 ? 2 + indentStep * (depth + 1) : 1;
         for (final k in keys) {
+          b.addOutputLength(k.length + 3 + indentOverhead, 'JSON.stringify');
           final propVal = mapVal[k];
           final prepared = _prepareJsonValue(
             mapVal,
@@ -13688,6 +14154,8 @@ class ScriptingEngine extends ChangeNotifier {
             whitelist: whitelist,
             depth: depth + 1,
             activeAncestors: ancestors,
+            budget: b,
+            indentStep: indentStep,
           );
           if (!identical(prepared, _jsonOmitSentinel)) {
             out[k] = prepared;
@@ -13698,10 +14166,16 @@ class ScriptingEngine extends ChangeNotifier {
         ancestors.remove(mapVal);
       }
     }
-    return val.toString();
+    final str = _safeFallbackToString(val);
+    b.addOutputLength(str.length + 2, 'JSON.stringify');
+    return str;
   }
 
-  static String _toJsString(Object? v) {
+  static String _toJsString(
+    Object? v, {
+    void Function()? onStep,
+    _TraversalBudget? budget,
+  }) {
     if (v == null) return '';
     if (v is String) return v;
     if (v is double && v == v.roundToDouble() && v.isFinite) {
@@ -13710,7 +14184,7 @@ class ScriptingEngine extends ChangeNotifier {
       return s.endsWith('.0') ? s.substring(0, s.length - 2) : s;
     }
     if (v is List) {
-      return _joinJsArray(v, ',');
+      return _joinJsArray(v, ',', budget: budget, onStep: onStep);
     }
     if (v is Map) {
       final customToString = _asCallable(v['toString']);
@@ -13718,7 +14192,7 @@ class ScriptingEngine extends ChangeNotifier {
         final res = customToString.callSync(const <Object?>[], thisObj: v);
         if (res == null) return '';
         if (res is String) return res;
-        if (res is num || res is bool) return _toJsString(res);
+        if (res is num || res is bool) return _toJsString(res, onStep: onStep, budget: budget);
         return '[object Object]';
       }
       if (v.containsKey('__gb_instance_of__')) {
@@ -13728,7 +14202,7 @@ class ScriptingEngine extends ChangeNotifier {
           final res = method.callSync(const <Object?>[], thisObj: v);
           if (res == null) return '';
           if (res is String) return res;
-          if (res is num || res is bool) return _toJsString(res);
+          if (res is num || res is bool) return _toJsString(res, onStep: onStep, budget: budget);
           return '[object Object]';
         }
       }
@@ -13747,21 +14221,36 @@ class ScriptingEngine extends ChangeNotifier {
 
   static String _joinJsArray(
     List<Object?> list,
-    String sep, [
+    String sep, {
     Set<Object>? active,
-  ]) {
+    _TraversalBudget? budget,
+    void Function()? onStep,
+  }) {
     final seen = active ?? Set<Object>.identity();
     if (!seen.add(list)) return '';
+    final b = budget ??
+        _TraversalBudget(
+          maxNodes: _maxTraversalNodes,
+          maxOutputLength: _maxStringLength,
+          onStep: onStep,
+        );
+    b.visitNode('Array.prototype.join');
     try {
       final sb = StringBuffer();
       for (var i = 0; i < list.length; i++) {
-        if (i > 0) sb.write(sep);
+        b.visitNode('Array.prototype.join');
+        if (i > 0 && sep.isNotEmpty) {
+          b.addOutputLength(sep.length, 'Array.prototype.join');
+          sb.write(sep);
+        }
         final el = list[i];
         if (el == null) continue;
         if (el is List) {
-          sb.write(_joinJsArray(el, ',', seen));
+          sb.write(_joinJsArray(el, ',', active: seen, budget: b));
         } else {
-          sb.write(_toJsString(el));
+          final part = _toJsString(el, onStep: b.onStep, budget: b);
+          b.addOutputLength(part.length, 'Array.prototype.join');
+          sb.write(part);
         }
       }
       return sb.toString();
@@ -13940,7 +14429,17 @@ class ScriptingEngine extends ChangeNotifier {
     String key = '',
     int depth = 0,
     Set<Object>? activeAncestors,
+    _TraversalBudget? budget,
+    void Function()? onStep,
+    int indentStep = 0,
   }) {
+    final b = budget ??
+        _TraversalBudget(
+          maxNodes: _maxTraversalNodes,
+          maxOutputLength: _maxStringLength,
+          onStep: onStep,
+        );
+    b.visitNode('JSON.stringify');
     if (depth > 64) return null;
     if (v is Map) {
       final toJsonFn = _lookupToJsonCallable(v);
@@ -13952,12 +14451,21 @@ class ScriptingEngine extends ChangeNotifier {
       }
     }
     if (_isJsFunction(v)) return _jsonOmitSentinel;
-    if (v == null || v is bool || v is String) return v;
+    if (v is String) {
+      b.addOutputLength(v.length + 2, 'JSON.stringify');
+      return v;
+    }
+    if (v == null || v is bool) {
+      b.addOutputLength(5, 'JSON.stringify');
+      return v;
+    }
     if (v is num) {
+      b.addOutputLength(8, 'JSON.stringify');
       if (v is double && (v.isNaN || v.isInfinite)) return null;
       return v;
     }
     if (v is _ScRegExp || v is RegExp) {
+      b.addOutputLength(2, 'JSON.stringify');
       return <String, Object?>{};
     }
     final ancestors = activeAncestors ?? Set<Object>.identity();
@@ -13965,14 +14473,19 @@ class ScriptingEngine extends ChangeNotifier {
       if (!ancestors.add(v)) {
         _throwJsTypeError('Converting circular structure to JSON');
       }
+      b.addOutputLength(2, 'JSON.stringify');
       try {
         final out = <Object?>[];
+        final perItemOverhead = indentStep > 0 ? 2 + indentStep * (depth + 1) : 1;
         for (var i = 0; i < v.length; i++) {
+          b.addOutputLength(perItemOverhead, 'JSON.stringify');
           final el = _toJsonSafe(
             v[i],
             key: '$i',
             depth: depth + 1,
             activeAncestors: ancestors,
+            budget: b,
+            indentStep: indentStep,
           );
           out.add(identical(el, _jsonOmitSentinel) ? null : el);
         }
@@ -13985,16 +14498,21 @@ class ScriptingEngine extends ChangeNotifier {
       if (!ancestors.add(v)) {
         _throwJsTypeError('Converting circular structure to JSON');
       }
+      b.addOutputLength(2, 'JSON.stringify');
       try {
         final out = <String, Object?>{};
+        final indentOverhead = indentStep > 0 ? 2 + indentStep * (depth + 1) : 1;
         for (final e in v.entries) {
           final propKey = e.key.toString();
           if (propKey.startsWith('__gb_')) continue;
+          b.addOutputLength(propKey.length + 3 + indentOverhead, 'JSON.stringify');
           final prepared = _toJsonSafe(
             e.value,
             key: propKey,
             depth: depth + 1,
             activeAncestors: ancestors,
+            budget: b,
+            indentStep: indentStep,
           );
           if (!identical(prepared, _jsonOmitSentinel)) {
             out[propKey] = prepared;
@@ -14005,20 +14523,93 @@ class ScriptingEngine extends ChangeNotifier {
         ancestors.remove(v);
       }
     }
+    final str = _safeFallbackToString(v);
+    b.addOutputLength(str.length + 2, 'JSON.stringify');
+    return str;
+  }
+
+  static String _safeFallbackToString(Object? v) {
+    if (v == null) return 'undefined';
+    if (v is String) return v;
+    if (v is num || v is bool) return v.toString();
+    if (v is List) return '[Array(${v.length})]';
+    if (v is Map) {
+      if (v['__gb_error__'] == true ||
+          (v['name'] is String &&
+              v['message'] is String &&
+              (v['name'] as String).endsWith('Error'))) {
+        final name = v['name']?.toString() ?? 'Error';
+        final msg = v['message']?.toString() ?? '';
+        return msg.isEmpty ? name : '$name: $msg';
+      }
+      return '[Object]';
+    }
     return v.toString();
   }
 
-  static String _formatJsValue(Object? v) {
+  static String _formatJsValue(Object? v, {void Function()? onStep}) {
     if (v == null) return 'undefined';
     if (v is String) return v;
     if (v is num || v is bool) return v.toString();
     try {
-      final safe = _toJsonSafe(v);
-      if (identical(safe, _jsonOmitSentinel)) return v.toString();
+      final safe = _toJsonSafe(v, onStep: onStep);
+      if (identical(safe, _jsonOmitSentinel)) return _safeFallbackToString(v);
       return jsonEncode(safe);
+    } on _ScriptingResourceLimitError {
+      rethrow;
     } catch (_) {
-      return v.toString();
+      return _safeFallbackToString(v);
     }
+  }
+
+  static double _jsMathAcosh(double x) {
+    if (x.isNaN || x < 1.0) return double.nan;
+    if (x == 1.0) return 0.0;
+    if (x.isInfinite) return double.infinity;
+    if (x >= 1e150) return math.log(x) + math.ln2;
+    final d = x - 1.0;
+    return _jsMathLog1p(d + math.sqrt(d * (x + 1.0)));
+  }
+
+  static double _jsMathExpm1(double x) {
+    if (x.isNaN || x == 0.0) return x;
+    if (x == double.negativeInfinity) return -1.0;
+    if (x == double.infinity) return double.infinity;
+    final absX = x.abs();
+    if (absX < 1e-5) {
+      final x2 = x * x;
+      return x + 0.5 * x2 + (x2 * x) / 6.0 + (x2 * x2) / 24.0;
+    }
+    if (absX < 0.5) {
+      final u = math.exp(x);
+      return (u - 1.0) * (x / math.log(u));
+    }
+    return math.exp(x) - 1.0;
+  }
+
+  static double _jsMathLog1p(double x) {
+    if (x.isNaN || x < -1.0) return double.nan;
+    if (x == 0.0) return x;
+    if (x == -1.0) return double.negativeInfinity;
+    if (x.isInfinite) return double.infinity;
+    final u = 1.0 + x;
+    if (u == 1.0) return x;
+    if (x.abs() < 1e-5) {
+      final x2 = x * x;
+      return x - 0.5 * x2 + (x2 * x) / 3.0 - (x2 * x2) / 4.0;
+    }
+    if (x.abs() >= 1.0) return math.log(u);
+    return math.log(u) * (x / (u - 1.0));
+  }
+
+  static double _jsMathAtanh(double x) {
+    if (x.isNaN || x.abs() > 1.0) return double.nan;
+    if (x == 0.0) return x;
+    if (x == 1.0) return double.infinity;
+    if (x == -1.0) return double.negativeInfinity;
+    final absX = x.abs();
+    final mag = 0.5 * _jsMathLog1p((2.0 * absX) / (1.0 - absX));
+    return x.isNegative ? -mag : mag;
   }
 
   @override

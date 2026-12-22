@@ -1,8 +1,13 @@
 import Darwin
 import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
+#if canImport(ImageIO)
+import ImageIO
+#endif
 #if canImport(UIKit)
 import CryptoKit
-import ImageIO
 import Network
 import UIKit
 import UniformTypeIdentifiers
@@ -4118,48 +4123,67 @@ public final class IosRuntimeController {
   }
 
   private func handleImageTransform(_ req: IosLocalHttpRequest) -> IosLocalHttpResponse {
-    guard let image = UIImage(data: req.body) else {
-      return .json(400, ["ok": false, "error": "invalid_image"])
+    let options: IosImageTransformBounds.QueryOptions
+    switch IosImageTransformBounds.parseQueryOptions(req.query) {
+    case .success(let parsed):
+      options = parsed
+    case .failure(let err):
+      return .json(err.httpStatus, ["ok": false, "error": err.errorCode])
     }
-    let format = (req.query["format"] ?? "jpeg").lowercased()
-    let quality = max(10, min(100, Int(req.query["quality"] ?? "84") ?? 84))
-    let maxW = Int(req.query["width"] ?? "0") ?? 0
-    let maxH = Int(req.query["height"] ?? "0") ?? 0
-    let withoutEnlargement = (req.query["withoutEnlargement"] ?? "1") != "0"
 
-    let srcSize = image.size
-    var targetSize = srcSize
-    if maxW > 0 || maxH > 0 {
-      let sx = maxW > 0 ? CGFloat(maxW) / max(1, srcSize.width) : .greatestFiniteMagnitude
-      let sy = maxH > 0 ? CGFloat(maxH) / max(1, srcSize.height) : .greatestFiniteMagnitude
-      let scale = min(sx, sy)
-      if !withoutEnlargement || scale < 1.0 {
-        targetSize = CGSize(
-          width: max(1, round(srcSize.width * scale)),
-          height: max(1, round(srcSize.height * scale))
-        )
+    return autoreleasepool {
+      guard let inspected = IosImageTransformBounds.inspectImageHeader(data: req.body) else {
+        return .json(400, ["ok": false, "error": "invalid_image"])
       }
-    }
 
-    let rendererFmt = UIGraphicsImageRendererFormat()
-    rendererFmt.scale = 1.0
-    rendererFmt.opaque = (format != "png")
-    let renderer = UIGraphicsImageRenderer(size: targetSize, format: rendererFmt)
-    let rendered = renderer.image { ctx in
-      if format != "png" {
-        UIColor.white.setFill()
-        ctx.fill(CGRect(origin: .zero, size: targetSize))
+      let targetSize: IosImageTransformBounds.TargetSize
+      switch IosImageTransformBounds.computeSafeImageTransformSize(
+        sourceWidth: inspected.metadata.pixelWidth,
+        sourceHeight: inspected.metadata.pixelHeight,
+        exifOrientation: inspected.metadata.exifOrientation,
+        requestedWidth: options.requestedWidth,
+        requestedHeight: options.requestedHeight,
+        withoutEnlargement: options.withoutEnlargement
+      ) {
+      case .success(let size):
+        targetSize = size
+      case .failure(let err):
+        return .json(err.httpStatus, ["ok": false, "error": err.errorCode])
       }
-      image.draw(in: CGRect(origin: .zero, size: targetSize))
-    }
 
-    if format == "png", let png = rendered.pngData() {
-      return .immediate(status: 200, contentType: "image/png", body: png)
+      guard let thumbnailCgImage = IosImageTransformBounds.decodeBoundedThumbnail(
+        from: inspected.source,
+        targetSize: targetSize
+      ) else {
+        return .json(400, ["ok": false, "error": "invalid_image"])
+      }
+
+      let cgSize = CGSize(width: targetSize.width, height: targetSize.height)
+      let rendererFmt = UIGraphicsImageRendererFormat()
+      rendererFmt.scale = 1.0
+      rendererFmt.opaque = (options.format != .png)
+      rendererFmt.preferredRange = .standard
+      let renderer = UIGraphicsImageRenderer(size: cgSize, format: rendererFmt)
+      let sourceImage = UIImage(cgImage: thumbnailCgImage)
+      let rendered = renderer.image { ctx in
+        if options.format != .png {
+          UIColor.white.setFill()
+          ctx.fill(CGRect(origin: .zero, size: cgSize))
+        }
+        sourceImage.draw(in: CGRect(origin: .zero, size: cgSize))
+      }
+
+      if options.format == .png {
+        if let png = rendered.pngData() {
+          return .immediate(status: 200, contentType: options.format.contentType, body: png)
+        }
+        return .json(500, ["ok": false, "error": "encode_failed"])
+      }
+      if let jpg = rendered.jpegData(compressionQuality: CGFloat(options.quality) / 100.0) {
+        return .immediate(status: 200, contentType: options.format.contentType, body: jpg)
+      }
+      return .json(500, ["ok": false, "error": "encode_failed"])
     }
-    if let jpg = rendered.jpegData(compressionQuality: CGFloat(quality) / 100.0) {
-      return .immediate(status: 200, contentType: "image/jpeg", body: jpg)
-    }
-    return .json(500, ["ok": false, "error": "encode_failed"])
   }
 
   private func handlePlainOffload(_ req: IosLocalHttpRequest) -> IosLocalHttpResponse {
@@ -5072,4 +5096,315 @@ internal enum IosOffloadAndProxyHardening {
     guard URL(string: normalized) != nil else { return nil }
     return normalized
   }
+}
+
+// MARK: - Platform-Independent Image Transform Validation & OOM Bounds (iOS + macOS testable)
+
+internal enum IosImageTransformBounds {
+  internal static let maxSourceDimension: Int = 16_384
+  internal static let maxSourcePixels: Int64 = 64_000_000
+  internal static let maxOutputDimension: Int = 4_096
+  internal static let maxOutputPixels: Int64 = 16_000_000
+  internal static let defaultQuality: Int = 84
+  internal static let minQuality: Int = 10
+  internal static let maxQuality: Int = 100
+
+  internal enum OutputFormat: String, Equatable {
+    case jpeg
+    case png
+
+    internal var contentType: String {
+      switch self {
+      case .jpeg: return "image/jpeg"
+      case .png: return "image/png"
+      }
+    }
+  }
+
+  internal struct QueryOptions: Equatable {
+    internal let format: OutputFormat
+    internal let quality: Int
+    internal let requestedWidth: Int?
+    internal let requestedHeight: Int?
+    internal let withoutEnlargement: Bool
+  }
+
+  internal struct TargetSize: Equatable {
+    internal let width: Int
+    internal let height: Int
+
+    internal var pixelCount: Int64 {
+      return Int64(width) * Int64(height)
+    }
+
+    internal var maxPixelSize: Int {
+      return max(width, height)
+    }
+  }
+
+  internal struct ImageHeaderMetadata: Equatable {
+    internal let pixelWidth: Double
+    internal let pixelHeight: Double
+    internal let exifOrientation: Int
+  }
+
+  internal enum QueryValidationError: Error, Equatable {
+    case unsupportedFormat(String)
+    case invalidDimensions(parameter: String, value: String)
+
+    internal var httpStatus: Int { 400 }
+
+    internal var errorCode: String {
+      switch self {
+      case .unsupportedFormat:
+        return "unsupported_format"
+      case .invalidDimensions:
+        return "invalid_dimensions"
+      }
+    }
+  }
+
+  internal enum SizeValidationError: Error, Equatable {
+    case invalidSourceDimensions
+    case sourceDimensionsTooLarge
+
+    internal var httpStatus: Int {
+      switch self {
+      case .invalidSourceDimensions:
+        return 400
+      case .sourceDimensionsTooLarge:
+        return 413
+      }
+    }
+
+    internal var errorCode: String {
+      switch self {
+      case .invalidSourceDimensions:
+        return "invalid_image"
+      case .sourceDimensionsTooLarge:
+        return "image_dimensions_too_large"
+      }
+    }
+  }
+
+  internal static func validateOutputFormat(
+    _ rawFormat: String?
+  ) -> Result<OutputFormat, QueryValidationError> {
+    guard let raw = rawFormat else {
+      return .success(.jpeg)
+    }
+    switch raw.lowercased() {
+    case "jpeg", "jpg":
+      return .success(.jpeg)
+    case "png":
+      return .success(.png)
+    default:
+      return .failure(.unsupportedFormat(raw))
+    }
+  }
+
+  internal static func parseDimensionQueryParam(
+    _ rawValue: String?,
+    name: String
+  ) -> Result<Int?, QueryValidationError> {
+    guard let raw = rawValue else {
+      return .success(nil)
+    }
+    guard !raw.isEmpty,
+          raw.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 }),
+          let parsed = Int(raw),
+          parsed >= 0 else {
+      return .failure(.invalidDimensions(parameter: name, value: raw))
+    }
+    return .success(parsed > 0 ? parsed : nil)
+  }
+
+  internal static func parseQueryOptions(
+    _ query: [String: String]
+  ) -> Result<QueryOptions, QueryValidationError> {
+    let format: OutputFormat
+    switch validateOutputFormat(query["format"]) {
+    case .success(let f):
+      format = f
+    case .failure(let err):
+      return .failure(err)
+    }
+
+    let requestedWidth: Int?
+    switch parseDimensionQueryParam(query["width"], name: "width") {
+    case .success(let w):
+      requestedWidth = w
+    case .failure(let err):
+      return .failure(err)
+    }
+
+    let requestedHeight: Int?
+    switch parseDimensionQueryParam(query["height"], name: "height") {
+    case .success(let h):
+      requestedHeight = h
+    case .failure(let err):
+      return .failure(err)
+    }
+
+    let quality = max(
+      minQuality,
+      min(maxQuality, Int(query["quality"] ?? "\(defaultQuality)") ?? defaultQuality)
+    )
+    let withoutEnlargement = (query["withoutEnlargement"] ?? "1") != "0"
+
+    return .success(QueryOptions(
+      format: format,
+      quality: quality,
+      requestedWidth: requestedWidth,
+      requestedHeight: requestedHeight,
+      withoutEnlargement: withoutEnlargement
+    ))
+  }
+
+  internal static func orientedSourceDimensions(
+    pixelWidth: Double,
+    pixelHeight: Double,
+    exifOrientation: Int = 1
+  ) -> (width: Double, height: Double) {
+    if (5...8).contains(exifOrientation) {
+      return (pixelHeight, pixelWidth)
+    }
+    return (pixelWidth, pixelHeight)
+  }
+
+  /// Validates source image dimensions against decompression-bomb limits and computes
+  /// aspect-preserving integer target dimensions clamped within safe iOS Jetsam OOM bounds.
+  internal static func computeSafeImageTransformSize(
+    sourceWidth: Double,
+    sourceHeight: Double,
+    exifOrientation: Int = 1,
+    requestedWidth: Int? = nil,
+    requestedHeight: Int? = nil,
+    withoutEnlargement: Bool = true,
+    maxSourceDimension: Int = maxSourceDimension,
+    maxSourcePixels: Int64 = maxSourcePixels,
+    maxOutputDimension: Int = maxOutputDimension,
+    maxOutputPixels: Int64 = maxOutputPixels
+  ) -> Result<TargetSize, SizeValidationError> {
+    guard sourceWidth.isFinite, sourceHeight.isFinite, sourceWidth > 0, sourceHeight > 0 else {
+      return .failure(.invalidSourceDimensions)
+    }
+
+    let oriented = orientedSourceDimensions(
+      pixelWidth: sourceWidth,
+      pixelHeight: sourceHeight,
+      exifOrientation: exifOrientation
+    )
+    let srcW = oriented.width
+    let srcH = oriented.height
+
+    let effectiveMaxSrcDim = Double(max(1, maxSourceDimension))
+    let effectiveMaxSrcPixels = Double(max(Int64(1), maxSourcePixels))
+    if srcW > effectiveMaxSrcDim || srcH > effectiveMaxSrcDim {
+      return .failure(.sourceDimensionsTooLarge)
+    }
+    let srcArea = srcW * srcH
+    if !srcArea.isFinite || srcArea > effectiveMaxSrcPixels {
+      return .failure(.sourceDimensionsTooLarge)
+    }
+
+    var w = srcW
+    var h = srcH
+    let reqW = requestedWidth ?? 0
+    let reqH = requestedHeight ?? 0
+    if reqW > 0 || reqH > 0 {
+      let sx = reqW > 0 ? Double(reqW) / srcW : Double.greatestFiniteMagnitude
+      let sy = reqH > 0 ? Double(reqH) / srcH : Double.greatestFiniteMagnitude
+      let scale = min(sx, sy)
+      if scale.isFinite && scale > 0 && (!withoutEnlargement || scale < 1.0) {
+        w = srcW * scale
+        h = srcH * scale
+      }
+    }
+
+    let clampedDimInt = max(1, maxOutputDimension)
+    let clampedPixelsInt = max(Int64(1), maxOutputPixels)
+    let maxOutDim = Double(clampedDimInt)
+    let maxOutPixels = Double(clampedPixelsInt)
+
+    let longest = max(w, h)
+    if longest > maxOutDim {
+      let scale = maxOutDim / longest
+      w *= scale
+      h *= scale
+    }
+
+    let area = w * h
+    if area > maxOutPixels {
+      let scale = sqrt(maxOutPixels / area)
+      w *= scale
+      h *= scale
+    }
+
+    var targetW = max(1, min(clampedDimInt, Int(w.rounded())))
+    var targetH = max(1, min(clampedDimInt, Int(h.rounded())))
+    while Int64(targetW) * Int64(targetH) > clampedPixelsInt {
+      if targetW >= targetH && targetW > 1 {
+        targetW -= 1
+      } else if targetH > 1 {
+        targetH -= 1
+      } else {
+        break
+      }
+    }
+
+    return .success(TargetSize(width: targetW, height: targetH))
+  }
+
+  #if canImport(ImageIO)
+  internal static func inspectImageHeader(
+    data: Data
+  ) -> (source: CGImageSource, metadata: ImageHeaderMetadata)? {
+    guard !data.isEmpty else { return nil }
+    let sourceOptions: [CFString: Any] = [
+      kCGImageSourceShouldCache: false,
+    ]
+    guard let imageSource = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary),
+          CGImageSourceGetCount(imageSource) > 0,
+          let props = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, nil) as? [CFString: Any],
+          let widthNum = props[kCGImagePropertyPixelWidth] as? NSNumber,
+          let heightNum = props[kCGImagePropertyPixelHeight] as? NSNumber else {
+      return nil
+    }
+    let orientation: Int = {
+      if let top = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue,
+         (1...8).contains(top) {
+        return top
+      }
+      if let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any],
+         let tiffOrientation = (tiff[kCGImagePropertyTIFFOrientation] as? NSNumber)?.intValue,
+         (1...8).contains(tiffOrientation) {
+        return tiffOrientation
+      }
+      return 1
+    }()
+    return (
+      source: imageSource,
+      metadata: ImageHeaderMetadata(
+        pixelWidth: widthNum.doubleValue,
+        pixelHeight: heightNum.doubleValue,
+        exifOrientation: orientation
+      )
+    )
+  }
+
+  internal static func decodeBoundedThumbnail(
+    from imageSource: CGImageSource,
+    targetSize: TargetSize
+  ) -> CGImage? {
+    let maxPixelSize = max(1, targetSize.maxPixelSize)
+    let thumbnailOptions: [CFString: Any] = [
+      kCGImageSourceCreateThumbnailFromImageAlways: true,
+      kCGImageSourceCreateThumbnailWithTransform: true,
+      kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+      kCGImageSourceShouldCacheImmediately: true,
+    ]
+    return CGImageSourceCreateThumbnailAtIndex(imageSource, 0, thumbnailOptions as CFDictionary)
+  }
+  #endif
 }

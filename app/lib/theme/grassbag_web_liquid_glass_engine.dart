@@ -13,6 +13,7 @@ import 'package:flutter/services.dart';
 import 'android_glass_tuning.dart';
 import 'grassbag_theme.dart';
 import 'kyant_liquid_glass.dart';
+import 'uiui_glass_motion.dart';
 
 /// Tracks when [GrassBagWebBackdropController] is building an offscreen backdrop
 /// snapshot scene so [_WebGlassExcludeLayer] omits floating glass surfaces (and
@@ -238,16 +239,16 @@ abstract final class GrassBagWebGlassStyle {
         chromaticAberration:
             reduceDispersion ? 0.0 : math.max(0.0, s - 0.5) * 0.16,
         contrast: 1.0,
-        saturation: t.isDark ? 1.02 : 0.82,
+        saturation: t.isDark ? 1.28 : 1.18,
         surfaceColor: t.isDark
             ? const Color(0xFF343E52).withValues(alpha: 0.76)
             : const Color(0xFFF8F9FC).withValues(alpha: 0.76),
-        highlightAlpha: t.isDark ? 0.091 : 0.12,
-        highlightFalloff: 1.18,
-        highlightWidth: 0.92,
-        highlightBlur: 0.28,
-        ambientEdgeDarken: t.isDark ? 0.12 : 0.15,
-        specularSheen: t.isDark ? 0.15 : 0.17,
+        highlightAlpha: t.isDark ? 0.13 : 0.14,
+        highlightFalloff: 1.12,
+        highlightWidth: 0.96,
+        highlightBlur: 0.30,
+        ambientEdgeDarken: t.isDark ? 0.05 : 0.085,
+        specularSheen: t.isDark ? 0.36 : 0.40,
         shadows: [
           BoxShadow(
             color: Colors.black.withValues(
@@ -280,19 +281,19 @@ abstract final class GrassBagWebGlassStyle {
       depthEffect: !isFrosted,
       chromaticAberration: isFrosted
           ? 0.0
-          : _scaleChromatic(s, 0.20, 0.42, reduceDispersion: reduceDispersion),
-      brightness: (!t.isDark && !isFrosted) ? 0.025 : 0.0,
-      contrast: isFrosted ? 1.0 : 1.04,
-      saturation: isFrosted ? 1.15 : (t.isDark ? 1.58 : 1.70),
+          : _scaleChromatic(s, 0.18, 0.36, reduceDispersion: reduceDispersion),
+      brightness: (!t.isDark && !isFrosted) ? 0.02 : 0.0,
+      contrast: isFrosted ? 1.0 : 1.035,
+      saturation: isFrosted ? 1.15 : (t.isDark ? 1.48 : 1.54),
       surfaceColor: surface,
       highlightKind: KyantHighlightKind.defaultSpecular,
-      highlightAlpha: t.isDark ? 0.70 : 0.92,
+      highlightAlpha: t.isDark ? 0.78 : 0.92,
       highlightAngleDeg: 45.0,
-      highlightFalloff: 1.18,
-      highlightWidth: 0.92,
-      highlightBlur: 0.28,
-      ambientEdgeDarken: t.isDark ? 0.0 : 0.15,
-      specularSheen: isFrosted ? 0.22 : (t.isDark ? 0.56 : 0.64),
+      highlightFalloff: 1.12,
+      highlightWidth: 0.96,
+      highlightBlur: 0.30,
+      ambientEdgeDarken: t.isDark ? 0.0 : 0.08,
+      specularSheen: isFrosted ? 0.22 : (t.isDark ? 0.66 : 0.72),
       shadows: [
         BoxShadow(
           color: Colors.black.withValues(
@@ -360,30 +361,30 @@ abstract final class GrassBagWebGlassStyle {
       depthEffect: !isFrosted,
       chromaticAberration: (isFrosted || insideGlass)
           ? 0.0
-          : _scaleChromatic(s, 0.22, 0.42, reduceDispersion: reduceDispersion),
+          : _scaleChromatic(s, 0.21, 0.38, reduceDispersion: reduceDispersion),
       brightness:
-          (!t.isDark && !isFrosted && !hasTint && !insideGlass) ? 0.025 : 0.0,
-      contrast: (isFrosted || insideGlass) ? 1.02 : 1.045,
+          (!t.isDark && !isFrosted && !hasTint && !insideGlass) ? 0.02 : 0.0,
+      contrast: (isFrosted || insideGlass) ? 1.02 : 1.035,
       saturation: isFrosted
           ? 1.12
-          : (insideGlass ? 1.08 : (t.isDark ? 1.58 : 1.70)),
+          : (insideGlass ? 1.08 : (t.isDark ? 1.56 : 1.62)),
       surfaceColor: resolvedSurface,
       tintColor: hasTint
-          ? tint.withValues(alpha: t.isDark ? 0.66 : 0.72)
+          ? tint.withValues(alpha: t.isDark ? 0.62 : 0.68)
           : Colors.transparent,
       highlightKind: KyantHighlightKind.defaultSpecular,
       highlightAlpha: hasTint
-          ? (t.isDark ? 0.74 : 0.88)
-          : (t.isDark ? 0.68 : 0.92),
+          ? (t.isDark ? 0.78 : 0.90)
+          : (t.isDark ? 0.76 : 0.92),
       highlightAngleDeg: 45.0,
-      highlightFalloff: 1.15,
-      highlightWidth: 0.92,
-      highlightBlur: 0.28,
+      highlightFalloff: 1.12,
+      highlightWidth: 0.96,
+      highlightBlur: 0.30,
       ambientEdgeDarken:
-          (!t.isDark && !hasTint) ? (insideGlass ? 0.10 : 0.14) : 0.0,
+          (!t.isDark && !hasTint) ? (insideGlass ? 0.06 : 0.08) : 0.0,
       specularSheen: isFrosted
           ? 0.22
-          : (hasTint ? 0.76 : (t.isDark ? 0.60 : 0.72)),
+          : (hasTint ? 0.80 : (t.isDark ? 0.68 : 0.76)),
       shadows: [
         BoxShadow(
           color: hasTint
@@ -438,19 +439,22 @@ abstract final class GrassBagWebGlassStyle {
                   reduceDispersion: reduceDispersion)),
       brightness:
           hasTint && !t.isDark && !isFrosted ? (isDialog ? 0.04 : 0.025) : 0.0,
-      contrast: isFrosted ? 1.0 : 1.035,
-      saturation:
-          isFrosted ? 1.12 : (neutral ? 1.20 : (t.isDark ? 1.56 : 1.65)),
+      contrast: isFrosted ? 1.0 : 1.03,
+      saturation: isFrosted
+          ? 1.12
+          : (neutral ? (t.isDark ? 1.32 : 1.24) : (t.isDark ? 1.52 : 1.60)),
       surfaceColor: surface,
       highlightKind: KyantHighlightKind.defaultSpecular,
-      highlightAlpha: neutral ? 0.17 : (t.isDark ? 0.64 : 0.88),
+      highlightAlpha:
+          neutral ? (t.isDark ? 0.44 : 0.56) : (t.isDark ? 0.68 : 0.88),
       highlightAngleDeg: 45.0,
-      highlightFalloff: 1.15,
-      highlightWidth: 0.92,
-      highlightBlur: 0.30,
-      ambientEdgeDarken: t.isDark ? 0.0 : 0.12,
-      specularSheen:
-          isFrosted || neutral ? 0.18 : (t.isDark ? 0.46 : 0.52),
+      highlightFalloff: 1.10,
+      highlightWidth: 1.0,
+      highlightBlur: 0.34,
+      ambientEdgeDarken: t.isDark ? 0.0 : 0.075,
+      specularSheen: isFrosted
+          ? 0.18
+          : (neutral ? (t.isDark ? 0.44 : 0.48) : (t.isDark ? 0.52 : 0.58)),
       shadows: [
         BoxShadow(
           color: Colors.black.withValues(alpha: t.isDark ? 0.38 : 0.11),
@@ -2509,19 +2513,11 @@ class GrassBagWebInteractiveGlassButton extends StatefulWidget {
 class _GrassBagWebInteractiveGlassButtonState
     extends State<GrassBagWebInteractiveGlassButton>
     with TickerProviderStateMixin {
-  static final SpringDescription _kyantSpring =
-      SpringDescription.withDampingRatio(
-    mass: 1.0,
-    stiffness: 300.0,
-    ratio: 0.58,
-  );
-
-  AnimationController? _pressCtrl;
-  AnimationController? _offsetXCtrl;
-  AnimationController? _offsetYCtrl;
-  final ValueNotifier<Offset> _touchPos = ValueNotifier<Offset>(Offset.zero);
+  final UiUiFlexAnimator _flex = UiUiFlexAnimator();
   final ChangeNotifier _bus = ChangeNotifier();
   late Listenable _merged;
+  Ticker? _ticker;
+  Duration? _lastElapsed;
 
   int? _activePointer;
   Offset _startPos = Offset.zero;
@@ -2529,16 +2525,9 @@ class _GrassBagWebInteractiveGlassButtonState
   bool _engaged = false;
   bool _didEngage = false;
 
-  static double _tanh(double x) {
-    final e2x = math.exp(2.0 * x.clamp(-6.0, 6.0));
-    return (e2x - 1.0) / (e2x + 1.0);
-  }
-
   void _rebuildMerged() {
     final matAnim = widget.materializeAnimation;
-    _merged = matAnim != null
-        ? Listenable.merge([_bus, _touchPos, matAnim])
-        : Listenable.merge([_bus, _touchPos]);
+    _merged = matAnim != null ? Listenable.merge([_bus, matAnim]) : _bus;
   }
 
   @override
@@ -2552,66 +2541,83 @@ class _GrassBagWebInteractiveGlassButtonState
     _bus.notifyListeners();
   }
 
-  void _ensureControllers() {
-    if (_pressCtrl != null) return;
-    _pressCtrl = AnimationController.unbounded(vsync: this, value: 0.0)
-      ..addListener(_notifyBus);
-    _offsetXCtrl = AnimationController.unbounded(vsync: this, value: 0.0)
-      ..addListener(_notifyBus);
-    _offsetYCtrl = AnimationController.unbounded(vsync: this, value: 0.0)
-      ..addListener(_notifyBus);
+  Size _measuredSize() {
+    final rb = mounted ? context.findRenderObject() : null;
+    final measured = rb is RenderBox && rb.hasSize ? rb.size : null;
+    final h = widget.height ?? measured?.height ?? 44.0;
+    final w = widget.width ?? measured?.width ?? (h * 2.2);
+    return Size(math.max(w, 1.0), math.max(h, 1.0));
   }
 
-  void _animateSpring(AnimationController ctrl, double target) {
-    if (mounted && MediaQuery.disableAnimationsOf(context)) {
-      ctrl.value = 0.0;
-      return;
+  void _ensureTicking() {
+    if (!mounted) return;
+    _ticker ??= createTicker(_onTick);
+    if (!_ticker!.isActive) {
+      _lastElapsed = null;
+      _ticker!.start();
     }
-    ctrl.animateWith(
-      SpringSimulation(
-        _kyantSpring,
-        ctrl.value,
-        target,
-        ctrl.velocity,
-        tolerance: const Tolerance(distance: 0.002, velocity: 0.01),
-      ),
-    );
+  }
+
+  void _stopTicker() {
+    if (_ticker != null && _ticker!.isActive) {
+      _ticker!.stop();
+    }
+    _lastElapsed = null;
+  }
+
+  void _onTick(Duration elapsed) {
+    final dt = _lastElapsed == null
+        ? (1.0 / 60.0)
+        : ((elapsed - _lastElapsed!).inMicroseconds / 1000000.0).clamp(0.001, 0.033);
+    _lastElapsed = elapsed;
+    if (_flex.advance(dt)) {
+      _stopTicker();
+    }
+    _notifyBus();
   }
 
   void _engage() {
     if (_engaged || !mounted) return;
-    if (MediaQuery.disableAnimationsOf(context)) {
-      _engaged = true;
-      _didEngage = true;
-      return;
-    }
+    final reduce = MediaQuery.disableAnimationsOf(context);
     _engaged = true;
     _didEngage = true;
-    _ensureControllers();
-    _animateSpring(_pressCtrl!, 1.0);
+    _flex.engage(
+      size: _measuredSize(),
+      localTouch: _startPos,
+      liftEnabled: !widget.suppressStretch,
+      flexEnabled: !widget.suppressStretch && !_inScrollable,
+      reduceMotion: reduce,
+    );
+    if (reduce) {
+      _stopTicker();
+      _notifyBus();
+    } else {
+      _ensureTicking();
+    }
   }
 
   void _release({bool force = false}) {
     if (_activePointer == null && !force) return;
     _activePointer = null;
     _engaged = false;
-    if (_pressCtrl != null) _animateSpring(_pressCtrl!, 0.0);
-    if (_offsetXCtrl != null) _animateSpring(_offsetXCtrl!, 0.0);
-    if (_offsetYCtrl != null) _animateSpring(_offsetYCtrl!, 0.0);
+    final reduce = mounted && MediaQuery.disableAnimationsOf(context);
+    _flex.release(size: _measuredSize(), reduceMotion: reduce);
+    if (reduce) {
+      _stopTicker();
+      _notifyBus();
+    } else if (!_flex.isAtRest || (_ticker?.isActive ?? false)) {
+      _ensureTicking();
+    }
   }
 
   void _quickPulse() {
     if (!mounted || MediaQuery.disableAnimationsOf(context)) return;
-    _ensureControllers();
-    _pressCtrl!.animateWith(
-      SpringSimulation(
-        _kyantSpring,
-        _pressCtrl!.value,
-        0.0,
-        10.5,
-        tolerance: const Tolerance(distance: 0.002, velocity: 0.01),
-      ),
+    _flex.quickPulse(
+      size: _measuredSize(),
+      localTouch: _startPos,
+      reduceMotion: false,
     );
+    _ensureTicking();
   }
 
   @override
@@ -2628,10 +2634,7 @@ class _GrassBagWebInteractiveGlassButtonState
 
   @override
   void dispose() {
-    _pressCtrl?.dispose();
-    _offsetXCtrl?.dispose();
-    _offsetYCtrl?.dispose();
-    _touchPos.dispose();
+    _ticker?.dispose();
     _bus.dispose();
     super.dispose();
   }
@@ -2665,10 +2668,7 @@ class _GrassBagWebInteractiveGlassButtonState
       listenable: _merged,
       child: innerContent,
       builder: (context, child) {
-        final p = (_pressCtrl?.value ?? 0.0).clamp(-0.22, 1.35);
-        final dx = _offsetXCtrl?.value ?? 0.0;
-        final dy = _offsetYCtrl?.value ?? 0.0;
-        final atRest = p.abs() < 0.002 && dx.abs() < 0.05 && dy.abs() < 0.05;
+        final atRest = _flex.isAtRest;
         final matVis =
             (widget.materializeAnimation?.value ?? widget.visibility)
                 .clamp(0.0, 1.0);
@@ -2683,8 +2683,8 @@ class _GrassBagWebInteractiveGlassButtonState
           isCircle: widget.isCircle,
           borderRadius: widget.borderRadius,
           visibility: matVis * (active ? 1.0 : 0.72),
-          pressPos: _touchPos.value,
-          pressIntensity: p.clamp(0.0, 1.0),
+          pressPos: _flex.glowPosition,
+          pressIntensity: _flex.glowOpacity,
           clipBehavior: widget.clipBehavior,
           child: visualChild,
         );
@@ -2692,18 +2692,14 @@ class _GrassBagWebInteractiveGlassButtonState
         if (atRest || widget.suppressStretch) {
           return glass;
         }
-        final rb = context.findRenderObject();
-        final measured = rb is RenderBox && rb.hasSize ? rb.size : null;
-        final h = widget.height ?? measured?.height ?? 44.0;
-        final w = widget.width ?? measured?.width ?? (h * 2.2);
-        final minDim = math.min(w, h);
-        final baseScale = 1.0 + (3.2 / math.max(h, 24.0)) * p;
-        final tx = minDim * _tanh(0.045 * dx / math.max(minDim, 1.0));
-        final ty = minDim * _tanh(0.045 * dy / math.max(minDim, 1.0));
         final mat = Matrix4.identity()
-          ..translateByDouble(tx, ty, 0.0, 1.0)
-          ..scaleByDouble(baseScale.clamp(0.94, 1.10),
-              baseScale.clamp(0.94, 1.10), 1.0, 1.0);
+          ..translateByDouble(_flex.translationX, _flex.translationY, 0.0, 1.0)
+          ..scaleByDouble(
+            _flex.scaleX.clamp(0.92, 1.12),
+            _flex.scaleY.clamp(0.92, 1.12),
+            1.0,
+            1.0,
+          );
         return Transform(
           alignment: Alignment.center,
           transform: mat,
@@ -2723,7 +2719,6 @@ class _GrassBagWebInteractiveGlassButtonState
                   if (_activePointer != null) return;
                   _activePointer = e.pointer;
                   _startPos = e.localPosition;
-                  _touchPos.value = e.localPosition;
                   _engaged = false;
                   _didEngage = false;
                   _inScrollable = Scrollable.maybeOf(context) != null;
@@ -2739,10 +2734,26 @@ class _GrassBagWebInteractiveGlassButtonState
                     return;
                   }
                   if (!_engaged) return;
-                  _touchPos.value = e.localPosition;
-                  if (!_inScrollable && _offsetXCtrl != null) {
-                    _offsetXCtrl!.value = delta.dx.clamp(-64.0, 64.0);
-                    _offsetYCtrl!.value = delta.dy.clamp(-64.0, 64.0);
+                  final size = _measuredSize();
+                  final clipped = Offset(
+                    e.localPosition.dx.clamp(0.0, size.width),
+                    e.localPosition.dy.clamp(0.0, size.height),
+                  );
+                  final reduce = MediaQuery.disableAnimationsOf(context);
+                  _flex.track(
+                    size: size,
+                    localTouch: clipped,
+                    translation: Offset(
+                      delta.dx.clamp(-64.0, 64.0),
+                      delta.dy.clamp(-64.0, 64.0),
+                    ),
+                    internalTranslation: clipped - _startPos,
+                    liftEnabled: !widget.suppressStretch,
+                    flexEnabled: !widget.suppressStretch && !_inScrollable,
+                    reduceMotion: reduce,
+                  );
+                  if (!reduce) {
+                    _ensureTicking();
                   }
                 }
               : null,

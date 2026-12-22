@@ -161,6 +161,39 @@ float circleMap(float x) {
     return 1.0 - sqrt(max(0.0, 1.0 - cx * cx));
 }
 
+// IPR Common.glsl: degree-9 minimax Gaussian shadow falloff (0.5 * (1 - erf(z) / erf(2)))
+float gaussianShadowFalloff(float z) {
+    float clamped = clamp(z, -2.0, 2.0);
+    float z2 = clamped * clamped;
+    float poly = (((-0.0005269 * z2 + 0.0076296) * z2 - 0.0482727) * z2 + 0.1836938) * z2 - 0.565899;
+    return clamp(0.5 + clamped * poly, 0.0, 1.0);
+}
+
+// IPR Glass.glsl: Rec.709 luminance compression with chroma preservation (+30% saturation boost
+// as luminance compresses) so luminous highlights never wash out into flat chalky white.
+vec3 applyLuminanceCompression(vec3 c, float complement) {
+    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    float scale = clamp(1.0 - luma * complement, 0.0, 1.0);
+    return mix(vec3(scale * luma), vec3(scale) * c, 1.0 + 0.30 * (1.0 - scale));
+}
+
+// IPR SDFEffect.glsl: rational highlight bias response (lobe / ((1 - lobe) * bias + 1))
+float applyHighlightBias(float lobe, float bias) {
+    return lobe / max((1.0 - lobe) * bias + 1.0, 0.0001);
+}
+
+// UiUi GlassLayers.cpp highlightVibrancy matrix (luminanceGain=0.912, chromaGain=1.1765, bias=0.147):
+// lifts specular & diffuse rim catchlights vibrantly with underlying backdrop color instead of
+// painting a flat white sticker outline.
+vec3 applyHighlightVibrancy(vec3 rgb, float strength, float isDark) {
+    float s = clamp(strength, 0.0, 1.0);
+    if (s <= 0.0005) return rgb;
+    float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+    vec3 vibrant = vec3(0.912 * luma + (isDark > 0.5 ? 0.165 : 0.195)) + (rgb - luma) * 1.1765;
+    vec3 crystal = mix(clamp(vibrant, 0.0, 1.0), vec3(1.0), isDark > 0.5 ? 0.38 : 0.54);
+    return mix(rgb, crystal, s);
+}
+
 // ---------------------------------------------------------------------------
 // High-speed 0.00px-exact backdrop samplers (exact pixel-center UV, bilinear,
 // and 9-tap circular Gaussian single-pass optical bokeh)
@@ -377,6 +410,15 @@ void main() {
         float gradRadius = regular ? radius : min(radius * 1.5, minHalf);
         vec2 baseGrad = gradSdRoundedRect(centered, halfSize, gradRadius);
 
+        // IPR SDFElement.glsl: blend elliptical radial normal (gradientOvalization) so optical
+        // refraction and Key+Fill specular highlights sweep continuously around corners with
+        // zero flat-to-corner facet creases!
+        vec2 ellipse = vec2(centered.x, halfSize.x * centered.y / max(halfSize.y, 1.0));
+        float ellipseLen = length(ellipse);
+        vec2 radialDir = ellipseLen > 0.0001 ? ellipse / ellipseLen : baseGrad;
+        float ovalWeight = regular ? 0.28 : (depthEffect > 0.5 ? 0.26 : 0.18);
+        vec2 opticalGrad = normalize(mix(baseGrad, radialDir, ovalWeight));
+
         if (regular) {
             refractionHeight = min(refractionHeight, minHalf * 0.38);
             refractionAmount = min(refractionAmount, minHalf * 0.74);
@@ -386,80 +428,85 @@ void main() {
         float fold = 0.0;
         if (refractionHeight > 0.01 && refractionAmount > 0.01 && -sd < refractionHeight) {
             float clampedSd = min(sd, 0.0);
-            float bevelFrac = clamp(1.0 - (-clampedSd / refractionHeight), 0.0, 1.0);
+            float bevelDepth = -clampedSd;
+            float bevelFrac = clamp(1.0 - (bevelDepth / refractionHeight), 0.0, 1.0);
             fold = smoothstep(0.0, 0.24, bevelFrac);
-            float bend = circleMap(bevelFrac);
+            // Smooth out the vertical tangent singularity at bevelFrac -> 1.0 (0.965 cap)
+            // so curved bevel refraction flows smoothly like blown glass without pinching.
+            float bend = circleMap(bevelFrac * (regular ? 1.0 : 0.965));
             float rawD = bend * refractionAmount;
-            // Negate refractionAmount identically to Kyant0 Lens.kt:49 so bevel refracts inward!
-            float maxInward = minHalf * 1.30;
+            // Negate refractionAmount identically to IPR innerRefractionAmount < 0 (inward pull).
+            float maxInward = minHalf * 1.18;
             float d = -min(rawD, maxInward);
 
             float cLen = length(centered);
             vec2 centerDir = cLen > 0.0001 ? centered / cLen : vec2(0.0);
-            vec2 combinedGrad = baseGrad + depthEffect * centerDir;
+            vec2 combinedGrad = opticalGrad + depthEffect * 0.65 * centerDir;
             float gLen = length(combinedGrad);
-            vec2 grad = gLen > 0.0001 ? combinedGrad / gLen : baseGrad;
+            vec2 grad = gLen > 0.0001 ? combinedGrad / gLen : opticalGrad;
 
             vec2 refractedPx = fragPx + d * grad;
 
             if (chromaticAberration > 0.45) {
-                // Full 7-band Kyant0 rainbow dispersion (Shaders.kt:120-156) with smooth bilinear
-                // sub-pixel interpolation for lifted switch/slider/tab droplets & prism showcase!
+                // IPR Glass.glsl: symmetric 7-tap triangular spectral dispersion (R=max(0,s),
+                // G=1-|s|, B=max(0,-s)) concentrated smoothly in the curved lens bevel!
                 float denom = max(halfSize.x * halfSize.y, 1.0);
-                float dispersionIntensity =
-                    clamp(chromaticAberration * ((centered.x * centered.y) / denom), -0.88, 0.88);
-                vec2 dispersedPx = d * grad * dispersionIntensity;
+                float cornerMask = mix(0.45, 1.0, abs((centered.x * centered.y) / denom));
+                float dispScale = clamp(chromaticAberration * cornerMask * 0.62, 0.0, 0.72);
+                vec2 dispersedPx = d * grad * dispScale;
 
-                vec4 c = vec4(0.0);
-                vec4 red    = sampleBackdropBilinear(refractedPx + dispersedPx, minSamplePx, maxSamplePx, invPassSize);
-                vec4 orange = sampleBackdropBilinear(refractedPx + dispersedPx * (2.0 / 3.0), minSamplePx, maxSamplePx, invPassSize);
-                vec4 yellow = sampleBackdropBilinear(refractedPx + dispersedPx * (1.0 / 3.0), minSamplePx, maxSamplePx, invPassSize);
-                vec4 green  = sampleBackdropBilinear(refractedPx, minSamplePx, maxSamplePx, invPassSize);
-                vec4 cyan   = sampleBackdropBilinear(refractedPx - dispersedPx * (1.0 / 3.0), minSamplePx, maxSamplePx, invPassSize);
-                vec4 blue   = sampleBackdropBilinear(refractedPx - dispersedPx * (2.0 / 3.0), minSamplePx, maxSamplePx, invPassSize);
-                vec4 purple = sampleBackdropBilinear(refractedPx - dispersedPx, minSamplePx, maxSamplePx, invPassSize);
-
-                c.r = (red.r + orange.r + yellow.r) / 3.5 + purple.r / 7.0;
-                c.g = (yellow.g + green.g + cyan.g) / 3.5 + orange.g / 7.0;
-                c.b = (cyan.b + blue.b + purple.b) / 3.0;
-                c.a = (red.a + orange.a + yellow.a + green.a + cyan.a + blue.a + purple.a) / 7.0;
-                sampledBg = c;
+                vec3 accumRGB = vec3(0.0);
+                float accumAlpha = 0.0;
+                for (int tap = -3; tap <= 3; ++tap) {
+                    float sTap = float(tap) * (1.0 / 3.0);
+                    vec4 tapSample = sampleBackdropBilinear(
+                        refractedPx + sTap * dispersedPx,
+                        minSamplePx,
+                        maxSamplePx,
+                        invPassSize
+                    );
+                    vec3 straight = tapSample.a > 0.001 ? tapSample.rgb / tapSample.a : tapSample.rgb;
+                    float wR = max(0.0, sTap);
+                    float wG = 1.0 - abs(sTap);
+                    float wB = max(0.0, -sTap);
+                    accumRGB += vec3(wR * straight.r, wG * straight.g, wB * straight.b);
+                    accumAlpha += tapSample.a;
+                }
+                float meanA = accumAlpha * (1.0 / 7.0);
+                vec3 specRGB = accumRGB * vec3(0.5, 1.0 / 3.0, 0.5);
+                sampledBg = vec4(specRGB * meanA, meanA);
             } else if (chromaticAberration > 0.001) {
-                // Crisp bilinear 3-channel optical RGB dispersion for floating pills, buttons,
-                // composer & sheets (razor-smooth edges at 2.75x-3.5x DPR, low GPU cost!)
+                // Restrained, bevel-tapered 3-channel optical prism (zero harsh magenta/green stripes
+                // on straight edges; clean jewel-like prismatic edge sparkle on curved corners!)
                 float denom = max(halfSize.x * halfSize.y, 1.0);
                 float cornerFactor = (centered.x * centered.y) / denom;
-                // Crossing an axis used to flip the RGB offsets by 84% in
-                // one pixel. Taper through zero instead of painting a seam.
-                float side = smoothstep(-0.18, 0.18, cornerFactor) * 2.0 - 1.0;
-                float edgeBoost = mix(0.42, 1.0, abs(cornerFactor)) * side;
-                float dispersionIntensity = clamp(chromaticAberration * edgeBoost * 1.25, -0.52, 0.52);
+                float side = smoothstep(-0.22, 0.22, cornerFactor) * 2.0 - 1.0;
+                float edgeBoost = mix(0.24, 1.0, smoothstep(0.0, 0.55, abs(cornerFactor))) * side;
+                float bevelTaper = bevelFrac * bevelFrac;
+                float dispersionIntensity = clamp(chromaticAberration * edgeBoost * bevelTaper * 0.85, -0.34, 0.34);
                 vec2 dispPx = d * grad * dispersionIntensity;
 
-                // Keep curved bevel noticeably crisper than flat center so optical lens bending pops!
-                float bevelBlurPx = inShaderBlurPx * (1.0 - 0.62 * bevelFrac);
+                // Keep curved bevel noticeably crisper than flat center (IPR evaluateLayeredBlurRadius)
+                float bevelBlurPx = inShaderBlurPx * (1.0 - 0.72 * bevelFrac);
                 vec4 gSample = bevelBlurPx > 0.45
                     ? sampleOpticBlur(refractedPx, bevelBlurPx, minSamplePx, maxSamplePx, invPassSize)
                     : sampleBackdropBilinear(refractedPx, minSamplePx, maxSamplePx, invPassSize);
                 vec4 rSample = sampleBackdropBilinear(refractedPx + dispPx, minSamplePx, maxSamplePx, invPassSize);
                 vec4 bSample = sampleBackdropBilinear(refractedPx - dispPx, minSamplePx, maxSamplePx, invPassSize);
                 sampledBg = vec4(
-                    mix(gSample.r, rSample.r, 0.84),
+                    mix(gSample.r, rSample.r, 0.74),
                     gSample.g,
-                    mix(gSample.b, bSample.b, 0.84),
+                    mix(gSample.b, bSample.b, 0.74),
                     (rSample.a + gSample.a + bSample.a) / 3.0
                 );
             } else if (inShaderBlurPx > 0.45) {
-                float bevelBlurPx = inShaderBlurPx * (1.0 - 0.58 * bevelFrac);
+                float bevelBlurPx = inShaderBlurPx * (1.0 - 0.68 * bevelFrac);
                 sampledBg = bevelBlurPx > 0.45
                     ? sampleOpticBlur(refractedPx, bevelBlurPx, minSamplePx, maxSamplePx, invPassSize)
                     : sampleBackdropBilinear(refractedPx, minSamplePx, maxSamplePx, invPassSize);
             } else {
                 sampledBg = sampleBackdropBilinear(refractedPx, minSamplePx, maxSamplePx, invPassSize);
-                // The steepest part of a neutral lens compresses several
-                // source pixels into one. Integrate along the normal there
-                // to avoid shimmering hairlines, never across the flat text.
-                // Reuse 1-bend = sqrt(1-t²) for the circle-map derivative.
+                // Smooth steep bevel compression on neutral Regular chrome without touching flat body.
                 if (regular) {
                     float slope = refractionAmount * bevelFrac /
                                   max(refractionHeight * (1.0 - bend), 0.001);
@@ -472,6 +519,19 @@ void main() {
                         sampledBg = mix(sampledBg, (a + sampledBg + b) / 3.0, weight);
                     }
                 }
+            }
+
+            // IPR Glass.glsl outerRefraction: secondary outward refracted ray right along the
+            // outer contour rim (1.8..5.2px), recreating Apple's crisp crystalline glass edge wrap!
+            float outerBand = clamp(refractionHeight * 0.28, 1.8, 5.2);
+            if (!hasExternalBlur && bevelDepth < outerBand) {
+                float outerMix = clamp(1.0 - bevelDepth / outerBand, 0.0, 1.0);
+                float outerBend = circleMap(outerMix * 0.94);
+                float outerAmount = min(refractionAmount * (regular ? 0.36 : 0.54), minHalf * 0.58);
+                vec2 outerPx = fragPx + (outerBend * outerAmount) * opticalGrad;
+                vec4 outerSample = sampleBackdropBilinear(outerPx, minSamplePx, maxSamplePx, invPassSize);
+                float outerOpacity = regular ? 0.34 : 0.48;
+                sampledBg = mix(sampledBg, outerSample, outerMix * outerMix * outerOpacity);
             }
         } else {
             // Flat interior region: single-pass circular Gaussian micro-blur or exact 1-tap fetch!
@@ -486,17 +546,24 @@ void main() {
         vec3 rgb = sampledBg.a > 0.001 ? clamp(sampledBg.rgb / sampledBg.a, 0.0, 1.0) : sampledBg.rgb;
 
         // -------------------------------------------------------------------
-        // Optical vibrancy & clarity (Rec.709 colorControls)
+        // Optical vibrancy & clarity (IPR Rec.709 luminance compression + colorControls)
         // -------------------------------------------------------------------
         float brightness = uColorControls.x;
         float contrast = uColorControls.y;
         float saturation = uColorControls.z;
-        float luma = dot(rgb, vec3(0.213, 0.715, 0.072));
+        float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
         float busy = 0.0;
         if (regular) {
             rgb = regularColor(fragPx, minSamplePx, maxSamplePx, invPassSize,
                                minHalf, fold, rgb, luma, busy);
         } else {
+            // UiUi GlassMaterialProvider faceMaxLuminance compression (light=0.94 -> comp 0.06,
+            // dark=0.60 -> comp 0.16 on untinted crystal panels) keeps bright highlights vibrant.
+            if (uTintColor.a < 0.01) {
+                float lumaComp = uExtraParams.y > 0.5 ? 0.14 : 0.06;
+                rgb = applyLuminanceCompression(rgb, lumaComp);
+                luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+            }
             rgb = mix(vec3(luma), rgb, saturation);
             rgb = (rgb - 0.5) * contrast + 0.5 + brightness;
             rgb = clamp(rgb, 0.0, 1.0);
@@ -525,7 +592,7 @@ void main() {
         }
 
         // -------------------------------------------------------------------
-        // 3D Crystal Meniscus Catchlight & Fresnel Curved-Bevel Luminosity
+        // IPR Dual-Light Diffuse Key+Fill Inner Bevel Wrap & Curved Meniscus
         // -------------------------------------------------------------------
         // A single light direction for the meniscus and rim. The bounded
         // offset cannot cancel the unit key light, even in a far corner.
@@ -533,101 +600,174 @@ void main() {
         vec2 touch = clamp(uInteractiveParams.xy, vec2(0.0), boxSize);
         vec2 touchTilt = (touch - halfSize) / max(halfSize, vec2(1.0));
         float angle = uHighlightParams.z;
-        vec2 hlDir = normalize(vec2(cos(angle), sin(angle)) + 0.46 * touchTilt * pressIntensity);
+        // Key light points toward top-left (-cos, -sin in screen coords) so top-left bevel
+        // catches the primary Key lobe and bottom-right catches the secondary Fill lobe!
+        vec2 hlDir = normalize(vec2(-cos(angle), -sin(angle)) + 0.42 * touchTilt * pressIntensity);
+        float isDark = uExtraParams.y;
         float sheen = clamp(uExtraParams.w, 0.0, 1.0);
+        float insetPx = max(0.0, -sd);
         if (sheen > 0.001) {
-            float isDark = uExtraParams.y;
-            float bevelSpan = max(refractionHeight, minHalf * 0.42);
-            float bevelT = clamp(1.0 - (max(0.0, -sd) / max(bevelSpan, 1.0)), 0.0, 1.0);
+            // UiUi GlassLayers.cpp diffuse Key+Fill wrap (diffuseHeightScale=8, diffuseAmountScale=0.15):
+            // wide silky directional crystal glow along the inner bevel.
+            float rimUnit = max(uEdgeParams.x, 1.0);
+            float diffuseHeight = clamp(rimUnit * 8.5, 5.0, minHalf * 0.48);
+            if (insetPx < diffuseHeight) {
+                float radialT = 1.0 - clamp(insetPx / diffuseHeight, 0.0, 1.0);
+                float radialSoft = radialT * radialT;
+                float align = dot(opticalGrad, hlDir);
+                // Wider diffuse angular spread (~110 deg -> cos ~ -0.34)
+                float keyDiff = clamp((align + 0.30) / 1.30, 0.0, 1.0);
+                float fillDiff = clamp((-align + 0.24) / 1.24, 0.0, 1.0) * 0.72;
+                float diffLobe = (applyHighlightBias(keyDiff * radialSoft, 0.78)
+                                + applyHighlightBias(fillDiff * radialSoft, 1.08));
+                float tintBoost = uTintColor.a > 0.05 ? 1.35 : 1.0;
+                float diffGain = (regular ? (isDark > 0.5 ? 0.36 : 0.30) : (isDark > 0.5 ? 0.34 : 0.34)) * sheen * tintBoost;
+                rgb = applyHighlightVibrancy(rgb, diffLobe * diffGain, isDark);
+            }
 
-            float dirMatch = pow(abs(dot(baseGrad, hlDir)), 1.6);
-            float fresnel = pow(bevelT, 2.6) * (0.22 + 0.78 * dirMatch);
-            float fresnelGain = (isDark > 0.5 ? 0.12 : 0.14) * sheen;
-            rgb = clamp(rgb + vec3(fresnel * fresnelGain), 0.0, 1.0);
+            // Delicate top curved liquid meniscus sheen fading smoothly downward (non-regular)
+            if (!regular) {
+                float yNorm = clamp(localPx.y / max(boxSize.y, 1.0), 0.0, 1.0);
+                float xEdgeFade = 1.0 - smoothstep(0.72, 1.0, abs(centered.x) / max(halfSize.x, 1.0)) * 0.32;
+                float topArc = (1.0 - smoothstep(0.0, 0.26, yNorm)) * xEdgeFade;
+                float topGain = (isDark > 0.5 ? 0.085 : 0.11) * sheen * (uTintColor.a > 0.05 ? 1.45 : 1.0);
+                rgb = applyHighlightVibrancy(rgb, topArc * topGain, isDark);
 
-            // Delicate top curved liquid meniscus sheen fading smoothly downward
-            float yNorm = clamp(localPx.y / max(boxSize.y, 1.0), 0.0, 1.0);
-            float xEdgeFade = 1.0 - smoothstep(0.72, 1.0, abs(centered.x) / max(halfSize.x, 1.0)) * 0.40;
-            float topArc = (1.0 - smoothstep(0.0, 0.24, yNorm)) * xEdgeFade;
-            float topGain = (isDark > 0.5 ? 0.065 : 0.10) * sheen;
-            rgb = clamp(rgb + vec3(topArc * topGain), 0.0, 1.0);
-
-            // Subtle lower-bevel cool optical depth in Light Mode so crystal highlights POP
-            if (isDark < 0.5 && uTintColor.a < 0.01) {
-                float botDepth = smoothstep(0.58, 1.0, yNorm) * pow(bevelT, 1.8);
-                rgb = mix(rgb, rgb * vec3(0.955, 0.972, 0.995), botDepth * 0.30 * sheen);
+                // Subtle lower-bevel cool optical depth in Light Mode so crystal highlights POP
+                if (isDark < 0.5 && uTintColor.a < 0.01) {
+                    float bevelSpan = max(refractionHeight, minHalf * 0.36);
+                    float bevelT = clamp(1.0 - (insetPx / max(bevelSpan, 1.0)), 0.0, 1.0);
+                    float botDepth = smoothstep(0.56, 1.0, yNorm) * pow(bevelT, 1.75);
+                    rgb = mix(rgb, rgb * vec3(0.935, 0.958, 0.992), botDepth * 0.34 * sheen);
+                }
             }
         }
 
         // -------------------------------------------------------------------
-        // Kyant0 InnerShadow (for lifted slider/toggle/tab lenses)
+        // IPR Analytic Inner Ring Shadow (Glass.glsl evaluateRingShadow)
         // -------------------------------------------------------------------
         float innerShadowRadius = uEdgeParams.z;
         float innerShadowAlpha = uEdgeParams.w;
         if (innerShadowAlpha > 0.001 && innerShadowRadius > 0.5) {
-            float sdShifted = sdRoundedRect(centered - vec2(0.0, innerShadowRadius), halfSize, radius);
-            float innerMask = smoothstep(-innerShadowRadius * 1.35, 0.0, sdShifted);
-            rgb = mix(rgb, vec3(0.0), innerMask * clamp(innerShadowAlpha * 0.16, 0.0, 0.35));
+            float sdShifted = sdRoundedRect(centered - vec2(0.0, innerShadowRadius * 0.85), halfSize, radius);
+            float invR = 1.0 / max(innerShadowRadius, 1.0);
+            float r0 = sdShifted * invR;
+            float r1 = r0 + 1.15;
+            float band = clamp(
+                gaussianShadowFalloff(r0 * 0.70710678) - gaussianShadowFalloff(r1 * 0.70710678),
+                0.0,
+                1.0
+            );
+            float ringStrength = clamp(innerShadowAlpha * (isDark > 0.5 ? 0.24 : 0.16), 0.0, 0.38);
+            rgb = mix(rgb, vec3(0.0), band * ringStrength);
+        } else if (sheen > 0.10 && minHalf >= 12.0) {
+            // UiUi Regular/Clear subtle analytic ring shadow (ringShadowOpacity ~ 0.045..0.06)
+            float ringR = max(uEdgeParams.x * 3.8, 3.0);
+            float sdRing = sdRoundedRect(centered - vec2(0.0, ringR * 0.75), halfSize, radius);
+            float r0 = sdRing / ringR;
+            float r1 = r0 + 0.85;
+            float band = clamp(
+                gaussianShadowFalloff(r0 * 0.70710678) - gaussianShadowFalloff(r1 * 0.70710678),
+                0.0,
+                1.0
+            );
+            float subtleRing = band * (isDark > 0.5 ? 0.055 : 0.048) * sheen * (1.0 - smoothstep(0.0, minHalf * 0.65, insetPx));
+            rgb *= (1.0 - subtleRing);
         }
 
         // -------------------------------------------------------------------
-        // Kyant0 InteractiveHighlight touch-following spotlight
+        // UiUi FlexInteraction Vibrant Touch-Following Spotlight (littleGlow + bigGlow)
         // -------------------------------------------------------------------
         float spot = 0.0;
         if (pressIntensity > 0.001) {
-            float d = distance(localPx, touch);
-            spot = (1.0 - smoothstep(0.0, minHalf * 1.64, d)) * pressIntensity;
-            // No uniform white veil. Keep tinted actions and dark-mode
-            // glyphs legible while a narrow catchlight follows the finger.
-            float gain = mix(0.075, 0.05, uExtraParams.y) * (1.0 - 0.45 * uTintColor.a);
-            rgb = mix(rgb, vec3(1.0), gain * spot);
+            float dTouch = distance(localPx, touch);
+            float glowRadius = min(minHalf * 1.75, max(minHalf * 1.35, 52.0));
+            // Smooth Gaussian falloff matching UiUi GlowCoverage
+            float normD = dTouch / max(glowRadius, 1.0);
+            spot = exp(-normD * normD * 1.85) * (1.0 - smoothstep(0.88, 1.28, normD)) * pressIntensity;
+            if (regular) {
+                // Keep Regular touch spotlight strictly local to protect full-width text contrast.
+                float gain = mix(0.14, 0.075, isDark);
+                vec3 litRgb = applyHighlightVibrancy(rgb, gain * spot * 1.55, isDark);
+                rgb = mix(rgb, litRgb, clamp(spot, 0.0, 1.0));
+            } else {
+                // Non-regular buttons & lenses get UiUi's dual bigGlow + vibrant littleGlow!
+                float tintAtten = 1.0 - 0.25 * uTintColor.a;
+                // 1) bigGlow: subtle vibrant whole-surface lift (saturation 1.22 + luminous lift)
+                float bgLuma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+                vec3 bigLit = clamp(vec3(bgLuma + (isDark > 0.5 ? 0.075 : 0.085)) + (rgb - bgLuma) * 1.22, 0.0, 1.0);
+                rgb = mix(rgb, bigLit, 0.55 * pressIntensity * tintAtten);
+                // 2) littleGlow: concentrated vibrant crystal pearlescent bloom centered on finger
+                vec3 spotLit = applyHighlightVibrancy(rgb, (isDark > 0.5 ? 0.72 : 0.78) * tintAtten, isDark);
+                spotLit = mix(spotLit, vec3(1.0), (isDark > 0.5 ? 0.16 : 0.24) * spot * tintAtten);
+                rgb = mix(rgb, spotLit, clamp(spot * 0.88, 0.0, 0.92));
+            }
         }
 
         // -------------------------------------------------------------------
-        // Crisp Directional Specular Rim (Kyant0 HighlightStyle.Default / Ambient / Plain)
+        // IPR Dual-Lobe Key + Fill Specular Rim Highlight (SDFEffect.glsl + GlassLayers.cpp)
         // -------------------------------------------------------------------
         float hlStyle = uHighlightParams.x;
         float hlAlpha = clamp(uHighlightParams.y, 0.0, 1.0);
         if (regular) {
-            float outline = 1.0 - smoothstep(0.0, max(uEdgeParams.x, 1.0), max(-sd, 0.0));
-            float edge = uExtraParams.x * (1.55 + 0.85 * max(baseGrad.y, 0.0) + 0.55 * busy);
+            // Whisper-fine outer optical contour separation (never a harsh dark wireframe)
+            float outline = 1.0 - smoothstep(0.0, max(uEdgeParams.x * 0.95, 1.0), insetPx);
+            float edge = uExtraParams.x * (0.64 + 0.42 * max(baseGrad.y, 0.0) + 0.34 * busy);
             rgb *= 1.0 - outline * edge;
         }
         if (hlStyle >= -0.5 && hlAlpha > 0.001) {
-            float insetPx = max(0.0, -sd);
             float rimWidth = max(uEdgeParams.x, 1.0);
             float rimBlur = max(uEdgeParams.y, 0.45);
-            // Place the glint just *inside* the silhouette. A coincident
-            // white hairline and dark rim would cancel on pale backgrounds.
+            // Smooth radial bevel envelope (curvature = 0.75 from UiUi makeHighlight())
+            float rimHeight = rimWidth * (regular ? 1.75 : 1.90) + rimBlur;
+            float rimT = clamp(insetPx / max(rimHeight, 1.0), 0.0, 1.0);
+            float rimRadial = mix(1.0, 1.0 - rimT, 0.75);
             float rimMask = regular
-                ? 1.0 - smoothstep(0.0, rimWidth + rimBlur, abs(insetPx - rimWidth))
-                : 1.0 - smoothstep(rimWidth * 0.40, rimWidth + rimBlur * 1.5, insetPx);
+                ? (1.0 - smoothstep(0.0, rimWidth * 1.25 + rimBlur, abs(insetPx - rimWidth * 0.78))) * rimRadial
+                : (1.0 - smoothstep(rimWidth * 0.25, rimHeight + rimBlur * 0.85, insetPx)) * rimRadial;
 
+            // UiUi highlightSpread: 80 deg (cos=0.174) for compact pills, 90 deg (cos=0.0) for large sheets
+            float spreadT = clamp((minHalf * 2.0 - 96.0) / 96.0, 0.0, 1.0);
+            float cosSpread = mix(0.15, 0.0, spreadT);
+            float invSpread = 1.0 / max(1.0 - cosSpread, 0.001);
             float falloff = max(uHighlightParams.w, 0.1);
-            float hlDot = dot(baseGrad, hlDir);
-            float hlPow = pow(abs(hlDot), falloff);
+            float align = dot(opticalGrad, hlDir);
+
+            // Key light (primary top-left, crisp & bright) + Fill light (opposite bottom-right, softer)
+            float rawKey = clamp((align - cosSpread) * invSpread, 0.0, 1.0);
+            float rawFill = clamp((-align - cosSpread * 0.85) * invSpread, 0.0, 1.0);
+            float keyLobe = applyHighlightBias(pow(max(rawKey, 0.0001), max(falloff * 0.72, 0.52)), 0.58);
+            float fillLobe = applyHighlightBias(pow(max(rawFill, 0.0001), max(falloff * 0.82, 0.58)), 0.85) * 0.76;
+            float dualLobe = clamp(keyLobe + fillLobe, 0.0, 1.0);
 
             if (hlStyle < 0.5) {
-                // HighlightStyle.Default: luminous opposite-corner specular + gentle base hairline
-                float baseHairline = (uExtraParams.y > 0.5 ? 0.14 : 0.22);
-                float specStrength = (baseHairline + (1.0 - baseHairline) * hlPow) * hlAlpha * rimMask;
-                float glint = specStrength * (regular ? 1.65 : 1.0)
-                              + spot * rimMask * min(0.16, hlAlpha);
-                rgb = mix(rgb, vec3(1.0), min(1.0, glint));
+                // IPR Key+Fill Vibrant Specular Rim: continuous crystalline hairline + dual directional catchlights!
+                float baseHairline = isDark > 0.5 ? 0.18 : 0.24;
+                float regularBoost = regular ? (isDark > 0.5 ? 5.2 : 4.2) : 1.08;
+                float specStrength = (baseHairline + (1.0 - baseHairline) * dualLobe) * hlAlpha * regularBoost * rimMask;
+                float pressRimBoost = spot * rimMask * (regular ? 0.42 : 0.55);
+                float totalGlint = clamp(specStrength + pressRimBoost, 0.0, 0.98);
+                rgb = applyHighlightVibrancy(rgb, totalGlint, isDark);
+                // Crisp platinum/crystal peak core glint right on the Key light crest & Fill echo
+                float keyCrest = clamp((keyLobe * keyLobe + fillLobe * fillLobe * 0.45) * hlAlpha * (regular ? 3.2 : 0.82) * rimMask, 0.0, isDark > 0.5 ? 0.82 : 0.88);
+                rgb = mix(rgb, vec3(1.0), keyCrest);
             } else if (hlStyle < 1.5) {
-                // HighlightStyle.Ambient: directional white/dark split with srcOver
-                float t = step(0.0, hlDot);
-                rgb = mix(rgb, vec3(t), hlPow * hlAlpha * rimMask);
+                // HighlightStyle.Ambient: directional bright Key / cool-shaded Fill split (lifted lenses)
+                float keyAmt = keyLobe * hlAlpha * rimMask;
+                float fillAmt = fillLobe * hlAlpha * rimMask * 0.42;
+                rgb = applyHighlightVibrancy(rgb, keyAmt * 1.25, isDark);
+                rgb = mix(rgb, vec3(1.0), clamp(keyAmt * 0.65, 0.0, 0.80));
+                rgb = mix(rgb, rgb * vec3(0.74, 0.78, 0.84), clamp(fillAmt, 0.0, 0.42));
             } else {
-                // HighlightStyle.Plain: uniform crisp luminous edge
-                rgb = clamp(rgb + vec3(hlAlpha * rimMask), 0.0, 1.0);
+                // HighlightStyle.Plain: uniform crisp vibrant crystal edge
+                rgb = applyHighlightVibrancy(rgb, hlAlpha * rimMask, isDark);
             }
 
-            // Whisper-crisp Light-mode outer meniscus contour so clear glass stays defined on pale canvases
+            // Whisper-crisp Light-mode outer meniscus contour at perpendicular waist (never muddy)
             float waistStrength = uExtraParams.x;
-            if (waistStrength > 0.001) {
-                float waist = clamp(1.0 - hlPow, 0.0, 1.0);
-                rgb = mix(rgb, rgb * vec3(0.84, 0.87, 0.91), waist * waistStrength * rimMask);
+            if (waistStrength > 0.001 && !regular) {
+                float waist = clamp(1.0 - dualLobe, 0.0, 1.0);
+                rgb = mix(rgb, rgb * vec3(0.86, 0.89, 0.94), waist * waistStrength * 0.80 * rimMask);
             }
         }
 

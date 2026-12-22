@@ -144,6 +144,36 @@ float circleMap(float x) {
     return 1.0 - sqrt(max(0.0, 1.0 - cx * cx));
 }
 
+// IPR Common.glsl: degree-9 minimax Gaussian shadow falloff (0.5 * (1 - erf(z) / erf(2)))
+float gaussianShadowFalloff(float z) {
+    float clamped = clamp(z, -2.0, 2.0);
+    float z2 = clamped * clamped;
+    float poly = (((-0.0005269 * z2 + 0.0076296) * z2 - 0.0482727) * z2 + 0.1836938) * z2 - 0.565899;
+    return clamp(0.5 + clamped * poly, 0.0, 1.0);
+}
+
+// IPR Glass.glsl: Rec.709 luminance compression with chroma preservation
+vec3 applyLuminanceCompression(vec3 c, float complement) {
+    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    float scale = clamp(1.0 - luma * complement, 0.0, 1.0);
+    return mix(vec3(scale * luma), vec3(scale) * c, 1.0 + 0.30 * (1.0 - scale));
+}
+
+// IPR SDFEffect.glsl: rational highlight bias response (lobe / ((1 - lobe) * bias + 1))
+float applyHighlightBias(float lobe, float bias) {
+    return lobe / max((1.0 - lobe) * bias + 1.0, 0.0001);
+}
+
+// UiUi GlassLayers.cpp highlightVibrancy matrix (luminanceGain=0.912, chromaGain=1.1765, bias=0.147)
+vec3 applyHighlightVibrancy(vec3 rgb, float strength, float isDark) {
+    float s = clamp(strength, 0.0, 1.0);
+    if (s <= 0.0005) return rgb;
+    float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+    vec3 vibrant = vec3(0.912 * luma + (isDark > 0.5 ? 0.165 : 0.195)) + (rgb - luma) * 1.1765;
+    vec3 crystal = mix(clamp(vibrant, 0.0, 1.0), vec3(1.0), isDark > 0.5 ? 0.38 : 0.54);
+    return mix(rgb, crystal, s);
+}
+
 // ---------------------------------------------------------------------------
 // Hardware-bilinear backdrop samplers in logical coordinates
 // ---------------------------------------------------------------------------
@@ -330,6 +360,13 @@ void main() {
         float gradRadius = regular ? radius : min(radius * 1.5, minHalf);
         vec2 baseGrad = gradSdRoundedRect(centered, halfSize, gradRadius);
 
+        // IPR SDFElement.glsl: elliptical gradient ovalization for continuous corner reflections
+        vec2 ellipse = vec2(centered.x, halfSize.x * centered.y / max(halfSize.y, 1.0));
+        float ellipseLen = length(ellipse);
+        vec2 radialDir = ellipseLen > 0.0001 ? ellipse / ellipseLen : baseGrad;
+        float ovalWeight = regular ? 0.28 : (uLensParams.z > 0.5 ? 0.26 : 0.18);
+        vec2 opticalGrad = normalize(mix(baseGrad, radialDir, ovalWeight));
+
         float refractionHeight = max(uLensParams.x, 0.0);
         float refractionAmount = max(uLensParams.y, 0.0);
         float depthEffect = uLensParams.z;
@@ -346,13 +383,14 @@ void main() {
         vec2 touch = clamp(uInteractiveParams.xy, vec2(0.0), boxSize);
         vec2 touchTilt = (touch - halfSize) / max(halfSize, vec2(1.0));
         float angle = uHighlightParams.z;
-        vec2 hlDir = normalize(vec2(cos(angle), sin(angle)) + 0.46 * touchTilt * pressIntensity);
+        vec2 hlDir = normalize(vec2(-cos(angle), -sin(angle)) + 0.42 * touchTilt * pressIntensity);
         float isDark = uExtraParams.y;
         float sheen = clamp(uExtraParams.w, 0.0, 1.0);
+        float insetLogical = max(0.0, -sd);
 
         if (hasBackdrop) {
             // =================================================================
-            // PATH A: FULL REAL BACKDROP REFRACTION + DISPERSION + ANDROID OPTICS
+            // PATH A: FULL REAL BACKDROP REFRACTION + DISPERSION + IPR/UiUi OPTICS
             // =================================================================
             vec2 bgOrigin = uBackdropMap.xy;
             vec2 invBgSize = 1.0 / max(uBackdropMap.zw, vec2(1.0));
@@ -364,65 +402,69 @@ void main() {
             float fold = 0.0;
             if (refractionHeight > 0.01 && refractionAmount > 0.01 && -sd < refractionHeight) {
                 float clampedSd = min(sd, 0.0);
-                float bevelFrac = clamp(1.0 - (-clampedSd / refractionHeight), 0.0, 1.0);
+                float bevelDepth = -clampedSd;
+                float bevelFrac = clamp(1.0 - (bevelDepth / refractionHeight), 0.0, 1.0);
                 fold = smoothstep(0.0, 0.24, bevelFrac);
-                float bend = circleMap(bevelFrac);
+                float bend = circleMap(bevelFrac * (regular ? 1.0 : 0.965));
                 float rawD = bend * refractionAmount;
-                float maxInward = minHalf * 1.30;
+                float maxInward = minHalf * 1.18;
                 float d = -min(rawD, maxInward);
 
                 float cLen = length(centered);
                 vec2 centerDir = cLen > 0.0001 ? centered / cLen : vec2(0.0);
-                vec2 combinedGrad = baseGrad + depthEffect * centerDir;
+                vec2 combinedGrad = opticalGrad + depthEffect * 0.65 * centerDir;
                 float gLen = length(combinedGrad);
-                vec2 grad = gLen > 0.0001 ? combinedGrad / gLen : baseGrad;
+                vec2 grad = gLen > 0.0001 ? combinedGrad / gLen : opticalGrad;
 
                 vec2 refractedLogical = localLogical + d * grad;
 
                 if (chromaticAberration > 0.45) {
-                    // Full 7-band Kyant0 rainbow dispersion for lifted droplets & prism showcase
+                    // IPR Glass.glsl: symmetric 7-tap triangular spectral dispersion
                     float denom = max(halfSize.x * halfSize.y, 1.0);
-                    float dispersionIntensity =
-                        clamp(chromaticAberration * ((centered.x * centered.y) / denom), -0.88, 0.88);
-                    vec2 dispersed = d * grad * dispersionIntensity;
+                    float cornerMask = mix(0.45, 1.0, abs((centered.x * centered.y) / denom));
+                    float dispScale = clamp(chromaticAberration * cornerMask * 0.62, 0.0, 0.72);
+                    vec2 dispersed = d * grad * dispScale;
 
-                    vec4 red    = sampleLogical(refractedLogical + dispersed, bgOrigin, invBgSize, uvMin, uvMax);
-                    vec4 orange = sampleLogical(refractedLogical + dispersed * (2.0 / 3.0), bgOrigin, invBgSize, uvMin, uvMax);
-                    vec4 yellow = sampleLogical(refractedLogical + dispersed * (1.0 / 3.0), bgOrigin, invBgSize, uvMin, uvMax);
-                    vec4 green  = sampleLogical(refractedLogical, bgOrigin, invBgSize, uvMin, uvMax);
-                    vec4 cyan   = sampleLogical(refractedLogical - dispersed * (1.0 / 3.0), bgOrigin, invBgSize, uvMin, uvMax);
-                    vec4 blue   = sampleLogical(refractedLogical - dispersed * (2.0 / 3.0), bgOrigin, invBgSize, uvMin, uvMax);
-                    vec4 purple = sampleLogical(refractedLogical - dispersed, bgOrigin, invBgSize, uvMin, uvMax);
-
-                    sampledBg = vec4(
-                        (red.r + orange.r + yellow.r) / 3.5 + purple.r / 7.0,
-                        (yellow.g + green.g + cyan.g) / 3.5 + orange.g / 7.0,
-                        (cyan.b + blue.b + purple.b) / 3.0,
-                        (red.a + orange.a + yellow.a + green.a + cyan.a + blue.a + purple.a) / 7.0
-                    );
+                    vec3 accumRGB = vec3(0.0);
+                    float accumAlpha = 0.0;
+                    for (int tap = -3; tap <= 3; ++tap) {
+                        float sTap = float(tap) * (1.0 / 3.0);
+                        vec4 tapSample = sampleLogical(
+                            refractedLogical + sTap * dispersed, bgOrigin, invBgSize, uvMin, uvMax
+                        );
+                        vec3 straight = tapSample.a > 0.001 ? tapSample.rgb / tapSample.a : tapSample.rgb;
+                        float wR = max(0.0, sTap);
+                        float wG = 1.0 - abs(sTap);
+                        float wB = max(0.0, -sTap);
+                        accumRGB += vec3(wR * straight.r, wG * straight.g, wB * straight.b);
+                        accumAlpha += tapSample.a;
+                    }
+                    float meanA = accumAlpha * (1.0 / 7.0);
+                    vec3 specRGB = accumRGB * vec3(0.5, 1.0 / 3.0, 0.5);
+                    sampledBg = vec4(specRGB * meanA, meanA);
                 } else if (chromaticAberration > 0.001) {
-                    // Crisp 3-channel RGB optical prism for pills, buttons, composer & sheets
                     float denom = max(halfSize.x * halfSize.y, 1.0);
                     float cornerFactor = (centered.x * centered.y) / denom;
-                    float side = smoothstep(-0.18, 0.18, cornerFactor) * 2.0 - 1.0;
-                    float edgeBoost = mix(0.42, 1.0, abs(cornerFactor)) * side;
-                    float dispersionIntensity = clamp(chromaticAberration * edgeBoost * 1.25, -0.52, 0.52);
+                    float side = smoothstep(-0.22, 0.22, cornerFactor) * 2.0 - 1.0;
+                    float edgeBoost = mix(0.24, 1.0, smoothstep(0.0, 0.55, abs(cornerFactor))) * side;
+                    float bevelTaper = bevelFrac * bevelFrac;
+                    float dispersionIntensity = clamp(chromaticAberration * edgeBoost * bevelTaper * 0.85, -0.34, 0.34);
                     vec2 disp = d * grad * dispersionIntensity;
 
-                    float bevelBlur = inShaderBlur * (1.0 - 0.62 * bevelFrac);
+                    float bevelBlur = inShaderBlur * (1.0 - 0.72 * bevelFrac);
                     vec4 gSample = bevelBlur > 0.45
                         ? sampleOpticBlur(refractedLogical, bevelBlur, bgOrigin, invBgSize, uvMin, uvMax)
                         : sampleLogical(refractedLogical, bgOrigin, invBgSize, uvMin, uvMax);
                     vec4 rSample = sampleLogical(refractedLogical + disp, bgOrigin, invBgSize, uvMin, uvMax);
                     vec4 bSample = sampleLogical(refractedLogical - disp, bgOrigin, invBgSize, uvMin, uvMax);
                     sampledBg = vec4(
-                        mix(gSample.r, rSample.r, 0.84),
+                        mix(gSample.r, rSample.r, 0.74),
                         gSample.g,
-                        mix(gSample.b, bSample.b, 0.84),
+                        mix(gSample.b, bSample.b, 0.74),
                         (rSample.a + gSample.a + bSample.a) / 3.0
                     );
                 } else if (inShaderBlur > 0.45) {
-                    float bevelBlur = inShaderBlur * (1.0 - 0.58 * bevelFrac);
+                    float bevelBlur = inShaderBlur * (1.0 - 0.68 * bevelFrac);
                     sampledBg = bevelBlur > 0.45
                         ? sampleOpticBlur(refractedLogical, bevelBlur, bgOrigin, invBgSize, uvMin, uvMax)
                         : sampleLogical(refractedLogical, bgOrigin, invBgSize, uvMin, uvMax);
@@ -441,6 +483,18 @@ void main() {
                         }
                     }
                 }
+
+                // IPR Glass.glsl outerRefraction: secondary outward caustic rim ray
+                float outerBand = clamp(refractionHeight * 0.28, 1.2, 3.4);
+                if (inShaderBlur <= 3.2 && bevelDepth < outerBand) {
+                    float outerMix = clamp(1.0 - bevelDepth / outerBand, 0.0, 1.0);
+                    float outerBend = circleMap(outerMix * 0.94);
+                    float outerAmount = min(refractionAmount * (regular ? 0.36 : 0.54), minHalf * 0.58);
+                    vec2 outerLogical = localLogical + (outerBend * outerAmount) * opticalGrad;
+                    vec4 outerSample = sampleLogical(outerLogical, bgOrigin, invBgSize, uvMin, uvMax);
+                    float outerOpacity = regular ? 0.34 : 0.48;
+                    sampledBg = mix(sampledBg, outerSample, outerMix * outerMix * outerOpacity);
+                }
             } else {
                 if (inShaderBlur > 0.35) {
                     sampledBg = sampleOpticBlur(localLogical, inShaderBlur, bgOrigin, invBgSize, uvMin, uvMax);
@@ -457,7 +511,7 @@ void main() {
             float brightness = uColorControls.x;
             float contrast = uColorControls.y;
             float saturation = uColorControls.z;
-            float luma = dot(rgb, vec3(0.213, 0.715, 0.072));
+            float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
             float busy = 0.0;
             if (regular) {
                 rgb = regularColor(
@@ -465,6 +519,11 @@ void main() {
                     minHalf, fold, rgb, luma, busy
                 );
             } else {
+                if (uTintColor.a < 0.01) {
+                    float lumaComp = isDark > 0.5 ? 0.14 : 0.06;
+                    rgb = applyLuminanceCompression(rgb, lumaComp);
+                    luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+                }
                 rgb = mix(vec3(luma), rgb, saturation);
                 rgb = (rgb - 0.5) * contrast + 0.5 + brightness;
                 rgb = clamp(rgb, 0.0, 1.0);
@@ -485,82 +544,143 @@ void main() {
                 }
             }
 
-            // 3D Crystal Meniscus Catchlight & Fresnel Curved-Bevel Luminosity
+            // IPR Dual-Light Diffuse Key+Fill Inner Bevel Wrap & Curved Meniscus
             if (sheen > 0.001) {
-                float bevelSpan = max(refractionHeight, minHalf * 0.42);
-                float bevelT = clamp(1.0 - (max(0.0, -sd) / max(bevelSpan, 1.0)), 0.0, 1.0);
-                float dirMatch = pow(max(abs(dot(baseGrad, hlDir)), 0.0001), 1.6);
-                float fresnel = pow(max(bevelT, 0.0001), 2.6) * (0.22 + 0.78 * dirMatch);
-                float fresnelGain = (isDark > 0.5 ? 0.12 : 0.14) * sheen;
-                rgb = clamp(rgb + vec3(fresnel * fresnelGain), 0.0, 1.0);
+                float rimUnit = max(uEdgeParams.x, 1.0);
+                float diffuseHeight = clamp(rimUnit * 8.5, 4.0, minHalf * 0.48);
+                if (insetLogical < diffuseHeight) {
+                    float radialT = 1.0 - clamp(insetLogical / diffuseHeight, 0.0, 1.0);
+                    float radialSoft = radialT * radialT;
+                    float align = dot(opticalGrad, hlDir);
+                    float keyDiff = clamp((align + 0.30) / 1.30, 0.0, 1.0);
+                    float fillDiff = clamp((-align + 0.24) / 1.24, 0.0, 1.0) * 0.72;
+                    float diffLobe = (applyHighlightBias(keyDiff * radialSoft, 0.78)
+                                    + applyHighlightBias(fillDiff * radialSoft, 1.08));
+                    float tintBoost = uTintColor.a > 0.05 ? 1.35 : 1.0;
+                    float diffGain = (regular ? (isDark > 0.5 ? 0.36 : 0.30) : (isDark > 0.5 ? 0.34 : 0.34)) * sheen * tintBoost;
+                    rgb = applyHighlightVibrancy(rgb, diffLobe * diffGain, isDark);
+                }
 
-                float yNorm = clamp(localLogical.y / max(boxSize.y, 1.0), 0.0, 1.0);
-                float xEdgeFade = 1.0 - smoothstep(0.72, 1.0, abs(centered.x) / max(halfSize.x, 1.0)) * 0.40;
-                float topArc = (1.0 - smoothstep(0.0, 0.24, yNorm)) * xEdgeFade;
-                float topGain = (isDark > 0.5 ? 0.065 : 0.10) * sheen;
-                rgb = clamp(rgb + vec3(topArc * topGain), 0.0, 1.0);
+                if (!regular) {
+                    float yNorm = clamp(localLogical.y / max(boxSize.y, 1.0), 0.0, 1.0);
+                    float xEdgeFade = 1.0 - smoothstep(0.72, 1.0, abs(centered.x) / max(halfSize.x, 1.0)) * 0.32;
+                    float topArc = (1.0 - smoothstep(0.0, 0.26, yNorm)) * xEdgeFade;
+                    float topGain = (isDark > 0.5 ? 0.085 : 0.11) * sheen * (uTintColor.a > 0.05 ? 1.45 : 1.0);
+                    rgb = applyHighlightVibrancy(rgb, topArc * topGain, isDark);
 
-                if (isDark < 0.5 && uTintColor.a < 0.01) {
-                    float botDepth = smoothstep(0.58, 1.0, yNorm) * pow(max(bevelT, 0.0001), 1.8);
-                    rgb = mix(rgb, rgb * vec3(0.955, 0.972, 0.995), botDepth * 0.30 * sheen);
+                    if (isDark < 0.5 && uTintColor.a < 0.01) {
+                        float bevelSpan = max(refractionHeight, minHalf * 0.36);
+                        float bevelT = clamp(1.0 - (insetLogical / max(bevelSpan, 1.0)), 0.0, 1.0);
+                        float botDepth = smoothstep(0.56, 1.0, yNorm) * pow(max(bevelT, 0.0001), 1.75);
+                        rgb = mix(rgb, rgb * vec3(0.935, 0.958, 0.992), botDepth * 0.34 * sheen);
+                    }
                 }
             }
 
-            // Kyant0 InnerShadow
+            // IPR Analytic Inner Ring Shadow
             float innerShadowRadius = uEdgeParams.z;
             float innerShadowAlpha = uEdgeParams.w;
             if (innerShadowAlpha > 0.001 && innerShadowRadius > 0.5) {
-                float sdShifted = sdRoundedRect(centered - vec2(0.0, innerShadowRadius), halfSize, radius);
-                float innerMask = smoothstep(-innerShadowRadius * 1.35, 0.0, sdShifted);
-                rgb = mix(rgb, vec3(0.0), innerMask * clamp(innerShadowAlpha * 0.16, 0.0, 0.35));
+                float sdShifted = sdRoundedRect(centered - vec2(0.0, innerShadowRadius * 0.85), halfSize, radius);
+                float invR = 1.0 / max(innerShadowRadius, 1.0);
+                float r0 = sdShifted * invR;
+                float r1 = r0 + 1.15;
+                float band = clamp(
+                    gaussianShadowFalloff(r0 * 0.70710678) - gaussianShadowFalloff(r1 * 0.70710678),
+                    0.0,
+                    1.0
+                );
+                float ringStrength = clamp(innerShadowAlpha * (isDark > 0.5 ? 0.24 : 0.16), 0.0, 0.38);
+                rgb = mix(rgb, vec3(0.0), band * ringStrength);
+            } else if (sheen > 0.10 && minHalf >= 10.0) {
+                float ringR = max(uEdgeParams.x * 3.8, 2.5);
+                float sdRing = sdRoundedRect(centered - vec2(0.0, ringR * 0.75), halfSize, radius);
+                float r0 = sdRing / ringR;
+                float r1 = r0 + 0.85;
+                float band = clamp(
+                    gaussianShadowFalloff(r0 * 0.70710678) - gaussianShadowFalloff(r1 * 0.70710678),
+                    0.0,
+                    1.0
+                );
+                float subtleRing = band * (isDark > 0.5 ? 0.055 : 0.048) * sheen * (1.0 - smoothstep(0.0, minHalf * 0.65, insetLogical));
+                rgb *= (1.0 - subtleRing);
             }
 
-            // Kyant0 InteractiveHighlight touch-following spotlight
+            // UiUi FlexInteraction Vibrant Touch-Following Spotlight
             float spot = 0.0;
             if (pressIntensity > 0.001) {
                 float dTouch = distance(localLogical, touch);
-                spot = (1.0 - smoothstep(0.0, minHalf * 1.64, dTouch)) * pressIntensity;
-                float gain = mix(0.075, 0.05, isDark) * (1.0 - 0.45 * uTintColor.a);
-                rgb = mix(rgb, vec3(1.0), gain * spot);
+                float glowRadius = min(minHalf * 1.75, max(minHalf * 1.35, 42.0));
+                float normD = dTouch / max(glowRadius, 1.0);
+                spot = exp(-normD * normD * 1.85) * (1.0 - smoothstep(0.88, 1.28, normD)) * pressIntensity;
+                if (regular) {
+                    float gain = mix(0.14, 0.075, isDark);
+                    vec3 litRgb = applyHighlightVibrancy(rgb, gain * spot * 1.55, isDark);
+                    rgb = mix(rgb, litRgb, clamp(spot, 0.0, 1.0));
+                } else {
+                    float tintAtten = 1.0 - 0.25 * uTintColor.a;
+                    float bgLuma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+                    vec3 bigLit = clamp(vec3(bgLuma + (isDark > 0.5 ? 0.075 : 0.085)) + (rgb - bgLuma) * 1.22, 0.0, 1.0);
+                    rgb = mix(rgb, bigLit, 0.55 * pressIntensity * tintAtten);
+                    vec3 spotLit = applyHighlightVibrancy(rgb, (isDark > 0.5 ? 0.72 : 0.78) * tintAtten, isDark);
+                    spotLit = mix(spotLit, vec3(1.0), (isDark > 0.5 ? 0.16 : 0.24) * spot * tintAtten);
+                    rgb = mix(rgb, spotLit, clamp(spot * 0.88, 0.0, 0.92));
+                }
             }
 
-            // Crisp Directional Specular Rim
+            // IPR Dual-Lobe Key + Fill Specular Rim Highlight
             float hlStyle = uHighlightParams.x;
             float hlAlpha = clamp(uHighlightParams.y, 0.0, 1.0);
             if (regular) {
-                float outline = 1.0 - smoothstep(0.0, max(uEdgeParams.x, 1.0), max(-sd, 0.0));
-                float edge = uExtraParams.x * (1.55 + 0.85 * max(baseGrad.y, 0.0) + 0.55 * busy);
+                float outline = 1.0 - smoothstep(0.0, max(uEdgeParams.x * 0.95, 1.0), insetLogical);
+                float edge = uExtraParams.x * (0.64 + 0.42 * max(baseGrad.y, 0.0) + 0.34 * busy);
                 rgb *= 1.0 - outline * edge;
             }
             if (hlStyle >= -0.5 && hlAlpha > 0.001) {
-                float insetPx = max(0.0, -sd);
                 float rimWidth = max(uEdgeParams.x, 1.0);
                 float rimBlur = max(uEdgeParams.y, 0.45);
+                float rimHeight = rimWidth * (regular ? 1.75 : 1.90) + rimBlur;
+                float rimT = clamp(insetLogical / max(rimHeight, 1.0), 0.0, 1.0);
+                float rimRadial = mix(1.0, 1.0 - rimT, 0.75);
                 float rimMask = regular
-                    ? 1.0 - smoothstep(0.0, rimWidth + rimBlur, abs(insetPx - rimWidth))
-                    : 1.0 - smoothstep(rimWidth * 0.40, rimWidth + rimBlur * 1.5, insetPx);
+                    ? (1.0 - smoothstep(0.0, rimWidth * 1.25 + rimBlur, abs(insetLogical - rimWidth * 0.78))) * rimRadial
+                    : (1.0 - smoothstep(rimWidth * 0.25, rimHeight + rimBlur * 0.85, insetLogical)) * rimRadial;
 
+                float spreadT = clamp((minHalf * 2.0 - 96.0) / 96.0, 0.0, 1.0);
+                float cosSpread = mix(0.15, 0.0, spreadT);
+                float invSpread = 1.0 / max(1.0 - cosSpread, 0.001);
                 float falloff = max(uHighlightParams.w, 0.1);
-                float hlDot = dot(baseGrad, hlDir);
-                float hlPow = pow(max(abs(hlDot), 0.0001), falloff);
+                float align = dot(opticalGrad, hlDir);
+
+                float rawKey = clamp((align - cosSpread) * invSpread, 0.0, 1.0);
+                float rawFill = clamp((-align - cosSpread * 0.85) * invSpread, 0.0, 1.0);
+                float keyLobe = applyHighlightBias(pow(max(rawKey, 0.0001), max(falloff * 0.72, 0.52)), 0.58);
+                float fillLobe = applyHighlightBias(pow(max(rawFill, 0.0001), max(falloff * 0.82, 0.58)), 0.85) * 0.76;
+                float dualLobe = clamp(keyLobe + fillLobe, 0.0, 1.0);
 
                 if (hlStyle < 0.5) {
-                    float baseHairline = (isDark > 0.5 ? 0.14 : 0.22);
-                    float specStrength = (baseHairline + (1.0 - baseHairline) * hlPow) * hlAlpha * rimMask;
-                    float glint = specStrength * (regular ? 1.65 : 1.0)
-                                  + spot * rimMask * min(0.16, hlAlpha);
-                    rgb = mix(rgb, vec3(1.0), min(1.0, glint));
+                    float baseHairline = isDark > 0.5 ? 0.18 : 0.24;
+                    float regularBoost = regular ? (isDark > 0.5 ? 5.2 : 4.2) : 1.08;
+                    float specStrength = (baseHairline + (1.0 - baseHairline) * dualLobe) * hlAlpha * regularBoost * rimMask;
+                    float pressRimBoost = spot * rimMask * (regular ? 0.42 : 0.55);
+                    float totalGlint = clamp(specStrength + pressRimBoost, 0.0, 0.98);
+                    rgb = applyHighlightVibrancy(rgb, totalGlint, isDark);
+                    float keyCrest = clamp((keyLobe * keyLobe + fillLobe * fillLobe * 0.45) * hlAlpha * (regular ? 3.2 : 0.82) * rimMask, 0.0, isDark > 0.5 ? 0.82 : 0.88);
+                    rgb = mix(rgb, vec3(1.0), keyCrest);
                 } else if (hlStyle < 1.5) {
-                    float tSide = step(0.0, hlDot);
-                    rgb = mix(rgb, vec3(tSide), hlPow * hlAlpha * rimMask);
+                    float keyAmt = keyLobe * hlAlpha * rimMask;
+                    float fillAmt = fillLobe * hlAlpha * rimMask * 0.42;
+                    rgb = applyHighlightVibrancy(rgb, keyAmt * 1.25, isDark);
+                    rgb = mix(rgb, vec3(1.0), clamp(keyAmt * 0.65, 0.0, 0.80));
+                    rgb = mix(rgb, rgb * vec3(0.74, 0.78, 0.84), clamp(fillAmt, 0.0, 0.42));
                 } else {
-                    rgb = clamp(rgb + vec3(hlAlpha * rimMask), 0.0, 1.0);
+                    rgb = applyHighlightVibrancy(rgb, hlAlpha * rimMask, isDark);
                 }
 
                 float waistStrength = uExtraParams.x;
-                if (waistStrength > 0.001) {
-                    float waist = clamp(1.0 - hlPow, 0.0, 1.0);
-                    rgb = mix(rgb, rgb * vec3(0.84, 0.87, 0.91), waist * waistStrength * rimMask);
+                if (waistStrength > 0.001 && !regular) {
+                    float waist = clamp(1.0 - dualLobe, 0.0, 1.0);
+                    rgb = mix(rgb, rgb * vec3(0.86, 0.89, 0.94), waist * waistStrength * 0.80 * rimMask);
                 }
             }
 

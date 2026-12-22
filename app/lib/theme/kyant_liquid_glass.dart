@@ -5,13 +5,13 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart' show kIsWeb, listEquals, visibleForTesting;
 import 'package:flutter/material.dart';
-import 'package:flutter/physics.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:flutter/services.dart';
 
 import 'android_glass_tuning.dart';
 import 'grassbag_theme.dart';
+import 'uiui_glass_motion.dart';
 
 /// Marks a subtree as residing inside a live [KyantLiquidGlass] surface so nested controls
 /// (search bars, secondary buttons, embedded cards) obey Apple HIG Rule 2 (zero double-blurred
@@ -260,10 +260,10 @@ class KyantLiquidGlassStyle {
             : (t.isDark
                 ? (isFrosted
                     ? const Color(0xFF161C26).withValues(alpha: 0.44)
-                    : Colors.white.withValues(alpha: insideGlass ? 0.10 : 0.085))
+                    : Colors.white.withValues(alpha: insideGlass ? 0.09 : 0.065))
                 : (isFrosted
                     ? const Color(0xFFFAFAFA).withValues(alpha: 0.58)
-                    : Colors.white.withValues(alpha: insideGlass ? 0.24 : 0.16))));
+                    : Colors.white.withValues(alpha: insideGlass ? 0.24 : 0.20))));
     return KyantLiquidGlassStyle(
       blurRadius: isFrosted ? (insideGlass ? 0.0 : 8.0) : (insideGlass || clear ? 0.0 : 1.15),
       refractionHeight: isFrosted ? 0.0 : (insideGlass ? (9.5 + 3.5 * s) : (11.0 + 7.0 * s)),
@@ -271,31 +271,31 @@ class KyantLiquidGlassStyle {
       depthEffect: !isFrosted,
       chromaticAberration: (isFrosted || insideGlass)
           ? 0.0
-          : _scaleChromatic(s, 0.22, 0.42, reduceDispersion: reduceDispersion),
-      brightness: (!t.isDark && !isFrosted && !hasTint && !insideGlass) ? 0.025 : 0.0,
-      contrast: (isFrosted || insideGlass) ? 1.02 : 1.045,
+          : _scaleChromatic(s, 0.21, 0.38, reduceDispersion: reduceDispersion),
+      brightness: (!t.isDark && !isFrosted && !hasTint && !insideGlass) ? 0.02 : 0.0,
+      contrast: (isFrosted || insideGlass) ? 1.02 : 1.035,
       saturation: isFrosted
           ? 1.12
-          : (insideGlass ? 1.08 : (t.isDark ? 1.58 : 1.70)),
+          : (insideGlass ? 1.08 : (t.isDark ? 1.56 : 1.62)),
       surfaceColor: resolvedSurface,
-      tintColor: hasTint ? tint.withValues(alpha: t.isDark ? 0.66 : 0.72) : Colors.transparent,
+      tintColor: hasTint ? tint.withValues(alpha: t.isDark ? 0.62 : 0.68) : Colors.transparent,
       highlightKind: KyantHighlightKind.defaultSpecular,
       highlightAlpha: hasTint
-          ? (t.isDark ? 0.74 : 0.88)
-          : (t.isDark ? 0.68 : 0.92),
+          ? (t.isDark ? 0.78 : 0.90)
+          : (t.isDark ? 0.76 : 0.92),
       highlightAngleDeg: 45.0,
-      highlightFalloff: 1.15,
-      highlightWidth: 0.92,
-      highlightBlur: 0.28,
-      ambientEdgeDarken: (!t.isDark && !hasTint) ? (insideGlass ? 0.10 : 0.14) : 0.0,
-      specularSheen: isFrosted ? 0.22 : (hasTint ? 0.76 : (t.isDark ? 0.60 : 0.72)),
+      highlightFalloff: 1.12,
+      highlightWidth: 0.96,
+      highlightBlur: 0.30,
+      ambientEdgeDarken: (!t.isDark && !hasTint) ? (insideGlass ? 0.06 : 0.08) : 0.0,
+      specularSheen: isFrosted ? 0.22 : (hasTint ? 0.80 : (t.isDark ? 0.68 : 0.76)),
       shadows: [
         BoxShadow(
           color: hasTint
-              ? tint.withValues(alpha: t.isDark ? 0.30 : 0.24)
-              : Colors.black.withValues(alpha: t.isDark ? (elevated ? 0.26 : 0.16) : (elevated ? 0.09 : 0.06)),
+              ? tint.withValues(alpha: t.isDark ? 0.28 : 0.22)
+              : Colors.black.withValues(alpha: t.isDark ? (elevated ? 0.28 : 0.18) : (elevated ? 0.095 : 0.055)),
           blurRadius: elevated ? 16.0 : 12.0,
-          offset: Offset(0, elevated ? 4.5 : 3.0),
+          offset: Offset(0, elevated ? 5.0 : 3.5),
         ),
       ],
     );
@@ -382,23 +382,24 @@ class KyantLiquidGlassStyle {
         depthEffect: false,
         chromaticAberration: reduceDispersion ? 0.0 : math.max(0.0, s - 0.5) * 0.16,
         contrast: 1.0,
-        saturation: t.isDark ? 1.02 : 0.82,
+        // UiUi GlassMaterialProvider faceSaturation (dark=1.3, light=1.2) keeps colors vibrant.
+        saturation: t.isDark ? 1.28 : 1.18,
         surfaceColor: t.isDark
             ? const Color(0xFF343E52).withValues(alpha: 0.76)
             : const Color(0xFFF8F9FC).withValues(alpha: 0.76),
-        highlightAlpha: t.isDark ? 0.091 : 0.12,
-        highlightFalloff: 1.18,
-        highlightWidth: 0.92,
-        highlightBlur: 0.28,
-        ambientEdgeDarken: t.isDark ? 0.12 : 0.15,
-        specularSheen: t.isDark ? 0.15 : 0.17,
+        highlightAlpha: t.isDark ? 0.13 : 0.14,
+        highlightFalloff: 1.12,
+        highlightWidth: 0.96,
+        highlightBlur: 0.30,
+        ambientEdgeDarken: t.isDark ? 0.05 : 0.085,
+        specularSheen: t.isDark ? 0.36 : 0.40,
         shadows: [
           BoxShadow(
             color: Colors.black.withValues(
-              alpha: t.isDark ? (elevated ? 0.26 : 0.18) : (elevated ? 0.08 : 0.045),
+              alpha: t.isDark ? (elevated ? 0.28 : 0.19) : (elevated ? 0.09 : 0.05),
             ),
             blurRadius: elevated ? 18.0 : 12.0,
-            offset: Offset(0, elevated ? 4.0 : 2.5),
+            offset: Offset(0, elevated ? 4.5 : 3.0),
           ),
         ],
       );
@@ -408,10 +409,10 @@ class KyantLiquidGlassStyle {
         : (t.isDark
             ? (isFrosted
                 ? const Color(0xFF141820).withValues(alpha: elevated ? 0.52 : 0.42)
-                : const Color(0xFF101622).withValues(alpha: elevated ? 0.30 : 0.18))
+                : const Color(0xFF101622).withValues(alpha: elevated ? 0.26 : 0.14))
             : (isFrosted
                 ? const Color(0xFFFAFAFA).withValues(alpha: elevated ? 0.66 : 0.56)
-                : Colors.white.withValues(alpha: elevated ? 0.30 : 0.20)));
+                : Colors.white.withValues(alpha: elevated ? 0.26 : 0.18)));
     return KyantLiquidGlassStyle(
       blurRadius: isFrosted ? 10.0 : (clear ? 0.0 : (elevated ? 2.4 : 1.5)),
       refractionHeight: isFrosted ? 0.0 : ((elevated ? 14.0 : 12.0) + 8.0 * s),
@@ -419,19 +420,19 @@ class KyantLiquidGlassStyle {
       depthEffect: !isFrosted,
       chromaticAberration: isFrosted
           ? 0.0
-          : _scaleChromatic(s, 0.20, 0.42, reduceDispersion: reduceDispersion),
-      brightness: (!t.isDark && !isFrosted) ? 0.025 : 0.0,
-      contrast: isFrosted ? 1.0 : 1.04,
-      saturation: isFrosted ? 1.15 : (t.isDark ? 1.58 : 1.70),
+          : _scaleChromatic(s, 0.18, 0.36, reduceDispersion: reduceDispersion),
+      brightness: (!t.isDark && !isFrosted) ? 0.02 : 0.0,
+      contrast: isFrosted ? 1.0 : 1.035,
+      saturation: isFrosted ? 1.15 : (t.isDark ? 1.48 : 1.54),
       surfaceColor: surface,
       highlightKind: KyantHighlightKind.defaultSpecular,
-      highlightAlpha: t.isDark ? 0.70 : 0.92,
+      highlightAlpha: t.isDark ? 0.78 : 0.92,
       highlightAngleDeg: 45.0,
-      highlightFalloff: 1.18,
-      highlightWidth: 0.92,
-      highlightBlur: 0.28,
-      ambientEdgeDarken: t.isDark ? 0.0 : 0.15,
-      specularSheen: isFrosted ? 0.22 : (t.isDark ? 0.56 : 0.64),
+      highlightFalloff: 1.12,
+      highlightWidth: 0.96,
+      highlightBlur: 0.30,
+      ambientEdgeDarken: t.isDark ? 0.0 : 0.08,
+      specularSheen: isFrosted ? 0.22 : (t.isDark ? 0.66 : 0.72),
       shadows: [
         BoxShadow(
           color: Colors.black.withValues(
@@ -481,20 +482,20 @@ class KyantLiquidGlassStyle {
               ? (reduceDispersion ? 0.0 : math.max(0.0, s - 0.5) * 0.12)
               : _scaleChromatic(s, 0.16, 0.36, reduceDispersion: reduceDispersion)),
       brightness: hasTint && !t.isDark && !isFrosted ? (isDialog ? 0.04 : 0.025) : 0.0,
-      contrast: isFrosted ? 1.0 : 1.035,
-      saturation: isFrosted ? 1.12 : (neutral ? 1.20 : (t.isDark ? 1.56 : 1.65)),
+      contrast: isFrosted ? 1.0 : 1.03,
+      saturation: isFrosted ? 1.12 : (neutral ? (t.isDark ? 1.32 : 1.24) : (t.isDark ? 1.52 : 1.60)),
       surfaceColor: surface,
       highlightKind: KyantHighlightKind.defaultSpecular,
-      highlightAlpha: neutral ? 0.17 : (t.isDark ? 0.64 : 0.88),
+      highlightAlpha: neutral ? (t.isDark ? 0.44 : 0.56) : (t.isDark ? 0.68 : 0.88),
       highlightAngleDeg: 45.0,
-      highlightFalloff: 1.15,
-      highlightWidth: 0.92,
-      highlightBlur: 0.30,
-      ambientEdgeDarken: t.isDark ? 0.0 : 0.12,
-      specularSheen: isFrosted || neutral ? 0.18 : (t.isDark ? 0.46 : 0.52),
+      highlightFalloff: 1.10,
+      highlightWidth: 1.0,
+      highlightBlur: 0.34,
+      ambientEdgeDarken: t.isDark ? 0.0 : 0.075,
+      specularSheen: isFrosted ? 0.18 : (neutral ? (t.isDark ? 0.44 : 0.48) : (t.isDark ? 0.52 : 0.58)),
       shadows: [
         BoxShadow(
-          color: Colors.black.withValues(alpha: t.isDark ? 0.38 : 0.11),
+          color: Colors.black.withValues(alpha: t.isDark ? 0.40 : 0.12),
           blurRadius: isDialog ? 26.0 : 22.0,
           offset: Offset(0, isDialog ? 9.0 : 7.0),
         ),
@@ -1946,18 +1947,11 @@ class KyantInteractiveGlassButton extends StatefulWidget {
 
 class _KyantInteractiveGlassButtonState extends State<KyantInteractiveGlassButton>
     with TickerProviderStateMixin {
-  static final SpringDescription _kyantSpring = SpringDescription.withDampingRatio(
-    mass: 1.0,
-    stiffness: 300.0,
-    ratio: 0.58,
-  );
-
-  AnimationController? _pressCtrl;
-  AnimationController? _offsetXCtrl;
-  AnimationController? _offsetYCtrl;
-  final ValueNotifier<Offset> _touchPos = ValueNotifier<Offset>(Offset.zero);
+  final UiUiFlexAnimator _flex = UiUiFlexAnimator();
   final _TickBus _bus = _TickBus();
   late Listenable _mergedListenable;
+  Ticker? _ticker;
+  Duration? _lastElapsed;
 
   int? _activePointer;
   Offset _startPos = Offset.zero;
@@ -1970,16 +1964,11 @@ class _KyantInteractiveGlassButtonState extends State<KyantInteractiveGlassButto
   bool _didEngage = false;
   Timer? _scrollDeferTimer;
 
-  static double _tanh(double x) {
-    final e2x = math.exp(2.0 * x.clamp(-6.0, 6.0));
-    return (e2x - 1.0) / (e2x + 1.0);
-  }
-
   void _rebuildMergedListenable() {
     final matAnim = widget.materializeAnimation;
     _mergedListenable = matAnim != null
-        ? Listenable.merge([_bus, _touchPos, matAnim])
-        : Listenable.merge([_bus, _touchPos]);
+        ? Listenable.merge([_bus, matAnim])
+        : _bus;
   }
 
   @override
@@ -1988,44 +1977,63 @@ class _KyantInteractiveGlassButtonState extends State<KyantInteractiveGlassButto
     _rebuildMergedListenable();
   }
 
-  void _ensureControllers() {
-    if (_pressCtrl != null) return;
-    _pressCtrl = AnimationController.unbounded(vsync: this, value: 0.0)
-      ..addListener(_bus.notify);
-    _offsetXCtrl = AnimationController.unbounded(vsync: this, value: 0.0)
-      ..addListener(_bus.notify);
-    _offsetYCtrl = AnimationController.unbounded(vsync: this, value: 0.0)
-      ..addListener(_bus.notify);
+  Size _measuredSize() {
+    final rb = mounted ? context.findRenderObject() : null;
+    final measured = rb is RenderBox && rb.hasSize ? rb.size : null;
+    final h = widget.height ?? measured?.height ?? 44.0;
+    final w = widget.width ?? measured?.width ?? (h * 2.2);
+    return Size(math.max(w, 1.0), math.max(h, 1.0));
   }
 
-  void _animateSpring(AnimationController ctrl, double target, {double? initialVelocity}) {
-    if (mounted && MediaQuery.disableAnimationsOf(context)) {
-      // Under Reduce Motion, suppress kinetic scale pops completely.
-      ctrl.value = 0.0;
-      return;
+  void _ensureTicking() {
+    if (!mounted) return;
+    _ticker ??= createTicker(_onTick);
+    if (!_ticker!.isActive) {
+      _lastElapsed = null;
+      _ticker!.start();
     }
-    ctrl.animateWith(
-      SpringSimulation(
-        _kyantSpring,
-        ctrl.value,
-        target,
-        initialVelocity ?? ctrl.velocity,
-        tolerance: const Tolerance(distance: 0.002, velocity: 0.01),
-      ),
-    );
+  }
+
+  void _stopTicker() {
+    if (_ticker != null && _ticker!.isActive) {
+      _ticker!.stop();
+    }
+    _lastElapsed = null;
+  }
+
+  void _onTick(Duration elapsed) {
+    final double dt;
+    if (_lastElapsed == null) {
+      dt = 1.0 / 60.0;
+    } else {
+      dt = ((elapsed - _lastElapsed!).inMicroseconds / 1000000.0).clamp(0.001, 0.033);
+    }
+    _lastElapsed = elapsed;
+    final settled = _flex.advance(dt);
+    if (settled) {
+      _stopTicker();
+    }
+    _bus.notify();
   }
 
   void _engage() {
     if (_engaged || !mounted) return;
-    if (MediaQuery.disableAnimationsOf(context)) {
-      _engaged = true;
-      _didEngage = true;
-      return;
-    }
+    final reduce = MediaQuery.disableAnimationsOf(context);
     _engaged = true;
     _didEngage = true;
-    _ensureControllers();
-    _animateSpring(_pressCtrl!, 1.0);
+    _flex.engage(
+      size: _measuredSize(),
+      localTouch: _startPos,
+      liftEnabled: !widget.suppressStretch,
+      flexEnabled: !widget.suppressStretch && !_inScrollable,
+      reduceMotion: reduce,
+    );
+    if (reduce) {
+      _stopTicker();
+      _bus.notify();
+    } else {
+      _ensureTicking();
+    }
   }
 
   void _release({bool force = false}) {
@@ -2034,33 +2042,33 @@ class _KyantInteractiveGlassButtonState extends State<KyantInteractiveGlassButto
     if (_activePointer == null && !force) return;
     _activePointer = null;
     _engaged = false;
-    final vx = _moveVel.dx.clamp(-600.0, 600.0);
-    final vy = _moveVel.dy.clamp(-600.0, 600.0);
+    final vel = Offset(
+      _moveVel.dx.clamp(-600.0, 600.0),
+      _moveVel.dy.clamp(-600.0, 600.0),
+    );
     _moveVel = Offset.zero;
-    if (_pressCtrl != null) {
-      _animateSpring(_pressCtrl!, 0.0);
-    }
-    if (_offsetXCtrl != null) {
-      _animateSpring(_offsetXCtrl!, 0.0, initialVelocity: vx * 0.25);
-    }
-    if (_offsetYCtrl != null) {
-      _animateSpring(_offsetYCtrl!, 0.0, initialVelocity: vy * 0.25);
+    final reduce = mounted && MediaQuery.disableAnimationsOf(context);
+    _flex.release(
+      size: _measuredSize(),
+      velocity: vel,
+      reduceMotion: reduce,
+    );
+    if (reduce) {
+      _stopTicker();
+      _bus.notify();
+    } else if (!_flex.isAtRest || (_ticker?.isActive ?? false)) {
+      _ensureTicking();
     }
   }
 
   void _quickPulse() {
     if (!mounted || MediaQuery.disableAnimationsOf(context)) return;
-    _ensureControllers();
-    // Smooth velocity impulse from rest instead of a 1-frame 0 -> 0.72 jump!
-    _pressCtrl!.animateWith(
-      SpringSimulation(
-        _kyantSpring,
-        _pressCtrl!.value,
-        0.0,
-        10.5,
-        tolerance: const Tolerance(distance: 0.002, velocity: 0.01),
-      ),
+    _flex.quickPulse(
+      size: _measuredSize(),
+      localTouch: _startPos,
+      reduceMotion: false,
     );
+    _ensureTicking();
   }
 
   @override
@@ -2078,10 +2086,7 @@ class _KyantInteractiveGlassButtonState extends State<KyantInteractiveGlassButto
   @override
   void dispose() {
     _scrollDeferTimer?.cancel();
-    _pressCtrl?.dispose();
-    _offsetXCtrl?.dispose();
-    _offsetYCtrl?.dispose();
-    _touchPos.dispose();
+    _ticker?.dispose();
     _bus.dispose();
     super.dispose();
   }
@@ -2122,12 +2127,7 @@ class _KyantInteractiveGlassButtonState extends State<KyantInteractiveGlassButto
         listenable: _mergedListenable,
         child: innerContent,
         builder: (context, child) {
-          final rawP = _pressCtrl?.value ?? 0.0;
-          final p = rawP.clamp(-0.22, 1.35);
-          final dx = _offsetXCtrl?.value ?? 0.0;
-          final dy = _offsetYCtrl?.value ?? 0.0;
-          final atRest = p.abs() < 0.002 && dx.abs() < 0.05 && dy.abs() < 0.05;
-
+          final atRest = _flex.isAtRest;
           final matVis =
               (widget.materializeAnimation?.value ?? widget.visibility).clamp(0.0, 1.0);
           final contentAlpha = (matVis * (active ? 1.0 : 0.45)).clamp(0.0, 1.0);
@@ -2142,8 +2142,8 @@ class _KyantInteractiveGlassButtonState extends State<KyantInteractiveGlassButto
             isCircle: widget.isCircle,
             borderRadius: widget.borderRadius,
             visibility: matVis * (active ? 1.0 : 0.72),
-            pressPos: _touchPos.value,
-            pressIntensity: p.clamp(0.0, 1.0),
+            pressPos: _flex.glowPosition,
+            pressIntensity: _flex.glowOpacity,
             clipBehavior: widget.clipBehavior,
             child: visualChild,
           );
@@ -2152,31 +2152,10 @@ class _KyantInteractiveGlassButtonState extends State<KyantInteractiveGlassButto
           if (atRest || widget.suppressStretch) {
             mat = Matrix4.identity();
           } else {
-            final rb = context.findRenderObject();
-            final measured = rb is RenderBox && rb.hasSize ? rb.size : null;
-            final h = widget.height ?? measured?.height ?? 44.0;
-            final w = widget.width ?? measured?.width ?? (h * 2.2);
-            final minDim = math.min(w, h);
-            final maxDim = math.max(w, h);
-            // Exact Kyant0 LiquidButton.kt:68-86 spring scale (preserving subtle release rebound!) + tanh magnetic stretch
-            final baseScale = 1.0 + (4.0 / math.max(h, 24.0)) * p;
-            final tx = minDim * _tanh(0.05 * dx / math.max(minDim, 1.0));
-            final ty = minDim * _tanh(0.05 * dy / math.max(minDim, 1.0));
-            final maxDragScale = 4.0 / math.max(h, 24.0);
-            final angle = math.atan2(dy, dx);
-            final sx = (baseScale +
-                    maxDragScale *
-                        (math.cos(angle) * dx / math.max(maxDim, 1.0)).abs() *
-                        math.min(w / math.max(h, 1.0), 1.0))
-                .clamp(0.92, 1.14);
-            final sy = (baseScale +
-                    maxDragScale *
-                        (math.sin(angle) * dy / math.max(maxDim, 1.0)).abs() *
-                        math.min(h / math.max(w, 1.0), 1.0))
-                .clamp(0.92, 1.14);
-
+            final sx = _flex.scaleX.clamp(0.92, 1.12);
+            final sy = _flex.scaleY.clamp(0.92, 1.12);
             mat = Matrix4.identity()
-              ..translateByDouble(tx, ty, 0.0, 1.0)
+              ..translateByDouble(_flex.translationX, _flex.translationY, 0.0, 1.0)
               ..scaleByDouble(sx, sy, 1.0, 1.0);
           }
 
@@ -2204,7 +2183,6 @@ class _KyantInteractiveGlassButtonState extends State<KyantInteractiveGlassButto
                   _lastMovePos = e.localPosition;
                   _lastMoveUs = _moveClock.elapsedMicroseconds;
                   _moveVel = Offset.zero;
-                  _touchPos.value = e.localPosition;
                   _engaged = false;
                   _didEngage = false;
                   _inScrollable = Scrollable.maybeOf(context) != null;
@@ -2233,10 +2211,26 @@ class _KyantInteractiveGlassButtonState extends State<KyantInteractiveGlassButto
                   );
                   _lastMovePos = e.localPosition;
                   _lastMoveUs = nowUs;
-                  _touchPos.value = e.localPosition;
-                  if (!_inScrollable && _offsetXCtrl != null) {
-                    _offsetXCtrl!.value = delta.dx.clamp(-80.0, 80.0);
-                    _offsetYCtrl!.value = delta.dy.clamp(-80.0, 80.0);
+                  final size = _measuredSize();
+                  final clipped = Offset(
+                    e.localPosition.dx.clamp(0.0, size.width),
+                    e.localPosition.dy.clamp(0.0, size.height),
+                  );
+                  final reduce = MediaQuery.disableAnimationsOf(context);
+                  _flex.track(
+                    size: size,
+                    localTouch: clipped,
+                    translation: Offset(
+                      delta.dx.clamp(-80.0, 80.0),
+                      delta.dy.clamp(-80.0, 80.0),
+                    ),
+                    internalTranslation: clipped - _startPos,
+                    liftEnabled: !widget.suppressStretch,
+                    flexEnabled: !widget.suppressStretch && !_inScrollable,
+                    reduceMotion: reduce,
+                  );
+                  if (!reduce) {
+                    _ensureTicking();
                   }
                 }
               : null,
@@ -2274,44 +2268,36 @@ class _TickBus extends ChangeNotifier {
 class _KyantSpringChannel {
   _KyantSpringChannel({
     required double initialValue,
-    required this.stiffness,
-    required this.dampingRatio,
-  })  : position = initialValue,
-        target = initialValue,
-        _damping = 2.0 * dampingRatio * math.sqrt(stiffness);
+    required double stiffness,
+    required double dampingRatio,
+  }) : _channel = UiUiSpringChannel(
+          initialValue: initialValue,
+          spring: UiUiSpring.fromPhysical(
+            mass: 1.0,
+            stiffness: stiffness,
+            damping: 2.0 * dampingRatio * math.sqrt(stiffness),
+            allowOverdamping: dampingRatio > 1.0,
+          ),
+        );
 
-  final double stiffness;
-  final double dampingRatio;
-  final double _damping;
+  final UiUiSpringChannel _channel;
 
-  double position;
-  double velocity = 0.0;
-  double target;
+  double get position => _channel.position;
+  set position(double v) => _channel.position = v;
 
-  bool step(double dt, {required double posEps, required double velEps}) {
-    const int subSteps = 4;
-    final subDt = dt / subSteps;
-    for (int i = 0; i < subSteps; i++) {
-      final force = -stiffness * (position - target) - _damping * velocity;
-      velocity += force * subDt;
-      position += velocity * subDt;
-    }
-    if ((position - target).abs() <= posEps && velocity.abs() <= velEps) {
-      position = target;
-      velocity = 0.0;
-      return true;
-    }
-    return false;
-  }
+  double get velocity => _channel.velocity;
+  set velocity(double v) => _channel.velocity = v;
 
-  void snap(double v) {
-    position = v;
-    target = v;
-    velocity = 0.0;
-  }
+  double get target => _channel.target;
+  set target(double v) => _channel.target = v;
+
+  bool step(double dt, {required double posEps, required double velEps}) =>
+      _channel.advance(dt, posEps: posEps, velEps: velEps);
+
+  void snap(double v) => _channel.snap(v);
 
   bool isSettled({required double posEps, required double velEps}) =>
-      (position - target).abs() <= posEps && velocity.abs() <= velEps;
+      _channel.isSettled(posEps: posEps, velEps: velEps);
 }
 
 /// Faithful port of Kyant0 `DampedDragAnimation.kt` physics controller used by
@@ -2653,23 +2639,27 @@ class KyantInteractiveGlassSurface extends StatefulWidget {
 
 class _KyantInteractiveGlassSurfaceState extends State<KyantInteractiveGlassSurface>
     with SingleTickerProviderStateMixin {
-  static final SpringDescription _glowSpring = SpringDescription.withDampingRatio(
-    mass: 1.0,
-    stiffness: 320.0,
-    ratio: 0.72,
+  final UiUiSpringChannel _glow = UiUiSpringChannel(
+    initialValue: 0.0,
+    spring: UiUiGlassSprings.glowRise,
   );
-
-  AnimationController? _glowCtrl;
-  final ValueNotifier<Offset> _touchPos = ValueNotifier<Offset>(Offset.zero);
+  final UiUiSpringChannel _glowX = UiUiSpringChannel(
+    initialValue: 0.0,
+    spring: UiUiGlassSprings.glowTrack,
+  );
+  final UiUiSpringChannel _glowY = UiUiSpringChannel(
+    initialValue: 0.0,
+    spring: UiUiGlassSprings.glowTrack,
+  );
   final _TickBus _bus = _TickBus();
   late Listenable _merged;
+  Ticker? _ticker;
+  Duration? _lastElapsed;
   int? _activePointer;
 
   void _rebuildMerged() {
     final mat = widget.materializeAnimation;
-    _merged = mat != null
-        ? Listenable.merge([_bus, _touchPos, mat])
-        : Listenable.merge([_bus, _touchPos]);
+    _merged = mat != null ? Listenable.merge([_bus, mat]) : _bus;
   }
 
   @override
@@ -2686,32 +2676,58 @@ class _KyantInteractiveGlassSurfaceState extends State<KyantInteractiveGlassSurf
     }
     if (oldWidget.interactiveGlow && !widget.interactiveGlow) {
       _activePointer = null;
-      _glowCtrl?.value = 0.0;
+      _glow.snap(0.0);
+      _stopTicker();
     }
+  }
+
+  void _ensureTicking() {
+    if (!mounted) return;
+    _ticker ??= createTicker(_onTick);
+    if (!_ticker!.isActive) {
+      _lastElapsed = null;
+      _ticker!.start();
+    }
+  }
+
+  void _stopTicker() {
+    if (_ticker != null && _ticker!.isActive) {
+      _ticker!.stop();
+    }
+    _lastElapsed = null;
+  }
+
+  void _onTick(Duration elapsed) {
+    final dt = _lastElapsed == null
+        ? (1.0 / 60.0)
+        : ((elapsed - _lastElapsed!).inMicroseconds / 1000000.0).clamp(0.001, 0.033);
+    _lastElapsed = elapsed;
+    final g = _glow.advance(dt, posEps: 0.001, velEps: 0.005);
+    final gx = _glowX.advance(dt, posEps: 0.05, velEps: 0.2);
+    final gy = _glowY.advance(dt, posEps: 0.05, velEps: 0.2);
+    if (g && gx && gy) {
+      _stopTicker();
+    }
+    _bus.notify();
   }
 
   void _animateGlow(double target) {
     if (!mounted || MediaQuery.disableAnimationsOf(context)) {
-      _glowCtrl?.value = 0.0;
+      _glow.snap(0.0);
+      _stopTicker();
+      _bus.notify();
       return;
     }
-    _glowCtrl ??= AnimationController.unbounded(vsync: this, value: 0.0)
-      ..addListener(_bus.notify);
-    _glowCtrl!.animateWith(
-      SpringSimulation(
-        _glowSpring,
-        _glowCtrl!.value,
-        target,
-        _glowCtrl!.velocity,
-        tolerance: const Tolerance(distance: 0.002, velocity: 0.01),
-      ),
+    _glow.retarget(
+      target,
+      spring: target > 0.5 ? UiUiGlassSprings.glowRise : UiUiGlassSprings.glowFade,
     );
+    _ensureTicking();
   }
 
   @override
   void dispose() {
-    _glowCtrl?.dispose();
-    _touchPos.dispose();
+    _ticker?.dispose();
     _bus.dispose();
     super.dispose();
   }
@@ -2754,14 +2770,14 @@ class _KyantInteractiveGlassSurfaceState extends State<KyantInteractiveGlassSurf
       child: content,
       builder: (_, child) {
         final vis = (widget.materializeAnimation?.value ?? widget.visibility).clamp(0.0, 1.0);
-        final press = (_glowCtrl?.value ?? 0.0).clamp(0.0, 1.0);
+        final press = _glow.position.clamp(0.0, 1.0);
         return KyantLiquidGlass(
           style: widget.style,
           borderRadius: widget.borderRadius,
           isCapsule: widget.isCapsule,
           isCircle: widget.isCircle,
           visibility: vis,
-          pressPos: _touchPos.value,
+          pressPos: Offset(_glowX.position, _glowY.position),
           pressIntensity: widget.interactiveGlow ? press : 0.0,
           clipBehavior: widget.clipBehavior,
           markAsGlassAncestor: widget.markAsGlassAncestor,
@@ -2777,12 +2793,16 @@ class _KyantInteractiveGlassSurfaceState extends State<KyantInteractiveGlassSurf
       onPointerDown: (e) {
         if (_activePointer != null) return;
         _activePointer = e.pointer;
-        _touchPos.value = e.localPosition;
+        _glowX.snap(e.localPosition.dx);
+        _glowY.snap(e.localPosition.dy);
         _animateGlow(1.0);
       },
       onPointerMove: (e) {
         if (_activePointer != e.pointer) return;
-        _touchPos.value = e.localPosition;
+        if (mounted && MediaQuery.disableAnimationsOf(context)) return;
+        _glowX.retarget(e.localPosition.dx, spring: UiUiGlassSprings.glowTrack);
+        _glowY.retarget(e.localPosition.dy, spring: UiUiGlassSprings.glowTrack);
+        _ensureTicking();
       },
       onPointerUp: (e) {
         if (_activePointer != e.pointer) return;

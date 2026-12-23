@@ -1,6 +1,6 @@
 import { createServer, request as httpRequest } from 'node:http';
 import { connect as netConnect } from 'node:net';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { homedir, hostname, networkInterfaces } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -40,6 +40,7 @@ import { registerSystemDomain } from './domains/system.js';
 import { EphemeralSessionManager } from './ephemeral-sessions.js';
 import { createPluginAutoUpdater } from './plugin-auto-update.js';
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
+import { writeFileAtomicSafeSync } from './safe-fs.js';
 
 let presetManagerModulePromise = null;
 function loadPresetManager() {
@@ -201,10 +202,8 @@ function getLanTokenFilePath() {
 
 function writeLanRuntimeDescriptor({ host, port, surface, bridgeVersion, dshVersion }) {
   if (!Number.isInteger(port) || port <= 0) return;
-  const { dshHome, runtimeFile } = getLanTokenFilePath();
-  let tmp = '';
+  const { runtimeFile } = getLanTokenFilePath();
   try {
-    mkdirSync(dshHome, { recursive: true, mode: 0o700 });
     const payload = JSON.stringify({
       v: 1,
       pid: process.pid,
@@ -216,13 +215,8 @@ function writeLanRuntimeDescriptor({ host, port, surface, bridgeVersion, dshVers
       hostName: hostname(),
       updatedAt: Date.now(),
     });
-    tmp = `${runtimeFile}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`;
-    writeFileSync(tmp, `${payload}\n`, { mode: 0o600 });
-    renameSync(tmp, runtimeFile);
+    writeFileAtomicSafeSync(runtimeFile, `${payload}\n`);
   } catch (err) {
-    if (tmp) {
-      try { unlinkSync(tmp); } catch (cleanupErr) { ignoreCleanupError(cleanupErr); }
-    }
     logSuppressed(console, 'lan-runtime', err, { level: 'debug', detail: 'failed to write gbridge-runtime.json' });
   }
 }
@@ -244,17 +238,14 @@ function resolveOrCreateLanToken(explicitToken) {
   if (typeof explicitToken === 'string' && explicitToken.trim().length >= 8) {
     return explicitToken.trim();
   }
-  const { dshHome, tokenFile } = getLanTokenFilePath();
+  const { tokenFile } = getLanTokenFilePath();
   try {
     if (existsSync(tokenFile)) {
       const saved = readFileSync(tokenFile, 'utf8').trim();
       if (saved.length >= 12) return saved;
     }
-    mkdirSync(dshHome, { recursive: true, mode: 0o700 });
     const fresh = randomBytes(18).toString('base64url');
-    const tmp = `${tokenFile}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`;
-    writeFileSync(tmp, `${fresh}\n`, { mode: 0o600 });
-    renameSync(tmp, tokenFile);
+    writeFileAtomicSafeSync(tokenFile, `${fresh}\n`);
     return fresh;
   } catch {
     return randomBytes(18).toString('base64url');
@@ -263,17 +254,10 @@ function resolveOrCreateLanToken(explicitToken) {
 
 function persistRotatedLanToken() {
   const fresh = randomBytes(18).toString('base64url');
-  const { dshHome, tokenFile } = getLanTokenFilePath();
-  let tmp = '';
+  const { tokenFile } = getLanTokenFilePath();
   try {
-    mkdirSync(dshHome, { recursive: true, mode: 0o700 });
-    tmp = `${tokenFile}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`;
-    writeFileSync(tmp, `${fresh}\n`, { mode: 0o600 });
-    renameSync(tmp, tokenFile);
+    writeFileAtomicSafeSync(tokenFile, `${fresh}\n`);
   } catch (err) {
-    if (tmp) {
-      try { unlinkSync(tmp); } catch (cleanupErr) { ignoreCleanupError(cleanupErr); }
-    }
     logSuppressed(console, 'lan-auth', err, { detail: 'failed to persist rotated LAN token' });
   }
   return fresh;
@@ -1710,13 +1694,9 @@ export function createGbridgeCore(ctx, options = {}) {
 
   const myPidGen = nextPidGen();
   if (capturedPidFile) {
-    const tmpPid = `${capturedPidFile}.tmp.${process.pid}.${myPidGen}`;
     try {
-      mkdirSync(dirname(capturedPidFile), { recursive: true, mode: 0o700 });
-      writeFileSync(tmpPid, `${process.pid}\n`, { mode: 0o600 });
-      renameSync(tmpPid, capturedPidFile);
+      writeFileAtomicSafeSync(capturedPidFile, `${process.pid}\n`);
     } catch (err) {
-      try { unlinkSync(tmpPid); } catch (cleanupErr) { ignoreCleanupError(cleanupErr); }
       logSuppressed(logger, 'boot', err, { detail: `failed to write pid file ${capturedPidFile}` });
     }
     const pidCleanupKey = Symbol.for('grassbag.gbridge.pidCleanupRegistered');

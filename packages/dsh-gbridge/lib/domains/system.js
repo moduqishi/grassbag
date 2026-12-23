@@ -1,19 +1,31 @@
-import { randomBytes } from 'node:crypto';
 import { lookup as dnsLookupAsync } from 'node:dns/promises';
-import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
-import { lstat, mkdir, open, readFile, realpath, rename, unlink } from 'node:fs/promises';
+import { existsSync, realpathSync } from 'node:fs';
+import { lstat, open, readFile, realpath } from 'node:fs/promises';
 import { request as httpsRequestDefault } from 'node:https';
 import { isIP } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { DEFAULT_MAX_UPLOAD_BYTES, GbridgeError, isPlainObject, readJsonBody, sendBinary, sendJson } from '../http-util.js';
+import {
+  DEFAULT_MAX_UPLOAD_BYTES,
+  GbridgeError,
+  getHeaderValue,
+  isBlockedIpOrLocalHost,
+  isPlainObject,
+  parseIpv6Hextets as expandIpv6Groups,
+  pinnedHttpsGet as sharedPinnedHttpsGet,
+  readJsonBody,
+  resolvePinnedDnsAddresses,
+  sendBinary,
+  sendJson,
+} from '../http-util.js';
 import { GatewayAdapter, patchToSettingsOps, writeSettingsPatch } from '../gateway.js';
 import { detectDshVersion, resolveLocalWebServerInfo } from './meta.js';
 import { ignoreCleanupError, logSuppressed } from '../diagnostics.js';
 import { modelCatalogEndpoint } from '../model-catalog.js';
 import { checkDshRegistryUpdate } from '../dsh-update-check.js';
+import { OPEN_READ_NONBLOCK_FLAGS, readFdBounded, readRegularFileBoundedSync, writeFileAtomicSafe } from '../safe-fs.js';
 
 let _presetManagerPromise = null;
 function loadPresetManager() {
@@ -50,74 +62,25 @@ const MODELS_DISK_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 const CLIENT_UI_DISK_CACHE_MAX_BYTES = 4 * 1024 * 1024;
 
 function readDiskCacheJsonSync(cachePath, maxBytes) {
-  let fd = -1;
+  const buf = readRegularFileBoundedSync(cachePath, maxBytes);
+  if (!buf) return null;
   try {
-    if (!fsConstants.O_NOFOLLOW && lstatSync(cachePath).isSymbolicLink()) return null;
-    fd = openSync(cachePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0) | (fsConstants.O_NONBLOCK || 0));
-    const st = fstatSync(fd);
-    if (!st.isFile() || st.size > maxBytes) return null;
-    const cap = maxBytes + 1;
-    const buf = Buffer.allocUnsafe(Math.min(65_536, cap));
-    const chunks = [];
-    let total = 0;
-    while (total < cap) {
-      const n = readSync(fd, buf, 0, Math.min(buf.length, cap - total), null);
-      if (n === 0) break;
-      total += n;
-      if (total > maxBytes) return null;
-      chunks.push(Buffer.from(buf.subarray(0, n)));
-    }
-    return JSON.parse((chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total)).toString('utf8'));
+    return JSON.parse(buf.toString('utf8'));
   } catch (err) {
     ignoreCleanupError(err);
     return null;
-  } finally {
-    if (fd !== -1) {
-      try { closeSync(fd); } catch (err) { ignoreCleanupError(err); }
-    }
   }
 }
 
 async function writeDiskCacheAtomic(cachePath, serialized, isCurrent = () => true) {
-  const dir = dirname(cachePath);
-  let tmpPath = null;
-  let createdTmp = false;
   try {
-    try {
-      const st = await lstat(dir);
-      if (st.isSymbolicLink() || !st.isDirectory()) return;
-    } catch (err) {
-      if (err?.code !== 'ENOENT') throw err;
-      await mkdir(dir, { recursive: true, mode: 0o700 });
-      const st = await lstat(dir);
-      if (st.isSymbolicLink() || !st.isDirectory()) return;
-    }
-    tmpPath = `${cachePath}.${randomBytes(6).toString('hex')}.tmp`;
-    const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW || 0);
-    const fh = await open(tmpPath, flags, 0o600);
-    createdTmp = true;
-    try {
-      await fh.writeFile(serialized, 'utf8');
-    } finally {
-      await fh.close();
-    }
-    if (!isCurrent()) {
-      await unlink(tmpPath).catch(ignoreCleanupError);
-      return;
-    }
-    try {
-      const st = await lstat(cachePath);
-      if (st.isSymbolicLink() || st.isDirectory() || !st.isFile()) {
-        await unlink(tmpPath).catch(ignoreCleanupError);
-        return;
-      }
-    } catch (err) {
-      if (err?.code !== 'ENOENT') throw err;
-    }
-    await rename(tmpPath, cachePath);
+    await writeFileAtomicSafe(cachePath, serialized, {
+      encoding: 'utf8',
+      ensureDir: true,
+      beforeRename: () => isCurrent(),
+    });
   } catch (err) {
     ignoreCleanupError(err);
-    if (createdTmp && tmpPath) await unlink(tmpPath).catch(ignoreCleanupError);
   }
 }
 
@@ -283,38 +246,6 @@ function hasControlChars(value) {
   return typeof value === 'string' && ASCII_CONTROL_OR_NUL_RE.test(value);
 }
 
-function expandIpv6Groups(rawIp) {
-  let ip = String(rawIp || '').toLowerCase();
-  const zoneIdx = ip.indexOf('%');
-  if (zoneIdx !== -1) ip = ip.slice(0, zoneIdx);
-  const lastColon = ip.lastIndexOf(':');
-  if (lastColon !== -1 && ip.slice(lastColon + 1).includes('.')) {
-    const v4Parts = ip.slice(lastColon + 1).split('.').map((p) => Number(p));
-    if (v4Parts.length !== 4 || v4Parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
-      return null;
-    }
-    const hi = ((v4Parts[0] << 8) | v4Parts[1]).toString(16);
-    const lo = ((v4Parts[2] << 8) | v4Parts[3]).toString(16);
-    ip = `${ip.slice(0, lastColon + 1)}${hi}:${lo}`;
-  }
-  const halves = ip.split('::');
-  if (halves.length > 2) return null;
-  const left = halves[0] ? halves[0].split(':') : [];
-  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
-  let parts;
-  if (halves.length === 2) {
-    const missing = 8 - (left.length + right.length);
-    if (missing < 1) return null;
-    parts = [...left, ...Array(missing).fill('0'), ...right];
-  } else {
-    if (left.length !== 8) return null;
-    parts = left;
-  }
-  const groups = parts.map((p) => (/^[0-9a-f]{1,4}$/.test(p) ? parseInt(p, 16) : NaN));
-  if (groups.some((n) => !Number.isInteger(n))) return null;
-  return groups;
-}
-
 function parseIpv4Octets(rawIp) {
   const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(rawIp);
   if (!m) return null;
@@ -329,101 +260,34 @@ function isCloudMetadataOrLinkLocalIpv4(a, b, c, d) {
   return false;
 }
 
-function isBlockedMarketIpv4(a, b, c, d) {
-  if (a === 0) return true; // 0.0.0.0/8 (unspecified / "this network")
-  if (a === 10) return true; // 10.0.0.0/8 (RFC 1918 private)
-  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT, incl. Alibaba Cloud IMDS 100.100.100.200)
-  if (a === 127) return true; // 127.0.0.0/8 (loopback)
-  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / cloud metadata)
-  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC 1918 private)
-  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 (IANA IETF Protocol Assignments)
-  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 (TEST-NET-1, RFC 5737)
-  if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC 1918 private)
-  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 (Benchmarking, RFC 2544)
-  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 (TEST-NET-2, RFC 5737)
-  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 (TEST-NET-3, RFC 5737)
-  if (a >= 224) return true; // 224.0.0.0/4 (multicast) & 240.0.0.0/4 (reserved / broadcast)
-  return false;
-}
-
 function isBlockedHost(hostname, blockLocal = false) {
   let host = String(hostname || '').trim().toLowerCase().replace(/\.+$/, '');
   if (!host) return true;
   if (host === 'metadata.google.internal' || host === 'metadata.goog') return true;
-  if (blockLocal && (host === 'localhost' || host.endsWith('.localhost'))) return true;
   if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(host) && !parseIpv4Octets(host)) return true;
+  if (blockLocal) return isBlockedIpOrLocalHost(host, { blockDocumentation: false });
 
   const v4 = parseIpv4Octets(host);
   if (v4 === 'invalid') return true;
-  if (v4) {
-    const [a, b, c, d] = v4;
-    return blockLocal ? isBlockedMarketIpv4(a, b, c, d) : isCloudMetadataOrLinkLocalIpv4(a, b, c, d);
-  }
-  // Malformed dotted-quad with >3 digit octet -> fail closed
-  if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) return true;
+  if (v4) return isCloudMetadataOrLinkLocalIpv4(v4[0], v4[1], v4[2], v4[3]);
 
   if (host.includes(':')) {
     const g = expandIpv6Groups(host);
     if (!g) return true;
     const [g0, g1, g2, g3, g4, g5, g6, g7] = g;
-
-    // Link-local fe80::/10 (always blocked)
     if ((g0 & 0xffc0) === 0xfe80) return true;
-    // AWS IPv6 IMDS fd00:ec2::254 (always blocked)
-    if (g0 === 0xfd00 && g1 === 0x0ec2 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 0x0254) {
-      return true;
-    }
-
+    if (g0 === 0xfd00 && g1 === 0x0ec2 && !g2 && !g3 && !g4 && !g5 && !g6 && g7 === 0x0254) return true;
     const z4 = !g0 && !g1 && !g2 && !g3;
-    const isIpv4Mapped = z4 && !g4 && g5 === 0xffff; // ::ffff:0:0/96
-    const isIpv4Translated = z4 && g4 === 0xffff && !g5; // ::ffff:0:0:0/96
-    const isIpv4Compatible = z4 && !g4 && !g5 && (g6 !== 0 || g7 > 1); // ::/96 (excluding :: and ::1)
-    const isNat64WellKnown = g0 === 0x0064 && g1 === 0xff9b && !g2 && !g3 && !g4 && !g5; // 64:ff9b::/96
-    const isNat64LocalUse = g0 === 0x0064 && g1 === 0xff9b && g2 === 0x0001; // 64:ff9b:1::/48 (incl. 64:ff9b:1::/96)
-    const is6to4 = g0 === 0x2002; // 2002::/16
-    const isTeredo = g0 === 0x2001 && g1 === 0x0000; // 2001:0000::/32
-
-    if (blockLocal) {
-      if (z4 && !g4 && !g5 && !g6 && (g7 === 0 || g7 === 1)) return true; // :: and ::1
-      if ((g0 & 0xfe00) === 0xfc00) return true; // fc00::/7 (ULA / private)
-      if ((g0 & 0xffc0) === 0xfec0) return true; // fec0::/10 (deprecated site-local)
-      if ((g0 & 0xff00) === 0xff00) return true; // ff00::/8 (multicast)
-      if (isNat64WellKnown || isNat64LocalUse || is6to4 || isTeredo) return true;
-      if (isIpv4Mapped || isIpv4Translated || isIpv4Compatible) {
-        const a = (g6 >> 8) & 0xff;
-        const b = g6 & 0xff;
-        const c = (g7 >> 8) & 0xff;
-        const d = g7 & 0xff;
-        if (isBlockedMarketIpv4(a, b, c, d)) return true;
-      }
-    } else {
-      // Discover mode: allow local/LAN IPv6, but strictly block metadata embedded in
-      // IPv4-mapped/translated/compatible, NAT64, 6to4, and Teredo addresses.
-      if (isIpv4Mapped || isIpv4Translated || isIpv4Compatible || isNat64WellKnown || isNat64LocalUse) {
-        const a = (g6 >> 8) & 0xff;
-        const b = g6 & 0xff;
-        const c = (g7 >> 8) & 0xff;
-        const d = g7 & 0xff;
-        if (isCloudMetadataOrLinkLocalIpv4(a, b, c, d)) return true;
-      }
-      if (is6to4) {
-        const a = (g1 >> 8) & 0xff;
-        const b = g1 & 0xff;
-        const c = (g2 >> 8) & 0xff;
-        const d = g2 & 0xff;
-        if (isCloudMetadataOrLinkLocalIpv4(a, b, c, d)) return true;
-      }
-      if (isTeredo) {
-        // Teredo embeds obfuscated client IPv4 in g6:g7 (XOR 0xffff) and server IPv4 in g2:g3.
-        const cHi = g6 ^ 0xffff;
-        const cLo = g7 ^ 0xffff;
-        if (isCloudMetadataOrLinkLocalIpv4((cHi >> 8) & 0xff, cHi & 0xff, (cLo >> 8) & 0xff, cLo & 0xff)) {
-          return true;
-        }
-        if (isCloudMetadataOrLinkLocalIpv4((g2 >> 8) & 0xff, g2 & 0xff, (g3 >> 8) & 0xff, g3 & 0xff)) {
-          return true;
-        }
-      }
+    const isIpv4Embed = (z4 && ((!g4 && g5 === 0xffff) || (g4 === 0xffff && !g5) || (!g4 && !g5 && (g6 !== 0 || g7 > 1)))) ||
+      (g0 === 0x0064 && g1 === 0xff9b && ((!g2 && !g3 && !g4 && !g5) || g2 === 0x0001));
+    if (isIpv4Embed && isCloudMetadataOrLinkLocalIpv4((g6 >> 8) & 0xff, g6 & 0xff, (g7 >> 8) & 0xff, g7 & 0xff)) return true;
+    if (g0 === 0x2002 && isCloudMetadataOrLinkLocalIpv4((g1 >> 8) & 0xff, g1 & 0xff, (g2 >> 8) & 0xff, g2 & 0xff)) return true;
+    if (g0 === 0x2001 && g1 === 0x0000) {
+      const cHi = g6 ^ 0xffff;
+      const cLo = g7 ^ 0xffff;
+      if (isCloudMetadataOrLinkLocalIpv4((cHi >> 8) & 0xff, cHi & 0xff, (cLo >> 8) & 0xff, cLo & 0xff)) return true;
+      if (isCloudMetadataOrLinkLocalIpv4((g2 >> 8) & 0xff, g2 & 0xff, (g3 >> 8) & 0xff, g3 & 0xff)) return true;
     }
   }
   return false;
@@ -500,18 +364,6 @@ export async function validateHttpMarketUrlWithDns(raw, { lookup = dnsLookupAsyn
   return trimmed;
 }
 
-function getHeaderValue(respHeaders, name) {
-  if (!respHeaders) return null;
-  if (typeof respHeaders.get === 'function') return respHeaders.get(name);
-  const lower = name.toLowerCase();
-  for (const [k, v] of Object.entries(respHeaders)) {
-    if (k.toLowerCase() === lower) {
-      return Array.isArray(v) ? v.join(', ') : (v == null ? null : String(v));
-    }
-  }
-  return null;
-}
-
 function raceAbortSignal(promise, signal) {
   const p = Promise.resolve(promise);
   p.catch(() => {});
@@ -532,155 +384,36 @@ function raceAbortSignal(promise, signal) {
   });
 }
 
-async function resolvePinnedMarketNpmAddresses(targetUrl, { dnsLookupImpl = dnsLookupAsync, signal } = {}) {
-  let parsed;
-  try {
-    parsed = new URL(targetUrl);
-  } catch {
-    throw new Error('插件仓库地址无效');
-  }
-  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
-    throw new Error('插件仓库地址被安全策略拦截');
-  }
-  const rawHost = parsed.hostname.trim().toLowerCase().replace(/\.+$/, '');
-  const hostname = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
-  if (!hostname || isBlockedMarketOrRegistryHost(hostname)) {
-    throw new Error('插件仓库地址被安全策略拦截');
-  }
-  const literalFamily = isIP(hostname);
-  if (literalFamily) {
-    return { hostname, addresses: [{ address: hostname, family: literalFamily }] };
-  }
-  if (typeof dnsLookupImpl !== 'function') {
-    throw new Error('插件仓库 DNS 解析校验不可用');
-  }
-  let records;
-  try {
-    records = await raceAbortSignal(dnsLookupImpl(hostname, { all: true, verbatim: true }), signal);
-  } catch (err) {
-    if (signal?.aborted || err?.name === 'AbortError') throw err;
-    throw new Error(`插件仓库 DNS 解析失败: ${err?.message || err}`);
-  }
-  const list = Array.isArray(records) ? records : (records ? [records] : []);
-  if (!list.length) {
-    throw new Error('插件仓库 DNS 解析未返回有效地址');
-  }
-  const addresses = [];
-  const seen = new Set();
-  for (const rec of list) {
-    const addr = String((typeof rec === 'string' ? rec : rec?.address) || '').trim();
-    const v = isIP(addr);
-    if (!addr || !v || isBlockedMarketOrRegistryHost(addr)) {
-      throw new Error('插件仓库地址解析到受限内网、回环、保留或元数据地址');
-    }
-    const family = rec?.family === 6 || v === 6 ? 6 : 4;
-    if (!seen.has(addr)) {
-      seen.add(addr);
-      addresses.push({ address: addr, family });
-    }
-  }
-  return { hostname, addresses };
+function resolvePinnedMarketNpmAddresses(targetUrl, { dnsLookupImpl = dnsLookupAsync, signal } = {}) {
+  return resolvePinnedDnsAddresses(targetUrl, {
+    dnsLookupImpl,
+    isBlocked: isBlockedMarketOrRegistryHost,
+    raceAbort: (p) => raceAbortSignal(p, signal),
+    signal,
+    requireHttps: true,
+    rejectCredentials: true,
+    invalidUrlError: () => new Error('插件仓库地址无效'),
+    blockedHostError: () => new Error('插件仓库地址被安全策略拦截'),
+    unavailableLookupError: () => new Error('插件仓库 DNS 解析校验不可用'),
+    lookupFailedError: (_h, err) => new Error(`插件仓库 DNS 解析失败: ${err?.message || err}`),
+    emptyLookupError: () => new Error('插件仓库 DNS 解析未返回有效地址'),
+    blockedIpError: () => new Error('插件仓库地址解析到受限内网、回环、保留或元数据地址'),
+  });
 }
 
-async function pinnedHttpsGet(targetUrl, { headers: reqHeaders, signal, dnsInfo, httpsRequestImpl = httpsRequestDefault }) {
+function pinnedHttpsGet(targetUrl, { headers, signal, dnsInfo, httpsRequestImpl = httpsRequestDefault }) {
   if (typeof httpsRequestImpl !== 'function') {
-    throw new Error('插件仓库 HTTPS 请求实现不可用');
+    return Promise.reject(new Error('插件仓库 HTTPS 请求实现不可用'));
   }
-  const u = new URL(targetUrl);
-  const host = dnsInfo?.hostname || u.hostname.trim().toLowerCase().replace(/\.+$|^\[|\]$/g, '');
-  const addrs = dnsInfo?.addresses || [];
-  if (!addrs.length) throw new Error('插件仓库 DNS 解析未返回有效地址');
-  const abortErr = () => (
-    signal?.reason instanceof Error
-      ? signal.reason
-      : Object.assign(new Error('搜索插件市场超时'), { name: 'AbortError' })
-  );
-  const hdrs = {
-    ...Object.fromEntries(Object.entries(reqHeaders || {}).filter(([k]) => k.toLowerCase() !== 'host')),
-    host: u.host,
-  };
-  let lastErr = null;
-  for (const { address, family } of addrs) {
-    if (signal?.aborted) throw abortErr();
-    try {
-      return await new Promise((resolve, reject) => {
-        let done = false;
-        let req;
-        let res;
-        let abortStream = null;
-        const off = () => signal?.removeEventListener?.('abort', onAbort);
-        const onAbort = () => {
-          const e = abortErr();
-          abortStream?.(e);
-          try { res?.destroy?.(e); req?.destroy?.(e); } catch (ce) { ignoreCleanupError(ce); }
-          if (!done) { done = true; reject(e); }
-        };
-        if (signal?.aborted) return onAbort();
-        signal?.addEventListener?.('abort', onAbort, { once: true });
-        try {
-          req = httpsRequestImpl({
-            protocol: 'https:',
-            hostname: address,
-            port: u.port ? Number(u.port) : 443,
-            family,
-            path: `${u.pathname}${u.search}`,
-            method: 'GET',
-            headers: hdrs,
-            ...(isIP(host) ? {} : { servername: host }),
-            lookup: (_h, o, cb) => (typeof o === 'function' ? o : cb)(null, o?.all ? [{ address, family }] : address, o?.all ? undefined : family),
-          });
-        } catch (e) { off(); done = true; reject(e); return; }
-        req.on('response', (r) => {
-          if (done || signal?.aborted) {
-            off();
-            try { r.destroy?.(); req.destroy?.(); } catch (ce) { ignoreCleanupError(ce); }
-            return;
-          }
-          done = true;
-          res = r;
-          r.once('close', off);
-          r.once('end', off);
-          r.once('error', off);
-          const status = Number(r.statusCode || 0);
-          const rawHeaders = r.headers || {};
-          const body = new ReadableStream({
-            start(c) {
-              let cDone = false;
-              const fin = (e) => { if (!cDone) { cDone = true; off(); e ? c.error(e) : c.close(); } };
-              abortStream = fin;
-              r.on('data', (d) => {
-                if (!cDone) {
-                  c.enqueue(d instanceof Uint8Array ? d : Buffer.from(d));
-                  if (c.desiredSize <= 0) r.pause?.();
-                }
-              });
-              r.on('end', () => fin());
-              r.on('error', fin);
-              r.on('aborted', () => fin(new Error('aborted')));
-              r.on('close', () => fin(r.complete === false ? new Error('aborted') : null));
-            },
-            pull() { r.resume?.(); },
-            cancel() {
-              off();
-              try { r.destroy?.(); req.destroy?.(); } catch (ce) { ignoreCleanupError(ce); }
-            },
-          });
-          resolve({
-            ok: status >= 200 && status < 300,
-            status,
-            headers: { get: (name) => getHeaderValue(rawHeaders, name) },
-            body,
-          });
-        });
-        req.on('error', (e) => { off(); if (!done) { done = true; reject(e); } });
-        req.end();
-      });
-    } catch (e) {
-      lastErr = e;
-      if (signal?.aborted) throw e;
-    }
-  }
-  throw lastErr || new Error('无法连接插件仓库');
+  return sharedPinnedHttpsGet(targetUrl, {
+    headers,
+    signal,
+    dnsInfo,
+    httpsRequestImpl,
+    noAddressesMessage: '插件仓库 DNS 解析未返回有效地址',
+    abortMessage: '搜索插件市场超时',
+    fallbackErrorMessage: '无法连接插件仓库',
+  });
 }
 
 async function readJsonResponseWithLimit(resp, maxBytes) {
@@ -826,11 +559,10 @@ export async function readRegularFileBytesBounded(
   maxBytes,
   { rejectIfExceeds = true, expectedStat = null } = {},
 ) {
-  const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0) | (fsConstants.O_NONBLOCK || 0);
   let fh = null;
   try {
     try {
-      fh = await open(filePath, openFlags);
+      fh = await open(filePath, OPEN_READ_NONBLOCK_FLAGS);
     } catch (err) {
       if (err?.code === 'EISDIR') {
         throw new GbridgeError(400, 'gbridge/validation_error', 'detail asset must be a regular file');
@@ -847,28 +579,9 @@ export async function readRegularFileBytesBounded(
     if (expectedStat && (fdStat.dev !== expectedStat.dev || fdStat.ino !== expectedStat.ino)) {
       throw new GbridgeError(404, 'gbridge/not_found', 'detail asset not found');
     }
-    if (rejectIfExceeds && fdStat.size > maxBytes) {
-      throw new GbridgeError(413, 'gbridge/file_too_large', 'detail asset exceeds 2 MiB limit');
-    }
-    const readCap = rejectIfExceeds ? maxBytes + 1 : maxBytes;
-    if (readCap <= 0) return Buffer.alloc(0);
-    const chunkSize = Math.min(65_536, readCap);
-    const buf = Buffer.allocUnsafe(chunkSize);
-    const chunks = [];
-    let total = 0;
-    while (total < readCap) {
-      const toRead = Math.min(buf.length, readCap - total);
-      const { bytesRead } = await fh.read(buf, 0, toRead, null);
-      if (bytesRead === 0) break;
-      total += bytesRead;
-      if (rejectIfExceeds && total > maxBytes) {
-        throw new GbridgeError(413, 'gbridge/file_too_large', 'detail asset exceeds 2 MiB limit');
-      }
-      chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
-    }
-    return chunks.length === 0
-      ? Buffer.alloc(0)
-      : (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total));
+    const tooLarge = () => new GbridgeError(413, 'gbridge/file_too_large', 'detail asset exceeds 2 MiB limit');
+    if (rejectIfExceeds && fdStat.size > maxBytes) throw tooLarge();
+    return await readFdBounded(fh, maxBytes, { rejectIfExceeds, onTooLarge: tooLarge });
   } finally {
     if (fh) {
       await fh.close().catch(ignoreCleanupError);

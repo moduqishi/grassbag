@@ -21,6 +21,7 @@ import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
+import { writeFileAtomicSafeSync } from './safe-fs.js';
 import {
   filterSurvivingSqliteAttachmentDigestsAsync,
   filterSurvivingSqliteAttachmentDigestsSync,
@@ -948,15 +949,12 @@ export class EphemeralSessionManager {
 
   _persistDeletedStateSync() {
     try {
-      mkdirSync(dirname(this._deletedStateFile), { recursive: true, mode: 0o700 });
-      const tmp = `${this._deletedStateFile}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`;
       const payload = JSON.stringify({
         v: 1,
         deletedIds: Array.from(this.deletedPersistentSessionIds),
         deferredUnarchiveIds: Array.from(this.pendingDeferredUnarchiveIds),
       });
-      writeFileSync(tmp, payload, { mode: 0o600 });
-      renameSync(tmp, this._deletedStateFile);
+      writeFileAtomicSafeSync(this._deletedStateFile, payload);
     } catch (err) {
       logSuppressed(this.logger, 'ephemeral', err, { level: 'debug', detail: 'persistDeletedStateSync failed' });
     }
@@ -1202,20 +1200,13 @@ export class EphemeralSessionManager {
     if (!payload) return false;
     let lastErr = null;
     for (const regDir of this._candidateRegistryDirs()) {
-      let tmp = '';
       try {
         mkdirSync(regDir, { recursive: true, mode: 0o700 });
         directoryIdentity(regDir);
-        const target = this._registryFilePath(meta.token, regDir);
-        tmp = `${target}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`;
-        writeFileSync(tmp, payload, { mode: 0o600 });
-        renameSync(tmp, target);
+        writeFileAtomicSafeSync(this._registryFilePath(meta.token, regDir), payload, { ensureDir: false });
         return true;
       } catch (err) {
         lastErr = err;
-        if (tmp) {
-          try { unlinkSync(tmp); } catch (cleanupErr) { ignoreCleanupError(cleanupErr); }
-        }
       }
     }
     if (lastErr) {

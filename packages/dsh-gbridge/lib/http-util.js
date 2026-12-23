@@ -1,4 +1,6 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { request as httpsRequestDefault } from 'node:https';
+import { isIP } from 'node:net';
 import { ignoreCleanupError } from './diagnostics.js';
 
 export const DEFAULT_MAX_BODY_BYTES = 1024 * 1024; // 1 MiB for JSON bodies
@@ -681,4 +683,290 @@ export function admitRequest(req, { mode, ctx, bearerToken, lanPort, hostPeer } 
     return { ok: true, peer: resolveConnPeer(connection), authMethod: 'host' };
   }
   return { ok: false, status: 503, code: 'gbridge/host_unavailable', message: 'DSH connection guard lacks admit/requestRejection' };
+}
+
+export function getHeaderValue(respHeaders, name) {
+  if (!respHeaders) return null;
+  if (typeof respHeaders.get === 'function') return respHeaders.get(name);
+  const lower = name.toLowerCase();
+  for (const [k, v] of Object.entries(respHeaders)) {
+    if (k.toLowerCase() === lower) {
+      return Array.isArray(v) ? v.join(', ') : (v == null ? null : String(v));
+    }
+  }
+  return null;
+}
+
+export function isBlockedIpv4Octets(a, b, c, d) {
+  if ([a, b, c, d].some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  return (
+    a === 0 || a === 10 || a === 127 || a >= 224 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && ((b === 0 && (c === 0 || c === 2)) || (b === 88 && c === 99) || b === 168)) ||
+    (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
+    (a === 203 && b === 0 && c === 113)
+  );
+}
+
+export function parseIpv6Hextets(rawAddr) {
+  let addr = String(rawAddr || '').toLowerCase();
+  const zoneIdx = addr.indexOf('%');
+  if (zoneIdx !== -1) addr = addr.slice(0, zoneIdx);
+  if (addr.includes('.')) {
+    const lastColon = addr.lastIndexOf(':');
+    if (lastColon === -1) return null;
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(addr.slice(lastColon + 1));
+    if (!m) return null;
+    const o = m.slice(1).map(Number);
+    if (o.some((n) => n < 0 || n > 255)) return null;
+    addr = `${addr.slice(0, lastColon + 1)}${((o[0] << 8) | o[1]).toString(16)}:${((o[2] << 8) | o[3]).toString(16)}`;
+  }
+  const halves = addr.split('::');
+  if (halves.length > 2) return null;
+  let groups;
+  if (halves.length === 2) {
+    const left = halves[0] ? halves[0].split(':') : [];
+    const right = halves[1] ? halves[1].split(':') : [];
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    groups = [...left, ...Array(missing).fill('0'), ...right];
+  } else {
+    groups = addr.split(':');
+    if (groups.length !== 8) return null;
+  }
+  const hextets = [];
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    hextets.push(parseInt(g, 16));
+  }
+  return hextets;
+}
+
+export function isBlockedIpOrLocalHost(hostname, { blockDocumentation = true } = {}) {
+  const normalized = String(hostname || '').trim().toLowerCase().replace(/\.+$/, '');
+  if (!normalized) return true;
+  if (normalized === 'localhost' || normalized.endsWith('.localhost')) return true;
+
+  const v4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(normalized);
+  if (v4Match) {
+    const o = v4Match.slice(1).map(Number);
+    return o.some((n) => n > 255) || isBlockedIpv4Octets(o[0], o[1], o[2], o[3]);
+  }
+
+  const unbracketed = normalized.startsWith('[') && normalized.endsWith(']')
+    ? normalized.slice(1, -1)
+    : normalized;
+  if (unbracketed.includes(':')) {
+    const hextets = parseIpv6Hextets(unbracketed);
+    if (!hextets) return true;
+    const [g0, g1, g2, g3, g4, g5, g6, g7] = hextets;
+    const allZeroPrefix6 = !g0 && !g1 && !g2 && !g3 && !g4 && !g5;
+    if (allZeroPrefix6 && !g6 && (g7 === 0 || g7 === 1)) return true;
+    if ((g0 & 0xffc0) === 0xfe80 || (g0 & 0xffc0) === 0xfec0 || (g0 & 0xfe00) === 0xfc00 || (g0 & 0xff00) === 0xff00) return true;
+    if (g0 === 0x0100 && !g1 && !g2 && !g3) return true;
+    if (g0 === 0x0064 && g1 === 0xff9b && ((!g2 && !g3 && !g4 && !g5) || g2 === 0x0001)) return true;
+    if (g0 === 0x2002) return true;
+    if (g0 === 0x2001 && (!g1 || (g1 === 2 && !g2) || (g1 & 0xfff0) === 0x0010 || (g1 & 0xfff0) === 0x0020 || (blockDocumentation && g1 === 0x0db8))) return true;
+    const isIpv4Mapped = !g0 && !g1 && !g2 && !g3 && !g4 && g5 === 0xffff;
+    const isIpv4Translated = !g0 && !g1 && !g2 && !g3 && g4 === 0xffff && !g5;
+    if (isIpv4Mapped || isIpv4Translated || allZeroPrefix6) {
+      if (isBlockedIpv4Octets((g6 >> 8) & 0xff, g6 & 0xff, (g7 >> 8) & 0xff, g7 & 0xff)) return true;
+    }
+  }
+  return false;
+}
+
+export async function resolvePinnedDnsAddresses(
+  targetUrl,
+  {
+    dnsLookupImpl,
+    isBlocked = isBlockedIpOrLocalHost,
+    raceAbort = (p) => p,
+    signal = null,
+    requireHttps = false,
+    rejectCredentials = false,
+    invalidUrlError = () => new Error('invalid URL'),
+    blockedHostError = (h) => new Error(`blocked loopback/private/link-local host (${h || 'empty'})`),
+    unavailableLookupError = () => new Error('DNS lookup unavailable'),
+    lookupFailedError = (h, err) => new Error(`DNS lookup failed for ${h}: ${err?.message || err}`),
+    emptyLookupError = (h) => new Error(`DNS lookup returned no addresses for ${h}`),
+    blockedIpError = (h, addr) => new Error(`DNS resolution for ${h} returned blocked IP (${addr || 'empty'})`),
+  } = {},
+) {
+  let parsed;
+  try {
+    parsed = new URL(targetUrl);
+  } catch {
+    throw invalidUrlError();
+  }
+  if ((requireHttps && parsed.protocol !== 'https:') || (rejectCredentials && (parsed.username || parsed.password))) {
+    throw blockedHostError(parsed.hostname);
+  }
+  const hostname = parsed.hostname.trim().toLowerCase().replace(/\.+$|^\[|\]$/g, '');
+  if (!hostname || isBlocked(hostname)) {
+    throw blockedHostError(hostname);
+  }
+  const literalFamily = isIP(hostname);
+  if (literalFamily) {
+    return { hostname, addresses: [{ address: hostname, family: literalFamily }] };
+  }
+  if (typeof dnsLookupImpl !== 'function') {
+    throw unavailableLookupError();
+  }
+  let records;
+  try {
+    records = await raceAbort(dnsLookupImpl(hostname, { all: true, verbatim: true }));
+  } catch (err) {
+    if (signal?.aborted || err?.name === 'AbortError') throw err;
+    throw lookupFailedError(hostname, err);
+  }
+  const list = Array.isArray(records) ? records : (records ? [records] : []);
+  if (!list.length) throw emptyLookupError(hostname);
+  const addresses = [];
+  const seen = new Set();
+  for (const rec of list) {
+    const addr = String((typeof rec === 'string' ? rec : rec?.address) || '').trim();
+    const v = isIP(addr);
+    if (!addr || !v || isBlocked(addr)) {
+      throw blockedIpError(hostname, addr);
+    }
+    const family = rec?.family === 6 || v === 6 ? 6 : 4;
+    if (!seen.has(addr)) {
+      seen.add(addr);
+      addresses.push({ address: addr, family });
+    }
+  }
+  return { hostname, addresses };
+}
+
+export async function pinnedHttpsGet(
+  targetUrl,
+  {
+    headers: reqHeaders,
+    method = 'GET',
+    signal,
+    dnsInfo,
+    httpsRequestImpl = httpsRequestDefault,
+    noAddressesMessage,
+    abortMessage = 'aborted',
+    fallbackErrorMessage,
+    rawHeadersObject = false,
+    useWebHeaders = false,
+  } = {},
+) {
+  if (typeof httpsRequestImpl !== 'function') {
+    throw new Error('HTTPS request implementation unavailable');
+  }
+  const u = new URL(targetUrl);
+  const host = dnsInfo?.hostname || u.hostname.trim().toLowerCase().replace(/\.+$|^\[|\]$/g, '');
+  const addrs = dnsInfo?.addresses || [];
+  if (!addrs.length) throw new Error(noAddressesMessage || `DNS lookup returned no addresses for ${host}`);
+  const abortErr = () => (
+    signal?.reason instanceof Error
+      ? signal.reason
+      : Object.assign(new Error(abortMessage), { name: 'AbortError' })
+  );
+  const hdrs = {
+    ...Object.fromEntries(Object.entries(reqHeaders || {}).filter(([k]) => k.toLowerCase() !== 'host')),
+    host: u.host,
+  };
+  let lastErr = null;
+  for (const { address, family } of addrs) {
+    if (signal?.aborted) throw abortErr();
+    try {
+      return await new Promise((resolve, reject) => {
+        let done = false;
+        let req;
+        let res;
+        let abortStream = null;
+        const off = () => signal?.removeEventListener?.('abort', onAbort);
+        const onAbort = () => {
+          const e = abortErr();
+          abortStream?.(e);
+          try { res?.destroy?.(e); req?.destroy?.(e); } catch (ce) { ignoreCleanupError(ce); }
+          if (!done) { done = true; reject(e); }
+        };
+        if (signal?.aborted) return onAbort();
+        signal?.addEventListener?.('abort', onAbort, { once: true });
+        try {
+          req = httpsRequestImpl({
+            protocol: 'https:',
+            hostname: address,
+            port: u.port ? Number(u.port) : 443,
+            family,
+            path: `${u.pathname}${u.search}`,
+            method,
+            headers: hdrs,
+            ...(isIP(host) ? {} : { servername: host }),
+            lookup: (_h, o, cb) => (typeof o === 'function' ? o : cb)(null, o?.all ? [{ address, family }] : address, o?.all ? undefined : family),
+          });
+        } catch (e) { off(); done = true; reject(e); return; }
+        req.on('response', (r) => {
+          if (done || signal?.aborted) {
+            off();
+            try { r.destroy?.(); req.destroy?.(); } catch (ce) { ignoreCleanupError(ce); }
+            return;
+          }
+          done = true;
+          res = r;
+          r.once('close', off);
+          r.once('end', off);
+          r.once('error', off);
+          const status = Number(r.statusCode || 0);
+          const rawHeaders = r.headers || {};
+          let cDone = false;
+          const body = new ReadableStream({
+            start(c) {
+              const fin = (e) => { if (!cDone) { cDone = true; off(); e ? c.error(e) : c.close(); } };
+              abortStream = fin;
+              r.on('data', (d) => {
+                if (!cDone) {
+                  c.enqueue(d instanceof Uint8Array ? d : Buffer.from(d));
+                  if (c.desiredSize <= 0) r.pause?.();
+                }
+              });
+              r.on('end', () => fin());
+              r.on('error', fin);
+              r.on('aborted', () => fin(new Error('aborted')));
+              r.on('close', () => fin(r.complete === false ? new Error('aborted') : null));
+            },
+            pull() { r.resume?.(); },
+            cancel() {
+              cDone = true;
+              off();
+              try { r.destroy?.(); req.destroy?.(); } catch (ce) { ignoreCleanupError(ce); }
+            },
+          });
+          let respHeaders;
+          if (useWebHeaders) {
+            respHeaders = new Headers();
+            for (const [k, v] of Object.entries(rawHeaders)) {
+              if (v === undefined) continue;
+              if (Array.isArray(v)) {
+                for (const item of v) respHeaders.append(k, String(item));
+              } else {
+                respHeaders.set(k, String(v));
+              }
+            }
+          } else {
+            respHeaders = rawHeadersObject ? rawHeaders : { get: (name) => getHeaderValue(rawHeaders, name) };
+          }
+          resolve({
+            ok: status >= 200 && status < 300,
+            status,
+            headers: respHeaders,
+            body,
+          });
+        });
+        req.on('error', (e) => { off(); if (!done) { done = true; reject(e); } });
+        req.end();
+      });
+    } catch (e) {
+      lastErr = e;
+      if (signal?.aborted) throw e;
+    }
+  }
+  throw lastErr || new Error(fallbackErrorMessage || `HTTPS request failed for ${host}`);
 }

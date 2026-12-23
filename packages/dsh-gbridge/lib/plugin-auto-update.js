@@ -1,21 +1,20 @@
 import { createHash } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { request as httpsRequestDefault } from 'node:https';
-import { isIP } from 'node:net';
 import {
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
-  renameSync,
   statSync,
   unlinkSync,
-  writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { GbridgeError } from './http-util.js';
+import { GbridgeError, getHeaderValue, isBlockedIpOrLocalHost, pinnedHttpsGet, resolvePinnedDnsAddresses } from './http-util.js';
+export { isBlockedIpOrLocalHost };
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
+import { writeFileAtomicSafeSync } from './safe-fs.js';
 
 const DEFAULT_GITHUB_REPO = 'moduqishi/grassbag';
 const DEFAULT_STARTUP_DELAY_MS = 20_000;
@@ -40,88 +39,6 @@ const ALLOWED_REDIRECT_HOSTS = new Set([
   'github-releases.githubusercontent.com',
   'gh-proxy.com',
 ]);
-
-function isBlockedIpv4Octets(a, b, c, d) {
-  if ([a, b, c, d].some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
-  return (
-    a === 0 || a === 10 || a === 127 || a >= 224 ||
-    (a === 100 && b >= 64 && b <= 127) ||
-    (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && ((b === 0 && (c === 0 || c === 2)) || (b === 88 && c === 99) || b === 168)) ||
-    (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
-    (a === 203 && b === 0 && c === 113)
-  );
-}
-
-function parseIpv6Hextets(rawAddr) {
-  let addr = rawAddr.toLowerCase();
-  if (addr.includes('.')) {
-    const lastColon = addr.lastIndexOf(':');
-    if (lastColon === -1) return null;
-    const v4Part = addr.slice(lastColon + 1);
-    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(v4Part);
-    if (!m) return null;
-    const octets = m.slice(1).map(Number);
-    if (octets.some((n) => n < 0 || n > 255)) return null;
-    const hi = ((octets[0] << 8) | octets[1]).toString(16);
-    const lo = ((octets[2] << 8) | octets[3]).toString(16);
-    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
-  }
-  const doubleColonParts = addr.split('::');
-  if (doubleColonParts.length > 2) return null;
-  let groups;
-  if (doubleColonParts.length === 2) {
-    const left = doubleColonParts[0] ? doubleColonParts[0].split(':') : [];
-    const right = doubleColonParts[1] ? doubleColonParts[1].split(':') : [];
-    const missing = 8 - (left.length + right.length);
-    if (missing < 1) return null;
-    groups = [...left, ...Array(missing).fill('0'), ...right];
-  } else {
-    groups = addr.split(':');
-    if (groups.length !== 8) return null;
-  }
-  const hextets = [];
-  for (const g of groups) {
-    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
-    hextets.push(parseInt(g, 16));
-  }
-  return hextets;
-}
-
-export function isBlockedIpOrLocalHost(hostname) {
-  const normalized = String(hostname || '').trim().toLowerCase().replace(/\.+$/, '');
-  if (!normalized) return true;
-  if (normalized === 'localhost' || normalized.endsWith('.localhost')) return true;
-
-  const v4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(normalized);
-  if (v4Match) {
-    const o = v4Match.slice(1).map(Number);
-    return o.some((n) => n > 255) || isBlockedIpv4Octets(o[0], o[1], o[2], o[3]);
-  }
-
-  const unbracketed = normalized.startsWith('[') && normalized.endsWith(']')
-    ? normalized.slice(1, -1)
-    : normalized;
-  if (unbracketed.includes(':')) {
-    const hextets = parseIpv6Hextets(unbracketed.split('%')[0]);
-    if (!hextets) return true;
-    const [g0, g1, g2, g3, g4, g5, g6, g7] = hextets;
-    const allZeroPrefix6 = !g0 && !g1 && !g2 && !g3 && !g4 && !g5;
-    if (allZeroPrefix6 && !g6 && (g7 === 0 || g7 === 1)) return true;
-    if ((g0 & 0xffc0) === 0xfe80 || (g0 & 0xffc0) === 0xfec0 || (g0 & 0xfe00) === 0xfc00 || (g0 & 0xff00) === 0xff00) return true;
-    if (g0 === 0x0100 && !g1 && !g2 && !g3) return true;
-    if (g0 === 0x0064 && g1 === 0xff9b && ((!g2 && !g3 && !g4 && !g5) || g2 === 0x0001)) return true;
-    if (g0 === 0x2002) return true;
-    if (g0 === 0x2001 && (!g1 || (g1 === 2 && !g2) || (g1 & 0xfff0) === 0x0010 || (g1 & 0xfff0) === 0x0020 || g1 === 0x0db8)) return true;
-    const isIpv4Mapped = !g0 && !g1 && !g2 && !g3 && !g4 && g5 === 0xffff;
-    const isIpv4Translated = !g0 && !g1 && !g2 && !g3 && g4 === 0xffff && !g5;
-    if (isIpv4Mapped || isIpv4Translated || allZeroPrefix6) {
-      if (isBlockedIpv4Octets((g6 >> 8) & 0xff, g6 & 0xff, (g7 >> 8) & 0xff, g7 & 0xff)) return true;
-    }
-  }
-  return false;
-}
 
 function normalizeGithubRepo(expectedRepo) {
   return String(expectedRepo || DEFAULT_GITHUB_REPO)
@@ -471,16 +388,9 @@ export function createPluginAutoUpdater({
 
   const savePersistedState = (patch = {}) => {
     persisted = { ...persisted, ...patch, v: 1 };
-    let tmp = '';
     try {
-      mkdirSync(dshHome, { recursive: true, mode: 0o700 });
-      tmp = `${stateFilePath}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`;
-      writeFileSync(tmp, `${JSON.stringify(persisted, null, 2)}\n`, { mode: 0o600 });
-      renameSync(tmp, stateFilePath);
+      writeFileAtomicSafeSync(stateFilePath, `${JSON.stringify(persisted, null, 2)}\n`);
     } catch (err) {
-      if (tmp) {
-        try { unlinkSync(tmp); } catch (cleanupErr) { ignoreCleanupError(cleanupErr); }
-      }
       logSuppressed(logger, 'auto-update', err, { level: 'debug', detail: 'failed to persist gbridge-auto-update.json' });
     }
     return persisted;
@@ -560,85 +470,13 @@ export function createPluginAutoUpdater({
     }
   };
 
-  const getHeaderValue = (respHeaders, name) => {
-    if (!respHeaders) return null;
-    if (typeof respHeaders.get === 'function') return respHeaders.get(name);
-    const lower = name.toLowerCase();
-    for (const [k, v] of Object.entries(respHeaders)) {
-      if (k.toLowerCase() === lower) return v;
-    }
-    return null;
-  };
-
-  const pinnedHttpsFetch = async (targetUrl, { headers: reqHeaders, signal, dnsInfo }) => {
-    const u = new URL(targetUrl);
-    const host = dnsInfo?.hostname || u.hostname.toLowerCase().replace(/\.+$|^\[|\]$/g, '');
-    const addrs = dnsInfo?.addresses || [];
-    if (!addrs.length) throw new Error(`DNS lookup returned no addresses for ${host}`);
-    const abortErr = () => (signal?.reason instanceof Error ? signal.reason : Object.assign(new Error('aborted'), { name: 'AbortError' }));
-    const hdrs = { ...Object.fromEntries(Object.entries(reqHeaders || {}).filter(([k]) => k.toLowerCase() !== 'host')), host: u.host };
-    let lastErr = null;
-    for (const { address, family } of addrs) {
-      if (signal?.aborted) throw abortErr();
-      try {
-        return await new Promise((resolve, reject) => {
-          let done = false;
-          let req;
-          let res;
-          const off = () => signal?.removeEventListener?.('abort', onAbort);
-          const onAbort = () => {
-            const e = abortErr();
-            try { res?.destroy?.(e); req?.destroy?.(e); } catch (ce) { ignoreCleanupError(ce); }
-            if (!done) { done = true; reject(e); }
-          };
-          if (signal?.aborted) return onAbort();
-          signal?.addEventListener?.('abort', onAbort, { once: true });
-          try {
-            req = httpsRequestImpl({
-              protocol: 'https:',
-              hostname: address,
-              port: u.port ? Number(u.port) : 443,
-              family,
-              path: `${u.pathname}${u.search}`,
-              method: 'GET',
-              headers: hdrs,
-              ...(isIP(host) ? {} : { servername: host }),
-              lookup: (_h, o, cb) => (typeof o === 'function' ? o : cb)(null, o?.all ? [{ address, family }] : address, o?.all ? undefined : family),
-            });
-          } catch (e) { off(); done = true; reject(e); return; }
-          req.on('response', (r) => {
-            if (done || signal?.aborted) { off(); try { r.destroy?.(); } catch (ce) { ignoreCleanupError(ce); } return; }
-            done = true;
-            res = r;
-            r.once('close', off);
-            r.once('end', off);
-            r.once('error', off);
-            const status = Number(r.statusCode || 0);
-            const body = new ReadableStream({
-              start(c) {
-                let cDone = false;
-                const fin = (e) => { if (!cDone) { cDone = true; e ? c.error(e) : c.close(); } };
-                r.on('data', (d) => { if (!cDone) { c.enqueue(d instanceof Uint8Array ? d : Buffer.from(d)); if (c.desiredSize <= 0) r.pause?.(); } });
-                r.on('end', () => fin());
-                r.on('error', fin);
-                r.on('aborted', () => fin(new Error('aborted')));
-                r.on('close', () => fin(r.complete === false ? new Error('aborted') : null));
-              },
-              pull() { r.resume?.(); },
-              cancel() { try { r.destroy?.(); req.destroy?.(); } catch (ce) { ignoreCleanupError(ce); } },
-            });
-            resolve({ ok: status >= 200 && status < 300, status, headers: r.headers || {}, body });
-          });
-          req.on('error', (e) => { off(); if (!done) { done = true; reject(e); } });
-          req.end();
-        });
-      } catch (e) {
-        lastErr = e;
-        if (signal?.aborted) throw e;
-      }
-    }
-    throw lastErr || new Error(`HTTPS request failed for ${host}`);
-  };
+  const pinnedHttpsFetch = (targetUrl, { headers, signal, dnsInfo }) => pinnedHttpsGet(targetUrl, {
+    headers,
+    signal,
+    dnsInfo,
+    httpsRequestImpl,
+    rawHeadersObject: true,
+  });
 
   const fetchWithTimeout = async (url, { timeoutMs = textTimeoutMs, headers = {}, maxBytes = textMaxBytes, requireNonEmpty = false, maxRedirects = DEFAULT_MAX_REDIRECTS, allowCustomHost = false } = {}) => {
     if (isDefaultFetch) {
@@ -668,32 +506,16 @@ export function createPluginAutoUpdater({
       rejectAbort(err);
       if (activeReader) { const r = activeReader; activeReader = null; cancelStream(r, err); }
     };
-    const assertDnsSafe = async (targetUrl) => {
-      if (!effectiveDnsLookup) return null;
-      const hostname = new URL(targetUrl).hostname.toLowerCase().replace(/\.+$|^\[|\]$/g, '');
-      if (!hostname || isBlockedIpOrLocalHost(hostname)) throw new Error(`blocked loopback/private/link-local host (${hostname || 'empty'})`);
-      const lit = isIP(hostname);
-      if (lit) return { hostname, addresses: [{ address: hostname, family: lit }] };
-      let records;
-      try {
-        records = await race(effectiveDnsLookup(hostname, { all: true, verbatim: true }));
-      } catch (err) {
-        if (timedOut || controller.signal.aborted) throw err;
-        throw new Error(`DNS lookup failed for ${hostname}: ${err?.message || err}`);
-      }
-      const list = Array.isArray(records) ? records : (records ? [records] : []);
-      if (!list.length) throw new Error(`DNS lookup returned no addresses for ${hostname}`);
-      const addresses = [];
-      const seen = new Set();
-      for (const rec of list) {
-        const addr = String((typeof rec === 'string' ? rec : rec?.address) || '').trim();
-        const v = isIP(addr);
-        if (!addr || !v || isBlockedIpOrLocalHost(addr)) throw new Error(`DNS resolution for ${hostname} returned blocked IP (${addr || 'empty'})`);
-        const family = rec?.family === 6 || v === 6 ? 6 : 4;
-        if (!seen.has(addr)) { seen.add(addr); addresses.push({ address: addr, family }); }
-      }
-      return { hostname, addresses };
-    };
+    const assertDnsSafe = (targetUrl) => (
+      effectiveDnsLookup
+        ? resolvePinnedDnsAddresses(targetUrl, {
+            dnsLookupImpl: effectiveDnsLookup,
+            isBlocked: isBlockedIpOrLocalHost,
+            raceAbort: race,
+            signal: controller.signal,
+          })
+        : Promise.resolve(null)
+    );
     const checkAborted = () => {
       if (timedOut || controller.signal.aborted) {
         throw timedOut ? timeoutErr : (controller.signal.reason || new Error('aborted'));
@@ -953,14 +775,7 @@ export function createPluginAutoUpdater({
       );
     }
 
-    const tmpPath = `${finalPath}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`;
-    try {
-      writeFileSync(tmpPath, buf, { mode: 0o600 });
-      renameSync(tmpPath, finalPath);
-    } catch (err) {
-      try { unlinkSync(tmpPath); } catch (cleanupErr) { ignoreCleanupError(cleanupErr); }
-      throw err;
-    }
+    writeFileAtomicSafeSync(finalPath, buf, { ensureDir: false });
 
     try {
       const prior = sortByMtimeDesc(

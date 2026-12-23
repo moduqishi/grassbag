@@ -7,13 +7,13 @@ import {
 import { packageMiniAppFiles } from './miniapp-packager.js';
 import { SCAFFOLD_TEMPLATES, scaffoldMiniAppProject } from './miniapp-scaffold.js';
 import { validateMiniAppProject } from './miniapp-validator.js';
-import { randomBytes, randomUUID } from 'node:crypto';
-import { constants as fsConstants } from 'node:fs';
-import { lstat, mkdir, open, realpath, rename, unlink } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { lstat, mkdir, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
 import { isPlainObject } from './http-util.js';
+import { ensureSafeDir, writeFileAtomicSafe } from './safe-fs.js';
 
 const MINIAPP_TOOLS_OWNERS_SYM = Symbol.for('grassbag.gbridge.miniappToolsOwners');
 const activeOwners = (globalThis[MINIAPP_TOOLS_OWNERS_SYM] ??= new WeakMap());
@@ -373,31 +373,8 @@ export async function resolveSafeOutputTarget(baseDir, outputPath) {
   return { ok: true, rootReal, targetAbs, relPath: rel.replace(/\\/g, '/') };
 }
 
-async function writeFileAtomicNoFollow(targetPath, data, encoding) {
-  const tmpPath = join(dirname(targetPath), `.${basename(targetPath)}.${randomBytes(6).toString('hex')}.tmp`);
-  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW || 0);
-  let created = false;
-  try {
-    const fh = await open(tmpPath, flags, 0o600);
-    created = true;
-    try {
-      await fh.writeFile(data, encoding);
-    } finally {
-      await fh.close();
-    }
-    try {
-      const st = await lstat(targetPath);
-      if (st.isSymbolicLink() || st.isDirectory() || !st.isFile()) {
-        throw new Error(`refusing to overwrite unsafe target: ${basename(targetPath)}`);
-      }
-    } catch (err) {
-      if (err?.code !== 'ENOENT') throw err;
-    }
-    await rename(tmpPath, targetPath);
-  } catch (err) {
-    if (created) await unlink(tmpPath).catch(() => {});
-    throw err;
-  }
+function writeFileAtomicNoFollow(targetPath, data, encoding) {
+  return writeFileAtomicSafe(targetPath, data, { encoding });
 }
 
 export async function resolveSafeDynamicSkillTarget(rawBase) {
@@ -405,19 +382,7 @@ export async function resolveSafeDynamicSkillTarget(rawBase) {
     throw new Error('invalid dshHome: must be a non-empty path without NUL or control characters');
   }
   const base = resolve(rawBase.trim());
-  try {
-    const st = await lstat(base);
-    if (st.isSymbolicLink() || !st.isDirectory()) {
-      throw new Error('refusing to sync SKILL.md through unsafe dshHome');
-    }
-  } catch (err) {
-    if (err?.code !== 'ENOENT') throw err;
-    await mkdir(base, { recursive: true, mode: 0o700 });
-    const st = await lstat(base);
-    if (st.isSymbolicLink() || !st.isDirectory()) {
-      throw new Error('refusing to sync SKILL.md through unsafe dshHome');
-    }
-  }
+  await ensureSafeDir(base, { errorMessage: 'refusing to sync SKILL.md through unsafe dshHome' });
   const baseReal = await realpath(base);
 
   let currentDir = baseReal;

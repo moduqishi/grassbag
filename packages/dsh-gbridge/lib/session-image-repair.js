@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { constants as fsConstants, lstatSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { lstat, open, readdir, realpath, rename, unlink } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import * as zlib from 'node:zlib';
 import {
@@ -10,6 +10,12 @@ import {
   toCanonicalImageAttachmentRef,
 } from './content-contract.js';
 import { ignoreCleanupError } from './diagnostics.js';
+import {
+  isPathWithinRoot as isPathInsideRoot,
+  OPEN_READ_NOFOLLOW_FLAGS,
+  writeFileAtomicSafe,
+  writeFileExclusiveNoFollow,
+} from './safe-fs.js';
 
 export { imageExtensionForMediaType, normalizeImageMediaType, toCanonicalImageAttachmentRef };
 
@@ -255,47 +261,6 @@ async function repairJsonlChunk(text, filePath, { attachments, logger, onAttachm
   };
 }
 
-function isPathInsideRoot(candidatePath, rootPath) {
-  const rel = relative(rootPath, candidatePath);
-  if (rel === '') return true;
-  if (rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../')) return false;
-  return !isAbsolute(rel);
-}
-
-async function writeFileExclusiveNoFollow(tmpPath, data, { encoding, mode = 0o600 } = {}) {
-  const openFlags =
-    fsConstants.O_WRONLY |
-    fsConstants.O_CREAT |
-    fsConstants.O_EXCL |
-    (fsConstants.O_NOFOLLOW || 0);
-  let fh = null;
-  try {
-    fh = await open(tmpPath, openFlags, mode);
-    if (encoding) {
-      await fh.writeFile(data, encoding);
-    } else {
-      await fh.writeFile(data);
-    }
-    await fh.close();
-    fh = null;
-  } catch (err) {
-    const created = fh !== null;
-    if (fh) {
-      await fh.close().catch(ignoreCleanupError);
-    }
-    if (created) {
-      await unlink(tmpPath).catch(ignoreCleanupError);
-    }
-    throw err;
-  }
-}
-
-/**
- * Repair a single DSH session file (`session.v4.jsonl.zstd` or `.jsonl`) in place,
- * migrating legacy `{ type: 'image', data, mimeType }` blocks into durable
- * `{ type: 'image', attachment: ImageAttachmentRef }` references via `attachments.saveImage()`.
- * Preserves multi-frame Zstandard boundaries and checksums bit-for-bit on unaffected frames.
- */
 export async function repairSessionFile(
   filePath,
   { attachments, logger, onAttachmentWriteFailed, expectedRootDir } = {},
@@ -333,8 +298,7 @@ export async function repairSessionFile(
   let rawBytes;
   let readFh = null;
   try {
-    const readFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0);
-    readFh = await open(filePath, readFlags);
+    readFh = await open(filePath, OPEN_READ_NOFOLLOW_FLAGS);
     const fdStat = await readFh.stat();
     if (!fdStat.isFile() || fdStat.ino !== initialStat.ino || fdStat.dev !== initialStat.dev) {
       throw new Error(`session file ${filePath} changed identity during open; aborting repair`);
@@ -594,41 +558,24 @@ async function writeLegacyRepairStamp(dshHome, payload) {
     throw new Error(`refusing to overwrite symlink or non-regular legacy repair stamp: ${stamp}`);
   }
 
-  const tmpStamp = join(
-    realDshHome,
-    `${LEGACY_REPAIR_STAMP_NAME}.tmp.${process.pid}.${randomBytes(8).toString('hex')}`,
-  );
-  let tmpCreated = false;
-  try {
-    await writeFileExclusiveNoFollow(tmpStamp, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 });
-    tmpCreated = true;
-
-    const recheckHomeStat = await lstat(dshHome);
-    if (recheckHomeStat.isSymbolicLink() || !recheckHomeStat.isDirectory()) {
-      throw new Error(`dshHome became a symlink or non-directory before stamp rename: ${dshHome}`);
-    }
-    const recheckRealHome = await realpath(dshHome);
-    if (recheckRealHome !== realDshHome) {
-      throw new Error(`dshHome realpath changed before stamp rename: ${dshHome}`);
-    }
-    let recheckStampStat = null;
-    try {
-      recheckStampStat = await lstat(stamp);
-    } catch (err) {
-      if (err?.code !== 'ENOENT') throw err;
-    }
-    if (recheckStampStat && (recheckStampStat.isSymbolicLink() || !recheckStampStat.isFile())) {
+  const tmpStamp = join(realDshHome, `${LEGACY_REPAIR_STAMP_NAME}.tmp.${process.pid}.${randomBytes(8).toString('hex')}`);
+  await writeFileAtomicSafe(join(realDshHome, LEGACY_REPAIR_STAMP_NAME), JSON.stringify(payload), {
+    encoding: 'utf8',
+    mode: 0o600,
+    tmpPath: tmpStamp,
+    beforeRename: async () => {
+      const recheckHomeStat = await lstat(dshHome);
+      if (recheckHomeStat.isSymbolicLink() || !recheckHomeStat.isDirectory()) {
+        throw new Error(`dshHome became a symlink or non-directory before stamp rename: ${dshHome}`);
+      }
+      if ((await realpath(dshHome)) !== realDshHome) {
+        throw new Error(`dshHome realpath changed before stamp rename: ${dshHome}`);
+      }
+    },
+    onUnsafeTarget: () => {
       throw new Error(`refusing to overwrite symlink or non-regular legacy repair stamp: ${stamp}`);
-    }
-
-    await rename(tmpStamp, join(realDshHome, LEGACY_REPAIR_STAMP_NAME));
-    tmpCreated = false;
-  } catch (err) {
-    if (tmpCreated) {
-      await unlink(tmpStamp).catch(ignoreCleanupError);
-    }
-    throw err;
-  }
+    },
+  });
 }
 
 /**

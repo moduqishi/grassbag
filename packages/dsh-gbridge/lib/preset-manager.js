@@ -15,7 +15,7 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto';
-import { constants as fsConstants, existsSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
@@ -25,6 +25,13 @@ import { fileURLToPath } from 'node:url';
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
 import { writeSettingsPatch } from './gateway.js';
 import { GbridgeError } from './http-util.js';
+import {
+  isPathWithinRoot,
+  isStrictlyWithinRoot,
+  OPEN_READ_NOFOLLOW_FLAGS,
+  readFdBounded,
+  writeFileAtomicSafe,
+} from './safe-fs.js';
 
 let _archiveInspectorPromise = null;
 function loadArchiveInspector() {
@@ -53,28 +60,9 @@ const MAX_SKILL_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_ARCHIVE_EXTRACT_FILES = 64;
 export const MAX_ARCHIVE_TOTAL_UNPACKED_BYTES = 16 * 1024 * 1024;
 const RESERVED_PRESET_BUNDLE_FILES = new Set(['package.json', 'cordis.patch.yml']);
+const isPathContained = (rootReal, candidatePath) => isPathWithinRoot(candidatePath, rootReal);
+const isStrictlyInsideRoot = (rootReal, candidatePath) => isStrictlyWithinRoot(candidatePath, rootReal);
 
-function isPathContained(rootReal, candidatePath) {
-  if (typeof rootReal !== 'string' || !rootReal || typeof candidatePath !== 'string' || !candidatePath) {
-    return false;
-  }
-  const rel = relative(rootReal, candidatePath);
-  if (rel === '') return true;
-  if (rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../')) return false;
-  return !isAbsolute(rel);
-}
-
-function isStrictlyInsideRoot(rootReal, candidatePath) {
-  if (!isPathContained(rootReal, candidatePath)) return false;
-  return relative(rootReal, candidatePath) !== '';
-}
-
-/**
- * Safely read a regular file strictly contained inside `rootReal` without following symlinks.
- * Validates every relative path component with `lstat`, verifies canonical `realpath` containment,
- * opens with `O_RDONLY | O_NOFOLLOW` when supported, verifies inode/device consistency via `fstat`,
- * and enforces a strict byte cap (`maxBytes`).
- */
 export async function readFileContainedNoFollow(
   rootReal,
   targetPath,
@@ -142,10 +130,9 @@ export async function readFileContainedNoFollow(
   }
 
   const limit = Number.isFinite(maxBytes) && maxBytes >= 0 ? maxBytes : Number.MAX_SAFE_INTEGER;
-  const readFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0);
   let fh = null;
   try {
-    fh = await open(cursor, readFlags);
+    fh = await open(cursor, OPEN_READ_NOFOLLOW_FLAGS);
     const fdStat = await fh.stat();
     if (!fdStat.isFile()) {
       throw new Error(`refusing to read non-regular file: ${targetPath}`);
@@ -156,20 +143,9 @@ export async function readFileContainedNoFollow(
     if (fdStat.size > limit) {
       throw new Error(`file exceeds max size (${limit} bytes): ${targetPath}`);
     }
-    const chunks = [];
-    let total = 0;
-    const chunkSize = Math.min(65536, Math.max(4096, limit === Number.MAX_SAFE_INTEGER ? 65536 : limit + 1));
-    const buf = Buffer.allocUnsafe(chunkSize);
-    while (true) {
-      const { bytesRead } = await fh.read(buf, 0, buf.length, null);
-      if (bytesRead === 0) break;
-      total += bytesRead;
-      if (total > limit) {
-        throw new Error(`file exceeds max size (${limit} bytes): ${targetPath}`);
-      }
-      chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
-    }
-    const data = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
+    const data = await readFdBounded(fh, limit, {
+      onTooLarge: () => new Error(`file exceeds max size (${limit} bytes): ${targetPath}`),
+    });
     return encoding ? data.toString(encoding) : data;
   } catch (err) {
     if (err?.code === 'ELOOP') {
@@ -250,56 +226,35 @@ export async function writeFileAtomicNoFollow(
   };
 
   await assertTargetSafe();
-
-  const tmpName = `.${filename}.gbridge-tmp-${process.pid}-${randomBytes(8).toString('hex')}`;
-  const tmpPath = join(canonicalDir, tmpName);
-  const writeFlags =
-    fsConstants.O_WRONLY |
-    fsConstants.O_CREAT |
-    fsConstants.O_EXCL |
-    (fsConstants.O_NOFOLLOW || 0);
-
-  let fh = null;
-  let tmpCreated = false;
-  try {
-    fh = await open(tmpPath, writeFlags, mode);
-    tmpCreated = true;
-    if (Buffer.isBuffer(content)) {
-      await fh.writeFile(content);
-    } else {
-      await fh.writeFile(String(content ?? ''), encoding);
-    }
-    await fh.close();
-    fh = null;
-
-    const preRenameDirLstat = await lstat(resolvedDir);
-    if (
-      preRenameDirLstat.isSymbolicLink() ||
-      !preRenameDirLstat.isDirectory() ||
-      preRenameDirLstat.dev !== dirLstat.dev ||
-      preRenameDirLstat.ino !== dirLstat.ino
-    ) {
-      throw new Error(`target directory changed during atomic write: ${resolvedDir}`);
-    }
-    const preRenameCanonicalDir = await realpath(resolvedDir);
-    if (preRenameCanonicalDir !== canonicalDir) {
-      throw new Error(`target directory realpath changed during atomic write: ${resolvedDir}`);
-    }
-    if (canonicalExpectedRoot && !isPathContained(canonicalExpectedRoot, preRenameCanonicalDir)) {
-      throw new Error(`target directory escaped expected root during atomic write: ${resolvedDir}`);
-    }
-    await assertTargetSafe();
-
-    await rename(tmpPath, targetPath);
-    tmpCreated = false;
-  } finally {
-    if (fh) {
-      await fh.close().catch(ignoreCleanupError);
-    }
-    if (tmpCreated) {
-      await unlink(tmpPath).catch(ignoreCleanupError);
-    }
-  }
+  const tmpPath = join(canonicalDir, `.${filename}.gbridge-tmp-${process.pid}-${randomBytes(8).toString('hex')}`);
+  const payload = Buffer.isBuffer(content) ? content : String(content ?? '');
+  await writeFileAtomicSafe(targetPath, payload, {
+    encoding: Buffer.isBuffer(content) ? undefined : encoding,
+    mode,
+    tmpPath,
+    beforeRename: async () => {
+      const preRenameDirLstat = await lstat(resolvedDir);
+      if (
+        preRenameDirLstat.isSymbolicLink() ||
+        !preRenameDirLstat.isDirectory() ||
+        preRenameDirLstat.dev !== dirLstat.dev ||
+        preRenameDirLstat.ino !== dirLstat.ino
+      ) {
+        throw new Error(`target directory changed during atomic write: ${resolvedDir}`);
+      }
+      const preRenameCanonicalDir = await realpath(resolvedDir);
+      if (preRenameCanonicalDir !== canonicalDir) {
+        throw new Error(`target directory realpath changed during atomic write: ${resolvedDir}`);
+      }
+      if (canonicalExpectedRoot && !isPathContained(canonicalExpectedRoot, preRenameCanonicalDir)) {
+        throw new Error(`target directory escaped expected root during atomic write: ${resolvedDir}`);
+      }
+      await assertTargetSafe();
+    },
+    onUnsafeTarget: () => {
+      throw new Error(`refusing to overwrite symlink or non-regular target: ${targetPath}`);
+    },
+  });
 }
 
 /**

@@ -1,20 +1,12 @@
-import { randomBytes } from 'node:crypto';
 import { lookup as dnsLookupAsync } from 'node:dns/promises';
-import {
-  closeSync,
-  constants as fsConstants,
-  fstatSync,
-  lstatSync,
-  openSync,
-  readFileSync,
-} from 'node:fs';
-import { lstat, mkdir, open, rename, unlink } from 'node:fs/promises';
 import { request as httpsRequestDefault } from 'node:https';
 import { isIP } from 'node:net';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { GbridgeError } from './http-util.js';
+import { join } from 'node:path';
+import { GbridgeError, getHeaderValue, isBlockedIpOrLocalHost, isBlockedIpv4Octets, pinnedHttpsGet } from './http-util.js';
+export { isBlockedIpv4Octets };
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
+import { readRegularFileBoundedSync, writeFileAtomicSafe } from './safe-fs.js';
 
 export const MODELS_DEV_URL = 'https://models.dev/api.json';
 export const MODELS_DEV_MEMORY_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
@@ -1448,7 +1440,6 @@ export function enrichModelEntryWithCatalog(
 
 // ---------------- Process-wide Lazy Catalog Manager ----------------
 
-let cacheTmpCounter = 0;
 const catalogState = {
   indexed: null,
   loadedAt: 0,
@@ -1459,87 +1450,12 @@ const catalogState = {
   requestSeq: 0,
 };
 
-function getResponseHeader(res, name) {
-  const headers = res?.headers;
-  if (!headers) return null;
-  if (typeof headers.get === 'function') {
-    return headers.get(name);
-  }
-  if (typeof headers === 'object') {
-    const target = name.toLowerCase();
-    for (const [k, v] of Object.entries(headers)) {
-      if (k.toLowerCase() === target) {
-        return Array.isArray(v) ? v.join(', ') : (v == null ? null : String(v));
-      }
-    }
-  }
-  return null;
-}
-
-export function isBlockedIpv4Octets(a, b, c, d) {
-  if (
-    !Number.isInteger(a) || !Number.isInteger(b) || !Number.isInteger(c) || !Number.isInteger(d) ||
-    a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255
-  ) {
-    return false;
-  }
-  if (a === 0) return true; // 0.0.0.0/8 (unspecified)
-  if (a === 10) return true; // 10.0.0.0/8 (private)
-  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
-  if (a === 127) return true; // 127.0.0.0/8 (loopback)
-  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / cloud metadata)
-  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (private)
-  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 (IETF protocol assignments)
-  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 (TEST-NET-1)
-  if (a === 192 && b === 168) return true; // 192.168.0.0/16 (private)
-  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 (benchmarking)
-  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 (TEST-NET-2)
-  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 (TEST-NET-3)
-  if (a >= 224) return true; // multicast / reserved / broadcast
-  return false;
-}
-
-function parseIpv6Hextets(rawAddr) {
-  let addr = rawAddr.toLowerCase();
-  if (addr.includes('.')) {
-    const lastColon = addr.lastIndexOf(':');
-    if (lastColon === -1) return null;
-    const v4Part = addr.slice(lastColon + 1);
-    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(v4Part);
-    if (!m) return null;
-    const octets = m.slice(1).map(Number);
-    if (octets.some((n) => n < 0 || n > 255)) return null;
-    const hi = ((octets[0] << 8) | octets[1]).toString(16);
-    const lo = ((octets[2] << 8) | octets[3]).toString(16);
-    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
-  }
-  const doubleColonParts = addr.split('::');
-  if (doubleColonParts.length > 2) return null;
-  let groups;
-  if (doubleColonParts.length === 2) {
-    const left = doubleColonParts[0] ? doubleColonParts[0].split(':') : [];
-    const right = doubleColonParts[1] ? doubleColonParts[1].split(':') : [];
-    const missing = 8 - (left.length + right.length);
-    if (missing < 1) return null;
-    groups = [...left, ...Array(missing).fill('0'), ...right];
-  } else {
-    groups = addr.split(':');
-    if (groups.length !== 8) return null;
-  }
-  const hextets = [];
-  for (const g of groups) {
-    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
-    hextets.push(parseInt(g, 16));
-  }
-  return hextets;
-}
+const getResponseHeader = (res, name) => getHeaderValue(res?.headers, name);
 
 export function isBlockedModelsDevHost(hostname) {
   const normalized = String(hostname || '').trim().toLowerCase().replace(/\.+$/, '');
   if (!normalized) return true;
   if (
-    normalized === 'localhost' ||
-    normalized.endsWith('.localhost') ||
     normalized === 'local' ||
     normalized.endsWith('.local') ||
     normalized === 'internal' ||
@@ -1550,49 +1466,7 @@ export function isBlockedModelsDevHost(hostname) {
   ) {
     return true;
   }
-
-  const v4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(normalized);
-  if (v4Match) {
-    const octets = [
-      Number(v4Match[1]),
-      Number(v4Match[2]),
-      Number(v4Match[3]),
-      Number(v4Match[4]),
-    ];
-    if (octets.some((n) => n < 0 || n > 255)) return true; // Malformed IPv4 literal -> fail closed
-    return isBlockedIpv4Octets(octets[0], octets[1], octets[2], octets[3]);
-  }
-
-  const unbracketed = normalized.startsWith('[') && normalized.endsWith(']')
-    ? normalized.slice(1, -1)
-    : normalized;
-  if (unbracketed.includes(':')) {
-    const zoneStripped = unbracketed.split('%')[0];
-    const hextets = parseIpv6Hextets(zoneStripped);
-    if (!hextets) return true; // Malformed IPv6 literal -> fail closed
-    const [g0, g1, g2, g3, g4, g5, g6, g7] = hextets;
-    const allZeroPrefix6 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0;
-    if (allZeroPrefix6 && g6 === 0 && (g7 === 0 || g7 === 1)) return true; // :: or ::1
-    if ((g0 & 0xffc0) === 0xfe80) return true; // fe80::/10 (link-local)
-    if ((g0 & 0xfe00) === 0xfc00) return true; // fc00::/7 (ULA / private)
-    if ((g0 & 0xff00) === 0xff00) return true; // ff00::/8 (multicast)
-    if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return true; // 64:ff9b::/96 (NAT64 well-known)
-    if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0x0001) return true; // 64:ff9b:1::/48 (NAT64 local-use)
-    if (g0 === 0x2002) return true; // 2002::/16 (6to4)
-    if (g0 === 0x2001 && g1 === 0x0000) return true; // 2001:0::/32 (Teredo)
-    if (g0 === 0x2001 && g1 === 0x0db8) return true; // 2001:db8::/32 (documentation)
-    if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true; // 100::/64 (discard-only)
-    // IPv4-mapped IPv6 (::ffff:0:0/96) or IPv4-compatible IPv6 (::/96)
-    const isIpv4Mapped = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff;
-    if (isIpv4Mapped || allZeroPrefix6) {
-      const a = (g6 >> 8) & 0xff;
-      const b = g6 & 0xff;
-      const c = (g7 >> 8) & 0xff;
-      const d = g7 & 0xff;
-      if (isBlockedIpv4Octets(a, b, c, d)) return true;
-    }
-  }
-  return false;
+  return isBlockedIpOrLocalHost(normalized);
 }
 
 /**
@@ -1669,53 +1543,6 @@ export async function resolveAndValidateModelsDevHost(
   };
 }
 
-function incomingMessageToWebStream(res, req) {
-  let closed = false;
-  return new ReadableStream({
-    start(controller) {
-      res.on('data', (chunk) => {
-        if (closed) return;
-        const buf = chunk instanceof Uint8Array ? chunk : Buffer.from(chunk);
-        controller.enqueue(buf);
-        if (controller.desiredSize !== null && controller.desiredSize <= 0) {
-          res.pause?.();
-        }
-      });
-      res.on('end', () => {
-        if (closed) return;
-        closed = true;
-        controller.close();
-      });
-      res.on('error', (err) => {
-        if (closed) return;
-        closed = true;
-        controller.error(err);
-      });
-      res.on('aborted', () => {
-        if (closed) return;
-        closed = true;
-        controller.error(new Error('models.dev response aborted'));
-      });
-    },
-    pull() {
-      if (!closed) {
-        res.resume?.();
-      }
-    },
-    cancel() {
-      closed = true;
-      try { res.destroy?.(); } catch (err) { ignoreCleanupError(err); }
-      try { req?.destroy?.(); } catch (err) { ignoreCleanupError(err); }
-    },
-  });
-}
-
-/**
- * Create a Fetch-compatible outbound HTTPS fetcher that resolves DNS via
- * `dns.lookup(host, { all: true })`, validates every returned IP, and pins
- * `https.request` to the validated IP while preserving TLS `servername` SNI
- * and the HTTP `Host` header.
- */
 export function createPinnedModelsDevFetcher({
   dnsLookup = dnsLookupAsync,
   httpsRequest = httpsRequestDefault,
@@ -1729,108 +1556,18 @@ export function createPinnedModelsDevFetcher({
     if (signal?.aborted) {
       throw makeAbortError(signal);
     }
-
     const parsed = new URL(check.url);
     const resolved = await resolveAndValidateModelsDevHost(parsed.hostname, { dnsLookup });
     if (signal?.aborted) {
       throw makeAbortError(signal);
     }
-
-    const isIpHost = isIP(resolved.hostname) !== 0;
-    const reqHeaders = { ...(opts?.headers || {}), host: parsed.host };
-    const reqOptions = {
-      protocol: 'https:',
-      hostname: resolved.pinned.address,
-      port: parsed.port ? Number(parsed.port) : 443,
-      family: resolved.pinned.family,
-      path: `${parsed.pathname}${parsed.search}`,
+    return pinnedHttpsGet(check.url, {
+      headers: opts?.headers,
       method: opts?.method || 'GET',
-      headers: reqHeaders,
-      ...(isIpHost ? {} : { servername: resolved.hostname }),
-      lookup: (_lookupHost, lookupOpts, cb) => {
-        const callback = typeof lookupOpts === 'function' ? lookupOpts : cb;
-        if (typeof lookupOpts === 'object' && lookupOpts?.all) {
-          callback(null, [{ address: resolved.pinned.address, family: resolved.pinned.family }]);
-        } else {
-          callback(null, resolved.pinned.address, resolved.pinned.family);
-        }
-      },
-    };
-
-    return await new Promise((resolve, reject) => {
-      let settled = false;
-      let req = null;
-
-      const onAbort = () => {
-        const abortErr = makeAbortError(signal);
-        try { req?.destroy?.(abortErr); } catch (err) { ignoreCleanupError(err); }
-        if (!settled) {
-          settled = true;
-          reject(abortErr);
-        }
-      };
-
-      const cleanupAbort = () => {
-        if (signal && typeof signal.removeEventListener === 'function') {
-          signal.removeEventListener('abort', onAbort);
-        }
-      };
-
-      if (signal && typeof signal.addEventListener === 'function') {
-        if (signal.aborted) {
-          onAbort();
-          return;
-        }
-        signal.addEventListener('abort', onAbort, { once: true });
-      }
-
-      try {
-        req = httpsRequest(reqOptions);
-      } catch (err) {
-        cleanupAbort();
-        settled = true;
-        reject(err);
-        return;
-      }
-
-      req.on('response', (res) => {
-        if (settled) {
-          try { res.destroy?.(); } catch (err) { ignoreCleanupError(err); }
-          return;
-        }
-        settled = true;
-        res.once('close', cleanupAbort);
-        res.once('end', cleanupAbort);
-        res.once('error', cleanupAbort);
-        const status = Number(res.statusCode || 0);
-        const responseHeaders = new Headers();
-        if (res.headers && typeof res.headers === 'object') {
-          for (const [k, v] of Object.entries(res.headers)) {
-            if (v === undefined) continue;
-            if (Array.isArray(v)) {
-              for (const item of v) responseHeaders.append(k, String(item));
-            } else {
-              responseHeaders.set(k, String(v));
-            }
-          }
-        }
-        resolve({
-          ok: status >= 200 && status < 300,
-          status,
-          headers: responseHeaders,
-          body: incomingMessageToWebStream(res, req),
-        });
-      });
-
-      req.on('error', (err) => {
-        cleanupAbort();
-        if (!settled) {
-          settled = true;
-          reject(err);
-        }
-      });
-
-      req.end();
+      signal,
+      dnsInfo: { hostname: resolved.hostname, addresses: [resolved.pinned] },
+      httpsRequestImpl: httpsRequest,
+      useWebHeaders: true,
     });
   };
 }
@@ -1897,24 +1634,10 @@ function resolveCacheFilePath(dshHome) {
 }
 
 export function tryLoadDiskCache(cacheFile, { allowStale = false } = {}) {
-  let fd = null;
   try {
-    const st = lstatSync(cacheFile);
-    if (st.isSymbolicLink() || !st.isFile()) return null;
-    if (!Number.isFinite(st.size) || st.size <= 0 || st.size > MODELS_DEV_MAX_RESPONSE_BYTES) {
-      return null;
-    }
-    const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0);
-    fd = openSync(cacheFile, openFlags);
-    const fst = fstatSync(fd);
-    if (!fst.isFile() || !Number.isFinite(fst.size) || fst.size <= 0 || fst.size > MODELS_DEV_MAX_RESPONSE_BYTES) {
-      return null;
-    }
-    const raw = readFileSync(fd, 'utf8');
-    if (Buffer.byteLength(raw, 'utf8') > MODELS_DEV_MAX_RESPONSE_BYTES) {
-      return null;
-    }
-    const parsed = JSON.parse(raw);
+    const buf = readRegularFileBoundedSync(cacheFile, MODELS_DEV_MAX_RESPONSE_BYTES, { rejectEmpty: true });
+    if (!buf) return null;
+    const parsed = JSON.parse(buf.toString('utf8'));
     const savedAt = Number(parsed?.savedAt || 0);
     if (!allowStale && (!savedAt || Date.now() - savedAt > MODELS_DEV_DISK_MAX_AGE_MS)) {
       return null;
@@ -1924,43 +1647,17 @@ export function tryLoadDiskCache(cacheFile, { allowStale = false } = {}) {
     return buildIndexedCatalog(specs, { source: 'disk-cache', updatedAt: savedAt || Date.now() });
   } catch {
     return null;
-  } finally {
-    if (fd !== null) {
-      try { closeSync(fd); } catch (err) { ignoreCleanupError(err); }
-    }
   }
 }
 
 export async function persistDiskCacheAsync(cacheFile, specs) {
-  const tmpFile = `${cacheFile}.tmp.${process.pid}.${Date.now()}.${++cacheTmpCounter}.${randomBytes(6).toString('hex')}`;
-  let fh = null;
   try {
-    await mkdir(dirname(cacheFile), { recursive: true, mode: 0o700 });
-    const openFlags =
-      fsConstants.O_WRONLY |
-      fsConstants.O_CREAT |
-      fsConstants.O_EXCL |
-      (fsConstants.O_NOFOLLOW || 0);
-    fh = await open(tmpFile, openFlags, 0o600);
-    await fh.writeFile(JSON.stringify({ v: 1, savedAt: Date.now(), specs }), 'utf8');
-    await fh.close();
-    fh = null;
-
-    let targetStat = null;
-    try {
-      targetStat = await lstat(cacheFile);
-    } catch (err) {
-      if (err?.code !== 'ENOENT') throw err;
-    }
-    if (targetStat && (targetStat.isSymbolicLink() || !targetStat.isFile())) {
-      throw new Error('refusing to overwrite symlink or non-regular cache file');
-    }
-    await rename(tmpFile, cacheFile);
-  } catch {
-    if (fh) {
-      try { await fh.close(); } catch (err) { ignoreCleanupError(err); }
-    }
-    try { await unlink(tmpFile); } catch (err) { ignoreCleanupError(err); }
+    await writeFileAtomicSafe(cacheFile, JSON.stringify({ v: 1, savedAt: Date.now(), specs }), {
+      encoding: 'utf8',
+      ensureDir: true,
+    });
+  } catch (err) {
+    ignoreCleanupError(err);
   }
 }
 

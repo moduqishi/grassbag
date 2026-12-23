@@ -1,8 +1,7 @@
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { request as httpsRequestDefault } from 'node:https';
-import { isIP } from 'node:net';
 import { isBlockedIpOrLocalHost } from './plugin-auto-update.js';
-import { ignoreCleanupError } from './diagnostics.js';
+import { getHeaderValue, pinnedHttpsGet, resolvePinnedDnsAddresses } from './http-util.js';
 
 export { isBlockedIpOrLocalHost };
 
@@ -38,146 +37,32 @@ function compare(a, b) {
   return a.pre.length - b.pre.length;
 }
 
-function getHeaderValue(respHeaders, name) {
-  if (!respHeaders) return null;
-  if (typeof respHeaders.get === 'function') return respHeaders.get(name);
-  const lower = name.toLowerCase();
-  for (const [k, v] of Object.entries(respHeaders)) {
-    if (k.toLowerCase() === lower) {
-      return Array.isArray(v) ? v.join(', ') : (v == null ? null : String(v));
-    }
-  }
-  return null;
+function assertDnsSafe(targetUrl, dnsLookupFn, raceAbort, signal) {
+  const blocked = () => Error('目标地址被安全策略拦截');
+  return resolvePinnedDnsAddresses(targetUrl, {
+    dnsLookupImpl: dnsLookupFn,
+    isBlocked: isBlockedIpOrLocalHost,
+    raceAbort,
+    signal,
+    requireHttps: true,
+    invalidUrlError: blocked,
+    blockedHostError: blocked,
+    lookupFailedError: (_h, err) => Error(`DNS 解析失败: ${err?.message || err}`),
+    emptyLookupError: () => Error('DNS 解析未返回地址'),
+    blockedIpError: blocked,
+  });
 }
 
-async function assertDnsSafe(targetUrl, dnsLookupFn, raceAbort, signal) {
-  let parsed;
-  try {
-    parsed = new URL(targetUrl);
-  } catch {
-    throw Error('目标地址被安全策略拦截');
-  }
-  if (parsed.protocol !== 'https:') {
-    throw Error('目标地址被安全策略拦截');
-  }
-  const hostname = parsed.hostname.toLowerCase().replace(/\.+$|^\[|\]$/g, '');
-  if (!hostname || isBlockedIpOrLocalHost(hostname)) {
-    throw Error('目标地址被安全策略拦截');
-  }
-  const literalFamily = isIP(hostname);
-  if (literalFamily) {
-    return { hostname, addresses: [{ address: hostname, family: literalFamily }] };
-  }
-  let records;
-  try {
-    records = await raceAbort(dnsLookupFn(hostname, { all: true, verbatim: true }));
-  } catch (err) {
-    if (signal?.aborted) throw err;
-    throw Error(`DNS 解析失败: ${err?.message || err}`);
-  }
-  const list = Array.isArray(records) ? records : (records ? [records] : []);
-  if (!list.length) {
-    throw Error('DNS 解析未返回地址');
-  }
-  const addresses = [];
-  const seen = new Set();
-  for (const rec of list) {
-    const addr = String((typeof rec === 'string' ? rec : rec?.address) || '').trim();
-    const v = isIP(addr);
-    if (!addr || !v || isBlockedIpOrLocalHost(addr)) {
-      throw Error('目标地址被安全策略拦截');
-    }
-    const family = rec?.family === 6 || v === 6 ? 6 : 4;
-    if (!seen.has(addr)) {
-      seen.add(addr);
-      addresses.push({ address: addr, family });
-    }
-  }
-  return { hostname, addresses };
-}
-
-async function pinnedHttpsFetch(targetUrl, { headers: reqHeaders, signal, dnsInfo, httpsRequestImpl }) {
-  const u = new URL(targetUrl);
-  const host = dnsInfo?.hostname || u.hostname.toLowerCase().replace(/\.+$|^\[|\]$/g, '');
-  const addrs = dnsInfo?.addresses || [];
-  if (!addrs.length) throw Error('DNS 解析未返回地址');
-  const abortErr = () => (signal?.reason instanceof Error ? signal.reason : Object.assign(new Error('超时'), { name: 'AbortError' }));
-  const hdrs = {
-    ...Object.fromEntries(Object.entries(reqHeaders || {}).filter(([k]) => k.toLowerCase() !== 'host')),
-    host: u.host,
-  };
-  let lastErr = null;
-  for (const { address, family } of addrs) {
-    if (signal?.aborted) throw abortErr();
-    try {
-      return await new Promise((resolve, reject) => {
-        let done = false;
-        let req;
-        let res;
-        const off = () => signal?.removeEventListener?.('abort', onAbort);
-        const onAbort = () => {
-          const e = abortErr();
-          try { res?.destroy?.(e); req?.destroy?.(e); } catch (ce) { ignoreCleanupError(ce); }
-          if (!done) { done = true; reject(e); }
-        };
-        if (signal?.aborted) return onAbort();
-        signal?.addEventListener?.('abort', onAbort, { once: true });
-        try {
-          req = httpsRequestImpl({
-            protocol: 'https:',
-            hostname: address,
-            port: u.port ? Number(u.port) : 443,
-            family,
-            path: `${u.pathname}${u.search}`,
-            method: 'GET',
-            headers: hdrs,
-            ...(isIP(host) ? {} : { servername: host }),
-            lookup: (_h, o, cb) => (typeof o === 'function' ? o : cb)(null, o?.all ? [{ address, family }] : address, o?.all ? undefined : family),
-          });
-        } catch (e) { off(); done = true; reject(e); return; }
-        req.on('response', (r) => {
-          if (done || signal?.aborted) { off(); try { r.destroy?.(); req.destroy?.(); } catch (ce) { ignoreCleanupError(ce); } return; }
-          done = true;
-          res = r;
-          r.once('close', off);
-          r.once('end', off);
-          r.once('error', off);
-          const status = Number(r.statusCode || 0);
-          const rawHeaders = r.headers || {};
-          const body = new ReadableStream({
-            start(c) {
-              let cDone = false;
-              const fin = (e) => { if (!cDone) { cDone = true; e ? c.error(e) : c.close(); } };
-              r.on('data', (d) => {
-                if (!cDone) {
-                  c.enqueue(d instanceof Uint8Array ? d : Buffer.from(d));
-                  if (c.desiredSize <= 0) r.pause?.();
-                }
-              });
-              r.on('end', () => fin());
-              r.on('error', fin);
-              r.on('aborted', () => fin(new Error('aborted')));
-              r.on('close', () => fin(r.complete === false ? new Error('aborted') : null));
-            },
-            pull() { r.resume?.(); },
-            cancel() { try { r.destroy?.(); req.destroy?.(); } catch (ce) { ignoreCleanupError(ce); } },
-          });
-          resolve({
-            ok: status >= 200 && status < 300,
-            status,
-            headers: { get: (name) => getHeaderValue(rawHeaders, name) },
-            body,
-          });
-        });
-        req.on('error', (e) => { off(); if (!done) { done = true; reject(e); } });
-        req.end();
-      });
-    } catch (e) {
-      lastErr = e;
-      if (signal?.aborted) throw e;
-    }
-  }
-  throw lastErr || Error('连接失败');
+function pinnedHttpsFetch(targetUrl, { headers, signal, dnsInfo, httpsRequestImpl }) {
+  return pinnedHttpsGet(targetUrl, {
+    headers,
+    signal,
+    dnsInfo,
+    httpsRequestImpl,
+    noAddressesMessage: 'DNS 解析未返回地址',
+    abortMessage: '超时',
+    fallbackErrorMessage: '连接失败',
+  });
 }
 
 async function readTags(url, { fetchImpl, dnsLookupImpl, httpsRequestImpl, timeoutMs }) {

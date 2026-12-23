@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { copyFile, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
-import { constants as fsConstants, existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -12,6 +12,12 @@ import { isEphemeralScratchPath } from '../ephemeral-sessions.js';
 import { ignoreCleanupError, logSuppressed } from '../diagnostics.js';
 import { searchWorkspaceContent } from '../workspace-search.js';
 import { resolveLocalWebServerInfo } from './meta.js';
+import {
+  OPEN_NOFOLLOW,
+  OPEN_READ_NONBLOCK_FLAGS as OPEN_READ_FLAGS,
+  readFdBounded,
+  writeFileAtomicSafe,
+} from '../safe-fs.js';
 
 let archiveInspectorModulePromise = null;
 function loadArchiveInspector() {
@@ -32,10 +38,6 @@ const notRegularErr = (msg = 'requested path is not a regular file') => new Gbri
 const extractList = (raw, key) => (
   Array.isArray(raw) ? raw : (Array.isArray(raw?.items) ? raw.items : (Array.isArray(raw?.[key]) ? raw[key] : []))
 );
-
-const OPEN_NOFOLLOW = fsConstants.O_NOFOLLOW || 0;
-const OPEN_READ_FLAGS = fsConstants.O_RDONLY | OPEN_NOFOLLOW | (fsConstants.O_NONBLOCK || 0);
-const OPEN_WRITE_EXCL_FLAGS = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | OPEN_NOFOLLOW;
 
 const MAX_DIFF_PREVIEW_BYTES = 64 * 1024;
 const MAX_BINARY_READ_BYTES = 16 * 1024 * 1024;
@@ -85,20 +87,7 @@ export async function readRegularWorkspaceFileBounded(fullPath, maxBytes, { reje
   const tooLarge = (size) => new GbridgeError(413, 'gbridge/file_too_large', tooLargeMessage || `file exceeds ${limitBytes} bytes read cap`, { details: { size, maxBytes: limitBytes } });
   try {
     if (rejectIfExceeds && fdStat.size > limitBytes) throw tooLarge(fdStat.size);
-    const readCap = rejectIfExceeds ? limitBytes + 1 : limitBytes;
-    const chunks = [];
-    let total = 0;
-    if (readCap > 0) {
-      const scratch = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, readCap));
-      while (total < readCap) {
-        const { bytesRead } = await fh.read(scratch, 0, Math.min(scratch.length, readCap - total), total);
-        if (bytesRead <= 0) break;
-        total += bytesRead;
-        if (rejectIfExceeds && total > limitBytes) throw tooLarge(total);
-        chunks.push(Buffer.from(scratch.subarray(0, bytesRead)));
-      }
-    }
-    const buffer = chunks.length === 0 ? Buffer.alloc(0) : (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total));
+    const buffer = await readFdBounded(fh, limitBytes, { rejectIfExceeds, onTooLarge: tooLarge, chunkSize: READ_CHUNK_BYTES, usePosition: true });
     return withStat ? { buffer, stat: fdStat } : buffer;
   } finally {
     await fh.close().catch(ignoreCleanupError);
@@ -314,28 +303,7 @@ export async function atomicWriteContainedFile(realBase, fullPath, dataBuffer, {
   }
   const tmpPath = join(verifiedParent, `.${leafName}.gb-write-${randomUUID().slice(0, 12)}.tmp`);
   const payload = Buffer.isBuffer(dataBuffer) ? dataBuffer : Buffer.from(dataBuffer ?? '');
-  let fh = null;
-  let createdTmp = false;
-  try {
-    fh = await open(tmpPath, OPEN_WRITE_EXCL_FLAGS, mode);
-    createdTmp = true;
-    for (let written = 0; written < payload.length;) {
-      const { bytesWritten } = await fh.write(payload, written, payload.length - written);
-      if (bytesWritten <= 0) throw new Error('short write while writing temporary workspace file');
-      written += bytesWritten;
-    }
-    await fh.close();
-    fh = null;
-    try { assertWritableRegularStat(await lstat(targetPath)); } catch (err) {
-      if (err instanceof GbridgeError || err?.code !== 'ENOENT') throw err;
-    }
-    await rename(tmpPath, targetPath);
-    createdTmp = false;
-  } catch (err) {
-    if (fh) await fh.close().catch(ignoreCleanupError);
-    if (createdTmp) await unlink(tmpPath).catch(ignoreCleanupError);
-    throw err;
-  }
+  await writeFileAtomicSafe(targetPath, payload, { mode, tmpPath, onUnsafeTarget: assertWritableRegularStat });
   SAFE_REALPATH_CACHE.clear();
   return lstat(targetPath);
 }
@@ -369,30 +337,8 @@ export async function readCheckpointsManifest(gitMetaDir) {
 
 export async function writeCheckpointsManifest(gitMetaDir, checkpoints) {
   const file = join(gitMetaDir, 'grassbag-checkpoints.json');
-  const checkTarget = async () => {
-    try { assertWritableRegularStat(await lstat(file)); } catch (err) {
-      if (err instanceof GbridgeError || err?.code !== 'ENOENT') throw err;
-    }
-  };
-  await checkTarget();
-  const tmp = `${file}.tmp.${randomBytes(12).toString('hex')}`;
   const payload = Buffer.from(JSON.stringify({ v: 1, checkpoints: checkpoints.slice(0, 50) }, null, 2), 'utf8');
-  let fh = null;
-  let created = false;
-  try {
-    fh = await open(tmp, OPEN_WRITE_EXCL_FLAGS, 0o600);
-    created = true;
-    await fh.writeFile(payload);
-    await fh.close();
-    fh = null;
-    await checkTarget();
-    await rename(tmp, file);
-    created = false;
-  } catch (err) {
-    if (fh) await fh.close().catch(ignoreCleanupError);
-    if (created) await unlink(tmp).catch(ignoreCleanupError);
-    throw err;
-  }
+  await writeFileAtomicSafe(file, payload, { checkTargetBefore: true, onUnsafeTarget: assertWritableRegularStat });
 }
 
 async function readBoundedDiffPreview(fullPath, { emptyZeroHeader = false } = {}) {

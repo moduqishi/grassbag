@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, request as httpRequest } from 'node:http';
 import { Readable } from 'node:stream';
-import { mkdtempSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, existsSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -114,8 +114,23 @@ test('empty catalog.groups NEVER poisons disk cache or collapses /bootstrap mode
       assert.notEqual(boot.modelsDeferred, true);
       assert.equal(boot.models.catalog.groups.length, 1);
       assert.equal(boot.models.catalog.groups[0].id, 'zcode-start-plan');
-      await new Promise((r) => setTimeout(r, 40));
-      assert.equal(existsSync(join(tempHome, '.gbridge-models-cache.json')), true);
+      const cachePath = join(tempHome, '.gbridge-models-cache.json');
+      const deadline = Date.now() + 3000;
+      let cachedJson = null;
+      while (Date.now() < deadline) {
+        try {
+          const parsed = JSON.parse(readFileSync(cachePath, 'utf8'));
+          if (parsed?.catalog?.groups?.[0]?.id === 'zcode-start-plan') {
+            cachedJson = parsed;
+            break;
+          }
+        } catch (err) {
+          if (err?.code !== 'ENOENT' && !(err instanceof SyntaxError)) throw err;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(existsSync(cachePath), true);
+      assert.equal(cachedJson?.catalog?.groups?.[0]?.id, 'zcode-start-plan');
     } finally {
       core.dispose();
     }

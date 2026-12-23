@@ -97,9 +97,22 @@ test('mountMiniAppTools registers all 6 DSH tools, syncs dynamic SKILL.md & syst
     assert.match(promptText, /add_expense/);
     assert.match(promptText, /miniapp_call_skill/);
 
-    // Allow async skill file write to settle
-    await new Promise((r) => setTimeout(r, 40));
-    const skillMd = readFileSync(join(tempHome, 'skills', 'grassbag-miniapp-skills', 'SKILL.md'), 'utf8');
+    // Wait deterministically for async atomic SKILL.md write to settle under heavy concurrency
+    const skillMdPath = join(tempHome, 'skills', 'grassbag-miniapp-skills', 'SKILL.md');
+    const deadline = Date.now() + 3000;
+    let skillMd = '';
+    while (Date.now() < deadline) {
+      try {
+        const content = readFileSync(skillMdPath, 'utf8');
+        if (content.includes('记一笔账')) {
+          skillMd = content;
+          break;
+        }
+      } catch (err) {
+        if (err?.code !== 'ENOENT') throw err;
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
     assert.match(skillMd, /name: grassbag-miniapp-skills/);
     assert.match(skillMd, /记一笔账/);
 

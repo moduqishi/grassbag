@@ -53,7 +53,7 @@ function mapFsOpenError(err) {
   if (c === 'ELOOP' || c === 'EMLINK' || c === 'EFTYPE') return symlinkErr();
   if (c === 'ENOENT' || c === 'ENOTDIR') return new GbridgeError(404, 'gbridge/file_not_found', 'requested file does not exist');
   if (c === 'EACCES' || c === 'EPERM') return new GbridgeError(403, 'gbridge/file_access_denied', 'permission denied reading file');
-  if (c === 'EISDIR') return notRegularErr();
+  if (c === 'EISDIR' || c === 'ENOTREG') return notRegularErr();
   return err;
 }
 
@@ -1998,20 +1998,19 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     throw new GbridgeError(400, 'gbridge/validation_error', `unsupported file action: ${action}`);
   }, { domain: 'files' });
 
+  function throwArchiveError(err, fallbackCode, fallbackMsg) {
+    const mapped = mapFsOpenError(err);
+    if (mapped instanceof GbridgeError) throw mapped;
+    const status = typeof err?.status === 'number' ? err.status : 422;
+    throw new GbridgeError(status, fallbackCode, err?.message || fallbackMsg);
+  }
+
   router.get('/workspaces/:id/files/archive/list', async (_req, res, { params, searchParams, peer }) => {
     const path = searchParams.get('path');
     if (!path) throw new GbridgeError(400, 'gbridge/validation_error', 'query param path is required');
     const maxEntries = parseIntClamped(searchParams.get('maxEntries') ?? 2000, 2000, 1, 5000);
     const { dirPath } = await requireDirScope(params.id, searchParams.get('sessionId'), peer);
-    const { realBase, fullPath } = assertContainedWorkspacePath(dirPath, path);
-    let st;
-    try {
-      st = await stat(fullPath);
-    } catch (err) {
-      if (err?.code === 'ENOENT') throw new GbridgeError(404, 'gbridge/file_not_found', 'requested archive does not exist');
-      throw err;
-    }
-    if (!st.isFile()) throw new GbridgeError(400, 'gbridge/not_a_regular_file', 'requested path is not a regular file');
+    const { realBase, fullPath } = assertContainedWorkspaceLeafPath(dirPath, path);
     try {
       const { listArchiveFile } = await loadArchiveInspector();
       const archive = await listArchiveFile(fullPath, { maxEntries });
@@ -2021,8 +2020,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
         archive,
       });
     } catch (err) {
-      const status = typeof err?.status === 'number' ? err.status : 422;
-      throw new GbridgeError(status, 'gbridge/archive_inspect_failed', err?.message || 'failed to inspect archive');
+      throwArchiveError(err, 'gbridge/archive_inspect_failed', 'failed to inspect archive');
     }
   }, { domain: 'files' });
 
@@ -2033,14 +2031,13 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       throw new GbridgeError(400, 'gbridge/validation_error', 'query params path and entry are required');
     }
     const { dirPath } = await requireDirScope(params.id, searchParams.get('sessionId'), peer);
-    const { fullPath } = assertContainedWorkspacePath(dirPath, path);
+    const { fullPath } = assertContainedWorkspaceLeafPath(dirPath, path);
     try {
       const { readArchiveEntry } = await loadArchiveInspector();
       const extracted = await readArchiveEntry(fullPath, entry, { maxBytes: 8 * 1024 * 1024 });
       sendBinary(res, 200, extracted.bytes, 'application/octet-stream');
     } catch (err) {
-      const status = typeof err?.status === 'number' ? err.status : 422;
-      throw new GbridgeError(status, 'gbridge/archive_extract_failed', err?.message || 'failed to extract archive entry');
+      throwArchiveError(err, 'gbridge/archive_extract_failed', 'failed to extract archive entry');
     }
   }, { domain: 'files' });
 

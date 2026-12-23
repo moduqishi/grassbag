@@ -1826,6 +1826,49 @@ class RuntimeController private constructor(
         return containerEntryExists("usr/bin/adb")
     }
 
+    private fun verifyBundledAssetSha256(assetPath: String, expectedSha256: String) {
+        if (expectedSha256.isBlank()) return
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(131072)
+        bundled.openStream(assetPath)?.use { ins ->
+            while (true) {
+                val n = ins.read(buf)
+                if (n <= 0) break
+                digest.update(buf, 0, n)
+            }
+        } ?: error("无法读取 $assetPath")
+        val actual = digest.digest().joinToString("") { "%02x".format(it) }
+        if (!actual.equals(expectedSha256, ignoreCase = true)) {
+            throw java.io.IOException(
+                "Overlay SHA-256 mismatch before extraction ($assetPath): expected=$expectedSha256 got=$actual"
+            )
+        }
+    }
+
+    /**
+     * Safely overlays a bundled `.gbag` archive onto `ubuntuRoot` with zero partial/tampered
+     * residue: pre-verifies SHA-256 directly on the APK asset stream, then extracts into an
+     * isolated same-volume sibling staging directory inside `containersRoot` with full stream
+     * verification before atomically merging into `ubuntuRoot`.
+     */
+    private fun extractBundledOverlayIntoUbuntuRoot(
+        assetPath: String,
+        expectedSha256: String,
+        totalCompressedBytes: Long
+    ) {
+        verifyBundledAssetSha256(assetPath, expectedSha256)
+        bundled.openStream(assetPath)?.use { ins ->
+            TarGzExtractor.extractStreamWithOptions(
+                compressedStream = ins,
+                destDir = ubuntuRoot,
+                expectedSha256 = expectedSha256,
+                totalCompressedBytes = totalCompressedBytes,
+                freshDir = false,
+                stageOverlay = true
+            )
+        } ?: error("无法读取 $assetPath")
+    }
+
     /**
      * Atomically overlays pre-installed Ubuntu 24.04 ARM64 `adb` (`runtime/adb-arm64.gbag`) into
      * `ubuntuRoot` on fresh deployments and APK updates without re-downloading `base-arm64.gbag`.
@@ -1848,15 +1891,11 @@ class RuntimeController private constructor(
                     mkdirs()
                     runCatching { Os.chmod(absolutePath, 0x1C0) } // 0700
                 }
-                bundled.openStream(assetPath)?.use { ins ->
-                    TarGzExtractor.extractStream(
-                        compressedStream = ins,
-                        destDir = ubuntuRoot,
-                        expectedSha256 = wantSha,
-                        totalCompressedBytes = art.optLong("bytes", 0L),
-                        freshDir = false
-                    )
-                } ?: error("无法读取 $assetPath")
+                extractBundledOverlayIntoUbuntuRoot(
+                    assetPath = assetPath,
+                    expectedSha256 = wantSha,
+                    totalCompressedBytes = art.optLong("bytes", 0L)
+                )
                 val adbElf = File(ubuntuRoot, "usr/lib/android-sdk/platform-tools/adb")
                 if (adbElf.isFile) {
                     runCatching { Os.chmod(adbElf.absolutePath, 0x1ED) } // 0755
@@ -1906,15 +1945,11 @@ class RuntimeController private constructor(
             val needOverlay = !isContainerAgentCliReady() || (wantSha.isNotEmpty() && wantSha != prevSha)
             if (!needOverlay) return true
             return runCatching {
-                bundled.openStream(assetPath)?.use { ins ->
-                    TarGzExtractor.extractStream(
-                        compressedStream = ins,
-                        destDir = ubuntuRoot,
-                        expectedSha256 = wantSha,
-                        totalCompressedBytes = art.optLong("bytes", 0L),
-                        freshDir = false
-                    )
-                } ?: error("无法读取 $assetPath")
+                extractBundledOverlayIntoUbuntuRoot(
+                    assetPath = assetPath,
+                    expectedSha256 = wantSha,
+                    totalCompressedBytes = art.optLong("bytes", 0L)
+                )
                 if (wantSha.isNotEmpty()) {
                     updateMeta { it.put("agentCliToolkitSha256", wantSha) }
                 }

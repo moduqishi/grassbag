@@ -3,18 +3,15 @@ import {
   existsSync,
   lstatSync,
   readdirSync,
-  readFileSync,
   realpathSync,
-  renameSync,
   rmdirSync,
   rmSync,
-  unlinkSync,
-  writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { ignoreCleanupError } from './diagnostics.js';
+import { isStrictlyWithinRoot, readRegularFileBoundedSync, writeFileAtomicSafeSync } from './safe-fs.js';
 
 const SEGMENT_STORE_APP_ID = 1146310723; // 0x44535043 ('DSPC')
 const SESSION_QUERY_APP_ID = 1146308689; // 'DSQI'
@@ -22,6 +19,10 @@ const HEX_64_RE = /^[a-f0-9]{64}$/i;
 const ATTACHMENT_ID_SCAN_RE = /"(?:attachmentId|sha256)"\s*:\s*"(?:sha256:)?([a-f0-9]{64})"/gi;
 const ATTACHMENT_PATH_SCAN_RE = /attachments\/v1\/(?:objects|file-objects|files|blobs)\/[a-f0-9]{2}\/([a-f0-9]{64})/gi;
 const SAFE_SQL_IDENT_RE = /^[a-z][a-z0-9_]*$/;
+const SAFE_ARCHIVE_NAME_RE = /^[A-Za-z0-9._-]+$/;
+const MAX_COLD_ARCHIVE_COMPRESSED_BYTES = 16 * 1024 * 1024;
+const MAX_COLD_ARCHIVE_DECOMPRESSED_BYTES = 32 * 1024 * 1024;
+const MAX_FLAT_STORAGE_JSON_BYTES = 16 * 1024 * 1024;
 
 let cachedSqliteMod = undefined;
 let cachedZlibMod = undefined;
@@ -122,6 +123,25 @@ function deleteMatchedDigests(text, remaining) {
   }
 }
 
+function isSafeArchiveSegment(name) {
+  return (
+    typeof name === 'string' &&
+    name.length > 0 &&
+    name.length <= 200 &&
+    name !== '.' &&
+    name !== '..' &&
+    !name.includes('..') &&
+    SAFE_ARCHIVE_NAME_RE.test(name)
+  );
+}
+
+function resolveSafeColdArchivePath(archiveDir, archiveName) {
+  if (!archiveDir || !isSafeArchiveSegment(archiveName)) return null;
+  const root = resolve(archiveDir);
+  const candidate = resolve(root, `${archiveName}.jsonl.zst`);
+  return isStrictlyWithinRoot(candidate, root) ? candidate : null;
+}
+
 function decodeSqliteEventPayload(codec, data) {
   try {
     if (codec === 0 && typeof data === 'string') return data;
@@ -134,7 +154,7 @@ function decodeSqliteEventPayload(codec, data) {
       const bytes = Buffer.isBuffer(data)
         ? data
         : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-      return decompress(bytes).toString('utf8');
+      return decompress(bytes, { maxOutputLength: MAX_COLD_ARCHIVE_DECOMPRESSED_BYTES }).toString('utf8');
     }
   } catch {
     return '';
@@ -143,13 +163,13 @@ function decodeSqliteEventPayload(codec, data) {
 }
 
 function decodeColdArchiveTextSync(archiveFilePath) {
+  if (!archiveFilePath) return '';
   try {
-    if (!existsSync(archiveFilePath)) return '';
-    const raw = readFileSync(archiveFilePath);
-    if (!raw || raw.length === 0) return '';
+    const raw = readRegularFileBoundedSync(archiveFilePath, MAX_COLD_ARCHIVE_COMPRESSED_BYTES, { rejectEmpty: true });
+    if (!raw) return '';
     const decompress = getZstdDecompressSync();
     if (typeof decompress !== 'function') return '';
-    return decompress(raw).toString('utf8');
+    return decompress(raw, { maxOutputLength: MAX_COLD_ARCHIVE_DECOMPRESSED_BYTES }).toString('utf8');
   } catch {
     return '';
   }
@@ -453,8 +473,9 @@ function executeSqliteSegmentStorePurgeOnDb(
             )
             .all(sid);
           for (const cr of coldRows) {
-            if (typeof cr.archive === 'string' && cr.archive) {
-              const coldText = decodeColdArchiveTextSync(join(archiveDir, `${cr.archive}.jsonl.zst`));
+            const archivePath = resolveSafeColdArchivePath(archiveDir, cr.archive);
+            if (archivePath) {
+              const coldText = decodeColdArchiveTextSync(archivePath);
               if (coldText) {
                 scanAttachmentDigests(coldText, {
                   digestsOut: harvestedDigestsOut,
@@ -565,7 +586,7 @@ function executeSqliteSegmentStorePurgeOnDb(
               .prepare(`SELECT archive FROM cold_segments WHERE segment_id IN (${segPh})`)
               .all(...deletableSegs);
             for (const cr of coldRows) {
-              if (typeof cr.archive === 'string' && cr.archive) {
+              if (resolveSafeColdArchivePath(archiveDir, cr.archive)) {
                 result.evictedArchives.push(cr.archive);
               }
             }
@@ -634,7 +655,7 @@ function executeSqliteSegmentStorePurgeOnDb(
       for (const fr of frameRows) {
         try {
           const bytes = Number(fr.codec) === 1 && typeof decompress === 'function'
-            ? decompress(fr.payload)
+            ? decompress(fr.payload, { maxOutputLength: MAX_COLD_ARCHIVE_DECOMPRESSED_BYTES })
             : fr.payload;
           const text = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8');
           scanAttachmentDigests(text, { digestsOut: harvestedDigestsOut });
@@ -734,18 +755,27 @@ function removeSegmentRoutingAndLockArtifactsSync(dshHome, sqlitePath, targetSid
     }
   }
 
-  for (const archive of evictedArchives) {
-    if (!archive) continue;
+  let coldDirSafe = false;
+  try {
+    coldDirSafe = lstatSync(coldDir).isDirectory();
+  } catch {
+    coldDirSafe = false;
+  }
+  if (coldDirSafe) {
+    for (const archive of evictedArchives) {
+      const archivePath = resolveSafeColdArchivePath(coldDir, archive);
+      if (!archivePath) continue;
+      try {
+        rmSync(archivePath, { force: true });
+      } catch (err) {
+        ignoreCleanupError(err);
+      }
+    }
     try {
-      rmSync(join(coldDir, `${archive}.jsonl.zst`), { force: true });
+      rmdirSync(coldDir);
     } catch (err) {
       ignoreCleanupError(err);
     }
-  }
-  try {
-    rmdirSync(coldDir);
-  } catch (err) {
-    ignoreCleanupError(err);
   }
 }
 
@@ -917,8 +947,9 @@ function scanSurvivingSqliteEventsOnDb(db, sqlitePath, remaining, excludedSids) 
     }
     if (sawCold && coldStmt && remaining.size > 0) {
       const cr = coldStmt.get(segId);
-      if (typeof cr?.archive === 'string' && cr.archive) {
-        const coldText = decodeColdArchiveTextSync(join(archiveDir, `${cr.archive}.jsonl.zst`));
+      const archivePath = resolveSafeColdArchivePath(archiveDir, cr?.archive);
+      if (archivePath) {
+        const coldText = decodeColdArchiveTextSync(archivePath);
         if (coldText) deleteMatchedDigests(coldText, remaining);
       }
     }
@@ -1223,12 +1254,9 @@ function scrubTargetSidsFromJsonValue(val, targetSids, isScratchPathFn) {
 }
 
 function writeJsonAtomicSync(filePath, data) {
-  const tmp = `${filePath}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`;
   try {
-    writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
-    renameSync(tmp, filePath);
+    writeFileAtomicSafeSync(filePath, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8' });
   } catch (err) {
-    try { unlinkSync(tmp); } catch (cleanupErr) { ignoreCleanupError(cleanupErr); }
     ignoreCleanupError(err);
   }
 }
@@ -1245,21 +1273,20 @@ export function scrubFlatStorageJsonFilesSync({
 } = {}) {
   if (!dshHome || !targetSids || targetSids.size === 0) return;
   const storagesDir = join(dshHome, 'storages');
-  if (!existsSync(storagesDir)) return;
+  try {
+    if (!lstatSync(storagesDir).isDirectory()) return;
+  } catch {
+    return;
+  }
 
   const files = ['session_projcache.json', 'message_feedback.json'];
   if (scrubWorkspaceJson) files.push('workspace.json');
 
   for (const fileName of files) {
     const filePath = join(storagesDir, fileName);
-    if (!existsSync(filePath)) continue;
-    let raw = '';
-    try {
-      raw = readFileSync(filePath, 'utf8');
-    } catch {
-      continue;
-    }
-    if (!raw) continue;
+    const rawBuf = readRegularFileBoundedSync(filePath, MAX_FLAT_STORAGE_JSON_BYTES, { rejectEmpty: true });
+    if (!rawBuf) continue;
+    const raw = rawBuf.toString('utf8');
     const checkScratch = fileName === 'workspace.json' ? isScratchPathFn : null;
     const mightContainSid = [...targetSids].some((sid) => sid && raw.includes(sid));
     const mightContainScratch = Boolean(checkScratch && raw.includes('ephem-'));

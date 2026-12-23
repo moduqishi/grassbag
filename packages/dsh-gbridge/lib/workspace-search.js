@@ -1,9 +1,10 @@
 import { execFile, spawn } from 'node:child_process';
 import { existsSync, lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs';
-import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { lstat, open, readdir, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { GbridgeError } from './http-util.js';
+import { OPEN_NOFOLLOW, OPEN_READ_NONBLOCK_FLAGS, readFdBounded } from './safe-fs.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -1207,27 +1208,28 @@ async function scanSingleFileNode({
   if (signal?.aborted) {
     throw createSearchAbortedError();
   }
-  let st;
-  try {
-    st = await stat(fullFilePath);
-  } catch {
-    return { truncated: false, hitLimit: false };
-  }
-  if (!st.isFile() || st.size === 0 || st.size > maxFileBytes) {
-    return { truncated: false, hitLimit: false };
-  }
-  if (signal?.aborted) {
-    throw createSearchAbortedError();
-  }
-
+  let fh = null;
   let buf;
   try {
-    buf = await readFile(fullFilePath, signal ? { signal } : undefined);
+    if (!OPEN_NOFOLLOW && (await lstat(fullFilePath)).isSymbolicLink()) {
+      return { truncated: false, hitLimit: false };
+    }
+    fh = await open(fullFilePath, OPEN_READ_NONBLOCK_FLAGS);
+    const st = await fh.stat();
+    if (!st.isFile() || !Number.isFinite(st.size) || st.size === 0 || st.size > maxFileBytes) {
+      return { truncated: false, hitLimit: false };
+    }
+    if (signal?.aborted) {
+      throw createSearchAbortedError();
+    }
+    buf = await readFdBounded(fh, maxFileBytes);
   } catch (err) {
-    if (signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') {
+    if (signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR' || err?.code === 'gbridge/search_aborted') {
       throw createSearchAbortedError();
     }
     return { truncated: false, hitLimit: false };
+  } finally {
+    if (fh) await fh.close().catch(() => {});
   }
   if (signal?.aborted) {
     throw createSearchAbortedError();

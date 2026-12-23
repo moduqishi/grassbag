@@ -473,10 +473,16 @@ class _ScRegExp {
 
 /// ES6 `Proxy(target, handler)` runtime wrapper.
 class _ScProxy {
-  _ScProxy(this.target, this.handler);
+  _ScProxy(this.target, this.handler, {int? proxyDepth})
+      : proxyDepth = proxyDepth ??
+            ((target is _ScProxy ? target.proxyDepth : 0) >
+                    (handler is _ScProxy ? handler.proxyDepth : 0)
+                ? (target is _ScProxy ? target.proxyDepth : 0) + 1
+                : (handler is _ScProxy ? handler.proxyDepth : 0) + 1);
 
   final Object target;
-  final Map<String, Object?> handler;
+  final Object handler;
+  final int proxyDepth;
   bool revoked = false;
 }
 
@@ -938,9 +944,22 @@ class ScriptingEngine extends ChangeNotifier {
   static const int _maxBufferLength = 1 << 20;
   static const int _maxTraversalNodes = 65536;
   static const int _maxJsonDepth = 128;
+  static const int _maxProxyDepth = 64;
+  static const int _maxPromiseCombinatorItems = 65536;
+  static const int _maxBigIntBits = 65536;
+  static const int _maxBigIntStringLength = 131072;
   static const int maxActiveTimers = 256;
+  static const int maxPendingMicrotasks = 4096;
+  static const int maxMicrotasksPerTurn = 2048;
+  static final BigInt _minDartInt64 = BigInt.parse('-9223372036854775808');
+  static final BigInt _maxDartInt64 = BigInt.parse('9223372036854775807');
   int _steps = 0;
   int _lastRenderSteps = 0;
+  int _proxyRecursionDepth = 0;
+  int _pendingMicrotasks = 0;
+  int _microtasksThisTurn = 0;
+  bool _microtaskCircuitLoggedThisTurn = false;
+  Timer? _microtaskTurnResetTimer;
   Map<String, Object?>? _cachedScriptingExports;
   bool _disposed = false;
   bool _renderScheduled = false;
@@ -1138,6 +1157,123 @@ class ScriptingEngine extends ChangeNotifier {
 
   @visibleForTesting
   int get lastRenderSteps => _lastRenderSteps;
+
+  @visibleForTesting
+  int get pendingMicrotaskCount => _pendingMicrotasks;
+
+  @visibleForTesting
+  int get microtasksThisTurn => _microtasksThisTurn;
+
+  void _resetMicrotaskTurnCounter() {
+    _microtasksThisTurn = 0;
+    _microtaskCircuitLoggedThisTurn = false;
+  }
+
+  void _ensureMicrotaskTurnResetScheduled() {
+    if (_disposed || _microtaskTurnResetTimer != null) return;
+    _microtaskTurnResetTimer = Timer(Duration.zero, () {
+      _microtaskTurnResetTimer = null;
+      _resetMicrotaskTurnCounter();
+    });
+  }
+
+  void _recordMicrotaskCircuitError(_ScriptingResourceLimitError err) {
+    _lastError = err.message;
+    if (!_microtaskCircuitLoggedThisTurn) {
+      _microtaskCircuitLoggedThisTurn = true;
+      logConsole('error', ['微任务熔断:', err.message]);
+      _scheduleNotify();
+    }
+  }
+
+  _ScriptingResourceLimitError? _tryReserveMicrotaskSlot(String source) {
+    if (_disposed) return null;
+    _ensureMicrotaskTurnResetScheduled();
+    if (_pendingMicrotasks >= maxPendingMicrotasks) {
+      final err = _ScriptingResourceLimitError(
+        '$source: 待执行微任务数量超过安全上限 ($maxPendingMicrotasks)，已自动中止',
+      );
+      _recordMicrotaskCircuitError(err);
+      return err;
+    }
+    if (_microtasksThisTurn >= maxMicrotasksPerTurn) {
+      final err = _ScriptingResourceLimitError(
+        '$source: 单轮微任务执行次数超过安全上限 ($maxMicrotasksPerTurn)，可能存在无限微任务死循环，已自动中止',
+      );
+      _recordMicrotaskCircuitError(err);
+      return err;
+    }
+    _pendingMicrotasks++;
+    return null;
+  }
+
+  void _reserveMicrotaskSlot(String source) {
+    final err = _tryReserveMicrotaskSlot(source);
+    if (err != null) throw err;
+  }
+
+  bool _beginReservedMicrotask(String source, {bool rethrowLimit = false}) {
+    if (_pendingMicrotasks > 0) _pendingMicrotasks--;
+    if (_disposed) return false;
+    _ensureMicrotaskTurnResetScheduled();
+    if (++_microtasksThisTurn > maxMicrotasksPerTurn) {
+      final err = _ScriptingResourceLimitError(
+        '$source: 单轮微任务执行次数超过安全上限 ($maxMicrotasksPerTurn)，可能存在无限微任务死循环，已自动中止',
+      );
+      _recordMicrotaskCircuitError(err);
+      if (rethrowLimit) throw err;
+      return false;
+    }
+    return true;
+  }
+
+  void _enqueueJsMicrotask(
+    ScriptingCallable cb,
+    List<Object?> extra,
+    String source,
+  ) {
+    if (_disposed) return;
+    _reserveMicrotaskSlot(source);
+    scheduleMicrotask(() {
+      if (!_beginReservedMicrotask(source)) return;
+      unawaited(invokeCallback(cb, extra));
+    });
+  }
+
+  T _withProxyGuard<T>(T Function() action) {
+    _tickStep();
+    if (_proxyRecursionDepth >= _maxProxyDepth) {
+      _throwJsRangeError('Maximum proxy call stack size exceeded');
+    }
+    _proxyRecursionDepth++;
+    try {
+      return action();
+    } finally {
+      _proxyRecursionDepth--;
+    }
+  }
+
+  ScriptingCallable? _getProxyTrap(_ScProxy proxy, String trapName) {
+    final handler = proxy.handler;
+    final Object? rawTrap;
+    if (handler is _ScProxy) {
+      rawTrap = _getProperty(handler, trapName);
+    } else if (handler is Map) {
+      rawTrap = handler[trapName];
+    } else {
+      return null;
+    }
+    if (rawTrap == null) return null;
+    final fn = _asCallable(rawTrap);
+    if (fn == null) {
+      _throwJsTypeError("'$trapName' on proxy: trap returned non-callable value");
+    }
+    return fn;
+  }
+
+  static bool _isJsObject(Object? v) {
+    return v != null && v is! bool && v is! num && v is! String && v is! BigInt;
+  }
 
   void _markSlotDirty(String slotKey) {
     _dirtySlotKeys.add(slotKey);
@@ -3504,6 +3640,7 @@ class ScriptingEngine extends ChangeNotifier {
           if (thisObj is List) return '[object Array]';
           if (thisObj is String) return '[object String]';
           if (thisObj is num) return '[object Number]';
+          if (thisObj is BigInt) return '[object BigInt]';
           if (thisObj is bool) return '[object Boolean]';
           if (thisObj is ScriptingCallable) return '[object Function]';
           if (thisObj is _ScRegExp || thisObj is RegExp) return '[object RegExp]';
@@ -3729,9 +3866,109 @@ class ScriptingEngine extends ChangeNotifier {
           ),
         );
 
-    List<Object?>? extractPromiseIterable(Object? raw) {
-      if (raw is String) return _iterateStringCodePoints(raw);
-      return _extractIterable(raw);
+    List<Object?>? extractPromiseIterable(Object? raw, String methodName) {
+      _tickStep();
+      if (raw == null) return null;
+      void checkLimit(int len) {
+        if (len > _maxPromiseCombinatorItems) {
+          _throwJsRangeError(
+            '$methodName: maximum iterable length exceeded ($_maxPromiseCombinatorItems)',
+          );
+        }
+      }
+
+      if (raw is String) {
+        if (raw.length > _maxPromiseCombinatorItems * 2) {
+          _throwJsRangeError(
+            '$methodName: maximum iterable length exceeded ($_maxPromiseCombinatorItems)',
+          );
+        }
+        final out = <Object?>[];
+        var i = 0;
+        while (i < raw.length) {
+          if ((out.length & 0x3F) == 0) _tickStep();
+          if (out.length >= _maxPromiseCombinatorItems) {
+            _throwJsRangeError(
+              '$methodName: maximum iterable length exceeded ($_maxPromiseCombinatorItems)',
+            );
+          }
+          final cu = raw.codeUnitAt(i);
+          if (cu >= 0xD800 && cu <= 0xDBFF && i + 1 < raw.length) {
+            final next = raw.codeUnitAt(i + 1);
+            if (next >= 0xDC00 && next <= 0xDFFF) {
+              out.add(raw.substring(i, i + 2));
+              i += 2;
+              continue;
+            }
+          }
+          out.add(raw[i]);
+          i++;
+        }
+        return out;
+      }
+      if (raw is List) {
+        checkLimit(raw.length);
+        return raw.cast<Object?>();
+      }
+      if (raw is Map) {
+        if (raw['__gb_map__'] is Map<Object?, Object?>) {
+          final m = raw['__gb_map__'] as Map<Object?, Object?>;
+          checkLimit(m.length);
+          _consumeSteps(m.length >> 4);
+          return [for (final e in m.entries) <Object?>[_denormalizeMapKey(e.key), e.value]];
+        }
+        if (raw['__gb_set__'] is Set<Object?>) {
+          final s = raw['__gb_set__'] as Set<Object?>;
+          checkLimit(s.length);
+          _consumeSteps(s.length >> 4);
+          return [for (final k in s) _denormalizeMapKey(k)];
+        }
+        if (raw['__gb_uint8__'] is List<int>) {
+          final bytes = raw['__gb_uint8__'] as List<int>;
+          checkLimit(bytes.length);
+          _consumeSteps(bytes.length >> 4);
+          return List<Object?>.from(bytes);
+        }
+        if (raw['__gb_usp__'] is List<List<String>>) {
+          final pairs = raw['__gb_usp__'] as List<List<String>>;
+          checkLimit(pairs.length);
+          _consumeSteps(pairs.length >> 4);
+          return [for (final pair in pairs) <Object?>[pair[0], pair[1]]];
+        }
+        if (raw['__gb_headers__'] is Map<String, String>) {
+          final h = raw['__gb_headers__'] as Map<String, String>;
+          checkLimit(h.length);
+          _consumeSteps(h.length >> 4);
+          return [for (final e in h.entries) <Object?>[e.key, e.value]];
+        }
+        if (raw['__gb_formdata__'] is List<List<Object?>>) {
+          final f = raw['__gb_formdata__'] as List<List<Object?>>;
+          checkLimit(f.length);
+          _consumeSteps(f.length >> 4);
+          return [for (final pair in f) <Object?>[pair[0], pair[1]]];
+        }
+        final iterMethod = raw['Symbol(Symbol.iterator)'];
+        if (iterMethod is ScriptingCallable) {
+          final iterator = iterMethod.callSync(const [], thisObj: raw);
+          if (iterator is Map && iterator['next'] is ScriptingCallable) {
+            final nextFn = iterator['next'] as ScriptingCallable;
+            final out = <Object?>[];
+            while (true) {
+              _tickStep();
+              final step = nextFn.callSync(const [], thisObj: iterator);
+              if (step is! Map || _isTruthy(step['done'])) break;
+              if (out.length >= _maxPromiseCombinatorItems) {
+                _throwJsRangeError(
+                  '$methodName: maximum iterable length exceeded ($_maxPromiseCombinatorItems)',
+                );
+              }
+              out.add(step['value']);
+            }
+            return out;
+          }
+        }
+      }
+      return null;
     }
 
     env.define('Promise', <String, Object?>{
@@ -3761,6 +3998,7 @@ class ScriptingEngine extends ChangeNotifier {
         try {
           executor.callSync([resolveFn, rejectFn]);
         } catch (err) {
+          if (err is _ScriptingResourceLimitError) rethrow;
           if (!completer.isCompleted) completer.completeError(err);
         }
         return ScriptingPromise(completer.future);
@@ -3788,6 +4026,7 @@ class ScriptingEngine extends ChangeNotifier {
           if (result is Future) return ScriptingPromise(result.then<Object?>((v) => v));
           return ScriptingPromise(Future<Object?>.value(result));
         } catch (err) {
+          if (err is _ScriptingResourceLimitError) rethrow;
           return ScriptingPromise(Future<Object?>.error(err));
         }
       }),
@@ -3819,8 +4058,9 @@ class ScriptingEngine extends ChangeNotifier {
       'all': ScriptingHostFunction.sync((a) {
         final List<Object?>? list;
         try {
-          list = extractPromiseIterable(a.firstOrNull);
+          list = extractPromiseIterable(a.firstOrNull, 'Promise.all');
         } catch (err) {
+          if (err is _ScriptingResourceLimitError) rethrow;
           return ScriptingPromise(Future<Object?>.error(err));
         }
         if (list == null) {
@@ -3833,9 +4073,11 @@ class ScriptingEngine extends ChangeNotifier {
         final results = List<Object?>.filled(list.length, null);
         var remaining = list.length;
         for (var i = 0; i < list.length; i++) {
+          _tickStep();
           final idx = i;
           toPromiseFuture(list[idx]).then(
             (val) {
+              if (_disposed) return;
               results[idx] = val;
               remaining--;
               if (remaining == 0 && !completer.isCompleted) {
@@ -3843,6 +4085,7 @@ class ScriptingEngine extends ChangeNotifier {
               }
             },
             onError: (Object err, StackTrace st) {
+              if (_disposed) return;
               if (!completer.isCompleted) {
                 completer.completeError(err, st);
               }
@@ -3854,8 +4097,9 @@ class ScriptingEngine extends ChangeNotifier {
       'allSettled': ScriptingHostFunction.sync((a) {
         final List<Object?>? list;
         try {
-          list = extractPromiseIterable(a.firstOrNull);
+          list = extractPromiseIterable(a.firstOrNull, 'Promise.allSettled');
         } catch (err) {
+          if (err is _ScriptingResourceLimitError) rethrow;
           return ScriptingPromise(Future<Object?>.error(err));
         }
         if (list == null) {
@@ -3868,9 +4112,11 @@ class ScriptingEngine extends ChangeNotifier {
         final results = List<Object?>.filled(list.length, null);
         var remaining = list.length;
         for (var i = 0; i < list.length; i++) {
+          _tickStep();
           final idx = i;
           toPromiseFuture(list[idx]).then(
             (val) {
+              if (_disposed) return;
               results[idx] = <String, Object?>{'status': 'fulfilled', 'value': val};
               remaining--;
               if (remaining == 0 && !completer.isCompleted) {
@@ -3878,6 +4124,11 @@ class ScriptingEngine extends ChangeNotifier {
               }
             },
             onError: (Object err, StackTrace st) {
+              if (_disposed) return;
+              if (err is _ScriptingResourceLimitError) {
+                if (!completer.isCompleted) completer.completeError(err, st);
+                return;
+              }
               final reason = _unwrapJsError(err);
               results[idx] = <String, Object?>{'status': 'rejected', 'reason': reason};
               remaining--;
@@ -3892,8 +4143,9 @@ class ScriptingEngine extends ChangeNotifier {
       'race': ScriptingHostFunction.sync((a) {
         final List<Object?>? list;
         try {
-          list = extractPromiseIterable(a.firstOrNull);
+          list = extractPromiseIterable(a.firstOrNull, 'Promise.race');
         } catch (err) {
+          if (err is _ScriptingResourceLimitError) rethrow;
           return ScriptingPromise(Future<Object?>.error(err));
         }
         if (list == null) {
@@ -3904,11 +4156,14 @@ class ScriptingEngine extends ChangeNotifier {
         }
         final completer = Completer<Object?>();
         for (final item in list) {
+          _tickStep();
           toPromiseFuture(item).then(
             (val) {
+              if (_disposed) return;
               if (!completer.isCompleted) completer.complete(val);
             },
             onError: (Object err, StackTrace st) {
+              if (_disposed) return;
               if (!completer.isCompleted) completer.completeError(err, st);
             },
           );
@@ -3918,8 +4173,9 @@ class ScriptingEngine extends ChangeNotifier {
       'any': ScriptingHostFunction.sync((a) {
         final List<Object?>? list;
         try {
-          list = extractPromiseIterable(a.firstOrNull);
+          list = extractPromiseIterable(a.firstOrNull, 'Promise.any');
         } catch (err) {
+          if (err is _ScriptingResourceLimitError) rethrow;
           return ScriptingPromise(Future<Object?>.error(err));
         }
         if (list == null) {
@@ -3934,14 +4190,21 @@ class ScriptingEngine extends ChangeNotifier {
         final errors = List<Object?>.filled(list.length, null);
         var remaining = list.length;
         for (var i = 0; i < list.length; i++) {
+          _tickStep();
           final idx = i;
           toPromiseFuture(list[idx]).then(
             (val) {
+              if (_disposed) return;
               if (!completer.isCompleted) {
                 completer.complete(val);
               }
             },
             onError: (Object err, StackTrace st) {
+              if (_disposed) return;
+              if (err is _ScriptingResourceLimitError) {
+                if (!completer.isCompleted) completer.completeError(err, st);
+                return;
+              }
               errors[idx] = _unwrapJsError(err);
               remaining--;
               if (remaining == 0 && !completer.isCompleted) {
@@ -4208,27 +4471,30 @@ class ScriptingEngine extends ChangeNotifier {
       '__ctor__': ScriptingHostFunction.sync((a) => _createJsWeakSet(a.firstOrNull)),
     });
 
+    _ScProxy createProxy(List<Object?> a) {
+      if (a.length < 2 || !_isJsObject(a[0]) || !_isJsObject(a[1])) {
+        _throwJsTypeError('Cannot create proxy with a non-object as target or handler');
+      }
+      final target = a[0]!;
+      final handler = a[1]!;
+      if ((target is _ScProxy && target.revoked) ||
+          (handler is _ScProxy && handler.revoked)) {
+        _throwJsTypeError('Cannot create proxy with a revoked proxy as target or handler');
+      }
+      final targetDepth = target is _ScProxy ? target.proxyDepth : 0;
+      final handlerDepth = handler is _ScProxy ? handler.proxyDepth : 0;
+      final depth = (targetDepth > handlerDepth ? targetDepth : handlerDepth) + 1;
+      if (depth > _maxProxyDepth) {
+        _throwJsRangeError('Maximum proxy nesting depth exceeded ($_maxProxyDepth)');
+      }
+      return _ScProxy(target, handler, proxyDepth: depth);
+    }
+
     env.define('Proxy', <String, Object?>{
       '__gb_builtin_type__': 'Proxy',
-      '__ctor__': ScriptingHostFunction.sync((a) {
-        if (a.length < 2 || a[0] == null || a[1] is! Map) {
-          throw _JsThrown(<String, Object?>{
-            '__gb_error__': true,
-            'name': 'TypeError',
-            'message': 'Cannot create proxy with a non-object as target or handler',
-          });
-        }
-        return _ScProxy(a[0]!, Map<String, Object?>.from(a[1] as Map));
-      }),
+      '__ctor__': ScriptingHostFunction.sync((a) => createProxy(a)),
       'revocable': ScriptingHostFunction.sync((a) {
-        if (a.length < 2 || a[0] == null || a[1] is! Map) {
-          throw _JsThrown(<String, Object?>{
-            '__gb_error__': true,
-            'name': 'TypeError',
-            'message': 'Cannot create proxy with a non-object as target or handler',
-          });
-        }
-        final proxy = _ScProxy(a[0]!, Map<String, Object?>.from(a[1] as Map));
+        final proxy = createProxy(a);
         return <String, Object?>{
           'proxy': proxy,
           'revoke': ScriptingHostFunction.sync((_) {
@@ -4515,35 +4781,65 @@ class ScriptingEngine extends ChangeNotifier {
     env.define('AbortController', _buildAbortControllerCtor());
     env.define('AbortSignal', _buildAbortSignalNamespace());
 
+    int parseBigIntBitsArg(Object? rawBits) {
+      if (rawBits == null) return 0;
+      final n = _jsToNumber(rawBits);
+      if (n.isNaN) return 0;
+      if (n.isInfinite) {
+        return n.isNegative ? 0 : _maxBigIntBits;
+      }
+      final trunc = n.truncateToDouble();
+      if (trunc <= 0) return 0;
+      if (trunc > _maxBigIntBits) {
+        _throwJsRangeError('BigInt bit width exceeds safe maximum ($_maxBigIntBits)');
+      }
+      return trunc.toInt();
+    }
+
+    BigInt toBigIntArg(Object? raw) {
+      final prim = (raw is List || raw is Map) ? _toPrimitive(raw, onStep: _tickStep) : raw;
+      if (prim == null) return BigInt.zero;
+      if (prim is BigInt) return prim;
+      if (prim is int) return BigInt.from(prim);
+      if (prim is bool) return prim ? BigInt.one : BigInt.zero;
+      if (prim is double) {
+        if (!prim.isFinite) return BigInt.from(_toSafeInt(prim));
+        return BigInt.from(prim.truncateToDouble());
+      }
+      if (prim is String) {
+        return _parseJsBigIntString(prim);
+      }
+      return BigInt.zero;
+    }
+
     env.define('BigInt', <String, Object?>{
       '__gb_builtin_type__': 'BigInt',
       '__call__': ScriptingHostFunction.sync((a) {
-        final v = a.firstOrNull;
+        final raw = a.firstOrNull;
+        final v = (raw is List || raw is Map) ? _toPrimitive(raw, onStep: _tickStep) : raw;
+        if (v is BigInt) return _compactBigInt(v);
         if (v is int) return v;
-        if (v is num) return _toSafeInt(v);
+        if (v is bool) return v ? 1 : 0;
+        if (v is num) {
+          if (!v.isFinite) return _toSafeInt(v);
+          return _compactBigInt(BigInt.from(v.truncateToDouble()));
+        }
         if (v is String) {
-          final clean = v.trim();
-          if (clean.startsWith('0x') || clean.startsWith('0X')) {
-            return int.tryParse(clean.substring(2), radix: 16) ?? 0;
-          }
-          return int.tryParse(clean) ?? 0;
+          return _compactBigInt(_parseJsBigIntString(v));
         }
         return 0;
       }),
       'asUintN': ScriptingHostFunction.sync((a) {
-        final bits = a.isNotEmpty ? _toSafeInt(a[0], min: 0, max: 63) : 64;
-        final v = a.length > 1 ? _toSafeInt(a[1]) : 0;
+        final bits = a.isNotEmpty ? parseBigIntBitsArg(a[0]) : 0;
         if (bits == 0) return 0;
-        return bits >= 63 ? v : (v & ((1 << bits) - 1));
+        final v = a.length > 1 ? toBigIntArg(a[1]) : BigInt.zero;
+        return _compactBigInt(v.toUnsigned(bits));
       }),
       'asIntN': ScriptingHostFunction.sync((a) {
-        final bits = a.isNotEmpty ? _toSafeInt(a[0], min: 0, max: 63) : 64;
-        final v = a.length > 1 ? _toSafeInt(a[1]) : 0;
+        final bits = a.isNotEmpty ? parseBigIntBitsArg(a[0]) : 0;
         if (bits == 0) return 0;
-        if (bits >= 63) return v;
-        final mask = (1 << bits) - 1;
-        final masked = v & mask;
-        return (masked & (1 << (bits - 1))) != 0 ? masked - (1 << bits) : masked;
+        final v = a.length > 1 ? toBigIntArg(a[1]) : BigInt.zero;
+        return _compactBigInt(v.toSigned(bits));
       }),
     });
 
@@ -4986,7 +5282,9 @@ class ScriptingEngine extends ChangeNotifier {
       final id = _nextTimerId++;
       _timers[id] = Timer(Duration(milliseconds: ms), () {
         _timers.remove(id);
-        if (!_disposed) unawaited(invokeCallback(cb, extra));
+        if (_disposed) return;
+        _resetMicrotaskTurnCounter();
+        unawaited(invokeCallback(cb, extra));
       });
       return id;
     }));
@@ -5006,7 +5304,9 @@ class ScriptingEngine extends ChangeNotifier {
       final extra = args.length > 2 ? args.sublist(2) : const <Object?>[];
       final id = _nextTimerId++;
       _timers[id] = Timer.periodic(Duration(milliseconds: ms), (_) {
-        if (!_disposed) unawaited(invokeCallback(cb, extra));
+        if (_disposed) return;
+        _resetMicrotaskTurnCounter();
+        unawaited(invokeCallback(cb, extra));
       });
       return id;
     }));
@@ -5026,7 +5326,9 @@ class ScriptingEngine extends ChangeNotifier {
       final id = _nextTimerId++;
       _timers[id] = Timer(Duration.zero, () {
         _timers.remove(id);
-        if (!_disposed) unawaited(invokeCallback(cb, extra));
+        if (_disposed) return;
+        _resetMicrotaskTurnCounter();
+        unawaited(invokeCallback(cb, extra));
       });
       return <String, Object?>{
         '__gb_timer_id__': id,
@@ -5043,11 +5345,10 @@ class ScriptingEngine extends ChangeNotifier {
       return null;
     }));
     env.define('queueMicrotask', ScriptingHostFunction.sync((args) {
-      if (args.isEmpty || args.first is! ScriptingCallable || _disposed) return null;
-      final cb = args.first as ScriptingCallable;
-      scheduleMicrotask(() {
-        if (!_disposed) unawaited(invokeCallback(cb));
-      });
+      if (args.isEmpty || _disposed) return null;
+      final cb = _asCallable(args.first);
+      if (cb == null) return null;
+      _enqueueJsMicrotask(cb, const <Object?>[], 'queueMicrotask');
       return null;
     }));
     env.define('process', _buildProcessObject());
@@ -5437,12 +5738,11 @@ class ScriptingEngine extends ChangeNotifier {
         'versions': const <String, Object?>{'node': '22.0.0', 'scripting': '3.1.0'},
         'cwd': ScriptingHostFunction.sync((_) => '/'),
         'nextTick': ScriptingHostFunction.sync((args) {
-          if (args.isEmpty || args.first is! ScriptingCallable || _disposed) return null;
-          final cb = args.first as ScriptingCallable;
+          if (args.isEmpty || _disposed) return null;
+          final cb = _asCallable(args.first);
+          if (cb == null) return null;
           final extra = args.length > 1 ? args.sublist(1) : const <Object?>[];
-          scheduleMicrotask(() {
-            if (!_disposed) unawaited(invokeCallback(cb, extra));
-          });
+          _enqueueJsMicrotask(cb, extra, 'process.nextTick');
           return null;
         }),
         'exit': ScriptingHostFunction.sync((_) {
@@ -7688,17 +7988,15 @@ class ScriptingEngine extends ChangeNotifier {
     return true;
   }
 
-  static bool _hasOwnKey(Object target, String key) {
+  bool _hasOwnKey(Object target, String key) {
     if (_isInternalMapKey(key)) return false;
     if (target is _ScProxy) {
-      if (target.revoked) {
-        throw _JsThrown(const <String, Object?>{
-          '__gb_error__': true,
-          'name': 'TypeError',
-          'message': "Cannot perform 'has' on a proxy that has been revoked",
-        });
-      }
-      return _hasOwnKey(target.target, key);
+      return _withProxyGuard(() {
+        if (target.revoked) {
+          _throwJsTypeError("Cannot perform 'has' on a proxy that has been revoked");
+        }
+        return _hasOwnKey(target.target, key);
+      });
     }
     if (target is Map) {
       if (target.containsKey(key)) return true;
@@ -7719,19 +8017,17 @@ class ScriptingEngine extends ChangeNotifier {
   List<Object?> _ownKeysOf(Object? target) {
     if (target == null) return <Object?>[];
     if (target is _ScProxy) {
-      if (target.revoked) {
-        throw _JsThrown(const <String, Object?>{
-          '__gb_error__': true,
-          'name': 'TypeError',
-          'message': "Cannot perform 'ownKeys' on a proxy that has been revoked",
-        });
-      }
-      final trap = target.handler['ownKeys'];
-      if (trap is ScriptingCallable) {
-        final res = trap.callSync(<Object?>[target.target], thisObj: target.handler);
-        return _extractIterable(res) ?? <Object?>[];
-      }
-      return _ownKeysOf(target.target);
+      return _withProxyGuard(() {
+        if (target.revoked) {
+          _throwJsTypeError("Cannot perform 'ownKeys' on a proxy that has been revoked");
+        }
+        final trap = _getProxyTrap(target, 'ownKeys');
+        if (trap != null) {
+          final res = trap.callSync(<Object?>[target.target], thisObj: target.handler);
+          return _extractIterable(res) ?? <Object?>[];
+        }
+        return _ownKeysOf(target.target);
+      });
     }
     if (target is Map) {
       final seen = <String>{};
@@ -7768,7 +8064,12 @@ class ScriptingEngine extends ChangeNotifier {
     if (target == null) return <Object?>[];
     if (target is _ScProxy) {
       final keys = _ownKeysOf(target);
-      final rawTarget = target.target;
+      Object rawTarget = target.target;
+      var unwrapSteps = 0;
+      while (rawTarget is _ScProxy && unwrapSteps < _maxProxyDepth) {
+        rawTarget = rawTarget.target;
+        unwrapSteps++;
+      }
       if (rawTarget is Map) {
         return [
           for (final k in keys)
@@ -7793,18 +8094,18 @@ class ScriptingEngine extends ChangeNotifier {
     if (target == null || descriptor is! Map) return false;
     final key = prop?.toString() ?? '';
     if (target is _ScProxy) {
-      if (target.revoked) {
-        throw _JsThrown(const <String, Object?>{
-          '__gb_error__': true,
-          'name': 'TypeError',
-          'message': "Cannot perform 'defineProperty' on a proxy that has been revoked",
-        });
-      }
-      final trap = target.handler['defineProperty'];
-      if (trap is ScriptingCallable) {
-        return _isTruthy(trap.callSync(<Object?>[target.target, key, descriptor], thisObj: target.handler));
-      }
-      return _definePropertyImpl(target.target, prop, descriptor);
+      return _withProxyGuard(() {
+        if (target.revoked) {
+          _throwJsTypeError("Cannot perform 'defineProperty' on a proxy that has been revoked");
+        }
+        final trap = _getProxyTrap(target, 'defineProperty');
+        if (trap != null) {
+          return _isTruthy(
+            trap.callSync(<Object?>[target.target, key, descriptor], thisObj: target.handler),
+          );
+        }
+        return _definePropertyImpl(target.target, prop, descriptor);
+      });
     }
     if (target is! Map) return false;
     final descriptors = target.putIfAbsent(
@@ -7879,19 +8180,19 @@ class ScriptingEngine extends ChangeNotifier {
     if (target == null) return null;
     final key = prop?.toString() ?? '';
     if (target is _ScProxy) {
-      if (target.revoked) {
-        throw _JsThrown(const <String, Object?>{
-          '__gb_error__': true,
-          'name': 'TypeError',
-          'message': "Cannot perform 'getOwnPropertyDescriptor' on a proxy that has been revoked",
-        });
-      }
-      final trap = target.handler['getOwnPropertyDescriptor'];
-      if (trap is ScriptingCallable) {
-        final res = trap.callSync(<Object?>[target.target, key], thisObj: target.handler);
-        return res is Map ? Map<String, Object?>.from(res) : null;
-      }
-      return _getOwnPropertyDescriptorImpl(target.target, prop);
+      return _withProxyGuard(() {
+        if (target.revoked) {
+          _throwJsTypeError(
+            "Cannot perform 'getOwnPropertyDescriptor' on a proxy that has been revoked",
+          );
+        }
+        final trap = _getProxyTrap(target, 'getOwnPropertyDescriptor');
+        if (trap != null) {
+          final res = trap.callSync(<Object?>[target.target, key], thisObj: target.handler);
+          return res is Map ? Map<String, Object?>.from(res) : null;
+        }
+        return _getOwnPropertyDescriptorImpl(target.target, prop);
+      });
     }
     if (target is Map) {
       if (!_hasOwnKey(target, key)) return null;
@@ -7946,18 +8247,19 @@ class ScriptingEngine extends ChangeNotifier {
 
   Object? _reflectGet(Object target, Object? prop, Object? receiver) {
     if (target is _ScProxy) {
-      if (target.revoked) {
-        throw _JsThrown(const <String, Object?>{
-          '__gb_error__': true,
-          'name': 'TypeError',
-          'message': "Cannot perform 'get' on a proxy that has been revoked",
-        });
-      }
-      final trap = target.handler['get'];
-      if (trap is ScriptingCallable) {
-        return trap.callSync(<Object?>[target.target, prop?.toString() ?? '', receiver], thisObj: target.handler);
-      }
-      return _reflectGet(target.target, prop, receiver);
+      return _withProxyGuard(() {
+        if (target.revoked) {
+          _throwJsTypeError("Cannot perform 'get' on a proxy that has been revoked");
+        }
+        final trap = _getProxyTrap(target, 'get');
+        if (trap != null) {
+          return trap.callSync(
+            <Object?>[target.target, prop?.toString() ?? '', receiver],
+            thisObj: target.handler,
+          );
+        }
+        return _reflectGet(target.target, prop, receiver);
+      });
     }
     if (target is Map) {
       final key = prop?.toString() ?? '';
@@ -7979,20 +8281,21 @@ class ScriptingEngine extends ChangeNotifier {
 
   bool _reflectSet(Object target, Object? prop, Object? value, Object? receiver) {
     if (target is _ScProxy) {
-      if (target.revoked) {
-        throw _JsThrown(const <String, Object?>{
-          '__gb_error__': true,
-          'name': 'TypeError',
-          'message': "Cannot perform 'set' on a proxy that has been revoked",
-        });
-      }
-      final trap = target.handler['set'];
-      if (trap is ScriptingCallable) {
-        return _isTruthy(
-          trap.callSync(<Object?>[target.target, prop?.toString() ?? '', value, receiver], thisObj: target.handler),
-        );
-      }
-      return _reflectSet(target.target, prop, value, receiver);
+      return _withProxyGuard(() {
+        if (target.revoked) {
+          _throwJsTypeError("Cannot perform 'set' on a proxy that has been revoked");
+        }
+        final trap = _getProxyTrap(target, 'set');
+        if (trap != null) {
+          return _isTruthy(
+            trap.callSync(
+              <Object?>[target.target, prop?.toString() ?? '', value, receiver],
+              thisObj: target.handler,
+            ),
+          );
+        }
+        return _reflectSet(target.target, prop, value, receiver);
+      });
     }
     if (target is Map) {
       final key = prop?.toString() ?? '';
@@ -8020,18 +8323,16 @@ class ScriptingEngine extends ChangeNotifier {
     if (target == null) return false;
     final key = prop?.toString() ?? '';
     if (target is _ScProxy) {
-      if (target.revoked) {
-        throw _JsThrown(const <String, Object?>{
-          '__gb_error__': true,
-          'name': 'TypeError',
-          'message': "Cannot perform 'has' on a proxy that has been revoked",
-        });
-      }
-      final trap = target.handler['has'];
-      if (trap is ScriptingCallable) {
-        return _isTruthy(trap.callSync(<Object?>[target.target, key], thisObj: target.handler));
-      }
-      return _hasProperty(target.target, prop);
+      return _withProxyGuard(() {
+        if (target.revoked) {
+          _throwJsTypeError("Cannot perform 'has' on a proxy that has been revoked");
+        }
+        final trap = _getProxyTrap(target, 'has');
+        if (trap != null) {
+          return _isTruthy(trap.callSync(<Object?>[target.target, key], thisObj: target.handler));
+        }
+        return _hasProperty(target.target, prop);
+      });
     }
     if (target is Map) {
       if (key.startsWith('#')) {
@@ -8072,18 +8373,16 @@ class ScriptingEngine extends ChangeNotifier {
     if (target == null) return false;
     final key = prop?.toString() ?? '';
     if (target is _ScProxy) {
-      if (target.revoked) {
-        throw _JsThrown(const <String, Object?>{
-          '__gb_error__': true,
-          'name': 'TypeError',
-          'message': "Cannot perform 'deleteProperty' on a proxy that has been revoked",
-        });
-      }
-      final trap = target.handler['deleteProperty'];
-      if (trap is ScriptingCallable) {
-        return _isTruthy(trap.callSync(<Object?>[target.target, key], thisObj: target.handler));
-      }
-      return _deleteProperty(target.target, prop);
+      return _withProxyGuard(() {
+        if (target.revoked) {
+          _throwJsTypeError("Cannot perform 'deleteProperty' on a proxy that has been revoked");
+        }
+        final trap = _getProxyTrap(target, 'deleteProperty');
+        if (trap != null) {
+          return _isTruthy(trap.callSync(<Object?>[target.target, key], thisObj: target.handler));
+        }
+        return _deleteProperty(target.target, prop);
+      });
     }
     if (target is Map) {
       final descriptors = target['__gb_descriptors__'];
@@ -8106,18 +8405,16 @@ class ScriptingEngine extends ChangeNotifier {
 
   Object? _invokeCallableSync(Object? target, List<Object?> args, {Object? thisObj}) {
     if (target is _ScProxy) {
-      if (target.revoked) {
-        throw _JsThrown(const <String, Object?>{
-          '__gb_error__': true,
-          'name': 'TypeError',
-          'message': "Cannot perform 'apply' on a proxy that has been revoked",
-        });
-      }
-      final trap = target.handler['apply'];
-      if (trap is ScriptingCallable) {
-        return trap.callSync(<Object?>[target.target, thisObj, args], thisObj: target.handler);
-      }
-      return _invokeCallableSync(target.target, args, thisObj: thisObj);
+      return _withProxyGuard(() {
+        if (target.revoked) {
+          _throwJsTypeError("Cannot perform 'apply' on a proxy that has been revoked");
+        }
+        final trap = _getProxyTrap(target, 'apply');
+        if (trap != null) {
+          return trap.callSync(<Object?>[target.target, thisObj, args], thisObj: target.handler);
+        }
+        return _invokeCallableSync(target.target, args, thisObj: thisObj);
+      });
     }
     Object? callee = target;
     if (callee is Map && callee['__call__'] is ScriptingCallable) {
@@ -8131,18 +8428,16 @@ class ScriptingEngine extends ChangeNotifier {
 
   Object? _constructTargetSync(Object? target, List<Object?> args) {
     if (target is _ScProxy) {
-      if (target.revoked) {
-        throw _JsThrown(const <String, Object?>{
-          '__gb_error__': true,
-          'name': 'TypeError',
-          'message': "Cannot perform 'construct' on a proxy that has been revoked",
-        });
-      }
-      final trap = target.handler['construct'];
-      if (trap is ScriptingCallable) {
-        return trap.callSync(<Object?>[target.target, args, target], thisObj: target.handler);
-      }
-      return _constructTargetSync(target.target, args);
+      return _withProxyGuard(() {
+        if (target.revoked) {
+          _throwJsTypeError("Cannot perform 'construct' on a proxy that has been revoked");
+        }
+        final trap = _getProxyTrap(target, 'construct');
+        if (trap != null) {
+          return trap.callSync(<Object?>[target.target, args, target], thisObj: target.handler);
+        }
+        return _constructTargetSync(target.target, args);
+      });
     }
     if (target is Map && target['__ctor__'] is ScriptingCallable) {
       return (target['__ctor__'] as ScriptingCallable).callSync(args);
@@ -11991,18 +12286,16 @@ class ScriptingEngine extends ChangeNotifier {
   Object? _getProperty(Object obj, Object? prop) {
     final key = prop?.toString() ?? '';
     if (obj is _ScProxy) {
-      if (obj.revoked) {
-        throw _JsThrown(const <String, Object?>{
-          '__gb_error__': true,
-          'name': 'TypeError',
-          'message': "Cannot perform 'get' on a proxy that has been revoked",
-        });
-      }
-      final trap = obj.handler['get'];
-      if (trap is ScriptingCallable) {
-        return trap.callSync(<Object?>[obj.target, key, obj], thisObj: obj.handler);
-      }
-      return _getProperty(obj.target, prop);
+      return _withProxyGuard(() {
+        if (obj.revoked) {
+          _throwJsTypeError("Cannot perform 'get' on a proxy that has been revoked");
+        }
+        final trap = _getProxyTrap(obj, 'get');
+        if (trap != null) {
+          return trap.callSync(<Object?>[obj.target, key, obj], thisObj: obj.handler);
+        }
+        return _getProperty(obj.target, prop);
+      });
     }
     if (obj is Map) {
       if (key.startsWith('#')) {
@@ -12150,6 +12443,9 @@ class ScriptingEngine extends ChangeNotifier {
     if (obj is num) {
       return _numberMethod(obj, key);
     }
+    if (obj is BigInt) {
+      return _bigIntMethod(obj, key);
+    }
     if (obj is _ScRegExp) {
       if (key == 'source') return obj.source;
       if (key == 'flags') return obj.flags;
@@ -12191,42 +12487,149 @@ class ScriptingEngine extends ChangeNotifier {
         };
       }
 
+      Object? invokePromiseCallback(
+        ScriptingCallable fn,
+        List<Object?> args,
+      ) {
+        if (fn is _ScUserFunction && !fn.isAsync && !fn.isGenerator) {
+          final res = fn.callSync(args);
+          return res is ScriptingPromise ? res.future : res;
+        }
+        return fn.callAsync(args).then<Object?>(
+          (res) => res is ScriptingPromise ? res.future : res,
+        );
+      }
+
       if (key == 'then') {
         return ScriptingHostFunction.sync((a) {
+          if (_disposed) return ScriptingPromise(Completer<Object?>().future);
           final onFulfilled = a.isNotEmpty ? _asCallable(a[0]) : null;
           final onRejected = a.length > 1 ? _asCallable(a[1]) : null;
+          final hasCallback = onFulfilled != null || onRejected != null;
+          if (hasCallback) {
+            final limitErr = _tryReserveMicrotaskSlot('Promise.then');
+            if (limitErr != null) {
+              return ScriptingPromise(Future<Object?>.error(limitErr));
+            }
+          }
           return ScriptingPromise(
             obj.future.then<Object?>(
-              (val) => onFulfilled != null ? onFulfilled.callAsync([val]) : val,
-              onError: onRejected != null
-                  ? (Object err) => onRejected.callAsync([unwrapRejectedError(err)])
-                  : null,
+              (val) {
+                if (hasCallback) {
+                  if (!_beginReservedMicrotask('Promise.then', rethrowLimit: true)) {
+                    return null;
+                  }
+                } else if (_disposed) {
+                  return null;
+                }
+                return onFulfilled != null
+                    ? invokePromiseCallback(onFulfilled, [val])
+                    : val;
+              },
+              onError: (Object err, StackTrace st) {
+                if (hasCallback) {
+                  if (!_beginReservedMicrotask('Promise.then', rethrowLimit: true)) {
+                    return null;
+                  }
+                } else if (_disposed) {
+                  return null;
+                }
+                if (err is _ScriptingResourceLimitError) {
+                  Error.throwWithStackTrace(err, st);
+                }
+                if (onRejected != null) {
+                  return invokePromiseCallback(onRejected, [unwrapRejectedError(err)]);
+                }
+                Error.throwWithStackTrace(err, st);
+              },
             ),
           );
         });
       }
       if (key == 'catch') {
         return ScriptingHostFunction.sync((a) {
+          if (_disposed) return ScriptingPromise(Completer<Object?>().future);
           final onRejected = a.isNotEmpty ? _asCallable(a[0]) : null;
+          final hasCallback = onRejected != null;
+          if (hasCallback) {
+            final limitErr = _tryReserveMicrotaskSlot('Promise.catch');
+            if (limitErr != null) {
+              return ScriptingPromise(Future<Object?>.error(limitErr));
+            }
+          }
           return ScriptingPromise(
-            obj.future.catchError((Object err) {
-              if (onRejected != null) {
-                return onRejected.callAsync([unwrapRejectedError(err)]);
-              }
-              return null;
-            }),
+            obj.future.then<Object?>(
+              (val) {
+                if (hasCallback && _pendingMicrotasks > 0) _pendingMicrotasks--;
+                return val;
+              },
+              onError: (Object err, StackTrace st) {
+                if (hasCallback) {
+                  if (!_beginReservedMicrotask('Promise.catch', rethrowLimit: true)) {
+                    return null;
+                  }
+                } else if (_disposed) {
+                  return null;
+                }
+                if (err is _ScriptingResourceLimitError) {
+                  Error.throwWithStackTrace(err, st);
+                }
+                if (onRejected != null) {
+                  return invokePromiseCallback(onRejected, [unwrapRejectedError(err)]);
+                }
+                Error.throwWithStackTrace(err, st);
+              },
+            ),
           );
         });
       }
       if (key == 'finally') {
         return ScriptingHostFunction.sync((a) {
+          if (_disposed) return ScriptingPromise(Completer<Object?>().future);
           final onFinally = a.isNotEmpty ? _asCallable(a[0]) : null;
+          final hasCallback = onFinally != null;
+          if (hasCallback) {
+            final limitErr = _tryReserveMicrotaskSlot('Promise.finally');
+            if (limitErr != null) {
+              return ScriptingPromise(Future<Object?>.error(limitErr));
+            }
+          }
           return ScriptingPromise(
-            obj.future.whenComplete(() async {
-              if (onFinally != null) {
-                await onFinally.callAsync(const []);
-              }
-            }),
+            obj.future.then<Object?>(
+              (val) {
+                if (hasCallback) {
+                  if (!_beginReservedMicrotask('Promise.finally', rethrowLimit: true)) {
+                    return null;
+                  }
+                } else if (_disposed) {
+                  return null;
+                }
+                if (onFinally != null) {
+                  final res = invokePromiseCallback(onFinally, const []);
+                  if (res is Future) return res.then<Object?>((_) => val);
+                }
+                return val;
+              },
+              onError: (Object err, StackTrace st) {
+                if (hasCallback) {
+                  if (!_beginReservedMicrotask('Promise.finally', rethrowLimit: true)) {
+                    return null;
+                  }
+                } else if (_disposed) {
+                  return null;
+                }
+                if (err is _ScriptingResourceLimitError) {
+                  Error.throwWithStackTrace(err, st);
+                }
+                if (onFinally != null) {
+                  final res = invokePromiseCallback(onFinally, const []);
+                  if (res is Future) {
+                    return res.then<Object?>((_) => Error.throwWithStackTrace(err, st));
+                  }
+                }
+                Error.throwWithStackTrace(err, st);
+              },
+            ),
           );
         });
       }
@@ -12249,20 +12652,18 @@ class ScriptingEngine extends ChangeNotifier {
 
   void _setProperty(Object? obj, Object? prop, Object? value) {
     if (obj is _ScProxy) {
-      if (obj.revoked) {
-        throw _JsThrown(const <String, Object?>{
-          '__gb_error__': true,
-          'name': 'TypeError',
-          'message': "Cannot perform 'set' on a proxy that has been revoked",
-        });
-      }
-      final key = prop?.toString() ?? '';
-      final trap = obj.handler['set'];
-      if (trap is ScriptingCallable) {
-        trap.callSync(<Object?>[obj.target, key, value, obj], thisObj: obj.handler);
-        return;
-      }
-      _setProperty(obj.target, prop, value);
+      _withProxyGuard(() {
+        if (obj.revoked) {
+          _throwJsTypeError("Cannot perform 'set' on a proxy that has been revoked");
+        }
+        final key = prop?.toString() ?? '';
+        final trap = _getProxyTrap(obj, 'set');
+        if (trap != null) {
+          trap.callSync(<Object?>[obj.target, key, value, obj], thisObj: obj.handler);
+          return;
+        }
+        _setProperty(obj.target, prop, value);
+      });
       return;
     }
     if (obj is _ScRegExp) {
@@ -13913,6 +14314,266 @@ class ScriptingEngine extends ChangeNotifier {
     });
   }
 
+  static Never _throwJsSyntaxError(String message) {
+    throw _JsThrown(<String, Object?>{
+      '__gb_error__': true,
+      'name': 'SyntaxError',
+      'message': message,
+    });
+  }
+
+  static void _checkBigIntBitLimit(BigInt value) {
+    if (value.bitLength > _maxBigIntBits) {
+      _throwJsRangeError('Maximum BigInt size exceeded ($_maxBigIntBits bits)');
+    }
+  }
+
+  static Object _compactBigInt(BigInt value) {
+    _checkBigIntBitLimit(value);
+    if (value >= _minDartInt64 && value <= _maxDartInt64) {
+      return value.toInt();
+    }
+    return value;
+  }
+
+  static BigInt _parseJsBigIntString(String raw) {
+    if (raw.length > _maxBigIntStringLength) {
+      _throwJsRangeError(
+        'BigInt string exceeds maximum length ($_maxBigIntStringLength)',
+      );
+    }
+    final s = raw.trim();
+    if (s.isEmpty) return BigInt.zero;
+
+    if (s.length >= 2 && s[0] == '0') {
+      final prefix = s[1];
+      if (prefix == 'x' || prefix == 'X') {
+        final digits = s.substring(2);
+        if (digits.isEmpty || !RegExp(r'^[0-9a-fA-F]+$').hasMatch(digits)) {
+          _throwJsSyntaxError('Cannot convert $raw to a BigInt');
+        }
+        final trimmed = digits.replaceFirst(RegExp(r'^0+'), '');
+        if (trimmed.isEmpty) return BigInt.zero;
+        if (trimmed.length > (_maxBigIntBits >> 2)) {
+          _throwJsRangeError('Maximum BigInt size exceeded ($_maxBigIntBits bits)');
+        }
+        final parsed = BigInt.parse(trimmed, radix: 16);
+        _checkBigIntBitLimit(parsed);
+        return parsed;
+      }
+      if (prefix == 'b' || prefix == 'B') {
+        final digits = s.substring(2);
+        if (digits.isEmpty || !RegExp(r'^[01]+$').hasMatch(digits)) {
+          _throwJsSyntaxError('Cannot convert $raw to a BigInt');
+        }
+        final trimmed = digits.replaceFirst(RegExp(r'^0+'), '');
+        if (trimmed.isEmpty) return BigInt.zero;
+        if (trimmed.length > _maxBigIntBits) {
+          _throwJsRangeError('Maximum BigInt size exceeded ($_maxBigIntBits bits)');
+        }
+        final parsed = BigInt.parse(trimmed, radix: 2);
+        _checkBigIntBitLimit(parsed);
+        return parsed;
+      }
+      if (prefix == 'o' || prefix == 'O') {
+        final digits = s.substring(2);
+        if (digits.isEmpty || !RegExp(r'^[0-7]+$').hasMatch(digits)) {
+          _throwJsSyntaxError('Cannot convert $raw to a BigInt');
+        }
+        final trimmed = digits.replaceFirst(RegExp(r'^0+'), '');
+        if (trimmed.isEmpty) return BigInt.zero;
+        if (trimmed.length > ((_maxBigIntBits + 2) ~/ 3)) {
+          _throwJsRangeError('Maximum BigInt size exceeded ($_maxBigIntBits bits)');
+        }
+        final parsed = BigInt.parse(trimmed, radix: 8);
+        _checkBigIntBitLimit(parsed);
+        return parsed;
+      }
+    }
+
+    var negative = false;
+    var digits = s;
+    if (s[0] == '+' || s[0] == '-') {
+      negative = s[0] == '-';
+      digits = s.substring(1);
+    }
+    if (digits.isEmpty || !RegExp(r'^\d+$').hasMatch(digits)) {
+      _throwJsSyntaxError('Cannot convert $raw to a BigInt');
+    }
+    final trimmed = digits.replaceFirst(RegExp(r'^0+'), '');
+    if (trimmed.isEmpty) return BigInt.zero;
+    // floor(65536 * log10(2)) + 1 = 19729
+    if (trimmed.length > 19729) {
+      _throwJsRangeError('Maximum BigInt size exceeded ($_maxBigIntBits bits)');
+    }
+    final parsed = BigInt.parse(trimmed, radix: 10);
+    _checkBigIntBitLimit(parsed);
+    return negative ? -parsed : parsed;
+  }
+
+  static ScriptingHostFunction? _bigIntMethod(BigInt n, String name) {
+    switch (name) {
+      case 'toString':
+        return ScriptingHostFunction.sync((a) {
+          if (a.isEmpty || a.first == null) {
+            return n.toString();
+          }
+          final raw = _jsToNumber(a.first);
+          if (raw.isNaN || !raw.isFinite) {
+            _throwJsRangeError('toString() radix argument must be between 2 and 36');
+          }
+          final trunc = raw.truncateToDouble();
+          if (trunc < 2 || trunc > 36) {
+            _throwJsRangeError('toString() radix argument must be between 2 and 36');
+          }
+          return n.toRadixString(trunc.toInt());
+        });
+      case 'valueOf':
+        return ScriptingHostFunction.sync((_) => n);
+      case 'toLocaleString':
+        return ScriptingHostFunction.sync((_) => n.toString());
+      default:
+        return null;
+    }
+  }
+
+  static Object _applyBigIntBinary(String op, BigInt lb, BigInt rb) {
+    switch (op) {
+      case '+':
+        return _compactBigInt(lb + rb);
+      case '-':
+        return _compactBigInt(lb - rb);
+      case '*':
+        if (lb != BigInt.zero &&
+            rb != BigInt.zero &&
+            (lb.bitLength + rb.bitLength - 1) > _maxBigIntBits) {
+          _throwJsRangeError('Maximum BigInt size exceeded ($_maxBigIntBits bits)');
+        }
+        return _compactBigInt(lb * rb);
+      case '/':
+        if (rb == BigInt.zero) {
+          _throwJsRangeError('Division by zero');
+        }
+        return _compactBigInt(lb ~/ rb);
+      case '%':
+        if (rb == BigInt.zero) {
+          _throwJsRangeError('Division by zero');
+        }
+        return _compactBigInt(lb.remainder(rb));
+      case '**':
+        if (rb < BigInt.zero) {
+          _throwJsRangeError('Exponent must be positive');
+        }
+        if (rb == BigInt.zero) return 1;
+        if (lb == BigInt.zero) return 0;
+        if (lb == BigInt.one) return 1;
+        if (lb == -BigInt.one) return rb.isOdd ? -1 : 1;
+        if (rb > BigInt.from(_maxBigIntBits)) {
+          _throwJsRangeError('Maximum BigInt size exceeded ($_maxBigIntBits bits)');
+        }
+        final exp = rb.toInt();
+        if (lb.bitLength > 1 && (lb.bitLength - 1) * exp >= _maxBigIntBits) {
+          _throwJsRangeError('Maximum BigInt size exceeded ($_maxBigIntBits bits)');
+        }
+        return _compactBigInt(lb.pow(exp));
+      case '|':
+        return _compactBigInt(lb | rb);
+      case '^':
+        return _compactBigInt(lb ^ rb);
+      case '&':
+        return _compactBigInt(lb & rb);
+      case '<<':
+        if (rb < BigInt.zero) {
+          final neg = -rb;
+          if (neg > BigInt.from(_maxBigIntBits)) {
+            return lb.isNegative ? -1 : 0;
+          }
+          return _compactBigInt(lb >> neg.toInt());
+        }
+        if (lb == BigInt.zero) return 0;
+        if (rb > BigInt.from(_maxBigIntBits) ||
+            lb.bitLength + rb.toInt() > _maxBigIntBits) {
+          _throwJsRangeError('Maximum BigInt size exceeded ($_maxBigIntBits bits)');
+        }
+        return _compactBigInt(lb << rb.toInt());
+      case '>>':
+        if (rb < BigInt.zero) {
+          final neg = -rb;
+          if (lb == BigInt.zero) return 0;
+          if (neg > BigInt.from(_maxBigIntBits) ||
+              lb.bitLength + neg.toInt() > _maxBigIntBits) {
+            _throwJsRangeError('Maximum BigInt size exceeded ($_maxBigIntBits bits)');
+          }
+          return _compactBigInt(lb << neg.toInt());
+        }
+        if (rb > BigInt.from(_maxBigIntBits)) {
+          return lb.isNegative ? -1 : 0;
+        }
+        return _compactBigInt(lb >> rb.toInt());
+      case '>>>':
+        _throwJsTypeError('BigInts have no unsigned right shift, use >> instead');
+      default:
+        _throwJsTypeError('Unsupported BigInt operator: $op');
+    }
+  }
+
+  static int? _compareBigIntAndNum(BigInt b, num n) {
+    if (n.isNaN) return null;
+    if (n == double.infinity) return -1;
+    if (n == double.negativeInfinity) return 1;
+    if (n is int) return b.compareTo(BigInt.from(n));
+    final d = n.toDouble();
+    final trunc = d.truncateToDouble();
+    final truncBig = BigInt.from(trunc);
+    final cmp = b.compareTo(truncBig);
+    if (cmp != 0) return cmp;
+    if (d > trunc) return -1;
+    if (d < trunc) return 1;
+    return 0;
+  }
+
+  static bool _compareBigIntOp(String op, Object? l, Object? r) {
+    int? cmp;
+    if (l is BigInt && r is BigInt) {
+      cmp = l.compareTo(r);
+    } else if (l is BigInt) {
+      if (r is String) {
+        try {
+          cmp = l.compareTo(_parseJsBigIntString(r));
+        } catch (_) {
+          cmp = _compareBigIntAndNum(l, _jsToNumber(r));
+        }
+      } else {
+        cmp = _compareBigIntAndNum(l, _jsToNumber(r));
+      }
+    } else if (r is BigInt) {
+      int? rev;
+      if (l is String) {
+        try {
+          rev = r.compareTo(_parseJsBigIntString(l));
+        } catch (_) {
+          rev = _compareBigIntAndNum(r, _jsToNumber(l));
+        }
+      } else {
+        rev = _compareBigIntAndNum(r, _jsToNumber(l));
+      }
+      cmp = rev == null ? null : -rev;
+    }
+    if (cmp == null) return false;
+    switch (op) {
+      case '<':
+        return cmp < 0;
+      case '<=':
+        return cmp <= 0;
+      case '>':
+        return cmp > 0;
+      case '>=':
+        return cmp >= 0;
+      default:
+        return false;
+    }
+  }
+
   static String _numToBase10String(num n) {
     if (n.isNaN) return 'NaN';
     if (n == double.infinity) return 'Infinity';
@@ -14221,12 +14882,17 @@ class ScriptingEngine extends ChangeNotifier {
       case '!':
         return !_isTruthy(v);
       case '-':
+        if (v is BigInt) return _compactBigInt(-v);
         final n = _jsToNumber(v);
         if (n == 0) return n.isNegative ? 0.0 : -0.0;
         return -n;
       case '+':
+        if (v is BigInt) {
+          _throwJsTypeError('Cannot convert a BigInt value to a number');
+        }
         return _jsToNumber(v);
       case '~':
+        if (v is BigInt) return _compactBigInt(~v);
         return ~_toInt32(_jsToNumber(v));
       case 'void':
         return null;
@@ -14234,13 +14900,19 @@ class ScriptingEngine extends ChangeNotifier {
         if (v == null) return 'undefined';
         if (v is bool) return 'boolean';
         if (v is num) return 'number';
+        if (v is BigInt) return 'bigint';
         if (v is String) return 'string';
         if (v is ScriptingCallable) return 'function';
         if (v is Map && (v['__call__'] is ScriptingCallable || v['__gb_class__'] is _ScClassDef)) {
           return 'function';
         }
         if (v is _ScProxy) {
-          final t = v.target;
+          Object t = v.target;
+          var unwrapSteps = 0;
+          while (t is _ScProxy && unwrapSteps < _maxProxyDepth) {
+            t = t.target;
+            unwrapSteps++;
+          }
           if (t is ScriptingCallable ||
               (t is Map && (t['__call__'] is ScriptingCallable || t['__gb_class__'] is _ScClassDef))) {
             return 'function';
@@ -14253,12 +14925,21 @@ class ScriptingEngine extends ChangeNotifier {
     }
   }
 
-  static Object? _applyBinary(
+  Object? _applyBinary(
     String op,
     Object? l,
     Object? r, {
     void Function()? onStep,
   }) {
+    BigInt? tryCoerceBigIntOperand(Object? v) {
+      if (v is BigInt) return v;
+      if (v is int) return BigInt.from(v);
+      if (v is double && v.isFinite && v == v.truncateToDouble()) {
+        return BigInt.from(v);
+      }
+      return null;
+    }
+
     switch (op) {
       case '+':
         final lp = (l is List || l is Map)
@@ -14283,21 +14964,57 @@ class ScriptingEngine extends ChangeNotifier {
           }
           return '$ls$rs';
         }
+        if (lp is BigInt || rp is BigInt) {
+          final lb = tryCoerceBigIntOperand(lp);
+          final rb = tryCoerceBigIntOperand(rp);
+          if (lb != null && rb != null) return _applyBigIntBinary('+', lb, rb);
+        }
         return _jsToNumber(lp) + _jsToNumber(rp);
       case '-':
-        return _jsToNumber(l) - _jsToNumber(r);
       case '*':
-        return _jsToNumber(l) * _jsToNumber(r);
       case '/':
-        return _jsToNumber(l) / _jsToNumber(r);
       case '%':
-        final lv = _jsToNumber(l);
-        final rv = _jsToNumber(r);
-        if (lv.isNaN || rv.isNaN || lv.isInfinite || rv == 0) return double.nan;
-        if (rv.isInfinite) return lv;
-        return lv.remainder(rv);
       case '**':
-        return _jsPow(_jsToNumber(l), _jsToNumber(r));
+      case '|':
+      case '^':
+      case '&':
+      case '<<':
+      case '>>':
+      case '>>>':
+        if (l is BigInt || r is BigInt) {
+          final lb = tryCoerceBigIntOperand(l);
+          final rb = tryCoerceBigIntOperand(r);
+          if (lb != null && rb != null) return _applyBigIntBinary(op, lb, rb);
+        }
+        switch (op) {
+          case '-':
+            return _jsToNumber(l) - _jsToNumber(r);
+          case '*':
+            return _jsToNumber(l) * _jsToNumber(r);
+          case '/':
+            return _jsToNumber(l) / _jsToNumber(r);
+          case '%':
+            final lv = _jsToNumber(l);
+            final rv = _jsToNumber(r);
+            if (lv.isNaN || rv.isNaN || lv.isInfinite || rv == 0) return double.nan;
+            if (rv.isInfinite) return lv;
+            return lv.remainder(rv);
+          case '**':
+            return _jsPow(_jsToNumber(l), _jsToNumber(r));
+          case '|':
+            return _toInt32(_jsToNumber(l)) | _toInt32(_jsToNumber(r));
+          case '^':
+            return _toInt32(_jsToNumber(l)) ^ _toInt32(_jsToNumber(r));
+          case '&':
+            return _toInt32(_jsToNumber(l)) & _toInt32(_jsToNumber(r));
+          case '<<':
+            return (_toInt32(_jsToNumber(l)) << (_toUint32(_jsToNumber(r)) & 0x1F)).toSigned(32);
+          case '>>':
+            return _toInt32(_jsToNumber(l)) >> (_toUint32(_jsToNumber(r)) & 0x1F);
+          case '>>>':
+            return _toUint32(_jsToNumber(l)) >>> (_toUint32(_jsToNumber(r)) & 0x1F);
+        }
+        return null;
       case '===':
         return _strictEq(l, r);
       case '!==':
@@ -14308,28 +15025,20 @@ class ScriptingEngine extends ChangeNotifier {
         return !_looseEq(l, r);
       case '<':
         if (l is String && r is String) return l.compareTo(r) < 0;
+        if (l is BigInt || r is BigInt) return _compareBigIntOp('<', l, r);
         return _jsToNumber(l) < _jsToNumber(r);
       case '<=':
         if (l is String && r is String) return l.compareTo(r) <= 0;
+        if (l is BigInt || r is BigInt) return _compareBigIntOp('<=', l, r);
         return _jsToNumber(l) <= _jsToNumber(r);
       case '>':
         if (l is String && r is String) return l.compareTo(r) > 0;
+        if (l is BigInt || r is BigInt) return _compareBigIntOp('>', l, r);
         return _jsToNumber(l) > _jsToNumber(r);
       case '>=':
         if (l is String && r is String) return l.compareTo(r) >= 0;
+        if (l is BigInt || r is BigInt) return _compareBigIntOp('>=', l, r);
         return _jsToNumber(l) >= _jsToNumber(r);
-      case '|':
-        return _toInt32(_jsToNumber(l)) | _toInt32(_jsToNumber(r));
-      case '^':
-        return _toInt32(_jsToNumber(l)) ^ _toInt32(_jsToNumber(r));
-      case '&':
-        return _toInt32(_jsToNumber(l)) & _toInt32(_jsToNumber(r));
-      case '<<':
-        return (_toInt32(_jsToNumber(l)) << (_toUint32(_jsToNumber(r)) & 0x1F)).toSigned(32);
-      case '>>':
-        return _toInt32(_jsToNumber(l)) >> (_toUint32(_jsToNumber(r)) & 0x1F);
-      case '>>>':
-        return _toUint32(_jsToNumber(l)) >>> (_toUint32(_jsToNumber(r)) & 0x1F);
       case 'in':
         return _evalInOperator(l, r);
       case 'instanceof':
@@ -14339,17 +15048,19 @@ class ScriptingEngine extends ChangeNotifier {
     }
   }
 
-  static bool _evalInOperator(Object? l, Object? r) {
+  bool _evalInOperator(Object? l, Object? r) {
     if (r is _ScProxy) {
-      if (r.revoked) {
-        _throwJsTypeError("Cannot perform 'has' on a proxy that has been revoked");
-      }
-      final trap = r.handler['has'];
-      if (trap is ScriptingCallable) {
-        final key = l?.toString() ?? '';
-        return _isTruthy(trap.callSync(<Object?>[r.target, key], thisObj: r.handler));
-      }
-      return _evalInOperator(l, r.target);
+      return _withProxyGuard(() {
+        if (r.revoked) {
+          _throwJsTypeError("Cannot perform 'has' on a proxy that has been revoked");
+        }
+        final trap = _getProxyTrap(r, 'has');
+        if (trap != null) {
+          final key = l?.toString() ?? '';
+          return _isTruthy(trap.callSync(<Object?>[r.target, key], thisObj: r.handler));
+        }
+        return _evalInOperator(l, r.target);
+      });
     }
     if (r is Map) {
       return r.containsKey(l?.toString());
@@ -14440,7 +15151,7 @@ class ScriptingEngine extends ChangeNotifier {
     };
   }
 
-  static Object? _applyCompoundAssign(
+  Object? _applyCompoundAssign(
     String op,
     Object? prev,
     Object? Function() rhsFn, {
@@ -14784,6 +15495,7 @@ class ScriptingEngine extends ChangeNotifier {
     if (v == null) return false;
     if (v is bool) return v;
     if (v is num) return v != 0 && !v.isNaN;
+    if (v is BigInt) return v != BigInt.zero;
     if (v is String) return v.isNotEmpty;
     return true;
   }
@@ -14809,7 +15521,7 @@ class ScriptingEngine extends ChangeNotifier {
     bool preferString = false,
     void Function()? onStep,
   }) {
-    if (v == null || v is bool || v is num || v is String) return v;
+    if (v == null || v is bool || v is num || v is BigInt || v is String) return v;
     if (v is List) {
       return _joinJsArray(v, ',', onStep: onStep);
     }
@@ -14830,7 +15542,7 @@ class ScriptingEngine extends ChangeNotifier {
         final fn = lookupMethod(name);
         if (fn != null) {
           final res = fn.callSync(const <Object?>[], thisObj: v);
-          if (res == null || res is bool || res is num || res is String) {
+          if (res == null || res is bool || res is num || res is BigInt || res is String) {
             return res;
           }
         }
@@ -14852,6 +15564,7 @@ class ScriptingEngine extends ChangeNotifier {
     final prim = (v is List || v is Map) ? _toPrimitive(v) : v;
     if (prim == null) return double.nan;
     if (prim is num) return prim;
+    if (prim is BigInt) return prim.toDouble();
     if (prim is bool) return prim ? 1 : 0;
     if (prim is! String) return double.nan;
     final s = prim.trim();
@@ -15769,7 +16482,9 @@ class ScriptingEngine extends ChangeNotifier {
         final res = customToString.callSync(const <Object?>[], thisObj: v);
         if (res == null) return '';
         if (res is String) return res;
-        if (res is num || res is bool) return _toJsString(res, onStep: onStep, budget: budget);
+        if (res is num || res is BigInt || res is bool) {
+          return _toJsString(res, onStep: onStep, budget: budget);
+        }
         return '[object Object]';
       }
       if (v.containsKey('__gb_instance_of__')) {
@@ -15779,7 +16494,9 @@ class ScriptingEngine extends ChangeNotifier {
           final res = method.callSync(const <Object?>[], thisObj: v);
           if (res == null) return '';
           if (res is String) return res;
-          if (res is num || res is bool) return _toJsString(res, onStep: onStep, budget: budget);
+          if (res is num || res is BigInt || res is bool) {
+            return _toJsString(res, onStep: onStep, budget: budget);
+          }
           return '[object Object]';
         }
       }
@@ -16036,6 +16753,23 @@ class ScriptingEngine extends ChangeNotifier {
   static bool _looseEq(Object? a, Object? b) {
     if (a == null && b == null) return true;
     if (a is num && b is num) return a == b;
+    if (a is BigInt && b is BigInt) return a == b;
+    if (a is BigInt && b is num) return _compareBigIntAndNum(a, b) == 0;
+    if (a is num && b is BigInt) return _compareBigIntAndNum(b, a) == 0;
+    if (a is BigInt && b is String) {
+      try {
+        return a == _parseJsBigIntString(b);
+      } catch (_) {
+        return false;
+      }
+    }
+    if (a is String && b is BigInt) {
+      try {
+        return _parseJsBigIntString(a) == b;
+      } catch (_) {
+        return false;
+      }
+    }
     if (a is String && b is num) return num.tryParse(a) == b;
     if (a is num && b is String) return a == num.tryParse(b);
     return a == b;
@@ -16080,6 +16814,9 @@ class ScriptingEngine extends ChangeNotifier {
       b.addOutputLength(8, 'JSON.stringify');
       if (v is double && (v.isNaN || v.isInfinite)) return null;
       return v;
+    }
+    if (v is BigInt) {
+      _throwJsTypeError('Do not know how to serialize a BigInt');
     }
     if (v is _ScRegExp || v is RegExp) {
       b.addOutputLength(2, 'JSON.stringify');
@@ -16148,7 +16885,7 @@ class ScriptingEngine extends ChangeNotifier {
   static String _safeFallbackToString(Object? v) {
     if (v == null) return 'undefined';
     if (v is String) return v;
-    if (v is num || v is bool) return v.toString();
+    if (v is num || v is BigInt || v is bool) return v.toString();
     if (v is List) return '[Array(${v.length})]';
     if (v is Map) {
       if (v['__gb_error__'] == true ||
@@ -16167,7 +16904,7 @@ class ScriptingEngine extends ChangeNotifier {
   static String _formatJsValue(Object? v, {void Function()? onStep}) {
     if (v == null) return 'undefined';
     if (v is String) return v;
-    if (v is num || v is bool) return v.toString();
+    if (v is num || v is BigInt || v is bool) return v.toString();
     try {
       final safe = _toJsonSafe(v, onStep: onStep);
       if (identical(safe, _jsonOmitSentinel)) return _safeFallbackToString(v);
@@ -16232,6 +16969,11 @@ class ScriptingEngine extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _microtaskTurnResetTimer?.cancel();
+    _microtaskTurnResetTimer = null;
+    _pendingMicrotasks = 0;
+    _microtasksThisTurn = 0;
+    _microtaskCircuitLoggedThisTurn = false;
     final obs = _viewportObserver;
     _viewportObserver = null;
     if (obs != null) {

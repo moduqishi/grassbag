@@ -357,3 +357,94 @@ test('end-to-end python3 builtin pipeline, script, env scrubbing, and degradatio
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test('embedded _gb_py_harness isolates host sensitive os.environ keys during _gb_exec and restores unconditionally in finally (R54-A1)', (t) => {
+  let hasPython3 = false;
+  try {
+    execFileSync('python3', ['--version'], { stdio: 'ignore' });
+    hasPython3 = true;
+  } catch {
+    hasPython3 = false;
+  }
+  if (!hasPython3) {
+    t.skip('python3 not available on this host');
+    return;
+  }
+
+  const impl = fs.readFileSync(PYTHON_BRIDGE_M, 'utf8');
+  const startMarker = 'static const char *const kGbPythonHarnessSource =\n';
+  const startIdx = impl.indexOf(startMarker);
+  assert.ok(startIdx > 0, 'kGbPythonHarnessSource marker must exist');
+  const endIdx = impl.indexOf(';\n', startIdx + startMarker.length);
+  assert.ok(endIdx > startIdx, 'kGbPythonHarnessSource terminator must exist');
+
+  const rawBlock = impl.slice(startIdx + startMarker.length, endIdx);
+  const pyHarness = rawBlock
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith('"') && line.endsWith('"'))
+    .map((line) => JSON.parse(line))
+    .join('');
+
+  const driver = [
+    pyHarness,
+    'import json, os, sys',
+    'harness = sys.modules["_gb_py_harness"]',
+    'host_secrets = {',
+    '    "IOS_NATIVE_RPC_TOKEN": "host-rpc-secret",',
+    '    "IOS_NATIVE_RPC_PORT": "18888",',
+    '    "IOS_SUPERVISOR_TOKEN": "host-sup-secret",',
+    '    "GRASSBAG_IOS_SUPERVISOR_TOKEN": "host-gb-sup-secret",',
+    '    "GRASSBAG_SYNC_TOKEN": "host-sync-secret",',
+    '    "GBRIDGE_AUTH_TOKEN": "host-gbridge-secret",',
+    '    "OPENAI_API_KEY": "sk-host-key",',
+    '    "SIGNING_KEY": "host-signing-key",',
+    '    "APP_SECRET": "host-app-secret",',
+    '    "DB_PASSWORD": "host-db-password",',
+    '    "SESSION_COOKIE": "host-cookie",',
+    '    "CLOUD_CREDENTIAL": "host-cred",',
+    '}',
+    'for k, v in host_secrets.items():',
+    '    os.environ[k] = v',
+    'os.environ["HOST_SAFE_VAR"] = "keep-host-safe"',
+    // 1) Normal execution: sensitive host env and smuggled overlay secrets are hidden, safe overlay visible
+    'inspect_code = "import json, os; print(json.dumps(dict(os.environ)))"',
+    'r1 = json.loads(harness.exec_request(json.dumps({',
+    '    "args": ["-c", inspect_code],',
+    '    "env": {',
+    '        "CUSTOM_SAFE": "overlay-ok",',
+    '        "SMUGGLED_TOKEN": "nope",',
+    '        "SMUGGLED_KEY": "nope",',
+    '        "DYLD_INSERT_LIBRARIES": "/tmp/bad.dylib",',
+    '    },',
+    '})))',
+    'assert r1["exitCode"] == 0, r1',
+    'seen_env = json.loads(r1["stdout"])',
+    'for k in host_secrets:',
+    '    assert k not in seen_env, f"leaked host secret: {k}"',
+    'for k in ("SMUGGLED_TOKEN", "SMUGGLED_KEY", "DYLD_INSERT_LIBRARIES"):',
+    '    assert k not in seen_env, f"leaked smuggled overlay secret: {k}"',
+    'assert seen_env.get("CUSTOM_SAFE") == "overlay-ok"',
+    'assert seen_env.get("HOST_SAFE_VAR") == "keep-host-safe"',
+    // Verify host os.environ is fully restored after normal exit
+    'for k, v in host_secrets.items():',
+    '    assert os.environ.get(k) == v, f"host secret not restored after normal exit: {k}"',
+    'assert os.environ.get("HOST_SAFE_VAR") == "keep-host-safe"',
+    'assert "CUSTOM_SAFE" not in os.environ',
+    // 2) Exception / mutation path: os.environ still unconditionally restored in finally
+    'r2 = json.loads(harness.exec_request(json.dumps({',
+    '    "args": ["-c", "import os; os.environ[\\"TEMP_MUTATION\\"] = \\"dirty\\"; os.environ.pop(\\"HOST_SAFE_VAR\\", None); raise RuntimeError(\\"boom\\")"],',
+    '    "env": {"CUSTOM_SAFE": "temp"},',
+    '})))',
+    'assert r2["exitCode"] == 1',
+    'for k, v in host_secrets.items():',
+    '    assert os.environ.get(k) == v, f"host secret not restored after exception: {k}"',
+    'assert os.environ.get("HOST_SAFE_VAR") == "keep-host-safe"',
+    'assert "TEMP_MUTATION" not in os.environ',
+    'assert "CUSTOM_SAFE" not in os.environ',
+    'print("PY_ENV_ISOLATION_OK")',
+  ].join('\n');
+
+  const out = execFileSync('python3', ['-c', driver], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  assert.match(out, /PY_ENV_ISOLATION_OK/);
+});

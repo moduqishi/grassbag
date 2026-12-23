@@ -51,6 +51,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.util.Base64
@@ -92,11 +93,16 @@ import java.net.URI
 import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -125,18 +131,22 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     private val openPdfDocs = LinkedHashMap<String, OpenPdfDoc>()
     private var pdfSeq = 0L
 
-    private fun closePdfDocLocked(id: String) {
-        val doc = openPdfDocs.remove(id) ?: return
+    private fun closePdfDocResources(doc: OpenPdfDoc) {
         runCatching { doc.renderer.close() }
         runCatching { doc.pfd.close() }
-        runCatching { doc.file.delete() }
+        deleteRegularFileNoFollow(doc.file)
     }
 
+    private fun closePdfDocLocked(id: String): OpenPdfDoc? = openPdfDocs.remove(id)
+
     private fun closeAllPdfDocs() {
-        synchronized(pdfLock) {
-            for (id in openPdfDocs.keys.toList()) {
-                closePdfDocLocked(id)
-            }
+        val toClose = synchronized(pdfLock) {
+            val docs = openPdfDocs.values.toList()
+            openPdfDocs.clear()
+            docs
+        }
+        for (doc in toClose) {
+            closePdfDocResources(doc)
         }
     }
 
@@ -1716,62 +1726,69 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                                 "error" to "PDF 文件过大（上限 ${MAX_BRIDGE_FILE_BYTES / (1024 * 1024)} MiB）"
                             )
                         }
+                        val preEvicted = ArrayList<OpenPdfDoc>()
                         val docId = synchronized(pdfLock) {
-                            while (openPdfDocs.size >= 3) {
+                            while (openPdfDocs.size >= MAX_OPEN_PDF_DOCS) {
                                 val oldest = openPdfDocs.keys.firstOrNull() ?: break
-                                closePdfDocLocked(oldest)
+                                closePdfDocLocked(oldest)?.let(preEvicted::add)
                             }
                             "pdf-${++pdfSeq}-${System.currentTimeMillis()}"
+                        }
+                        for (doc in preEvicted) {
+                            closePdfDocResources(doc)
                         }
                         val writeRes = prepareSafePdfPreviewFile(activity.cacheDir, docId, rawBytes)
                         val tmpFile = writeRes.file ?: return@runCatching mapOf(
                             "ok" to false,
                             "error" to (writeRes.error ?: "无法安全写入 PDF 预览缓存")
                         )
-                        val pfd = ParcelFileDescriptor.open(tmpFile, ParcelFileDescriptor.MODE_READ_ONLY)
-                        val renderer = try {
-                            PdfRenderer(pfd)
-                        } catch (e: Throwable) {
-                            runCatching { pfd.close() }
-                            runCatching { tmpFile.delete() }
-                            throw e
-                        }
-                        val pageCount: Int
-                        val pages: ArrayList<Map<String, Int>>
+                        var pfd: ParcelFileDescriptor? = null
+                        var renderer: PdfRenderer? = null
+                        var committed = false
                         try {
-                            pageCount = renderer.pageCount
-                            pages = ArrayList(minOf(pageCount, 200))
+                            pfd = openRegularFileReadOnlyNoFollowPfd(tmpFile)
+                            renderer = PdfRenderer(pfd)
+                            val pageCount = renderer.pageCount
+                            val pages = ArrayList<Map<String, Int>>(minOf(pageCount, 200).coerceAtLeast(0))
                             for (i in 0 until minOf(pageCount, 200)) {
                                 renderer.openPage(i).use { page ->
-                                    pages.add(mapOf("width" to page.width, "height" to page.height))
+                                    val (safeW, safeH) = sanitizePdfPageSize(page.width, page.height)
+                                    pages.add(mapOf("width" to safeW, "height" to safeH))
                                 }
                             }
+                            val postEvicted = ArrayList<OpenPdfDoc>()
                             val stored = synchronized(pdfLock) {
                                 if (detached) {
                                     false
                                 } else {
+                                    while (openPdfDocs.size >= MAX_OPEN_PDF_DOCS) {
+                                        val oldest = openPdfDocs.keys.firstOrNull() ?: break
+                                        closePdfDocLocked(oldest)?.let(postEvicted::add)
+                                    }
                                     openPdfDocs[docId] = OpenPdfDoc(tmpFile, pfd, renderer)
                                     true
                                 }
                             }
+                            for (doc in postEvicted) {
+                                closePdfDocResources(doc)
+                            }
                             if (!stored) {
-                                runCatching { renderer.close() }
-                                runCatching { pfd.close() }
-                                runCatching { tmpFile.delete() }
                                 return@runCatching mapOf("ok" to false, "error" to "插件已销毁")
                             }
-                        } catch (e: Throwable) {
-                            runCatching { renderer.close() }
-                            runCatching { pfd.close() }
-                            runCatching { tmpFile.delete() }
-                            throw e
+                            committed = true
+                            mapOf(
+                                "ok" to true,
+                                "docId" to docId,
+                                "pageCount" to pageCount,
+                                "pages" to pages,
+                            )
+                        } finally {
+                            if (!committed) {
+                                runCatching { renderer?.close() }
+                                runCatching { pfd?.close() }
+                                deleteRegularFileNoFollow(tmpFile)
+                            }
                         }
-                        mapOf(
-                            "ok" to true,
-                            "docId" to docId,
-                            "pageCount" to pageCount,
-                            "pages" to pages,
-                        )
                     }.getOrElse { err ->
                         mapOf("ok" to false, "error" to (err.message ?: "无法解析 PDF 文件"))
                     }
@@ -1781,7 +1798,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             "pdf.renderPage" -> {
                 val docId = call.argument<String>("docId")?.trim() ?: ""
                 val pageIndex = call.argument<Int>("pageIndex") ?: 0
-                val targetWidth = (call.argument<Int>("widthPx") ?: 1080).coerceIn(240, 2400)
+                val rawTargetWidth = call.argument<Int>("widthPx") ?: 1080
                 runBg(result) {
                     val pngBytes = runCatching {
                         synchronized(pdfLock) {
@@ -1790,9 +1807,11 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                                 return@synchronized null
                             }
                             doc.renderer.openPage(pageIndex).use { page ->
-                                val scale = targetWidth.toFloat() / maxOf(1, page.width).toFloat()
-                                val outW = maxOf(1, (page.width * scale).toInt()).coerceAtMost(2400)
-                                val outH = maxOf(1, (page.height * scale).toInt()).coerceAtMost(3600)
+                                val (outW, outH) = computeSafePdfRenderSize(
+                                    pageWidth = page.width,
+                                    pageHeight = page.height,
+                                    targetWidth = rawTargetWidth,
+                                )
                                 val bmp = createBitmap(outW, outH)
                                 try {
                                     val canvas = Canvas(bmp)
@@ -1813,8 +1832,11 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             "pdf.close" -> {
                 val docId = call.argument<String>("docId")?.trim() ?: ""
                 runBg(result) {
-                    synchronized(pdfLock) {
-                        if (docId.isNotEmpty()) closePdfDocLocked(docId)
+                    val closedDoc = synchronized(pdfLock) {
+                        if (docId.isNotEmpty()) closePdfDocLocked(docId) else null
+                    }
+                    if (closedDoc != null) {
+                        closePdfDocResources(closedDoc)
                     }
                     replySafe(result) { it.success(true) }
                 }
@@ -4751,6 +4773,16 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         const val METHOD_CHANNEL = "dev.grassbag/native"
         const val EVENT_CHANNEL = "dev.grassbag/native_events"
         internal const val MAX_BRIDGE_FILE_BYTES = 64 * 1024 * 1024 // 64 MiB (aligned with iOS gbMaxShareFileBytes)
+        internal const val MAX_JSON_CACHE_BYTES = 16 * 1024 * 1024 // 16 MiB
+        internal const val MAX_ATOMIC_COPY_BYTES = 50 * 1024 * 1024 // 50 MiB
+        internal const val MAX_OPEN_PDF_DOCS = 3
+        internal const val MIN_PDF_PAGE_DIM = 1
+        internal const val MAX_PDF_PAGE_DIM = 16_384
+        internal const val MIN_PDF_RENDER_WIDTH = 240
+        internal const val MAX_PDF_RENDER_WIDTH = 2400
+        internal const val MAX_PDF_RENDER_HEIGHT = 3600
+        private val FILE_TEMP_RNG = SecureRandom()
+        private val OWNER_ONLY_POSIX_PERMS = PosixFilePermissions.fromString("rw-------")
         private val SAFE_CACHE_NAME_REGEX = Regex("""^[A-Za-z0-9._-]+\.json$""")
         private val UNSAFE_FILE_CHARS_REGEX = Regex("""[/\\:*?"<>|\r\n]+""")
 
@@ -4920,35 +4952,380 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             return candidate
         }
 
+        private fun isAndroidOsUnavailable(t: Throwable): Boolean {
+            if (t is ErrnoException) return false
+            if (t is LinkageError || t is UnsupportedOperationException) return true
+            if (t is RuntimeException && t.message?.contains("not mocked", ignoreCase = true) == true) {
+                return true
+            }
+            return false
+        }
+
+        private fun formatTooLargeMessage(prefix: String, maxBytes: Int): String {
+            return if (maxBytes >= 1024 * 1024 && maxBytes % (1024 * 1024) == 0) {
+                "$prefix（上限 ${maxBytes / (1024 * 1024)} MiB）"
+            } else {
+                "$prefix（上限 $maxBytes B）"
+            }
+        }
+
+        private fun setOwnerOnlyFilePermissions(file: File) {
+            val chmodOk = try {
+                Os.chmod(file.absolutePath, 0x180) // 0600
+                true
+            } catch (t: Throwable) {
+                !isAndroidOsUnavailable(t)
+            }
+            if (!chmodOk) {
+                runCatching {
+                    Files.setPosixFilePermissions(file.toPath(), OWNER_ONLY_POSIX_PERMS)
+                }
+            }
+        }
+
+        private fun deleteRegularFileNoFollow(file: File) {
+            if (isSymbolicLinkNoFollow(file) || isDirectoryNoFollow(file)) return
+            val unlinked = try {
+                Os.remove(file.absolutePath)
+                true
+            } catch (t: Throwable) {
+                !isAndroidOsUnavailable(t)
+            }
+            if (!unlinked) {
+                runCatching { Files.deleteIfExists(file.toPath()) }
+            }
+        }
+
+        private fun openRegularFileReadOnlyNoFollowPfd(file: File): ParcelFileDescriptor {
+            val fd = Os.open(
+                file.absolutePath,
+                OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK,
+                0,
+            )
+            return try {
+                val st = Os.fstat(fd)
+                if (!OsConstants.S_ISREG(st.st_mode)) {
+                    throw IOException("PDF 预览缓存文件不是常规文件")
+                }
+                ParcelFileDescriptor.dup(fd)
+            } finally {
+                runCatching { Os.close(fd) }
+            }
+        }
+
+        internal fun sanitizePdfPageSize(width: Int, height: Int): Pair<Int, Int> {
+            val safeW = width.coerceIn(MIN_PDF_PAGE_DIM, MAX_PDF_PAGE_DIM)
+            val safeH = height.coerceIn(MIN_PDF_PAGE_DIM, MAX_PDF_PAGE_DIM)
+            return safeW to safeH
+        }
+
+        internal fun computeSafePdfRenderSize(
+            pageWidth: Int,
+            pageHeight: Int,
+            targetWidth: Int,
+        ): Pair<Int, Int> {
+            val (safeW, safeH) = sanitizePdfPageSize(pageWidth, pageHeight)
+            val clampedTargetW = targetWidth.coerceIn(MIN_PDF_RENDER_WIDTH, MAX_PDF_RENDER_WIDTH)
+            val scaleByWidth = clampedTargetW.toDouble() / safeW.toDouble()
+            val maxScaleByHeight = MAX_PDF_RENDER_HEIGHT.toDouble() / safeH.toDouble()
+            val scale = minOf(scaleByWidth, maxScaleByHeight)
+            val outW = Math.round(safeW.toDouble() * scale)
+                .toInt()
+                .coerceIn(1, MAX_PDF_RENDER_WIDTH)
+            val outH = Math.round(safeH.toDouble() * scale)
+                .toInt()
+                .coerceIn(1, MAX_PDF_RENDER_HEIGHT)
+            return outW to outH
+        }
+
+        private sealed class BoundedCopyOutcome {
+            data class Ok(val bytesCopied: Long) : BoundedCopyOutcome()
+            data object TooLarge : BoundedCopyOutcome()
+            data class Failed(val reason: String) : BoundedCopyOutcome()
+        }
+
+        private fun streamRegularFileBoundedNoFollowJvm(
+            sourceFile: File,
+            maxBytes: Long,
+            onValidatedOpen: () -> ((ByteArray, Int) -> Unit),
+        ): BoundedCopyOutcome {
+            val path = sourceFile.toPath()
+            if (Files.isSymbolicLink(path)) {
+                return BoundedCopyOutcome.Failed("源文件不可用或为符号链接")
+            }
+            val attrs = runCatching {
+                Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            }.getOrNull() ?: return BoundedCopyOutcome.Failed("源文件不可用或为符号链接")
+            if (!attrs.isRegularFile || attrs.isSymbolicLink) {
+                return BoundedCopyOutcome.Failed("源文件不是常规文件")
+            }
+            val reportedSize = attrs.size()
+            if (reportedSize < 0L || reportedSize > maxBytes) {
+                return BoundedCopyOutcome.TooLarge
+            }
+            return try {
+                Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS).use { input ->
+                    val sink = onValidatedOpen()
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val remaining = maxBytes - total
+                        val toRead = if (remaining >= buf.size.toLong()) {
+                            buf.size
+                        } else {
+                            (remaining + 1L).toInt().coerceAtLeast(1)
+                        }
+                        val n = input.read(buf, 0, toRead)
+                        if (n <= 0) break
+                        total += n.toLong()
+                        if (total > maxBytes) {
+                            return BoundedCopyOutcome.TooLarge
+                        }
+                        sink(buf, n)
+                    }
+                    BoundedCopyOutcome.Ok(total)
+                }
+            } catch (t: Throwable) {
+                BoundedCopyOutcome.Failed(t.message ?: "源文件读取失败")
+            }
+        }
+
+        private fun streamRegularFileBoundedNoFollow(
+            sourceFile: File,
+            maxBytes: Long,
+            onValidatedOpen: () -> ((ByteArray, Int) -> Unit),
+        ): BoundedCopyOutcome {
+            if (maxBytes < 0L) {
+                return BoundedCopyOutcome.Failed("无效的读取大小上限")
+            }
+            val fd = try {
+                Os.open(
+                    sourceFile.absolutePath,
+                    OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK,
+                    0,
+                )
+            } catch (t: Throwable) {
+                if (isAndroidOsUnavailable(t)) {
+                    return streamRegularFileBoundedNoFollowJvm(sourceFile, maxBytes, onValidatedOpen)
+                }
+                return BoundedCopyOutcome.Failed("源文件不可用或为符号链接")
+            } ?: return streamRegularFileBoundedNoFollowJvm(sourceFile, maxBytes, onValidatedOpen)
+
+            return try {
+                val st = try {
+                    Os.fstat(fd)
+                } catch (t: Throwable) {
+                    if (isAndroidOsUnavailable(t)) {
+                        return streamRegularFileBoundedNoFollowJvm(sourceFile, maxBytes, onValidatedOpen)
+                    }
+                    return BoundedCopyOutcome.Failed("无法校验源文件状态")
+                } ?: return streamRegularFileBoundedNoFollowJvm(sourceFile, maxBytes, onValidatedOpen)
+
+                val isRegular = try {
+                    OsConstants.S_ISREG(st.st_mode)
+                } catch (t: Throwable) {
+                    if (isAndroidOsUnavailable(t)) {
+                        return streamRegularFileBoundedNoFollowJvm(sourceFile, maxBytes, onValidatedOpen)
+                    }
+                    return BoundedCopyOutcome.Failed("无法校验源文件类型")
+                }
+                if (!isRegular) {
+                    return BoundedCopyOutcome.Failed("源文件不是常规文件")
+                }
+                if (st.st_size < 0L || st.st_size > maxBytes) {
+                    return BoundedCopyOutcome.TooLarge
+                }
+                val sink = onValidatedOpen()
+                val buf = ByteArray(16 * 1024)
+                var total = 0L
+                while (true) {
+                    val remaining = maxBytes - total
+                    val toRead = if (remaining >= buf.size.toLong()) {
+                        buf.size
+                    } else {
+                        (remaining + 1L).toInt().coerceAtLeast(1)
+                    }
+                    val n = try {
+                        Os.read(fd, buf, 0, toRead)
+                    } catch (e: ErrnoException) {
+                        if (e.errno == OsConstants.EINTR) continue
+                        return BoundedCopyOutcome.Failed("读取源文件失败")
+                    } catch (t: Throwable) {
+                        if (isAndroidOsUnavailable(t)) {
+                            return streamRegularFileBoundedNoFollowJvm(sourceFile, maxBytes, onValidatedOpen)
+                        }
+                        return BoundedCopyOutcome.Failed(t.message ?: "读取源文件失败")
+                    }
+                    if (n <= 0) break
+                    total += n.toLong()
+                    if (total > maxBytes) {
+                        return BoundedCopyOutcome.TooLarge
+                    }
+                    sink(buf, n)
+                }
+                BoundedCopyOutcome.Ok(total)
+            } catch (t: Throwable) {
+                BoundedCopyOutcome.Failed(t.message ?: "读取源文件失败")
+            } finally {
+                runCatching { Os.close(fd) }
+            }
+        }
+
+        internal fun readRegularFileBytesBoundedNoFollow(file: File, maxBytes: Int): ByteArray? {
+            if (maxBytes < 0) return null
+            var out: ByteArrayOutputStream? = null
+            val outcome = streamRegularFileBoundedNoFollow(file, maxBytes.toLong()) {
+                val stream = ByteArrayOutputStream()
+                out = stream
+                { buf, len -> stream.write(buf, 0, len) }
+            }
+            return when (outcome) {
+                is BoundedCopyOutcome.Ok -> out?.toByteArray() ?: ByteArray(0)
+                BoundedCopyOutcome.TooLarge, is BoundedCopyOutcome.Failed -> null
+            }
+        }
+
+        private fun nextRandomTempFile(parentDir: File, prefix: String): File {
+            val nonce = ByteArray(12).also(FILE_TEMP_RNG::nextBytes)
+                .joinToString("") { "%02x".format(it) }
+            return File(parentDir, "$prefix$nonce.tmp")
+        }
+
+        private fun openOwnerOnlyExclusiveTempWriter(
+            tmpFile: File,
+            syncFd: Boolean,
+        ): Pair<(ByteArray, Int) -> Unit, () -> Unit> {
+            val fd = try {
+                Os.open(
+                    tmpFile.absolutePath,
+                    OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_WRONLY or OsConstants.O_NOFOLLOW,
+                    0x180, // 0600
+                )
+            } catch (t: Throwable) {
+                if (!isAndroidOsUnavailable(t)) throw t
+                null
+            }
+            if (fd != null) {
+                var closed = false
+                val writeChunk: (ByteArray, Int) -> Unit = { buf, len ->
+                    var offset = 0
+                    while (offset < len) {
+                        val n = try {
+                            Os.write(fd, buf, offset, len - offset)
+                        } catch (e: ErrnoException) {
+                            if (e.errno == OsConstants.EINTR) continue
+                            throw e
+                        }
+                        if (n <= 0) throw IOException("写入临时文件失败")
+                        offset += n
+                    }
+                }
+                val finish: () -> Unit = {
+                    if (!closed) {
+                        closed = true
+                        try {
+                            runCatching { Os.fchmod(fd, 0x180) }
+                            if (syncFd) {
+                                Os.fsync(fd)
+                            }
+                        } finally {
+                            runCatching { Os.close(fd) }
+                        }
+                    }
+                }
+                return writeChunk to finish
+            }
+
+            val options = setOf<java.nio.file.OpenOption>(
+                StandardOpenOption.CREATE_NEW,
+                StandardOpenOption.WRITE,
+                LinkOption.NOFOLLOW_LINKS,
+            )
+            val channel = try {
+                FileChannel.open(
+                    tmpFile.toPath(),
+                    options,
+                    PosixFilePermissions.asFileAttribute(OWNER_ONLY_POSIX_PERMS),
+                )
+            } catch (_: UnsupportedOperationException) {
+                FileChannel.open(tmpFile.toPath(), options)
+            }
+            var closed = false
+            val writeChunk: (ByteArray, Int) -> Unit = { buf, len ->
+                val bb = ByteBuffer.wrap(buf, 0, len)
+                while (bb.hasRemaining()) {
+                    val n = channel.write(bb)
+                    if (n <= 0) throw IOException("写入临时文件失败")
+                }
+            }
+            val finish: () -> Unit = {
+                if (!closed) {
+                    closed = true
+                    try {
+                        if (syncFd) {
+                            runCatching { channel.force(true) }
+                        }
+                    } finally {
+                        runCatching { channel.close() }
+                    }
+                    setOwnerOnlyFilePermissions(tmpFile)
+                }
+            }
+            return writeChunk to finish
+        }
+
         private fun moveTempFileAtomicallyNoFollow(
             tmpPath: java.nio.file.Path,
             parentDir: File,
             target: File,
         ): Boolean {
-            if (isSymbolicLinkNoFollow(parentDir) || isSymbolicLinkNoFollow(target) || isDirectoryNoFollow(target)) {
+            val tmpFile = tmpPath.toFile()
+            if (isSymbolicLinkNoFollow(parentDir) ||
+                !isDirectoryNoFollow(parentDir) ||
+                isSymbolicLinkNoFollow(tmpFile) ||
+                !isRegularFileNoFollow(tmpFile) ||
+                isSymbolicLinkNoFollow(target) ||
+                isDirectoryNoFollow(target)
+            ) {
                 return false
             }
-            val targetPath = target.toPath()
-            return try {
-                Files.move(
-                    tmpPath,
-                    targetPath,
-                    StandardCopyOption.ATOMIC_MOVE,
-                    StandardCopyOption.REPLACE_EXISTING,
-                )
+            val renamedViaOs = try {
+                Os.rename(tmpFile.absolutePath, target.absolutePath)
                 true
-            } catch (_: AtomicMoveNotSupportedException) {
-                if (isSymbolicLinkNoFollow(parentDir) || isSymbolicLinkNoFollow(target) || isDirectoryNoFollow(target)) {
-                    false
-                } else {
+            } catch (t: Throwable) {
+                if (!isAndroidOsUnavailable(t)) {
+                    throw t
+                }
+                false
+            }
+            if (!renamedViaOs) {
+                val targetPath = target.toPath()
+                try {
+                    Files.move(
+                        tmpPath,
+                        targetPath,
+                        StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING,
+                    )
+                } catch (_: AtomicMoveNotSupportedException) {
+                    if (isSymbolicLinkNoFollow(parentDir) ||
+                        isSymbolicLinkNoFollow(target) ||
+                        isDirectoryNoFollow(target)
+                    ) {
+                        return false
+                    }
                     Files.move(
                         tmpPath,
                         targetPath,
                         StandardCopyOption.REPLACE_EXISTING,
                     )
-                    true
                 }
             }
+            if (isSymbolicLinkNoFollow(target) || !isRegularFileNoFollow(target)) {
+                return false
+            }
+            setOwnerOnlyFilePermissions(target)
+            return true
         }
 
         internal fun writeBytesAtomicallyToSafeChild(
@@ -4960,33 +5337,38 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             tooLargeMessage: String? = null,
         ): SafeFileWriteResult {
             if (maxBytes != null && bytes.size > maxBytes) {
-                val msg = tooLargeMessage ?: "文件过大（上限 ${maxBytes / (1024 * 1024)} MiB）"
+                val msg = tooLargeMessage ?: formatTooLargeMessage("文件过大", maxBytes)
                 return SafeFileWriteResult(file = null, error = msg, rejectedTooLarge = true)
             }
             val target = resolveSafeDirectChildFile(baseDir, childName, allowCreateBaseDir = true)
                 ?: return SafeFileWriteResult(file = null, error = "目标文件路径不安全")
             val parentDir = target.parentFile
                 ?: return SafeFileWriteResult(file = null, error = "目标目录无效")
-            val tmpPath = runCatching {
-                Files.createTempFile(parentDir.toPath(), ".gb-", ".tmp")
-            }.getOrNull() ?: return SafeFileWriteResult(file = null, error = "无法创建安全临时文件")
+            val tmpFile = nextRandomTempFile(parentDir, ".gb-")
+            val tmpPath = tmpFile.toPath()
+            var finishWriter: (() -> Unit)? = null
+            var committed = false
             return try {
-                FileOutputStream(tmpPath.toFile()).use { out ->
-                    out.write(bytes)
-                    out.flush()
-                    if (syncFd) {
-                        runCatching { out.fd.sync() }
-                    }
+                val (writeChunk, finish) = openOwnerOnlyExclusiveTempWriter(tmpFile, syncFd = syncFd)
+                finishWriter = finish
+                if (bytes.isNotEmpty()) {
+                    writeChunk(bytes, bytes.size)
                 }
+                finish()
+                finishWriter = null
                 if (!moveTempFileAtomicallyNoFollow(tmpPath, parentDir, target)) {
                     SafeFileWriteResult(file = null, error = "拒绝覆盖符号链接或目录目标")
                 } else {
+                    committed = true
                     SafeFileWriteResult(file = target)
                 }
             } catch (t: Throwable) {
                 SafeFileWriteResult(file = null, error = t.message ?: "安全写入失败")
             } finally {
-                runCatching { Files.deleteIfExists(tmpPath) }
+                runCatching { finishWriter?.invoke() }
+                if (!committed) {
+                    deleteRegularFileNoFollow(tmpFile)
+                }
             }
         }
 
@@ -4994,52 +5376,93 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             baseDir: File,
             childName: String,
             sourceFile: File,
+            maxBytes: Int = MAX_ATOMIC_COPY_BYTES,
         ): SafeFileWriteResult {
-            if (isSymbolicLinkNoFollow(sourceFile) || !isRegularFileNoFollow(sourceFile)) {
-                return SafeFileWriteResult(file = null, error = "源文件不可用或为符号链接")
+            if (maxBytes < 0) {
+                return SafeFileWriteResult(file = null, error = "无效的拷贝大小上限")
             }
             val target = resolveSafeDirectChildFile(baseDir, childName, allowCreateBaseDir = true)
                 ?: return SafeFileWriteResult(file = null, error = "目标文件路径不安全")
             val parentDir = target.parentFile
                 ?: return SafeFileWriteResult(file = null, error = "目标目录无效")
-            val tmpPath = runCatching {
-                Files.createTempFile(parentDir.toPath(), ".gb-copy-", ".tmp")
-            }.getOrNull() ?: return SafeFileWriteResult(file = null, error = "无法创建安全临时文件")
+            var tmpFile: File? = null
+            var finishWriter: (() -> Unit)? = null
+            var committed = false
             return try {
-                FileInputStream(sourceFile).use { input ->
-                    FileOutputStream(tmpPath.toFile()).use { out ->
-                        input.copyTo(out)
-                        out.flush()
-                    }
+                val outcome = streamRegularFileBoundedNoFollow(sourceFile, maxBytes.toLong()) {
+                    val createdTmp = nextRandomTempFile(parentDir, ".gb-copy-")
+                    tmpFile = createdTmp
+                    val (writeChunk, finish) = openOwnerOnlyExclusiveTempWriter(
+                        createdTmp,
+                        syncFd = true,
+                    )
+                    finishWriter = finish
+                    writeChunk
                 }
-                if (!moveTempFileAtomicallyNoFollow(tmpPath, parentDir, target)) {
-                    SafeFileWriteResult(file = null, error = "拒绝覆盖符号链接或目录目标")
-                } else {
-                    SafeFileWriteResult(file = target)
+                when (outcome) {
+                    BoundedCopyOutcome.TooLarge -> SafeFileWriteResult(
+                        file = null,
+                        error = formatTooLargeMessage("源文件过大", maxBytes),
+                        rejectedTooLarge = true,
+                    )
+                    is BoundedCopyOutcome.Failed -> SafeFileWriteResult(
+                        file = null,
+                        error = outcome.reason,
+                    )
+                    is BoundedCopyOutcome.Ok -> {
+                        finishWriter?.invoke()
+                        finishWriter = null
+                        val createdTmp = tmpFile
+                            ?: return SafeFileWriteResult(file = null, error = "无法创建安全临时文件")
+                        if (!moveTempFileAtomicallyNoFollow(createdTmp.toPath(), parentDir, target)) {
+                            SafeFileWriteResult(file = null, error = "拒绝覆盖符号链接或目录目标")
+                        } else {
+                            committed = true
+                            SafeFileWriteResult(file = target)
+                        }
+                    }
                 }
             } catch (t: Throwable) {
                 SafeFileWriteResult(file = null, error = t.message ?: "安全复制失败")
             } finally {
-                runCatching { Files.deleteIfExists(tmpPath) }
+                runCatching { finishWriter?.invoke() }
+                if (!committed) {
+                    tmpFile?.let { deleteRegularFileNoFollow(it) }
+                }
             }
         }
 
-        internal fun readSafeJsonCache(filesDir: File, rawName: String?): String? {
+        internal fun readSafeJsonCache(
+            filesDir: File,
+            rawName: String?,
+            maxBytes: Int = MAX_JSON_CACHE_BYTES,
+        ): String? {
+            if (maxBytes < 0) return null
             val name = sanitizeCacheFileName(rawName) ?: return null
             val dir = resolveSafeSubdirectory(filesDir, "gb_cache", createIfMissing = false) ?: return null
             val target = resolveSafeDirectChildFile(dir, name, allowCreateBaseDir = false) ?: return null
-            if (!isRegularFileNoFollow(target)) return null
-            return runCatching { target.readText(Charsets.UTF_8) }.getOrNull()
+            val bytes = readRegularFileBytesBoundedNoFollow(target, maxBytes) ?: return null
+            return bytes.toString(Charsets.UTF_8)
         }
 
-        internal fun writeSafeJsonCache(filesDir: File, rawName: String?, data: String?): Boolean {
+        internal fun writeSafeJsonCache(
+            filesDir: File,
+            rawName: String?,
+            data: String?,
+            maxBytes: Int = MAX_JSON_CACHE_BYTES,
+        ): Boolean {
+            if (maxBytes < 0) return false
             val name = sanitizeCacheFileName(rawName) ?: return false
             if (data == null) return false
+            if (data.length > maxBytes) return false
+            val bytes = data.toByteArray(Charsets.UTF_8)
+            if (bytes.size > maxBytes) return false
             val dir = resolveSafeSubdirectory(filesDir, "gb_cache", createIfMissing = true) ?: return false
             val res = writeBytesAtomicallyToSafeChild(
                 baseDir = dir,
                 childName = name,
-                bytes = data.toByteArray(Charsets.UTF_8),
+                bytes = bytes,
+                maxBytes = maxBytes,
                 syncFd = true,
             )
             return res.file != null

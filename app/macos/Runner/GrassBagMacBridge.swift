@@ -2190,6 +2190,234 @@ internal func gbDeleteProtectedJsonStore(name: String, storeDirectory: URL) -> B
   return Darwin.unlink(url.path) == 0
 }
 
+// MARK: - PDF MediaBox Sanitization, Payload Bounds & Safe Temp Cleanup (R53-A5)
+
+internal let gbMacPdfFallbackPageBox = CGRect(x: 0, y: 0, width: 612, height: 792)
+internal let gbMacPdfMinBoxPoints: CGFloat = 1.0
+internal let gbMacPdfMaxBoxPoints: CGFloat = 100_000
+internal let gbMacBridgeMaxPdfBytes: Int = 50 * 1024 * 1024
+internal let gbMacPdfMaxReportedPages: Int = 200
+internal let gbMacBridgeMaxShareFileBytes: Int = 50 * 1024 * 1024
+internal let gbMacBridgeMaxSaveImageBytes: Int = 50 * 1024 * 1024
+internal let gbMacBridgeMaxQrDecodeBytes: Int = 20 * 1024 * 1024
+
+internal func gbSanitizeMacPdfPageBox(_ rect: CGRect) -> CGRect {
+  guard !rect.isNull,
+        !rect.isInfinite,
+        !rect.isEmpty,
+        rect.origin.x.isFinite,
+        rect.origin.y.isFinite,
+        abs(rect.origin.x) <= gbMacPdfMaxBoxPoints,
+        abs(rect.origin.y) <= gbMacPdfMaxBoxPoints,
+        rect.size.width.isFinite,
+        rect.size.height.isFinite,
+        rect.size.width > 0,
+        rect.size.height > 0,
+        rect.size.width <= gbMacPdfMaxBoxPoints,
+        rect.size.height <= gbMacPdfMaxBoxPoints else {
+    return gbMacPdfFallbackPageBox
+  }
+  let standardized = rect.standardized
+  guard !standardized.isNull,
+        !standardized.isInfinite,
+        !standardized.isEmpty,
+        standardized.origin.x.isFinite,
+        standardized.origin.y.isFinite,
+        abs(standardized.origin.x) <= gbMacPdfMaxBoxPoints,
+        abs(standardized.origin.y) <= gbMacPdfMaxBoxPoints,
+        standardized.minX.isFinite,
+        standardized.minY.isFinite,
+        standardized.maxX.isFinite,
+        standardized.maxY.isFinite,
+        standardized.size.width.isFinite,
+        standardized.size.height.isFinite,
+        standardized.size.width > 0,
+        standardized.size.height > 0,
+        standardized.size.width <= gbMacPdfMaxBoxPoints,
+        standardized.size.height <= gbMacPdfMaxBoxPoints else {
+    return gbMacPdfFallbackPageBox
+  }
+  let safeWidth = max(gbMacPdfMinBoxPoints, standardized.size.width)
+  let safeHeight = max(gbMacPdfMinBoxPoints, standardized.size.height)
+  return CGRect(
+    x: standardized.origin.x,
+    y: standardized.origin.y,
+    width: safeWidth,
+    height: safeHeight
+  )
+}
+
+internal func gbSafeMacPdfPageDimensions(_ rect: CGRect) -> (width: Int, height: Int) {
+  let box = gbSanitizeMacPdfPageBox(rect)
+  let maxDim = Int(gbMacPdfMaxBoxPoints)
+  let width = max(1, min(maxDim, Int(box.width.rounded())))
+  let height = max(1, min(maxDim, Int(box.height.rounded())))
+  return (width: width, height: height)
+}
+
+internal func gbIsAllowedMacBridgePayloadSize(
+  _ byteCount: Int,
+  maxBytes: Int,
+  allowEmpty: Bool = false
+) -> Bool {
+  guard maxBytes > 0 else { return false }
+  if allowEmpty {
+    return byteCount >= 0 && byteCount <= maxBytes
+  }
+  return byteCount > 0 && byteCount <= maxBytes
+}
+
+internal func gbDefaultMacEphemeralBaseDirectory() -> URL {
+  return FileManager.default.temporaryDirectory.appendingPathComponent("grassbag_ephemeral", isDirectory: true)
+}
+
+@discardableResult
+internal func gbCleanupMacTempDirectorySafely(
+  directoryURL: URL,
+  removeDirectoryItself: Bool,
+  activeFileURL: URL? = nil,
+  maxDepth: Int = 8
+) -> Int {
+  guard directoryURL.isFileURL else { return 0 }
+  let dirPath = gbStripTrailingSlashes(directoryURL.path)
+  guard !dirPath.isEmpty else { return 0 }
+
+  var st = stat()
+  guard Darwin.lstat(dirPath, &st) == 0 else {
+    return 0
+  }
+  let modeType = st.st_mode & S_IFMT
+  if modeType == S_IFLNK {
+    // Never follow a symlinked temp/cache directory; only remove the symlink itself.
+    _ = Darwin.unlink(dirPath)
+    return 0
+  }
+  guard modeType == S_IFDIR else {
+    if removeDirectoryItself {
+      _ = Darwin.unlink(dirPath)
+    }
+    return 0
+  }
+
+  let activeStdPath = activeFileURL?.standardizedFileURL.path
+  let activeResolvedParentChildPath = activeFileURL.map { url -> String in
+    url.deletingLastPathComponent()
+      .standardizedFileURL
+      .resolvingSymlinksInPath()
+      .appendingPathComponent(url.lastPathComponent)
+      .standardizedFileURL
+      .path
+  }
+
+  let dirFd = Darwin.open(dirPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+  guard dirFd >= 0 else {
+    return 0
+  }
+  let removed = gbCleanupMacTempDirectoryFdRecursive(
+    dirFd: dirFd,
+    directoryURL: directoryURL,
+    activeStandardizedPath: activeStdPath,
+    activeResolvedParentChildPath: activeResolvedParentChildPath,
+    depth: 0,
+    maxDepth: max(0, maxDepth)
+  )
+
+  if removeDirectoryItself {
+    // rmdir never follows symlinks and only removes an empty real directory.
+    _ = Darwin.rmdir(dirPath)
+  }
+  return removed
+}
+
+private func gbCleanupMacTempDirectoryFdRecursive(
+  dirFd: Int32,
+  directoryURL: URL,
+  activeStandardizedPath: String?,
+  activeResolvedParentChildPath: String?,
+  depth: Int,
+  maxDepth: Int
+) -> Int {
+  guard let dirPtr = Darwin.fdopendir(dirFd) else {
+    Darwin.close(dirFd)
+    return 0
+  }
+  defer { Darwin.closedir(dirPtr) }
+
+  guard depth <= maxDepth else { return 0 }
+  let rawDirFd = Darwin.dirfd(dirPtr)
+  guard rawDirFd >= 0 else { return 0 }
+
+  let resolvedDirURL = directoryURL.standardizedFileURL.resolvingSymlinksInPath()
+  var entryNames: [String] = []
+  while let entryPtr = Darwin.readdir(dirPtr) {
+    let nameLen = Int(entryPtr.pointee.d_namlen)
+    let name: String = withUnsafePointer(to: &entryPtr.pointee.d_name) { tuplePtr in
+      tuplePtr.withMemoryRebound(to: CChar.self, capacity: nameLen + 1) { cStr in
+        String(cString: cStr)
+      }
+    }
+    if name.isEmpty || name == "." || name == ".." {
+      continue
+    }
+    entryNames.append(name)
+  }
+
+  var removedCount = 0
+  for name in entryNames {
+    let itemURL = directoryURL.appendingPathComponent(name)
+    let itemStdPath = itemURL.standardizedFileURL.path
+    let itemResolvedParentChildPath = resolvedDirURL
+      .appendingPathComponent(name)
+      .standardizedFileURL
+      .path
+
+    if (activeStandardizedPath != nil && itemStdPath == activeStandardizedPath)
+      || (activeResolvedParentChildPath != nil && itemResolvedParentChildPath == activeResolvedParentChildPath)
+    {
+      continue
+    }
+
+    var childSt = stat()
+    let statResult = name.withCString { cName in
+      Darwin.fstatat(rawDirFd, cName, &childSt, AT_SYMLINK_NOFOLLOW)
+    }
+    guard statResult == 0 else { continue }
+
+    let childType = childSt.st_mode & S_IFMT
+    if childType == S_IFDIR {
+      let childFd = name.withCString { cName in
+        Darwin.openat(rawDirFd, cName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+      }
+      if childFd >= 0 {
+        removedCount += gbCleanupMacTempDirectoryFdRecursive(
+          dirFd: childFd,
+          directoryURL: itemURL,
+          activeStandardizedPath: activeStandardizedPath,
+          activeResolvedParentChildPath: activeResolvedParentChildPath,
+          depth: depth + 1,
+          maxDepth: maxDepth
+        )
+      }
+      let rmdirOk = name.withCString { cName in
+        Darwin.unlinkat(rawDirFd, cName, AT_REMOVEDIR) == 0
+      }
+      if rmdirOk {
+        removedCount += 1
+      }
+    } else {
+      // Regular files, symlinks (including directory/dangling symlinks), FIFOs, etc.:
+      // unlink directly relative to rawDirFd without following symlinks.
+      let unlinkOk = name.withCString { cName in
+        Darwin.unlinkat(rawDirFd, cName, 0) == 0
+      }
+      if unlinkOk {
+        removedCount += 1
+      }
+    }
+  }
+  return removedCount
+}
+
 internal func gbSafeChildProcessGroupToSignal(childPid: pid_t, childPgid: pid_t, parentPgid: pid_t) -> pid_t? {
   guard childPid > 0, childPgid > 0, parentPgid > 0 else { return nil }
   guard childPgid != parentPgid else { return nil }
@@ -4460,12 +4688,28 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     result(true)
   }
 
-  private func saveOrShareFileMac(args: [String: Any], forceSavePanel: Bool, result: @escaping FlutterResult) {
+  internal func saveOrShareFileMac(args: [String: Any], forceSavePanel: Bool, result: @escaping FlutterResult) {
     let filename = Self.sanitizeFilename(args["filename"] as? String, fallback: "export.bin")
     let payloadData: Data
     if let typed = args["bytes"] as? FlutterStandardTypedData {
+      guard gbIsAllowedMacBridgePayloadSize(
+        typed.data.count,
+        maxBytes: gbMacBridgeMaxShareFileBytes,
+        allowEmpty: true
+      ) else {
+        result(false)
+        return
+      }
       payloadData = typed.data
-    } else if let text = args["text"] as? String, let d = text.data(using: .utf8) {
+    } else if let text = args["text"] as? String {
+      guard gbIsAllowedMacBridgePayloadSize(
+        text.utf8.count,
+        maxBytes: gbMacBridgeMaxShareFileBytes,
+        allowEmpty: true
+      ), let d = text.data(using: .utf8) else {
+        result(false)
+        return
+      }
       payloadData = d
     } else {
       result(false)
@@ -4494,9 +4738,14 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     }
   }
 
-  private func saveImageMac(args: [String: Any], result: @escaping FlutterResult) {
-    guard let typed = args["bytes"] as? FlutterStandardTypedData else {
+  internal func saveImageMac(args: [String: Any], result: @escaping FlutterResult) {
+    guard let typed = args["bytes"] as? FlutterStandardTypedData, !typed.data.isEmpty else {
       result(["ok": false, "error": "missing_bytes"])
+      return
+    }
+    guard gbIsAllowedMacBridgePayloadSize(typed.data.count, maxBytes: gbMacBridgeMaxSaveImageBytes) else {
+      let maxMb = gbMacBridgeMaxSaveImageBytes / (1024 * 1024)
+      result(["ok": false, "error": "图片文件过大（上限 \(maxMb) MiB）"])
       return
     }
     let filename = Self.sanitizeFilename(args["filename"] as? String, fallback: "grassbag-image.png")
@@ -4665,7 +4914,11 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     result(nil)
   }
 
-  private func decodeQrFromBytes(_ data: Data, result: @escaping FlutterResult) {
+  internal func decodeQrFromBytes(_ data: Data, result: @escaping FlutterResult) {
+    guard gbIsAllowedMacBridgePayloadSize(data.count, maxBytes: gbMacBridgeMaxQrDecodeBytes) else {
+      result(nil)
+      return
+    }
     DispatchQueue.global(qos: .userInitiated).async {
       let req = VNDetectBarcodesRequest()
       req.symbologies = [.qr]
@@ -4680,24 +4933,28 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     }
   }
 
-  private func clearTempFiles() {
-    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("grassbag_ephemeral")
-    try? FileManager.default.removeItem(at: tmp)
+  internal func clearTempFiles(
+    ephemeralDirectory: URL = gbDefaultMacEphemeralBaseDirectory(),
+    audioTempDirectory: URL = gbDefaultMacAudioTempDirectory()
+  ) {
+    _ = gbCleanupMacTempDirectorySafely(
+      directoryURL: ephemeralDirectory,
+      removeDirectoryItself: true,
+      activeFileURL: nil
+    )
 
     audioStateLock.lock()
-    let activePath = activeRemoteAudioTempFileURL?.standardizedFileURL.path
+    let activeAudioURL = activeRemoteAudioTempFileURL
     audioStateLock.unlock()
 
-    let audioCacheDir = gbDefaultMacAudioTempDirectory()
-    if let items = try? FileManager.default.contentsOfDirectory(at: audioCacheDir, includingPropertiesForKeys: nil) {
-      for item in items {
-        if item.standardizedFileURL.path == activePath { continue }
-        _ = Darwin.unlink(item.path)
-      }
-    }
+    _ = gbCleanupMacTempDirectorySafely(
+      directoryURL: audioTempDirectory,
+      removeDirectoryItself: false,
+      activeFileURL: activeAudioURL
+    )
   }
 
-  private static func computeClampedPdfRenderSize(
+  internal static func computeClampedPdfRenderSize(
     pageBounds: CGRect,
     requestedWidthPx: Int,
     maxDimensionPx: Int = pdfMaxDimensionPx,
@@ -4705,11 +4962,9 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
   ) -> (width: Int, height: Int) {
     let safeMaxDim = max(1, maxDimensionPx)
     let safeMaxArea = max(1, maxPixelArea)
-    let rawW = Double(pageBounds.size.width)
-    let rawH = Double(pageBounds.size.height)
-    let validBox = !pageBounds.isNull && rawW.isFinite && rawH.isFinite && rawW > 1.0 && rawH > 1.0
-    let boxW = validBox ? rawW : 612.0
-    let boxH = validBox ? rawH : 792.0
+    let safeBox = gbSanitizeMacPdfPageBox(pageBounds)
+    let boxW = Double(safeBox.size.width)
+    let boxH = Double(safeBox.size.height)
     let aspect = boxH / boxW
 
     let minReqW = min(pdfMinRequestedWidthPx, safeMaxDim)
@@ -4750,37 +5005,44 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     return (finalW, finalH)
   }
 
-  private func openPdfAsync(_ data: Data, result: @escaping FlutterResult) {
+  internal func openPdfAsync(_ data: Data, result: @escaping FlutterResult) {
+    guard !data.isEmpty else {
+      result(["ok": false, "error": "无法解析 PDF 文档"])
+      return
+    }
+    guard gbIsAllowedMacBridgePayloadSize(data.count, maxBytes: gbMacBridgeMaxPdfBytes) else {
+      let maxMb = gbMacBridgeMaxPdfBytes / (1024 * 1024)
+      result(["ok": false, "error": "PDF 文件过大（上限 \(maxMb) MiB）"])
+      return
+    }
     pdfQueue.async { [weak self] in
       autoreleasepool {
         guard let self = self else {
           DispatchQueue.main.async { result(["ok": false, "error": "bridge_unavailable"]) }
           return
         }
-        guard !data.isEmpty, let doc = PDFDocument(data: data), doc.pageCount > 0 else {
+        guard let doc = PDFDocument(data: data), doc.pageCount > 0 else {
           DispatchQueue.main.async { result(["ok": false, "error": "无法解析 PDF 文档"]) }
           return
         }
         let docId = UUID().uuidString
         self.pdfCache.put(docId, value: doc)
+        let totalPages = doc.pageCount
+        let reportedPageCount = min(totalPages, gbMacPdfMaxReportedPages)
         var pages: [[String: Int]] = []
-        pages.reserveCapacity(doc.pageCount)
-        for i in 0..<doc.pageCount {
-          let bounds = doc.page(at: i)?.bounds(for: .mediaBox) ?? CGRect(x: 0, y: 0, width: 612, height: 792)
-          let rawW = bounds.size.width
-          let rawH = bounds.size.height
-          let validBounds = !bounds.isNull && rawW.isFinite && rawH.isFinite && rawW > 0 && rawH > 0
-          let w = validBounds ? rawW : 612.0
-          let h = validBounds ? rawH : 792.0
+        pages.reserveCapacity(reportedPageCount)
+        for i in 0..<reportedPageCount {
+          let rawBounds = doc.page(at: i)?.bounds(for: .mediaBox) ?? gbMacPdfFallbackPageBox
+          let dims = gbSafeMacPdfPageDimensions(rawBounds)
           pages.append([
-            "width": max(1, Int(w.rounded())),
-            "height": max(1, Int(h.rounded())),
+            "width": dims.width,
+            "height": dims.height,
           ])
         }
         let payload: [String: Any] = [
           "ok": true,
           "docId": docId,
-          "pageCount": doc.pageCount,
+          "pageCount": totalPages,
           "pages": pages,
         ]
         DispatchQueue.main.async { result(payload) }
@@ -4788,7 +5050,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     }
   }
 
-  private func renderPdfPageAsync(args: [String: Any], result: @escaping FlutterResult) {
+  internal func renderPdfPageAsync(args: [String: Any], result: @escaping FlutterResult) {
     guard let docId = args["docId"] as? String,
           let pageIdx = (args["pageIndex"] as? NSNumber)?.intValue else {
       result(nil)
@@ -4805,7 +5067,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
           DispatchQueue.main.async { result(nil) }
           return
         }
-        let box = page.bounds(for: .mediaBox)
+        let box = gbSanitizeMacPdfPageBox(page.bounds(for: .mediaBox))
         let (targetW, targetH) = Self.computeClampedPdfRenderSize(
           pageBounds: box,
           requestedWidthPx: requestedWidthPx
@@ -4826,17 +5088,10 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
         }
         cg.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
         cg.fill(CGRect(x: 0, y: 0, width: targetW, height: targetH))
-        let rawBoxW = box.size.width
-        let rawBoxH = box.size.height
-        let validBox = !box.isNull && rawBoxW.isFinite && rawBoxH.isFinite && rawBoxW > 1.0 && rawBoxH > 1.0
-        let safeBoxW = validBox ? rawBoxW : 612.0
-        let safeBoxH = validBox ? rawBoxH : 792.0
-        let safeMinX = box.minX.isFinite ? box.minX : 0.0
-        let safeMinY = box.minY.isFinite ? box.minY : 0.0
-        let scaleX = CGFloat(targetW) / safeBoxW
-        let scaleY = CGFloat(targetH) / safeBoxH
+        let scaleX = CGFloat(targetW) / box.size.width
+        let scaleY = CGFloat(targetH) / box.size.height
         cg.scaleBy(x: scaleX, y: scaleY)
-        cg.translateBy(x: -safeMinX, y: -safeMinY)
+        cg.translateBy(x: -box.minX, y: -box.minY)
         page.draw(with: .mediaBox, to: cg)
         guard let cgImage = cg.makeImage(),
               let png = Self.encodePngData(from: cgImage) else {

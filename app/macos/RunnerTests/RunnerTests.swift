@@ -3,6 +3,7 @@ import Cocoa
 import Darwin
 import FlutterMacOS
 @testable import grassbag
+import PDFKit
 import Speech
 import XCTest
 
@@ -1802,6 +1803,358 @@ final class RunnerTests: XCTestCase {
     XCTAssertFalse(gbWriteProtectedJsonStore(name: "prefs", data: "{\"bad\":1}", storeDirectory: symlinkStoreDir))
     XCTAssertFalse(gbDeleteProtectedJsonStore(name: "prefs", storeDirectory: symlinkStoreDir))
     XCTAssertEqual(gbReadProtectedJsonStore(name: "prefs", storeDirectory: storeDir), payload1)
+  }
+
+  // MARK: - 10. PDF MediaBox Sanitization, Payload Bounds & Symlink-Safe Temp Cleanup (R53-A5)
+
+  func testSanitizeMacPdfPageBoxAndSafeDimensionsHandlesNormalAndMalformedBoxes() {
+    // 1. Normal A4 / custom origin boxes are preserved accurately
+    let a4 = CGRect(x: 10, y: 20, width: 595.28, height: 841.89)
+    XCTAssertEqual(gbSanitizeMacPdfPageBox(a4), a4)
+    let a4Dims = gbSafeMacPdfPageDimensions(a4)
+    XCTAssertEqual(a4Dims.width, 595)
+    XCTAssertEqual(a4Dims.height, 842)
+
+    // Exact upper boundary is preserved
+    let boundaryBox = CGRect(
+      x: -gbMacPdfMaxBoxPoints,
+      y: gbMacPdfMaxBoxPoints,
+      width: gbMacPdfMaxBoxPoints,
+      height: gbMacPdfMaxBoxPoints
+    )
+    XCTAssertEqual(gbSanitizeMacPdfPageBox(boundaryBox), boundaryBox)
+    let boundaryDims = gbSafeMacPdfPageDimensions(boundaryBox)
+    XCTAssertEqual(boundaryDims.width, Int(gbMacPdfMaxBoxPoints))
+    XCTAssertEqual(boundaryDims.height, Int(gbMacPdfMaxBoxPoints))
+
+    // 2. Null, infinite, zero, negative, NaN/Inf, and overflowing finite boxes fall back safely
+    let malformedBoxes: [CGRect] = [
+      .null,
+      .infinite,
+      .zero,
+      CGRect(x: 0, y: 0, width: 0, height: 500),
+      CGRect(x: 0, y: 0, width: 500, height: 0),
+      CGRect(x: 0, y: 0, width: -100, height: 200),
+      CGRect(x: 0, y: 0, width: 200, height: -0.5),
+      CGRect(x: 0, y: 0, width: -50, height: -50),
+      CGRect(x: 0, y: 0, width: CGFloat.nan, height: 792),
+      CGRect(x: 0, y: 0, width: 612, height: CGFloat.nan),
+      CGRect(x: CGFloat.nan, y: 0, width: 612, height: 792),
+      CGRect(x: 0, y: CGFloat.infinity, width: 612, height: 792),
+      CGRect(x: 0, y: -CGFloat.infinity, width: 612, height: 792),
+      CGRect(x: 0, y: 0, width: CGFloat.infinity, height: 792),
+      CGRect(x: 0, y: 0, width: 612, height: -CGFloat.infinity),
+      CGRect(x: 0, y: 0, width: CGFloat(1e20), height: CGFloat(1e20)),
+      CGRect(x: 0, y: 0, width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude),
+      CGRect(x: 0, y: 0, width: gbMacPdfMaxBoxPoints + 1, height: 792),
+      CGRect(x: 0, y: 0, width: 612, height: gbMacPdfMaxBoxPoints + 0.1),
+      CGRect(x: CGFloat(1e20), y: 0, width: 612, height: 792),
+      CGRect(x: 0, y: -CGFloat.greatestFiniteMagnitude, width: 612, height: 792),
+    ]
+    for rect in malformedBoxes {
+      let sanitized = gbSanitizeMacPdfPageBox(rect)
+      XCTAssertEqual(sanitized, gbMacPdfFallbackPageBox, "Expected fallback box for \(rect)")
+      let dims = gbSafeMacPdfPageDimensions(rect)
+      XCTAssertEqual(dims.width, 612)
+      XCTAssertEqual(dims.height, 792)
+    }
+
+    // 3. Sub-pixel tiny positive boxes are clamped to >= 1.0 to avoid divide-by-zero / huge scale factors
+    let tinyBoth = CGRect(x: 4, y: 8, width: 0.0001, height: 0.25)
+    let sanitizedTinyBoth = gbSanitizeMacPdfPageBox(tinyBoth)
+    XCTAssertEqual(sanitizedTinyBoth.origin.x, 4)
+    XCTAssertEqual(sanitizedTinyBoth.origin.y, 8)
+    XCTAssertEqual(sanitizedTinyBoth.width, 1.0)
+    XCTAssertEqual(sanitizedTinyBoth.height, 1.0)
+    let tinyBothDims = gbSafeMacPdfPageDimensions(tinyBoth)
+    XCTAssertEqual(tinyBothDims.width, 1)
+    XCTAssertEqual(tinyBothDims.height, 1)
+
+    let tinyOneSide = CGRect(x: 0, y: 0, width: CGFloat.leastNonzeroMagnitude, height: 500)
+    let sanitizedTinyOne = gbSanitizeMacPdfPageBox(tinyOneSide)
+    XCTAssertEqual(sanitizedTinyOne.width, 1.0)
+    XCTAssertEqual(sanitizedTinyOne.height, 500)
+    let tinyOneDims = gbSafeMacPdfPageDimensions(tinyOneSide)
+    XCTAssertEqual(tinyOneDims.width, 1)
+    XCTAssertEqual(tinyOneDims.height, 500)
+
+    // 4. Render target size clamping handles extreme aspect ratios, huge requestedWidthPx, and malformed boxes
+    let renderBoxes: [CGRect] = [
+      .null,
+      CGRect(x: 0, y: 0, width: CGFloat(1e20), height: CGFloat(1e20)),
+      CGRect(x: 0, y: 0, width: CGFloat.greatestFiniteMagnitude, height: 100),
+      CGRect(x: 0, y: 0, width: 0.0001, height: 100_000),
+      CGRect(x: 0, y: 0, width: 100_000, height: 0.0001),
+      CGRect(x: 0, y: 0, width: 1, height: 100_000),
+      CGRect(x: 0, y: 0, width: 100_000, height: 1),
+    ]
+    let requestedWidths = [-100, 0, 120, 1200, 50_000, Int.max]
+    for box in renderBoxes {
+      for reqW in requestedWidths {
+        let size = GrassBagMacBridge.computeClampedPdfRenderSize(pageBounds: box, requestedWidthPx: reqW)
+        XCTAssertGreaterThanOrEqual(size.width, 1)
+        XCTAssertGreaterThanOrEqual(size.height, 1)
+        XCTAssertLessThanOrEqual(size.width, 4096)
+        XCTAssertLessThanOrEqual(size.height, 4096)
+        XCTAssertLessThanOrEqual(Int64(size.width) * Int64(size.height), 16_000_000)
+      }
+    }
+  }
+
+  func testOpenPdfAsyncEnforcesSizeLimitPageCapAndExtremeMediaBoxSafety() {
+    let bridge = GrassBagMacBridge()
+
+    // 1. Empty PDF rejected immediately
+    var emptyRes: [String: Any]?
+    bridge.openPdfAsync(Data()) { res in
+      emptyRes = res as? [String: Any]
+    }
+    XCTAssertEqual(emptyRes?["ok"] as? Bool, false)
+
+    // 2. Oversized PDF (> 50 MiB) rejected before parsing
+    var oversizedRes: [String: Any]?
+    let oversizedPdf = Data(count: gbMacBridgeMaxPdfBytes + 1)
+    bridge.openPdfAsync(oversizedPdf) { res in
+      oversizedRes = res as? [String: Any]
+    }
+    XCTAssertEqual(oversizedRes?["ok"] as? Bool, false)
+    XCTAssertTrue((oversizedRes?["error"] as? String)?.contains("50") == true)
+
+    // 3. Synthetic PDF with > 200 pages caps reported pages array to gbMacPdfMaxReportedPages (200)
+    let multiPageData = NSMutableData()
+    var mediaBox = CGRect(x: 0, y: 0, width: 200, height: 300)
+    if let consumer = CGDataConsumer(data: multiPageData as CFMutableData),
+       let ctx = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) {
+      for _ in 0..<(gbMacPdfMaxReportedPages + 5) {
+        ctx.beginPDFPage(nil)
+        ctx.endPDFPage()
+      }
+      ctx.closePDF()
+    }
+    XCTAssertGreaterThan(multiPageData.length, 0)
+
+    let openExp = expectation(description: "openPdfAsync completes for 205-page PDF")
+    var openPayload: [String: Any]?
+    bridge.openPdfAsync(multiPageData as Data) { res in
+      openPayload = res as? [String: Any]
+      openExp.fulfill()
+    }
+    wait(for: [openExp], timeout: 10.0)
+    XCTAssertEqual(openPayload?["ok"] as? Bool, true)
+    XCTAssertEqual(openPayload?["pageCount"] as? Int, gbMacPdfMaxReportedPages + 5)
+    let reportedPages = openPayload?["pages"] as? [[String: Int]]
+    XCTAssertEqual(reportedPages?.count, gbMacPdfMaxReportedPages)
+    XCTAssertEqual(reportedPages?.first?["width"], 200)
+    XCTAssertEqual(reportedPages?.first?["height"], 300)
+
+    // 4. Extreme MediaBox PDF must never SIGILL on openPdfAsync or renderPdfPageAsync
+    let extremePdfString = """
+    %PDF-1.4
+    1 0 obj
+    << /Type /Catalog /Pages 2 0 R >>
+    endobj
+    2 0 obj
+    << /Type /Pages /Kids [3 0 R] /Count 1 >>
+    endobj
+    3 0 obj
+    << /Type /Page /Parent 2 0 R /MediaBox [0 0 100000000000000000000 100000000000000000000] >>
+    endobj
+    xref
+    0 4
+    0000000000 65535 f 
+    0000000009 00000 n 
+    0000000058 00000 n 
+    0000000115 00000 n 
+    trailer
+    << /Size 4 /Root 1 0 R >>
+    startxref
+    231
+    %%EOF
+    """
+    let extremeOpenExp = expectation(description: "openPdfAsync handles extreme MediaBox safely")
+    var extremePayload: [String: Any]?
+    bridge.openPdfAsync(Data(extremePdfString.utf8)) { res in
+      extremePayload = res as? [String: Any]
+      extremeOpenExp.fulfill()
+    }
+    wait(for: [extremeOpenExp], timeout: 5.0)
+    if extremePayload?["ok"] as? Bool == true, let docId = extremePayload?["docId"] as? String {
+      let pages = extremePayload?["pages"] as? [[String: Int]]
+      XCTAssertEqual(pages?.count, 1)
+      if let first = pages?.first {
+        XCTAssertGreaterThanOrEqual(first["width"] ?? 0, 1)
+        XCTAssertLessThanOrEqual(first["width"] ?? Int.max, Int(gbMacPdfMaxBoxPoints))
+        XCTAssertGreaterThanOrEqual(first["height"] ?? 0, 1)
+        XCTAssertLessThanOrEqual(first["height"] ?? Int.max, Int(gbMacPdfMaxBoxPoints))
+      }
+      let renderExp = expectation(description: "renderPdfPageAsync handles extreme MediaBox safely")
+      bridge.renderPdfPageAsync(args: ["docId": docId, "pageIndex": 0, "widthPx": 800]) { _ in
+        renderExp.fulfill()
+      }
+      wait(for: [renderExp], timeout: 5.0)
+    }
+  }
+
+  func testMacBridgePayloadSizeValidationAndMethodBounds() {
+    // 1. Direct helper checks: 0, negative, within bounds, exact limit, over limit, invalid maxBytes
+    XCTAssertFalse(gbIsAllowedMacBridgePayloadSize(0, maxBytes: 1024))
+    XCTAssertTrue(gbIsAllowedMacBridgePayloadSize(0, maxBytes: 1024, allowEmpty: true))
+    XCTAssertFalse(gbIsAllowedMacBridgePayloadSize(-1, maxBytes: 1024))
+    XCTAssertFalse(gbIsAllowedMacBridgePayloadSize(-1, maxBytes: 1024, allowEmpty: true))
+    XCTAssertFalse(gbIsAllowedMacBridgePayloadSize(10, maxBytes: 0))
+    XCTAssertFalse(gbIsAllowedMacBridgePayloadSize(10, maxBytes: -10))
+
+    let limits = [
+      gbMacBridgeMaxShareFileBytes,
+      gbMacBridgeMaxSaveImageBytes,
+      gbMacBridgeMaxQrDecodeBytes,
+      gbMacBridgeMaxPdfBytes,
+    ]
+    XCTAssertEqual(gbMacBridgeMaxShareFileBytes, 50 * 1024 * 1024)
+    XCTAssertEqual(gbMacBridgeMaxSaveImageBytes, 50 * 1024 * 1024)
+    XCTAssertEqual(gbMacBridgeMaxQrDecodeBytes, 20 * 1024 * 1024)
+    XCTAssertEqual(gbMacBridgeMaxPdfBytes, 50 * 1024 * 1024)
+
+    for limit in limits {
+      XCTAssertTrue(gbIsAllowedMacBridgePayloadSize(1, maxBytes: limit))
+      XCTAssertTrue(gbIsAllowedMacBridgePayloadSize(limit - 1, maxBytes: limit))
+      XCTAssertTrue(gbIsAllowedMacBridgePayloadSize(limit, maxBytes: limit))
+      XCTAssertFalse(gbIsAllowedMacBridgePayloadSize(limit + 1, maxBytes: limit))
+    }
+
+    // 2. Bridge methods reject oversized/empty payloads cleanly before touching NSSavePanel or Vision
+    let bridge = GrassBagMacBridge()
+
+    let oversizedShareBytes = FlutterStandardTypedData(bytes: Data(count: gbMacBridgeMaxShareFileBytes + 1))
+    var shareBytesOk: Bool?
+    bridge.saveOrShareFileMac(
+      args: ["bytes": oversizedShareBytes, "filename": "huge.bin"],
+      forceSavePanel: true
+    ) { res in
+      shareBytesOk = res as? Bool
+    }
+    XCTAssertEqual(shareBytesOk, false)
+
+    let oversizedShareText = String(repeating: "a", count: gbMacBridgeMaxShareFileBytes + 1)
+    var shareTextOk: Bool?
+    bridge.saveOrShareFileMac(
+      args: ["text": oversizedShareText, "filename": "huge.txt"],
+      forceSavePanel: false
+    ) { res in
+      shareTextOk = res as? Bool
+    }
+    XCTAssertEqual(shareTextOk, false)
+
+    var emptyImageRes: [String: Any]?
+    bridge.saveImageMac(args: ["bytes": FlutterStandardTypedData(bytes: Data())]) { res in
+      emptyImageRes = res as? [String: Any]
+    }
+    XCTAssertEqual(emptyImageRes?["ok"] as? Bool, false)
+
+    let oversizedImageBytes = FlutterStandardTypedData(bytes: Data(count: gbMacBridgeMaxSaveImageBytes + 1))
+    var oversizedImageRes: [String: Any]?
+    bridge.saveImageMac(args: ["bytes": oversizedImageBytes, "filename": "huge.png"]) { res in
+      oversizedImageRes = res as? [String: Any]
+    }
+    XCTAssertEqual(oversizedImageRes?["ok"] as? Bool, false)
+    XCTAssertTrue((oversizedImageRes?["error"] as? String)?.contains("50") == true)
+
+    var emptyQrRes: Any? = "sentinel"
+    bridge.decodeQrFromBytes(Data()) { res in
+      emptyQrRes = res
+    }
+    XCTAssertNil(emptyQrRes)
+
+    var oversizedQrRes: Any? = "sentinel"
+    bridge.decodeQrFromBytes(Data(count: gbMacBridgeMaxQrDecodeBytes + 1)) { res in
+      oversizedQrRes = res
+    }
+    XCTAssertNil(oversizedQrRes)
+  }
+
+  func testClearTempFilesRefusesSymlinkDirectoriesAndDoesNotTraverseExternalLinks() throws {
+    let fm = FileManager.default
+    let sandbox = fm.temporaryDirectory.appendingPathComponent("r53_a5_clear_tmp_\(UUID().uuidString)", isDirectory: true)
+    let victimDir = sandbox.appendingPathComponent("victim_outside", isDirectory: true)
+    let victimFile = victimDir.appendingPathComponent("keep_me.txt")
+    try fm.createDirectory(at: victimDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: sandbox) }
+
+    let victimPayload = Data("do-not-delete".utf8)
+    try victimPayload.write(to: victimFile)
+
+    let bridge = GrassBagMacBridge()
+
+    // 1. Root directories replaced by symlinks pointing to victimDir must never delete victimDir contents
+    let symlinkEphemeral = sandbox.appendingPathComponent("grassbag_ephemeral", isDirectory: true)
+    let symlinkAudio = sandbox.appendingPathComponent("grassbag_audio_cache", isDirectory: true)
+    try fm.createSymbolicLink(at: symlinkEphemeral, withDestinationURL: victimDir)
+    try fm.createSymbolicLink(at: symlinkAudio, withDestinationURL: victimDir)
+
+    bridge.clearTempFiles(ephemeralDirectory: symlinkEphemeral, audioTempDirectory: symlinkAudio)
+
+    XCTAssertTrue(fm.fileExists(atPath: victimDir.path), "Victim directory must remain intact")
+    XCTAssertEqual(try Data(contentsOf: victimFile), victimPayload, "Victim file must remain untouched")
+    var linkSt = stat()
+    XCTAssertNotEqual(Darwin.lstat(symlinkEphemeral.path, &linkSt), 0, "Root ephemeral symlink itself should be unlinked")
+    XCTAssertNotEqual(Darwin.lstat(symlinkAudio.path, &linkSt), 0, "Root audio symlink itself should be unlinked")
+
+    // 2. Real temp directories containing regular files, nested subdirs, and child symlinks to victimDir/victimFile
+    let realEphemeral = sandbox.appendingPathComponent("real_ephemeral", isDirectory: true)
+    let realEphemeralSub = realEphemeral.appendingPathComponent("nested", isDirectory: true)
+    let realAudio = sandbox.appendingPathComponent("real_audio_cache", isDirectory: true)
+    let realAudioSub = realAudio.appendingPathComponent("sub", isDirectory: true)
+    try fm.createDirectory(at: realEphemeralSub, withIntermediateDirectories: true)
+    try fm.createDirectory(at: realAudioSub, withIntermediateDirectories: true)
+
+    let ephemeralRegular = realEphemeralSub.appendingPathComponent("share.bin")
+    try Data("tmp".utf8).write(to: ephemeralRegular)
+    let ephemeralDirLink = realEphemeral.appendingPathComponent("escape_dir")
+    try fm.createSymbolicLink(at: ephemeralDirLink, withDestinationURL: victimDir)
+    let ephemeralFileLink = realEphemeralSub.appendingPathComponent("escape_file")
+    try fm.createSymbolicLink(at: ephemeralFileLink, withDestinationURL: victimFile)
+
+    let staleAudio = realAudio.appendingPathComponent("stale.mp3")
+    let activeAudio = realAudio.appendingPathComponent("active.mp3")
+    let nestedAudio = realAudioSub.appendingPathComponent("nested.mp3")
+    try Data("stale".utf8).write(to: staleAudio)
+    try Data("active".utf8).write(to: activeAudio)
+    try Data("nested".utf8).write(to: nestedAudio)
+    let audioDirLink = realAudio.appendingPathComponent("escape_dir")
+    let audioFileLink = realAudioSub.appendingPathComponent("escape_file")
+    let audioDanglingLink = realAudio.appendingPathComponent("dangling")
+    try fm.createSymbolicLink(at: audioDirLink, withDestinationURL: victimDir)
+    try fm.createSymbolicLink(at: audioFileLink, withDestinationURL: victimFile)
+    try fm.createSymbolicLink(
+      at: audioDanglingLink,
+      withDestinationURL: victimDir.appendingPathComponent("does_not_exist.txt")
+    )
+
+    _ = gbCleanupMacTempDirectorySafely(
+      directoryURL: realEphemeral,
+      removeDirectoryItself: true,
+      activeFileURL: nil
+    )
+    _ = gbCleanupMacTempDirectorySafely(
+      directoryURL: realAudio,
+      removeDirectoryItself: false,
+      activeFileURL: activeAudio
+    )
+
+    // External victim directory & file remain 100% untouched
+    XCTAssertTrue(fm.fileExists(atPath: victimDir.path))
+    XCTAssertEqual(try Data(contentsOf: victimFile), victimPayload)
+
+    // Ephemeral directory was cleaned and removed itself
+    XCTAssertFalse(fm.fileExists(atPath: realEphemeral.path))
+
+    // Audio cache directory kept active file and removed stale files, nested subdir, and symlinks safely
+    XCTAssertTrue(fm.fileExists(atPath: realAudio.path))
+    XCTAssertTrue(fm.fileExists(atPath: activeAudio.path))
+    XCTAssertFalse(fm.fileExists(atPath: staleAudio.path))
+    XCTAssertFalse(fm.fileExists(atPath: realAudioSub.path))
+    XCTAssertNotEqual(Darwin.lstat(audioDirLink.path, &linkSt), 0)
+    XCTAssertNotEqual(Darwin.lstat(audioDanglingLink.path, &linkSt), 0)
   }
 }
 

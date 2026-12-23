@@ -12,6 +12,7 @@
  *    index, and negative caching of `/opt/node_modules`, `/node_modules`, `/root/.dsh/profiles/...`)
  * 5. Automatic V8 `module.flushCompileCache()` persistence after `dsh web:` boots
  */
+import crypto from 'node:crypto';
 import dns from 'node:dns';
 import fs from 'node:fs';
 import * as nodeModule from 'node:module';
@@ -239,36 +240,330 @@ if (isLocalAndroid) {
 }
 
 // 2. Patch fs.promises.rename, fs.rename & fs.renameSync to fall back cleanly & atomically on EXDEV across bind mounts.
+const FS_CONST = fs.constants || {};
+const O_RDONLY = FS_CONST.O_RDONLY ?? 0;
+const O_WRONLY = FS_CONST.O_WRONLY ?? 1;
+const O_CREAT = FS_CONST.O_CREAT ?? 0;
+const O_EXCL = FS_CONST.O_EXCL ?? 0;
+const O_NOFOLLOW = FS_CONST.O_NOFOLLOW ?? 0;
+const O_NONBLOCK = FS_CONST.O_NONBLOCK ?? 0;
+
+const EXDEV_COPY_CHUNK_BYTES = 64 * 1024;
+const EXDEV_TEMP_MAX_RETRIES = 8;
+const EXDEV_SRC_OPEN_FLAGS = O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
+const EXDEV_DST_OPEN_FLAGS = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW;
+
+const origOpenSync = fs.openSync.bind(fs);
+const origCloseSync = fs.closeSync.bind(fs);
+const origReadSync = fs.readSync.bind(fs);
+const origWriteSync = fs.writeSync.bind(fs);
+const origFstatSync = fs.fstatSync.bind(fs);
+const origLstatSync = fs.lstatSync.bind(fs);
+const origReadlinkSync = fs.readlinkSync.bind(fs);
+const origSymlinkSync = fs.symlinkSync.bind(fs);
+const origMkdirSync = fs.mkdirSync.bind(fs);
+const origReaddirSync = fs.readdirSync.bind(fs);
+const origUnlinkSync = fs.unlinkSync.bind(fs);
+const origRmSync = fs.rmSync.bind(fs);
+const origChmodSync = typeof fs.chmodSync === 'function' ? fs.chmodSync.bind(fs) : null;
+const origFchmodSync = typeof fs.fchmodSync === 'function' ? fs.fchmodSync.bind(fs) : null;
+const origFsyncSync = typeof fs.fsyncSync === 'function' ? fs.fsyncSync.bind(fs) : null;
+
+const origOpenAsync = fs.promises.open.bind(fs.promises);
+const origLstatAsync = fs.promises.lstat.bind(fs.promises);
+const origReadlinkAsync = fs.promises.readlink.bind(fs.promises);
+const origSymlinkAsync = fs.promises.symlink.bind(fs.promises);
+const origMkdirAsync = fs.promises.mkdir.bind(fs.promises);
+const origReaddirAsync = fs.promises.readdir.bind(fs.promises);
+const origUnlinkAsync = fs.promises.unlink.bind(fs.promises);
+const origRmAsync = fs.promises.rm.bind(fs.promises);
+const origChmodAsync = typeof fs.promises.chmod === 'function' ? fs.promises.chmod.bind(fs.promises) : null;
+
+function toFsPathString(p) {
+  return typeof p === 'string'
+    ? p
+    : Buffer.isBuffer(p)
+      ? p.toString('utf8')
+      : fileURLToPath(p);
+}
+
 let exdevNonce = 0;
 function makeExdevTempSibling(newPath) {
-  const target =
-    typeof newPath === 'string'
-      ? newPath
-      : Buffer.isBuffer(newPath)
-        ? newPath.toString('utf8')
-        : fileURLToPath(newPath);
+  const target = toFsPathString(newPath);
   const dir = pathDirname(target);
   const base = pathBasename(target);
   exdevNonce = (exdevNonce + 1) & 0x7fffffff;
-  return pathJoin(dir, `.${base}.gb-exdev-${process.pid}-${exdevNonce}.tmp`);
+  const rand = crypto.randomBytes(8).toString('hex');
+  return pathJoin(dir, `.${base}.gb-exdev-${process.pid}-${exdevNonce}-${rand}.tmp`);
+}
+
+function makeExdevUnsupportedError(filePath) {
+  return Object.assign(
+    new Error(`EXDEV: unsupported non-regular file type for cross-device rename '${filePath}'`),
+    { code: 'EXDEV', path: filePath },
+  );
+}
+
+function createTempWithRetrySync(newPath, createFn, makeTempPath = makeExdevTempSibling) {
+  for (let attempt = 0; attempt < EXDEV_TEMP_MAX_RETRIES; attempt++) {
+    const candidate = makeTempPath(newPath);
+    try {
+      return createFn(candidate);
+    } catch (err) {
+      if (err && err.code === 'EEXIST' && attempt + 1 < EXDEV_TEMP_MAX_RETRIES) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw Object.assign(new Error('EEXIST: exhausted EXDEV temporary path retries'), { code: 'EEXIST' });
+}
+
+async function createTempWithRetryAsync(newPath, createFn, makeTempPath = makeExdevTempSibling) {
+  for (let attempt = 0; attempt < EXDEV_TEMP_MAX_RETRIES; attempt++) {
+    const candidate = makeTempPath(newPath);
+    try {
+      return await createFn(candidate);
+    } catch (err) {
+      if (err && err.code === 'EEXIST' && attempt + 1 < EXDEV_TEMP_MAX_RETRIES) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw Object.assign(new Error('EEXIST: exhausted EXDEV temporary path retries'), { code: 'EEXIST' });
+}
+
+function copyFileExclusiveSync(srcPath, dstPath, fallbackMode, openDstFn) {
+  let srcFd = -1;
+  let dstFd = -1;
+  let createdPath = null;
+  try {
+    srcFd = origOpenSync(srcPath, EXDEV_SRC_OPEN_FLAGS);
+    const srcStat = origFstatSync(srcFd);
+    if (!srcStat.isFile()) {
+      throw makeExdevUnsupportedError(srcPath);
+    }
+    const mode = (srcStat.mode & 0o777) || (fallbackMode & 0o777) || 0o600;
+    const opened = openDstFn(dstPath, mode);
+    dstFd = opened.fd;
+    createdPath = opened.path;
+
+    const buf = Buffer.allocUnsafe(EXDEV_COPY_CHUNK_BYTES);
+    while (true) {
+      let bytesRead;
+      try {
+        bytesRead = origReadSync(srcFd, buf, 0, buf.length, null);
+      } catch (err) {
+        if (err && err.code === 'EINTR') continue;
+        throw err;
+      }
+      if (bytesRead === 0) break;
+      let offset = 0;
+      while (offset < bytesRead) {
+        let written;
+        try {
+          written = origWriteSync(dstFd, buf, offset, bytesRead - offset);
+        } catch (err) {
+          if (err && err.code === 'EINTR') continue;
+          throw err;
+        }
+        if (!Number.isFinite(written) || written <= 0) {
+          throw new Error(`writeSync made no progress during EXDEV copy (written=${written})`);
+        }
+        offset += written;
+      }
+    }
+    if (origFchmodSync) {
+      try { origFchmodSync(dstFd, mode); } catch {}
+    }
+    return createdPath;
+  } catch (err) {
+    if (dstFd !== -1) {
+      try { origCloseSync(dstFd); } catch {}
+      dstFd = -1;
+    }
+    if (createdPath) {
+      try { origUnlinkSync(createdPath); } catch {}
+    }
+    throw err;
+  } finally {
+    if (dstFd !== -1) {
+      try { origCloseSync(dstFd); } catch {}
+    }
+    if (srcFd !== -1) {
+      try { origCloseSync(srcFd); } catch {}
+    }
+  }
+}
+
+function copyTreeExclusiveSync(srcDir, dstDir) {
+  const entries = origReaddirSync(srcDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const entrySrc = pathJoin(srcDir, entry.name);
+    const entryDst = pathJoin(dstDir, entry.name);
+    const st = origLstatSync(entrySrc);
+    if (st.isSymbolicLink()) {
+      const linkTarget = origReadlinkSync(entrySrc);
+      origSymlinkSync(linkTarget, entryDst);
+    } else if (st.isDirectory()) {
+      const dirMode = st.mode & 0o777;
+      origMkdirSync(entryDst, { mode: dirMode | 0o700 });
+      copyTreeExclusiveSync(entrySrc, entryDst);
+      if (origChmodSync && (dirMode & 0o700) !== 0o700) {
+        try { origChmodSync(entryDst, dirMode); } catch {}
+      }
+    } else if (st.isFile()) {
+      copyFileExclusiveSync(entrySrc, entryDst, st.mode, (p, mode) => ({
+        fd: origOpenSync(p, EXDEV_DST_OPEN_FLAGS, mode),
+        path: p,
+      }));
+    } else {
+      throw makeExdevUnsupportedError(entrySrc);
+    }
+  }
+}
+
+async function copyFileExclusiveAsync(srcPath, dstPath, fallbackMode, openDstFn) {
+  let srcFh = null;
+  let dstFh = null;
+  let createdPath = null;
+  try {
+    srcFh = await origOpenAsync(srcPath, EXDEV_SRC_OPEN_FLAGS);
+    const srcStat = await srcFh.stat();
+    if (!srcStat.isFile()) {
+      throw makeExdevUnsupportedError(srcPath);
+    }
+    const mode = (srcStat.mode & 0o777) || (fallbackMode & 0o777) || 0o600;
+    const opened = await openDstFn(dstPath, mode);
+    dstFh = opened.fh;
+    createdPath = opened.path;
+
+    const buf = Buffer.allocUnsafe(EXDEV_COPY_CHUNK_BYTES);
+    while (true) {
+      const { bytesRead } = await srcFh.read(buf, 0, buf.length, null);
+      if (bytesRead === 0) break;
+      let offset = 0;
+      while (offset < bytesRead) {
+        const { bytesWritten } = await dstFh.write(buf, offset, bytesRead - offset);
+        if (!Number.isFinite(bytesWritten) || bytesWritten <= 0) {
+          throw new Error(`FileHandle.write made no progress during EXDEV copy (written=${bytesWritten})`);
+        }
+        offset += bytesWritten;
+      }
+    }
+    if (typeof dstFh.chmod === 'function') {
+      try { await dstFh.chmod(mode); } catch {}
+    }
+    return createdPath;
+  } catch (err) {
+    if (dstFh) {
+      try { await dstFh.close(); } catch {}
+      dstFh = null;
+    }
+    if (createdPath) {
+      try { await origUnlinkAsync(createdPath); } catch {}
+    }
+    throw err;
+  } finally {
+    if (dstFh) {
+      try { await dstFh.close(); } catch {}
+    }
+    if (srcFh) {
+      try { await srcFh.close(); } catch {}
+    }
+  }
+}
+
+async function copyTreeExclusiveAsync(srcDir, dstDir) {
+  const entries = await origReaddirAsync(srcDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const entrySrc = pathJoin(srcDir, entry.name);
+    const entryDst = pathJoin(dstDir, entry.name);
+    const st = await origLstatAsync(entrySrc);
+    if (st.isSymbolicLink()) {
+      const linkTarget = await origReadlinkAsync(entrySrc);
+      await origSymlinkAsync(linkTarget, entryDst);
+    } else if (st.isDirectory()) {
+      const dirMode = st.mode & 0o777;
+      await origMkdirAsync(entryDst, { mode: dirMode | 0o700 });
+      await copyTreeExclusiveAsync(entrySrc, entryDst);
+      if (origChmodAsync && (dirMode & 0o700) !== 0o700) {
+        try { await origChmodAsync(entryDst, dirMode); } catch {}
+      }
+    } else if (st.isFile()) {
+      await copyFileExclusiveAsync(entrySrc, entryDst, st.mode, async (p, mode) => ({
+        fh: await origOpenAsync(p, EXDEV_DST_OPEN_FLAGS, mode),
+        path: p,
+      }));
+    } else {
+      throw makeExdevUnsupportedError(entrySrc);
+    }
+  }
 }
 
 const origRenameAsync = fs.promises.rename.bind(fs.promises);
+async function exdevRenameFallbackAsync(oldPath, newPath, makeTempPath = makeExdevTempSibling) {
+  const srcStr = toFsPathString(oldPath);
+  const dstStr = toFsPathString(newPath);
+  const srcStat = await origLstatAsync(srcStr);
+  let createdTmp = null;
+  try {
+    if (srcStat.isSymbolicLink()) {
+      const linkTarget = await origReadlinkAsync(srcStr);
+      createdTmp = await createTempWithRetryAsync(
+        dstStr,
+        async (candidate) => {
+          await origSymlinkAsync(linkTarget, candidate);
+          return candidate;
+        },
+        makeTempPath,
+      );
+    } else if (srcStat.isDirectory()) {
+      const dirMode = srcStat.mode & 0o777;
+      createdTmp = await createTempWithRetryAsync(
+        dstStr,
+        async (candidate) => {
+          await origMkdirAsync(candidate, { mode: dirMode | 0o700 });
+          return candidate;
+        },
+        makeTempPath,
+      );
+      await copyTreeExclusiveAsync(srcStr, createdTmp);
+      if (origChmodAsync && (dirMode & 0o700) !== 0o700) {
+        try { await origChmodAsync(createdTmp, dirMode); } catch {}
+      }
+    } else if (srcStat.isFile()) {
+      createdTmp = await copyFileExclusiveAsync(srcStr, dstStr, srcStat.mode, (target, mode) =>
+        createTempWithRetryAsync(
+          target,
+          async (candidate) => ({
+            fh: await origOpenAsync(candidate, EXDEV_DST_OPEN_FLAGS, mode),
+            path: candidate,
+          }),
+          makeTempPath,
+        ),
+      );
+    } else {
+      throw makeExdevUnsupportedError(srcStr);
+    }
+    await origRenameAsync(createdTmp, dstStr);
+    createdTmp = null;
+  } catch (copyErr) {
+    if (createdTmp) {
+      try { await origRmAsync(createdTmp, { recursive: true, force: true }); } catch {}
+    }
+    throw copyErr;
+  }
+  await origRmAsync(srcStr, { recursive: true, force: true });
+}
+
 fs.promises.rename = async function grassbagSafeRename(oldPath, newPath) {
   try {
     return await origRenameAsync(oldPath, newPath);
   } catch (err) {
     if (err && err.code === 'EXDEV') {
-      const tmp = makeExdevTempSibling(newPath);
-      const cpSrc = Buffer.isBuffer(oldPath) ? oldPath.toString('utf8') : oldPath;
-      try {
-        await fs.promises.cp(cpSrc, tmp, { recursive: true, force: true, verbatimSymlinks: true });
-        await origRenameAsync(tmp, newPath);
-      } catch (copyErr) {
-        try { await fs.promises.rm(tmp, { recursive: true, force: true }); } catch {}
-        throw copyErr;
-      }
-      await fs.promises.rm(oldPath, { recursive: true, force: true });
+      await exdevRenameFallbackAsync(oldPath, newPath);
       return;
     }
     throw err;
@@ -279,8 +574,7 @@ const origRenameCb = fs.rename.bind(fs);
 fs.rename = function grassbagSafeRenameCb(oldPath, newPath, callback) {
   origRenameCb(oldPath, newPath, (err) => {
     if (err && err.code === 'EXDEV') {
-      fs.promises
-        .rename(oldPath, newPath)
+      exdevRenameFallbackAsync(oldPath, newPath)
         .then(() => callback(null), (e) => callback(e));
       return;
     }
@@ -289,21 +583,67 @@ fs.rename = function grassbagSafeRenameCb(oldPath, newPath, callback) {
 };
 
 const origRenameSync = fs.renameSync.bind(fs);
+function exdevRenameFallbackSync(oldPath, newPath, makeTempPath = makeExdevTempSibling) {
+  const srcStr = toFsPathString(oldPath);
+  const dstStr = toFsPathString(newPath);
+  const srcStat = origLstatSync(srcStr);
+  let createdTmp = null;
+  try {
+    if (srcStat.isSymbolicLink()) {
+      const linkTarget = origReadlinkSync(srcStr);
+      createdTmp = createTempWithRetrySync(
+        dstStr,
+        (candidate) => {
+          origSymlinkSync(linkTarget, candidate);
+          return candidate;
+        },
+        makeTempPath,
+      );
+    } else if (srcStat.isDirectory()) {
+      const dirMode = srcStat.mode & 0o777;
+      createdTmp = createTempWithRetrySync(
+        dstStr,
+        (candidate) => {
+          origMkdirSync(candidate, { mode: dirMode | 0o700 });
+          return candidate;
+        },
+        makeTempPath,
+      );
+      copyTreeExclusiveSync(srcStr, createdTmp);
+      if (origChmodSync && (dirMode & 0o700) !== 0o700) {
+        try { origChmodSync(createdTmp, dirMode); } catch {}
+      }
+    } else if (srcStat.isFile()) {
+      createdTmp = copyFileExclusiveSync(srcStr, dstStr, srcStat.mode, (target, mode) =>
+        createTempWithRetrySync(
+          target,
+          (candidate) => ({
+            fd: origOpenSync(candidate, EXDEV_DST_OPEN_FLAGS, mode),
+            path: candidate,
+          }),
+          makeTempPath,
+        ),
+      );
+    } else {
+      throw makeExdevUnsupportedError(srcStr);
+    }
+    origRenameSync(createdTmp, dstStr);
+    createdTmp = null;
+  } catch (copyErr) {
+    if (createdTmp) {
+      try { origRmSync(createdTmp, { recursive: true, force: true }); } catch {}
+    }
+    throw copyErr;
+  }
+  origRmSync(srcStr, { recursive: true, force: true });
+}
+
 fs.renameSync = function grassbagSafeRenameSync(oldPath, newPath) {
   try {
     return origRenameSync(oldPath, newPath);
   } catch (err) {
     if (err && err.code === 'EXDEV') {
-      const tmp = makeExdevTempSibling(newPath);
-      const cpSrc = Buffer.isBuffer(oldPath) ? oldPath.toString('utf8') : oldPath;
-      try {
-        fs.cpSync(cpSrc, tmp, { recursive: true, force: true, verbatimSymlinks: true });
-        origRenameSync(tmp, newPath);
-      } catch (copyErr) {
-        try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {}
-        throw copyErr;
-      }
-      fs.rmSync(oldPath, { recursive: true, force: true });
+      exdevRenameFallbackSync(oldPath, newPath);
       return;
     }
     throw err;
@@ -363,6 +703,208 @@ const isDshBoot =
     (process.env.GBRIDGE_LOCAL_ANDROID === '1' && process.argv[1]?.includes('@deepseek-ai/dsh')));
 
 const SNAPSHOT_MAGIC = Buffer.from('GBSNAP01', 'ascii');
+const SNAPSHOT_MAX_BYTES_CAP = 64 * 1024 * 1024; // 64 MiB hard cap
+const SNAPSHOT_MAX_HEADER_BYTES_CAP = 8 * 1024 * 1024; // 8 MiB hard cap
+const SNAPSHOT_MAX_MODULES_CAP = 50_000;
+const SNAPSHOT_MAX_MANIFESTS_CAP = 50_000;
+const SNAPSHOT_MAX_RESOLVES_CAP = 200_000;
+const SNAPSHOT_READ_CHUNK_BYTES = 256 * 1024;
+const SNAPSHOT_OPEN_READ_FLAGS = O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
+const SNAPSHOT_OPEN_WRITE_FLAGS = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW;
+const SNAPSHOT_FILE_MODE = 0o600;
+const SNAPSHOT_TEMP_MAX_RETRIES = 8;
+
+function resolveSnapshotBound(overrideVal, envName, cap) {
+  const candidate = overrideVal !== undefined ? Number(overrideVal) : Number(process.env[envName]);
+  if (Number.isInteger(candidate) && candidate > 0 && candidate <= cap) {
+    return candidate;
+  }
+  return cap;
+}
+
+function readFileBoundedSync(filePath, maxBytes = SNAPSHOT_MAX_BYTES_CAP) {
+  let fd = -1;
+  try {
+    fd = origOpenSync(filePath, SNAPSHOT_OPEN_READ_FLAGS);
+    const st = origFstatSync(fd);
+    if (!st.isFile()) return null;
+    if (!Number.isFinite(st.size) || st.size <= 16 || st.size > maxBytes) return null;
+
+    const chunks = [];
+    let totalRead = 0;
+    const chunkSize = Math.min(SNAPSHOT_READ_CHUNK_BYTES, Math.max(4096, maxBytes));
+    while (true) {
+      const remaining = maxBytes - totalRead;
+      const toRead = Math.min(chunkSize, remaining + 1);
+      const buf = Buffer.allocUnsafe(toRead);
+      let n;
+      try {
+        n = origReadSync(fd, buf, 0, toRead, null);
+      } catch (err) {
+        if (err && err.code === 'EINTR') continue;
+        throw err;
+      }
+      if (n === 0) break;
+      totalRead += n;
+      if (totalRead > maxBytes) {
+        return null;
+      }
+      chunks.push(n === buf.length ? buf : buf.subarray(0, n));
+    }
+    if (totalRead <= 16) return null;
+    return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalRead);
+  } catch {
+    return null;
+  } finally {
+    if (fd !== -1) {
+      try { origCloseSync(fd); } catch {}
+    }
+  }
+}
+
+function parseBootSnapshotBuffer(raw, expectedKey, opts = {}) {
+  if (!Buffer.isBuffer(raw) || raw.length <= 16) return null;
+  if (!raw.subarray(0, 8).equals(SNAPSHOT_MAGIC)) return null;
+
+  const maxHeaderBytes = resolveSnapshotBound(
+    opts.maxHeaderBytes,
+    'GBRIDGE_BOOT_SNAPSHOT_MAX_HEADER_BYTES',
+    SNAPSHOT_MAX_HEADER_BYTES_CAP,
+  );
+  const maxModules = resolveSnapshotBound(
+    opts.maxModules,
+    'GBRIDGE_BOOT_SNAPSHOT_MAX_MODULES',
+    SNAPSHOT_MAX_MODULES_CAP,
+  );
+  const maxManifests = resolveSnapshotBound(
+    opts.maxManifests,
+    'GBRIDGE_BOOT_SNAPSHOT_MAX_MANIFESTS',
+    SNAPSHOT_MAX_MANIFESTS_CAP,
+  );
+  const maxResolves = resolveSnapshotBound(
+    opts.maxResolves,
+    'GBRIDGE_BOOT_SNAPSHOT_MAX_RESOLVES',
+    SNAPSHOT_MAX_RESOLVES_CAP,
+  );
+
+  const headerLen = raw.readUInt32LE(8);
+  if (headerLen <= 0 || headerLen > maxHeaderBytes || headerLen > raw.length - 12) {
+    return null;
+  }
+  const bodyStart = 12 + headerLen;
+
+  let header;
+  try {
+    header = JSON.parse(raw.subarray(12, bodyStart).toString('utf8'));
+  } catch {
+    return null;
+  }
+
+  if (
+    !header ||
+    typeof header !== 'object' ||
+    Array.isArray(header) ||
+    (header.v !== 1 && header.v !== 2) ||
+    header.key !== expectedKey ||
+    !Array.isArray(header.modules) ||
+    header.modules.length === 0 ||
+    header.modules.length > maxModules
+  ) {
+    return null;
+  }
+
+  let off = bodyStart;
+  const modMap = new Map();
+  for (const entry of header.modules) {
+    if (!Array.isArray(entry) || entry.length < 3) return null;
+    const [url, fmt, byteLen] = entry;
+    if (
+      typeof url !== 'string' ||
+      url.length === 0 ||
+      typeof fmt !== 'string' ||
+      typeof byteLen !== 'number' ||
+      !Number.isSafeInteger(byteLen) ||
+      byteLen < 0 ||
+      byteLen > raw.length - off
+    ) {
+      return null;
+    }
+    modMap.set(url, { format: fmt, source: raw.subarray(off, off + byteLen) });
+    off += byteLen;
+  }
+
+  let loadedManifests = null;
+  if (header.v === 2 && header.manifestSlices !== undefined && header.manifestSlices !== null) {
+    if (!Array.isArray(header.manifestSlices) || header.manifestSlices.length > maxManifests) {
+      return null;
+    }
+    loadedManifests = new Map();
+    for (const entry of header.manifestSlices) {
+      if (!Array.isArray(entry) || entry.length < 2) return null;
+      const [fp, byteLen] = entry;
+      if (
+        typeof fp !== 'string' ||
+        fp.length === 0 ||
+        typeof byteLen !== 'number' ||
+        !Number.isSafeInteger(byteLen) ||
+        byteLen < 0 ||
+        byteLen > raw.length - off
+      ) {
+        return null;
+      }
+      loadedManifests.set(fp, raw.subarray(off, off + byteLen));
+      off += byteLen;
+    }
+  } else if (header.manifests !== undefined && header.manifests !== null) {
+    if (typeof header.manifests !== 'object' || Array.isArray(header.manifests)) {
+      return null;
+    }
+    const manifestEntries = Object.entries(header.manifests);
+    if (manifestEntries.length > maxManifests) return null;
+    loadedManifests = new Map();
+    for (const [k, v] of manifestEntries) {
+      if (typeof k !== 'string' || typeof v !== 'string') return null;
+      loadedManifests.set(k, v);
+    }
+  }
+
+  if (off !== raw.length || modMap.size === 0) {
+    return null;
+  }
+
+  const resolvesMap = new Map();
+  if (header.resolves !== undefined && header.resolves !== null) {
+    if (typeof header.resolves !== 'object' || Array.isArray(header.resolves)) {
+      return null;
+    }
+    const resolveEntries = Object.entries(header.resolves);
+    if (resolveEntries.length > maxResolves) return null;
+    for (const [k, v] of resolveEntries) {
+      if (!Array.isArray(v) || v.length < 2 || typeof v[0] !== 'string' || typeof v[1] !== 'string') {
+        return null;
+      }
+      resolvesMap.set(k, [v[0], v[1]]);
+    }
+  }
+
+  return {
+    snapModules: modMap,
+    snapResolves: resolvesMap,
+    snapManifestsObj: loadedManifests,
+  };
+}
+
+function readAndParseBootSnapshotSync(snapshotPath, expectedKey, opts = {}) {
+  const maxBytes = resolveSnapshotBound(
+    opts.maxBytes,
+    'GBRIDGE_BOOT_SNAPSHOT_MAX_BYTES',
+    SNAPSHOT_MAX_BYTES_CAP,
+  );
+  const raw = readFileBoundedSync(snapshotPath, maxBytes);
+  if (!raw) return null;
+  return parseBootSnapshotBuffer(raw, expectedKey, opts);
+}
+
 let bootSlotReal = null;
 let bootSnapshotPath = null;
 let bootSnapshotKey = null;
@@ -379,7 +921,6 @@ if (isMainThread && (process.env.GBRIDGE_ZOD_DEDUPE !== '0' || isDshBoot)) {
   const registerHooksFn = nodeModule.registerHooks ?? nodeModule.default?.registerHooks;
   const origExists0 = fs.existsSync;
   const origStat0 = fs.statSync;
-  const origReadFile0 = fs.readFileSync;
   const origRealpathNative0 = fs.realpathSync.native;
   try {
     const explicitRoot = process.env.GBRIDGE_ZOD_DEDUPE_ROOT;
@@ -406,52 +947,13 @@ if (isMainThread && (process.env.GBRIDGE_ZOD_DEDUPE !== '0' || isDshBoot)) {
         // `cordis.patch.yml` so APK gbridge updates & WebUI toggles never blow away the 830-module DSH cache!).
         bootSnapshotKey = `${bootSlotReal}|${dshMt}|${rootPkgMt}|${process.version}`;
         bootSnapshotPath = process.env.GBRIDGE_BOOT_SNAPSHOT_FILE || pathJoin(cacheDir, 'gbridge-boot-snapshot-v1.bin');
-        if (origExists0.call(fs, bootSnapshotPath)) {
-          const raw = origReadFile0.call(fs, bootSnapshotPath);
-          if (raw.length > 16 && raw.subarray(0, 8).equals(SNAPSHOT_MAGIC)) {
-            const headerLen = raw.readUInt32LE(8);
-            const bodyStart = 12 + headerLen;
-            if (headerLen > 0 && bodyStart <= raw.length) {
-              const header = JSON.parse(raw.subarray(12, bodyStart).toString('utf8'));
-              if (header && (header.v === 1 || header.v === 2) && header.key === bootSnapshotKey && Array.isArray(header.modules)) {
-                let off = bodyStart;
-                const modMap = new Map();
-                let valid = true;
-                for (const entry of header.modules) {
-                  const [url, fmt, byteLen] = entry;
-                  if (typeof url !== 'string' || typeof fmt !== 'string' || typeof byteLen !== 'number' || byteLen < 0 || off + byteLen > raw.length) {
-                    valid = false;
-                    break;
-                  }
-                  modMap.set(url, { format: fmt, source: raw.subarray(off, off + byteLen) });
-                  off += byteLen;
-                }
-                let loadedManifests = null;
-                if (valid && header.v === 2 && Array.isArray(header.manifestSlices)) {
-                  // v2 stores manifest bytes raw in the binary body to avoid multi-MB JSON escaping/parse!
-                  loadedManifests = new Map();
-                  for (const entry of header.manifestSlices) {
-                    const [fp, byteLen] = entry;
-                    if (typeof fp !== 'string' || typeof byteLen !== 'number' || byteLen < 0 || off + byteLen > raw.length) {
-                      valid = false;
-                      break;
-                    }
-                    loadedManifests.set(fp, raw.subarray(off, off + byteLen));
-                    off += byteLen;
-                  }
-                } else if (valid && header.manifests && typeof header.manifests === 'object') {
-                  loadedManifests = header.manifests;
-                }
-                if (valid && off === raw.length && modMap.size > 0) {
-                  snapModules = modMap;
-                  snapResolves = new Map(Object.entries(header.resolves || {}));
-                  snapManifestsObj = loadedManifests;
-                  bootSnapshotLoaded = true;
-                  bootSnapshotActive = true;
-                }
-              }
-            }
-          }
+        const parsedSnap = readAndParseBootSnapshotSync(bootSnapshotPath, bootSnapshotKey);
+        if (parsedSnap) {
+          snapModules = parsedSnap.snapModules;
+          snapResolves = parsedSnap.snapResolves;
+          snapManifestsObj = parsedSnap.snapManifestsObj;
+          bootSnapshotLoaded = true;
+          bootSnapshotActive = true;
         }
         if (!bootSnapshotLoaded) {
           recResolves = Object.create(null);
@@ -667,6 +1169,97 @@ async function writeAllBuffersAsync(fh, buffers) {
   return totalWritten;
 }
 
+function makeBootSnapshotTempPath(targetPath) {
+  const rand = crypto.randomBytes(8).toString('hex');
+  return `${targetPath}.tmp.${process.pid}.${rand}`;
+}
+
+function writeBootSnapshotBuffersSync(targetPath, buffers, makeTempPath = makeBootSnapshotTempPath) {
+  origMkdirSync(pathDirname(targetPath), { recursive: true });
+  let tmpPath = null;
+  let fd = -1;
+  for (let attempt = 0; attempt < SNAPSHOT_TEMP_MAX_RETRIES; attempt++) {
+    const candidate = makeTempPath(targetPath);
+    try {
+      fd = origOpenSync(candidate, SNAPSHOT_OPEN_WRITE_FLAGS, SNAPSHOT_FILE_MODE);
+      tmpPath = candidate;
+      break;
+    } catch (err) {
+      if (err && err.code === 'EEXIST' && attempt + 1 < SNAPSHOT_TEMP_MAX_RETRIES) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  let renamed = false;
+  try {
+    try {
+      if (origFchmodSync) {
+        try { origFchmodSync(fd, SNAPSHOT_FILE_MODE); } catch {}
+      }
+      writeAllBuffersSync(fd, buffers);
+      if (origFsyncSync) {
+        try { origFsyncSync(fd); } catch {}
+      }
+    } finally {
+      try { origCloseSync(fd); } catch {}
+      fd = -1;
+    }
+    origRenameSync(tmpPath, targetPath);
+    renamed = true;
+  } finally {
+    if (fd !== -1) {
+      try { origCloseSync(fd); } catch {}
+    }
+    if (!renamed && tmpPath) {
+      try { origUnlinkSync(tmpPath); } catch {}
+    }
+  }
+}
+
+async function writeBootSnapshotBuffersAsync(targetPath, buffers, makeTempPath = makeBootSnapshotTempPath) {
+  await origMkdirAsync(pathDirname(targetPath), { recursive: true });
+  let tmpPath = null;
+  let fh = null;
+  for (let attempt = 0; attempt < SNAPSHOT_TEMP_MAX_RETRIES; attempt++) {
+    const candidate = makeTempPath(targetPath);
+    try {
+      fh = await origOpenAsync(candidate, SNAPSHOT_OPEN_WRITE_FLAGS, SNAPSHOT_FILE_MODE);
+      tmpPath = candidate;
+      break;
+    } catch (err) {
+      if (err && err.code === 'EEXIST' && attempt + 1 < SNAPSHOT_TEMP_MAX_RETRIES) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  let renamed = false;
+  try {
+    try {
+      if (typeof fh.chmod === 'function') {
+        try { await fh.chmod(SNAPSHOT_FILE_MODE); } catch {}
+      }
+      await writeAllBuffersAsync(fh, buffers);
+      if (typeof fh.sync === 'function') {
+        try { await fh.sync(); } catch {}
+      }
+    } finally {
+      try { await fh.close(); } catch {}
+      fh = null;
+    }
+    await origRenameAsync(tmpPath, targetPath);
+    renamed = true;
+  } finally {
+    if (fh) {
+      try { await fh.close(); } catch {}
+    }
+    if (!renamed && tmpPath) {
+      try { await origUnlinkAsync(tmpPath); } catch {}
+    }
+  }
+}
+
 function finalizeBootSnapshot(collectedManifests) {
   let pendingWrite = null;
   if (bootSnapshotActive && !bootSnapshotLoaded && bootSnapshotPath && bootSnapshotKey && recModules && recModules.size > 0) {
@@ -731,35 +1324,10 @@ function finalizeBootSnapshot(collectedManifests) {
         const lenBuf = Buffer.allocUnsafe(4);
         lenBuf.writeUInt32LE(hdrBuf.length, 0);
         const buffers = [SNAPSHOT_MAGIC, lenBuf, hdrBuf, ...pendingWrite.chunks];
-        const tmpPath = `${pendingWrite.path}.tmp.${process.pid}`;
         if (process.env.GBRIDGE_BOOT_SNAPSHOT_SYNC_FLUSH === '1') {
-          fs.mkdirSync(pathDirname(pendingWrite.path), { recursive: true });
-          const fd = fs.openSync(tmpPath, 'w');
-          let writeOk = false;
-          try {
-            writeAllBuffersSync(fd, buffers);
-            writeOk = true;
-          } finally {
-            try { fs.closeSync(fd); } catch {}
-            if (!writeOk) {
-              try { fs.unlinkSync(tmpPath); } catch {}
-            }
-          }
-          fs.renameSync(tmpPath, pendingWrite.path);
+          writeBootSnapshotBuffersSync(pendingWrite.path, buffers);
         } else {
-          fs.promises.mkdir(pathDirname(pendingWrite.path), { recursive: true })
-            .then(async () => {
-              const fh = await fs.promises.open(tmpPath, 'w');
-              try {
-                await writeAllBuffersAsync(fh, buffers);
-              } finally {
-                await fh.close();
-              }
-            })
-            .then(() => fs.promises.rename(tmpPath, pendingWrite.path))
-            .catch(() => {
-              fs.promises.unlink(tmpPath).catch(() => {});
-            });
+          writeBootSnapshotBuffersAsync(pendingWrite.path, buffers).catch(() => {});
         }
       } catch {}
     };
@@ -1220,4 +1788,16 @@ try {
   // Best-effort sync for ESM named imports.
 }
 
-export { makeExdevTempSibling, writeAllBuffersAsync, writeAllBuffersSync };
+export {
+  exdevRenameFallbackAsync,
+  exdevRenameFallbackSync,
+  makeBootSnapshotTempPath,
+  makeExdevTempSibling,
+  parseBootSnapshotBuffer,
+  readAndParseBootSnapshotSync,
+  readFileBoundedSync,
+  writeAllBuffersAsync,
+  writeAllBuffersSync,
+  writeBootSnapshotBuffersAsync,
+  writeBootSnapshotBuffersSync,
+};

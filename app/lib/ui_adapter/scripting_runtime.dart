@@ -937,6 +937,7 @@ class ScriptingEngine extends ChangeNotifier {
   static const int _maxArrayLength = 100000;
   static const int _maxBufferLength = 1 << 20;
   static const int _maxTraversalNodes = 65536;
+  static const int _maxJsonDepth = 128;
   static const int maxActiveTimers = 256;
   int _steps = 0;
   int _lastRenderSteps = 0;
@@ -3150,6 +3151,7 @@ class ScriptingEngine extends ChangeNotifier {
           });
         }
         final rawText = args.first == null ? 'null' : _toJsString(args.first);
+        _validateJsonParseInput(rawText, maxDepth: _maxJsonDepth);
         Object? parsed;
         try {
           parsed = jsonDecode(rawText);
@@ -3159,11 +3161,18 @@ class ScriptingEngine extends ChangeNotifier {
             'name': 'SyntaxError',
             'message': 'Unexpected JSON syntax: ${e.message}',
           });
+        } on StackOverflowError {
+          _throwJsRangeError('JSON.parse: maximum nesting depth exceeded');
         }
         final reviver = args.length >= 2 ? _asCallable(args[1]) : null;
         if (reviver != null) {
           final root = <String, Object?>{'': parsed};
-          return _reviveJson(root, '', reviver);
+          return _reviveJson(
+            root,
+            '',
+            reviver,
+            onStep: _tickStep,
+          );
         }
         return parsed;
       }),
@@ -3202,7 +3211,11 @@ class ScriptingEngine extends ChangeNotifier {
             indentStep: indentStep,
           );
           if (identical(prepared, _jsonOmitSentinel)) return null;
-          return enc.convert(prepared);
+          final out = enc.convert(prepared);
+          if (out.length > _maxStringLength) {
+            _throwJsRangeError('JSON.stringify: maximum string length exceeded');
+          }
+          return out;
         }
         final prepared = _toJsonSafe(
           value,
@@ -3210,7 +3223,11 @@ class ScriptingEngine extends ChangeNotifier {
           indentStep: indentStep,
         );
         if (identical(prepared, _jsonOmitSentinel)) return null;
-        return enc.convert(prepared);
+        final out = enc.convert(prepared);
+        if (out.length > _maxStringLength) {
+          _throwJsRangeError('JSON.stringify: maximum string length exceeded');
+        }
+        return out;
       }),
     });
 
@@ -4043,24 +4060,30 @@ class ScriptingEngine extends ChangeNotifier {
     env.define('isFinite', ScriptingHostFunction.sync((a) => _jsToNumber(a.firstOrNull).isFinite));
     env.define('encodeURIComponent', ScriptingHostFunction.sync((a) {
       final input = a.isEmpty || a[0] == null ? 'undefined' : _toJsString(a[0]);
-      return _jsEncodeUri(input, preserveReserved: false);
+      return _jsEncodeUri(input, preserveReserved: false, consumeSteps: _consumeSteps);
     }));
     env.define('decodeURIComponent', ScriptingHostFunction.sync((a) {
       final input = a.isEmpty || a[0] == null ? 'undefined' : _toJsString(a[0]);
-      return _jsDecodeUri(input, preserveReserved: false);
+      return _jsDecodeUri(input, preserveReserved: false, consumeSteps: _consumeSteps);
     }));
     env.define('encodeURI', ScriptingHostFunction.sync((a) {
       final input = a.isEmpty || a[0] == null ? 'undefined' : _toJsString(a[0]);
-      return _jsEncodeUri(input, preserveReserved: true);
+      return _jsEncodeUri(input, preserveReserved: true, consumeSteps: _consumeSteps);
     }));
     env.define('decodeURI', ScriptingHostFunction.sync((a) {
       final input = a.isEmpty || a[0] == null ? 'undefined' : _toJsString(a[0]);
-      return _jsDecodeUri(input, preserveReserved: true);
+      return _jsDecodeUri(input, preserveReserved: true, consumeSteps: _consumeSteps);
     }));
     env.define('btoa', ScriptingHostFunction.sync((a) {
       final input = a.firstOrNull?.toString() ?? '';
-      final bytes = <int>[];
+      _consumeSteps(1);
+      final encodedLen = ((input.length + 2) ~/ 3) * 4;
+      if (encodedLen > _maxStringLength) {
+        _throwJsRangeError('btoa: maximum string length exceeded');
+      }
+      final bytes = List<int>.filled(input.length, 0);
       for (var i = 0; i < input.length; i++) {
+        if ((i & 0x3F) == 0) _consumeSteps(1);
         final cu = input.codeUnitAt(i);
         if (cu > 0xFF) {
           throw _JsThrown(<String, Object?>{
@@ -4069,12 +4092,17 @@ class ScriptingEngine extends ChangeNotifier {
             'message': 'The string to be encoded contains characters outside of the Latin1 range.',
           });
         }
-        bytes.add(cu);
+        bytes[i] = cu;
       }
-      return base64Encode(bytes);
+      final out = base64Encode(bytes);
+      if (out.length > _maxStringLength) {
+        _throwJsRangeError('btoa: maximum string length exceeded');
+      }
+      return out;
     }));
     env.define('atob', ScriptingHostFunction.sync((a) {
       final raw = a.firstOrNull?.toString() ?? '';
+      _consumeSteps(1 + (raw.length >> 6));
       // WHATWG Infra forgiving-base64 decode: strip ASCII whitespace (TAB, LF, FF, CR, SPACE).
       var cleaned = raw.replaceAll(RegExp(r'[\t\n\f\r ]'), '');
       if (cleaned.length % 4 == 0) {
@@ -4092,13 +4120,21 @@ class ScriptingEngine extends ChangeNotifier {
           'message': 'The string to be decoded is not correctly encoded.',
         });
       }
+      final estimatedDecodedLen = (cleaned.length * 3) ~/ 4;
+      if (estimatedDecodedLen > _maxStringLength) {
+        _throwJsRangeError('atob: maximum string length exceeded');
+      }
       final padded = switch (cleaned.length % 4) {
         2 => '$cleaned==',
         3 => '$cleaned=',
         _ => cleaned,
       };
       try {
-        return String.fromCharCodes(base64Decode(padded));
+        final decodedBytes = base64Decode(padded);
+        if (decodedBytes.length > _maxStringLength) {
+          _throwJsRangeError('atob: maximum string length exceeded');
+        }
+        return String.fromCharCodes(decodedBytes);
       } on FormatException {
         throw _JsThrown(<String, Object?>{
           '__gb_error__': true,
@@ -4115,7 +4151,7 @@ class ScriptingEngine extends ChangeNotifier {
       '__gb_builtin_type__': 'RegExp',
       '__call__': ScriptingHostFunction.sync((a) => _createScRegExp(a, isConstructor: false)),
       '__ctor__': ScriptingHostFunction.sync((a) => _createScRegExp(a, isConstructor: true)),
-      'escape': ScriptingHostFunction.sync((a) => _regExpEscape(a)),
+      'escape': ScriptingHostFunction.sync((a) => _regExpEscape(a, consumeSteps: _consumeSteps)),
     });
 
     env.define('Map', <String, Object?>{
@@ -4123,6 +4159,7 @@ class ScriptingEngine extends ChangeNotifier {
       '__gb_jsx_tag__': 'Map',
       '__ctor__': ScriptingHostFunction.sync((a) => _createJsMap(a.firstOrNull)),
       'groupBy': ScriptingHostFunction.sync((a) {
+        _consumeSteps(1);
         final src = a.isNotEmpty ? a[0] : null;
         final items = _extractIterable(src) ?? (src is String ? _iterateStringCodePoints(src) : null);
         if (items == null) {
@@ -4135,9 +4172,22 @@ class ScriptingEngine extends ChangeNotifier {
         final out = _createJsMap(null);
         final store = out['__gb_map__'] as Map<Object?, Object?>;
         for (var i = 0; i < items.length; i++) {
+          if ((i & 0x1F) == 0) _consumeSteps(1);
           final item = items[i];
           final key = _normalizeMapKey(cb.callSync([item, i]));
-          (store.putIfAbsent(key, () => <Object?>[]) as List<Object?>).add(item);
+          final existing = store[key];
+          if (existing == null) {
+            if (store.length >= _maxArrayLength) {
+              _throwJsRangeError('Map.groupBy: maximum Map size exceeded');
+            }
+            store[key] = <Object?>[item];
+          } else {
+            final bucket = existing as List<Object?>;
+            if (bucket.length >= _maxArrayLength) {
+              _throwJsRangeError('Map.groupBy: maximum array length exceeded');
+            }
+            bucket.add(item);
+          }
         }
         return out;
       }),
@@ -4276,10 +4326,44 @@ class ScriptingEngine extends ChangeNotifier {
     env.define('TextEncoder', <String, Object?>{
       '__ctor__': ScriptingHostFunction.sync((_) => <String, Object?>{
             'encoding': 'utf-8',
-            'encode': ScriptingHostFunction.sync(
-              (a) => _createUint8Array(utf8.encode(a.firstOrNull?.toString() ?? '')),
-            ),
+            'encode': ScriptingHostFunction.sync((a) {
+              final str = a.firstOrNull?.toString() ?? '';
+              _consumeSteps(1);
+              if (str.length > _maxBufferLength) {
+                _throwJsRangeError('TextEncoder.encode: maximum buffer length exceeded');
+              }
+              var byteLen = 0;
+              var iter = 0;
+              for (var i = 0; i < str.length; i++) {
+                if ((iter++ & 0x3F) == 0) _consumeSteps(1);
+                final cu = str.codeUnitAt(i);
+                if (cu <= 0x7F) {
+                  byteLen += 1;
+                } else if (cu <= 0x7FF) {
+                  byteLen += 2;
+                } else if (cu >= 0xD800 && cu <= 0xDBFF && i + 1 < str.length) {
+                  final next = str.codeUnitAt(i + 1);
+                  if (next >= 0xDC00 && next <= 0xDFFF) {
+                    byteLen += 4;
+                    i++;
+                  } else {
+                    byteLen += 3;
+                  }
+                } else {
+                  byteLen += 3;
+                }
+                if (byteLen > _maxBufferLength) {
+                  _throwJsRangeError('TextEncoder.encode: maximum buffer length exceeded');
+                }
+              }
+              final encoded = utf8.encode(str);
+              if (encoded.length > _maxBufferLength) {
+                _throwJsRangeError('TextEncoder.encode: maximum buffer length exceeded');
+              }
+              return _createUint8Array(encoded);
+            }),
             'encodeInto': ScriptingHostFunction.sync((a) {
+              _consumeSteps(1);
               final str = a.isNotEmpty && a[0] != null ? _toJsString(a[0]) : '';
               final dest = a.length > 1 ? a[1] : null;
               if (dest is! Map || dest['__gb_uint8__'] is! List<int>) {
@@ -4294,7 +4378,9 @@ class ScriptingEngine extends ChangeNotifier {
               var read = 0;
               var written = 0;
               var i = 0;
+              var iter = 0;
               while (i < str.length) {
+                if ((iter++ & 0x3F) == 0) _consumeSteps(1);
                 final cu = str.codeUnitAt(i);
                 int codePoint;
                 int cuCount;
@@ -4371,14 +4457,22 @@ class ScriptingEngine extends ChangeNotifier {
           'fatal': fatal,
           'ignoreBOM': ignoreBOM,
           'decode': ScriptingHostFunction.sync((a) {
+            _consumeSteps(1);
             final raw = a.firstOrNull;
             if (raw == null) return '';
             final bytes = _extractBufferSourceBytes(raw);
             if (bytes == null) return '';
+            _consumeSteps(bytes.length >> 6);
             switch (encoding) {
               case 'iso-8859-1':
+                if (bytes.length > _maxStringLength) {
+                  _throwJsRangeError('TextDecoder.decode: maximum string length exceeded');
+                }
                 return latin1.decode(bytes);
               case 'ascii':
+                if (bytes.length > _maxStringLength) {
+                  _throwJsRangeError('TextDecoder.decode: maximum string length exceeded');
+                }
                 try {
                   return ascii.decode(bytes, allowInvalid: !fatal);
                 } on FormatException {
@@ -4390,6 +4484,9 @@ class ScriptingEngine extends ChangeNotifier {
                 }
               case 'utf-8':
               default:
+                if (bytes.length > _maxStringLength * 4) {
+                  _throwJsRangeError('TextDecoder.decode: maximum string length exceeded');
+                }
                 final hasBom = bytes.length >= 3 &&
                     bytes[0] == 0xEF &&
                     bytes[1] == 0xBB &&
@@ -4397,7 +4494,11 @@ class ScriptingEngine extends ChangeNotifier {
                 final slice = hasBom ? bytes.sublist(3) : bytes;
                 try {
                   final decoded = utf8.decode(slice, allowMalformed: !fatal);
-                  return (hasBom && ignoreBOM) ? '\uFEFF$decoded' : decoded;
+                  final result = (hasBom && ignoreBOM) ? '\uFEFF$decoded' : decoded;
+                  if (result.length > _maxStringLength) {
+                    _throwJsRangeError('TextDecoder.decode: maximum string length exceeded');
+                  }
+                  return result;
                 } on FormatException {
                   throw _JsThrown(<String, Object?>{
                     '__gb_error__': true,
@@ -6472,8 +6573,8 @@ class ScriptingEngine extends ChangeNotifier {
         final m = raw['__gb_map__'] as Map<Object?, Object?>;
         return [for (final e in m.entries) <Object?>[_denormalizeMapKey(e.key), e.value]];
       }
-      if (raw['__gb_set__'] is List<Object?>) {
-        return List<Object?>.from(raw['__gb_set__'] as List<Object?>);
+      if (raw['__gb_set__'] is Set<Object?>) {
+        return [for (final k in raw['__gb_set__'] as Set<Object?>) _denormalizeMapKey(k)];
       }
       if (raw['__gb_uint8__'] is List<int>) {
         return List<Object?>.from(raw['__gb_uint8__'] as List<int>);
@@ -7005,7 +7106,9 @@ class ScriptingEngine extends ChangeNotifier {
       if (value is List) {
         final out = <Object?>[];
         seen[value] = out;
+        var idx = 0;
         for (final e in value) {
+          if ((idx++ & 0x3F) == 0) _consumeSteps(1);
           out.add(clone(e, depth + 1));
         }
         return out;
@@ -7038,33 +7141,60 @@ class ScriptingEngine extends ChangeNotifier {
           return clonedTyped;
         }
         if (value['__gb_map__'] is Map<Object?, Object?>) {
+          final srcStore = value['__gb_map__'] as Map<Object?, Object?>;
+          if (srcStore.length > _maxArrayLength) {
+            _throwJsRangeError('structuredClone: maximum Map size exceeded');
+          }
           final clonedMap = _createJsMap(null);
           seen[value] = clonedMap;
-          final srcStore = value['__gb_map__'] as Map<Object?, Object?>;
           final dstStore = clonedMap['__gb_map__'] as Map<Object?, Object?>;
+          var idx = 0;
           for (final entry in srcStore.entries) {
+            if ((idx++ & 0x1F) == 0) _consumeSteps(1);
+            nodeCount++;
+            if (nodeCount > maxNodes) {
+              _throwJsRangeError('structuredClone: maximum clone node limit exceeded');
+            }
             final origKey = _denormalizeMapKey(entry.key);
             final clonedKey = _normalizeMapKey(clone(origKey, depth + 1));
+            if (!dstStore.containsKey(clonedKey) && dstStore.length >= _maxArrayLength) {
+              _throwJsRangeError('structuredClone: maximum Map size exceeded');
+            }
             dstStore[clonedKey] = clone(entry.value, depth + 1);
           }
           return clonedMap;
         }
-        if (value['__gb_set__'] is List<Object?>) {
+        if (value['__gb_set__'] is Set<Object?>) {
+          final srcSet = value['__gb_set__'] as Set<Object?>;
+          if (srcSet.length > _maxArrayLength) {
+            _throwJsRangeError('structuredClone: maximum Set size exceeded');
+          }
           final clonedSet = _createJsSet(null);
           seen[value] = clonedSet;
-          final srcItems = value['__gb_set__'] as List<Object?>;
-          final dstItems = clonedSet['__gb_set__'] as List<Object?>;
-          for (final item in srcItems) {
-            final clonedItem = _normalizeSameValueZeroValue(clone(item, depth + 1));
-            if (!dstItems.any((e) => _sameValueZero(e, clonedItem))) {
-              dstItems.add(clonedItem);
+          final dstSet = clonedSet['__gb_set__'] as Set<Object?>;
+          var idx = 0;
+          for (final rawItem in srcSet) {
+            if ((idx++ & 0x1F) == 0) _consumeSteps(1);
+            nodeCount++;
+            if (nodeCount > maxNodes) {
+              _throwJsRangeError('structuredClone: maximum clone node limit exceeded');
+            }
+            final origItem = _denormalizeMapKey(rawItem);
+            final clonedItem = _normalizeMapKey(clone(origItem, depth + 1));
+            if (!dstSet.contains(clonedItem)) {
+              if (dstSet.length >= _maxArrayLength) {
+                _throwJsRangeError('structuredClone: maximum Set size exceeded');
+              }
+              dstSet.add(clonedItem);
             }
           }
           return clonedSet;
         }
         final out = <String, Object?>{};
         seen[value] = out;
+        var idx = 0;
         for (final e in value.entries) {
+          if ((idx++ & 0x3F) == 0) _consumeSteps(1);
           out[e.key.toString()] = clone(e.value, depth + 1);
         }
         return out;
@@ -7076,13 +7206,24 @@ class ScriptingEngine extends ChangeNotifier {
   }
 
   Map<String, Object?> _createJsMap(Object? init) {
+    _consumeSteps(1);
     final store = <Object?, Object?>{};
+    void setEntry(Object? rawKey, Object? rawVal, String methodName) {
+      final key = _normalizeMapKey(rawKey);
+      if (!store.containsKey(key) && store.length >= _maxArrayLength) {
+        _throwJsRangeError('$methodName: maximum Map size exceeded');
+      }
+      store[key] = rawVal;
+    }
+
     if (init != null) {
       final items = _extractIterable(init) ?? (init is String ? _iterateStringCodePoints(init) : null);
       if (items == null) {
         _throwJsTypeError('Map constructor argument is not iterable');
       }
-      for (final entry in items) {
+      for (var i = 0; i < items.length; i++) {
+        if ((i & 0x3F) == 0) _consumeSteps(1);
+        final entry = items[i];
         if (entry == null || entry is num || entry is bool || entry is String) {
           _throwJsTypeError('Iterator value is not an entry object');
         }
@@ -7095,43 +7236,59 @@ class ScriptingEngine extends ChangeNotifier {
           rawKey = _getProperty(entry, '0');
           rawVal = _getProperty(entry, '1');
         }
-        store[_normalizeMapKey(rawKey)] = rawVal;
+        setEntry(rawKey, rawVal, 'Map');
       }
     }
     late final Map<String, Object?> obj;
     obj = <String, Object?>{
       '__gb_map__': store,
-      'get': ScriptingHostFunction.sync((a) => store[_normalizeMapKey(a.firstOrNull)]),
+      'get': ScriptingHostFunction.sync((a) {
+        _consumeSteps(1);
+        return store[_normalizeMapKey(a.firstOrNull)];
+      }),
       'set': ScriptingHostFunction.sync((a) {
-        store[_normalizeMapKey(a.firstOrNull)] = a.length > 1 ? a[1] : null;
+        _consumeSteps(1);
+        setEntry(a.firstOrNull, a.length > 1 ? a[1] : null, 'Map.prototype.set');
         return obj;
       }),
-      'has': ScriptingHostFunction.sync(
-        (a) => store.containsKey(_normalizeMapKey(a.firstOrNull)),
-      ),
+      'has': ScriptingHostFunction.sync((a) {
+        _consumeSteps(1);
+        return store.containsKey(_normalizeMapKey(a.firstOrNull));
+      }),
       'delete': ScriptingHostFunction.sync((a) {
+        _consumeSteps(1);
         final key = _normalizeMapKey(a.firstOrNull);
         if (!store.containsKey(key)) return false;
         store.remove(key);
         return true;
       }),
       'clear': ScriptingHostFunction.sync((_) {
+        _consumeSteps(1);
         store.clear();
         return null;
       }),
-      'keys': ScriptingHostFunction.sync(
-        (_) => [for (final k in store.keys) _denormalizeMapKey(k)],
-      ),
-      'values': ScriptingHostFunction.sync((_) => store.values.toList()),
-      'entries': ScriptingHostFunction.sync(
-        (_) => [
+      'keys': ScriptingHostFunction.sync((_) {
+        _consumeSteps(1 + (store.length >> 5));
+        return [for (final k in store.keys) _denormalizeMapKey(k)];
+      }),
+      'values': ScriptingHostFunction.sync((_) {
+        _consumeSteps(1 + (store.length >> 5));
+        return store.values.toList();
+      }),
+      'entries': ScriptingHostFunction.sync((_) {
+        _consumeSteps(1 + (store.length >> 5));
+        return [
           for (final e in store.entries) <Object?>[_denormalizeMapKey(e.key), e.value],
-        ],
-      ),
+        ];
+      }),
       'forEach': ScriptingHostFunction.sync((a) {
+        _consumeSteps(1);
         final fn = _requireCallable(a.firstOrNull, 'Map.prototype.forEach');
         final thisArg = a.length > 1 ? a[1] : null;
-        for (final e in List<MapEntry<Object?, Object?>>.of(store.entries)) {
+        final snapshot = List<MapEntry<Object?, Object?>>.of(store.entries);
+        for (var i = 0; i < snapshot.length; i++) {
+          if ((i & 0x1F) == 0) _consumeSteps(1);
+          final e = snapshot[i];
           fn.callSync([e.value, _denormalizeMapKey(e.key), obj], thisObj: thisArg);
         }
         return null;
@@ -7170,32 +7327,49 @@ class ScriptingEngine extends ChangeNotifier {
     return (other: other, size: intSize, hasFn: hasFn, keysFn: keysFn);
   }
 
-  static List<Object?> _extractSetLikeKeys(Object other, ScriptingCallable keysFn) {
+  List<Object?> _extractSetLikeKeys(Object other, ScriptingCallable keysFn) {
+    _consumeSteps(1);
     final iter = keysFn.callSync(const [], thisObj: other);
     if (iter is Map) {
       final nextFn = _asCallable(iter['next']);
       if (nextFn != null) {
         final out = <Object?>[];
         var guard = 0;
-        while (guard++ < 100000) {
+        while (true) {
+          if ((guard++ & 0x1F) == 0) _consumeSteps(1);
           final step = nextFn.callSync(const [], thisObj: iter);
           if (step is! Map || _isTruthy(step['done'])) break;
+          if (out.length >= _maxArrayLength) {
+            _throwJsRangeError('Set: maximum Set size exceeded');
+          }
           out.add(step['value']);
         }
         return out;
       }
     }
     final extracted = _extractIterable(iter) ??
-        (iter is String ? _iterateStringCodePointsBounded(iter) : null);
-    if (extracted != null) return extracted;
+        (iter is String ? _iterateStringCodePoints(iter) : null);
+    if (extracted != null) {
+      if (extracted.length > _maxArrayLength) {
+        _throwJsRangeError('Set: maximum Set size exceeded');
+      }
+      _consumeSteps(extracted.length >> 5);
+      return extracted;
+    }
     _throwJsTypeError('Set-like keys() did not return an iterator');
   }
 
   Map<String, Object?> _createJsSet(Object? init) {
-    final items = <Object?>[];
-    void addItem(Object? val) {
-      final normalized = _normalizeSameValueZeroValue(val);
-      if (!items.any((e) => _sameValueZero(e, normalized))) items.add(normalized);
+    _consumeSteps(1);
+    final store = <Object?>{};
+    void addItem(Object? val, String methodName) {
+      final key = _normalizeMapKey(val);
+      if (!store.contains(key)) {
+        if (store.length >= _maxArrayLength) {
+          _throwJsRangeError('$methodName: maximum Set size exceeded');
+        }
+        store.add(key);
+      }
     }
 
     if (init != null) {
@@ -7203,113 +7377,159 @@ class ScriptingEngine extends ChangeNotifier {
       if (initial == null) {
         _throwJsTypeError('Set constructor argument is not iterable');
       }
-      for (final v in initial) {
-        addItem(v);
+      for (var i = 0; i < initial.length; i++) {
+        if ((i & 0x3F) == 0) _consumeSteps(1);
+        addItem(initial[i], 'Set');
       }
     }
     late final Map<String, Object?> obj;
     obj = <String, Object?>{
-      '__gb_set__': items,
+      '__gb_set__': store,
       'add': ScriptingHostFunction.sync((a) {
-        addItem(a.firstOrNull);
+        _consumeSteps(1);
+        addItem(a.firstOrNull, 'Set.prototype.add');
         return obj;
       }),
-      'has': ScriptingHostFunction.sync(
-        (a) => items.any((e) => _sameValueZero(e, a.firstOrNull)),
-      ),
+      'has': ScriptingHostFunction.sync((a) {
+        _consumeSteps(1);
+        return store.contains(_normalizeMapKey(a.firstOrNull));
+      }),
       'delete': ScriptingHostFunction.sync((a) {
-        final idx = items.indexWhere((e) => _sameValueZero(e, a.firstOrNull));
-        if (idx < 0) return false;
-        items.removeAt(idx);
-        return true;
+        _consumeSteps(1);
+        return store.remove(_normalizeMapKey(a.firstOrNull));
       }),
       'clear': ScriptingHostFunction.sync((_) {
-        items.clear();
+        _consumeSteps(1);
+        store.clear();
         return null;
       }),
-      'keys': ScriptingHostFunction.sync((_) => List<Object?>.from(items)),
-      'values': ScriptingHostFunction.sync((_) => List<Object?>.from(items)),
-      'entries': ScriptingHostFunction.sync((_) => [for (final v in items) <Object?>[v, v]]),
+      'keys': ScriptingHostFunction.sync((_) {
+        _consumeSteps(1 + (store.length >> 5));
+        return [for (final k in store) _denormalizeMapKey(k)];
+      }),
+      'values': ScriptingHostFunction.sync((_) {
+        _consumeSteps(1 + (store.length >> 5));
+        return [for (final k in store) _denormalizeMapKey(k)];
+      }),
+      'entries': ScriptingHostFunction.sync((_) {
+        _consumeSteps(1 + (store.length >> 5));
+        return [
+          for (final k in store)
+            <Object?>[_denormalizeMapKey(k), _denormalizeMapKey(k)],
+        ];
+      }),
       'forEach': ScriptingHostFunction.sync((a) {
+        _consumeSteps(1);
         final fn = _requireCallable(a.firstOrNull, 'Set.prototype.forEach');
         final thisArg = a.length > 1 ? a[1] : null;
-        for (final v in List<Object?>.of(items)) {
+        final snapshot = List<Object?>.of(store);
+        for (var i = 0; i < snapshot.length; i++) {
+          if ((i & 0x1F) == 0) _consumeSteps(1);
+          final v = _denormalizeMapKey(snapshot[i]);
           fn.callSync([v, v, obj], thisObj: thisArg);
         }
         return null;
       }),
       'union': ScriptingHostFunction.sync((a) {
+        _consumeSteps(1 + (store.length >> 5));
         final rec = _getSetRecord(a.firstOrNull);
-        final result = _createJsSet(List<Object?>.of(items));
-        final resultItems = result['__gb_set__'] as List<Object?>;
-        for (final v in _extractSetLikeKeys(rec.other, rec.keysFn)) {
-          final normalized = _normalizeSameValueZeroValue(v);
-          if (!resultItems.any((e) => _sameValueZero(e, normalized))) {
-            resultItems.add(normalized);
+        final result = _createJsSet(null);
+        final resultStore = result['__gb_set__'] as Set<Object?>;
+        resultStore.addAll(store);
+        final otherKeys = _extractSetLikeKeys(rec.other, rec.keysFn);
+        for (var i = 0; i < otherKeys.length; i++) {
+          if ((i & 0x1F) == 0) _consumeSteps(1);
+          final key = _normalizeMapKey(otherKeys[i]);
+          if (!resultStore.contains(key)) {
+            if (resultStore.length >= _maxArrayLength) {
+              _throwJsRangeError('Set.prototype.union: maximum Set size exceeded');
+            }
+            resultStore.add(key);
           }
         }
         return result;
       }),
       'intersection': ScriptingHostFunction.sync((a) {
+        _consumeSteps(1);
         final rec = _getSetRecord(a.firstOrNull);
         final result = _createJsSet(null);
-        final resultItems = result['__gb_set__'] as List<Object?>;
-        if (items.length <= rec.size) {
-          for (final v in List<Object?>.of(items)) {
+        final resultStore = result['__gb_set__'] as Set<Object?>;
+        if (store.length <= rec.size) {
+          final snapshot = List<Object?>.of(store);
+          for (var i = 0; i < snapshot.length; i++) {
+            if ((i & 0x1F) == 0) _consumeSteps(1);
+            final k = snapshot[i];
+            final v = _denormalizeMapKey(k);
             if (_isTruthy(rec.hasFn.callSync([v], thisObj: rec.other))) {
-              if (!resultItems.any((e) => _sameValueZero(e, v))) {
-                resultItems.add(v);
-              }
+              resultStore.add(k);
             }
           }
         } else {
-          for (final v in _extractSetLikeKeys(rec.other, rec.keysFn)) {
-            final normalized = _normalizeSameValueZeroValue(v);
-            if (items.any((e) => _sameValueZero(e, normalized)) &&
-                !resultItems.any((e) => _sameValueZero(e, normalized))) {
-              resultItems.add(normalized);
+          final otherKeys = _extractSetLikeKeys(rec.other, rec.keysFn);
+          for (var i = 0; i < otherKeys.length; i++) {
+            if ((i & 0x1F) == 0) _consumeSteps(1);
+            final key = _normalizeMapKey(otherKeys[i]);
+            if (store.contains(key)) {
+              resultStore.add(key);
             }
           }
         }
         return result;
       }),
       'difference': ScriptingHostFunction.sync((a) {
+        _consumeSteps(1 + (store.length >> 5));
         final rec = _getSetRecord(a.firstOrNull);
-        final result = _createJsSet(List<Object?>.of(items));
-        final resultItems = result['__gb_set__'] as List<Object?>;
-        if (items.length <= rec.size) {
-          for (final v in List<Object?>.of(items)) {
+        final result = _createJsSet(null);
+        final resultStore = result['__gb_set__'] as Set<Object?>;
+        resultStore.addAll(store);
+        if (store.length <= rec.size) {
+          final snapshot = List<Object?>.of(store);
+          for (var i = 0; i < snapshot.length; i++) {
+            if ((i & 0x1F) == 0) _consumeSteps(1);
+            final k = snapshot[i];
+            final v = _denormalizeMapKey(k);
             if (_isTruthy(rec.hasFn.callSync([v], thisObj: rec.other))) {
-              resultItems.removeWhere((e) => _sameValueZero(e, v));
+              resultStore.remove(k);
             }
           }
         } else {
-          for (final v in _extractSetLikeKeys(rec.other, rec.keysFn)) {
-            resultItems.removeWhere((e) => _sameValueZero(e, v));
+          final otherKeys = _extractSetLikeKeys(rec.other, rec.keysFn);
+          for (var i = 0; i < otherKeys.length; i++) {
+            if ((i & 0x1F) == 0) _consumeSteps(1);
+            resultStore.remove(_normalizeMapKey(otherKeys[i]));
           }
         }
         return result;
       }),
       'symmetricDifference': ScriptingHostFunction.sync((a) {
+        _consumeSteps(1 + (store.length >> 5));
         final rec = _getSetRecord(a.firstOrNull);
-        final result = _createJsSet(List<Object?>.of(items));
-        final resultItems = result['__gb_set__'] as List<Object?>;
-        for (final v in _extractSetLikeKeys(rec.other, rec.keysFn)) {
-          final normalized = _normalizeSameValueZeroValue(v);
-          final inThis = items.any((e) => _sameValueZero(e, normalized));
-          final idx = resultItems.indexWhere((e) => _sameValueZero(e, normalized));
-          if (inThis) {
-            if (idx >= 0) resultItems.removeAt(idx);
-          } else {
-            if (idx < 0) resultItems.add(normalized);
+        final result = _createJsSet(null);
+        final resultStore = result['__gb_set__'] as Set<Object?>;
+        resultStore.addAll(store);
+        final otherKeys = _extractSetLikeKeys(rec.other, rec.keysFn);
+        for (var i = 0; i < otherKeys.length; i++) {
+          if ((i & 0x1F) == 0) _consumeSteps(1);
+          final key = _normalizeMapKey(otherKeys[i]);
+          if (store.contains(key)) {
+            resultStore.remove(key);
+          } else if (!resultStore.contains(key)) {
+            if (resultStore.length >= _maxArrayLength) {
+              _throwJsRangeError('Set.prototype.symmetricDifference: maximum Set size exceeded');
+            }
+            resultStore.add(key);
           }
         }
         return result;
       }),
       'isSubsetOf': ScriptingHostFunction.sync((a) {
+        _consumeSteps(1);
         final rec = _getSetRecord(a.firstOrNull);
-        if (items.length > rec.size) return false;
-        for (final v in List<Object?>.of(items)) {
+        if (store.length > rec.size) return false;
+        final snapshot = List<Object?>.of(store);
+        for (var i = 0; i < snapshot.length; i++) {
+          if ((i & 0x1F) == 0) _consumeSteps(1);
+          final v = _denormalizeMapKey(snapshot[i]);
           if (!_isTruthy(rec.hasFn.callSync([v], thisObj: rec.other))) {
             return false;
           }
@@ -7317,26 +7537,35 @@ class ScriptingEngine extends ChangeNotifier {
         return true;
       }),
       'isSupersetOf': ScriptingHostFunction.sync((a) {
+        _consumeSteps(1);
         final rec = _getSetRecord(a.firstOrNull);
-        if (items.length < rec.size) return false;
-        for (final v in _extractSetLikeKeys(rec.other, rec.keysFn)) {
-          if (!items.any((e) => _sameValueZero(e, v))) {
+        if (store.length < rec.size) return false;
+        final otherKeys = _extractSetLikeKeys(rec.other, rec.keysFn);
+        for (var i = 0; i < otherKeys.length; i++) {
+          if ((i & 0x1F) == 0) _consumeSteps(1);
+          if (!store.contains(_normalizeMapKey(otherKeys[i]))) {
             return false;
           }
         }
         return true;
       }),
       'isDisjointFrom': ScriptingHostFunction.sync((a) {
+        _consumeSteps(1);
         final rec = _getSetRecord(a.firstOrNull);
-        if (items.length <= rec.size) {
-          for (final v in List<Object?>.of(items)) {
+        if (store.length <= rec.size) {
+          final snapshot = List<Object?>.of(store);
+          for (var i = 0; i < snapshot.length; i++) {
+            if ((i & 0x1F) == 0) _consumeSteps(1);
+            final v = _denormalizeMapKey(snapshot[i]);
             if (_isTruthy(rec.hasFn.callSync([v], thisObj: rec.other))) {
               return false;
             }
           }
         } else {
-          for (final v in _extractSetLikeKeys(rec.other, rec.keysFn)) {
-            if (items.any((e) => _sameValueZero(e, v))) {
+          final otherKeys = _extractSetLikeKeys(rec.other, rec.keysFn);
+          for (var i = 0; i < otherKeys.length; i++) {
+            if ((i & 0x1F) == 0) _consumeSteps(1);
+            if (store.contains(_normalizeMapKey(otherKeys[i]))) {
               return false;
             }
           }
@@ -7925,67 +8154,152 @@ class ScriptingEngine extends ChangeNotifier {
   }
 
   Map<String, Object?> _createUrlSearchParams(Object? init, {VoidCallback? onMutate}) {
+    _consumeSteps(1);
     final pairs = <List<String>>[];
+    void addPair(String k, String v, String methodName) {
+      if (pairs.length >= _maxArrayLength) {
+        _throwJsRangeError('$methodName: maximum entry count exceeded');
+      }
+      pairs.add(<String>[k, v]);
+    }
+
     if (init is String) {
+      _consumeSteps(init.length >> 6);
       final clean = init.startsWith('?') ? init.substring(1) : init;
       if (clean.isNotEmpty) {
-        for (final seg in clean.split('&')) {
-          if (seg.isEmpty) continue;
-          final eq = seg.indexOf('=');
-          if (eq < 0) {
-            pairs.add([_decodeQueryComponentLenient(seg), '']);
-          } else {
-            pairs.add([
-              _decodeQueryComponentLenient(seg.substring(0, eq)),
-              _decodeQueryComponentLenient(seg.substring(eq + 1)),
-            ]);
+        var pos = 0;
+        var segCount = 0;
+        while (pos <= clean.length) {
+          if ((segCount++ & 0x3F) == 0) _consumeSteps(1);
+          final amp = clean.indexOf('&', pos);
+          final end = amp < 0 ? clean.length : amp;
+          if (end > pos) {
+            final seg = clean.substring(pos, end);
+            final eq = seg.indexOf('=');
+            if (eq < 0) {
+              addPair(_decodeQueryComponentLenient(seg), '', 'URLSearchParams');
+            } else {
+              addPair(
+                _decodeQueryComponentLenient(seg.substring(0, eq)),
+                _decodeQueryComponentLenient(seg.substring(eq + 1)),
+                'URLSearchParams',
+              );
+            }
           }
+          if (amp < 0) break;
+          pos = amp + 1;
         }
       }
     } else if (init is List) {
-      for (final row in init) {
+      for (var i = 0; i < init.length; i++) {
+        if ((i & 0x3F) == 0) _consumeSteps(1);
+        final row = init[i];
         if (row is List && row.length >= 2) {
-          pairs.add([_toJsString(row[0]), _toJsString(row[1])]);
+          addPair(
+            _toJsString(row[0], onStep: _tickStep),
+            _toJsString(row[1], onStep: _tickStep),
+            'URLSearchParams',
+          );
         }
       }
     } else if (init is Map) {
       if (init['__gb_usp__'] is List<List<String>>) {
-        for (final p in init['__gb_usp__'] as List<List<String>>) {
-          pairs.add([p[0], p[1]]);
+        final src = init['__gb_usp__'] as List<List<String>>;
+        if (src.length > _maxArrayLength) {
+          _throwJsRangeError('URLSearchParams: maximum entry count exceeded');
+        }
+        _consumeSteps(src.length >> 6);
+        for (final p in src) {
+          pairs.add(<String>[p[0], p[1]]);
         }
       } else {
-        init.forEach((k, v) {
-          final ks = k.toString();
-          if (!ks.startsWith('__gb_')) pairs.add([ks, _toJsString(v)]);
-        });
+        var i = 0;
+        for (final entry in init.entries) {
+          if ((i++ & 0x3F) == 0) _consumeSteps(1);
+          final ks = entry.key.toString();
+          if (!ks.startsWith('__gb_')) {
+            addPair(ks, _toJsString(entry.value, onStep: _tickStep), 'URLSearchParams');
+          }
+        }
       }
     }
 
-    String serialize() => pairs
-        .map((p) => '${Uri.encodeQueryComponent(p[0])}=${Uri.encodeQueryComponent(p[1])}')
-        .join('&');
+    String serialize() {
+      _consumeSteps(1);
+      final sb = StringBuffer();
+      void writeEncoded(String s) {
+        if (s.isEmpty) return;
+        var pos = 0;
+        while (pos < s.length) {
+          var end = pos + 1024;
+          if (end >= s.length) {
+            end = s.length;
+          } else {
+            final lastCu = s.codeUnitAt(end - 1);
+            if (lastCu >= 0xD800 && lastCu <= 0xDBFF) {
+              end++;
+            }
+          }
+          final chunk = (pos == 0 && end == s.length) ? s : s.substring(pos, end);
+          final enc = Uri.encodeQueryComponent(chunk);
+          if (sb.length + enc.length > _maxStringLength) {
+            _throwJsRangeError('URLSearchParams.prototype.toString: maximum string length exceeded');
+          }
+          sb.write(enc);
+          _consumeSteps(1 + (enc.length >> 6));
+          pos = end;
+        }
+      }
+
+      for (var i = 0; i < pairs.length; i++) {
+        if ((i & 0x3F) == 0) _consumeSteps(1);
+        if (i > 0) {
+          if (sb.length + 1 > _maxStringLength) {
+            _throwJsRangeError('URLSearchParams.prototype.toString: maximum string length exceeded');
+          }
+          sb.writeCharCode(0x26); // &
+        }
+        final p = pairs[i];
+        writeEncoded(p[0]);
+        if (sb.length + 1 > _maxStringLength) {
+          _throwJsRangeError('URLSearchParams.prototype.toString: maximum string length exceeded');
+        }
+        sb.writeCharCode(0x3D); // =
+        writeEncoded(p[1]);
+      }
+      return sb.toString();
+    }
 
     late final Map<String, Object?> obj;
     obj = <String, Object?>{
       '__gb_usp__': pairs,
       'get': ScriptingHostFunction.sync((a) {
+        _consumeSteps(1);
         final k = a.firstOrNull?.toString() ?? '';
-        for (final p in pairs) {
-          if (p[0] == k) return p[1];
+        for (var i = 0; i < pairs.length; i++) {
+          if ((i & 0x3F) == 0) _consumeSteps(1);
+          if (pairs[i][0] == k) return pairs[i][1];
         }
         return null;
       }),
       'getAll': ScriptingHostFunction.sync((a) {
+        _consumeSteps(1 + (pairs.length >> 6));
         final k = a.firstOrNull?.toString() ?? '';
         return <Object?>[for (final p in pairs) if (p[0] == k) p[1]];
       }),
       'has': ScriptingHostFunction.sync((a) {
+        _consumeSteps(1);
         final k = a.firstOrNull?.toString() ?? '';
-        return pairs.any((p) => p[0] == k);
+        for (var i = 0; i < pairs.length; i++) {
+          if ((i & 0x3F) == 0) _consumeSteps(1);
+          if (pairs[i][0] == k) return true;
+        }
+        return false;
       }),
       'set': ScriptingHostFunction.sync((a) {
+        _consumeSteps(1 + (pairs.length >> 6));
         final k = a.firstOrNull?.toString() ?? '';
-        final v = a.length > 1 ? _toJsString(a[1]) : '';
+        final v = a.length > 1 ? _toJsString(a[1], onStep: _tickStep) : '';
         var replaced = false;
         final next = <List<String>>[];
         for (final p in pairs) {
@@ -7998,7 +8312,12 @@ class ScriptingEngine extends ChangeNotifier {
             next.add(p);
           }
         }
-        if (!replaced) next.add([k, v]);
+        if (!replaced) {
+          if (next.length >= _maxArrayLength) {
+            _throwJsRangeError('URLSearchParams.prototype.set: maximum entry count exceeded');
+          }
+          next.add([k, v]);
+        }
         pairs
           ..clear()
           ..addAll(next);
@@ -8006,31 +8325,48 @@ class ScriptingEngine extends ChangeNotifier {
         return null;
       }),
       'append': ScriptingHostFunction.sync((a) {
+        _consumeSteps(1);
         final k = a.firstOrNull?.toString() ?? '';
-        final v = a.length > 1 ? _toJsString(a[1]) : '';
-        pairs.add([k, v]);
+        final v = a.length > 1 ? _toJsString(a[1], onStep: _tickStep) : '';
+        addPair(k, v, 'URLSearchParams.prototype.append');
         onMutate?.call();
         return null;
       }),
       'delete': ScriptingHostFunction.sync((a) {
+        _consumeSteps(1 + (pairs.length >> 6));
         final k = a.firstOrNull?.toString() ?? '';
         pairs.removeWhere((p) => p[0] == k);
         onMutate?.call();
         return null;
       }),
       'sort': ScriptingHostFunction.sync((_) {
+        _consumeSteps(1 + (pairs.length >> 4));
         pairs.sort((a, b) => a[0].compareTo(b[0]));
         onMutate?.call();
         return null;
       }),
-      'keys': ScriptingHostFunction.sync((_) => <Object?>[for (final p in pairs) p[0]]),
-      'values': ScriptingHostFunction.sync((_) => <Object?>[for (final p in pairs) p[1]]),
-      'entries': ScriptingHostFunction.sync((_) => <Object?>[for (final p in pairs) <Object?>[p[0], p[1]]]),
+      'keys': ScriptingHostFunction.sync((_) {
+        _consumeSteps(1 + (pairs.length >> 6));
+        return <Object?>[for (final p in pairs) p[0]];
+      }),
+      'values': ScriptingHostFunction.sync((_) {
+        _consumeSteps(1 + (pairs.length >> 6));
+        return <Object?>[for (final p in pairs) p[1]];
+      }),
+      'entries': ScriptingHostFunction.sync((_) {
+        _consumeSteps(1 + (pairs.length >> 6));
+        return <Object?>[for (final p in pairs) <Object?>[p[0], p[1]]];
+      }),
       'forEach': ScriptingHostFunction.sync((a) {
+        _consumeSteps(1);
         final fn = _asCallable(a.firstOrNull);
+        final thisArg = a.length > 1 ? a[1] : null;
         if (fn != null) {
-          for (final p in List<List<String>>.of(pairs)) {
-            fn.callSync([p[1], p[0], obj]);
+          final snapshot = List<List<String>>.of(pairs);
+          for (var i = 0; i < snapshot.length; i++) {
+            if ((i & 0x1F) == 0) _consumeSteps(1);
+            final p = snapshot[i];
+            fn.callSync([p[1], p[0], obj], thisObj: thisArg);
           }
         }
         return null;
@@ -11699,7 +12035,7 @@ class ScriptingEngine extends ChangeNotifier {
         return (obj['__gb_map__'] as Map<Object?, Object?>).length;
       }
       if (obj.containsKey('__gb_set__') && key == 'size') {
-        return (obj['__gb_set__'] as List<Object?>).length;
+        return (obj['__gb_set__'] as Set<Object?>).length;
       }
       if (obj.containsKey('__gb_usp__') && key == 'size') {
         return (obj['__gb_usp__'] as List<List<String>>).length;
@@ -14263,14 +14599,35 @@ class ScriptingEngine extends ChangeNotifier {
       ..write(_kJsUriHexUpper[byte & 0x0F]);
   }
 
-  static String _jsEncodeUri(String input, {required bool preserveReserved}) {
+  static String _jsEncodeUri(
+    String input, {
+    required bool preserveReserved,
+    void Function(int)? consumeSteps,
+  }) {
+    consumeSteps?.call(1);
+    final methodName = preserveReserved ? 'encodeURI' : 'encodeURIComponent';
     final len = input.length;
     final sb = StringBuffer();
+    var iter = 0;
+    var lastStepLen = 0;
+    void ensureCapacity(int add) {
+      if (sb.length + add > _maxStringLength) {
+        _throwJsRangeError('$methodName: maximum string length exceeded');
+      }
+      final nextLen = sb.length + add;
+      if (nextLen - lastStepLen >= 64) {
+        consumeSteps?.call((nextLen - lastStepLen) >> 6);
+        lastStepLen = nextLen;
+      }
+    }
+
     for (var i = 0; i < len; i++) {
+      if ((iter++ & 0x3F) == 0) consumeSteps?.call(1);
       final cu = input.codeUnitAt(i);
       if (cu < 0x80 &&
           (_isJsUriAlwaysUnescaped(cu) ||
               (preserveReserved && _isJsUriReservedOrHash(cu)))) {
+        ensureCapacity(1);
         sb.writeCharCode(cu);
         continue;
       }
@@ -14292,15 +14649,19 @@ class ScriptingEngine extends ChangeNotifier {
         cp = cu;
       }
       if (cp <= 0x7F) {
+        ensureCapacity(3);
         _writePercentByte(sb, cp);
       } else if (cp <= 0x7FF) {
+        ensureCapacity(6);
         _writePercentByte(sb, 0xC0 | (cp >> 6));
         _writePercentByte(sb, 0x80 | (cp & 0x3F));
       } else if (cp <= 0xFFFF) {
+        ensureCapacity(9);
         _writePercentByte(sb, 0xE0 | (cp >> 12));
         _writePercentByte(sb, 0x80 | ((cp >> 6) & 0x3F));
         _writePercentByte(sb, 0x80 | (cp & 0x3F));
       } else {
+        ensureCapacity(12);
         _writePercentByte(sb, 0xF0 | (cp >> 18));
         _writePercentByte(sb, 0x80 | ((cp >> 12) & 0x3F));
         _writePercentByte(sb, 0x80 | ((cp >> 6) & 0x3F));
@@ -14310,12 +14671,30 @@ class ScriptingEngine extends ChangeNotifier {
     return sb.toString();
   }
 
-  static String _jsDecodeUri(String input, {required bool preserveReserved}) {
+  static String _jsDecodeUri(
+    String input, {
+    required bool preserveReserved,
+    void Function(int)? consumeSteps,
+  }) {
+    consumeSteps?.call(1);
+    final methodName = preserveReserved ? 'decodeURI' : 'decodeURIComponent';
     final len = input.length;
     final sb = StringBuffer();
+    var lastStepIdx = 0;
+    void ensureCapacity(int add) {
+      if (sb.length + add > _maxStringLength) {
+        _throwJsRangeError('$methodName: maximum string length exceeded');
+      }
+    }
+
     for (var i = 0; i < len; i++) {
+      if (i - lastStepIdx >= 64) {
+        consumeSteps?.call((i - lastStepIdx) >> 6);
+        lastStepIdx = i;
+      }
       final cu = input.codeUnitAt(i);
       if (cu != 0x25) {
+        ensureCapacity(1);
         sb.writeCharCode(cu);
         continue;
       }
@@ -14332,8 +14711,10 @@ class ScriptingEngine extends ChangeNotifier {
       i += 2;
       if ((b & 0x80) == 0) {
         if (preserveReserved && _isJsUriReservedOrHash(b)) {
+          ensureCapacity(3);
           sb.write(input.substring(start, start + 3));
         } else {
+          ensureCapacity(1);
           sb.writeCharCode(b);
         }
         continue;
@@ -14379,6 +14760,7 @@ class ScriptingEngine extends ChangeNotifier {
       if (cp < minCp || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
         _throwJsUriError('URI malformed');
       }
+      ensureCapacity(cp > 0xFFFF ? 2 : 1);
       sb.writeCharCode(cp);
     }
     return sb.toString();
@@ -14770,20 +15152,42 @@ class ScriptingEngine extends ChangeNotifier {
     }
   }
 
-  static String _regExpEscape(List<Object?> args) {
+  static String _regExpEscape(
+    List<Object?> args, {
+    void Function(int)? consumeSteps,
+  }) {
     if (args.isEmpty || args.first is! String) {
       _throwJsTypeError('RegExp.escape requires a string argument');
     }
+    consumeSteps?.call(1);
     final s = args.first as String;
     if (s.isEmpty) return '';
+    if (s.length > _maxStringLength) {
+      _throwJsRangeError('RegExp.escape: maximum string length exceeded');
+    }
     const syntaxAndSolidus = r'^$\.*+?()[]{}|/';
     const otherPunctuators = ',-=<>#&!%:;@~\'`"';
     final sb = StringBuffer();
+    var iter = 0;
+    var lastStepLen = 0;
+    void ensureCapacity(int add) {
+      if (sb.length + add > _maxStringLength) {
+        _throwJsRangeError('RegExp.escape: maximum string length exceeded');
+      }
+      final nextLen = sb.length + add;
+      if (nextLen - lastStepLen >= 64) {
+        consumeSteps?.call((nextLen - lastStepLen) >> 6);
+        lastStepLen = nextLen;
+      }
+    }
+
     for (var i = 0; i < s.length; i++) {
+      if ((iter++ & 0x3F) == 0) consumeSteps?.call(1);
       final cu = s.codeUnitAt(i);
       if (cu >= 0xD800 && cu <= 0xDBFF && i + 1 < s.length) {
         final next = s.codeUnitAt(i + 1);
         if (next >= 0xDC00 && next <= 0xDFFF) {
+          ensureCapacity(2);
           sb.writeCharCode(cu);
           sb.writeCharCode(next);
           i++;
@@ -14794,28 +15198,35 @@ class ScriptingEngine extends ChangeNotifier {
           ((cu >= 0x30 && cu <= 0x39) ||
               (cu >= 0x41 && cu <= 0x5A) ||
               (cu >= 0x61 && cu <= 0x7A))) {
+        ensureCapacity(4);
         sb.write('\\x${cu.toRadixString(16).padLeft(2, '0')}');
         continue;
       }
       final ch = s[i];
       if (syntaxAndSolidus.contains(ch)) {
+        ensureCapacity(2);
         sb.write('\\$ch');
         continue;
       }
       switch (cu) {
         case 0x09:
+          ensureCapacity(2);
           sb.write(r'\t');
           continue;
         case 0x0A:
+          ensureCapacity(2);
           sb.write(r'\n');
           continue;
         case 0x0B:
+          ensureCapacity(2);
           sb.write(r'\v');
           continue;
         case 0x0C:
+          ensureCapacity(2);
           sb.write(r'\f');
           continue;
         case 0x0D:
+          ensureCapacity(2);
           sb.write(r'\r');
           continue;
       }
@@ -14832,12 +15243,15 @@ class ScriptingEngine extends ChangeNotifier {
       final isLoneSurrogate = cu >= 0xD800 && cu <= 0xDFFF;
       if (otherPunctuators.contains(ch) || isSpaceOrLineSep || isLoneSurrogate) {
         if (cu <= 0xFF) {
+          ensureCapacity(4);
           sb.write('\\x${cu.toRadixString(16).padLeft(2, '0')}');
         } else {
+          ensureCapacity(6);
           sb.write('\\u${cu.toRadixString(16).padLeft(4, '0')}');
         }
         continue;
       }
+      ensureCapacity(1);
       sb.writeCharCode(cu);
     }
     return sb.toString();
@@ -14909,25 +15323,144 @@ class ScriptingEngine extends ChangeNotifier {
 
   static final Object _jsonOmitSentinel = Object();
 
-  static Object? _reviveJson(Object holder, String name, ScriptingCallable reviver) {
-    final val = holder is Map ? holder[name] : (holder as List)[int.parse(name)];
+  void _validateJsonParseInput(String rawText, {required int maxDepth}) {
+    _consumeSteps(1);
+    var inString = false;
+    var escaped = false;
+    var depth = 0;
+    final len = rawText.length;
+    for (var i = 0; i < len; i++) {
+      if ((i & 0x3F) == 0) _consumeSteps(1);
+      final cu = rawText.codeUnitAt(i);
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (cu == 0x5C /* \ */) {
+          escaped = true;
+        } else if (cu == 0x22 /* " */) {
+          inString = false;
+        }
+        continue;
+      }
+      if (cu == 0x22 /* " */) {
+        inString = true;
+      } else if (cu == 0x5B /* [ */ || cu == 0x7B /* { */) {
+        depth++;
+        if (depth > maxDepth) {
+          _throwJsRangeError('JSON.parse: maximum nesting depth exceeded');
+        }
+      } else if (cu == 0x5D /* ] */ || cu == 0x7D /* } */) {
+        if (depth > 0) depth--;
+      }
+    }
+  }
+
+  static Object? _reviveJson(
+    Object holder,
+    String name,
+    ScriptingCallable reviver, {
+    int depth = 0,
+    _TraversalBudget? budget,
+    void Function()? onStep,
+    Set<Object>? activeAncestors,
+  }) {
+    if (depth > _maxJsonDepth) {
+      _throwJsRangeError('JSON.parse: maximum reviver depth exceeded');
+    }
+    final b = budget ??
+        _TraversalBudget(
+          maxNodes: _maxTraversalNodes,
+          onStep: onStep,
+        );
+    b.visitNode('JSON.parse');
+    final Object? val;
+    if (holder is Map) {
+      val = holder[name];
+    } else if (holder is List) {
+      final idx = int.tryParse(name);
+      val = (idx != null && idx >= 0 && idx < holder.length) ? holder[idx] : null;
+    } else {
+      val = null;
+    }
+    final ancestors = activeAncestors ?? Set<Object>.identity();
     if (val is List) {
-      for (var i = 0; i < val.length; i++) {
-        val[i] = _reviveJson(val, '$i', reviver);
+      if (ancestors.add(val)) {
+        try {
+          for (var i = 0; i < val.length; i++) {
+            final newEl = _reviveJson(
+              val,
+              '$i',
+              reviver,
+              depth: depth + 1,
+              budget: b,
+              activeAncestors: ancestors,
+            );
+            if (i < val.length) {
+              val[i] = newEl;
+            }
+          }
+        } finally {
+          ancestors.remove(val);
+        }
       }
     } else if (val is Map) {
-      final keys = val.keys.map((k) => k.toString()).toList();
-      for (final k in keys) {
-        final oldVal = val[k];
-        final newEl = _reviveJson(val, k, reviver);
-        if (newEl == null) {
-          if (oldVal != null) val.remove(k);
-        } else {
-          val[k] = newEl;
+      if (ancestors.add(val)) {
+        try {
+          final keys = val.keys.map((k) => k.toString()).toList();
+          for (final k in keys) {
+            final oldVal = val[k];
+            final newEl = _reviveJson(
+              val,
+              k,
+              reviver,
+              depth: depth + 1,
+              budget: b,
+              activeAncestors: ancestors,
+            );
+            if (newEl == null) {
+              if (oldVal != null) val.remove(k);
+            } else {
+              val[k] = newEl;
+            }
+          }
+        } finally {
+          ancestors.remove(val);
         }
       }
     }
     return reviver.callSync([name, val], thisObj: holder);
+  }
+
+  static void _addJsonEscapedStringBudget(
+    _TraversalBudget b,
+    String s, {
+    int extra = 0,
+    String context = 'JSON.stringify',
+  }) {
+    b.addOutputLength(2 + extra, context);
+    final maxOut = b.maxOutputLength;
+    var acc = 0;
+    for (var i = 0; i < s.length; i++) {
+      if ((i & 0x3F) == 0) {
+        b.onStep?.call();
+      }
+      final cu = s.codeUnitAt(i);
+      if (cu < 0x20) {
+        if (cu == 0x08 || cu == 0x09 || cu == 0x0A || cu == 0x0C || cu == 0x0D) {
+          acc += 2;
+        } else {
+          acc += 6;
+        }
+      } else if (cu == 0x22 || cu == 0x5C) {
+        acc += 2;
+      } else {
+        acc += 1;
+      }
+      if (maxOut != null && b.outputLength + acc > maxOut) {
+        b.addOutputLength(acc, context);
+      }
+    }
+    b.addOutputLength(acc, context);
   }
 
   static Never _throwJsTypeError(String message) {
@@ -15130,7 +15663,7 @@ class ScriptingEngine extends ChangeNotifier {
     }
     if (_isJsFunction(val)) return _jsonOmitSentinel;
     if (val is String) {
-      b.addOutputLength(val.length + 2, 'JSON.stringify');
+      _addJsonEscapedStringBudget(b, val);
       return val;
     }
     if (val == null || val is bool) {
@@ -15188,7 +15721,7 @@ class ScriptingEngine extends ChangeNotifier {
             : mapVal.keys.map((k) => k.toString()).where((k) => !k.startsWith('__gb_'));
         final indentOverhead = indentStep > 0 ? 2 + indentStep * (depth + 1) : 1;
         for (final k in keys) {
-          b.addOutputLength(k.length + 3 + indentOverhead, 'JSON.stringify');
+          _addJsonEscapedStringBudget(b, k, extra: 1 + indentOverhead);
           final propVal = mapVal[k];
           final prepared = _prepareJsonValue(
             mapVal,
@@ -15211,7 +15744,7 @@ class ScriptingEngine extends ChangeNotifier {
       }
     }
     final str = _safeFallbackToString(val);
-    b.addOutputLength(str.length + 2, 'JSON.stringify');
+    _addJsonEscapedStringBudget(b, str);
     return str;
   }
 
@@ -15376,11 +15909,6 @@ class ScriptingEngine extends ChangeNotifier {
     return identical(key, _mapNaNSentinel) ? double.nan : key;
   }
 
-  static Object? _normalizeSameValueZeroValue(Object? value) {
-    if (value is double && value == 0) return 0;
-    return value;
-  }
-
   static int _compareResultToSign(num v) {
     if (v.isNaN || v == 0) return 0;
     return v < 0 ? -1 : 1;
@@ -15541,7 +16069,7 @@ class ScriptingEngine extends ChangeNotifier {
     }
     if (_isJsFunction(v)) return _jsonOmitSentinel;
     if (v is String) {
-      b.addOutputLength(v.length + 2, 'JSON.stringify');
+      _addJsonEscapedStringBudget(b, v);
       return v;
     }
     if (v == null || v is bool) {
@@ -15594,7 +16122,7 @@ class ScriptingEngine extends ChangeNotifier {
         for (final e in v.entries) {
           final propKey = e.key.toString();
           if (propKey.startsWith('__gb_')) continue;
-          b.addOutputLength(propKey.length + 3 + indentOverhead, 'JSON.stringify');
+          _addJsonEscapedStringBudget(b, propKey, extra: 1 + indentOverhead);
           final prepared = _toJsonSafe(
             e.value,
             key: propKey,
@@ -15613,7 +16141,7 @@ class ScriptingEngine extends ChangeNotifier {
       }
     }
     final str = _safeFallbackToString(v);
-    b.addOutputLength(str.length + 2, 'JSON.stringify');
+    _addJsonEscapedStringBudget(b, str);
     return str;
   }
 

@@ -1,7 +1,6 @@
 import { createServer, request as httpRequest } from 'node:http';
 import { connect as netConnect } from 'node:net';
 import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
 import { homedir, hostname, networkInterfaces } from 'node:os';
 import { dirname, join } from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -40,7 +39,9 @@ import { registerSystemDomain } from './domains/system.js';
 import { EphemeralSessionManager } from './ephemeral-sessions.js';
 import { createPluginAutoUpdater } from './plugin-auto-update.js';
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
-import { writeFileAtomicSafeSync } from './safe-fs.js';
+import { readRegularFileBoundedSync, writeFileAtomicSafe, writeFileAtomicSafeSync } from './safe-fs.js';
+
+const MAX_SMALL_CONFIG_BYTES = 64 * 1024;
 
 let presetManagerModulePromise = null;
 function loadPresetManager() {
@@ -131,10 +132,12 @@ const latchedAndroidEnv = (() => {
   const secretsFile = process.env.GBRIDGE_SECRETS_FILE || undefined;
   if (secretsFile) {
     try {
-      const raw = readFileSync(secretsFile, 'utf8');
-      const parsed = JSON.parse(raw);
-      if (typeof parsed?.token === 'string' && parsed.token.trim()) token = parsed.token.trim();
-      if (typeof parsed?.phoneToken === 'string' && parsed.phoneToken.trim()) phoneToken = parsed.phoneToken.trim();
+      const rawBuf = readRegularFileBoundedSync(secretsFile, MAX_SMALL_CONFIG_BYTES, { rejectEmpty: true });
+      if (rawBuf) {
+        const parsed = JSON.parse(rawBuf.toString('utf8'));
+        if (typeof parsed?.token === 'string' && parsed.token.trim()) token = parsed.token.trim();
+        if (typeof parsed?.phoneToken === 'string' && parsed.phoneToken.trim()) phoneToken = parsed.phoneToken.trim();
+      }
     } catch (err) {
       logSuppressed(console, 'boot', err, { detail: 'failed to read GBRIDGE_SECRETS_FILE' });
     }
@@ -224,8 +227,9 @@ function writeLanRuntimeDescriptor({ host, port, surface, bridgeVersion, dshVers
 function cleanupLanRuntimeDescriptor(expectedPort) {
   const { runtimeFile } = getLanTokenFilePath();
   try {
-    if (!existsSync(runtimeFile)) return;
-    const raw = JSON.parse(readFileSync(runtimeFile, 'utf8'));
+    const rawBuf = readRegularFileBoundedSync(runtimeFile, MAX_SMALL_CONFIG_BYTES, { rejectEmpty: true });
+    if (!rawBuf) return;
+    const raw = JSON.parse(rawBuf.toString('utf8'));
     if (raw && raw.pid === process.pid && (!expectedPort || raw.port === expectedPort)) {
       unlinkSync(runtimeFile);
     }
@@ -240,8 +244,9 @@ function resolveOrCreateLanToken(explicitToken) {
   }
   const { tokenFile } = getLanTokenFilePath();
   try {
-    if (existsSync(tokenFile)) {
-      const saved = readFileSync(tokenFile, 'utf8').trim();
+    const savedBuf = readRegularFileBoundedSync(tokenFile, MAX_SMALL_CONFIG_BYTES, { rejectEmpty: true });
+    if (savedBuf) {
+      const saved = savedBuf.toString('utf8').trim();
       if (saved.length >= 12) return saved;
     }
     const fresh = randomBytes(18).toString('base64url');
@@ -1705,8 +1710,8 @@ export function createGbridgeCore(ctx, options = {}) {
       registeredPids.add(capturedPidFile);
       process.once('exit', () => {
         try {
-          const cur = readFileSync(capturedPidFile, 'utf8').trim();
-          if (cur === String(process.pid)) {
+          const curBuf = readRegularFileBoundedSync(capturedPidFile, MAX_SMALL_CONFIG_BYTES, { rejectEmpty: true });
+          if (curBuf && curBuf.toString('utf8').trim() === String(process.pid)) {
             unlinkSync(capturedPidFile);
           }
         } catch (err) {
@@ -2638,7 +2643,7 @@ export function apply(ctx, config = {}) {
                 logger?.info?.(`[gbridge] repaired ${repaired} legacy broken attachment symlink(s)`);
               }
               if (!attDisposed && existsSync(dirname(attSweepMarker))) {
-                await writeFile(attSweepMarker, '1\n', 'utf8');
+                await writeFileAtomicSafe(attSweepMarker, '1\n', { encoding: 'utf8', ensureDir: true });
               }
             } catch (err) {
               logger?.warn?.('[gbridge] attachment symlink repair failed:', err?.message || err);

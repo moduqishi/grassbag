@@ -3,9 +3,7 @@ import { lookup as dnsLookup } from 'node:dns/promises';
 import { request as httpsRequestDefault } from 'node:https';
 import {
   existsSync,
-  mkdirSync,
   readdirSync,
-  readFileSync,
   statSync,
   unlinkSync,
 } from 'node:fs';
@@ -14,12 +12,13 @@ import { join } from 'node:path';
 import { GbridgeError, getHeaderValue, isBlockedIpOrLocalHost, pinnedHttpsGet, resolvePinnedDnsAddresses } from './http-util.js';
 export { isBlockedIpOrLocalHost };
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
-import { writeFileAtomicSafeSync } from './safe-fs.js';
+import { ensureSafeDirSync, readRegularFileBoundedSync, writeFileAtomicSafeSync } from './safe-fs.js';
 
 const DEFAULT_GITHUB_REPO = 'moduqishi/grassbag';
 const DEFAULT_STARTUP_DELAY_MS = 20_000;
 const DEFAULT_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
 const DEFAULT_IDLE_RETRY_MS = 30_000;
+const MAX_STATE_FILE_BYTES = 256 * 1024;
 const MAX_TEXT_BYTES = 2 * 1024 * 1024;
 const MAX_TARBALL_BYTES = 32 * 1024 * 1024;
 const DEFAULT_MAX_REDIRECTS = 5;
@@ -345,8 +344,9 @@ export function createPluginAutoUpdater({
       lastError: null,
     };
     try {
-      if (!existsSync(stateFilePath)) return defaults;
-      const parsed = JSON.parse(readFileSync(stateFilePath, 'utf8'));
+      const rawBuf = readRegularFileBoundedSync(stateFilePath, MAX_STATE_FILE_BYTES, { rejectEmpty: true });
+      if (!rawBuf) return defaults;
+      const parsed = JSON.parse(rawBuf.toString('utf8'));
       if (!parsed || typeof parsed !== 'object') return defaults;
       const persistedVer = typeof parsed.installedVersion === 'string' ? parsed.installedVersion.trim() : '';
       const sameInstalledVer = persistedVer === bridgeVersion;
@@ -745,17 +745,13 @@ export function createPluginAutoUpdater({
     }
     const trustedDownloadUrl = assertTrustedReleaseAssetUrl(bridgeUpdate.downloadUrl, 'dsh-gbridge.tgz');
     const expectedSha = bridgeUpdate.sha256.toLowerCase();
-    mkdirSync(cacheDirPath, { recursive: true, mode: 0o700 });
+    ensureSafeDirSync(cacheDirPath, { mode: 0o700 });
     const finalPath = join(cacheDirPath, `dsh-gbridge-${expectedSha.slice(0, 12)}.tgz`);
-    if (existsSync(finalPath)) {
-      try {
-        const existingBytes = readFileSync(finalPath);
-        const existingSha = createHash('sha256').update(existingBytes).digest('hex').toLowerCase();
-        if (existingBytes.length > 2 && existingBytes[0] === 0x1f && existingBytes[1] === 0x8b && existingSha === expectedSha) {
-          return finalPath;
-        }
-      } catch {
-        // Re-download below.
+    const existingBytes = readRegularFileBoundedSync(finalPath, tarballMaxBytes, { rejectEmpty: true });
+    if (existingBytes) {
+      const existingSha = createHash('sha256').update(existingBytes).digest('hex').toLowerCase();
+      if (existingBytes.length > 2 && existingBytes[0] === 0x1f && existingBytes[1] === 0x8b && existingSha === expectedSha) {
+        return finalPath;
       }
     }
 

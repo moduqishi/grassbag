@@ -7,21 +7,25 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
-  readFileSync,
   realpathSync,
-  renameSync,
   rmdirSync,
   rmSync,
   statSync,
   unlinkSync,
-  writeFileSync,
 } from 'node:fs';
-import { lstat, mkdir, readdir, readFile, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, rm, rmdir, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
-import { writeFileAtomicSafeSync } from './safe-fs.js';
+import {
+  OPEN_NOFOLLOW,
+  OPEN_READ_NONBLOCK_FLAGS,
+  readFdBounded,
+  readRegularFileBoundedSync,
+  writeFileAtomicSafe,
+  writeFileAtomicSafeSync,
+} from './safe-fs.js';
 import {
   filterSurvivingSqliteAttachmentDigestsAsync,
   filterSurvivingSqliteAttachmentDigestsSync,
@@ -89,6 +93,7 @@ function decodeZstdSyncOnDemand(buffer) {
   if (typeof decompressSync !== 'function') return '';
   // Multi-frame RFC 8878 scan matching `scanZstdFrames` without eager cold-boot import.
   const parts = [];
+  let outBytes = 0;
   let offset = 0;
   while (offset + 4 <= buffer.length) {
     const magic = buffer.readUInt32LE(offset);
@@ -133,7 +138,11 @@ function decodeZstdSyncOnDemand(buffer) {
       if (offset + 4 > buffer.length) break;
       offset += 4;
     }
-    parts.push(decompressSync(buffer.subarray(start, offset)));
+    const remainingBudget = MAX_TRANSCRIPT_READ_BYTES - outBytes;
+    if (remainingBudget <= 0) break;
+    const chunk = decompressSync(buffer.subarray(start, offset), { maxOutputLength: remainingBudget });
+    outBytes += chunk.length;
+    parts.push(chunk);
   }
   return parts.length > 0 ? Buffer.concat(parts).toString('utf8') : '';
 }
@@ -143,6 +152,9 @@ function decodeZstdSyncOnDemand(buffer) {
 const DEFAULT_ORPHAN_TTL_MS = 60 * 1000;
 const MAX_PURGED_IDS = 512;
 const MAX_DELETED_PERSISTENT_IDS = 4096;
+const MAX_OWNER_MARKER_BYTES = 1024 * 1024;
+const MAX_DELETED_STATE_BYTES = 512 * 1024;
+const MAX_TRANSCRIPT_READ_BYTES = 32 * 1024 * 1024;
 const HEX_64_RE = /^[a-f0-9]{64}$/i;
 const ATTACHMENT_ID_SCAN_RE = /"(?:attachmentId|sha256)"\s*:\s*"(?:sha256:)?([a-f0-9]{64})"/gi;
 const ATTACHMENT_PATH_SCAN_RE = /attachments\/v1\/(?:objects|file-objects|files|blobs)\/[a-f0-9]{2}\/([a-f0-9]{64})/gi;
@@ -330,9 +342,11 @@ function markerChecksum(meta) {
 
 function readOwnerMarker(path, home, roots, live = null, realHome = '') {
   try {
-    if (!safeStorageRoots(home) || !lstatSync(path).isFile()) return null;
+    if (!safeStorageRoots(home)) return null;
     directoryIdentity(dirname(path));
-    const meta = JSON.parse(readFileSync(path, 'utf8'));
+    const rawBuf = readRegularFileBoundedSync(path, MAX_OWNER_MARKER_BYTES, { rejectEmpty: true });
+    if (!rawBuf) return null;
+    const meta = JSON.parse(rawBuf.toString('utf8'));
     if (!meta || ![1, 2].includes(meta.v) || !Number.isInteger(meta.pid) || meta.pid <= 0 ||
         typeof meta.bootId !== 'string' || !meta.bootId || !Number.isFinite(meta.createdAtMs) ||
         typeof meta.token !== 'string' || !/^ephem-[A-Za-z0-9_-]+$/.test(meta.token) ||
@@ -459,8 +473,8 @@ function filterUnreferencedAttachmentDigestsStaticSync(candidateDigests, exclude
         walkSync(full, depth + 1);
       } else if (ent.isFile() && ent.name.includes('.jsonl')) {
         try {
-          const raw = readFileSync(full);
-          if (!raw || raw.length === 0) continue;
+          const raw = readRegularFileBoundedSync(full, MAX_TRANSCRIPT_READ_BYTES, { rejectEmpty: true });
+          if (!raw) continue;
           const text = ent.name.endsWith('.zstd') ? decodeZstdSyncOnDemand(raw) : raw.toString('utf8');
           deleteMatchedDigestsFromText(text, remaining);
         } catch (err) {
@@ -493,8 +507,8 @@ function harvestDigestsFromPathSync(targetPath, digestsOut, depth = 0) {
     const name = basename(targetPath);
     if (!name.includes('.jsonl')) return;
     try {
-      const raw = readFileSync(targetPath);
-      if (!raw || raw.length === 0) return;
+      const raw = readRegularFileBoundedSync(targetPath, MAX_TRANSCRIPT_READ_BYTES, { rejectEmpty: true });
+      if (!raw) return;
       const text = name.endsWith('.zstd') ? decodeZstdSyncOnDemand(raw) : raw.toString('utf8');
       if (!text) return;
       ATTACHMENT_ID_SCAN_RE.lastIndex = 0;
@@ -926,8 +940,9 @@ export class EphemeralSessionManager {
 
   _loadPersistedDeletedStateSync() {
     try {
-      if (!existsSync(this._deletedStateFile)) return;
-      const raw = JSON.parse(readFileSync(this._deletedStateFile, 'utf8'));
+      const rawBuf = readRegularFileBoundedSync(this._deletedStateFile, MAX_DELETED_STATE_BYTES, { rejectEmpty: true });
+      if (!rawBuf) return;
+      const raw = JSON.parse(rawBuf.toString('utf8'));
       if (Array.isArray(raw?.deletedIds)) {
         for (const id of raw.deletedIds) {
           if (isSafeSessionIdSegment(String(id))) {
@@ -1222,32 +1237,31 @@ export class EphemeralSessionManager {
     const payload = this._markerPayload(meta);
     if (!payload) return;
     for (const regDir of this._candidateRegistryDirs()) {
-      let tmp = '';
       try {
         await mkdir(regDir, { recursive: true, mode: 0o700 });
         directoryIdentity(regDir);
         const target = this._registryFilePath(meta.token, regDir);
-        tmp = `${target}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`;
-        await writeFile(tmp, payload, { mode: 0o600 });
-        // Do not resurrect a marker for an already closed session. Make the
-        // final ownership check and publish atomic with respect to purge.
-        if (this._disposed || this.records.get(meta.sessionId) !== meta) {
-          await unlink(tmp).catch(ignoreCleanupError);
-          return;
+        let staleSnapshot = false;
+        const published = await writeFileAtomicSafe(target, payload, {
+          ensureDir: false,
+          beforeRename: () => {
+            // Do not resurrect a marker for an already closed session. Make the
+            // final ownership check and publish atomic with respect to purge.
+            if (this._disposed || this.records.get(meta.sessionId) !== meta) return false;
+            // An upload can commit more digests while this async child-session
+            // snapshot is being written. Never replace its newer cleanup marker.
+            if (meta.createdDigests.size !== snapshotCreated || meta.borrowedDigests.size !== snapshotBorrowed) {
+              staleSnapshot = true;
+              return false;
+            }
+            return true;
+          },
+        });
+        if (!published && staleSnapshot && !this._disposed && this.records.get(meta.sessionId) === meta) {
+          this._writeRegistryMarkerSync(meta);
         }
-        // An upload can commit more digests while this async child-session
-        // snapshot is being written. Never replace its newer cleanup marker.
-        if (meta.createdDigests.size !== snapshotCreated || meta.borrowedDigests.size !== snapshotBorrowed) {
-          await unlink(tmp).catch(ignoreCleanupError);
-          if (!this._disposed && this.records.get(meta.sessionId) === meta) this._writeRegistryMarkerSync(meta);
-          return;
-        }
-        renameSync(tmp, target);
         return;
       } catch (err) {
-        if (tmp) {
-          await unlink(tmp).catch(ignoreCleanupError);
-        }
         logSuppressed(this.logger, 'ephemeral', err, { level: 'debug', detail: 'writeRegistryMarkerAsync failed' });
       }
     }
@@ -2535,7 +2549,21 @@ export class EphemeralSessionManager {
   }
 
   async _decodeTranscriptFileText(filePath) {
-    const raw = await readFile(filePath);
+    let fh = null;
+    let raw = null;
+    try {
+      if (!OPEN_NOFOLLOW && (await lstat(filePath)).isSymbolicLink()) return '';
+      fh = await open(filePath, OPEN_READ_NONBLOCK_FLAGS);
+      const st = await fh.stat();
+      if (!st.isFile() || !Number.isFinite(st.size) || st.size <= 0 || st.size > MAX_TRANSCRIPT_READ_BYTES) {
+        return '';
+      }
+      raw = await readFdBounded(fh, MAX_TRANSCRIPT_READ_BYTES);
+    } catch {
+      return '';
+    } finally {
+      if (fh) await fh.close().catch(ignoreCleanupError);
+    }
     if (!raw || raw.length === 0) return '';
     if (!filePath.endsWith('.zstd')) return raw.toString('utf8');
     const { decodeConcatenatedZstdAsync } = await ensureZstdRepairMod();

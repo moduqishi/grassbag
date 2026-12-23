@@ -4,12 +4,23 @@ import android.app.Application
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.util.Base64
 import android.util.Log
 import androidx.core.content.edit
 import java.io.File
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.PosixFilePermissions
 import java.security.KeyStore
 import java.security.SecureRandom
 import javax.crypto.Cipher
@@ -66,38 +77,7 @@ class KeystoreVault private constructor(private val appCtx: Application) {
     @Synchronized
     private fun loadOrCreateFallbackKey(): SecretKey {
         val dir = runCatching { appCtx.noBackupFilesDir }.getOrNull() ?: appCtx.filesDir
-        dir.mkdirs()
-        val keyFile = File(dir, ".gb_vault_key_v1")
-        if (keyFile.isFile && keyFile.length() == 32L) {
-            val raw = runCatching { keyFile.readBytes() }.getOrNull()
-            if (raw != null && raw.size == 32) {
-                return SecretKeySpec(raw, "AES")
-            }
-        }
-        val raw = ByteArray(32).also(rng::nextBytes)
-        // Create atomically with mode 0600 + fsync + Os.rename (zero TOCTOU window, never return unsaved key).
-        val tmpFile = File(dir, ".gb_vault_key_v1.tmp")
-        val fd = Os.open(
-            tmpFile.absolutePath,
-            OsConstants.O_CREAT or OsConstants.O_WRONLY or OsConstants.O_TRUNC,
-            0x180 // 0600
-        )
-        try {
-            var written = 0
-            while (written < raw.size) {
-                val n = Os.write(fd, raw, written, raw.size - written)
-                if (n <= 0) throw java.io.IOException("Short write while persisting vault fallback key")
-                written += n
-            }
-            Os.fsync(fd)
-        } catch (t: Throwable) {
-            runCatching { tmpFile.delete() }
-            throw t
-        } finally {
-            runCatching { Os.close(fd) }
-        }
-        Os.rename(tmpFile.absolutePath, keyFile.absolutePath)
-        return SecretKeySpec(raw, "AES")
+        return loadOrCreateFallbackKeyInDir(dir, rng)
     }
 
     fun putSecret(k: String, v: String) {
@@ -172,7 +152,7 @@ class KeystoreVault private constructor(private val appCtx: Application) {
         }
         // Fallback file key recovery if putSecret fell back after an OEM KeyStore GCM error.
         val fbDir = runCatching { appCtx.noBackupFilesDir }.getOrNull() ?: appCtx.filesDir
-        if (File(fbDir, ".gb_vault_key_v1").isFile) {
+        if (hasRegularFallbackKeyFileNoFollow(fbDir)) {
             val fb = loadOrCreateFallbackKey()
             tryDecrypt(fb, withAad = true)?.let { return it }
             tryDecrypt(fb, withAad = false)?.let { plain ->
@@ -264,9 +244,314 @@ class KeystoreVault private constructor(private val appCtx: Application) {
         private const val ALIAS = "grassbag_master_aes_v1"
         private const val ALG = "AES/GCM/NoPadding"
         private const val PBKDF2_ITERATIONS = 100_000
+        internal const val FALLBACK_KEY_FILE_NAME = ".gb_vault_key_v1"
+        internal const val FALLBACK_KEY_BYTES = 32
+        private val OWNER_ONLY_POSIX_PERMS = PosixFilePermissions.fromString("rw-------")
+        private val fallbackKeyFileLock = Any()
 
         @Volatile
         private var instance: KeystoreVault? = null
+
+        private fun isAndroidOsUnavailable(t: Throwable): Boolean {
+            if (t is ErrnoException) return false
+            if (t is LinkageError || t is UnsupportedOperationException) return true
+            if (t is RuntimeException && t.message?.contains("not mocked", ignoreCase = true) == true) {
+                return true
+            }
+            return false
+        }
+
+        private fun isSymbolicLinkNoFollow(file: File): Boolean {
+            val lstat = runCatching { Os.lstat(file.absolutePath) }.getOrNull()
+            if (lstat != null) {
+                return runCatching { OsConstants.S_ISLNK(lstat.st_mode) }.getOrDefault(true)
+            }
+            return runCatching {
+                Files.isSymbolicLink(file.toPath())
+            }.getOrDefault(true)
+        }
+
+        private fun isDirectoryNoFollow(file: File): Boolean {
+            val lstat = runCatching { Os.lstat(file.absolutePath) }.getOrNull()
+            if (lstat != null) {
+                return runCatching { OsConstants.S_ISDIR(lstat.st_mode) }.getOrDefault(false)
+            }
+            return runCatching {
+                Files.isDirectory(file.toPath(), LinkOption.NOFOLLOW_LINKS)
+            }.getOrDefault(false)
+        }
+
+        private fun isRegularFileNoFollow(file: File): Boolean {
+            val lstat = runCatching { Os.lstat(file.absolutePath) }.getOrNull()
+            if (lstat != null) {
+                return runCatching { OsConstants.S_ISREG(lstat.st_mode) }.getOrDefault(false)
+            }
+            return runCatching {
+                Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)
+            }.getOrDefault(false)
+        }
+
+        private fun existsNoFollow(file: File): Boolean {
+            val lstat = runCatching { Os.lstat(file.absolutePath) }.getOrNull()
+            if (lstat != null) return true
+            return runCatching {
+                Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS)
+            }.getOrDefault(true)
+        }
+
+        private fun unlinkNoFollow(file: File) {
+            val unlinked = try {
+                Os.remove(file.absolutePath)
+                true
+            } catch (t: Throwable) {
+                !isAndroidOsUnavailable(t)
+            }
+            if (!unlinked) {
+                runCatching { Files.deleteIfExists(file.toPath()) }
+            }
+        }
+
+        private fun setOwnerOnlyPermissions(file: File) {
+            val ok = try {
+                Os.chmod(file.absolutePath, 0x180)
+                true
+            } catch (t: Throwable) {
+                !isAndroidOsUnavailable(t)
+            }
+            if (!ok) {
+                runCatching { Files.setPosixFilePermissions(file.toPath(), OWNER_ONLY_POSIX_PERMS) }
+            }
+        }
+
+        internal fun hasRegularFallbackKeyFileNoFollow(dir: File): Boolean {
+            if (isSymbolicLinkNoFollow(dir) || !isDirectoryNoFollow(dir)) return false
+            val keyFile = File(dir, FALLBACK_KEY_FILE_NAME)
+            return !isSymbolicLinkNoFollow(keyFile) && isRegularFileNoFollow(keyFile)
+        }
+
+        private fun readFallbackKeyBytesNoFollowJvm(keyFile: File): ByteArray? {
+            val path = keyFile.toPath()
+            if (Files.isSymbolicLink(path)) return null
+            val attrs = runCatching {
+                Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            }.getOrNull() ?: return null
+            if (!attrs.isRegularFile || attrs.isSymbolicLink || attrs.size() != FALLBACK_KEY_BYTES.toLong()) {
+                return null
+            }
+            return runCatching {
+                Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS).use { input ->
+                    val buf = ByteArray(FALLBACK_KEY_BYTES + 1)
+                    var total = 0
+                    while (total < buf.size) {
+                        val n = input.read(buf, total, buf.size - total)
+                        if (n <= 0) break
+                        total += n
+                    }
+                    if (total != FALLBACK_KEY_BYTES) null else buf.copyOf(FALLBACK_KEY_BYTES)
+                }
+            }.getOrNull()
+        }
+
+        internal fun readFallbackKeyBytesNoFollow(keyFile: File): ByteArray? {
+            val fd = try {
+                Os.open(
+                    keyFile.absolutePath,
+                    OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK,
+                    0,
+                )
+            } catch (t: Throwable) {
+                if (isAndroidOsUnavailable(t)) {
+                    return readFallbackKeyBytesNoFollowJvm(keyFile)
+                }
+                return null
+            } ?: return readFallbackKeyBytesNoFollowJvm(keyFile)
+
+            return try {
+                val st = try {
+                    Os.fstat(fd)
+                } catch (t: Throwable) {
+                    if (isAndroidOsUnavailable(t)) {
+                        return readFallbackKeyBytesNoFollowJvm(keyFile)
+                    }
+                    return null
+                } ?: return readFallbackKeyBytesNoFollowJvm(keyFile)
+
+                val isRegular = try {
+                    OsConstants.S_ISREG(st.st_mode)
+                } catch (t: Throwable) {
+                    if (isAndroidOsUnavailable(t)) {
+                        return readFallbackKeyBytesNoFollowJvm(keyFile)
+                    }
+                    return null
+                }
+                if (!isRegular || st.st_size != FALLBACK_KEY_BYTES.toLong()) {
+                    return null
+                }
+                val buf = ByteArray(FALLBACK_KEY_BYTES + 1)
+                var total = 0
+                while (total < buf.size) {
+                    val n = try {
+                        Os.read(fd, buf, total, buf.size - total)
+                    } catch (e: ErrnoException) {
+                        if (e.errno == OsConstants.EINTR) continue
+                        return null
+                    } catch (t: Throwable) {
+                        if (isAndroidOsUnavailable(t)) {
+                            return readFallbackKeyBytesNoFollowJvm(keyFile)
+                        }
+                        return null
+                    }
+                    if (n <= 0) break
+                    total += n
+                }
+                if (total != FALLBACK_KEY_BYTES) null else buf.copyOf(FALLBACK_KEY_BYTES)
+            } finally {
+                runCatching { Os.close(fd) }
+            }
+        }
+
+        private fun writeFallbackKeyAtomicallyNoFollowJvm(
+            dir: File,
+            keyFile: File,
+            tmpFile: File,
+            raw: ByteArray,
+        ) {
+            var renamed = false
+            try {
+                val options = setOf<java.nio.file.OpenOption>(
+                    StandardOpenOption.CREATE_NEW,
+                    StandardOpenOption.WRITE,
+                    LinkOption.NOFOLLOW_LINKS,
+                )
+                val channel = try {
+                    FileChannel.open(
+                        tmpFile.toPath(),
+                        options,
+                        PosixFilePermissions.asFileAttribute(OWNER_ONLY_POSIX_PERMS),
+                    )
+                } catch (_: UnsupportedOperationException) {
+                    FileChannel.open(tmpFile.toPath(), options)
+                }
+                channel.use { ch ->
+                    val bb = ByteBuffer.wrap(raw)
+                    while (bb.hasRemaining()) {
+                        val n = ch.write(bb)
+                        if (n <= 0) throw IOException("Short write while persisting vault fallback key")
+                    }
+                    ch.force(true)
+                }
+                setOwnerOnlyPermissions(tmpFile)
+                if (isSymbolicLinkNoFollow(dir) || !isDirectoryNoFollow(dir) ||
+                    isSymbolicLinkNoFollow(keyFile) || isDirectoryNoFollow(keyFile)
+                ) {
+                    throw IOException("Refusing to overwrite symlink or directory vault key target")
+                }
+                try {
+                    Files.move(
+                        tmpFile.toPath(),
+                        keyFile.toPath(),
+                        StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING,
+                    )
+                } catch (_: AtomicMoveNotSupportedException) {
+                    if (isSymbolicLinkNoFollow(dir) || isSymbolicLinkNoFollow(keyFile) || isDirectoryNoFollow(keyFile)) {
+                        throw IOException("Refusing to overwrite symlink or directory vault key target")
+                    }
+                    Files.move(
+                        tmpFile.toPath(),
+                        keyFile.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                    )
+                }
+                if (isSymbolicLinkNoFollow(keyFile) || !isRegularFileNoFollow(keyFile)) {
+                    throw IOException("Vault fallback key target verification failed")
+                }
+                setOwnerOnlyPermissions(keyFile)
+                renamed = true
+            } finally {
+                if (!renamed) {
+                    unlinkNoFollow(tmpFile)
+                }
+            }
+        }
+
+        internal fun loadOrCreateFallbackKeyInDir(
+            dir: File,
+            rng: SecureRandom = SecureRandom(),
+        ): SecretKey = synchronized(fallbackKeyFileLock) {
+            if (isSymbolicLinkNoFollow(dir)) {
+                throw IOException("Refusing symlinked vault directory")
+            }
+            if (!existsNoFollow(dir)) {
+                Files.createDirectories(dir.toPath())
+            }
+            if (isSymbolicLinkNoFollow(dir) || !isDirectoryNoFollow(dir)) {
+                throw IOException("Invalid vault directory")
+            }
+            val keyFile = File(dir, FALLBACK_KEY_FILE_NAME)
+            if (isSymbolicLinkNoFollow(keyFile) || isDirectoryNoFollow(keyFile)) {
+                throw IOException("Refusing symlink or directory vault fallback key path")
+            }
+            readFallbackKeyBytesNoFollow(keyFile)?.let { existing ->
+                return@synchronized SecretKeySpec(existing, "AES")
+            }
+            val raw = ByteArray(FALLBACK_KEY_BYTES).also(rng::nextBytes)
+            val nonce = ByteArray(16).also(rng::nextBytes).joinToString("") { "%02x".format(it) }
+            val tmpFile = File(dir, "$FALLBACK_KEY_FILE_NAME.$nonce.tmp")
+            val fd = try {
+                Os.open(
+                    tmpFile.absolutePath,
+                    OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_WRONLY or OsConstants.O_NOFOLLOW,
+                    0x180, // 0600
+                )
+            } catch (t: Throwable) {
+                if (isAndroidOsUnavailable(t)) {
+                    writeFallbackKeyAtomicallyNoFollowJvm(dir, keyFile, tmpFile, raw)
+                    return@synchronized SecretKeySpec(raw, "AES")
+                }
+                throw t
+            }
+            if (fd == null) {
+                writeFallbackKeyAtomicallyNoFollowJvm(dir, keyFile, tmpFile, raw)
+                return@synchronized SecretKeySpec(raw, "AES")
+            }
+            var renamed = false
+            try {
+                try {
+                    var written = 0
+                    while (written < raw.size) {
+                        val n = try {
+                            Os.write(fd, raw, written, raw.size - written)
+                        } catch (e: ErrnoException) {
+                            if (e.errno == OsConstants.EINTR) continue
+                            throw e
+                        }
+                        if (n <= 0) throw IOException("Short write while persisting vault fallback key")
+                        written += n
+                    }
+                    runCatching { Os.fchmod(fd, 0x180) }
+                    Os.fsync(fd)
+                } finally {
+                    runCatching { Os.close(fd) }
+                }
+                if (isSymbolicLinkNoFollow(dir) || !isDirectoryNoFollow(dir) ||
+                    isSymbolicLinkNoFollow(keyFile) || isDirectoryNoFollow(keyFile)
+                ) {
+                    throw IOException("Refusing to overwrite symlink or directory vault key target")
+                }
+                Os.rename(tmpFile.absolutePath, keyFile.absolutePath)
+                if (isSymbolicLinkNoFollow(keyFile) || !isRegularFileNoFollow(keyFile)) {
+                    throw IOException("Vault fallback key target verification failed")
+                }
+                setOwnerOnlyPermissions(keyFile)
+                renamed = true
+            } finally {
+                if (!renamed) {
+                    unlinkNoFollow(tmpFile)
+                }
+            }
+            SecretKeySpec(raw, "AES")
+        }
 
         fun getInstance(ctx: Context): KeystoreVault {
             return instance ?: synchronized(this) {

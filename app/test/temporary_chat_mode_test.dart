@@ -17,6 +17,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gbridge_client/gbridge_client.dart' show NormalizedTurn, NormalizedUserMessage;
 import 'package:grassbag/data/grassbag_storage.dart';
+import 'package:grassbag/services/native_bridge.dart';
 import 'package:grassbag/state/app_state.dart';
 import 'package:grassbag/theme/grassbag_glass.dart' show GrassBagPrimaryGlassButton, GrassBagSecondaryGlassButton;
 import 'package:grassbag/theme/grassbag_theme.dart';
@@ -907,6 +908,7 @@ void main() {
   final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
 
   setUp(() {
+    GrassBagNativeBridge.instance.resetForTest();
     messenger.setMockMethodCallHandler(nativeEvents, (_) async => null);
     prevHttpOverrides = HttpOverrides.current;
     HttpOverrides.global = LoopbackHttpOverrides();
@@ -917,6 +919,7 @@ void main() {
   });
 
   tearDown(() {
+    GrassBagNativeBridge.instance.resetForTest();
     messenger.setMockMethodCallHandler(nativeEvents, null);
     HttpOverrides.global = prevHttpOverrides;
     GrassBagController.allowLoopbackRemoteForTest = false;
@@ -4875,12 +4878,17 @@ export default function App() {
           await pumpInbox(tester);
         }
         final pkg = chatHandoffProject(tsx, scenario);
-        await registry.upsertCustomApp(pkg);
         final asking = scenario == 'grant-once' || scenario == 'stale-permission';
-        if (!asking) {
-          await grants.setGrant(pkg.id, GbMiniAppPermission.ai,
-              scenario == 'permission' ? GbPermissionGrant.denied : GbPermissionGrant.granted);
-        }
+        await tester.runAsync(() async {
+          await registry.upsertCustomApp(pkg);
+          if (!asking) {
+            await grants.setGrant(
+              pkg.id,
+              GbMiniAppPermission.ai,
+              scenario == 'permission' ? GbPermissionGrant.denied : GbPermissionGrant.granted,
+            );
+          }
+        });
         final clipboard = <String>[];
         final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
         messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
@@ -7983,6 +7991,68 @@ export default function App() {
       }
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));
   }
+
+  testWidgets(
+    'native bridge resetForTest clears _pluginVerified, event stream, and test overrides across Android tests',
+    (tester) async {
+      final bridge = GrassBagNativeBridge.instance;
+      expect(bridge.isPluginVerified, isFalse);
+      expect(GrassBagNativeBridge.useWebSecretFallbackForTest, isFalse);
+
+      const channel = MethodChannel('dev.grassbag/native');
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'runtime.status') {
+          return <String, Object?>{'engineRunning': false, 'initialized': true};
+        }
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final streamBefore = bridge.events;
+      GrassBagNativeBridge.useWebSecretFallbackForTest = true;
+      final status = await tester.runAsync(bridge.getRuntimeStatus);
+      expect(status, isNotNull);
+      expect(bridge.isPluginVerified, isTrue);
+
+      // Simulate the prior Android test tearing down its channel mock.
+      messenger.setMockMethodCallHandler(channel, null);
+
+      bridge.resetForTest();
+      expect(bridge.isPluginVerified, isFalse);
+      expect(GrassBagNativeBridge.useWebSecretFallbackForTest, isFalse);
+      expect(identical(bridge.events, streamBefore), isFalse);
+
+      final logs = <String>[];
+      final prevDebugPrint = debugPrint;
+      debugPrint = (String? message, {int? wrapWidth}) {
+        if (message != null) logs.add(message);
+      };
+      try {
+        final saved = await tester.runAsync(
+          () => bridge.putSecretStrict('host_token_isolation_regression', 'secret-val'),
+        );
+        expect(saved, isTrue);
+        final loaded = await tester.runAsync(
+          () => bridge.getSecret('host_token_isolation_regression'),
+        );
+        expect(loaded, 'secret-val');
+
+        final registry = GbMiniAppRegistry.instance..resetForTest();
+        addTearDown(registry.resetForTest);
+        final pkg = chatHandoffProject(false, 'declined');
+        await tester.runAsync(() => registry.upsertCustomApp(pkg));
+        expect(registry.findById(pkg.id), isNotNull);
+      } finally {
+        debugPrint = prevDebugPrint;
+      }
+
+      expect(
+        logs.where((line) => line.contains('[NativeBridge] vault.put failed')),
+        isEmpty,
+      );
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.android),
+  );
 }
 
 void _ttsFixtureNoop() {}

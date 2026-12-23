@@ -1350,6 +1350,15 @@ class GrassBagNativeBridge {
     _pluginVerified = verified;
   }
 
+  /// Resets all mutable singleton and test-override state so mock `MethodChannel`
+  /// responses or cached `EventChannel` streams cannot leak across tests.
+  @visibleForTesting
+  void resetForTest() {
+    _pluginVerified = false;
+    _eventStream = null;
+    useWebSecretFallbackForTest = false;
+  }
+
   bool get _useWebSecretStorage => !hasNativeChannel || useWebSecretFallbackForTest;
 
   // Hardware Keystore / Keychain Vault (Android + iOS/iPadOS + macOS) with safe headless-test & Web fallback.

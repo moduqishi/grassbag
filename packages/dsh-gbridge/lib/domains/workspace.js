@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { copyFile, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { constants as fsConstants, existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
-import { homedir, tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { Transform } from 'node:stream';
 import { promisify } from 'node:util';
@@ -338,6 +338,61 @@ export async function atomicWriteContainedFile(realBase, fullPath, dataBuffer, {
   }
   SAFE_REALPATH_CACHE.clear();
   return lstat(targetPath);
+}
+
+const CHECKPOINT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+export function isValidCheckpointId(id) {
+  return typeof id === 'string' && CHECKPOINT_ID_RE.test(id) && !id.includes('..') && !id.endsWith('.') && !/\.lock$/i.test(id);
+}
+
+function assertCheckpointId(raw) {
+  if (!isValidCheckpointId(raw)) throw badReq('invalid checkpoint id');
+  return raw;
+}
+
+export async function readCheckpointsManifest(gitMetaDir) {
+  let raw;
+  try {
+    raw = (await readRegularWorkspaceFileBounded(join(gitMetaDir, 'grassbag-checkpoints.json'), MAX_SMALL_TEXT_READ_BYTES)).toString('utf8');
+  } catch (err) {
+    if (err?.code === 'gbridge/file_not_found' || err?.code === 'ENOENT') return [];
+    throw err;
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed?.checkpoints) ? parsed.checkpoints : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function writeCheckpointsManifest(gitMetaDir, checkpoints) {
+  const file = join(gitMetaDir, 'grassbag-checkpoints.json');
+  const checkTarget = async () => {
+    try { assertWritableRegularStat(await lstat(file)); } catch (err) {
+      if (err instanceof GbridgeError || err?.code !== 'ENOENT') throw err;
+    }
+  };
+  await checkTarget();
+  const tmp = `${file}.tmp.${randomBytes(12).toString('hex')}`;
+  const payload = Buffer.from(JSON.stringify({ v: 1, checkpoints: checkpoints.slice(0, 50) }, null, 2), 'utf8');
+  let fh = null;
+  let created = false;
+  try {
+    fh = await open(tmp, OPEN_WRITE_EXCL_FLAGS, 0o600);
+    created = true;
+    await fh.writeFile(payload);
+    await fh.close();
+    fh = null;
+    await checkTarget();
+    await rename(tmp, file);
+    created = false;
+  } catch (err) {
+    if (fh) await fh.close().catch(ignoreCleanupError);
+    if (created) await unlink(tmp).catch(ignoreCleanupError);
+    throw err;
+  }
 }
 
 async function readBoundedDiffPreview(fullPath, { emptyZeroHeader = false } = {}) {
@@ -2462,24 +2517,6 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     return isAbsolute(rawGitDir) ? rawGitDir : resolve(gitRoot, rawGitDir);
   }
 
-  async function readCheckpointsManifest(gitMetaDir) {
-    const file = join(gitMetaDir, 'grassbag-checkpoints.json');
-    try {
-      const raw = await readFile(file, 'utf8');
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed?.checkpoints) ? parsed.checkpoints : [];
-    } catch {
-      return [];
-    }
-  }
-
-  async function writeCheckpointsManifest(gitMetaDir, checkpoints) {
-    const file = join(gitMetaDir, 'grassbag-checkpoints.json');
-    const tmp = `${file}.tmp.${randomUUID().slice(0, 8)}`;
-    await writeFile(tmp, JSON.stringify({ v: 1, checkpoints: checkpoints.slice(0, 50) }, null, 2), 'utf8');
-    await rename(tmp, file);
-  }
-
   async function createShadowCheckpoint(gitRoot, execOpts, label) {
     const gitMetaDir = await resolveGitMetaDir(gitRoot, execOpts);
     const rootOpts = { ...execOpts, cwd: gitRoot };
@@ -2625,10 +2662,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
   }, { domain: 'files' });
 
   router.get('/workspaces/:id/checkpoints/:checkpointId/diff', async (_req, res, { params, searchParams, peer }) => {
-    const targetId = String(params.checkpointId ?? '').trim();
-    if (!targetId) {
-      throw new GbridgeError(400, 'gbridge/validation_error', 'checkpoint id is required');
-    }
+    const targetId = assertCheckpointId(params.checkpointId);
     const { gitRoot, execOpts } = await resolveGitRepoDirOrThrow(params.id, searchParams.get('sessionId'), peer);
     const rootOpts = { ...execOpts, cwd: gitRoot, timeout: 10_000 };
     const gitMetaDir = await resolveGitMetaDir(gitRoot, execOpts);
@@ -2638,7 +2672,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       throw new GbridgeError(404, 'gbridge/checkpoint_not_found', `checkpoint ${targetId} not found`);
     }
 
-    const tmpIdx = join(tmpdir(), `gb-ckpt-diff-idx-${randomUUID().slice(0, 12)}`);
+    const tmpIdx = join(gitMetaDir, `gb-ckpt-diff-idx-${randomBytes(8).toString('hex')}`);
     const idxEnv = { ...process.env, GIT_INDEX_FILE: tmpIdx };
     const idxOpts = { ...rootOpts, env: idxEnv };
 
@@ -2812,10 +2846,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
 
   router.post('/workspaces/:id/checkpoints/restore', async (req, res, { params, searchParams, peer }) => {
     const body = await readJsonBody(req);
-    const targetId = String(body.id ?? body.checkpointId ?? '').trim();
-    if (!targetId) {
-      throw new GbridgeError(400, 'gbridge/validation_error', 'checkpoint id is required');
-    }
+    const targetId = assertCheckpointId(body?.id ?? body?.checkpointId);
     const { gitRoot, execOpts } = await resolveGitRepoDirOrThrow(params.id, body.sessionId || searchParams.get('sessionId'), peer);
     const rootOpts = { ...execOpts, cwd: gitRoot };
     const gitMetaDir = await resolveGitMetaDir(gitRoot, execOpts);
@@ -2919,13 +2950,18 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
   }, { domain: 'files' });
 
   router.delete('/workspaces/:id/checkpoints/:checkpointId', async (_req, res, { params, searchParams, peer }) => {
+    const targetId = assertCheckpointId(params.checkpointId);
     const { gitRoot, execOpts } = await resolveGitRepoDirOrThrow(params.id, searchParams.get('sessionId'), peer);
     const gitMetaDir = await resolveGitMetaDir(gitRoot, execOpts);
     const list = await readCheckpointsManifest(gitMetaDir);
-    const next = list.filter((c) => c.id !== params.checkpointId);
+    const next = list.filter((c) => c.id !== targetId);
+    if (next.length === list.length) {
+      sendJson(res, 200, { v: 1, deleted: false });
+      return;
+    }
     await writeCheckpointsManifest(gitMetaDir, next);
-    await runGitAsync(['update-ref', '-d', `refs/grassbag/checkpoints/${params.checkpointId}`], { ...execOpts, cwd: gitRoot }).catch(() => {});
-    sendJson(res, 200, { v: 1, deleted: next.length !== list.length });
+    await runGitAsync(['update-ref', '-d', `refs/grassbag/checkpoints/${targetId}`], { ...execOpts, cwd: gitRoot }).catch(() => {});
+    sendJson(res, 200, { v: 1, deleted: true });
   }, { domain: 'files' });
 
   function hintForDevPort(port) {

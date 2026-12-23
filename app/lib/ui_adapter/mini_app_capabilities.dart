@@ -191,6 +191,11 @@ class MiniAppHostBridge {
   static bool _isReservedInternalKvKey(String key) =>
       _reservedInternalKvKeys.contains(key);
 
+  static bool _isReservedInternalDbKey(String name) =>
+      name.trim().toLowerCase().startsWith('__sql_');
+
+  static const int maxOpenSqlDatabases = 16;
+
   final Map<String, dynamic> _kvCache = <String, dynamic>{};
   final Map<String, String> _keychainCache = <String, String>{};
   static final Map<String, dynamic> _sharedKv = <String, dynamic>{};
@@ -256,6 +261,9 @@ class MiniAppHostBridge {
   int get openEventSourceCount => _openEventSources.length;
 
   @visibleForTesting
+  int get openSqlEngineCount => _sqlEngines.length;
+
+  @visibleForTesting
   Future<Map<String, Object?>> Function()? mcpListToolsOverrideForTest;
 
   @visibleForTesting
@@ -302,6 +310,11 @@ class MiniAppHostBridge {
   @visibleForTesting
   static void clearSharedMeshKvForTest() {
     _sharedMeshKv.clear();
+  }
+
+  @visibleForTesting
+  static void clearSharedKvForTest() {
+    _sharedKv.clear();
   }
 
   @visibleForTesting
@@ -544,6 +557,7 @@ class MiniAppHostBridge {
       unawaited(GrassBagNativeBridge.instance.cancelSpeechListening());
     }
     _assistantTools.clear();
+    _sqlEngines.clear();
     for (final serviceId in List<String>.of(_ownedSessionServices)) {
       final entry = _scriptSessionServices[serviceId];
       if (entry != null && identical(entry.owner, this)) {
@@ -964,7 +978,14 @@ class MiniAppHostBridge {
       final raw = storeFor(shared)[key];
       if (raw is Map && raw['__gb_stored_data_b64__'] is String) {
         try {
-          return _makeDataObject(base64Decode(raw['__gb_stored_data_b64__'] as String));
+          return _makeDataObject(
+            _safeBase64Decode(
+              raw['__gb_stored_data_b64__'] as String,
+              maxBytes: _maxCoerceBytesLength,
+            ),
+          );
+        } on RangeError {
+          rethrow;
         } catch (_) {
           return null;
         }
@@ -1788,7 +1809,9 @@ class MiniAppHostBridge {
         if (raw is String) {
           final cleaned = raw.contains(',') ? raw.split(',').last.trim() : raw.trim();
           try {
-            bytes = base64Decode(cleaned);
+            bytes = _safeBase64Decode(cleaned);
+          } on RangeError {
+            rethrow;
           } catch (_) {
             bytes = _coerceBytes(raw);
           }
@@ -2667,15 +2690,16 @@ class MiniAppHostBridge {
       'deriveBits': ScriptingHostFunction.async((args) async {
         final alg = args.isNotEmpty && args[0] is Map ? args[0] as Map : const <Object?, Object?>{};
         final baseKey = extractKeyBytes(args.length > 1 ? args[1] : null);
-        final bitLen = args.length > 2 ? _toSafeInt(args[2], fallback: 256) : 256;
+        final bitLen = _parsePbkdf2BitLength(args.length > 2 ? args[2] : null, fallbackBits: 256);
         final salt = _coerceBytes(alg['salt']);
-        final iterations = _toSafeInt(alg['iterations'], fallback: 100000, min: 1);
+        final iterations = _parsePbkdf2Iterations(alg['iterations'], fallback: 100000);
         final hash = hashNameFromAlg(alg);
+        final keyBytes = ((bitLen + 7) ~/ 8).clamp(1, MiniAppCrypto.maxPbkdf2KeyBytes);
         final derived = MiniAppCrypto.pbkdf2(
           baseKey,
           salt,
           iterations: iterations,
-          keyLength: (bitLen ~/ 8).clamp(1, 256),
+          keyLength: keyBytes,
           hash: hash,
         );
         return ScriptingEngine.createJsUint8Array(derived);
@@ -2686,9 +2710,9 @@ class MiniAppHostBridge {
         final derivedAlg = args.length > 2 && args[2] is Map
             ? Map<String, Object?>.from(args[2] as Map)
             : <String, Object?>{'name': 'AES-GCM', 'length': 256};
-        final bitLen = _toSafeInt(derivedAlg['length'], fallback: 256);
+        final bitLen = _parsePbkdf2BitLength(derivedAlg['length'], fallbackBits: 256);
         final salt = _coerceBytes(alg['salt']);
-        final iterations = _toSafeInt(alg['iterations'], fallback: 100000, min: 1);
+        final iterations = _parsePbkdf2Iterations(alg['iterations'], fallback: 100000);
         final hash = hashNameFromAlg(alg);
         final derived = MiniAppCrypto.pbkdf2(
           baseKey,
@@ -2803,7 +2827,7 @@ class MiniAppHostBridge {
       }),
       'base64Decode': ScriptingHostFunction.sync((args) {
         final raw = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
-        return utf8.decode(base64Decode(raw), allowMalformed: true);
+        return utf8.decode(_safeBase64Decode(raw), allowMalformed: true);
       }),
       'randomUUID': ScriptingHostFunction.sync((_) => MiniAppCrypto.randomUuidV4()),
       'randomBytes': ScriptingHostFunction.sync((args) {
@@ -2815,6 +2839,11 @@ class MiniAppHostBridge {
         final target = args[0];
         if (target is Map && target['__gb_uint8__'] is List<int>) {
           final buf = target['__gb_uint8__'] as List<int>;
+          if (buf.length > MiniAppCrypto.maxGetRandomValuesBytes) {
+            throw RangeError(
+              'QuotaExceededError: Crypto.getRandomValues byteLength (${buf.length}) exceeds maximum allowed (${MiniAppCrypto.maxGetRandomValuesBytes} bytes)',
+            );
+          }
           final rand = MiniAppCrypto.randomBytes(buf.length);
           for (var i = 0; i < buf.length; i++) {
             buf[i] = rand[i];
@@ -2822,6 +2851,11 @@ class MiniAppHostBridge {
           return target;
         }
         if (target is List) {
+          if (target.length > MiniAppCrypto.maxGetRandomValuesBytes) {
+            throw RangeError(
+              'QuotaExceededError: Crypto.getRandomValues byteLength (${target.length}) exceeds maximum allowed (${MiniAppCrypto.maxGetRandomValuesBytes} bytes)',
+            );
+          }
           final rand = MiniAppCrypto.randomBytes(target.length);
           for (var i = 0; i < target.length; i++) {
             target[i] = rand[i];
@@ -2833,8 +2867,8 @@ class MiniAppHostBridge {
       'pbkdf2': ScriptingHostFunction.sync((args) {
         final password = _coerceBytes(args.isNotEmpty ? args[0] : '');
         final salt = _coerceBytes(args.length > 1 ? args[1] : '');
-        final iterations = args.length > 2 ? _toSafeInt(args[2], fallback: 100000, min: 1) : 100000;
-        final keyLength = args.length > 3 ? _toSafeInt(args[3], fallback: 32, min: 1, max: 256) : 32;
+        final iterations = _parsePbkdf2Iterations(args.length > 2 ? args[2] : null, fallback: 100000);
+        final keyLength = _parsePbkdf2ByteLength(args.length > 3 ? args[3] : null, fallbackBytes: 32);
         final hash = (args.length > 4 && args[4] is String) ? args[4] as String : 'SHA-256';
         return _bytesToHex(
           MiniAppCrypto.pbkdf2(password, salt, iterations: iterations, keyLength: keyLength, hash: hash),
@@ -2843,8 +2877,8 @@ class MiniAppHostBridge {
       'pbkdf2Bytes': ScriptingHostFunction.sync((args) {
         final password = _coerceBytes(args.isNotEmpty ? args[0] : '');
         final salt = _coerceBytes(args.length > 1 ? args[1] : '');
-        final iterations = args.length > 2 ? _toSafeInt(args[2], fallback: 100000, min: 1) : 100000;
-        final keyLength = args.length > 3 ? _toSafeInt(args[3], fallback: 32, min: 1, max: 256) : 32;
+        final iterations = _parsePbkdf2Iterations(args.length > 2 ? args[2] : null, fallback: 100000);
+        final keyLength = _parsePbkdf2ByteLength(args.length > 3 ? args[3] : null, fallbackBytes: 32);
         final hash = (args.length > 4 && args[4] is String) ? args[4] as String : 'SHA-256';
         return MiniAppCrypto.pbkdf2(password, salt, iterations: iterations, keyLength: keyLength, hash: hash).toList();
       }),
@@ -2866,10 +2900,10 @@ class MiniAppHostBridge {
       }),
       'aesCbcDecrypt': ScriptingHostFunction.sync((args) {
         final ctRaw = args.isNotEmpty ? args[0] : '';
-        final ct = ctRaw is String ? base64Decode(ctRaw.trim()) : _coerceBytes(ctRaw);
+        final ct = ctRaw is String ? _safeBase64Decode(ctRaw.trim()) : _coerceBytes(ctRaw);
         final key = _coerceBytes(args.length > 1 ? args[1] : '');
         final ivRaw = args.length > 2 ? args[2] : '';
-        final iv = ivRaw is String && ivRaw.length != 16 ? base64Decode(ivRaw.trim()) : _coerceBytes(ivRaw);
+        final iv = ivRaw is String && ivRaw.length != 16 ? _safeBase64Decode(ivRaw.trim(), maxBytes: 1024) : _coerceBytes(ivRaw);
         final pt = MiniAppCrypto.aesCbcDecrypt(ct, key, iv);
         return <String, Object?>{
           'plaintext': utf8.decode(pt, allowMalformed: true),
@@ -2901,10 +2935,10 @@ class MiniAppHostBridge {
       }),
       'aesGcmDecrypt': ScriptingHostFunction.sync((args) {
         final ctRaw = args.isNotEmpty ? args[0] : '';
-        final combined = ctRaw is String ? base64Decode(ctRaw.trim()) : _coerceBytes(ctRaw);
+        final combined = ctRaw is String ? _safeBase64Decode(ctRaw.trim()) : _coerceBytes(ctRaw);
         final key = _coerceBytes(args.length > 1 ? args[1] : '');
         final ivRaw = args.length > 2 ? args[2] : '';
-        final iv = ivRaw is String && ivRaw.length != 12 ? base64Decode(ivRaw.trim()) : _coerceBytes(ivRaw);
+        final iv = ivRaw is String && ivRaw.length != 12 ? _safeBase64Decode(ivRaw.trim(), maxBytes: 1024) : _coerceBytes(ivRaw);
         final aad = args.length > 3 && args[3] != null ? _coerceBytes(args[3]) : null;
         final pt = MiniAppCrypto.aesGcmDecrypt(combined, key, iv, aad: aad);
         return <String, Object?>{
@@ -3019,7 +3053,7 @@ class MiniAppHostBridge {
       'fromBase64String': ScriptingHostFunction.sync((args) {
         final s = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
         final cleaned = s.contains(',') ? s.split(',').last : s;
-        return _makeDataObject(base64Decode(cleaned.trim()));
+        return _makeDataObject(_safeBase64Decode(cleaned.trim()));
       }),
       'fromHexString': ScriptingHostFunction.sync((args) {
         final hex = (args.isNotEmpty ? args[0]?.toString() ?? '' : '')
@@ -3262,7 +3296,7 @@ class MiniAppHostBridge {
         await _requirePermission(GbMiniAppPermission.camera, reason: '识别图片中的二维码');
         final raw = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
         if (raw.isEmpty) return null;
-        return GrassBagNativeBridge.instance.decodeQrImageBytes(base64Decode(raw));
+        return GrassBagNativeBridge.instance.decodeQrImageBytes(_safeBase64Decode(raw));
       }),
     };
   }
@@ -3641,21 +3675,13 @@ class MiniAppHostBridge {
 
   Uint8List _coerceZipInput(Object? raw) {
     if (raw == null) return Uint8List(0);
-    if (raw is Uint8List) return raw;
-    if (raw is Map) {
-      if (raw['toBytes'] is ScriptingCallable) {
-        final res = (raw['toBytes'] as ScriptingCallable).callSync(const []);
-        return _coerceBytes(res);
-      }
-      if (raw['__gb_uint8__'] is List<int>) {
-        return Uint8List.fromList(raw['__gb_uint8__'] as List<int>);
-      }
-    }
     if (raw is String) {
       try {
-        return base64Decode(raw.trim());
+        return _safeBase64Decode(raw.trim(), maxBytes: _maxZipExtractTotalBytes);
+      } on RangeError {
+        rethrow;
       } catch (_) {
-        return Uint8List.fromList(utf8.encode(raw));
+        return _coerceBytes(raw);
       }
     }
     return _coerceBytes(raw);
@@ -3665,14 +3691,29 @@ class MiniAppHostBridge {
     return <String, Object?>{
       'archive': ScriptingHostFunction.sync((args) {
         final rawMap = args.isNotEmpty && args[0] is Map ? args[0] as Map : const <Object?, Object?>{};
+        if (rawMap.length > _maxArchiveEntries) {
+          throw StateError('Zip.archive 归档条目数超过安全上限 ($_maxArchiveEntries)');
+        }
         final files = <String, Uint8List>{};
+        var totalBytes = 0;
         rawMap.forEach((k, v) {
-          final safeName = _validateSafeArchiveEntryPath(k?.toString() ?? '');
-          if (v is Map && v['toBytes'] is ScriptingCallable) {
-            files[safeName] = _coerceBytes((v['toBytes'] as ScriptingCallable).callSync(const []));
-          } else {
-            files[safeName] = _coerceBytes(v);
+          if (files.length >= _maxArchiveEntries) {
+            throw StateError('Zip.archive 归档条目数超过安全上限 ($_maxArchiveEntries)');
           }
+          final safeName = _validateSafeArchiveEntryPath(k?.toString() ?? '');
+          final entryBytes = _coerceBytes(v, maxBytes: _maxArchiveSingleEntryBytes);
+          if (entryBytes.length > _maxArchiveSingleEntryBytes) {
+            throw StateError(
+              'Zip.archive 单条目字节超过安全上限 ($_maxArchiveSingleEntryBytes bytes)',
+            );
+          }
+          totalBytes += entryBytes.length;
+          if (totalBytes > _maxZipExtractTotalBytes) {
+            throw StateError(
+              'Zip.archive 归档总字节超过安全上限 ($_maxZipExtractTotalBytes bytes)',
+            );
+          }
+          files[safeName] = entryBytes;
         });
         final zipBytes = ScriptingPackageImporter.buildStoredZip(files);
         return _makeDataObject(zipBytes);
@@ -3701,7 +3742,16 @@ class MiniAppHostBridge {
           min: 1,
           max: _maxZipExtractTotalBytes,
         );
+        final maxEntries = _toSafeInt(
+          opts['maxEntries'],
+          fallback: _maxArchiveEntries,
+          min: 1,
+          max: _maxArchiveEntries,
+        );
         final listing = parseArchiveBytes(bytes, filename: 'archive.zip');
+        if (listing.entries.length > maxEntries) {
+          throw StateError('ZIP 归档条目数 (${listing.entries.length}) 超过安全上限 ($maxEntries)');
+        }
         final out = <String, Object?>{};
         var totalExtractedBytes = 0;
         for (final entry in listing.entries) {
@@ -3804,6 +3854,7 @@ class MiniAppHostBridge {
       'name': tableName,
       'insert': ScriptingHostFunction.sync((args) {
         if (!_isSyncPermitted(GbMiniAppPermission.storage)) return null;
+        if (_isReservedInternalDbKey(tableName)) return null;
         final rawRow = args.isNotEmpty && args[0] is Map
             ? Map<String, dynamic>.from(_cloneJsonSafe(args[0]) as Map)
             : <String, dynamic>{};
@@ -3877,6 +3928,7 @@ class MiniAppHostBridge {
       }),
       'clear': ScriptingHostFunction.sync((_) {
         if (!_isSyncPermitted(GbMiniAppPermission.storage)) return false;
+        if (_isReservedInternalDbKey(tableName)) return false;
         final db = _peekDbStore();
         if (db == null || !db.containsKey(tableName)) return true;
         _ensureDbTable(tableName).clear();
@@ -3888,39 +3940,43 @@ class MiniAppHostBridge {
 
   _MiniAppSqlEngine _getSqlEngine([String dbName = 'default']) {
     final clean = dbName.trim().isEmpty ? 'default' : dbName.trim();
-    return _sqlEngines.putIfAbsent(clean, () {
-      final safeName = clean.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
-      final dbPath = _joinPaths([sandbox.documentsPath, '_db', '$safeName.sqlite.json']);
-      final engine = _MiniAppSqlEngine(
-        name: clean,
-        loadPersisted: () {
-          try {
-            if (sandbox.existsSync(dbPath)) {
-              final raw = sandbox.readAsStringSync(dbPath);
-              if (raw.trim().isNotEmpty) {
-                final decoded = jsonDecode(raw);
-                if (decoded is Map<String, dynamic>) return decoded;
-              }
+    final existing = _sqlEngines[clean];
+    if (existing != null) return existing;
+    if (_sqlEngines.length >= maxOpenSqlDatabases) {
+      throw StateError('同时打开的数据库数量已达上限 ($maxOpenSqlDatabases)，请先 close() 不再使用的数据库');
+    }
+    final safeName = clean.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+    final dbPath = _joinPaths([sandbox.documentsPath, '_db', '$safeName.sqlite.json']);
+    final engine = _MiniAppSqlEngine(
+      name: clean,
+      loadPersisted: () {
+        try {
+          if (sandbox.existsSync(dbPath)) {
+            final raw = sandbox.readAsStringSync(dbPath);
+            if (raw.trim().isNotEmpty) {
+              final decoded = jsonDecode(raw);
+              if (decoded is Map<String, dynamic>) return decoded;
             }
-          } catch (_) {}
-          final store = _peekDbStore();
-          final kvState = store?['__sql_$safeName'];
-          if (kvState is Map) {
-            return Map<String, dynamic>.from(kvState);
           }
-          return null;
-        },
-        savePersisted: (snapshot) {
-          final store = _ensureDbStore();
-          store['__sql_$safeName'] = snapshot;
-          _scheduleKvPersist();
-          try {
-            sandbox.writeAsStringSync(dbPath, jsonEncode(snapshot));
-          } catch (_) {}
-        },
-      );
-      return engine;
-    });
+        } catch (_) {}
+        final store = _peekDbStore();
+        final kvState = store?['__sql_$safeName'];
+        if (kvState is Map) {
+          return Map<String, dynamic>.from(kvState);
+        }
+        return null;
+      },
+      savePersisted: (snapshot) {
+        final store = _ensureDbStore();
+        store['__sql_$safeName'] = snapshot;
+        _scheduleKvPersist();
+        try {
+          sandbox.writeAsStringSync(dbPath, jsonEncode(snapshot));
+        } catch (_) {}
+      },
+    );
+    _sqlEngines[clean] = engine;
+    return engine;
   }
 
   Map<String, Object?> _buildSqlConnectionHandle(String name) {
@@ -3989,16 +4045,10 @@ class MiniAppHostBridge {
             : null;
         if (fn == null) return null;
         final sql = getSql();
-        final snapshot = sql.createSnapshot();
-        try {
+        return sql.runTransaction(() async {
           final res = await fn.callAsync([handle]);
-          final resolved = res is ScriptingPromise ? await res.future : res;
-          sql.persist();
-          return resolved;
-        } catch (err) {
-          sql.restoreSnapshot(snapshot);
-          rethrow;
-        }
+          return res is ScriptingPromise ? await res.future : res;
+        });
       }),
       'tables': ScriptingHostFunction.sync((_) {
         final store = _peekDbStore();
@@ -4009,8 +4059,9 @@ class MiniAppHostBridge {
         return set.toList();
       }),
       'close': ScriptingHostFunction.sync((_) {
-        final existing = _sqlEngines[cleanName];
+        final existing = _sqlEngines.remove(cleanName);
         if (existing != null) {
+          existing.abortActiveManualTransaction();
           final safeName = cleanName.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
           final hasPersistedSql = _peekDbStore()?.containsKey('__sql_$safeName') == true;
           if (existing.tableNames.isNotEmpty || hasPersistedSql) {
@@ -4031,7 +4082,9 @@ class MiniAppHostBridge {
     return <String, Object?>{
       'open': ScriptingHostFunction.sync((args) {
         final name = (args.isNotEmpty ? args[0]?.toString().trim() ?? '' : '');
-        return _buildSqlConnectionHandle(name.isNotEmpty ? name : 'default');
+        final clean = name.isNotEmpty ? name : 'default';
+        _getSqlEngine(clean);
+        return _buildSqlConnectionHandle(clean);
       }),
       'tables': ScriptingHostFunction.sync((_) {
         final store = _peekDbStore();
@@ -4043,8 +4096,9 @@ class MiniAppHostBridge {
         return set.toList();
       }),
       'drop': ScriptingHostFunction.sync((args) {
+        if (!_isSyncPermitted(GbMiniAppPermission.storage)) return false;
         final name = args.isNotEmpty ? args[0]?.toString().trim() ?? '' : '';
-        if (name.isEmpty) return false;
+        if (name.isEmpty || _isReservedInternalDbKey(name)) return false;
         final existingStore = _peekDbStore();
         var removedKv = false;
         if (existingStore != null && existingStore.containsKey(name)) {
@@ -4994,6 +5048,9 @@ class MiniAppHostBridge {
       'fromFile': ScriptingHostFunction.sync((args) {
         final path = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
         if (path.isEmpty) return null;
+        if (!_isSandboxFileSyncPermitted()) {
+          throw StateError('权限被拒绝：${GbMiniAppPermission.files.label} (files)');
+        }
         try {
           final bytes = sandbox.readAsBytesSync(path);
           return _makeUiImageObject(bytes: bytes, filePath: path);
@@ -5006,7 +5063,9 @@ class MiniAppHostBridge {
               if (val.startsWith('data:') && val.contains(';base64,')) {
                 try {
                   final b64 = val.substring(val.indexOf(';base64,') + 8);
-                  return _makeUiImageObject(bytes: base64Decode(b64), filePath: path);
+                  return _makeUiImageObject(bytes: _safeBase64Decode(b64), filePath: path);
+                } on RangeError {
+                  rethrow;
                 } catch (_) {}
               }
             }
@@ -5019,7 +5078,9 @@ class MiniAppHostBridge {
         if (raw.isEmpty) return null;
         try {
           final payload = raw.contains(',') ? raw.split(',').last : raw;
-          return _makeUiImageObject(bytes: base64Decode(payload.trim()));
+          return _makeUiImageObject(bytes: _safeBase64Decode(payload.trim()));
+        } on RangeError {
+          rethrow;
         } catch (_) {
           return null;
         }
@@ -8332,8 +8393,17 @@ class MiniAppHostBridge {
   // ---------------------------------------------------------------------------
 
   Map<String, Object?> _buildArchiveApi(Map<String, Object?> zipObj) {
+    void requireSyncFilePerm() {
+      if (!_isSandboxFileSyncPermitted()) {
+        throw StateError('权限被拒绝：${GbMiniAppPermission.files.label} (files)');
+      }
+    }
+
     Map<String, Object?> openArchiveInstance(String path, String mode) {
-      Uint8List readArchiveBytes() {
+      Uint8List readArchiveBytes({bool skipSyncPermCheck = false}) {
+        if (!skipSyncPermCheck) {
+          requireSyncFilePerm();
+        }
         if (path.trim().isEmpty) return Uint8List(0);
         final safePath = _resolveMiniAppSandboxLocalPath(path);
         try {
@@ -8377,14 +8447,16 @@ class MiniAppHostBridge {
           return listEntries().any((e) => e['path'] == p);
         }),
         'extract': ScriptingHostFunction.async((args) async {
+          await _requirePermission(GbMiniAppPermission.files, reason: '读取归档条目');
           final entryPath = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
           final consumer = args.length > 1 && args[1] is ScriptingCallable ? args[1] as ScriptingCallable : null;
           if (entryPath.trim().isEmpty) return null;
-          final bytes = readArchiveBytes();
+          final safeEntryPath = _validateSafeArchiveEntryPath(entryPath);
+          final bytes = readArchiveBytes(skipSyncPermCheck: true);
           if (bytes.isEmpty) return null;
           final data = extractArchiveEntryBytes(
             bytes,
-            entryPath,
+            safeEntryPath,
             filename: 'archive.zip',
             maxBytes: _maxZipExtractTotalBytes,
           );
@@ -8394,17 +8466,19 @@ class MiniAppHostBridge {
           return null;
         }),
         'extractTo': ScriptingHostFunction.async((args) async {
+          await _requirePermission(GbMiniAppPermission.files, reason: '解压归档条目到沙盒');
           final entryPath = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
           final dest = args.length > 1 ? args[1]?.toString() ?? '' : '';
           if (entryPath.trim().isEmpty || dest.trim().isEmpty) {
             return false;
           }
+          final safeEntryPath = _validateSafeArchiveEntryPath(entryPath);
           final safeDest = _resolveMiniAppSandboxLocalPath(dest);
-          final bytes = readArchiveBytes();
+          final bytes = readArchiveBytes(skipSyncPermCheck: true);
           if (bytes.isEmpty) return false;
           final data = extractArchiveEntryBytes(
             bytes,
-            entryPath,
+            safeEntryPath,
             filename: 'archive.zip',
             maxBytes: _maxZipExtractTotalBytes,
           );
@@ -8430,11 +8504,13 @@ class MiniAppHostBridge {
     return <String, Object?>{
       ...zipObj,
       'openForMode': ScriptingHostFunction.sync((args) {
+        requireSyncFilePerm();
         final p = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
         final mode = args.length > 1 ? args[1]?.toString() ?? 'read' : 'read';
         return openArchiveInstance(p, mode);
       }),
       'createZip': ScriptingHostFunction.async((args) async {
+        await _requirePermission(GbMiniAppPermission.files, reason: '创建 ZIP 归档文件');
         final (src, dest) = parseArchiveSrcDest(args);
         final safeSrc = _resolveMiniAppSandboxLocalPath(src);
         final safeDest = _resolveMiniAppSandboxLocalPath(dest);
@@ -8444,7 +8520,10 @@ class MiniAppHostBridge {
         final files = <String, Uint8List>{};
         var totalPackedBytes = 0;
 
-        Future<void> collectDir(String dirPath, String relPrefix) async {
+        Future<void> collectDir(String dirPath, String relPrefix, {int depth = 0}) async {
+          if (depth > _maxArchiveDirDepth) {
+            throw StateError('Archive.createZip 目录递归深度超过安全上限 ($_maxArchiveDirDepth)');
+          }
           final entries = await sandbox.listContents(dirPath);
           for (final name in entries) {
             final childPath = '$dirPath/$name';
@@ -8452,10 +8531,18 @@ class MiniAppHostBridge {
             if (safeChild == safeDest) continue;
             final rel = relPrefix.isEmpty ? name : '$relPrefix/$name';
             if (await sandbox.isDirectory(safeChild)) {
-              await collectDir(safeChild, rel);
+              await collectDir(safeChild, rel, depth: depth + 1);
             } else {
+              if (files.length >= _maxArchiveEntries) {
+                throw StateError('Archive.createZip 归档条目数超过安全上限 ($_maxArchiveEntries)');
+              }
               final safeEntry = _validateSafeArchiveEntryPath(rel);
               final bytes = await sandbox.readAsBytes(safeChild);
+              if (bytes.length > _maxArchiveSingleEntryBytes) {
+                throw StateError(
+                  'Archive.createZip 单条目字节超过安全上限 ($_maxArchiveSingleEntryBytes bytes)',
+                );
+              }
               totalPackedBytes += bytes.length;
               if (totalPackedBytes > _maxZipExtractTotalBytes) {
                 throw StateError('Archive.createZip 打包总字节超过安全上限 ($_maxZipExtractTotalBytes bytes)');
@@ -8470,6 +8557,11 @@ class MiniAppHostBridge {
         } else {
           final baseName = _validateSafeArchiveEntryPath(safeSrc.split('/').last);
           final bytes = await sandbox.readAsBytes(safeSrc);
+          if (bytes.length > _maxArchiveSingleEntryBytes) {
+            throw StateError(
+              'Archive.createZip 单条目字节超过安全上限 ($_maxArchiveSingleEntryBytes bytes)',
+            );
+          }
           if (bytes.length > _maxZipExtractTotalBytes) {
             throw StateError('Archive.createZip 打包总字节超过安全上限 ($_maxZipExtractTotalBytes bytes)');
           }
@@ -8486,6 +8578,7 @@ class MiniAppHostBridge {
         };
       }),
       'extractZip': ScriptingHostFunction.async((args) async {
+        await _requirePermission(GbMiniAppPermission.files, reason: '解压 ZIP 归档文件');
         final (src, dest) = parseArchiveSrcDest(args);
         final safeSrc = _resolveMiniAppSandboxLocalPath(src);
         final safeDest = _resolveMiniAppSandboxLocalPath(dest);
@@ -8499,6 +8592,11 @@ class MiniAppHostBridge {
           throw const FormatException('Archive.extractZip 源文件不是有效的 ZIP 归档');
         }
         final listing = parseArchiveBytes(archiveBytes, filename: 'archive.zip');
+        if (listing.entries.length > _maxArchiveEntries) {
+          throw StateError(
+            'Archive.extractZip 归档条目数 (${listing.entries.length}) 超过安全上限 ($_maxArchiveEntries)',
+          );
+        }
         await sandbox.createDirectory(safeDest);
         var totalExtractedBytes = 0;
         final extractedEntries = <String>[];
@@ -8552,7 +8650,7 @@ class MiniAppHostBridge {
       while (s.length % 4 != 0) {
         s += '=';
       }
-      return base64Decode(s);
+      return _safeBase64Decode(s, maxBytes: _maxJwtSegmentBytes);
     }
 
     String requireHs256Algorithm(Object? rawAlg, {bool throwStateError = false}) {
@@ -9433,6 +9531,46 @@ class MiniAppHostBridge {
         'cancel': ScriptingHostFunction.sync((_) => true),
       };
 
+  int _estimateCloudSharedEntryBytes(String key, Object? value) {
+    if (value == null) return 0;
+    if (value is String) {
+      if (key.endsWith(':__file__')) {
+        var padding = 0;
+        if (value.endsWith('==')) {
+          padding = 2;
+        } else if (value.endsWith('=')) {
+          padding = 1;
+        }
+        return math.max(0, ((value.length * 3) ~/ 4) - padding);
+      }
+      return utf8.encode(value).length;
+    }
+    try {
+      return utf8.encode(jsonEncode(value)).length;
+    } catch (_) {
+      return value.toString().length;
+    }
+  }
+
+  void _enforceCloudSharedQuota(String targetKey, int nextEntryBytes) {
+    if (nextEntryBytes > _maxCloudSharedSingleValueBytes) {
+      throw RangeError(
+        'CloudSharedData 单条数据体积 ($nextEntryBytes bytes) 超过安全上限 ($_maxCloudSharedSingleValueBytes bytes)',
+      );
+    }
+    var otherBytes = 0;
+    _sharedKvCache.forEach((k, v) {
+      if (k.startsWith('__cloud__:') && k != targetKey) {
+        otherBytes += _estimateCloudSharedEntryBytes(k, v);
+      }
+    });
+    if (otherBytes + nextEntryBytes > _maxCloudSharedTotalBytes) {
+      throw StateError(
+        'CloudSharedData 缓存总容量 (${otherBytes + nextEntryBytes} bytes) 超过安全上限 ($_maxCloudSharedTotalBytes bytes)',
+      );
+    }
+  }
+
   Map<String, Object?> _buildCloudSharedDataApi() => <String, Object?>{
         '__gb_builtin_type__': 'CloudSharedData',
         '__ctor__': ScriptingHostFunction.sync((args) {
@@ -9441,12 +9579,16 @@ class MiniAppHostBridge {
           return <String, Object?>{
             'id': storeId,
             'put': ScriptingHostFunction.async((a) async {
+              await _requirePermission(GbMiniAppPermission.storage, reason: '写入共享云存储数据');
               final k = a.isNotEmpty ? a[0]?.toString() ?? '' : '';
               final v = a.length > 1 ? _cloneJsonSafe(a[1]) : null;
-              _sharedKvCache['$prefix$k'] = v;
+              final fullKey = '$prefix$k';
+              _enforceCloudSharedQuota(fullKey, _estimateCloudSharedEntryBytes(fullKey, v));
+              _sharedKvCache[fullKey] = v;
               return true;
             }),
             'get': ScriptingHostFunction.async((a) async {
+              await _requirePermission(GbMiniAppPermission.storage, reason: '读取共享云存储数据');
               final k = a.isNotEmpty ? a[0]?.toString() ?? '' : '';
               if (!_sharedKvCache.containsKey('$prefix$k')) return null;
               return <String, Object?>{
@@ -9457,6 +9599,7 @@ class MiniAppHostBridge {
               };
             }),
             'entries': ScriptingHostFunction.async((_) async {
+              await _requirePermission(GbMiniAppPermission.storage, reason: '读取共享云存储条目');
               final out = <Map<String, Object?>>[];
               _sharedKvCache.forEach((k, v) {
                 if (k.startsWith(prefix)) {
@@ -9470,18 +9613,30 @@ class MiniAppHostBridge {
               return out;
             }),
             'remove': ScriptingHostFunction.async((a) async {
+              await _requirePermission(GbMiniAppPermission.storage, reason: '删除共享云存储数据');
               final k = a.isNotEmpty ? a[0]?.toString() ?? '' : '';
               _sharedKvCache.remove('$prefix$k');
               return true;
             }),
             'writeFile': ScriptingHostFunction.async((a) async {
-              final bytes = _coerceBytes(a.firstOrNull);
-              _sharedKvCache['${prefix}__file__'] = base64Encode(bytes);
+              await _requirePermission(GbMiniAppPermission.storage, reason: '写入共享云存储文件');
+              final bytes = _coerceBytes(
+                a.firstOrNull,
+                maxBytes: _maxCloudSharedSingleValueBytes,
+              );
+              final fileKey = '${prefix}__file__';
+              _enforceCloudSharedQuota(fileKey, bytes.length);
+              _sharedKvCache[fileKey] = base64Encode(bytes);
               return true;
             }),
             'readFile': ScriptingHostFunction.async((_) async {
+              await _requirePermission(GbMiniAppPermission.storage, reason: '读取共享云存储文件');
               final raw = _sharedKvCache['${prefix}__file__'];
-              if (raw is String) return _makeDataObject(base64Decode(raw));
+              if (raw is String) {
+                return _makeDataObject(
+                  _safeBase64Decode(raw, maxBytes: _maxCloudSharedSingleValueBytes),
+                );
+              }
               return null;
             }),
             'share': ScriptingHostFunction.async((_) async => <String, Object?>{'url': 'grassbag://shared/$storeId'}),
@@ -9492,16 +9647,18 @@ class MiniAppHostBridge {
   Map<String, Object?> _buildPdfDocumentApi() {
     Future<Uint8List> resolvePdfBytes(Object? source) async {
       if (source == null) return Uint8List(0);
-      if (source is Uint8List) return source;
+      if (source is Uint8List) return _coerceBytes(source);
       if (source is Map) {
-        if (source['__gb_data__'] is Uint8List) return source['__gb_data__'] as Uint8List;
+        if (source['__gb_data__'] is Uint8List) return _coerceBytes(source['__gb_data__']);
         if (source['bytes'] != null) return _coerceBytes(source['bytes']);
         if (source['data'] != null) return _coerceBytes(source['data']);
         if (source['base64'] is String) {
           final raw = (source['base64'] as String).trim();
           final payload = raw.contains(',') ? raw.split(',').last.trim() : raw;
           try {
-            return base64Decode(payload);
+            return _safeBase64Decode(payload, maxBytes: _maxZipExtractTotalBytes);
+          } on RangeError {
+            rethrow;
           } catch (_) {}
         }
         if (source['path'] is String) {
@@ -9515,36 +9672,52 @@ class MiniAppHostBridge {
         if (s.isEmpty) return Uint8List(0);
         if (s.startsWith('data:') && s.contains(';base64,')) {
           try {
-            return base64Decode(s.substring(s.indexOf(';base64,') + 8).trim());
+            return _safeBase64Decode(
+              s.substring(s.indexOf(';base64,') + 8).trim(),
+              maxBytes: _maxZipExtractTotalBytes,
+            );
+          } on RangeError {
+            rethrow;
           } catch (_) {
             return Uint8List(0);
           }
         }
-        // Try reading from sandbox file path first
-        try {
-          if (sandbox.existsSync(s)) {
-            return await sandbox.readAsBytes(s);
-          }
-        } catch (_) {}
-        // Try bundled package files
+        // Check bundled package files first (own package assets do not require sandbox files perm)
         final clean = s.replaceAll('\\', '/');
         for (final entry in package.files.entries) {
           if (clean == entry.key || clean.endsWith('/${entry.key}')) {
             final val = entry.value;
             if (val.startsWith('data:') && val.contains(';base64,')) {
               try {
-                return base64Decode(val.substring(val.indexOf(';base64,') + 8).trim());
+                return _safeBase64Decode(
+                  val.substring(val.indexOf(';base64,') + 8).trim(),
+                  maxBytes: _maxZipExtractTotalBytes,
+                );
+              } on RangeError {
+                rethrow;
               } catch (_) {}
             }
             return Uint8List.fromList(utf8.encode(val));
           }
         }
-        // Fallback: raw base64 PDF payload
-        if (s.length >= 16 && !s.contains('/') && !s.contains('\\')) {
+        // Fallback: raw base64 PDF payload (no path separator and not a .pdf filename)
+        final looksLikeFilePath =
+            s.contains('/') || s.contains('\\') || s.toLowerCase().endsWith('.pdf');
+        if (!looksLikeFilePath && s.length >= 16) {
           try {
-            return base64Decode(s);
+            return _safeBase64Decode(s, maxBytes: _maxZipExtractTotalBytes);
+          } on RangeError {
+            rethrow;
           } catch (_) {}
         }
+        // Reading from sandbox local file requires files permission
+        await _requirePermission(GbMiniAppPermission.files, reason: '读取沙盒 PDF 文件');
+        final safePath = _resolveMiniAppSandboxLocalPath(s);
+        try {
+          if (await sandbox.exists(safePath)) {
+            return await sandbox.readAsBytes(safePath);
+          }
+        } catch (_) {}
       }
       return Uint8List(0);
     }
@@ -10712,31 +10885,159 @@ String _joinPaths(List<String> segments) {
   return isAbs ? '/$joined' : (joined.isEmpty ? '.' : joined);
 }
 
-Uint8List _coerceBytes(Object? raw) {
+const int _maxZipExtractTotalBytes = 32 * 1024 * 1024;
+const int _maxArchiveEntries = 2000;
+const int _maxArchiveSingleEntryBytes = 16 * 1024 * 1024;
+const int _maxArchiveDirDepth = 32;
+const int _maxCloudSharedSingleValueBytes = 4 * 1024 * 1024;
+const int _maxCloudSharedTotalBytes = 16 * 1024 * 1024;
+const int _maxCoerceBytesDepth = 4;
+const int _maxCoerceBytesLength = 32 * 1024 * 1024;
+const int _maxBase64DecodedBytes = 16 * 1024 * 1024;
+const int _maxJwtSegmentBytes = 1 * 1024 * 1024;
+
+Uint8List _safeBase64Decode(String raw, {int maxBytes = _maxBase64DecodedBytes}) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return Uint8List(0);
+  final maxEncodedChars = ((maxBytes + 2) ~/ 3) * 4;
+  if (trimmed.length > maxEncodedChars) {
+    throw RangeError(
+      'Base64 输入长度 (${trimmed.length}) 超过安全上限 (最大解码 $maxBytes bytes)',
+    );
+  }
+  var padding = 0;
+  if (trimmed.endsWith('==')) {
+    padding = 2;
+  } else if (trimmed.endsWith('=')) {
+    padding = 1;
+  }
+  final estimatedBytes = ((trimmed.length + 3) ~/ 4) * 3 - padding;
+  if (estimatedBytes > maxBytes) {
+    throw RangeError(
+      'Base64 解码体积 ($estimatedBytes bytes) 超过安全上限 ($maxBytes bytes)',
+    );
+  }
+  final decoded = base64Decode(trimmed);
+  if (decoded.length > maxBytes) {
+    throw RangeError(
+      'Base64 解码体积 (${decoded.length} bytes) 超过安全上限 ($maxBytes bytes)',
+    );
+  }
+  return decoded;
+}
+
+int _parsePbkdf2Iterations(Object? raw, {int fallback = 100000}) {
+  if (raw == null) return fallback;
+  if (raw is! num || !raw.isFinite) {
+    throw ArgumentError.value(raw, 'iterations', 'PBKDF2 iterations must be a finite integer');
+  }
+  final truncated = raw.truncateToDouble();
+  if (truncated < 1 || truncated > MiniAppCrypto.maxPbkdf2Iterations) {
+    throw RangeError(
+      'PBKDF2 iterations ($raw) out of allowed range (1..${MiniAppCrypto.maxPbkdf2Iterations})',
+    );
+  }
+  return truncated.toInt();
+}
+
+int _parsePbkdf2BitLength(Object? raw, {int fallbackBits = 256}) {
+  if (raw == null) return fallbackBits;
+  if (raw is! num || !raw.isFinite) {
+    throw ArgumentError.value(raw, 'length', 'PBKDF2 derived bit length must be a finite integer');
+  }
+  final truncated = raw.truncateToDouble();
+  if (truncated < 1 || truncated > MiniAppCrypto.maxPbkdf2KeyBits) {
+    throw RangeError(
+      'PBKDF2 derived bit length ($raw) out of allowed range (1..${MiniAppCrypto.maxPbkdf2KeyBits})',
+    );
+  }
+  return truncated.toInt();
+}
+
+int _parsePbkdf2ByteLength(Object? raw, {int fallbackBytes = 32}) {
+  if (raw == null) return fallbackBytes;
+  if (raw is! num || !raw.isFinite) {
+    throw ArgumentError.value(raw, 'keyLength', 'PBKDF2 keyLength must be a finite integer');
+  }
+  final truncated = raw.truncateToDouble();
+  if (truncated < 1 || truncated > MiniAppCrypto.maxPbkdf2KeyBytes) {
+    throw RangeError(
+      'PBKDF2 keyLength ($raw) out of allowed range (1..${MiniAppCrypto.maxPbkdf2KeyBytes} bytes)',
+    );
+  }
+  return truncated.toInt();
+}
+
+Uint8List _coerceBytes(
+  Object? raw, {
+  int depth = 0,
+  int maxBytes = _maxCoerceBytesLength,
+}) {
+  if (depth > _maxCoerceBytesDepth) {
+    throw StateError('字节转换递归深度超过安全上限 ($_maxCoerceBytesDepth)');
+  }
   if (raw == null) return Uint8List(0);
-  if (raw is Uint8List) return raw;
+  if (raw is Uint8List) {
+    if (raw.length > maxBytes) {
+      throw RangeError('字节长度 (${raw.length}) 超过安全上限 ($maxBytes bytes)');
+    }
+    return raw;
+  }
   if (raw is Map) {
-    if (raw['__gb_data__'] is Uint8List) return raw['__gb_data__'] as Uint8List;
-    if (raw['__gb_uint8__'] is List<int>) return Uint8List.fromList(raw['__gb_uint8__'] as List<int>);
-    if (raw['__gb_blob__'] is List<int>) return Uint8List.fromList(raw['__gb_blob__'] as List<int>);
+    final gbData = raw['__gb_data__'];
+    if (gbData is Uint8List) {
+      if (gbData.length > maxBytes) {
+        throw RangeError('字节长度 (${gbData.length}) 超过安全上限 ($maxBytes bytes)');
+      }
+      return gbData;
+    }
+    final gbUint8 = raw['__gb_uint8__'];
+    if (gbUint8 is List<int>) {
+      if (gbUint8.length > maxBytes) {
+        throw RangeError('字节长度 (${gbUint8.length}) 超过安全上限 ($maxBytes bytes)');
+      }
+      return Uint8List.fromList(gbUint8);
+    }
+    final gbBlob = raw['__gb_blob__'];
+    if (gbBlob is List<int>) {
+      if (gbBlob.length > maxBytes) {
+        throw RangeError('字节长度 (${gbBlob.length}) 超过安全上限 ($maxBytes bytes)');
+      }
+      return Uint8List.fromList(gbBlob);
+    }
     if (raw['toBytes'] is ScriptingCallable) {
-      return _coerceBytes((raw['toBytes'] as ScriptingCallable).callSync(const []));
+      final res = (raw['toBytes'] as ScriptingCallable).callSync(const []);
+      if (identical(res, raw)) {
+        throw StateError('字节转换检测到自引用对象 (toBytes 返回自身)');
+      }
+      return _coerceBytes(res, depth: depth + 1, maxBytes: maxBytes);
     }
     if (raw['__gb_uiimage__'] == true && raw['base64'] is String) {
       try {
-        return base64Decode(raw['base64'] as String);
+        return _safeBase64Decode(raw['base64'] as String, maxBytes: maxBytes);
+      } on RangeError {
+        rethrow;
       } catch (_) {}
     }
   }
   if (raw is List) {
+    if (raw.length > maxBytes) {
+      throw RangeError('字节数组长度 (${raw.length}) 超过安全上限 ($maxBytes bytes)');
+    }
     return Uint8List.fromList(
       [for (final e in raw) (_toSafeInt(e) & 0xFF)],
     );
   }
-  return Uint8List.fromList(utf8.encode(raw.toString()));
+  final text = raw.toString();
+  if (text.length > maxBytes) {
+    throw RangeError('字符串字节长度 (${text.length}) 超过安全上限 ($maxBytes bytes)');
+  }
+  final encoded = utf8.encode(text);
+  if (encoded.length > maxBytes) {
+    throw RangeError('字符串 UTF-8 字节长度 (${encoded.length}) 超过安全上限 ($maxBytes bytes)');
+  }
+  return Uint8List.fromList(encoded);
 }
-
-const int _maxZipExtractTotalBytes = 32 * 1024 * 1024;
 
 String _validateSafeArchiveEntryPath(String rawPath) {
   if (rawPath.contains('\u0000')) {
@@ -10821,6 +11122,11 @@ Object? _cloneJsonSafe(Object? v) {
 
 /// Zero-dependency pure-Dart FIPS 180-4 SHA-256, RFC 2104 HMAC-SHA256, RFC 1321 MD5, and RFC 4122 UUIDv4.
 abstract final class MiniAppCrypto {
+  static const int maxPbkdf2Iterations = 600000;
+  static const int maxPbkdf2KeyBytes = 1024;
+  static const int maxPbkdf2KeyBits = maxPbkdf2KeyBytes * 8;
+  static const int maxGetRandomValuesBytes = 65536;
+
   static const List<int> _sha256K = <int>[
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -11308,8 +11614,26 @@ abstract final class MiniAppCrypto {
     int keyLength = 32,
     String hash = 'SHA-256',
   }) {
-    final iter = iterations.clamp(1, 500000);
-    final dkLen = keyLength.clamp(1, 256);
+    if (iterations < 1 || iterations > maxPbkdf2Iterations) {
+      throw RangeError.range(
+        iterations,
+        1,
+        maxPbkdf2Iterations,
+        'iterations',
+        'PBKDF2 iterations must be between 1 and $maxPbkdf2Iterations',
+      );
+    }
+    if (keyLength < 1 || keyLength > maxPbkdf2KeyBytes) {
+      throw RangeError.range(
+        keyLength,
+        1,
+        maxPbkdf2KeyBytes,
+        'keyLength',
+        'PBKDF2 keyLength must be between 1 and $maxPbkdf2KeyBytes bytes',
+      );
+    }
+    final iter = iterations;
+    final dkLen = keyLength;
     final normalizedHash = hash.trim().toUpperCase();
     Uint8List Function(Uint8List, Uint8List) prf;
     int hLen;
@@ -11815,6 +12139,12 @@ class _SqlTable {
 }
 
 class _MiniAppSqlEngine {
+  static const int maxSqlLength = 256 * 1024;
+  static const int maxStatementsPerBatch = 200;
+  static const int maxTablesPerDb = 64;
+  static const int maxRowsPerTable = 50000;
+  static const int maxInsertTuples = 2000;
+
   _MiniAppSqlEngine({
     required this.name,
     required this.loadPersisted,
@@ -11832,6 +12162,66 @@ class _MiniAppSqlEngine {
 
   final Map<String, _SqlTable> _tables = <String, _SqlTable>{};
   Map<String, dynamic>? _manualTxSnapshot;
+  Future<void> _txQueue = Future<void>.value();
+  bool _inAsyncTx = false;
+  final Object _txZoneKey = Object();
+
+  bool get _inTransaction => _manualTxSnapshot != null || _inAsyncTx;
+
+  void abortActiveManualTransaction() {
+    final snap = _manualTxSnapshot;
+    _manualTxSnapshot = null;
+    if (snap != null) {
+      restoreSnapshot(snap);
+    }
+  }
+
+  Future<T> runTransaction<T>(Future<T> Function() action) {
+    if (identical(Zone.current[_txZoneKey], this)) {
+      return Future<T>.error(
+        StateError('Nested transaction() on the same database is not supported'),
+      );
+    }
+    final prev = _txQueue;
+    final completer = Completer<void>();
+    _txQueue = completer.future;
+
+    Future<T> run() async {
+      try {
+        await prev;
+      } catch (_) {}
+      try {
+        if (_manualTxSnapshot != null) {
+          throw StateError(
+            'Cannot start transaction() while a manual BEGIN transaction is active',
+          );
+        }
+        final snapshot = createSnapshot();
+        _inAsyncTx = true;
+        try {
+          final result = await runZoned(
+            action,
+            zoneValues: <Object?, Object?>{_txZoneKey: this},
+          );
+          _manualTxSnapshot = null;
+          persist();
+          return result;
+        } catch (_) {
+          _manualTxSnapshot = null;
+          restoreSnapshot(snapshot);
+          rethrow;
+        } finally {
+          _inAsyncTx = false;
+        }
+      } finally {
+        if (!completer.isCompleted) {
+          completer.complete();
+        }
+      }
+    }
+
+    return run();
+  }
 
   List<String> get tableNames => _tables.keys.toList(growable: false);
 
@@ -11880,25 +12270,43 @@ class _MiniAppSqlEngine {
   }
 
   Object? execute(String rawSql, [List<Object?> params = const <Object?>[]]) {
+    if (rawSql.length > maxSqlLength) {
+      throw RangeError(
+        'SQL statement length (${rawSql.length}) exceeds maximum allowed ($maxSqlLength chars)',
+      );
+    }
     final statements = _splitStatements(rawSql);
     if (statements.isEmpty) return <String, Object?>{'changes': 0};
     if (statements.length == 1) {
       return _executeSingle(statements.first, params);
     }
+    final startedManualTxInBatch = _manualTxSnapshot == null;
     Object? last;
     var paramCursor = 0;
-    for (final stmt in statements) {
-      final count = _countPlaceholders(stmt);
-      final slice = params.length >= paramCursor + count
-          ? params.sublist(paramCursor, paramCursor + count)
-          : const <Object?>[];
-      paramCursor += count;
-      last = _executeSingle(stmt, slice);
+    try {
+      for (final stmt in statements) {
+        final count = _countPlaceholders(stmt);
+        final slice = params.length >= paramCursor + count
+            ? params.sublist(paramCursor, paramCursor + count)
+            : const <Object?>[];
+        paramCursor += count;
+        last = _executeSingle(stmt, slice);
+      }
+      return last;
+    } catch (_) {
+      if (startedManualTxInBatch && _manualTxSnapshot != null) {
+        abortActiveManualTransaction();
+      }
+      rethrow;
     }
-    return last;
   }
 
   List<Object?> query(String rawSql, [List<Object?> params = const <Object?>[]]) {
+    if (rawSql.length > maxSqlLength) {
+      throw RangeError(
+        'SQL query length (${rawSql.length}) exceeds maximum allowed ($maxSqlLength chars)',
+      );
+    }
     final res = _executeSingle(rawSql.trim().replaceFirst(RegExp(r';+\s*$'), ''), params);
     if (res is List) return res;
     return const <Object?>[];
@@ -11910,43 +12318,56 @@ class _MiniAppSqlEngine {
     final upper = clean.toUpperCase();
 
     if (upper == 'BEGIN' || upper.startsWith('BEGIN ')) {
+      if (_manualTxSnapshot != null || _inAsyncTx) {
+        throw StateError('Transaction already active: nested BEGIN is not allowed');
+      }
       _manualTxSnapshot = createSnapshot();
       return <String, Object?>{'ok': true};
     }
     if (upper == 'COMMIT' || upper.startsWith('COMMIT ')) {
       _manualTxSnapshot = null;
-      persist();
+      if (!_inAsyncTx) persist();
       return <String, Object?>{'ok': true};
     }
     if (upper == 'ROLLBACK' || upper.startsWith('ROLLBACK ')) {
-      if (_manualTxSnapshot != null) {
-        restoreSnapshot(_manualTxSnapshot!);
-        _manualTxSnapshot = null;
-      }
+      abortActiveManualTransaction();
       return <String, Object?>{'ok': true};
     }
-    if (upper.startsWith('CREATE TABLE')) {
-      return _execCreateTable(clean);
+
+    Object? dispatchStatement() {
+      if (upper.startsWith('CREATE TABLE')) {
+        return _execCreateTable(clean);
+      }
+      if (upper.startsWith('DROP TABLE')) {
+        return _execDropTable(clean);
+      }
+      if (upper.startsWith('ALTER TABLE')) {
+        return _execAlterTable(clean);
+      }
+      if (upper.startsWith('INSERT ')) {
+        return _execInsert(clean, params);
+      }
+      if (upper.startsWith('SELECT ')) {
+        return _execSelect(clean, params);
+      }
+      if (upper.startsWith('UPDATE ')) {
+        return _execUpdate(clean, params);
+      }
+      if (upper.startsWith('DELETE ')) {
+        return _execDelete(clean, params);
+      }
+      throw FormatException('Unsupported SQL statement: $clean');
     }
-    if (upper.startsWith('DROP TABLE')) {
-      return _execDropTable(clean);
+
+    if (_manualTxSnapshot != null) {
+      try {
+        return dispatchStatement();
+      } catch (_) {
+        abortActiveManualTransaction();
+        rethrow;
+      }
     }
-    if (upper.startsWith('ALTER TABLE')) {
-      return _execAlterTable(clean);
-    }
-    if (upper.startsWith('INSERT ')) {
-      return _execInsert(clean, params);
-    }
-    if (upper.startsWith('SELECT ')) {
-      return _execSelect(clean, params);
-    }
-    if (upper.startsWith('UPDATE ')) {
-      return _execUpdate(clean, params);
-    }
-    if (upper.startsWith('DELETE ')) {
-      return _execDelete(clean, params);
-    }
-    throw FormatException('Unsupported SQL statement: $clean');
+    return dispatchStatement();
   }
 
   Map<String, Object?> _execCreateTable(String sql) {
@@ -11961,6 +12382,9 @@ class _MiniAppSqlEngine {
     if (_tables.containsKey(key)) {
       if (ifNotExists) return <String, Object?>{'ok': true, 'created': false};
       throw StateError('Table already exists: $rawName');
+    }
+    if (_tables.length >= maxTablesPerDb) {
+      throw StateError('Database table count exceeds maximum allowed ($maxTablesPerDb)');
     }
     final colParts = _splitTopLevelComma(m.group(3)!);
     final cols = <_SqlColumnDef>[];
@@ -11993,7 +12417,7 @@ class _MiniAppSqlEngine {
       ));
     }
     _tables[key] = _SqlTable(name: rawName, columns: cols, rows: <Map<String, dynamic>>[]);
-    if (_manualTxSnapshot == null) persist();
+    if (!_inTransaction) persist();
     return <String, Object?>{'ok': true, 'created': true, 'table': rawName};
   }
 
@@ -12007,7 +12431,7 @@ class _MiniAppSqlEngine {
     final rawName = _unquoteIdent(m.group(2)!);
     final existed = _tables.remove(rawName.toLowerCase()) != null;
     if (!existed && !ifExists) throw StateError('No such table: $rawName');
-    if (existed && _manualTxSnapshot == null) persist();
+    if (existed && !_inTransaction) persist();
     return <String, Object?>{'ok': true, 'dropped': existed};
   }
 
@@ -12026,7 +12450,7 @@ class _MiniAppSqlEngine {
     for (final row in table.rows) {
       row.putIfAbsent(colName, () => null);
     }
-    if (_manualTxSnapshot == null) persist();
+    if (!_inTransaction) persist();
     return <String, Object?>{'ok': true};
   }
 
@@ -12042,6 +12466,18 @@ class _MiniAppSqlEngine {
         ? _splitTopLevelComma(m.group(3)!).map((s) => _unquoteIdent(s.trim())).where((s) => s.isNotEmpty).toList()
         : table.columns.map((c) => c.name).toList();
     final valueGroups = _extractValueTuples(m.group(4)!);
+    if (valueGroups.length > maxInsertTuples) {
+      throw RangeError(
+        'INSERT value tuple count (${valueGroups.length}) exceeds maximum allowed ($maxInsertTuples)',
+      );
+    }
+    if (conflictMode != 'REPLACE' &&
+        conflictMode != 'IGNORE' &&
+        table.rows.length + valueGroups.length > maxRowsPerTable) {
+      throw StateError(
+        'Table "${table.name}" row count would exceed maximum allowed ($maxRowsPerTable)',
+      );
+    }
     final pkCol = table.columns.where((c) => c.primaryKey).firstOrNull;
     var paramIdx = 0;
     var changes = 0;
@@ -12082,11 +12518,16 @@ class _MiniAppSqlEngine {
           throw StateError('UNIQUE constraint failed: ${table.name}.${pkCol.name}');
         }
       }
+      if (table.rows.length >= maxRowsPerTable) {
+        throw StateError(
+          'Table "${table.name}" row count exceeds maximum allowed ($maxRowsPerTable)',
+        );
+      }
       table.rows.add(row);
       changes++;
       lastId = pkCol != null ? row[pkCol.name] : table.rows.length;
     }
-    if (changes > 0 && _manualTxSnapshot == null) persist();
+    if (changes > 0 && !_inTransaction) persist();
     return <String, Object?>{'changes': changes, 'lastInsertRowId': lastId};
   }
 
@@ -12254,7 +12695,7 @@ class _MiniAppSqlEngine {
         changes++;
       }
     }
-    if (changes > 0 && _manualTxSnapshot == null) persist();
+    if (changes > 0 && !_inTransaction) persist();
     return <String, Object?>{'changes': changes};
   }
 
@@ -12273,7 +12714,7 @@ class _MiniAppSqlEngine {
       table.rows.removeWhere((row) => _evalWhere(whereClause, row, params));
     }
     final changes = before - table.rows.length;
-    if (changes > 0 && _manualTxSnapshot == null) persist();
+    if (changes > 0 && !_inTransaction) persist();
     return <String, Object?>{'changes': changes};
   }
 
@@ -12309,14 +12750,28 @@ class _MiniAppSqlEngine {
         buf.write(ch);
       } else if (ch == ';' && !inSingle && !inDouble) {
         final s = buf.toString().trim();
-        if (s.isNotEmpty) out.add(s);
+        if (s.isNotEmpty) {
+          if (out.length >= maxStatementsPerBatch) {
+            throw RangeError(
+              'SQL batch statement count exceeds maximum allowed ($maxStatementsPerBatch)',
+            );
+          }
+          out.add(s);
+        }
         buf.clear();
       } else {
         buf.write(ch);
       }
     }
     final rem = buf.toString().trim();
-    if (rem.isNotEmpty) out.add(rem);
+    if (rem.isNotEmpty) {
+      if (out.length >= maxStatementsPerBatch) {
+        throw RangeError(
+          'SQL batch statement count exceeds maximum allowed ($maxStatementsPerBatch)',
+        );
+      }
+      out.add(rem);
+    }
     return out;
   }
 
@@ -12401,6 +12856,11 @@ class _MiniAppSqlEngine {
           if (ch == ')') depth--;
         }
         if (depth > 0) i++;
+      }
+      if (out.length >= maxInsertTuples) {
+        throw RangeError(
+          'INSERT value tuple count exceeds maximum allowed ($maxInsertTuples)',
+        );
       }
       out.add(valuesClause.substring(start, i));
       i++; // skip ')'

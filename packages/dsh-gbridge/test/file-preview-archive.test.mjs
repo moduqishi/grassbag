@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createServer, request as httpRequest } from 'node:http';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Readable } from 'node:stream';
@@ -671,4 +672,159 @@ test('archive-inspector enforces ZIP central directory scan cap and rejects out-
     () => readArchiveEntry(oobZipPath, 'oob.txt'),
     (err) => err && err.status === 422,
   );
+});
+
+test('archive-inspector rejects symlink archives and non-regular files (directories & FIFOs) via single O_NOFOLLOW|O_NONBLOCK fd', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'gbridge-arch-safe-fd-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const realZip = join(dir, 'real.zip');
+  writeFileSync(realZip, buildZip([{ name: 'hello.txt', data: 'safe-content', deflate: true }]));
+
+  // 1. Symlink archive rejected with ELOOP / 403
+  const symZip = join(dir, 'link.zip');
+  symlinkSync(realZip, symZip);
+  await assert.rejects(
+    () => listArchiveFile(symZip),
+    (err) => err && err.code === 'ELOOP' && err.status === 403,
+  );
+  await assert.rejects(
+    () => readArchiveEntry(symZip, 'hello.txt'),
+    (err) => err && err.code === 'ELOOP' && err.status === 403,
+  );
+
+  // 2. Directory rejected with EISDIR / 400
+  const dirZip = join(dir, 'dir.zip');
+  mkdirSync(dirZip);
+  await assert.rejects(
+    () => listArchiveFile(dirZip),
+    (err) => err && err.status === 400 && (err.code === 'EISDIR' || err.code === 'ENOTREG'),
+  );
+  await assert.rejects(
+    () => readArchiveEntry(dirZip, 'hello.txt'),
+    (err) => err && err.status === 400 && (err.code === 'EISDIR' || err.code === 'ENOTREG'),
+  );
+
+  // 3. Unnamed .gz containing a TAR exercises single-fd stream reuse across readGzipPrefix + tar scan
+  const unnamedTarGz = join(dir, 'unnamed-bundle.gz');
+  const tarBuf = buildTar([{ name: 'nested/note.txt', data: 'single-fd-tar-gz-ok' }]);
+  writeFileSync(unnamedTarGz, gzipSync(tarBuf));
+  const unnamedList = await listArchiveFile(unnamedTarGz);
+  assert.equal(unnamedList.format, 'tar.gz');
+  assert.ok(unnamedList.entries.some((e) => e.path === 'nested/note.txt'));
+  const unnamedEntry = await readArchiveEntry(unnamedTarGz, 'nested/note.txt');
+  assert.equal(unnamedEntry.bytes.toString('utf8'), 'single-fd-tar-gz-ok');
+
+  // 4. POSIX FIFO rejected immediately without blocking (O_NONBLOCK)
+  if (process.platform !== 'win32') {
+    const fifoZip = join(dir, 'trap.zip');
+    let fifoCreated = false;
+    try {
+      execFileSync('mkfifo', [fifoZip], { stdio: 'ignore' });
+      fifoCreated = true;
+    } catch {
+      fifoCreated = false;
+    }
+    if (fifoCreated) {
+      const start = performance.now();
+      await assert.rejects(
+        () => listArchiveFile(fifoZip),
+        (err) => err && err.code === 'ENOTREG' && err.status === 400,
+      );
+      await assert.rejects(
+        () => readArchiveEntry(fifoZip, 'hello.txt'),
+        (err) => err && err.code === 'ENOTREG' && err.status === 400,
+      );
+      assert.ok(performance.now() - start < 1000, 'FIFO rejection must not block');
+    }
+  }
+});
+
+test('workspace archive endpoints map symlink (403), directory/FIFO (400), and missing file (404) safely', async (t) => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'gbridge-ws-arch-sec-'));
+  const outsideDir = mkdtempSync(join(tmpdir(), 'gbridge-ws-arch-out-'));
+  t.after(() => {
+    rmSync(wsDir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  });
+
+  const zipBytes = buildZip([{ name: 'a.txt', data: 'payload', deflate: false }]);
+  writeFileSync(join(wsDir, 'ok.zip'), zipBytes);
+  writeFileSync(join(outsideDir, 'outside.zip'), zipBytes);
+  symlinkSync(join(wsDir, 'ok.zip'), join(wsDir, 'sym-in.zip'));
+  symlinkSync(join(outsideDir, 'outside.zip'), join(wsDir, 'sym-out.zip'));
+  mkdirSync(join(wsDir, 'folder.zip'));
+
+  let hasFifo = false;
+  if (process.platform !== 'win32') {
+    try {
+      execFileSync('mkfifo', [join(wsDir, 'pipe.zip')], { stdio: 'ignore' });
+      hasFifo = true;
+    } catch {
+      hasFifo = false;
+    }
+  }
+
+  const gw = {
+    claimsEndpoint: () => false,
+    collectSrcClaims: () => [],
+    operatorPeer: () => ({ id: 'op' }),
+    async dispatchRpc() {
+      return { ok: false, error: { code: 'unsupported', message: 'unsupported' } };
+    },
+  };
+  const ctx = {
+    get: (k) => ({
+      typertGateway: gw,
+      typert: { local: { list: () => [] } },
+      connection: { admit: () => ({ peer: { id: 'op' } }) },
+      webServer: { host: '127.0.0.1', port: 3080 },
+      workspaceRegistry: {
+        list: () => [{ id: 'ws-sec', path: wsDir, title: 'Sec WS', sessionIds: ['s-sec'] }],
+      },
+    })[k],
+    logger: { warn: () => {} },
+  };
+
+  const core = createGbridgeCore(ctx, { bootId: 'boot-arch-sec-test' });
+  const server = createServer((req, res) => core.handleHttp(req, res, { mode: 'webServer' }));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  t.after(() => { core.dispose(); server.closeAllConnections?.(); server.close(); });
+
+  for (const symName of ['sym-in.zip', 'sym-out.zip']) {
+    const listSym = await rawReq(port, `/workspaces/ws-sec/files/archive/list?path=${symName}`);
+    assert.equal(listSym.status, 403);
+    assert.equal(listSym.json?.error?.code, 'gbridge/symlink_not_allowed');
+
+    const entrySym = await rawReq(port, `/workspaces/ws-sec/files/archive/entry?path=${symName}&entry=a.txt`);
+    assert.equal(entrySym.status, 403);
+    assert.equal(entrySym.json?.error?.code, 'gbridge/symlink_not_allowed');
+  }
+
+  const listDir = await rawReq(port, '/workspaces/ws-sec/files/archive/list?path=folder.zip');
+  assert.equal(listDir.status, 400);
+  assert.equal(listDir.json?.error?.code, 'gbridge/not_a_regular_file');
+
+  const entryDir = await rawReq(port, '/workspaces/ws-sec/files/archive/entry?path=folder.zip&entry=a.txt');
+  assert.equal(entryDir.status, 400);
+  assert.equal(entryDir.json?.error?.code, 'gbridge/not_a_regular_file');
+
+  const listMissing = await rawReq(port, '/workspaces/ws-sec/files/archive/list?path=missing.zip');
+  assert.equal(listMissing.status, 404);
+  assert.equal(listMissing.json?.error?.code, 'gbridge/file_not_found');
+
+  const entryMissing = await rawReq(port, '/workspaces/ws-sec/files/archive/entry?path=missing.zip&entry=a.txt');
+  assert.equal(entryMissing.status, 404);
+  assert.equal(entryMissing.json?.error?.code, 'gbridge/file_not_found');
+
+  if (hasFifo) {
+    const listFifo = await rawReq(port, '/workspaces/ws-sec/files/archive/list?path=pipe.zip');
+    assert.equal(listFifo.status, 400);
+    assert.equal(listFifo.json?.error?.code, 'gbridge/not_a_regular_file');
+
+    const entryFifo = await rawReq(port, '/workspaces/ws-sec/files/archive/entry?path=pipe.zip&entry=a.txt');
+    assert.equal(entryFifo.status, 400);
+    assert.equal(entryFifo.json?.error?.code, 'gbridge/not_a_regular_file');
+  }
 });

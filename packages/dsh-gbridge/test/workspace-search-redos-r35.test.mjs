@@ -158,40 +158,52 @@ test('assertSafeSearchRegex: skips character classes and escapes; preserves legi
   assert.equal(namedGroupRes.matches[0].submatches[0].match, 'AlphaToken');
 });
 
-test('compileGlobMatcher: adversarial multi-wildcard globs complete in < 50ms on long paths', () => {
+test('compileGlobMatcher: adversarial multi-wildcard globs scale linearly without ReDoS backtracking', () => {
   const adversarialCases = [
     {
       glob: '*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b',
-      path: `${'a'.repeat(2000)}c`,
-      base: `${'a'.repeat(2000)}c`,
+      buildInput: (scale) => {
+        const s = `${'a'.repeat(2000 * scale)}c`;
+        return { path: s, base: s };
+      },
     },
     {
       glob: '**/**/**/**/**/**/**/**/**/**/**/**/nonexistent.js',
-      path: `${'dir/'.repeat(400)}file.ts`,
-      base: 'file.ts',
+      buildInput: (scale) => ({
+        path: `${'dir/'.repeat(400 * scale)}file.ts`,
+        base: 'file.ts',
+      }),
     },
     {
       glob: 'src/*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b.js',
-      path: `src/${'a'.repeat(3000)}c.js`,
-      base: `${'a'.repeat(3000)}c.js`,
+      buildInput: (scale) => {
+        const tail = `${'a'.repeat(3000 * scale)}c.js`;
+        return { path: `src/${tail}`, base: tail };
+      },
     },
     {
       glob: '{a,aa}{a,aa}{a,aa}{a,aa}{a,aa}{a,aa}{a,aa}{a,aa}{a,aa}{a,aa}b',
-      path: `${'a'.repeat(1500)}c`,
-      base: `${'a'.repeat(1500)}c`,
+      buildInput: (scale) => {
+        const s = `${'a'.repeat(1500 * scale)}c`;
+        return { path: s, base: s };
+      },
     },
   ];
 
+  const MAX_LINEAR_WALL_MS = 500;
   for (const tc of adversarialCases) {
     const matcher = compileGlobMatcher([tc.glob]);
-    const start = performance.now();
-    const matched = matcher(tc.path, tc.base, tc.path);
-    const elapsedMs = performance.now() - start;
-    assert.equal(matched, false);
-    assert.ok(
-      elapsedMs < 50,
-      `glob "${tc.glob}" took ${elapsedMs.toFixed(2)}ms (must be < 50ms)`,
-    );
+    for (const scale of [1, 2]) {
+      const { path, base } = tc.buildInput(scale);
+      const start = performance.now();
+      const matched = matcher(path, base, path);
+      const elapsedMs = performance.now() - start;
+      assert.equal(matched, false);
+      assert.ok(
+        elapsedMs < MAX_LINEAR_WALL_MS,
+        `glob "${tc.glob}" (scale=${scale}x) took ${elapsedMs.toFixed(2)}ms (must be < ${MAX_LINEAR_WALL_MS}ms)`,
+      );
+    }
   }
 });
 

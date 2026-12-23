@@ -11,10 +11,12 @@
  *   - Enforces strict entry count cap and streaming zip-bomb byte cap during inflate
  */
 
-import { createReadStream } from 'node:fs';
-import { open, stat } from 'node:fs/promises';
+import { lstat, open, stat } from 'node:fs/promises';
 import { basename } from 'node:path';
+import { Readable } from 'node:stream';
 import { createGunzip, createInflateRaw, gunzipSync, inflateRawSync } from 'node:zlib';
+import { ignoreCleanupError } from './diagnostics.js';
+import { OPEN_NOFOLLOW, OPEN_READ_NONBLOCK_FLAGS } from './safe-fs.js';
 
 const DEFAULT_MAX_ENTRIES = 2500;
 const DEFAULT_MAX_EXTRACT_BYTES = 8 * 1024 * 1024;
@@ -132,21 +134,104 @@ function resolveEffectiveTarSize(rawSize, pendingPax) {
   return rawSize;
 }
 
-async function detectArchiveKind(filePath) {
-  const lower = filePath.toLowerCase();
-  const fh = await open(filePath, 'r');
-  let header;
-  let size;
+function mapArchiveOpenError(err) {
+  const c = err?.code;
+  if (c === 'ELOOP' || c === 'EMLINK' || c === 'EFTYPE') {
+    return Object.assign(new Error('Refusing to follow symbolic link'), { code: c, status: 403 });
+  }
+  if (c === 'ENOENT' || c === 'ENOTDIR') {
+    return Object.assign(new Error('Archive file does not exist'), { code: c, status: 404 });
+  }
+  if (c === 'EACCES' || c === 'EPERM') {
+    return Object.assign(new Error('Permission denied reading archive'), { code: c, status: 403 });
+  }
+  if (c === 'EISDIR') {
+    return Object.assign(new Error('Archive path is not a regular file'), { code: c, status: 400 });
+  }
+  return err;
+}
+
+async function openRegularArchiveFile(filePath) {
+  if (!OPEN_NOFOLLOW) {
+    let lst;
+    try {
+      lst = await lstat(filePath);
+    } catch (err) {
+      throw mapArchiveOpenError(err);
+    }
+    if (lst.isSymbolicLink()) {
+      throw Object.assign(new Error('Refusing to follow symbolic link'), { code: 'ELOOP', status: 403 });
+    }
+  }
+  let fh;
+  try {
+    fh = await open(filePath, OPEN_READ_NONBLOCK_FLAGS);
+  } catch (err) {
+    throw mapArchiveOpenError(err);
+  }
   try {
     const st = await fh.stat();
-    size = st.size;
-    header = Buffer.alloc(Math.min(512, size));
-    if (header.length > 0) {
-      await fh.read(header, 0, header.length, 0);
+    if (!st.isFile()) {
+      throw Object.assign(new Error('Archive path is not a regular file'), {
+        code: st.isDirectory() ? 'EISDIR' : 'ENOTREG',
+        status: 400,
+      });
     }
-  } finally {
-    await fh.close();
+    return { fh, size: st.size };
+  } catch (err) {
+    await fh.close().catch(ignoreCleanupError);
+    throw err;
   }
+}
+
+async function readExactAt(fh, length, position) {
+  if (length <= 0) return Buffer.alloc(0);
+  const buf = Buffer.allocUnsafe(length);
+  let off = 0;
+  while (off < length) {
+    const { bytesRead } = await fh.read(buf, off, length - off, position + off);
+    if (bytesRead <= 0) break;
+    off += bytesRead;
+  }
+  return off === length ? buf : buf.subarray(0, off);
+}
+
+function createFhReadStream(fh, chunkSize = 65_536) {
+  let pos = 0;
+  let inFlight = null;
+  const stream = new Readable({
+    read() {
+      if (inFlight || this.destroyed) return;
+      const buf = Buffer.allocUnsafe(chunkSize);
+      const p = fh.read(buf, 0, chunkSize, pos).then(
+        ({ bytesRead }) => {
+          inFlight = null;
+          if (this.destroyed) return;
+          if (bytesRead <= 0) this.push(null);
+          else {
+            pos += bytesRead;
+            this.push(bytesRead === chunkSize ? buf : buf.subarray(0, bytesRead));
+          }
+        },
+        (err) => {
+          inFlight = null;
+          if (!this.destroyed) this.destroy(err);
+        },
+      );
+      inFlight = p;
+    },
+    destroy(err, cb) {
+      if (inFlight) inFlight.then(() => cb(err), () => cb(err));
+      else cb(err);
+    },
+  });
+  stream.waitIdle = () => (inFlight ? inFlight.then(() => {}, () => {}) : Promise.resolve());
+  return stream;
+}
+
+async function detectArchiveKind(fh, size, filePath) {
+  const lower = filePath.toLowerCase();
+  const header = await readExactAt(fh, Math.min(512, size), 0);
 
   if (
     header.length >= 4 &&
@@ -155,44 +240,43 @@ async function detectArchiveKind(filePath) {
     (header[2] === 0x03 || header[2] === 0x05 || header[2] === 0x07) &&
     (header[3] === 0x04 || header[3] === 0x06 || header[3] === 0x08)
   ) {
-    return { kind: 'zip', size, header };
+    return { kind: 'zip', header };
   }
   if (header.length >= 2 && header[0] === 0x1f && header[1] === 0x8b) {
     const isTarGz = lower.endsWith('.tar.gz') ||
       lower.endsWith('.tgz') ||
       lower.endsWith('.gbag') ||
       lower.endsWith('.taz');
-    if (isTarGz) return { kind: 'tar.gz', size, header };
+    if (isTarGz) return { kind: 'tar.gz', header };
     // Probe first 512 decompressed bytes to detect unnamed tar-inside-gzip archives too!
-    const probe = await readGzipPrefix(filePath, 512).catch(() => null);
+    const probe = await readGzipPrefix(fh, 512).catch(() => null);
     if (probe && probe.length >= 263 && probe.subarray(257, 262).toString('ascii') === 'ustar') {
-      return { kind: 'tar.gz', size, header };
+      return { kind: 'tar.gz', header };
     }
-    return { kind: 'gzip', size, header };
+    return { kind: 'gzip', header };
   }
   if (header.length >= 263 && header.subarray(257, 262).toString('ascii') === 'ustar') {
-    return { kind: 'tar', size, header };
+    return { kind: 'tar', header };
   }
   if (lower.endsWith('.tar')) {
-    return { kind: 'tar', size, header };
+    return { kind: 'tar', header };
   }
-  return { kind: 'unsupported', size, header };
+  return { kind: 'unsupported', header };
 }
 
-function readGzipPrefix(filePath, maxBytes) {
+function readGzipPrefix(fh, maxBytes) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
     let settled = false;
-    const src = createReadStream(filePath);
+    const src = createFhReadStream(fh);
     const gz = createGunzip();
     const finish = (err, buf) => {
       if (settled) return;
       settled = true;
       src.destroy();
       gz.destroy();
-      if (err) reject(err);
-      else resolve(buf);
+      src.waitIdle().then(() => (err ? reject(err) : resolve(buf)));
     };
     src.on('error', (err) => finish(err));
     gz.on('error', (err) => finish(err));
@@ -211,98 +295,91 @@ function readGzipPrefix(filePath, maxBytes) {
   });
 }
 
-async function parseZipCentralDirectory(filePath, fileSize) {
-  const fh = await open(filePath, 'r');
-  try {
-    const scanLen = Math.min(fileSize, MAX_ZIP_EOCD_SCAN);
-    const tailOffset = fileSize - scanLen;
-    const tail = Buffer.alloc(scanLen);
-    await fh.read(tail, 0, scanLen, tailOffset);
+async function parseZipCentralDirectory(fh, fileSize) {
+  const scanLen = Math.min(fileSize, MAX_ZIP_EOCD_SCAN);
+  const tailOffset = fileSize - scanLen;
+  const tail = await readExactAt(fh, scanLen, tailOffset);
 
-    let eocdPos = -1;
-    for (let i = scanLen - 22; i >= 0; i--) {
-      if (
-        tail[i] === 0x50 &&
-        tail[i + 1] === 0x4b &&
-        tail[i + 2] === 0x05 &&
-        tail[i + 3] === 0x06
-      ) {
-        eocdPos = i;
-        break;
-      }
+  let eocdPos = -1;
+  for (let i = tail.length - 22; i >= 0; i--) {
+    if (
+      tail[i] === 0x50 &&
+      tail[i + 1] === 0x4b &&
+      tail[i + 2] === 0x05 &&
+      tail[i + 3] === 0x06
+    ) {
+      eocdPos = i;
+      break;
     }
-    if (eocdPos < 0) {
-      throw new Error('Invalid ZIP archive: End of Central Directory record not found');
-    }
-
-    const totalEntries = tail.readUInt16LE(eocdPos + 10);
-    const cdSize = tail.readUInt32LE(eocdPos + 12);
-    const cdOffset = tail.readUInt32LE(eocdPos + 16);
-    if (cdOffset + cdSize > fileSize || cdSize > 32 * 1024 * 1024) {
-      throw new Error('ZIP central directory offset/size out of bounds');
-    }
-
-    const cdBuf = Buffer.alloc(cdSize);
-    await fh.read(cdBuf, 0, cdSize, cdOffset);
-
-    const records = [];
-    let scannedRecords = 0;
-    let truncated = false;
-    let pos = 0;
-    while (pos + 46 <= cdBuf.length) {
-      if (
-        cdBuf[pos] !== 0x50 ||
-        cdBuf[pos + 1] !== 0x4b ||
-        cdBuf[pos + 2] !== 0x01 ||
-        cdBuf[pos + 3] !== 0x02
-      ) {
-        break;
-      }
-      if (scannedRecords >= MAX_ZIP_CENTRAL_RECORDS) {
-        truncated = true;
-        break;
-      }
-      scannedRecords += 1;
-      const flags = cdBuf.readUInt16LE(pos + 8);
-      const method = cdBuf.readUInt16LE(pos + 10);
-      const modTime = cdBuf.readUInt16LE(pos + 12);
-      const modDate = cdBuf.readUInt16LE(pos + 14);
-      const compressedSize = cdBuf.readUInt32LE(pos + 20);
-      const uncompressedSize = cdBuf.readUInt32LE(pos + 24);
-      const nameLen = cdBuf.readUInt16LE(pos + 28);
-      const extraLen = cdBuf.readUInt16LE(pos + 30);
-      const commentLen = cdBuf.readUInt16LE(pos + 32);
-      const localHeaderOffset = cdBuf.readUInt32LE(pos + 42);
-      const nameStart = pos + 46;
-      const nameEnd = nameStart + nameLen;
-      if (nameEnd > cdBuf.length) break;
-
-      const rawName = cdBuf.subarray(nameStart, nameEnd).toString('utf8');
-      const isDir = rawName.endsWith('/');
-      const normPath = normalizeArchiveEntryPath(rawName);
-      if (normPath) {
-        const parts = normPath.split('/');
-        records.push({
-          path: normPath,
-          name: parts[parts.length - 1],
-          isDir,
-          size: isDir ? 0 : uncompressedSize,
-          compressedSize: isDir ? 0 : compressedSize,
-          modifiedAt: dosDateTimeToMs(modTime, modDate),
-          method,
-          encrypted: Boolean(flags & 0x01),
-          localHeaderOffset,
-        });
-      }
-      pos = nameEnd + extraLen + commentLen;
-    }
-    return { totalEntries, records, truncated };
-  } finally {
-    await fh.close();
   }
+  if (eocdPos < 0) {
+    throw new Error('Invalid ZIP archive: End of Central Directory record not found');
+  }
+
+  const totalEntries = tail.readUInt16LE(eocdPos + 10);
+  const cdSize = tail.readUInt32LE(eocdPos + 12);
+  const cdOffset = tail.readUInt32LE(eocdPos + 16);
+  if (cdOffset + cdSize > fileSize || cdSize > 32 * 1024 * 1024) {
+    throw new Error('ZIP central directory offset/size out of bounds');
+  }
+
+  const cdBuf = await readExactAt(fh, cdSize, cdOffset);
+
+  const records = [];
+  let scannedRecords = 0;
+  let truncated = false;
+  let pos = 0;
+  while (pos + 46 <= cdBuf.length) {
+    if (
+      cdBuf[pos] !== 0x50 ||
+      cdBuf[pos + 1] !== 0x4b ||
+      cdBuf[pos + 2] !== 0x01 ||
+      cdBuf[pos + 3] !== 0x02
+    ) {
+      break;
+    }
+    if (scannedRecords >= MAX_ZIP_CENTRAL_RECORDS) {
+      truncated = true;
+      break;
+    }
+    scannedRecords += 1;
+    const flags = cdBuf.readUInt16LE(pos + 8);
+    const method = cdBuf.readUInt16LE(pos + 10);
+    const modTime = cdBuf.readUInt16LE(pos + 12);
+    const modDate = cdBuf.readUInt16LE(pos + 14);
+    const compressedSize = cdBuf.readUInt32LE(pos + 20);
+    const uncompressedSize = cdBuf.readUInt32LE(pos + 24);
+    const nameLen = cdBuf.readUInt16LE(pos + 28);
+    const extraLen = cdBuf.readUInt16LE(pos + 30);
+    const commentLen = cdBuf.readUInt16LE(pos + 32);
+    const localHeaderOffset = cdBuf.readUInt32LE(pos + 42);
+    const nameStart = pos + 46;
+    const nameEnd = nameStart + nameLen;
+    if (nameEnd > cdBuf.length) break;
+
+    const rawName = cdBuf.subarray(nameStart, nameEnd).toString('utf8');
+    const isDir = rawName.endsWith('/');
+    const normPath = normalizeArchiveEntryPath(rawName);
+    if (normPath) {
+      const parts = normPath.split('/');
+      records.push({
+        path: normPath,
+        name: parts[parts.length - 1],
+        isDir,
+        size: isDir ? 0 : uncompressedSize,
+        compressedSize: isDir ? 0 : compressedSize,
+        modifiedAt: dosDateTimeToMs(modTime, modDate),
+        method,
+        encrypted: Boolean(flags & 0x01),
+        localHeaderOffset,
+      });
+    }
+    pos = nameEnd + extraLen + commentLen;
+  }
+  return { totalEntries, records, truncated };
 }
 
-async function listTarArchive(filePath, isGzip, maxEntries) {
+async function listTarArchive(fh, isGzip, maxEntries) {
   return new Promise((resolve, reject) => {
     const entries = [];
     let totalEntries = 0;
@@ -319,7 +396,7 @@ async function listTarArchive(filePath, isGzip, maxEntries) {
     let pendingPax = null;
     let scannedBytes = 0;
 
-    const src = createReadStream(filePath);
+    const src = createFhReadStream(fh);
     const stream = isGzip ? src.pipe(createGunzip()) : src;
 
     const finish = (err) => {
@@ -327,17 +404,19 @@ async function listTarArchive(filePath, isGzip, maxEntries) {
       settled = true;
       src.destroy();
       if (isGzip) stream.destroy();
-      if (err) {
-        reject(err);
-      } else {
-        resolve({
-          format: isGzip ? 'tar.gz' : 'tar',
-          totalEntries,
-          truncated,
-          totalSize,
-          entries,
-        });
-      }
+      src.waitIdle().then(() => {
+        if (err) {
+          reject(err);
+        } else {
+          resolve({
+            format: isGzip ? 'tar.gz' : 'tar',
+            totalEntries,
+            truncated,
+            totalSize,
+            entries,
+          });
+        }
+      });
     };
 
     src.on('error', finish);
@@ -477,7 +556,7 @@ async function listTarArchive(filePath, isGzip, maxEntries) {
   });
 }
 
-async function extractTarEntry(filePath, isGzip, targetPath, maxBytes) {
+async function extractTarEntry(fh, isGzip, targetPath, maxBytes) {
   return new Promise((resolve, reject) => {
     let settled = false;
     let buf = Buffer.alloc(0);
@@ -490,7 +569,7 @@ async function extractTarEntry(filePath, isGzip, targetPath, maxBytes) {
     let matchedName = '';
     let scannedBytes = 0;
 
-    const src = createReadStream(filePath);
+    const src = createFhReadStream(fh);
     const stream = isGzip ? src.pipe(createGunzip()) : src;
 
     const finish = (err, result = null) => {
@@ -498,8 +577,7 @@ async function extractTarEntry(filePath, isGzip, targetPath, maxBytes) {
       settled = true;
       src.destroy();
       if (isGzip) stream.destroy();
-      if (err) reject(err);
-      else resolve(result);
+      src.waitIdle().then(() => (err ? reject(err) : resolve(result)));
     };
 
     src.on('error', finish);
@@ -658,20 +736,19 @@ function readGzipInnerFilename(filePath, header) {
     : `${base}.out`;
 }
 
-function gunzipBounded(filePath, maxBytes) {
+function gunzipBounded(fh, maxBytes) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
     let settled = false;
-    const src = createReadStream(filePath);
+    const src = createFhReadStream(fh);
     const gz = createGunzip();
     const finish = (err, buf) => {
       if (settled) return;
       settled = true;
       src.destroy();
       gz.destroy();
-      if (err) reject(err);
-      else resolve(buf);
+      src.waitIdle().then(() => (err ? reject(err) : resolve(buf)));
     };
     src.on('error', finish);
     gz.on('error', finish);
@@ -716,79 +793,78 @@ function inflateRawBounded(compressedBuf, maxBytes) {
 }
 
 export async function listArchiveFile(filePath, { maxEntries = DEFAULT_MAX_ENTRIES } = {}) {
-  const { kind, size, header } = await detectArchiveKind(filePath);
-  if (kind === 'zip') {
-    const { totalEntries, records, truncated: cdTruncated } = await parseZipCentralDirectory(filePath, size);
-    let totalSize = 0;
-    let totalCompressedSize = 0;
-    for (const r of records) {
-      totalSize += r.size;
-      totalCompressedSize += r.compressedSize;
-    }
-    const truncated = cdTruncated || records.length > maxEntries;
-    const entries = (records.length > maxEntries ? records.slice(0, maxEntries) : records).map(
-      ({ localHeaderOffset: _offset, ...rest }) => rest,
-    );
-    return {
-      format: 'zip',
-      archiveBytes: size,
-      totalEntries: Math.max(totalEntries, records.length),
-      truncated,
-      totalSize,
-      totalCompressedSize,
-      entries,
-    };
-  }
-  if (kind === 'tar' || kind === 'tar.gz') {
-    const listed = await listTarArchive(filePath, kind === 'tar.gz', maxEntries);
-    return {
-      ...listed,
-      archiveBytes: size,
-      totalCompressedSize: size,
-    };
-  }
-  if (kind === 'gzip') {
-    const innerName = readGzipInnerFilename(filePath, header);
-    // Read RFC 1952 ISIZE trailer (last 4 bytes mod 2^32) for uncompressed size hint.
-    let isize = size;
-    if (size >= 4) {
-      const fh = await open(filePath, 'r');
-      try {
-        const tail = Buffer.alloc(4);
-        await fh.read(tail, 0, 4, size - 4);
-        isize = tail.readUInt32LE(0);
-      } finally {
-        await fh.close();
+  const { fh, size } = await openRegularArchiveFile(filePath);
+  try {
+    const { kind, header } = await detectArchiveKind(fh, size, filePath);
+    if (kind === 'zip') {
+      const { totalEntries, records, truncated: cdTruncated } = await parseZipCentralDirectory(fh, size);
+      let totalSize = 0;
+      let totalCompressedSize = 0;
+      for (const r of records) {
+        totalSize += r.size;
+        totalCompressedSize += r.compressedSize;
       }
+      const truncated = cdTruncated || records.length > maxEntries;
+      const entries = (records.length > maxEntries ? records.slice(0, maxEntries) : records).map(
+        ({ localHeaderOffset: _offset, ...rest }) => rest,
+      );
+      return {
+        format: 'zip',
+        archiveBytes: size,
+        totalEntries: Math.max(totalEntries, records.length),
+        truncated,
+        totalSize,
+        totalCompressedSize,
+        entries,
+      };
+    }
+    if (kind === 'tar' || kind === 'tar.gz') {
+      const listed = await listTarArchive(fh, kind === 'tar.gz', maxEntries);
+      return {
+        ...listed,
+        archiveBytes: size,
+        totalCompressedSize: size,
+      };
+    }
+    if (kind === 'gzip') {
+      const innerName = readGzipInnerFilename(filePath, header);
+      // Read RFC 1952 ISIZE trailer (last 4 bytes mod 2^32) for uncompressed size hint.
+      let isize = size;
+      if (size >= 4) {
+        const tail = await readExactAt(fh, 4, size - 4);
+        if (tail.length === 4) isize = tail.readUInt32LE(0);
+      }
+      return {
+        format: 'gzip',
+        archiveBytes: size,
+        totalEntries: 1,
+        truncated: false,
+        totalSize: isize,
+        totalCompressedSize: size,
+        entries: [
+          {
+            path: innerName,
+            name: basename(innerName),
+            isDir: false,
+            size: isize,
+            compressedSize: size,
+            modifiedAt: null,
+          },
+        ],
+      };
     }
     return {
-      format: 'gzip',
+      format: 'unsupported',
       archiveBytes: size,
-      totalEntries: 1,
+      totalEntries: 0,
       truncated: false,
-      totalSize: isize,
+      totalSize: 0,
       totalCompressedSize: size,
-      entries: [
-        {
-          path: innerName,
-          name: basename(innerName),
-          isDir: false,
-          size: isize,
-          compressedSize: size,
-          modifiedAt: null,
-        },
-      ],
+      entries: [],
     };
+  } finally {
+    await fh.close().catch(ignoreCleanupError);
   }
-  return {
-    format: 'unsupported',
-    archiveBytes: size,
-    totalEntries: 0,
-    truncated: false,
-    totalSize: 0,
-    totalCompressedSize: size,
-    entries: [],
-  };
 }
 
 export async function readArchiveEntry(
@@ -800,35 +876,34 @@ export async function readArchiveEntry(
   if (!targetPath) {
     throw Object.assign(new Error('Invalid archive entry path'), { status: 400 });
   }
-  const { kind, size, header } = await detectArchiveKind(filePath);
-  if (kind === 'zip') {
-    const { records } = await parseZipCentralDirectory(filePath, size);
-    const entry = records.find((r) => !r.isDir && r.path === targetPath);
-    if (!entry) {
-      throw Object.assign(new Error(`Entry "${targetPath}" not found in ZIP archive`), { status: 404 });
-    }
-    if (entry.encrypted) {
-      throw Object.assign(new Error('Encrypted ZIP entry cannot be previewed'), { status: 422 });
-    }
-    const maxCompressedBytes = entry.method === 0 ? maxBytes : Math.max(maxBytes * 2, 32 * 1024 * 1024);
-    if (entry.size > maxBytes || entry.compressedSize > maxCompressedBytes) {
-      throw Object.assign(new Error(`Archive entry exceeds ${Math.round(maxBytes / (1024 * 1024))}MB preview limit`), { status: 413 });
-    }
-    if (entry.method !== 0 && entry.method !== 8) {
-      throw Object.assign(new Error(`Unsupported ZIP compression method (${entry.method})`), { status: 422 });
-    }
-    if (
-      !Number.isSafeInteger(entry.localHeaderOffset) ||
-      entry.localHeaderOffset < 0 ||
-      entry.localHeaderOffset + 30 > size
-    ) {
-      throw Object.assign(new Error('ZIP local file header offset out of bounds'), { status: 422 });
-    }
-    const fh = await open(filePath, 'r');
-    try {
-      const localHdr = Buffer.alloc(30);
-      const { bytesRead } = await fh.read(localHdr, 0, 30, entry.localHeaderOffset);
-      if (bytesRead !== 30) {
+  const { fh, size } = await openRegularArchiveFile(filePath);
+  try {
+    const { kind, header } = await detectArchiveKind(fh, size, filePath);
+    if (kind === 'zip') {
+      const { records } = await parseZipCentralDirectory(fh, size);
+      const entry = records.find((r) => !r.isDir && r.path === targetPath);
+      if (!entry) {
+        throw Object.assign(new Error(`Entry "${targetPath}" not found in ZIP archive`), { status: 404 });
+      }
+      if (entry.encrypted) {
+        throw Object.assign(new Error('Encrypted ZIP entry cannot be previewed'), { status: 422 });
+      }
+      const maxCompressedBytes = entry.method === 0 ? maxBytes : Math.max(maxBytes * 2, 32 * 1024 * 1024);
+      if (entry.size > maxBytes || entry.compressedSize > maxCompressedBytes) {
+        throw Object.assign(new Error(`Archive entry exceeds ${Math.round(maxBytes / (1024 * 1024))}MB preview limit`), { status: 413 });
+      }
+      if (entry.method !== 0 && entry.method !== 8) {
+        throw Object.assign(new Error(`Unsupported ZIP compression method (${entry.method})`), { status: 422 });
+      }
+      if (
+        !Number.isSafeInteger(entry.localHeaderOffset) ||
+        entry.localHeaderOffset < 0 ||
+        entry.localHeaderOffset + 30 > size
+      ) {
+        throw Object.assign(new Error('ZIP local file header offset out of bounds'), { status: 422 });
+      }
+      const localHdr = await readExactAt(fh, 30, entry.localHeaderOffset);
+      if (localHdr.length !== 30) {
         throw Object.assign(new Error('Truncated ZIP local file header'), { status: 422 });
       }
       if (
@@ -845,34 +920,31 @@ export async function readArchiveEntry(
       if (dataOffset + entry.compressedSize > size) {
         throw Object.assign(new Error('ZIP entry data exceeds archive bounds'), { status: 422 });
       }
-      const compressed = Buffer.alloc(entry.compressedSize);
-      if (entry.compressedSize > 0) {
-        const { bytesRead: dataBytesRead } = await fh.read(compressed, 0, entry.compressedSize, dataOffset);
-        if (dataBytesRead !== entry.compressedSize) {
-          throw Object.assign(new Error('Truncated ZIP entry data'), { status: 422 });
-        }
+      const compressed = await readExactAt(fh, entry.compressedSize, dataOffset);
+      if (compressed.length !== entry.compressedSize) {
+        throw Object.assign(new Error('Truncated ZIP entry data'), { status: 422 });
       }
       const bytes = entry.method === 0
         ? compressed
         : await inflateRawBounded(compressed, maxBytes);
       return { bytes, size: bytes.length, name: entry.name };
-    } finally {
-      await fh.close();
     }
-  }
-  if (kind === 'tar' || kind === 'tar.gz') {
-    const extracted = await extractTarEntry(filePath, kind === 'tar.gz', targetPath, maxBytes);
-    if (!extracted) {
-      throw Object.assign(new Error(`Entry "${targetPath}" not found in TAR archive`), { status: 404 });
+    if (kind === 'tar' || kind === 'tar.gz') {
+      const extracted = await extractTarEntry(fh, kind === 'tar.gz', targetPath, maxBytes);
+      if (!extracted) {
+        throw Object.assign(new Error(`Entry "${targetPath}" not found in TAR archive`), { status: 404 });
+      }
+      return extracted;
     }
-    return extracted;
+    if (kind === 'gzip') {
+      const innerName = readGzipInnerFilename(filePath, header);
+      const bytes = await gunzipBounded(fh, maxBytes);
+      return { bytes, size: bytes.length, name: basename(innerName) };
+    }
+    throw Object.assign(new Error('Unsupported archive format for inline extraction'), { status: 422 });
+  } finally {
+    await fh.close().catch(ignoreCleanupError);
   }
-  if (kind === 'gzip') {
-    const innerName = readGzipInnerFilename(filePath, header);
-    const bytes = await gunzipBounded(filePath, maxBytes);
-    return { bytes, size: bytes.length, name: basename(innerName) };
-  }
-  throw Object.assign(new Error('Unsupported archive format for inline extraction'), { status: 422 });
 }
 
 export function isSupportedArchiveFilename(name) {

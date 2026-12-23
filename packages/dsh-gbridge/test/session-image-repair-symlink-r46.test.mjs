@@ -15,8 +15,11 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { zstdCompressSync } from 'node:zlib';
 import {
   collectSessionLogFiles,
+  decodeConcatenatedZstd,
+  decodeConcatenatedZstdAsync,
   hasLegacyInlineImageRepairCompleted,
   legacyInlineImageRepairStampPath,
   repairLegacyInlineImageSessions,
@@ -377,6 +380,97 @@ test('repairLegacyInlineImageSessions fails closed on symlinked stamp or symlink
       false,
       'no stray tmp files should remain after atomic stamp write',
     );
+  } finally {
+    rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('repairSessionFile enforces bounded file reads via readFdBounded and rejects oversized files', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'gb-r54-bounded-read-'));
+  try {
+    const sessionsDir = join(baseDir, 'sessions');
+    mkdirSync(sessionsDir, { recursive: true });
+
+    const oversizedPath = join(sessionsDir, 'oversized.jsonl');
+    const oversizedContent = makeLegacySessionJsonl(101) + 'x'.repeat(6000);
+    writeFileSync(oversizedPath, oversizedContent, 'utf8');
+
+    await assert.rejects(
+      () =>
+        repairSessionFile(oversizedPath, {
+          attachments: makeAttachments(),
+          expectedRootDir: sessionsDir,
+          maxBytes: 4096,
+        }),
+      (err) => err?.code === 'ERR_FILE_TOO_LARGE' && /exceeds max repair size/i.test(err.message),
+    );
+    assert.equal(readFileSync(oversizedPath, 'utf8'), oversizedContent, 'oversized file must remain untouched');
+    assert.deepEqual(readdirSync(sessionsDir), ['oversized.jsonl']);
+
+    // Regular file within maxBytes still repairs cleanly
+    const withinPath = join(sessionsDir, 'within.jsonl');
+    writeFileSync(withinPath, makeLegacySessionJsonl(102), 'utf8');
+    const okRes = await repairSessionFile(withinPath, {
+      attachments: makeAttachments(),
+      expectedRootDir: sessionsDir,
+      maxBytes: 4096,
+    });
+    assert.equal(okRes.changed, true);
+    assert.equal(okRes.repairedBlocks, 1);
+  } finally {
+    rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('session-image-repair intercepts Zstd decompression bombs via maxOutputLength without crashing or OOM', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'gb-r54-zstd-bomb-'));
+  try {
+    const sessionsDir = join(baseDir, 'sessions');
+    mkdirSync(sessionsDir, { recursive: true });
+
+    // 1 MiB highly compressible payload compresses to < 100 bytes
+    const bombFrame = zstdCompressSync(Buffer.alloc(1024 * 1024, 0x41));
+    assert.ok(bombFrame.length < 1024, 'bomb frame should be tiny on disk');
+
+    const validFrame1 = zstdCompressSync(Buffer.from('{"seq":1}\n', 'utf8'));
+    const validFrame2 = zstdCompressSync(Buffer.from('{"seq":2}\n', 'utf8'));
+    const mixedBuffer = Buffer.concat([validFrame1, bombFrame, validFrame2]);
+
+    // 1. decodeConcatenatedZstd & decodeConcatenatedZstdAsync safely skip bomb frames under maxOutputLength
+    assert.equal(decodeConcatenatedZstd(bombFrame, { maxOutputLength: 4096 }), '');
+    assert.equal(await decodeConcatenatedZstdAsync(bombFrame, { maxOutputLength: 4096 }), '');
+    assert.equal(decodeConcatenatedZstd(mixedBuffer, { maxOutputLength: 4096 }), '{"seq":1}\n{"seq":2}\n');
+    assert.equal(await decodeConcatenatedZstdAsync(mixedBuffer, { maxOutputLength: 4096 }), '{"seq":1}\n{"seq":2}\n');
+
+    // 2. Cumulative multi-frame bomb is bounded by total maxOutputLength
+    const chunk2k = zstdCompressSync(Buffer.alloc(2000, 0x42));
+    const multiSmall = Buffer.concat([chunk2k, chunk2k, chunk2k, chunk2k, chunk2k]);
+    const syncCapped = decodeConcatenatedZstd(multiSmall, { maxOutputLength: 4500 });
+    const asyncCapped = await decodeConcatenatedZstdAsync(multiSmall, { maxOutputLength: 4500 });
+    assert.equal(syncCapped.length, 4000);
+    assert.equal(asyncCapped.length, 4000);
+
+    // 3. repairSessionFile skips Zstd bomb frames cleanly without throwing, modifying file, or OOM
+    const legacyFrame = zstdCompressSync(Buffer.from(makeLegacySessionJsonl(103), 'utf8'));
+    const bombSessionBytes = Buffer.concat([legacyFrame, bombFrame]);
+    const bombSessionPath = join(sessionsDir, 'session.v4.jsonl.zstd');
+    writeFileSync(bombSessionPath, bombSessionBytes);
+
+    const warnings = [];
+    const repairRes = await repairSessionFile(bombSessionPath, {
+      attachments: makeAttachments(),
+      expectedRootDir: sessionsDir,
+      maxDecompressedBytes: 4096,
+      logger: { warn: (...args) => warnings.push(args.join(' ')) },
+    });
+    assert.deepEqual(repairRes, { changed: false, repairedBlocks: 0, fallbackBlocks: 0 });
+    assert.equal(Buffer.compare(readFileSync(bombSessionPath), bombSessionBytes), 0);
+    assert.equal(
+      warnings.some((w) => /zstd|oversized|corrupt/i.test(w)),
+      true,
+      'should log warning when skipping bomb zstd frame',
+    );
+    assert.deepEqual(readdirSync(sessionsDir), ['session.v4.jsonl.zstd']);
   } finally {
     rmSync(baseDir, { recursive: true, force: true });
   }

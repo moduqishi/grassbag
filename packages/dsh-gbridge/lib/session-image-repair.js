@@ -12,7 +12,8 @@ import {
 import { ignoreCleanupError } from './diagnostics.js';
 import {
   isPathWithinRoot as isPathInsideRoot,
-  OPEN_READ_NOFOLLOW_FLAGS,
+  OPEN_READ_NONBLOCK_FLAGS,
+  readFdBounded,
   writeFileAtomicSafe,
   writeFileExclusiveNoFollow,
 } from './safe-fs.js';
@@ -35,10 +36,13 @@ function zstdCompressAsync(buf, opts) {
   if (!_zstdCompressAsync) _zstdCompressAsync = promisify(requireZstdFn('zstdCompress'));
   return opts !== undefined ? _zstdCompressAsync(buf, opts) : _zstdCompressAsync(buf);
 }
-function zstdDecompressAsync(buf) {
+function zstdDecompressAsync(buf, opts) {
   if (!_zstdDecompressAsync) _zstdDecompressAsync = promisify(requireZstdFn('zstdDecompress'));
-  return _zstdDecompressAsync(buf);
+  return opts !== undefined ? _zstdDecompressAsync(buf, opts) : _zstdDecompressAsync(buf);
 }
+
+export const MAX_SESSION_REPAIR_FILE_BYTES = 64 * 1024 * 1024;
+export const MAX_ZSTD_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
 
 const ZSTD_MAGIC = 0xFD2FB528;
 const ZSTD_SKIPPABLE_MAGIC_MASK = 0xFFFFFFF0;
@@ -114,23 +118,49 @@ export function scanZstdFrames(buffer) {
   return { frames, tornStart: undefined };
 }
 
-export function decodeConcatenatedZstd(buffer) {
+export function decodeConcatenatedZstd(buffer, { maxOutputLength = MAX_ZSTD_DECOMPRESSED_BYTES } = {}) {
+  const limit = Number.isFinite(maxOutputLength) && maxOutputLength > 0
+    ? Math.floor(maxOutputLength)
+    : MAX_ZSTD_DECOMPRESSED_BYTES;
   const { frames } = scanZstdFrames(buffer);
   const parts = [];
+  let total = 0;
   for (const frame of frames) {
-    parts.push(zstdDecompressSync(buffer.subarray(frame.start, frame.end)));
+    const remaining = limit - total;
+    if (remaining <= 0) break;
+    let chunk;
+    try {
+      chunk = zstdDecompressSync(buffer.subarray(frame.start, frame.end), { maxOutputLength: remaining });
+    } catch {
+      continue;
+    }
+    total += chunk.length;
+    parts.push(chunk);
   }
-  return Buffer.concat(parts).toString('utf8');
+  return Buffer.concat(parts, total).toString('utf8');
 }
 
-export async function decodeConcatenatedZstdAsync(buffer) {
+export async function decodeConcatenatedZstdAsync(buffer, { maxOutputLength = MAX_ZSTD_DECOMPRESSED_BYTES } = {}) {
+  const limit = Number.isFinite(maxOutputLength) && maxOutputLength > 0
+    ? Math.floor(maxOutputLength)
+    : MAX_ZSTD_DECOMPRESSED_BYTES;
   const { frames } = scanZstdFrames(buffer);
   if (frames.length === 0) return '';
   const parts = [];
+  let total = 0;
   for (const frame of frames) {
-    parts.push(await zstdDecompressAsync(buffer.subarray(frame.start, frame.end)));
+    const remaining = limit - total;
+    if (remaining <= 0) break;
+    let chunk;
+    try {
+      chunk = await zstdDecompressAsync(buffer.subarray(frame.start, frame.end), { maxOutputLength: remaining });
+    } catch {
+      continue;
+    }
+    total += chunk.length;
+    parts.push(chunk);
   }
-  return Buffer.concat(parts).toString('utf8');
+  return Buffer.concat(parts, total).toString('utf8');
 }
 
 function isLegacyInlineImageBlock(block) {
@@ -263,7 +293,14 @@ async function repairJsonlChunk(text, filePath, { attachments, logger, onAttachm
 
 export async function repairSessionFile(
   filePath,
-  { attachments, logger, onAttachmentWriteFailed, expectedRootDir } = {},
+  {
+    attachments,
+    logger,
+    onAttachmentWriteFailed,
+    expectedRootDir,
+    maxBytes = MAX_SESSION_REPAIR_FILE_BYTES,
+    maxDecompressedBytes = MAX_ZSTD_DECOMPRESSED_BYTES,
+  } = {},
 ) {
   if (!filePath) {
     return { changed: false, repairedBlocks: 0, fallbackBlocks: 0 };
@@ -295,15 +332,25 @@ export async function repairSessionFile(
     }
   }
 
+  const fileLimit = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : MAX_SESSION_REPAIR_FILE_BYTES;
+  const decompLimit = Number.isFinite(maxDecompressedBytes) && maxDecompressedBytes > 0
+    ? Math.floor(maxDecompressedBytes)
+    : MAX_ZSTD_DECOMPRESSED_BYTES;
+
   let rawBytes;
   let readFh = null;
   try {
-    readFh = await open(filePath, OPEN_READ_NOFOLLOW_FLAGS);
+    readFh = await open(filePath, OPEN_READ_NONBLOCK_FLAGS);
     const fdStat = await readFh.stat();
     if (!fdStat.isFile() || fdStat.ino !== initialStat.ino || fdStat.dev !== initialStat.dev) {
       throw new Error(`session file ${filePath} changed identity during open; aborting repair`);
     }
-    rawBytes = await readFh.readFile();
+    const makeTooLargeError = () => Object.assign(
+      new Error(`session file ${filePath} exceeds max repair size (${fileLimit} bytes)`),
+      { code: 'ERR_FILE_TOO_LARGE' },
+    );
+    if (fdStat.size > fileLimit) throw makeTooLargeError();
+    rawBytes = await readFdBounded(readFh, fileLimit, { onTooLarge: makeTooLargeError });
   } catch (err) {
     if (err?.code === 'ENOENT') {
       return { changed: false, repairedBlocks: 0, fallbackBlocks: 0 };
@@ -337,6 +384,7 @@ export async function repairSessionFile(
     }
     const outputFrames = [];
     let cursor = 0;
+    let totalDecompressed = 0;
     for (const frame of scan.frames) {
       if (frame.start > cursor) {
         // Preserve any skippable metadata frames bit-for-bit.
@@ -344,17 +392,26 @@ export async function repairSessionFile(
       }
       cursor = frame.end;
       const slice = rawBytes.subarray(frame.start, frame.end);
-      let frameText;
-      try {
-        frameText = (await zstdDecompressAsync(slice)).toString('utf8');
-      } catch (err) {
-        logger?.warn?.(`[gbridge] skipping corrupt zstd frame in ${filePath}:`, err?.message || err);
+      const remaining = decompLimit - totalDecompressed;
+      if (remaining <= 0) {
+        logger?.warn?.(`[gbridge] skipping oversized zstd session file ${filePath}: decompressed size exceeds ${decompLimit} bytes`);
         return { changed: false, repairedBlocks: 0, fallbackBlocks: 0 };
       }
+      let frameBuf;
+      try {
+        frameBuf = await zstdDecompressAsync(slice, { maxOutputLength: remaining });
+      } catch (err) {
+        logger?.warn?.(`[gbridge] skipping corrupt or oversized zstd frame in ${filePath}:`, err?.message || err);
+        return { changed: false, repairedBlocks: 0, fallbackBlocks: 0 };
+      }
+      totalDecompressed += frameBuf.length;
+      const frameText = frameBuf.toString('utf8');
       const res = await repairJsonlChunk(frameText, filePath, { attachments, logger, onAttachmentWriteFailed });
       if (res.changed) {
-        const compressed = await zstdCompressAsync(Buffer.from(res.text, 'utf8'), ZSTD_CHECKSUM_OPTIONS);
-        if ((await zstdDecompressAsync(compressed)).toString('utf8') !== res.text) {
+        const repairedBuf = Buffer.from(res.text, 'utf8');
+        const compressed = await zstdCompressAsync(repairedBuf, ZSTD_CHECKSUM_OPTIONS);
+        const verifyLimit = Math.max(decompLimit, repairedBuf.length);
+        if ((await zstdDecompressAsync(compressed, { maxOutputLength: verifyLimit })).toString('utf8') !== res.text) {
           throw new Error(`zstd frame verification mismatch while repairing ${filePath}`);
         }
         outputFrames.push(compressed);

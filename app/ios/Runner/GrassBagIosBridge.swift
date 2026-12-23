@@ -92,7 +92,49 @@ private enum BoundedFileReadResult {
   case unreadable(Error?)
 }
 
-private func gbComputePdfRenderSize(
+internal let gbIosPdfFallbackPageBox = CGRect(x: 0, y: 0, width: 612, height: 792)
+internal let gbIosPdfMaxPageBoxDimension: CGFloat = 1_000_000
+
+internal func gbSanitizeIosPdfPageBox(_ bounds: CGRect) -> CGRect {
+  guard !bounds.isNull,
+        !bounds.isInfinite,
+        !bounds.isEmpty,
+        bounds.origin.x.isFinite,
+        bounds.origin.y.isFinite,
+        abs(bounds.origin.x) <= gbIosPdfMaxPageBoxDimension,
+        abs(bounds.origin.y) <= gbIosPdfMaxPageBoxDimension,
+        bounds.size.width.isFinite,
+        bounds.size.height.isFinite,
+        bounds.size.width > 0,
+        bounds.size.height > 0,
+        bounds.size.width <= gbIosPdfMaxPageBoxDimension,
+        bounds.size.height <= gbIosPdfMaxPageBoxDimension else {
+    return gbIosPdfFallbackPageBox
+  }
+  let standardized = bounds.standardized
+  guard !standardized.isNull,
+        !standardized.isInfinite,
+        !standardized.isEmpty,
+        standardized.origin.x.isFinite,
+        standardized.origin.y.isFinite,
+        abs(standardized.origin.x) <= gbIosPdfMaxPageBoxDimension,
+        abs(standardized.origin.y) <= gbIosPdfMaxPageBoxDimension,
+        standardized.minX.isFinite,
+        standardized.minY.isFinite,
+        standardized.maxX.isFinite,
+        standardized.maxY.isFinite,
+        standardized.size.width.isFinite,
+        standardized.size.height.isFinite,
+        standardized.size.width > 0,
+        standardized.size.height > 0,
+        standardized.size.width <= gbIosPdfMaxPageBoxDimension,
+        standardized.size.height <= gbIosPdfMaxPageBoxDimension else {
+    return gbIosPdfFallbackPageBox
+  }
+  return standardized
+}
+
+internal func gbComputePdfRenderSize(
   boxWidth: CGFloat,
   boxHeight: CGFloat,
   requestedWidth: Int,
@@ -867,6 +909,11 @@ internal func gbWriteProtectedFileAtomic(data: Data, to destinationURL: URL) thr
     if Darwin.fchmod(fd, mode_t(0o600)) != 0 {
       throw GbProtectedFileError.ioFailed(errno)
     }
+#if os(iOS)
+    // Apply iOS Data Protection Class C (completeUntilFirstUserAuthentication) directly on the open fd.
+    // Best-effort because iOS Simulator host APFS volumes without content protection return ENOTSUP.
+    _ = Darwin.fcntl(fd, F_SETPROTECTIONCLASS, Int32(3))
+#endif
     if Darwin.fsync(fd) != 0 {
       throw GbProtectedFileError.ioFailed(errno)
     }
@@ -989,6 +1036,139 @@ internal typealias GbIosAudioDnsResolver = (_ host: String) -> Result<[String], 
 
 internal func gbDefaultIosAudioTempDirectory() -> URL {
   return FileManager.default.temporaryDirectory.appendingPathComponent("grassbag_audio_cache", isDirectory: true)
+}
+
+internal func gbDefaultIosEphemeralBaseDirectory() -> URL {
+  return FileManager.default.temporaryDirectory.appendingPathComponent("grassbag_ephemeral", isDirectory: true)
+}
+
+@discardableResult
+internal func gbCleanupIosAudioTempDirectory(
+  audioTempDirectory: URL = gbDefaultIosAudioTempDirectory(),
+  activeAudioFileURL: URL? = nil
+) -> Int {
+  let activeStdPath = activeAudioFileURL?.standardizedFileURL.path
+  let activeResolvedParentChildPath = activeAudioFileURL.map { url -> String in
+    url.deletingLastPathComponent()
+      .standardizedFileURL
+      .resolvingSymlinksInPath()
+      .appendingPathComponent(url.lastPathComponent)
+      .standardizedFileURL
+      .path
+  }
+  return gbCleanupIosAudioTempDirectoryRecursive(
+    directoryURL: audioTempDirectory,
+    activeStandardizedPath: activeStdPath,
+    activeResolvedParentChildPath: activeResolvedParentChildPath,
+    depth: 0,
+    maxDepth: 8
+  )
+}
+
+private func gbCleanupIosAudioTempDirectoryRecursive(
+  directoryURL: URL,
+  activeStandardizedPath: String?,
+  activeResolvedParentChildPath: String?,
+  depth: Int,
+  maxDepth: Int
+) -> Int {
+  guard depth <= maxDepth, directoryURL.isFileURL else { return 0 }
+  let dirPath = gbStripTrailingSlashes(directoryURL.path)
+  guard !dirPath.isEmpty else { return 0 }
+
+  var dirSt = stat()
+  guard Darwin.lstat(dirPath, &dirSt) == 0,
+        (dirSt.st_mode & S_IFMT) == S_IFDIR else {
+    return 0
+  }
+
+  let resolvedDirURL = directoryURL.standardizedFileURL.resolvingSymlinksInPath()
+  guard let entries = try? FileManager.default.contentsOfDirectory(atPath: dirPath) else {
+    return 0
+  }
+
+  var removedCount = 0
+  for entry in entries {
+    guard !entry.isEmpty, entry != ".", entry != ".." else { continue }
+    let itemURL = directoryURL.appendingPathComponent(entry)
+    let itemPath = gbStripTrailingSlashes(itemURL.path)
+    let itemStdPath = itemURL.standardizedFileURL.path
+    let itemResolvedParentChildPath = resolvedDirURL
+      .appendingPathComponent(entry)
+      .standardizedFileURL
+      .path
+
+    if (activeStandardizedPath != nil && itemStdPath == activeStandardizedPath)
+      || (activeResolvedParentChildPath != nil && itemResolvedParentChildPath == activeResolvedParentChildPath)
+    {
+      continue
+    }
+
+    var itemSt = stat()
+    guard Darwin.lstat(itemPath, &itemSt) == 0 else { continue }
+    let itemType = itemSt.st_mode & S_IFMT
+    if itemType == S_IFDIR {
+      removedCount += gbCleanupIosAudioTempDirectoryRecursive(
+        directoryURL: itemURL,
+        activeStandardizedPath: activeStandardizedPath,
+        activeResolvedParentChildPath: activeResolvedParentChildPath,
+        depth: depth + 1,
+        maxDepth: maxDepth
+      )
+      if Darwin.rmdir(itemPath) == 0 {
+        removedCount += 1
+      }
+    } else {
+      // Unlink regular files and symlinks (including dangling symlinks) directly without following links.
+      if Darwin.unlink(itemPath) == 0 {
+        removedCount += 1
+      }
+    }
+  }
+  return removedCount
+}
+
+internal func gbWriteProtectedShareFile(
+  data: Data,
+  rawFilename: String?,
+  baseDirectory: URL = gbDefaultIosEphemeralBaseDirectory(),
+  shareDirectoryName: String = UUID().uuidString
+) throws -> (shareDir: URL, fileURL: URL) {
+  guard data.count <= gbMaxShareFileBytes else {
+    throw GbProtectedFileError.ioFailed(EFBIG)
+  }
+  let safeDirName = gbSanitizeShareFilename(shareDirectoryName)
+  guard safeDirName == shareDirectoryName,
+        !safeDirName.isEmpty,
+        safeDirName != ".",
+        safeDirName != ".." else {
+    throw GbProtectedFileError.invalidPath
+  }
+  let safeName = gbSanitizeShareFilename(rawFilename)
+
+  try gbEnsureProtectedDirectory(baseDirectory)
+  let shareDir = baseDirectory.appendingPathComponent(safeDirName, isDirectory: true)
+  var shareDirSt = stat()
+  if Darwin.lstat(gbStripTrailingSlashes(shareDir.path), &shareDirSt) == 0,
+     (shareDirSt.st_mode & S_IFMT) == S_IFLNK {
+    throw GbProtectedFileError.symlinkNotAllowed
+  }
+  guard gbIsPathStrictlyInsideDirectory(candidateURL: shareDir, rootDirectoryURL: baseDirectory) else {
+    throw GbProtectedFileError.invalidPath
+  }
+  try gbEnsureProtectedDirectory(shareDir)
+
+  let fileURL = shareDir.appendingPathComponent(safeName)
+  var fileSt = stat()
+  if Darwin.lstat(gbStripTrailingSlashes(fileURL.path), &fileSt) == 0,
+     (fileSt.st_mode & S_IFMT) == S_IFLNK {
+    throw GbProtectedFileError.symlinkNotAllowed
+  }
+  guard gbIsPathStrictlyInsideDirectory(candidateURL: fileURL, rootDirectoryURL: shareDir) else {
+    throw GbProtectedFileError.invalidPath
+  }
+  try gbWriteProtectedFileAtomic(data: data, to: fileURL)
+  return (shareDir: shareDir, fileURL: fileURL)
 }
 
 internal func gbIsAllowedIosAudioPublicIpLiteral(_ rawIp: String) -> Bool {
@@ -2766,8 +2946,7 @@ final class GrassBagIosBridge: NSObject,
       }
       decodeQrFromBytes(typed.data, result: result)
     case "ephemeral.clearTempFiles":
-      let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("grassbag_ephemeral")
-      try? FileManager.default.removeItem(at: tmp)
+      clearTempFiles()
       result(true)
     case "pdf.open":
       guard let typed = args["bytes"] as? FlutterStandardTypedData else {
@@ -3698,8 +3877,32 @@ final class GrassBagIosBridge: NSObject,
     }
   }
 
+  internal func clearTempFiles(
+    ephemeralDirectory: URL = gbDefaultIosEphemeralBaseDirectory(),
+    audioTempDirectory: URL = gbDefaultIosAudioTempDirectory()
+  ) {
+    let ephemeralPath = gbStripTrailingSlashes(ephemeralDirectory.path)
+    var st = stat()
+    if Darwin.lstat(ephemeralPath, &st) == 0 {
+      if (st.st_mode & S_IFMT) == S_IFLNK {
+        _ = Darwin.unlink(ephemeralPath)
+      } else {
+        try? FileManager.default.removeItem(at: ephemeralDirectory)
+      }
+    }
+
+    audioStateLock.lock()
+    let activeAudioURL = activeRemoteAudioTempURL
+    audioStateLock.unlock()
+
+    _ = gbCleanupIosAudioTempDirectory(
+      audioTempDirectory: audioTempDirectory,
+      activeAudioFileURL: activeAudioURL
+    )
+  }
+
   private func shareFileIos(args: [String: Any], result: @escaping FlutterResult) {
-    let safeName = gbSanitizeShareFilename(args["filename"] as? String)
+    let rawFilename = args["filename"] as? String
     let payloadData: Data
     if let typed = args["bytes"] as? FlutterStandardTypedData {
       payloadData = typed.data
@@ -3714,29 +3917,32 @@ final class GrassBagIosBridge: NSObject,
       return
     }
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      let baseDir = FileManager.default.temporaryDirectory
-        .appendingPathComponent("grassbag_ephemeral", isDirectory: true)
-      let shareDir = baseDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
-      let fileURL = shareDir.appendingPathComponent(safeName)
-      guard gbIsPathStrictlyInsideDirectory(candidateURL: fileURL, rootDirectoryURL: shareDir) else {
-        DispatchQueue.main.async { result(false) }
-        return
-      }
+      let baseDir = gbDefaultIosEphemeralBaseDirectory()
+      let shareDirName = UUID().uuidString
+      let shareDir = baseDir.appendingPathComponent(shareDirName, isDirectory: true)
       do {
-        try FileManager.default.createDirectory(at: shareDir, withIntermediateDirectories: true)
-        try payloadData.write(to: fileURL, options: [.atomic])
+        let written = try gbWriteProtectedShareFile(
+          data: payloadData,
+          rawFilename: rawFilename,
+          baseDirectory: baseDir,
+          shareDirectoryName: shareDirName
+        )
         DispatchQueue.main.async {
           guard let self = self else {
             DispatchQueue.global(qos: .utility).async {
-              try? FileManager.default.removeItem(at: shareDir)
+              try? FileManager.default.removeItem(at: written.shareDir)
             }
             result(false)
             return
           }
-          self.presentShareSheet(items: [fileURL], args: args, cleanupURL: shareDir, result: result)
+          self.presentShareSheet(items: [written.fileURL], args: args, cleanupURL: written.shareDir, result: result)
         }
       } catch {
-        try? FileManager.default.removeItem(at: shareDir)
+        var st = stat()
+        if Darwin.lstat(gbStripTrailingSlashes(shareDir.path), &st) == 0,
+           (st.st_mode & S_IFMT) == S_IFDIR {
+          try? FileManager.default.removeItem(at: shareDir)
+        }
         DispatchQueue.main.async { result(false) }
       }
     }
@@ -3854,10 +4060,11 @@ final class GrassBagIosBridge: NSObject,
         var pages: [[String: Int]] = []
         pages.reserveCapacity(doc.pageCount)
         for i in 0..<doc.pageCount {
-          let bounds = doc.page(at: i)?.bounds(for: .mediaBox) ?? CGRect(x: 0, y: 0, width: 612, height: 792)
+          let rawBounds = doc.page(at: i)?.bounds(for: .mediaBox) ?? gbIosPdfFallbackPageBox
+          let box = gbSanitizeIosPdfPageBox(rawBounds)
           pages.append([
-            "width": max(1, Int(bounds.width.rounded())),
-            "height": max(1, Int(bounds.height.rounded())),
+            "width": max(1, Int(box.width.rounded())),
+            "height": max(1, Int(box.height.rounded())),
           ])
         }
         return [
@@ -3890,7 +4097,7 @@ final class GrassBagIosBridge: NSObject,
         self.pdfDocOrder.removeAll { $0 == docId }
         self.pdfDocOrder.append(docId)
 
-        let box = page.bounds(for: .mediaBox)
+        let box = gbSanitizeIosPdfPageBox(page.bounds(for: .mediaBox))
         let (targetW, targetH) = gbComputePdfRenderSize(
           boxWidth: box.width,
           boxHeight: box.height,

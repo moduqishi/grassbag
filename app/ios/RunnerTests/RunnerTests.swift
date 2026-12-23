@@ -1468,6 +1468,276 @@ final class RunnerTests: XCTestCase {
       "External regular file without security-scoped access must be rejected"
     )
   }
+
+  // MARK: - R52-A5: PDF MediaBox Sanitization, Audio Cache Cleanup & Protected shareFileIos Write
+
+  func testSanitizeIosPdfPageBoxFallsBackOnMalformedRectsAndPreservesValidMediaBox() {
+    let malformedRects: [(CGRect, String)] = [
+      (.null, "CGRect.null"),
+      (.zero, "CGRect.zero"),
+      (.infinite, "CGRect.infinite"),
+      (CGRect(x: CGFloat.nan, y: 0, width: 612, height: 792), "NaN origin.x"),
+      (CGRect(x: 0, y: CGFloat.nan, width: 612, height: 792), "NaN origin.y"),
+      (CGRect(x: CGFloat.infinity, y: 0, width: 612, height: 792), "+Inf origin.x"),
+      (CGRect(x: 0, y: -CGFloat.infinity, width: 612, height: 792), "-Inf origin.y"),
+      (CGRect(x: 0, y: 0, width: CGFloat.nan, height: 792), "NaN width"),
+      (CGRect(x: 0, y: 0, width: 612, height: CGFloat.nan), "NaN height"),
+      (CGRect(x: 0, y: 0, width: CGFloat.infinity, height: 792), "+Inf width"),
+      (CGRect(x: 0, y: 0, width: 612, height: CGFloat.infinity), "+Inf height"),
+      (CGRect(x: 0, y: 0, width: -CGFloat.infinity, height: 792), "-Inf width"),
+      (CGRect(x: 0, y: 0, width: 612, height: -CGFloat.infinity), "-Inf height"),
+      (CGRect(x: 0, y: 0, width: -612, height: 792), "Negative width"),
+      (CGRect(x: 0, y: 0, width: 612, height: -792), "Negative height"),
+      (CGRect(x: 10, y: 20, width: -100, height: -200), "Negative width & height"),
+      (CGRect(x: 0, y: 0, width: 0, height: 792), "Zero width"),
+      (CGRect(x: 0, y: 0, width: 612, height: 0), "Zero height"),
+      (CGRect(x: 0, y: 0, width: 1_000_001, height: 792), "Oversized width > 1_000_000"),
+      (CGRect(x: 0, y: 0, width: 612, height: 1_000_001), "Oversized height > 1_000_000"),
+      (CGRect(x: 0, y: 0, width: CGFloat.greatestFiniteMagnitude, height: 792), "greatestFiniteMagnitude width"),
+      (CGRect(x: 0, y: 0, width: 612, height: CGFloat.greatestFiniteMagnitude), "greatestFiniteMagnitude height"),
+      (CGRect(x: CGFloat.greatestFiniteMagnitude, y: 0, width: 612, height: 792), "Overflow maxX"),
+    ]
+
+    for (rawRect, label) in malformedRects {
+      let box = gbSanitizeIosPdfPageBox(rawRect)
+      XCTAssertEqual(box, gbIosPdfFallbackPageBox, "Expected fallback 612x792 for \(label)")
+      let pageW = max(1, Int(box.width.rounded()))
+      let pageH = max(1, Int(box.height.rounded()))
+      XCTAssertEqual(pageW, 612, "Expected safe Int width 612 for \(label)")
+      XCTAssertEqual(pageH, 792, "Expected safe Int height 792 for \(label)")
+
+      let (targetW, targetH) = gbComputePdfRenderSize(
+        boxWidth: box.width,
+        boxHeight: box.height,
+        requestedWidth: 1200
+      )
+      XCTAssertGreaterThan(targetW, 0)
+      XCTAssertGreaterThan(targetH, 0)
+      let scaleX = CGFloat(targetW) / max(1.0, box.width)
+      let scaleY = CGFloat(targetH) / max(1.0, box.height)
+      XCTAssertTrue(scaleX.isFinite && scaleX > 0, "Expected finite positive scaleX for \(label)")
+      XCTAssertTrue(scaleY.isFinite && scaleY > 0, "Expected finite positive scaleY for \(label)")
+      XCTAssertTrue((-box.minX).isFinite && (-box.minY).isFinite, "Expected finite CTM translation for \(label)")
+    }
+
+    let validRects: [CGRect] = [
+      CGRect(x: 0, y: 0, width: 595.28, height: 841.89),
+      CGRect(x: 12.5, y: 24.0, width: 612, height: 792),
+      CGRect(x: -50, y: -25, width: 400, height: 600),
+      CGRect(x: 0, y: 0, width: 1_000_000, height: 1_000_000),
+    ]
+    for valid in validRects {
+      let box = gbSanitizeIosPdfPageBox(valid)
+      XCTAssertEqual(box, valid.standardized, "Valid MediaBox must be preserved: \(valid)")
+      XCTAssertEqual(max(1, Int(box.width.rounded())), Int(valid.width.rounded()))
+      XCTAssertEqual(max(1, Int(box.height.rounded())), Int(valid.height.rounded()))
+    }
+  }
+
+  func testCleanupIosAudioTempDirectorySkipsActiveAndUnlinksInactiveAndSymlinksSafely() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("r52_a5_audio_cleanup_\(UUID().uuidString)", isDirectory: true)
+    let audioCacheDir = root.appendingPathComponent("grassbag_audio_cache", isDirectory: true)
+    let nestedSubdir = audioCacheDir.appendingPathComponent("nested_sub", isDirectory: true)
+    let outsideDir = root.appendingPathComponent("outside", isDirectory: true)
+    let outsideNestedDir = outsideDir.appendingPathComponent("keep_dir", isDirectory: true)
+    try fm.createDirectory(at: nestedSubdir, withIntermediateDirectories: true)
+    try fm.createDirectory(at: outsideNestedDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+
+    let activeAudio = audioCacheDir.appendingPathComponent("active_playing.mp3")
+    let staleAudio1 = audioCacheDir.appendingPathComponent("stale_1.mp3")
+    let staleAudio2 = audioCacheDir.appendingPathComponent("stale_2.wav")
+    let nestedStale = nestedSubdir.appendingPathComponent("nested_stale.m4a")
+    let outsideSecret = outsideDir.appendingPathComponent("outside_secret.txt")
+    let outsideDirFile = outsideNestedDir.appendingPathComponent("keep_me.txt")
+
+    let activePayload = Data("active-audio-bytes".utf8)
+    let outsidePayload = Data("outside-must-survive".utf8)
+    try activePayload.write(to: activeAudio)
+    try Data("stale1".utf8).write(to: staleAudio1)
+    try Data("stale2".utf8).write(to: staleAudio2)
+    try Data("nested".utf8).write(to: nestedStale)
+    try outsidePayload.write(to: outsideSecret)
+    try outsidePayload.write(to: outsideDirFile)
+
+    let linkToOutsideFile = audioCacheDir.appendingPathComponent("escape_file.mp3")
+    let linkToOutsideDir = audioCacheDir.appendingPathComponent("escape_dir")
+    let nestedLinkToOutsideFile = nestedSubdir.appendingPathComponent("nested_escape.mp3")
+    let danglingLink = audioCacheDir.appendingPathComponent("dangling_audio.wav")
+    try fm.createSymbolicLink(at: linkToOutsideFile, withDestinationURL: outsideSecret)
+    try fm.createSymbolicLink(at: linkToOutsideDir, withDestinationURL: outsideNestedDir)
+    try fm.createSymbolicLink(at: nestedLinkToOutsideFile, withDestinationURL: outsideSecret)
+    try fm.createSymbolicLink(
+      at: danglingLink,
+      withDestinationURL: outsideDir.appendingPathComponent("does_not_exist.wav")
+    )
+
+    // Pass resolved active URL to ensure canonical path matching works across /var vs /private/var.
+    let removed = gbCleanupIosAudioTempDirectory(
+      audioTempDirectory: audioCacheDir,
+      activeAudioFileURL: activeAudio.standardizedFileURL.resolvingSymlinksInPath()
+    )
+    XCTAssertGreaterThanOrEqual(removed, 7)
+
+    // Active file must be preserved untouched.
+    XCTAssertEqual(try Data(contentsOf: activeAudio), activePayload)
+
+    // All inactive files, symlinks (including dangling), and emptied subdirectories must be unlinked.
+    for removedURL in [staleAudio1, staleAudio2, nestedStale, nestedSubdir, linkToOutsideFile, linkToOutsideDir, danglingLink] {
+      var st = stat()
+      XCTAssertNotEqual(Darwin.lstat(removedURL.path, &st), 0, "Expected entry to be removed: \(removedURL.lastPathComponent)")
+    }
+
+    // External symlink targets must remain completely intact.
+    XCTAssertEqual(try Data(contentsOf: outsideSecret), outsidePayload)
+    XCTAssertEqual(try Data(contentsOf: outsideDirFile), outsidePayload)
+
+    // If audioTempDirectory itself is a symlink to an external directory, cleanup must refuse to traverse it.
+    let symlinkCacheDir = root.appendingPathComponent("symlink_audio_cache", isDirectory: true)
+    try fm.createSymbolicLink(at: symlinkCacheDir, withDestinationURL: outsideNestedDir)
+    XCTAssertEqual(gbCleanupIosAudioTempDirectory(audioTempDirectory: symlinkCacheDir, activeAudioFileURL: nil), 0)
+    XCTAssertEqual(try Data(contentsOf: outsideDirFile), outsidePayload)
+
+    // End-to-end check through GrassBagIosBridge.clearTempFiles with activeRemoteAudioTempURL.
+    let ephemeralDir = root.appendingPathComponent("grassbag_ephemeral", isDirectory: true)
+    try fm.createDirectory(at: ephemeralDir, withIntermediateDirectories: true)
+    let ephemeralFile = ephemeralDir.appendingPathComponent("temp_share.txt")
+    try Data("ephemeral".utf8).write(to: ephemeralFile)
+    let extraInactiveAudio = audioCacheDir.appendingPathComponent("extra_stale.mp3")
+    try Data("extra".utf8).write(to: extraInactiveAudio)
+
+    let bridge = GrassBagIosBridge.shared
+    bridge.stopAudioPlayerIos()
+    let prevActive = bridge.activeRemoteAudioTempURL
+    bridge.activeRemoteAudioTempURL = activeAudio
+    defer {
+      bridge.activeRemoteAudioTempURL = prevActive
+      bridge.stopAudioPlayerIos()
+    }
+    bridge.clearTempFiles(ephemeralDirectory: ephemeralDir, audioTempDirectory: audioCacheDir)
+    XCTAssertFalse(fm.fileExists(atPath: ephemeralDir.path), "clearTempFiles must remove grassbag_ephemeral")
+    XCTAssertTrue(fm.fileExists(atPath: activeAudio.path), "clearTempFiles must keep activeRemoteAudioTempURL")
+    XCTAssertFalse(fm.fileExists(atPath: extraInactiveAudio.path), "clearTempFiles must remove inactive audio cache files")
+  }
+
+  func testWriteProtectedShareFileEnforces0700And0600AndBlocksSymlinkTargets() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("r52_a5_share_\(UUID().uuidString)", isDirectory: true)
+    let baseDir = root.appendingPathComponent("grassbag_ephemeral", isDirectory: true)
+    let outsideDir = root.appendingPathComponent("outside", isDirectory: true)
+    try fm.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+
+    // 1. Writes share file under strict 0700 baseDir/shareDir and 0600 regular file with sanitized name.
+    let payload = Data("sensitive-share-payload".utf8)
+    let written = try gbWriteProtectedShareFile(
+      data: payload,
+      rawFilename: "../../secret_report\0.pdf",
+      baseDirectory: baseDir,
+      shareDirectoryName: "share-session-1"
+    )
+    XCTAssertEqual(written.fileURL.lastPathComponent, "secret_report.pdf")
+    XCTAssertTrue(gbIsPathStrictlyInsideDirectory(candidateURL: written.fileURL, rootDirectoryURL: written.shareDir))
+
+    var baseSt = stat()
+    XCTAssertEqual(Darwin.lstat(baseDir.path, &baseSt), 0)
+    XCTAssertEqual(baseSt.st_mode & S_IFMT, S_IFDIR)
+    XCTAssertEqual(baseSt.st_mode & 0o777, 0o700)
+
+    var shareDirSt = stat()
+    XCTAssertEqual(Darwin.lstat(written.shareDir.path, &shareDirSt), 0)
+    XCTAssertEqual(shareDirSt.st_mode & S_IFMT, S_IFDIR)
+    XCTAssertEqual(shareDirSt.st_mode & 0o777, 0o700)
+
+    var fileSt = stat()
+    XCTAssertEqual(Darwin.lstat(written.fileURL.path, &fileSt), 0)
+    XCTAssertEqual(fileSt.st_mode & S_IFMT, S_IFREG)
+    XCTAssertEqual(fileSt.st_mode & 0o777, 0o600)
+    XCTAssertEqual(try gbReadProtectedFile(at: written.fileURL), payload)
+    XCTAssertEqual(try fm.contentsOfDirectory(atPath: written.shareDir.path), ["secret_report.pdf"])
+
+    // 2. Tightens loose 0755 permissions on pre-existing base/share directories to 0700.
+    XCTAssertEqual(Darwin.chmod(baseDir.path, 0o755), 0)
+    XCTAssertEqual(Darwin.chmod(written.shareDir.path, 0o755), 0)
+    let updatedPayload = Data("updated-payload".utf8)
+    let overwritten = try gbWriteProtectedShareFile(
+      data: updatedPayload,
+      rawFilename: "secret_report.pdf",
+      baseDirectory: baseDir,
+      shareDirectoryName: "share-session-1"
+    )
+    XCTAssertEqual(Darwin.lstat(baseDir.path, &baseSt), 0)
+    XCTAssertEqual(baseSt.st_mode & 0o777, 0o700)
+    XCTAssertEqual(Darwin.lstat(overwritten.shareDir.path, &shareDirSt), 0)
+    XCTAssertEqual(shareDirSt.st_mode & 0o777, 0o700)
+    XCTAssertEqual(Darwin.lstat(overwritten.fileURL.path, &fileSt), 0)
+    XCTAssertEqual(fileSt.st_mode & 0o777, 0o600)
+    XCTAssertEqual(try gbReadProtectedFile(at: overwritten.fileURL), updatedPayload)
+
+    // 3. Rejects overwriting an existing symlink destination (both live target and dangling symlink).
+    let victimFile = outsideDir.appendingPathComponent("victim.txt")
+    let victimOriginal = Data("victim-intact".utf8)
+    try victimOriginal.write(to: victimFile)
+
+    let symlinkFile = written.shareDir.appendingPathComponent("evil.txt")
+    try fm.createSymbolicLink(at: symlinkFile, withDestinationURL: victimFile)
+    XCTAssertThrowsError(
+      try gbWriteProtectedShareFile(
+        data: Data("pwned".utf8),
+        rawFilename: "evil.txt",
+        baseDirectory: baseDir,
+        shareDirectoryName: "share-session-1"
+      )
+    ) { err in
+      XCTAssertEqual(err as? GbProtectedFileError, .symlinkNotAllowed)
+    }
+    XCTAssertEqual(try Data(contentsOf: victimFile), victimOriginal)
+
+    let neverCreated = outsideDir.appendingPathComponent("never_created.txt")
+    let danglingDest = written.shareDir.appendingPathComponent("dangling.txt")
+    try fm.createSymbolicLink(at: danglingDest, withDestinationURL: neverCreated)
+    XCTAssertThrowsError(
+      try gbWriteProtectedShareFile(
+        data: Data("pwned".utf8),
+        rawFilename: "dangling.txt",
+        baseDirectory: baseDir,
+        shareDirectoryName: "share-session-1"
+      )
+    ) { err in
+      XCTAssertEqual(err as? GbProtectedFileError, .symlinkNotAllowed)
+    }
+    XCTAssertFalse(fm.fileExists(atPath: neverCreated.path))
+
+    // 4. Rejects symlink shareDir and symlink baseDir without touching outsideDir.
+    let symlinkShareDir = baseDir.appendingPathComponent("symlink-share", isDirectory: true)
+    try fm.createSymbolicLink(at: symlinkShareDir, withDestinationURL: outsideDir)
+    XCTAssertThrowsError(
+      try gbWriteProtectedShareFile(
+        data: Data("pwned".utf8),
+        rawFilename: "escape.txt",
+        baseDirectory: baseDir,
+        shareDirectoryName: "symlink-share"
+      )
+    ) { err in
+      XCTAssertEqual(err as? GbProtectedFileError, .symlinkNotAllowed)
+    }
+    XCTAssertFalse(fm.fileExists(atPath: outsideDir.appendingPathComponent("escape.txt").path))
+
+    let symlinkBaseDir = root.appendingPathComponent("symlink_ephemeral", isDirectory: true)
+    try fm.createSymbolicLink(at: symlinkBaseDir, withDestinationURL: outsideDir)
+    XCTAssertThrowsError(
+      try gbWriteProtectedShareFile(
+        data: Data("pwned".utf8),
+        rawFilename: "escape2.txt",
+        baseDirectory: symlinkBaseDir,
+        shareDirectoryName: "child"
+      )
+    ) { err in
+      XCTAssertEqual(err as? GbProtectedFileError, .symlinkNotAllowed)
+    }
+    XCTAssertFalse(fm.fileExists(atPath: outsideDir.appendingPathComponent("child").path))
+  }
 }
 
 private enum GbIosAudioMockAction {

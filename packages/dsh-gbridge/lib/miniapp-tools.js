@@ -7,8 +7,9 @@ import {
 import { packageMiniAppFiles } from './miniapp-packager.js';
 import { SCAFFOLD_TEMPLATES, scaffoldMiniAppProject } from './miniapp-scaffold.js';
 import { validateMiniAppProject } from './miniapp-validator.js';
-import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, realpath, rename, unlink, writeFile } from 'node:fs/promises';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
+import { lstat, mkdir, open, realpath, rename, unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
@@ -372,12 +373,51 @@ export async function resolveSafeOutputTarget(baseDir, outputPath) {
   return { ok: true, rootReal, targetAbs, relPath: rel.replace(/\\/g, '/') };
 }
 
+async function writeFileAtomicNoFollow(targetPath, data, encoding) {
+  const tmpPath = join(dirname(targetPath), `.${basename(targetPath)}.${randomBytes(6).toString('hex')}.tmp`);
+  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW || 0);
+  let created = false;
+  try {
+    const fh = await open(tmpPath, flags, 0o600);
+    created = true;
+    try {
+      await fh.writeFile(data, encoding);
+    } finally {
+      await fh.close();
+    }
+    try {
+      const st = await lstat(targetPath);
+      if (st.isSymbolicLink() || st.isDirectory() || !st.isFile()) {
+        throw new Error(`refusing to overwrite unsafe target: ${basename(targetPath)}`);
+      }
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+    await rename(tmpPath, targetPath);
+  } catch (err) {
+    if (created) await unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+}
+
 export async function resolveSafeDynamicSkillTarget(rawBase) {
   if (typeof rawBase !== 'string' || !rawBase.trim() || UNSAFE_DSH_HOME_RE.test(rawBase)) {
     throw new Error('invalid dshHome: must be a non-empty path without NUL or control characters');
   }
   const base = resolve(rawBase.trim());
-  await mkdir(base, { recursive: true });
+  try {
+    const st = await lstat(base);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error('refusing to sync SKILL.md through unsafe dshHome');
+    }
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+    await mkdir(base, { recursive: true, mode: 0o700 });
+    const st = await lstat(base);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error('refusing to sync SKILL.md through unsafe dshHome');
+    }
+  }
   const baseReal = await realpath(base);
 
   let currentDir = baseReal;
@@ -395,7 +435,7 @@ export async function resolveSafeDynamicSkillTarget(rawBase) {
     }
     if (!exists) {
       try {
-        await mkdir(nextDir);
+        await mkdir(nextDir, { mode: 0o700 });
       } catch (err) {
         if (err?.code !== 'EEXIST') throw err;
         const st = await lstat(nextDir);
@@ -613,7 +653,6 @@ export function mountMiniAppTools(
   const ownedToolSets = new Map();
   const pendingCalls = new Map(); // callId -> { resolve, timer, client, clientId, op }
   let skillFileSyncQueue = Promise.resolve();
-  let skillTmpSeq = 0;
   let disposed = false;
   let registered = 0;
   let catalog = { v: 1, updatedAtMs: 0, apps: [], skills: [] };
@@ -650,16 +689,9 @@ export function mountMiniAppTools(
     const markdown = buildDynamicSkillFileMarkdown(nextCatalog);
     const task = skillFileSyncQueue.then(async () => {
       if (disposed) return;
-      const { dirReal, targetPath } = await resolveSafeDynamicSkillTarget(resolveDshHome());
+      const { targetPath } = await resolveSafeDynamicSkillTarget(resolveDshHome());
       if (disposed) return;
-      const tmpPath = join(dirReal, `.SKILL.md.${process.pid}.${++skillTmpSeq}.${randomUUID()}.tmp`);
-      try {
-        await writeFile(tmpPath, markdown, { encoding: 'utf8', flag: 'wx' });
-        await rename(tmpPath, targetPath);
-      } catch (err) {
-        await unlink(tmpPath).catch(() => {});
-        throw err;
-      }
+      await writeFileAtomicNoFollow(targetPath, markdown, 'utf8');
     }).catch((err) => {
       logSuppressed(logger, 'miniapp-tools', err, { level: 'debug', detail: 'sync dynamic miniapp SKILL.md skipped' });
     });
@@ -897,33 +929,61 @@ export function mountMiniAppTools(
         if (!safe.ok) {
           return { ok: false, offline: true, code: 'UNSAFE_OUTPUT_PATH', retryable: false, error: safe.error };
         }
-        await mkdir(dirname(safe.targetAbs), { recursive: true });
-        let parentReal;
-        try {
-          parentReal = await realpath(dirname(safe.targetAbs));
-        } catch (err) {
-          return {
-            ok: false,
-            offline: true,
-            code: 'UNSAFE_OUTPUT_PATH',
-            retryable: false,
-            error: `无法解析输出目录真实路径：${err?.message || err}`,
-          };
-        }
-        const parentRel = relative(safe.rootReal, parentReal);
-        if (parentRel.startsWith('..') || isAbsolute(parentRel)) {
-          return { ok: false, offline: true, code: 'UNSAFE_OUTPUT_PATH', retryable: false, error: '输出目录通过符号链接逃逸工作区。' };
-        }
-        if (parentRel && hasGitSegment(parentRel)) {
-          return { ok: false, offline: true, code: 'UNSAFE_OUTPUT_PATH', retryable: false, error: '输出目录指向 .git 目录，已拒绝写入。' };
+        let parentReal = safe.rootReal;
+        for (const seg of safe.relPath.split('/').slice(0, -1)) {
+          const nextDir = join(parentReal, seg);
+          let st = null;
+          try {
+            st = await lstat(nextDir);
+          } catch (err) {
+            if (err?.code !== 'ENOENT') {
+              return { ok: false, offline: true, code: 'UNSAFE_OUTPUT_PATH', retryable: false, error: `输出目录校验失败：${err?.message || err}` };
+            }
+          }
+          if (!st) {
+            try {
+              await mkdir(nextDir, { mode: 0o700 });
+            } catch (err) {
+              if (err?.code !== 'EEXIST') {
+                return { ok: false, offline: true, code: 'PACKAGE_WRITE_FAILED', retryable: false, error: `创建输出目录失败：${err?.message || err}` };
+              }
+            }
+            st = await lstat(nextDir);
+            if (st.isSymbolicLink() || !st.isDirectory()) {
+              return { ok: false, offline: true, code: 'UNSAFE_OUTPUT_PATH', retryable: false, error: `输出目录不安全：${seg}` };
+            }
+          } else if (!st.isSymbolicLink() && !st.isDirectory()) {
+            return { ok: false, offline: true, code: 'UNSAFE_OUTPUT_PATH', retryable: false, error: `输出路径中间段不是目录：${seg}` };
+          }
+          let nextReal;
+          try {
+            nextReal = await realpath(nextDir);
+          } catch {
+            return { ok: false, offline: true, code: 'UNSAFE_OUTPUT_PATH', retryable: false, error: `输出目录符号链接无效：${seg}` };
+          }
+          const nextRel = relative(safe.rootReal, nextReal);
+          if (nextRel.startsWith('..') || isAbsolute(nextRel) || (nextRel && hasGitSegment(nextRel))) {
+            return { ok: false, offline: true, code: 'UNSAFE_OUTPUT_PATH', retryable: false, error: `输出目录通过符号链接越界：${seg}` };
+          }
+          if (!(await lstat(nextReal)).isDirectory()) {
+            return { ok: false, offline: true, code: 'UNSAFE_OUTPUT_PATH', retryable: false, error: `输出路径中间段不是目录：${seg}` };
+          }
+          parentReal = nextReal;
         }
         const finalTarget = join(parentReal, basename(safe.targetAbs));
-        const tmpOut = `${finalTarget}.${process.pid}.${randomUUID()}.tmp`;
         try {
-          await writeFile(tmpOut, packed.zipBuffer);
-          await rename(tmpOut, finalTarget);
+          const tSt = await lstat(finalTarget);
+          if (tSt.isSymbolicLink() || tSt.isDirectory() || !tSt.isFile()) {
+            return { ok: false, offline: true, code: 'UNSAFE_OUTPUT_PATH', retryable: false, error: '输出目标为符号链接或目录，已拒绝覆盖。' };
+          }
         } catch (err) {
-          await unlink(tmpOut).catch(() => {});
+          if (err?.code !== 'ENOENT') {
+            return { ok: false, offline: true, code: 'PACKAGE_WRITE_FAILED', retryable: false, error: `检查输出目标失败：${err?.message || err}` };
+          }
+        }
+        try {
+          await writeFileAtomicNoFollow(finalTarget, packed.zipBuffer);
+        } catch (err) {
           return { ok: false, offline: true, code: 'PACKAGE_WRITE_FAILED', retryable: false, error: `写入压缩包失败：${err?.message || err}` };
         }
         writtenRelPath = safe.relPath;

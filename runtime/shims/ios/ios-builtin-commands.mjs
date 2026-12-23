@@ -6,8 +6,10 @@
  * All filesystem operations are strictly confined to allowed sandbox / workspace roots.
  */
 import crypto from 'node:crypto';
+import dns from 'node:dns';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -468,20 +470,98 @@ function splitLinesPreserve(text) {
   return lines;
 }
 
+const MAX_BUILTIN_READ_FILE_BYTES = 16 * 1024 * 1024; // 16 MiB per command input budget
+const READ_FILE_CHUNK_BYTES = 64 * 1024;
+
+function isPathWithinBase(canonicalTarget, canonicalBase) {
+  return canonicalTarget === canonicalBase || canonicalTarget.startsWith(`${canonicalBase}${path.sep}`);
+}
+
+function createFileTooLargeError(label, actualOrLimitBytes, maxBytes, detail = '') {
+  const suffix = detail ? ` (${detail})` : '';
+  const err = new Error(
+    `file too large${suffix}: ${label} exceeds maximum allowed read size (${maxBytes} bytes, got >= ${actualOrLimitBytes} bytes)`,
+  );
+  err.code = 'EFBIG';
+  return err;
+}
+
+/**
+ * Bounded synchronous file read primitive to prevent iOS Jetsam OOM on large or special files.
+ */
+function readFileBoundedBuffer(absPath, maxBytes = MAX_BUILTIN_READ_FILE_BYTES, { noFollow = false, label = absPath } = {}) {
+  const limit = Math.max(0, Math.floor(maxBytes));
+  const openFlags = fs.constants.O_RDONLY | (noFollow && fs.constants.O_NOFOLLOW ? fs.constants.O_NOFOLLOW : 0);
+  let fd;
+  try {
+    fd = fs.openSync(absPath, openFlags);
+  } catch (err) {
+    if (noFollow && err && (err.code === 'ELOOP' || err.code === 'EMLINK')) {
+      throw new SandboxPathError(`EACCES: refusing symbolic link: ${label}`);
+    }
+    throw err;
+  }
+  try {
+    const st = fs.fstatSync(fd);
+    if (st.isDirectory()) {
+      const dirErr = new Error(`EISDIR: illegal operation on a directory, read: ${label}`);
+      dirErr.code = 'EISDIR';
+      throw dirErr;
+    }
+    if (st.isFile() && st.size > limit) {
+      throw createFileTooLargeError(label, st.size, limit);
+    }
+    const chunks = [];
+    let total = 0;
+    const scratchSize = Math.min(READ_FILE_CHUNK_BYTES, Math.max(1024, limit + 1));
+    const scratch = Buffer.allocUnsafe(scratchSize);
+    while (true) {
+      const remaining = limit - total;
+      const toRead = Math.min(scratch.length, remaining + 1);
+      const bytesRead = fs.readSync(fd, scratch, 0, toRead, null);
+      if (bytesRead <= 0) break;
+      if (total + bytesRead > limit) {
+        throw createFileTooLargeError(label, total + bytesRead, limit);
+      }
+      chunks.push(Buffer.from(scratch.subarray(0, bytesRead)));
+      total += bytesRead;
+    }
+    return total === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, total);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function readFileBoundedUtf8(absPath, maxBytes = MAX_BUILTIN_READ_FILE_BYTES, opts = {}) {
+  return readFileBoundedBuffer(absPath, maxBytes, opts).toString('utf8');
+}
+
 function readInputBuffers(files, stdinBuf, state, cmdName) {
+  const maxBytes = state.maxFileReadBytes || MAX_BUILTIN_READ_FILE_BYTES;
   if (files.length === 0) {
+    if (stdinBuf.length > maxBytes) {
+      throw createFileTooLargeError(`${cmdName} <stdin>`, stdinBuf.length, maxBytes);
+    }
     return [{ name: '-', buf: stdinBuf }];
   }
   const out = [];
+  let cumulativeBytes = 0;
   for (const f of files) {
     if (f === '-') {
+      if (cumulativeBytes + stdinBuf.length > maxBytes) {
+        throw createFileTooLargeError(`${cmdName} <stdin>`, cumulativeBytes + stdinBuf.length, maxBytes);
+      }
+      cumulativeBytes += stdinBuf.length;
       out.push({ name: '-', buf: stdinBuf });
     } else {
       const abs = resolveSafePath(f, state, { allowDevNull: true });
       if (abs === '/dev/null') {
         out.push({ name: f, buf: Buffer.alloc(0) });
       } else {
-        out.push({ name: f, buf: fs.readFileSync(abs) });
+        const remaining = maxBytes - cumulativeBytes;
+        const buf = readFileBoundedBuffer(abs, remaining, { label: f });
+        cumulativeBytes += buf.length;
+        out.push({ name: f, buf });
       }
     }
   }
@@ -1669,9 +1749,17 @@ async function cmdGrepOrRg(cmdName, args, state, stdinBuf) {
 
   const out = [];
   let totalMatches = 0;
+  const maxFileBytes = state.maxFileReadBytes || MAX_BUILTIN_READ_FILE_BYTES;
 
   for (const item of filesToSearch) {
-    const buf = item.buf !== undefined ? item.buf : fs.readFileSync(item.abs);
+    const buf =
+      item.buf !== undefined
+        ? item.buf.length > maxFileBytes
+          ? (() => {
+              throw createFileTooLargeError(`${cmdName} <stdin>`, item.buf.length, maxFileBytes);
+            })()
+          : item.buf
+        : readFileBoundedBuffer(item.abs, maxFileBytes, { label: item.display || item.abs });
     const lines = splitLinesPreserve(buf.toString('utf8'));
     const matchedIndices = [];
     for (let idx = 0; idx < lines.length; idx += 1) {
@@ -1990,7 +2078,7 @@ function expandTrSet(spec) {
   return chars;
 }
 
-function cmdTr(args, _state, stdinBuf) {
+function cmdTr(args, state, stdinBuf) {
   let del = false;
   let squeeze = false;
   let complement = false;
@@ -2007,6 +2095,10 @@ function cmdTr(args, _state, stdinBuf) {
     }
   }
   if (sets.length === 0) return makeResult(1, '', 'tr: missing operand\n');
+  const maxFileBytes = state?.maxFileReadBytes || MAX_BUILTIN_READ_FILE_BYTES;
+  if (stdinBuf.length > maxFileBytes) {
+    throw createFileTooLargeError('tr <stdin>', stdinBuf.length, maxFileBytes);
+  }
   const set1 = expandTrSet(sets[0]);
   const set1Lookup = new Set(set1);
   const set2 = sets[1] ? expandTrSet(sets[1]) : [];
@@ -2209,9 +2301,10 @@ function cmdSed(args, state, stdinBuf) {
   };
 
   if (inPlace && files.length > 0) {
+    const maxFileBytes = state.maxFileReadBytes || MAX_BUILTIN_READ_FILE_BYTES;
     for (const f of files) {
       const abs = validateSafeWriteTarget(f, state, f);
-      const updated = runOnText(fs.readFileSync(abs, 'utf8'));
+      const updated = runOnText(readFileBoundedUtf8(abs, maxFileBytes, { label: f }));
       fs.writeFileSync(abs, updated, 'utf8');
     }
     return makeResult(0);
@@ -2493,9 +2586,15 @@ function cmdDiff(args, state, stdinBuf) {
   }
   if (files.length < 2) return makeResult(2, '', 'diff: missing file operand\n');
 
+  const maxFileBytes = state.maxFileReadBytes || MAX_BUILTIN_READ_FILE_BYTES;
   const readFile = (f) => {
-    if (f === '-') return stdinBuf.toString('utf8');
-    return fs.readFileSync(resolveSafePath(f, state), 'utf8');
+    if (f === '-') {
+      if (stdinBuf.length > maxFileBytes) {
+        throw createFileTooLargeError('diff <stdin>', stdinBuf.length, maxFileBytes);
+      }
+      return stdinBuf.toString('utf8');
+    }
+    return readFileBoundedUtf8(resolveSafePath(f, state), maxFileBytes, { label: f });
   };
 
   const aLines = splitLinesPreserve(readFile(files[0]));
@@ -3243,12 +3342,33 @@ function cmdHash(cmdName, args, state, stdinBuf) {
 const MAX_GUNZIP_OUTPUT_BYTES = 32 * 1024 * 1024; // 32 MiB
 const MAX_TAR_ENTRIES = 10000;
 const MAX_TAR_TOTAL_BYTES = 32 * 1024 * 1024; // 32 MiB
+const MAX_TAR_DEPTH = 64;
 const MAX_CURL_BODY_BYTES = 16 * 1024 * 1024; // 16 MiB
 const MAX_CURL_REDIRECTS = 5;
+const MAX_NODE_OUTPUT_BYTES = 2 * 1024 * 1024; // 2 MiB
+const MAX_GIT_META_FILE_BYTES = 1 * 1024 * 1024; // 1 MiB
+const MAX_GIT_BRANCH_DEPTH = 32;
+const MAX_GIT_BRANCHES = 2000;
 
-const SENSITIVE_NODE_ENV_PREFIXES = ['IOS_NATIVE_RPC_', 'IOS_SUPERVISOR_', 'GBRIDGE_'];
+const SENSITIVE_NODE_ENV_PREFIXES = ['IOS_NATIVE_RPC_', 'IOS_SUPERVISOR_', 'GRASSBAG_IOS_SUPERVISOR_', 'GBRIDGE_'];
 const SENSITIVE_NODE_ENV_PATTERN =
-  /(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|COOKIE|CREDENTIAL)(?:$|_)/i;
+  /(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|KEY|COOKIE|CREDENTIAL)(?:$|_)/i;
+const PYTHON_BLOCKED_RUNTIME_ENV_KEYS = new Set([
+  'PYTHONHOME',
+  'PYTHONPATH',
+  'DYLD_LIBRARY_PATH',
+  'DYLD_INSERT_LIBRARIES',
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+]);
+
+function isSensitiveSandboxEnvKey(key) {
+  const k = String(key || '');
+  const upper = k.toUpperCase();
+  if (SENSITIVE_NODE_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix))) return true;
+  if (SENSITIVE_NODE_ENV_PATTERN.test(k)) return true;
+  return false;
+}
 
 function safeGunzipSync(buf, maxOutputLength = MAX_GUNZIP_OUTPUT_BYTES) {
   return zlib.gunzipSync(buf, { maxOutputLength });
@@ -3270,14 +3390,18 @@ function cmdGzip(cmdName, args, state, stdinBuf) {
       files.push(a);
     }
   }
+  const maxInputBytes = Math.max(state.maxFileReadBytes || MAX_BUILTIN_READ_FILE_BYTES, MAX_GUNZIP_OUTPUT_BYTES);
   if (files.length === 0) {
+    if (stdinBuf.length > maxInputBytes) {
+      throw createFileTooLargeError(`${cmdName} <stdin>`, stdinBuf.length, maxInputBytes);
+    }
     const out = decompress ? safeGunzipSync(stdinBuf) : zlib.gzipSync(stdinBuf);
     return makeResult(0, out);
   }
   const outChunks = [];
   for (const f of files) {
     const abs = resolveSafePath(f, state);
-    const data = fs.readFileSync(abs);
+    const data = readFileBoundedBuffer(abs, maxInputBytes, { label: f });
     const res = decompress ? safeGunzipSync(data) : zlib.gzipSync(data);
     if (toStdout) {
       outChunks.push(res);
@@ -3435,24 +3559,54 @@ function cmdTar(args, state, stdinBuf) {
 
   if (mode === 'c') {
     if (items.length === 0) return makeResult(1, '', 'tar: Cowardly refusing to create an empty archive\n');
+    const maxEntries = state.tarMaxEntries || MAX_TAR_ENTRIES;
+    const maxTotalBytes = state.tarMaxTotalBytes || MAX_TAR_TOTAL_BYTES;
     const chunks = [];
     const out = [];
-    const addEntry = (absPath, relName) => {
+    let entryCount = 0;
+    let totalArchiveBytes = 1024; // Reserve 1024-byte EOF trailer
+
+    const addEntry = (absPath, relName, depth = 0) => {
+      if (depth > MAX_TAR_DEPTH) {
+        throw new Error(`tar: directory nesting exceeds maximum depth (${MAX_TAR_DEPTH})`);
+      }
       const st = fs.lstatSync(absPath);
       const cleanRel = relName.replace(/^\.\//, '');
       if (st.isDirectory()) {
+        entryCount += 1;
+        if (entryCount > maxEntries) {
+          throw new Error(`tar: archive exceeds maximum entry count (${maxEntries})`);
+        }
+        if (totalArchiveBytes + 512 > maxTotalBytes) {
+          throw new Error(`tar: archive exceeds maximum allowed size (${maxTotalBytes} bytes)`);
+        }
         const dirName = cleanRel.endsWith('/') ? cleanRel : `${cleanRel}/`;
         chunks.push(buildTarHeader(dirName, 0, st.mode, Math.floor(st.mtimeMs / 1000), true));
+        totalArchiveBytes += 512;
         if (verbose) out.push(dirName);
         for (const child of fs.readdirSync(absPath).sort()) {
-          addEntry(path.join(absPath, child), `${cleanRel}/${child}`);
+          addEntry(path.join(absPath, child), `${cleanRel}/${child}`, depth + 1);
         }
       } else if (st.isFile()) {
-        const data = fs.readFileSync(absPath);
+        entryCount += 1;
+        if (entryCount > maxEntries) {
+          throw new Error(`tar: archive exceeds maximum entry count (${maxEntries})`);
+        }
+        const projectedPadded = Math.ceil(st.size / 512) * 512;
+        if (totalArchiveBytes + 512 + projectedPadded > maxTotalBytes) {
+          throw new Error(`tar: archive exceeds maximum allowed size (${maxTotalBytes} bytes)`);
+        }
+        const remainingDataBudget = Math.max(0, maxTotalBytes - totalArchiveBytes - 512);
+        const data = readFileBoundedBuffer(absPath, remainingDataBudget, { noFollow: true, label: cleanRel });
+        const pad = (512 - (data.length % 512)) % 512;
+        const actualEntryBytes = 512 + data.length + pad;
+        if (totalArchiveBytes + actualEntryBytes > maxTotalBytes) {
+          throw new Error(`tar: archive exceeds maximum allowed size (${maxTotalBytes} bytes)`);
+        }
         chunks.push(buildTarHeader(cleanRel, data.length, st.mode, Math.floor(st.mtimeMs / 1000), false));
         chunks.push(data);
-        const pad = (512 - (data.length % 512)) % 512;
         if (pad > 0) chunks.push(Buffer.alloc(pad, 0));
+        totalArchiveBytes += actualEntryBytes;
         if (verbose) out.push(cleanRel);
       }
     };
@@ -3462,7 +3616,7 @@ function cmdTar(args, state, stdinBuf) {
       if (rel.startsWith('..')) {
         throw new SandboxPathError(`tar: path escapes base directory: ${item}`);
       }
-      addEntry(abs, rel || path.basename(abs));
+      addEntry(abs, rel || path.basename(abs), 0);
     }
     chunks.push(Buffer.alloc(1024, 0)); // EOF trailer
     const rawTar = Buffer.concat(chunks);
@@ -3476,10 +3630,15 @@ function cmdTar(args, state, stdinBuf) {
   }
 
   // Read archive for -t or -x
+  const maxArchiveReadBytes = state.tarMaxTotalBytes || MAX_TAR_TOTAL_BYTES;
   const rawArchive =
     archiveFile && archiveFile !== '-'
-      ? fs.readFileSync(resolveSafePath(archiveFile, state))
-      : stdinBuf;
+      ? readFileBoundedBuffer(resolveSafePath(archiveFile, state), maxArchiveReadBytes, { label: archiveFile })
+      : stdinBuf.length > maxArchiveReadBytes
+        ? (() => {
+            throw new Error(`tar: archive exceeds maximum allowed size (${maxArchiveReadBytes} bytes)`);
+          })()
+        : stdinBuf;
   const tarBuf = useGzip ? safeGunzipSync(rawArchive) : rawArchive;
   const entries = parseTarBuffer(tarBuf);
 
@@ -3518,9 +3677,27 @@ function cmdTar(args, state, stdinBuf) {
   return makeResult(0, out.length > 0 ? `${out.join('\n')}\n` : '');
 }
 
-function isBlockedIpv4Octets(a, b) {
-  // 127.0.0.0/8 (loopback), 0.0.0.0/8 (unspecified), 169.254.0.0/16 (link-local / metadata)
-  return a === 127 || a === 0 || (a === 169 && b === 254);
+function isBlockedIpv4Octets(a, b, c = 0) {
+  // 0.0.0.0/8 (unspecified), 10.0.0.0/8 (RFC 1918), 127.0.0.0/8 (loopback)
+  if (a === 0 || a === 10 || a === 127) return true;
+  // 100.64.0.0/10 (RFC 6598 CGNAT & Alibaba Cloud IMDS 100.100.100.200)
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  // 169.254.0.0/16 (link-local & AWS/GCP/Azure IMDS 169.254.169.254)
+  if (a === 169 && b === 254) return true;
+  // 172.16.0.0/12 (RFC 1918)
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  // 192.0.0.0/24 (IETF Protocol Assignments), 192.0.2.0/24 (TEST-NET-1), 192.88.99.0/24 (6to4 Relay Anycast)
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 192 && b === 88 && c === 99) return true;
+  // 192.168.0.0/16 (RFC 1918)
+  if (a === 192 && b === 168) return true;
+  // 198.18.0.0/15 (Benchmarking), 198.51.100.0/24 (TEST-NET-2), 203.0.113.0/24 (TEST-NET-3)
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  // 224.0.0.0/4 (Multicast) & 240.0.0.0/4 (Reserved / Broadcast)
+  if (a >= 224) return true;
+  return false;
 }
 
 function parseIpv4Octets(host) {
@@ -3532,11 +3709,15 @@ function parseIpv4Octets(host) {
 }
 
 function parseIpv6Groups(rawHost) {
-  let host = rawHost;
+  let host = String(rawHost || '').trim().toLowerCase();
+  if (host.startsWith('[') && host.endsWith(']')) {
+    host = host.slice(1, -1);
+  }
   const zoneIdx = host.indexOf('%');
   if (zoneIdx >= 0) host = host.slice(0, zoneIdx);
+  if (!host || !host.includes(':')) return null;
 
-  // Convert trailing embedded IPv4 (e.g. ::ffff:127.0.0.1) to two 16-bit hex groups
+  // Convert trailing embedded IPv4 (e.g. ::ffff:127.0.0.1, ::ffff:0:10.0.0.1, 64:ff9b::169.254.169.254)
   const lastColon = host.lastIndexOf(':');
   if (lastColon >= 0 && host.slice(lastColon + 1).includes('.')) {
     const v4 = parseIpv4Octets(host.slice(lastColon + 1));
@@ -3564,7 +3745,43 @@ function parseIpv6Groups(rawHost) {
   return groups;
 }
 
-function isBlockedCurlHostname(rawHostname) {
+function isBlockedIpv6Groups(g) {
+  const [h0, h1, h2, h3, h4, h5, h6, h7] = g;
+  // Unspecified (::/128), Loopback (::1/128), and deprecated IPv4-compatible (::/96)
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) return true;
+  // IPv4-mapped IPv6 (::ffff:0:0/96)
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff) {
+    return isBlockedIpv4Octets((h6 >> 8) & 0xff, h6 & 0xff, (h7 >> 8) & 0xff);
+  }
+  // IPv4-translated / SIIT (::ffff:0:0:0/96, RFC 2765)
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0xffff && h5 === 0) return true;
+  // Discard-Only (100::/64, RFC 6666)
+  if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) return true;
+  // NAT64 Well-Known Prefix (64:ff9b::/96, RFC 6052)
+  if (h0 === 0x0064 && h1 === 0xff9b && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) return true;
+  // NAT64 Local-Use Prefix (64:ff9b:1::/48, RFC 8215)
+  if (h0 === 0x0064 && h1 === 0xff9b && h2 === 0x0001) return true;
+  // Teredo (2001:0000::/32, RFC 4380)
+  if (h0 === 0x2001 && h1 === 0x0000) return true;
+  // Benchmarking (2001:2::/48), ORCHID (2001:10::/28, 2001:20::/28), Documentation (2001:db8::/32)
+  if (h0 === 0x2001 && h1 === 0x0002 && h2 === 0x0000) return true;
+  if (h0 === 0x2001 && ((h1 & 0xfff0) === 0x0010 || (h1 & 0xfff0) === 0x0020)) return true;
+  if (h0 === 0x2001 && h1 === 0x0db8) return true;
+  // 6to4 (2002::/16, RFC 3056)
+  if (h0 === 0x2002) return true;
+  // ULA including AWS IPv6 IMDS fd00:ec2::254 (fc00::/7), Link-Local (fe80::/10), Site-Local (fec0::/10), Multicast (ff00::/8)
+  if (
+    (h0 & 0xfe00) === 0xfc00 ||
+    (h0 & 0xffc0) === 0xfe80 ||
+    (h0 & 0xffc0) === 0xfec0 ||
+    (h0 & 0xff00) === 0xff00
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function normalizeCurlHost(rawHostname) {
   let host = String(rawHostname || '').trim().toLowerCase();
   if (host.startsWith('[') && host.endsWith(']')) {
     host = host.slice(1, -1);
@@ -3572,41 +3789,67 @@ function isBlockedCurlHostname(rawHostname) {
   while (host.endsWith('.')) {
     host = host.slice(0, -1);
   }
+  return host;
+}
+
+function isLoopbackCurlTarget(rawHostname) {
+  const host = normalizeCurlHost(rawHostname);
+  if (!host) return false;
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === 'ip6-localhost' ||
+    host === 'ip6-loopback'
+  ) {
+    return true;
+  }
+  const v4 = parseIpv4Octets(host);
+  if (v4) return v4[0] === 127;
+  if (host.includes(':')) {
+    const g = parseIpv6Groups(host);
+    if (!g) return false;
+    return g.slice(0, 7).every((v) => v === 0) && g[7] === 1;
+  }
+  return false;
+}
+
+function isBlockedCurlHostname(rawHostname, { allowLoopback = false } = {}) {
+  const host = normalizeCurlHost(rawHostname);
   if (!host) return true;
+  if (allowLoopback && isLoopbackCurlTarget(host)) {
+    return false;
+  }
 
   if (
     host === 'localhost' ||
     host.endsWith('.localhost') ||
     host === 'ip6-localhost' ||
     host === 'ip6-loopback' ||
-    host === 'metadata.google.internal'
+    host === 'local' ||
+    host.endsWith('.local') ||
+    host === 'internal' ||
+    host.endsWith('.internal') ||
+    host === 'metadata.goog' ||
+    host.endsWith('.metadata.goog') ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata.azure.internal' ||
+    host === 'metadata' ||
+    host === 'instance-data' ||
+    host === 'home.arpa' ||
+    host.endsWith('.home.arpa')
   ) {
     return true;
   }
 
   const v4 = parseIpv4Octets(host);
   if (v4) {
-    return isBlockedIpv4Octets(v4[0], v4[1]);
+    return isBlockedIpv4Octets(v4[0], v4[1], v4[2]);
   }
 
   if (host.includes(':')) {
     const g = parseIpv6Groups(host);
     if (!g) return true; // Fail-closed on malformed IPv6 literal
-    const allZero = g.every((v) => v === 0);
-    if (allZero) return true; // ::
-    const isLoopback = g.slice(0, 7).every((v) => v === 0) && g[7] === 1;
-    if (isLoopback) return true; // ::1
-    if ((g[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-
-    // IPv4-mapped ::ffff:0:0/96, IPv4-compatible ::/96, or NAT64 64:ff9b::/96
-    const isV4Mapped = g.slice(0, 5).every((v) => v === 0) && g[5] === 0xffff;
-    const isV4Compat = g.slice(0, 6).every((v) => v === 0);
-    const isNat64 = g[0] === 0x0064 && g[1] === 0xff9b && g.slice(2, 6).every((v) => v === 0);
-    if (isV4Mapped || isV4Compat || isNat64) {
-      const a = (g[6] >> 8) & 0xff;
-      const b = g[6] & 0xff;
-      return isBlockedIpv4Octets(a, b);
-    }
+    return isBlockedIpv6Groups(g);
   }
 
   return false;
@@ -3625,16 +3868,375 @@ function normalizeAndValidateCurlUrl(rawUrl, allowLoopback = false) {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     return { ok: false, error: `curl: (1) unsupported protocol "${parsed.protocol}" (only http/https allowed)` };
   }
-  if (!allowLoopback && isBlockedCurlHostname(parsed.hostname)) {
+  if (isBlockedCurlHostname(parsed.hostname, { allowLoopback })) {
     return {
       ok: false,
-      error: `curl: (7) blocked SSRF target (loopback/link-local address denied): ${parsed.hostname}`,
+      error: `curl: (7) blocked SSRF target (private/loopback/metadata address denied): ${parsed.hostname}`,
     };
   }
   return { ok: true, url: parsed };
 }
 
+function racePromiseWithAbort(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(signal.reason || new Error('curl: aborted'));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason || new Error('curl: aborted'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+async function resolveAndValidateCurlHost(
+  parsedUrl,
+  { allowLoopback = false, dnsLookup = dns.promises.lookup, signal } = {},
+) {
+  const host = normalizeCurlHost(parsedUrl.hostname);
+  if (isBlockedCurlHostname(host, { allowLoopback })) {
+    return {
+      ok: false,
+      error: `curl: (7) blocked SSRF target (private/loopback/metadata address denied): ${parsedUrl.hostname}`,
+    };
+  }
+
+  const ipv4 = parseIpv4Octets(host);
+  const ipv6 = !ipv4 && host.includes(':') ? parseIpv6Groups(host) : null;
+  if (ipv4 || ipv6) {
+    return {
+      ok: true,
+      resolved: {
+        address: host,
+        family: ipv4 ? 4 : 6,
+        servername: undefined,
+        isIpLiteral: true,
+      },
+    };
+  }
+
+  let records;
+  try {
+    records = await racePromiseWithAbort(dnsLookup(host, { all: true, verbatim: true }), signal);
+  } catch (err) {
+    return {
+      ok: false,
+      error: `curl: (6) Could not resolve host: ${host} (${err instanceof Error ? err.message : String(err)})`,
+    };
+  }
+
+  if (!Array.isArray(records) || records.length === 0) {
+    return { ok: false, error: `curl: (6) Could not resolve host: ${host}` };
+  }
+
+  const expectLoopbackOnly = allowLoopback && isLoopbackCurlTarget(host);
+  let firstValid = null;
+
+  for (const rec of records) {
+    const rawAddr = typeof rec === 'string' ? rec : rec?.address;
+    const addr = normalizeCurlHost(rawAddr);
+    const addrV4 = parseIpv4Octets(addr);
+    const addrV6 = !addrV4 && addr.includes(':') ? parseIpv6Groups(addr) : null;
+    if (!addr || (!addrV4 && !addrV6)) {
+      return {
+        ok: false,
+        error: `curl: (7) blocked SSRF target (DNS returned invalid address for ${host}): ${rawAddr}`,
+      };
+    }
+    if (expectLoopbackOnly) {
+      if (!isLoopbackCurlTarget(addr)) {
+        return {
+          ok: false,
+          error: `curl: (7) blocked SSRF target (loopback host resolved to non-loopback address ${addr}): ${host}`,
+        };
+      }
+    } else if (isBlockedCurlHostname(addr, { allowLoopback: false })) {
+      return {
+        ok: false,
+        error: `curl: (7) blocked SSRF target (DNS resolved to disallowed address ${addr}): ${host}`,
+      };
+    }
+    if (!firstValid) {
+      const fam =
+        typeof rec === 'object' && (rec.family === 4 || rec.family === 6)
+          ? rec.family
+          : addrV6
+            ? 6
+            : 4;
+      firstValid = { address: addr, family: fam };
+    }
+  }
+
+  return {
+    ok: true,
+    resolved: {
+      address: firstValid.address,
+      family: firstValid.family,
+      servername: host,
+      isIpLiteral: false,
+    },
+  };
+}
+
+function performPinnedCurlRequest(
+  parsedUrl,
+  {
+    method = 'GET',
+    headers = {},
+    body,
+    signal,
+    resolved,
+    httpRequest = http.request,
+    httpsRequest = https.request,
+  },
+) {
+  const isHttps = parsedUrl.protocol === 'https:';
+  const transport = isHttps ? httpsRequest : httpRequest;
+
+  const reqHeaders = {};
+  let hasHostHeader = false;
+  let hasContentLength = false;
+  for (const [k, v] of Object.entries(headers || {})) {
+    if (v === undefined) continue;
+    const lower = k.toLowerCase();
+    if (lower === 'host') hasHostHeader = true;
+    if (lower === 'content-length') hasContentLength = true;
+    reqHeaders[k] = v;
+  }
+  if (!hasHostHeader) {
+    reqHeaders.Host = parsedUrl.host;
+  }
+
+  const bodyBuf =
+    body === undefined ? null : Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
+  if (bodyBuf !== null && !hasContentLength) {
+    reqHeaders['Content-Length'] = String(bodyBuf.length);
+  }
+
+  const reqOptions = {
+    protocol: parsedUrl.protocol,
+    hostname: resolved.address,
+    host: resolved.address,
+    port: parsedUrl.port ? Number(parsedUrl.port) : isHttps ? 443 : 80,
+    family: resolved.family,
+    path: `${parsedUrl.pathname}${parsedUrl.search}`,
+    method,
+    headers: reqHeaders,
+    lookup: (_hostname, opts, cb) => {
+      if (typeof opts === 'function') {
+        opts(null, resolved.address, resolved.family);
+        return;
+      }
+      if (opts && opts.all) {
+        cb(null, [{ address: resolved.address, family: resolved.family }]);
+        return;
+      }
+      cb(null, resolved.address, resolved.family);
+    },
+  };
+  if (isHttps && resolved.servername) {
+    reqOptions.servername = resolved.servername;
+  }
+
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason || new Error('curl: aborted'));
+      return;
+    }
+
+    let settled = false;
+    let req = null;
+
+    const cleanup = () => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+
+    const onAbort = () => {
+      const err = signal.reason || new Error('curl: aborted');
+      if (req && !req.destroyed) req.destroy(err);
+      cleanup();
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    try {
+      req = transport(reqOptions, (incoming) => {
+        cleanup();
+        if (settled) {
+          try {
+            incoming.destroy();
+          } catch {}
+          return;
+        }
+        settled = true;
+        if (typeof incoming.pause === 'function') {
+          incoming.pause();
+        }
+
+        const resHeaders = new Headers();
+        if (Array.isArray(incoming.rawHeaders)) {
+          for (let i = 0; i + 1 < incoming.rawHeaders.length; i += 2) {
+            try {
+              resHeaders.append(incoming.rawHeaders[i], incoming.rawHeaders[i + 1]);
+            } catch {}
+          }
+        } else if (incoming.headers && typeof incoming.headers === 'object') {
+          for (const [k, v] of Object.entries(incoming.headers)) {
+            if (v === undefined) continue;
+            try {
+              if (Array.isArray(v)) {
+                for (const item of v) resHeaders.append(k, String(item));
+              } else {
+                resHeaders.append(k, String(v));
+              }
+            } catch {}
+          }
+        }
+
+        let bodyConsumed = false;
+        let bodyCancelled = false;
+        const cancelBody = () => {
+          if (bodyCancelled) return;
+          bodyCancelled = true;
+          try {
+            incoming.destroy();
+          } catch {}
+          try {
+            if (req && !req.destroyed) req.destroy();
+          } catch {}
+        };
+
+        const readBodyWithLimit = (limitBytes) => {
+          if (bodyConsumed) {
+            return Promise.resolve({ exceeded: false, buffer: Buffer.alloc(0) });
+          }
+          bodyConsumed = true;
+          const contentLengthRaw = resHeaders.get('content-length');
+          if (contentLengthRaw) {
+            const declared = Number.parseInt(contentLengthRaw, 10);
+            if (Number.isFinite(declared) && declared > limitBytes) {
+              cancelBody();
+              return Promise.resolve({ exceeded: true, buffer: Buffer.alloc(0) });
+            }
+          }
+          if (incoming.readableEnded) {
+            return Promise.resolve({ exceeded: false, buffer: Buffer.alloc(0) });
+          }
+          return new Promise((resolveBody, rejectBody) => {
+            const chunks = [];
+            let total = 0;
+            let done = false;
+            const finishBody = (err, val) => {
+              if (done) return;
+              done = true;
+              if (signal) signal.removeEventListener('abort', onBodyAbort);
+              if (err) rejectBody(err);
+              else resolveBody(val);
+            };
+            const onBodyAbort = () => {
+              cancelBody();
+              finishBody(signal.reason || new Error('curl: aborted'));
+            };
+            if (signal?.aborted) {
+              onBodyAbort();
+              return;
+            }
+            if (signal) {
+              signal.addEventListener('abort', onBodyAbort, { once: true });
+            }
+            incoming.on('data', (chunk) => {
+              if (done) return;
+              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+              if (total + buf.length > limitBytes) {
+                const remaining = limitBytes - total;
+                if (remaining > 0) {
+                  chunks.push(buf.subarray(0, remaining));
+                  total += remaining;
+                }
+                cancelBody();
+                finishBody(null, { exceeded: true, buffer: Buffer.concat(chunks, total) });
+                return;
+              }
+              chunks.push(buf);
+              total += buf.length;
+            });
+            incoming.on('end', () => {
+              finishBody(null, { exceeded: false, buffer: Buffer.concat(chunks, total) });
+            });
+            incoming.on('error', (err) => {
+              if (bodyCancelled) {
+                finishBody(null, { exceeded: true, buffer: Buffer.concat(chunks, total) });
+              } else {
+                finishBody(err);
+              }
+            });
+            incoming.on('close', () => {
+              if (!done) {
+                if (incoming.complete) {
+                  finishBody(null, { exceeded: false, buffer: Buffer.concat(chunks, total) });
+                } else if (bodyCancelled) {
+                  finishBody(null, { exceeded: true, buffer: Buffer.concat(chunks, total) });
+                } else {
+                  finishBody(new Error('curl: connection closed prematurely'));
+                }
+              }
+            });
+            if (typeof incoming.resume === 'function') {
+              incoming.resume();
+            }
+          });
+        };
+
+        resolve({
+          status: incoming.statusCode || 0,
+          statusText: incoming.statusMessage || '',
+          headers: resHeaders,
+          body: { cancel: cancelBody },
+          _readBodyWithLimit: readBodyWithLimit,
+        });
+      });
+
+      req.on('error', (err) => {
+        cleanup();
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      });
+
+      if (bodyBuf !== null) {
+        req.write(bodyBuf);
+      }
+      req.end();
+    } catch (err) {
+      cleanup();
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    }
+  });
+}
+
 async function readResponseBodyWithLimit(resp, maxBytes) {
+  if (typeof resp._readBodyWithLimit === 'function') {
+    return await resp._readBodyWithLimit(maxBytes);
+  }
   const contentLengthRaw = resp.headers?.get?.('content-length');
   if (contentLengthRaw) {
     const declared = Number.parseInt(contentLengthRaw, 10);
@@ -3729,7 +4331,8 @@ async function cmdCurl(args, state) {
   if (!url) return makeResult(2, '', 'curl: no URL specified\n');
 
   const allowLoopback = Boolean(state.allowLoopbackCurl);
-  const fetchFn = state.curlFetch || fetch;
+  const customFetch = state.curlFetch || null;
+  const customDnsLookup = state.curlDnsLookup || null;
   const maxBytes = state.curlMaxBytes || MAX_CURL_BODY_BYTES;
 
   const initialCheck = normalizeAndValidateCurlUrl(url, allowLoopback);
@@ -3752,13 +4355,43 @@ async function cmdCurl(args, state) {
   let resp = null;
 
   for (let hop = 0; ; hop += 1) {
-    resp = await fetchFn(currentUrl.href, {
-      method: currentMethod,
-      headers: currentHeaders,
-      body: currentBody,
-      redirect: 'manual',
-      signal,
-    });
+    if (customFetch) {
+      if (customDnsLookup) {
+        const dnsCheck = await resolveAndValidateCurlHost(currentUrl, {
+          allowLoopback,
+          dnsLookup: customDnsLookup,
+          signal,
+        });
+        if (!dnsCheck.ok) {
+          return makeResult(1, '', `${dnsCheck.error}\n`);
+        }
+      }
+      resp = await customFetch(currentUrl.href, {
+        method: currentMethod,
+        headers: currentHeaders,
+        body: currentBody,
+        redirect: 'manual',
+        signal,
+      });
+    } else {
+      const dnsCheck = await resolveAndValidateCurlHost(currentUrl, {
+        allowLoopback,
+        dnsLookup: customDnsLookup || dns.promises.lookup,
+        signal,
+      });
+      if (!dnsCheck.ok) {
+        return makeResult(1, '', `${dnsCheck.error}\n`);
+      }
+      resp = await performPinnedCurlRequest(currentUrl, {
+        method: currentMethod,
+        headers: currentHeaders,
+        body: currentBody,
+        signal,
+        resolved: dnsCheck.resolved,
+        httpRequest: state.curlHttpRequest || http.request,
+        httpsRequest: state.curlHttpsRequest || https.request,
+      });
+    }
 
     const isRedirect =
       resp.status === 301 ||
@@ -3869,12 +4502,71 @@ async function cmdCurl(args, state) {
 function sanitizeNodeSandboxEnv(rawEnv = {}) {
   const safeEnv = Object.create(null);
   for (const [k, v] of Object.entries(rawEnv)) {
-    const upper = k.toUpperCase();
-    if (SENSITIVE_NODE_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix))) continue;
-    if (SENSITIVE_NODE_ENV_PATTERN.test(k)) continue;
+    if (isSensitiveSandboxEnvKey(k)) continue;
     safeEnv[k] = String(v ?? '');
   }
   return Object.freeze(safeEnv);
+}
+
+function truncateUtf8BufferSafe(buf, maxBytes) {
+  if (buf.length <= maxBytes) return buf;
+  let end = maxBytes;
+  // Walk back past any incomplete multi-byte UTF-8 sequence at the cut boundary
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  if (end > 0) {
+    const lead = buf[end - 1];
+    let seqLen = 1;
+    if ((lead & 0xe0) === 0xc0) seqLen = 2;
+    else if ((lead & 0xf0) === 0xe0) seqLen = 3;
+    else if ((lead & 0xf8) === 0xf0) seqLen = 4;
+    if (end - 1 + seqLen > maxBytes) {
+      end -= 1;
+    }
+  }
+  return buf.subarray(0, Math.max(0, end));
+}
+
+function createBoundedNodeOutputCollector(maxBytes) {
+  const chunks = [];
+  let usedBytes = 0;
+  let truncated = false;
+
+  const pushLine = (raw) => {
+    if (truncated) return;
+    const str = String(raw);
+    const sepBytes = chunks.length > 0 ? 1 : 0;
+    const avail = maxBytes - usedBytes - sepBytes;
+    if (avail <= 0) {
+      truncated = true;
+      return;
+    }
+    const candidate = str.length <= avail ? str : str.slice(0, avail);
+    const encoded = Buffer.from(candidate, 'utf8');
+    if (str.length > avail || encoded.length > avail) {
+      const safeSlice = truncateUtf8BufferSafe(encoded, avail).toString('utf8');
+      if (safeSlice.length > 0 || chunks.length === 0) {
+        chunks.push(safeSlice);
+      }
+      usedBytes = maxBytes;
+      truncated = true;
+    } else {
+      chunks.push(candidate);
+      usedBytes += sepBytes + encoded.length;
+    }
+  };
+
+  const render = () => {
+    if (chunks.length === 0 && !truncated) return '';
+    let text = chunks.length > 0 ? `${chunks.join('\n')}\n` : '';
+    if (truncated) {
+      text += `[输出已截断：超过 ${maxBytes} 字节上限 (output truncated)]\n`;
+    }
+    return text;
+  };
+
+  return { pushLine, render };
 }
 
 function cmdNode(args, state) {
@@ -3883,6 +4575,7 @@ function cmdNode(args, state) {
   }
   let code = null;
   let printResult = false;
+  const maxFileBytes = state.maxFileReadBytes || MAX_BUILTIN_READ_FILE_BYTES;
   for (let i = 0; i < args.length; i += 1) {
     const a = args[i];
     if ((a === '-e' || a === '--eval') && i + 1 < args.length) {
@@ -3896,7 +4589,7 @@ function cmdNode(args, state) {
     }
     if (!a.startsWith('-')) {
       const abs = resolveSafePath(a, state);
-      code = fs.readFileSync(abs, 'utf8');
+      code = readFileBoundedUtf8(abs, maxFileBytes, { label: a });
       break;
     }
   }
@@ -3904,8 +4597,9 @@ function cmdNode(args, state) {
     return makeResult(1, '', 'node: interactive REPL is unavailable in non-TTY mode; use `node -e "<code>"`\n');
   }
 
-  const outLines = [];
-  const errLines = [];
+  const maxOutBytes = state.nodeMaxOutputBytes || MAX_NODE_OUTPUT_BYTES;
+  const outCollector = createBoundedNodeOutputCollector(maxOutBytes);
+  const errCollector = createBoundedNodeOutputCollector(maxOutBytes);
 
   const sandbox = Object.create(null);
   const ctx = vm.createContext(sandbox, {
@@ -3915,14 +4609,14 @@ function cmdNode(args, state) {
   const emitOut = Object.freeze(
     Object.setPrototypeOf((line) => {
       try {
-        outLines.push(String(line));
+        outCollector.pushLine(line);
       } catch {}
     }, null),
   );
   const emitErr = Object.freeze(
     Object.setPrototypeOf((line) => {
       try {
-        errLines.push(String(line));
+        errCollector.pushLine(line);
       } catch {}
     }, null),
   );
@@ -4012,41 +4706,120 @@ function cmdNode(args, state) {
   const val = vm.runInContext(code, ctx, { timeout: 5000 });
   if (printResult) {
     if (typeof val === 'string') {
-      outLines.push(val);
+      outCollector.pushLine(val);
     } else {
       try {
         const serialized = JSON.stringify(val);
-        outLines.push(serialized === undefined ? String(val) : serialized);
+        outCollector.pushLine(serialized === undefined ? String(val) : serialized);
       } catch {
-        outLines.push(String(val));
+        outCollector.pushLine(String(val));
       }
     }
   }
-  return makeResult(
-    0,
-    outLines.length > 0 ? `${outLines.join('\n')}\n` : '',
-    errLines.length > 0 ? `${errLines.join('\n')}\n` : '',
-  );
+  return makeResult(0, outCollector.render(), errCollector.render());
 }
 
 // ============================================================================
 // Read-only Local `git` Support (reads `.git/HEAD`, refs, config directly)
 // ============================================================================
 
+function resolveCanonicalGitDir(gitDir, allowedRoots) {
+  let realGitDir;
+  try {
+    realGitDir = fs.realpathSync(gitDir);
+  } catch {
+    throw new SandboxPathError(`git: invalid git directory: ${gitDir}`);
+  }
+  if (!isWithinAllowedRoots(realGitDir, allowedRoots)) {
+    throw new SandboxPathError(`git: EACCES: git directory outside sandbox root: ${gitDir}`);
+  }
+  return realGitDir;
+}
+
+function validateSafeGitRelPath(relPath) {
+  const raw = String(relPath ?? '');
+  if (!raw || raw.includes('\0') || raw.includes('\\') || path.isAbsolute(raw)) {
+    throw new SandboxPathError(`git: EACCES: unsafe git metadata path: ${relPath}`);
+  }
+  const segments = raw.split('/');
+  if (segments.length === 0 || segments.some((s) => s === '' || s === '.' || s === '..')) {
+    throw new SandboxPathError(`git: EACCES: path traversal outside git directory: ${relPath}`);
+  }
+  return segments;
+}
+
+function readSafeGitMetaFile(gitDir, relPath, allowedRoots, maxBytes = MAX_GIT_META_FILE_BYTES) {
+  const baseDir = resolveCanonicalGitDir(gitDir, allowedRoots);
+  const segments = validateSafeGitRelPath(relPath);
+
+  let current = baseDir;
+  for (let i = 0; i < segments.length; i += 1) {
+    current = path.join(current, segments[i]);
+    let st;
+    try {
+      st = fs.lstatSync(current);
+    } catch (err) {
+      if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+        return null;
+      }
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      throw new SandboxPathError(`git: EACCES: refusing symbolic link in git metadata: ${relPath}`);
+    }
+    const isLast = i === segments.length - 1;
+    if (!isLast && !st.isDirectory()) {
+      return null;
+    }
+    if (isLast && !st.isFile()) {
+      return null;
+    }
+  }
+
+  let realFile;
+  try {
+    realFile = fs.realpathSync(current);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return null;
+    throw err;
+  }
+  if (!isPathWithinBase(realFile, baseDir) || !isWithinAllowedRoots(realFile, allowedRoots)) {
+    throw new SandboxPathError(`git: EACCES: metadata path escapes git directory: ${relPath}`);
+  }
+  return readFileBoundedUtf8(realFile, maxBytes, { noFollow: true, label: `.git/${relPath}` });
+}
+
 function findGitDir(startDir, allowedRoots) {
   let cur = startDir;
   while (isWithinAllowedRoots(cur, allowedRoots)) {
     const candidate = path.join(cur, '.git');
-    if (fs.existsSync(candidate)) {
-      const st = fs.lstatSync(candidate);
-      if (st.isDirectory()) return { gitDir: candidate, workTree: cur };
-      if (st.isFile()) {
-        const content = fs.readFileSync(candidate, 'utf8').trim();
+    let st = null;
+    try {
+      st = fs.lstatSync(candidate);
+    } catch {
+      st = null;
+    }
+    if (st) {
+      if (st.isDirectory()) {
+        const realGit = safeRealpath(candidate);
+        if (isWithinAllowedRoots(realGit, allowedRoots)) {
+          return { gitDir: realGit, workTree: cur };
+        }
+      } else if (st.isFile()) {
+        const content = readFileBoundedUtf8(candidate, MAX_GIT_META_FILE_BYTES, {
+          noFollow: true,
+          label: '.git',
+        }).trim();
         const m = /^gitdir:\s*(.+)$/.exec(content);
         if (m) {
           const resolved = canonicalizePath(path.resolve(cur, m[1].trim()));
           if (isWithinAllowedRoots(resolved, allowedRoots)) {
-            return { gitDir: resolved, workTree: cur };
+            try {
+              const gst = fs.statSync(resolved);
+              if (gst.isDirectory()) {
+                return { gitDir: fs.realpathSync(resolved), workTree: cur };
+              }
+            } catch {}
           }
         }
       }
@@ -4058,14 +4831,15 @@ function findGitDir(startDir, allowedRoots) {
   return null;
 }
 
-function readGitRef(gitDir, refName) {
-  const loosePath = path.join(gitDir, refName);
-  if (fs.existsSync(loosePath) && fs.statSync(loosePath).isFile()) {
-    return fs.readFileSync(loosePath, 'utf8').trim();
+function readGitRef(gitDir, refName, allowedRoots) {
+  validateSafeGitRelPath(refName);
+  const looseContent = readSafeGitMetaFile(gitDir, refName, allowedRoots);
+  if (looseContent !== null) {
+    return looseContent.trim();
   }
-  const packedPath = path.join(gitDir, 'packed-refs');
-  if (fs.existsSync(packedPath)) {
-    for (const line of splitLinesPreserve(fs.readFileSync(packedPath, 'utf8'))) {
+  const packedContent = readSafeGitMetaFile(gitDir, 'packed-refs', allowedRoots);
+  if (packedContent !== null) {
+    for (const line of splitLinesPreserve(packedContent)) {
       if (line.startsWith('#') || line.startsWith('^')) continue;
       const parts = line.trim().split(/\s+/);
       if (parts.length >= 2 && parts[1] === refName) return parts[0];
@@ -4074,25 +4848,26 @@ function readGitRef(gitDir, refName) {
   return null;
 }
 
-function readGitHead(gitDir) {
-  const headPath = path.join(gitDir, 'HEAD');
-  if (!fs.existsSync(headPath)) return { branch: null, sha: null };
-  const raw = fs.readFileSync(headPath, 'utf8').trim();
+function readGitHead(gitDir, allowedRoots) {
+  const headContent = readSafeGitMetaFile(gitDir, 'HEAD', allowedRoots);
+  if (headContent === null) return { branch: null, sha: null };
+  const raw = headContent.trim();
   const sym = /^ref:\s*(.+)$/.exec(raw);
   if (sym) {
     const ref = sym[1].trim();
+    const sha = readGitRef(gitDir, ref, allowedRoots);
     const branch = ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : ref;
-    return { branch, ref, sha: readGitRef(gitDir, ref) };
+    return { branch, ref, sha };
   }
   return { branch: null, ref: null, sha: raw };
 }
 
-function parseGitConfig(gitDir) {
-  const cfgPath = path.join(gitDir, 'config');
+function parseGitConfig(gitDir, allowedRoots) {
   const map = new Map();
-  if (!fs.existsSync(cfgPath)) return map;
+  const cfgContent = readSafeGitMetaFile(gitDir, 'config', allowedRoots);
+  if (cfgContent === null) return map;
   let section = '';
-  for (const rawLine of splitLinesPreserve(fs.readFileSync(cfgPath, 'utf8'))) {
+  for (const rawLine of splitLinesPreserve(cfgContent)) {
     const line = rawLine.trim();
     if (!line || line.startsWith('#') || line.startsWith(';')) continue;
     const sec = /^\[([A-Za-z0-9-]+)(?:\s+"([^"]+)")?\]$/.exec(line);
@@ -4109,22 +4884,72 @@ function parseGitConfig(gitDir) {
   return map;
 }
 
-function listGitBranches(gitDir) {
+function listGitBranches(gitDir, allowedRoots) {
+  const baseDir = resolveCanonicalGitDir(gitDir, allowedRoots);
   const branches = new Set();
-  const headsDir = path.join(gitDir, 'refs', 'heads');
-  const walk = (dir, prefix) => {
-    if (!fs.existsSync(dir)) return;
-    for (const name of fs.readdirSync(dir)) {
+
+  const refsDir = path.join(baseDir, 'refs');
+  const headsDir = path.join(refsDir, 'heads');
+  let canWalkHeads = false;
+  try {
+    const refsSt = fs.lstatSync(refsDir);
+    if (refsSt.isSymbolicLink()) {
+      throw new SandboxPathError('git: EACCES: refusing symbolic link in git metadata: refs');
+    }
+    if (refsSt.isDirectory()) {
+      const headsSt = fs.lstatSync(headsDir);
+      if (headsSt.isSymbolicLink()) {
+        throw new SandboxPathError('git: EACCES: refusing symbolic link in git metadata: refs/heads');
+      }
+      if (headsSt.isDirectory()) {
+        const realHeads = fs.realpathSync(headsDir);
+        if (!isPathWithinBase(realHeads, baseDir) || !isWithinAllowedRoots(realHeads, allowedRoots)) {
+          throw new SandboxPathError('git: EACCES: refs/heads escapes git directory');
+        }
+        canWalkHeads = true;
+      }
+    }
+  } catch (err) {
+    if (err instanceof SandboxPathError) throw err;
+    canWalkHeads = false;
+  }
+
+  const walk = (dir, prefix, depth) => {
+    if (depth > MAX_GIT_BRANCH_DEPTH || branches.size >= MAX_GIT_BRANCHES) return;
+    let names;
+    try {
+      names = fs.readdirSync(dir).sort();
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      if (branches.size >= MAX_GIT_BRANCHES) return;
       const full = path.join(dir, name);
+      let st;
+      try {
+        st = fs.lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue; // Never follow symlinks inside refs/heads
       const rel = prefix ? `${prefix}/${name}` : name;
-      if (fs.statSync(full).isDirectory()) walk(full, rel);
-      else branches.add(rel);
+      if (st.isDirectory()) {
+        walk(full, rel, depth + 1);
+      } else if (st.isFile()) {
+        branches.add(rel);
+      }
     }
   };
-  walk(headsDir, '');
-  const packedPath = path.join(gitDir, 'packed-refs');
-  if (fs.existsSync(packedPath)) {
-    for (const line of splitLinesPreserve(fs.readFileSync(packedPath, 'utf8'))) {
+
+  if (canWalkHeads) {
+    walk(headsDir, '', 0);
+  }
+
+  const packedContent = readSafeGitMetaFile(baseDir, 'packed-refs', allowedRoots);
+  if (packedContent !== null) {
+    for (const line of splitLinesPreserve(packedContent)) {
+      if (branches.size >= MAX_GIT_BRANCHES) break;
+      if (line.startsWith('#') || line.startsWith('^')) continue;
       const parts = line.trim().split(/\s+/);
       if (parts.length >= 2 && parts[1].startsWith('refs/heads/')) {
         branches.add(parts[1].slice('refs/heads/'.length));
@@ -4144,7 +4969,7 @@ function cmdGit(args, state) {
 
   if (sub === 'rev-parse') {
     if (!repo) return makeResult(128, '', 'fatal: not a git repository\n');
-    const head = readGitHead(repo.gitDir);
+    const head = readGitHead(repo.gitDir, state.allowedRoots);
     if (rest.includes('--is-inside-work-tree')) return makeResult(0, 'true\n');
     if (rest.includes('--show-toplevel')) return makeResult(0, `${repo.workTree}\n`);
     if (rest.includes('--git-dir')) return makeResult(0, `${repo.gitDir}\n`);
@@ -4156,11 +4981,11 @@ function cmdGit(args, state) {
 
   if (sub === 'branch') {
     if (!repo) return makeResult(128, '', 'fatal: not a git repository\n');
-    const head = readGitHead(repo.gitDir);
+    const head = readGitHead(repo.gitDir, state.allowedRoots);
     if (rest.includes('--show-current')) {
       return makeResult(0, head.branch ? `${head.branch}\n` : '');
     }
-    const branches = listGitBranches(repo.gitDir);
+    const branches = listGitBranches(repo.gitDir, state.allowedRoots);
     if (branches.length === 0 && head.branch) branches.push(head.branch);
     const lines = branches.map((b) => `${b === head.branch ? '* ' : '  '}${b}`);
     return makeResult(0, lines.length > 0 ? `${lines.join('\n')}\n` : '');
@@ -4168,7 +4993,7 @@ function cmdGit(args, state) {
 
   if (sub === 'status') {
     if (!repo) return makeResult(128, '', 'fatal: not a git repository\n');
-    const head = readGitHead(repo.gitDir);
+    const head = readGitHead(repo.gitDir, state.allowedRoots);
     const isShort = rest.includes('--short') || rest.includes('-s');
     const showBranch = rest.includes('-b') || rest.includes('--branch');
     if (isShort) {
@@ -4182,7 +5007,7 @@ function cmdGit(args, state) {
 
   if (sub === 'config') {
     if (!repo) return makeResult(128, '', 'fatal: not a git repository\n');
-    const cfg = parseGitConfig(repo.gitDir);
+    const cfg = parseGitConfig(repo.gitDir, state.allowedRoots);
     if (rest.includes('--list') || rest.includes('-l')) {
       const lines = [...cfg.entries()].map(([k, v]) => `${k}=${v}`);
       return makeResult(0, lines.length > 0 ? `${lines.join('\n')}\n` : '');
@@ -4237,18 +5062,11 @@ function resolvePythonBridgeArgs(args, state) {
 }
 
 function buildPythonForwardEnv(env = {}) {
+  const sanitized = sanitizeNodeSandboxEnv(env);
   const out = {};
-  for (const [k, v] of Object.entries(env)) {
-    if (typeof v !== 'string') continue;
-    if (
-      k === 'IOS_NATIVE_RPC_PORT' ||
-      k === 'IOS_NATIVE_RPC_TOKEN' ||
-      k === 'GRASSBAG_IOS_SUPERVISOR_TOKEN' ||
-      k === 'PYTHONHOME' ||
-      k === 'PYTHONPATH' ||
-      k === 'DYLD_LIBRARY_PATH' ||
-      k === 'DYLD_INSERT_LIBRARIES'
-    ) {
+  for (const [k, v] of Object.entries(sanitized)) {
+    if (typeof env[k] !== 'string') continue;
+    if (PYTHON_BLOCKED_RUNTIME_ENV_KEYS.has(k) || k.toUpperCase().startsWith('DYLD_')) {
       continue;
     }
     out[k] = v;
@@ -4545,11 +5363,12 @@ async function executeSimpleCommandNode(node, state, stdinBuf) {
   // Handle input redirection `< file`
   let effectiveStdin = stdinBuf;
   try {
+    const maxFileBytes = state.maxFileReadBytes || MAX_BUILTIN_READ_FILE_BYTES;
     for (const redir of node.redirects) {
       if (redir.op === '<') {
         const target = expandWord(redir.targetWord, cmdEnv, state.lastExitCode, state.positionalArgs).text;
         const abs = resolveSafePath(target, state, { allowDevNull: true });
-        effectiveStdin = abs === '/dev/null' ? Buffer.alloc(0) : fs.readFileSync(abs);
+        effectiveStdin = abs === '/dev/null' ? Buffer.alloc(0) : readFileBoundedBuffer(abs, maxFileBytes, { label: target });
       }
     }
   } catch (err) {
@@ -4761,10 +5580,29 @@ export async function executeIosShellScript(script, options = {}) {
     disabledNotice: options.disabledNotice,
     allowLoopbackCurl: Boolean(options.allowLoopbackCurl),
     curlFetch: typeof options.curlFetch === 'function' ? options.curlFetch : null,
+    curlDnsLookup: typeof options.curlDnsLookup === 'function' ? options.curlDnsLookup : null,
+    curlHttpRequest: typeof options.curlHttpRequest === 'function' ? options.curlHttpRequest : null,
+    curlHttpsRequest: typeof options.curlHttpsRequest === 'function' ? options.curlHttpsRequest : null,
     curlMaxBytes:
       typeof options.curlMaxBytes === 'number' && options.curlMaxBytes > 0
         ? options.curlMaxBytes
         : MAX_CURL_BODY_BYTES,
+    nodeMaxOutputBytes:
+      typeof options.nodeMaxOutputBytes === 'number' && options.nodeMaxOutputBytes > 0
+        ? Math.floor(options.nodeMaxOutputBytes)
+        : MAX_NODE_OUTPUT_BYTES,
+    tarMaxTotalBytes:
+      typeof options.tarMaxTotalBytes === 'number' && options.tarMaxTotalBytes > 0
+        ? Math.floor(options.tarMaxTotalBytes)
+        : MAX_TAR_TOTAL_BYTES,
+    tarMaxEntries:
+      typeof options.tarMaxEntries === 'number' && options.tarMaxEntries > 0
+        ? Math.floor(options.tarMaxEntries)
+        : MAX_TAR_ENTRIES,
+    maxFileReadBytes:
+      typeof options.maxFileReadBytes === 'number' && options.maxFileReadBytes > 0
+        ? Math.floor(options.maxFileReadBytes)
+        : MAX_BUILTIN_READ_FILE_BYTES,
   };
   const stdinBuf = Buffer.isBuffer(options.stdin)
     ? options.stdin
@@ -4803,10 +5641,29 @@ export async function executeIosBuiltinArgv(argv, options = {}) {
     disabledNotice: options.disabledNotice,
     allowLoopbackCurl: Boolean(options.allowLoopbackCurl),
     curlFetch: typeof options.curlFetch === 'function' ? options.curlFetch : null,
+    curlDnsLookup: typeof options.curlDnsLookup === 'function' ? options.curlDnsLookup : null,
+    curlHttpRequest: typeof options.curlHttpRequest === 'function' ? options.curlHttpRequest : null,
+    curlHttpsRequest: typeof options.curlHttpsRequest === 'function' ? options.curlHttpsRequest : null,
     curlMaxBytes:
       typeof options.curlMaxBytes === 'number' && options.curlMaxBytes > 0
         ? options.curlMaxBytes
         : MAX_CURL_BODY_BYTES,
+    nodeMaxOutputBytes:
+      typeof options.nodeMaxOutputBytes === 'number' && options.nodeMaxOutputBytes > 0
+        ? Math.floor(options.nodeMaxOutputBytes)
+        : MAX_NODE_OUTPUT_BYTES,
+    tarMaxTotalBytes:
+      typeof options.tarMaxTotalBytes === 'number' && options.tarMaxTotalBytes > 0
+        ? Math.floor(options.tarMaxTotalBytes)
+        : MAX_TAR_TOTAL_BYTES,
+    tarMaxEntries:
+      typeof options.tarMaxEntries === 'number' && options.tarMaxEntries > 0
+        ? Math.floor(options.tarMaxEntries)
+        : MAX_TAR_ENTRIES,
+    maxFileReadBytes:
+      typeof options.maxFileReadBytes === 'number' && options.maxFileReadBytes > 0
+        ? Math.floor(options.maxFileReadBytes)
+        : MAX_BUILTIN_READ_FILE_BYTES,
   };
   const stdinBuf = Buffer.isBuffer(options.stdin)
     ? options.stdin

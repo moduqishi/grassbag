@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -833,6 +834,468 @@ test('gzip and tar builtins reject decompression bombs and malformed/out-of-boun
     const oobRes = await executeIosShellScript('tar -xf oob.tar', { cwd: tmp });
     assert.equal(oobRes.exitCode, 1);
     assert.match(oobRes.stderr.toString('utf8'), /out of bounds/i);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('git builtin blocks path traversal, symlink escapes, cyclic symlink branches, and oversized metadata (R54-A1)', async () => {
+  const tmp = makeTempWorkspace('gb-ios-git-sec-');
+  const outside = makeTempWorkspace('gb-ios-git-outside-');
+  try {
+    const secretFile = path.join(outside, 'secret.txt');
+    fs.writeFileSync(secretFile, 'TOP_SECRET_OUTSIDE_CONTENT\n', 'utf8');
+    fs.writeFileSync(path.join(outside, 'leaked-branch'), 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n', 'utf8');
+
+    const gitDir = path.join(tmp, '.git');
+    fs.mkdirSync(path.join(gitDir, 'refs', 'heads'), { recursive: true });
+    fs.writeFileSync(path.join(gitDir, 'refs', 'heads', 'main'), '1111111111111111111111111111111111111111\n', 'utf8');
+    fs.writeFileSync(path.join(gitDir, 'config'), '[user]\n\tname = SafeUser\n', 'utf8');
+
+    // 1. HEAD ref traversal via `..` outside .git / sandbox
+    const relEscape = path.relative(gitDir, secretFile).replace(/\\/g, '/');
+    fs.writeFileSync(path.join(gitDir, 'HEAD'), `ref: ${relEscape}\n`, 'utf8');
+    for (const cmd of ['git rev-parse HEAD', 'git status', 'git branch']) {
+      const res = await executeIosShellScript(cmd, { cwd: tmp });
+      assert.equal(res.exitCode, 1, `expected traversal rejection for ${cmd}`);
+      assert.match(res.stderr.toString('utf8'), /EACCES|path traversal|unsafe git metadata/i);
+      assert.doesNotMatch(res.stdout.toString('utf8'), /TOP_SECRET/);
+    }
+
+    // 2. HEAD ref absolute path
+    fs.writeFileSync(path.join(gitDir, 'HEAD'), `ref: ${secretFile}\n`, 'utf8');
+    const absRefRes = await executeIosShellScript('git rev-parse HEAD', { cwd: tmp });
+    assert.equal(absRefRes.exitCode, 1);
+    assert.match(absRefRes.stderr.toString('utf8'), /EACCES|unsafe git metadata/i);
+
+    // 3. Symlinked .git/HEAD -> outside secret
+    fs.unlinkSync(path.join(gitDir, 'HEAD'));
+    fs.symlinkSync(secretFile, path.join(gitDir, 'HEAD'));
+    const symHeadRes = await executeIosShellScript('git rev-parse HEAD', { cwd: tmp });
+    assert.equal(symHeadRes.exitCode, 1);
+    assert.match(symHeadRes.stderr.toString('utf8'), /symbolic link/i);
+    assert.doesNotMatch(symHeadRes.stdout.toString('utf8'), /TOP_SECRET/);
+
+    // Restore valid HEAD
+    fs.unlinkSync(path.join(gitDir, 'HEAD'));
+    fs.writeFileSync(path.join(gitDir, 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
+
+    // 4. Symlinked loose ref .git/refs/heads/main -> outside secret
+    fs.unlinkSync(path.join(gitDir, 'refs', 'heads', 'main'));
+    fs.symlinkSync(secretFile, path.join(gitDir, 'refs', 'heads', 'main'));
+    const symRefRes = await executeIosShellScript('git rev-parse HEAD', { cwd: tmp });
+    assert.equal(symRefRes.exitCode, 1);
+    assert.match(symRefRes.stderr.toString('utf8'), /symbolic link/i);
+    assert.doesNotMatch(symRefRes.stdout.toString('utf8'), /TOP_SECRET/);
+
+    // Restore valid main ref
+    fs.unlinkSync(path.join(gitDir, 'refs', 'heads', 'main'));
+    fs.writeFileSync(path.join(gitDir, 'refs', 'heads', 'main'), '1111111111111111111111111111111111111111\n', 'utf8');
+
+    // 5. Symlinked .git/config and .git/packed-refs
+    fs.unlinkSync(path.join(gitDir, 'config'));
+    fs.symlinkSync(secretFile, path.join(gitDir, 'config'));
+    const symCfgRes = await executeIosShellScript('git config --list', { cwd: tmp });
+    assert.equal(symCfgRes.exitCode, 1);
+    assert.match(symCfgRes.stderr.toString('utf8'), /symbolic link/i);
+
+    // Oversized .git/config (> 1 MiB) rejected
+    fs.unlinkSync(path.join(gitDir, 'config'));
+    fs.writeFileSync(path.join(gitDir, 'config'), `[user]\n\tname = ${'A'.repeat(1024 * 1024 + 128)}\n`, 'utf8');
+    const bigCfgRes = await executeIosShellScript('git config --get user.name', { cwd: tmp });
+    assert.equal(bigCfgRes.exitCode, 1);
+    assert.match(bigCfgRes.stderr.toString('utf8'), /file too large/i);
+
+    fs.symlinkSync(secretFile, path.join(gitDir, 'packed-refs'));
+    const symPackedRes = await executeIosShellScript('git branch', { cwd: tmp });
+    assert.equal(symPackedRes.exitCode, 1);
+    assert.match(symPackedRes.stderr.toString('utf8'), /symbolic link/i);
+    fs.unlinkSync(path.join(gitDir, 'packed-refs'));
+
+    // 6. listGitBranches uses lstatSync: ignores cyclic symlink dir & outside symlink dir without crashing/leaking
+    fs.symlinkSync(path.join(gitDir, 'refs', 'heads'), path.join(gitDir, 'refs', 'heads', 'loop'));
+    fs.symlinkSync(outside, path.join(gitDir, 'refs', 'heads', 'escape-dir'));
+    const branchLoopRes = await executeIosShellScript('git branch', { cwd: tmp });
+    assert.equal(branchLoopRes.exitCode, 0, branchLoopRes.stderr.toString('utf8'));
+    assert.equal(branchLoopRes.stdout.toString('utf8').trim(), '* main');
+    assert.doesNotMatch(branchLoopRes.stdout.toString('utf8'), /leaked-branch|loop|escape-dir/);
+    fs.unlinkSync(path.join(gitDir, 'refs', 'heads', 'loop'));
+    fs.unlinkSync(path.join(gitDir, 'refs', 'heads', 'escape-dir'));
+
+    // 7. listGitBranches depth cap (> 32) and entry count cap (2000)
+    let deepDir = path.join(gitDir, 'refs', 'heads');
+    for (let i = 0; i < 36; i += 1) {
+      deepDir = path.join(deepDir, `d${i}`);
+      fs.mkdirSync(deepDir);
+    }
+    fs.writeFileSync(path.join(deepDir, 'too-deep'), '2222222222222222222222222222222222222222\n', 'utf8');
+    const deepRes = await executeIosShellScript('git branch', { cwd: tmp });
+    assert.equal(deepRes.exitCode, 0);
+    assert.doesNotMatch(deepRes.stdout.toString('utf8'), /too-deep/);
+
+    const packedLines = [];
+    for (let i = 0; i < 2100; i += 1) {
+      packedLines.push(`3333333333333333333333333333333333333333 refs/heads/b-${String(i).padStart(4, '0')}`);
+    }
+    fs.writeFileSync(path.join(gitDir, 'packed-refs'), `${packedLines.join('\n')}\n`, 'utf8');
+    const capBranchRes = await executeIosShellScript('git branch', { cwd: tmp });
+    assert.equal(capBranchRes.exitCode, 0);
+    const listedBranches = capBranchRes.stdout.toString('utf8').trim().split('\n');
+    assert.equal(listedBranches.length, 2000);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test('curl builtin blocks RFC1918, CGNAT/IMDS, IPv6 ULA/SIIT/6to4/Teredo/NAT64, DNS SSRF, and DNS rebinding (R54-A1)', async () => {
+  const tmp = makeTempWorkspace('gb-ios-curl-r54-');
+  try {
+    // 1. Direct literal & metadata hostname blocks
+    const blockedUrls = [
+      'http://10.0.0.1/',
+      'http://10.255.255.254/',
+      'http://172.16.0.1/',
+      'http://172.31.255.254/',
+      'http://192.168.0.1/',
+      'http://192.168.1.100/',
+      'http://100.64.0.1/',
+      'http://100.100.100.200/latest/meta-data/',
+      'http://100.127.255.254/',
+      'http://[fc00::1]/',
+      'http://[fd00:ec2::254]/latest/meta-data/',
+      'http://[::ffff:10.0.0.1]/',
+      'http://[::ffff:100.100.100.200]/',
+      'http://[::ffff:192.168.1.1]/',
+      'http://[::ffff:0:10.0.0.1]/',
+      'http://[::ffff:0:169.254.169.254]/',
+      'http://[2002:0a00:0001::1]/',
+      'http://[2002:7f00:0001::1]/',
+      'http://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/',
+      'http://[64:ff9b::169.254.169.254]/',
+      'http://[64:ff9b:1::10.0.0.1]/',
+      'http://metadata.goog/computeMetadata/v1/',
+      'http://metadata.google.internal/',
+      'http://metadata.azure.internal/',
+    ];
+
+    let transportInvocations = 0;
+    const failTransport = () => {
+      transportInvocations += 1;
+      throw new Error('transport must not be called for blocked targets');
+    };
+
+    for (const target of blockedUrls) {
+      const res = await executeIosBuiltinArgv(['curl', '-s', target], {
+        cwd: tmp,
+        curlHttpRequest: failTransport,
+        curlHttpsRequest: failTransport,
+      });
+      assert.notEqual(res.exitCode, 0, `expected SSRF block for ${target}`);
+      assert.match(res.stderr.toString('utf8'), /blocked SSRF target/i);
+    }
+    assert.equal(transportInvocations, 0);
+
+    // 2. DNS resolution checking: reject if ANY returned address is private/IMDS/CGNAT/ULA/NAT64
+    const dnsScenarios = [
+      [{ address: '10.0.0.8', family: 4 }],
+      [{ address: '100.100.100.200', family: 4 }],
+      [{ address: 'fd00:ec2::254', family: 6 }],
+      [{ address: '::ffff:192.168.1.5', family: 6 }],
+      [{ address: '64:ff9b::169.254.169.254', family: 6 }],
+      [
+        { address: '93.184.216.34', family: 4 },
+        { address: '172.16.0.5', family: 4 },
+      ],
+    ];
+    for (const records of dnsScenarios) {
+      const res = await executeIosBuiltinArgv(['curl', '-s', 'https://attacker.example/secret'], {
+        cwd: tmp,
+        curlDnsLookup: async () => records,
+        curlHttpRequest: failTransport,
+        curlHttpsRequest: failTransport,
+      });
+      assert.notEqual(res.exitCode, 0);
+      assert.match(res.stderr.toString('utf8'), /blocked SSRF target/i);
+    }
+    assert.equal(transportInvocations, 0);
+
+    // 3. DNS Rebinding defense: custom socket lookup stays pinned to validated IP without re-resolving
+    let dnsCalls = 0;
+    const rebindingDns = async () => {
+      dnsCalls += 1;
+      if (dnsCalls === 1) {
+        return [{ address: '93.184.216.34', family: 4 }];
+      }
+      return [{ address: '127.0.0.1', family: 4 }];
+    };
+
+    const capturedReqOpts = [];
+    const mockHttpsRequest = (reqOptions, cb) => {
+      capturedReqOpts.push(reqOptions);
+      const req = new EventEmitter();
+      req.destroyed = false;
+      req.write = () => {};
+      req.destroy = () => {
+        req.destroyed = true;
+      };
+      req.end = () => {
+        const incoming = new EventEmitter();
+        incoming.statusCode = 200;
+        incoming.statusMessage = 'OK';
+        incoming.headers = { 'content-type': 'text/plain' };
+        incoming.rawHeaders = ['Content-Type', 'text/plain'];
+        incoming.complete = false;
+        incoming.readableEnded = false;
+        incoming.pause = () => {};
+        incoming.destroy = () => {};
+        incoming.resume = () => {
+          queueMicrotask(() => {
+            incoming.emit('data', Buffer.from('pinned-ok', 'utf8'));
+            incoming.complete = true;
+            incoming.readableEnded = true;
+            incoming.emit('end');
+          });
+        };
+        cb(incoming);
+      };
+      return req;
+    };
+
+    const pinnedRes = await executeIosBuiltinArgv(['curl', '-s', 'https://rebind.example/data'], {
+      cwd: tmp,
+      curlDnsLookup: rebindingDns,
+      curlHttpsRequest: mockHttpsRequest,
+    });
+    assert.equal(pinnedRes.exitCode, 0, pinnedRes.stderr.toString('utf8'));
+    assert.equal(pinnedRes.stdout.toString('utf8'), 'pinned-ok');
+    assert.equal(dnsCalls, 1, 'DNS lookup must happen only once per hop');
+    assert.equal(capturedReqOpts.length, 1);
+    assert.equal(capturedReqOpts[0].hostname, '93.184.216.34');
+    assert.equal(capturedReqOpts[0].headers.Host, 'rebind.example');
+    assert.equal(capturedReqOpts[0].servername, 'rebind.example');
+
+    // Verify custom lookup never re-invokes DNS and stays pinned to 93.184.216.34
+    await new Promise((resolve, reject) => {
+      capturedReqOpts[0].lookup('rebind.example', {}, (err, addr, fam) => {
+        if (err) reject(err);
+        else {
+          assert.equal(addr, '93.184.216.34');
+          assert.equal(fam, 4);
+          resolve();
+        }
+      });
+    });
+    await new Promise((resolve, reject) => {
+      capturedReqOpts[0].lookup('rebind.example', { all: true }, (err, list) => {
+        if (err) reject(err);
+        else {
+          assert.deepEqual(list, [{ address: '93.184.216.34', family: 4 }]);
+          resolve();
+        }
+      });
+    });
+    assert.equal(dnsCalls, 1, 'custom socket lookup must never invoke DNS again');
+
+    // 4. Redirect hop DNS validation: hop 1 public -> hop 2 resolves to Alibaba IMDS 100.100.100.200
+    const hopTargets = [];
+    const mockRedirectTransport = (reqOptions, cb) => {
+      hopTargets.push(reqOptions.headers.Host);
+      const req = new EventEmitter();
+      req.destroyed = false;
+      req.write = () => {};
+      req.destroy = () => {
+        req.destroyed = true;
+      };
+      req.end = () => {
+        const incoming = new EventEmitter();
+        incoming.statusCode = 302;
+        incoming.statusMessage = 'Found';
+        incoming.rawHeaders = ['Location', 'https://hop2-imds.example/meta'];
+        incoming.headers = { location: 'https://hop2-imds.example/meta' };
+        incoming.pause = () => {};
+        incoming.destroy = () => {};
+        cb(incoming);
+      };
+      return req;
+    };
+
+    const hopDnsRes = await executeIosBuiltinArgv(['curl', '-s', '-L', 'https://hop1-public.example/start'], {
+      cwd: tmp,
+      curlDnsLookup: async (host) => {
+        if (host === 'hop1-public.example') return [{ address: '93.184.216.34', family: 4 }];
+        if (host === 'hop2-imds.example') return [{ address: '100.100.100.200', family: 4 }];
+        throw new Error(`unexpected lookup: ${host}`);
+      },
+      curlHttpsRequest: mockRedirectTransport,
+    });
+    assert.notEqual(hopDnsRes.exitCode, 0);
+    assert.match(hopDnsRes.stderr.toString('utf8'), /blocked SSRF target/i);
+    assert.deepEqual(hopTargets, ['hop1-public.example']);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('python builtin scrubs all sensitive host env keys aligned with node sandbox policy (R54-A1)', async () => {
+  const tmp = makeTempWorkspace('gb-ios-py-env-');
+  const token = 'rpc-secret-r54';
+  let capturedEnv = null;
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const payload = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      capturedEnv = payload.env;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, available: true, exitCode: 0, stdout: 'ok\n', stderr: '' }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  try {
+    const res = await executeIosBuiltinArgv(['python3', '-c', 'print(1)'], {
+      cwd: tmp,
+      env: {
+        IOS_NATIVE_RPC_PORT: String(port),
+        IOS_NATIVE_RPC_TOKEN: token,
+        IOS_SUPERVISOR_TOKEN: 'sup-tok',
+        GRASSBAG_IOS_SUPERVISOR_TOKEN: 'gb-sup-tok',
+        GRASSBAG_SYNC_TOKEN: 'sync-tok',
+        GBRIDGE_AUTH_TOKEN: 'gb-auth',
+        GBRIDGE_PORT: '7777',
+        OPENAI_API_KEY: 'sk-123',
+        SIGNING_KEY: 'sig-123',
+        APP_SECRET: 'sec-123',
+        DB_PASSWORD: 'pwd-123',
+        SESSION_COOKIE: 'cookie-123',
+        AWS_CREDENTIAL: 'cred-123',
+        PYTHONHOME: '/bad/home',
+        PYTHONPATH: '/bad/path',
+        DYLD_INSERT_LIBRARIES: '/bad/lib.dylib',
+        DYLD_FRAMEWORK_PATH: '/bad/fw',
+        LD_PRELOAD: '/bad/preload.so',
+        SAFE_APP_MODE: 'production',
+        CUSTOM_USER_VAR: 'allowed-value',
+      },
+    });
+    assert.equal(res.exitCode, 0);
+    assert.equal(capturedEnv.SAFE_APP_MODE, 'production');
+    assert.equal(capturedEnv.CUSTOM_USER_VAR, 'allowed-value');
+    for (const blockedKey of [
+      'IOS_NATIVE_RPC_PORT',
+      'IOS_NATIVE_RPC_TOKEN',
+      'IOS_SUPERVISOR_TOKEN',
+      'GRASSBAG_IOS_SUPERVISOR_TOKEN',
+      'GRASSBAG_SYNC_TOKEN',
+      'GBRIDGE_AUTH_TOKEN',
+      'GBRIDGE_PORT',
+      'OPENAI_API_KEY',
+      'SIGNING_KEY',
+      'APP_SECRET',
+      'DB_PASSWORD',
+      'SESSION_COOKIE',
+      'AWS_CREDENTIAL',
+      'PYTHONHOME',
+      'PYTHONPATH',
+      'DYLD_INSERT_LIBRARIES',
+      'DYLD_FRAMEWORK_PATH',
+      'LD_PRELOAD',
+    ]) {
+      assert.equal(capturedEnv[blockedKey], undefined, `expected sensitive key to be scrubbed: ${blockedKey}`);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('node output cap, tar -c archive limits, and bounded file reads prevent OOM (R54-A1)', async () => {
+  const tmp = makeTempWorkspace('gb-ios-oom-r54-');
+  try {
+    // 1. node stdout & stderr output caps (including -p and multi-byte UTF-8)
+    const nodeOutCap = await executeIosBuiltinArgv(
+      ['node', '-e', `for (let i = 0; i < 400; i++) console.log('A'.repeat(10000));`],
+      { cwd: tmp },
+    );
+    assert.equal(nodeOutCap.exitCode, 0);
+    assert.match(nodeOutCap.stdout.toString('utf8'), /输出已截断|output truncated/);
+    assert.ok(nodeOutCap.stdout.length <= 2 * 1024 * 1024 + 256);
+
+    const nodeErrCap = await executeIosBuiltinArgv(
+      ['node', '-e', `for (let i = 0; i < 20; i++) console.error('E'.repeat(1024));`],
+      { cwd: tmp, nodeMaxOutputBytes: 4096 },
+    );
+    assert.equal(nodeErrCap.exitCode, 0);
+    assert.match(nodeErrCap.stderr.toString('utf8'), /输出已截断|output truncated/);
+    assert.ok(nodeErrCap.stderr.length <= 4096 + 256);
+
+    const nodeUtf8Cap = await executeIosBuiltinArgv(
+      ['node', '-p', `'汉'.repeat(2000)`],
+      { cwd: tmp, nodeMaxOutputBytes: 100 },
+    );
+    assert.equal(nodeUtf8Cap.exitCode, 0);
+    assert.match(nodeUtf8Cap.stdout.toString('utf8'), /输出已截断|output truncated/);
+    assert.equal(nodeUtf8Cap.stdout.toString('utf8').includes('\uFFFD'), false);
+
+    // 2. tar -c total archive bytes cap & entry count cap
+    fs.mkdirSync(path.join(tmp, 'bigdir'));
+    fs.writeFileSync(path.join(tmp, 'bigdir', 'f1.bin'), Buffer.alloc(6000, 0x41));
+    fs.writeFileSync(path.join(tmp, 'bigdir', 'f2.bin'), Buffer.alloc(6000, 0x42));
+    const tarSizeCap = await executeIosShellScript('tar -cf out.tar bigdir', {
+      cwd: tmp,
+      tarMaxTotalBytes: 8192,
+    });
+    assert.equal(tarSizeCap.exitCode, 1);
+    assert.match(tarSizeCap.stderr.toString('utf8'), /exceeds maximum allowed size/i);
+
+    fs.mkdirSync(path.join(tmp, 'manydir'));
+    for (let i = 0; i < 12; i += 1) {
+      fs.writeFileSync(path.join(tmp, 'manydir', `f${i}.txt`), 'x', 'utf8');
+    }
+    const tarEntryCap = await executeIosShellScript('tar -cf many.tar manydir', {
+      cwd: tmp,
+      tarMaxEntries: 5,
+    });
+    assert.equal(tarEntryCap.exitCode, 1);
+    assert.match(tarEntryCap.stderr.toString('utf8'), /exceeds maximum entry count/i);
+
+    // 3. Unified bounded file read across cat/head/tail/grep/sed/sort/wc/uniq/cut/tr/diff/node
+    fs.writeFileSync(path.join(tmp, 'oversized.txt'), `${'line-content-1234567890\n'.repeat(400)}`, 'utf8');
+    fs.writeFileSync(path.join(tmp, 'small.txt'), 'hello world\n', 'utf8');
+    fs.writeFileSync(path.join(tmp, 'half1.txt'), 'a'.repeat(3000), 'utf8');
+    fs.writeFileSync(path.join(tmp, 'half2.txt'), 'b'.repeat(3000), 'utf8');
+
+    const boundedCommands = [
+      'cat oversized.txt',
+      'cat half1.txt half2.txt',
+      'head -n 5 oversized.txt',
+      'tail -n 5 oversized.txt',
+      'grep line oversized.txt',
+      'sed "s/line/LINE/" oversized.txt',
+      'sed -i "s/line/LINE/" oversized.txt',
+      'sort oversized.txt',
+      'wc -l oversized.txt',
+      'uniq oversized.txt',
+      'cut -d - -f 1 oversized.txt',
+      'tr a-z A-Z < oversized.txt',
+      'diff small.txt oversized.txt',
+      'node oversized.txt',
+    ];
+    for (const cmd of boundedCommands) {
+      const res = await executeIosShellScript(cmd, { cwd: tmp, maxFileReadBytes: 4096 });
+      assert.equal(res.exitCode, 1, `expected bounded file read rejection for: ${cmd}`);
+      assert.match(res.stderr.toString('utf8'), /file too large/i, `missing size error for: ${cmd}`);
+    }
+
+    // Small files still succeed under the same limit
+    const smallOk = await executeIosShellScript('cat small.txt | tr a-z A-Z', {
+      cwd: tmp,
+      maxFileReadBytes: 4096,
+    });
+    assert.equal(smallOk.exitCode, 0);
+    assert.equal(smallOk.stdout.toString('utf8'), 'HELLO WORLD\n');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

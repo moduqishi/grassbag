@@ -1,6 +1,7 @@
+import { randomBytes } from 'node:crypto';
 import { lookup as dnsLookupAsync } from 'node:dns/promises';
-import { constants as fsConstants, existsSync, readFileSync, realpathSync } from 'node:fs';
-import { lstat, mkdir, open, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises';
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import { lstat, mkdir, open, readFile, realpath, rename, unlink } from 'node:fs/promises';
 import { request as httpsRequestDefault } from 'node:https';
 import { isIP } from 'node:net';
 import { homedir } from 'node:os';
@@ -45,7 +46,80 @@ const MODELS_INFLIGHT_MAP = new WeakMap(); // gateway -> Map<authenticated peer,
 const MODELS_INVALIDATED = new WeakSet(); // Ignore pre-refresh disk snapshots until a fresh read.
 const NODE_MODULES_ROOTS_CACHE = new WeakMap(); // ctx -> { ts, roots }
 let fallbackRootsCache = null;
-let diskCacheTmpSeq = 0;
+const MODELS_DISK_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+const CLIENT_UI_DISK_CACHE_MAX_BYTES = 4 * 1024 * 1024;
+
+function readDiskCacheJsonSync(cachePath, maxBytes) {
+  let fd = -1;
+  try {
+    if (!fsConstants.O_NOFOLLOW && lstatSync(cachePath).isSymbolicLink()) return null;
+    fd = openSync(cachePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0) | (fsConstants.O_NONBLOCK || 0));
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > maxBytes) return null;
+    const cap = maxBytes + 1;
+    const buf = Buffer.allocUnsafe(Math.min(65_536, cap));
+    const chunks = [];
+    let total = 0;
+    while (total < cap) {
+      const n = readSync(fd, buf, 0, Math.min(buf.length, cap - total), null);
+      if (n === 0) break;
+      total += n;
+      if (total > maxBytes) return null;
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    return JSON.parse((chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total)).toString('utf8'));
+  } catch (err) {
+    ignoreCleanupError(err);
+    return null;
+  } finally {
+    if (fd !== -1) {
+      try { closeSync(fd); } catch (err) { ignoreCleanupError(err); }
+    }
+  }
+}
+
+async function writeDiskCacheAtomic(cachePath, serialized, isCurrent = () => true) {
+  const dir = dirname(cachePath);
+  let tmpPath = null;
+  let createdTmp = false;
+  try {
+    try {
+      const st = await lstat(dir);
+      if (st.isSymbolicLink() || !st.isDirectory()) return;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+      const st = await lstat(dir);
+      if (st.isSymbolicLink() || !st.isDirectory()) return;
+    }
+    tmpPath = `${cachePath}.${randomBytes(6).toString('hex')}.tmp`;
+    const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW || 0);
+    const fh = await open(tmpPath, flags, 0o600);
+    createdTmp = true;
+    try {
+      await fh.writeFile(serialized, 'utf8');
+    } finally {
+      await fh.close();
+    }
+    if (!isCurrent()) {
+      await unlink(tmpPath).catch(ignoreCleanupError);
+      return;
+    }
+    try {
+      const st = await lstat(cachePath);
+      if (st.isSymbolicLink() || st.isDirectory() || !st.isFile()) {
+        await unlink(tmpPath).catch(ignoreCleanupError);
+        return;
+      }
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+    await rename(tmpPath, cachePath);
+  } catch (err) {
+    ignoreCleanupError(err);
+    if (createdTmp && tmpPath) await unlink(tmpPath).catch(ignoreCleanupError);
+  }
+}
 
 function resolveModelsDiskCachePath({ isLocalAndroid = false, ctx = null } = {}) {
   const explicit = process.env.GBRIDGE_MODELS_CACHE_FILE?.trim();
@@ -82,22 +156,18 @@ export function readCachedModelsPayload({ gateway = null, ctx = null, isLocalAnd
   }
   if (gateway && MODELS_INVALIDATED.has(gateway)) return null;
   const cachePath = resolveModelsDiskCachePath({ isLocalAndroid, ctx });
-  if (!cachePath || !existsSync(cachePath)) return null;
-  try {
-    const parsed = JSON.parse(readFileSync(cachePath, 'utf8'));
-    if (parsed && parsed.v === 1 && parsed.catalog && typeof parsed.catalog === 'object') {
-      const payload = {
-        v: 1,
-        catalog: parsed.catalog,
-        providers: Array.isArray(parsed.providers) ? parsed.providers : [],
-        configurable: Array.isArray(parsed.configurable) ? parsed.configurable : [],
-        cached: true,
-      };
-      if (gateway) MODELS_PAYLOAD_MEM_CACHE.set(gateway, payload);
-      return payload;
-    }
-  } catch (err) {
-    ignoreCleanupError(err);
+  if (!cachePath) return null;
+  const parsed = readDiskCacheJsonSync(cachePath, MODELS_DISK_CACHE_MAX_BYTES);
+  if (parsed && parsed.v === 1 && parsed.catalog && typeof parsed.catalog === 'object') {
+    const payload = {
+      v: 1,
+      catalog: parsed.catalog,
+      providers: Array.isArray(parsed.providers) ? parsed.providers : [],
+      configurable: Array.isArray(parsed.configurable) ? parsed.configurable : [],
+      cached: true,
+    };
+    if (gateway) MODELS_PAYLOAD_MEM_CACHE.set(gateway, payload);
+    return payload;
   }
   return null;
 }
@@ -125,14 +195,7 @@ export function writeCachedModelsPayload({
     providers: Array.isArray(payload.providers) ? payload.providers : [],
     configurable: Array.isArray(payload.configurable) ? payload.configurable : [],
   });
-  const tmpPath = `${cachePath}.tmp.${process.pid}.${++diskCacheTmpSeq}`;
-  mkdir(dirname(cachePath), { recursive: true })
-    .then(() => writeFile(tmpPath, serialized, 'utf8'))
-    .then(() => isCurrent() ? rename(tmpPath, cachePath) : unlink(tmpPath))
-    .catch((err) => {
-      ignoreCleanupError(err);
-      unlink(tmpPath).catch(ignoreCleanupError);
-    });
+  return writeDiskCacheAtomic(cachePath, serialized, isCurrent);
 }
 
 function resolveClientUiDiskCachePath(ctx, isLocalAndroid = false) {
@@ -147,19 +210,13 @@ function hydrateClientUiDiskCacheOnce(ctx, isLocalAndroid = false) {
   const cachePath = resolveClientUiDiskCachePath(ctx, isLocalAndroid);
   if (!cachePath || clientUiDiskCacheLoadedPath === cachePath) return cachePath;
   clientUiDiskCacheLoadedPath = cachePath;
-  try {
-    if (existsSync(cachePath)) {
-      const parsed = JSON.parse(readFileSync(cachePath, 'utf8'));
-      if (parsed && parsed.v === 1 && parsed.entries && typeof parsed.entries === 'object') {
-        for (const [k, v] of Object.entries(parsed.entries)) {
-          if (v && typeof v === 'object' && !CLIENT_UI_INSPECT_CACHE.has(k)) {
-            CLIENT_UI_INSPECT_CACHE.set(k, v);
-          }
-        }
+  const parsed = readDiskCacheJsonSync(cachePath, CLIENT_UI_DISK_CACHE_MAX_BYTES);
+  if (parsed && parsed.v === 1 && parsed.entries && typeof parsed.entries === 'object') {
+    for (const [k, v] of Object.entries(parsed.entries)) {
+      if (v && typeof v === 'object' && !CLIENT_UI_INSPECT_CACHE.has(k)) {
+        CLIENT_UI_INSPECT_CACHE.set(k, v);
       }
     }
-  } catch (err) {
-    ignoreCleanupError(err);
   }
   return cachePath;
 }
@@ -170,15 +227,7 @@ function schedulePersistClientUiDiskCache(cachePath) {
     clientUiDiskPersistTimer = null;
     try {
       const entries = Object.fromEntries(CLIENT_UI_INSPECT_CACHE.entries());
-      const serialized = JSON.stringify({ v: 1, savedAt: Date.now(), entries });
-      const tmpPath = `${cachePath}.tmp.${process.pid}.${++diskCacheTmpSeq}`;
-      mkdir(dirname(cachePath), { recursive: true })
-        .then(() => writeFile(tmpPath, serialized, 'utf8'))
-        .then(() => rename(tmpPath, cachePath))
-        .catch((err) => {
-          ignoreCleanupError(err);
-          unlink(tmpPath).catch(ignoreCleanupError);
-        });
+      writeDiskCacheAtomic(cachePath, JSON.stringify({ v: 1, savedAt: Date.now(), entries }));
     } catch (err) {
       ignoreCleanupError(err);
     }

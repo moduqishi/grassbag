@@ -13,6 +13,9 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Paths
+import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -437,6 +440,463 @@ class SafetyGateAndTarExtractorTest {
         }
     }
 
+    @Test
+    fun `TarGzExtractor enforces uncompressed total single-file and entry-count quotas with cleanup`() {
+        val sandboxRoot = Files.createTempDirectory("targz-quota-test").toFile()
+        try {
+            // 1. Total uncompressed bytes bomb across multiple files (freshDir = true cleans destDir).
+            val destTotalFresh = File(sandboxRoot, "dest-total-fresh").apply { mkdirs() }
+            val multiFileBomb = buildTarGz(
+                listOf(
+                    TarTestEntry(name = "a.bin", typeFlag = '0', content = ByteArray(600) { 'A'.code.toByte() }),
+                    TarTestEntry(name = "b.bin", typeFlag = '0', content = ByteArray(600) { 'B'.code.toByte() })
+                )
+            )
+            try {
+                TarGzExtractor.extractStream(
+                    compressedStream = ByteArrayInputStream(multiFileBomb),
+                    destDir = destTotalFresh,
+                    freshDir = true,
+                    maxUncompressedBytes = 1000L
+                )
+                fail("Expected IOException when total uncompressed bytes exceed quota")
+            } catch (e: IOException) {
+                assertTrue("Unexpected message: ${e.message}", e.message?.contains("max uncompressed") == true)
+            }
+            assertFalse("freshDir should clean up on quota breach", File(destTotalFresh, "a.bin").exists())
+            assertFalse(File(destTotalFresh, "b.bin").exists())
+
+            // 1b. Non-fresh extraction breaching quota cleans up newly created files while preserving existing files.
+            val destTotalOverlay = File(sandboxRoot, "dest-total-overlay").apply { mkdirs() }
+            val existingKeep = File(destTotalOverlay, "keep.txt").apply { writeText("keep") }
+            try {
+                TarGzExtractor.extractStream(
+                    compressedStream = ByteArrayInputStream(multiFileBomb),
+                    destDir = destTotalOverlay,
+                    freshDir = false,
+                    maxUncompressedBytes = 1000L
+                )
+                fail("Expected IOException on non-fresh total quota breach")
+            } catch (e: IOException) {
+                assertTrue("Unexpected message: ${e.message}", e.message?.contains("max uncompressed") == true)
+            }
+            assertEquals("keep", existingKeep.readText(Charsets.UTF_8))
+            assertFalse("Newly created partial file must be cleaned up", File(destTotalOverlay, "a.bin").exists())
+            assertFalse(File(destTotalOverlay, "b.bin").exists())
+
+            // 2. Single file size quota rejection.
+            val destSingle = File(sandboxRoot, "dest-single").apply { mkdirs() }
+            val oversizedSingle = buildTarGz(
+                listOf(
+                    TarTestEntry(name = "big.bin", typeFlag = '0', content = ByteArray(512) { 'X'.code.toByte() })
+                )
+            )
+            try {
+                TarGzExtractor.extractStream(
+                    compressedStream = ByteArrayInputStream(oversizedSingle),
+                    destDir = destSingle,
+                    freshDir = true,
+                    maxSingleFileBytes = 256L
+                )
+                fail("Expected IOException when single file exceeds maxSingleFileBytes")
+            } catch (e: IOException) {
+                assertTrue("Unexpected message: ${e.message}", e.message?.contains("max single file") == true)
+            }
+            assertFalse(File(destSingle, "big.bin").exists())
+
+            // 3. Entry count quota rejection.
+            val destEntries = File(sandboxRoot, "dest-entries").apply { mkdirs() }
+            val manyEntries = buildTarGz(
+                listOf(
+                    TarTestEntry(name = "f1.txt", typeFlag = '0', content = "1".toByteArray()),
+                    TarTestEntry(name = "f2.txt", typeFlag = '0', content = "2".toByteArray()),
+                    TarTestEntry(name = "f3.txt", typeFlag = '0', content = "3".toByteArray()),
+                    TarTestEntry(name = "f4.txt", typeFlag = '0', content = "4".toByteArray())
+                )
+            )
+            try {
+                TarGzExtractor.extractStream(
+                    compressedStream = ByteArrayInputStream(manyEntries),
+                    destDir = destEntries,
+                    freshDir = true,
+                    maxEntries = 3
+                )
+                fail("Expected IOException when entry count exceeds maxEntries")
+            } catch (e: IOException) {
+                assertTrue("Unexpected message: ${e.message}", e.message?.contains("max entry limit") == true)
+            }
+            assertFalse(File(destEntries, "f1.txt").exists())
+        } finally {
+            deleteRecursivelyNoFollow(sandboxRoot)
+        }
+    }
+
+    @Test
+    fun `TarGzExtractor blocks trailing gzip bomb via maxTrailingDrainBytes`() {
+        val sandboxRoot = Files.createTempDirectory("targz-trailing-drain-test").toFile()
+        try {
+            val rawTar = ByteArrayOutputStream()
+            writeTarEntry(
+                rawTar,
+                TarTestEntry(name = "ok.txt", typeFlag = '0', content = "ok".toByteArray(Charsets.UTF_8))
+            )
+            // Standard 512-byte zero EOF block followed by a large trailing zero stream inside gzip.
+            rawTar.write(ByteArray(512))
+            rawTar.write(ByteArray(8192))
+            val trailingBomb = gzipBytes(rawTar.toByteArray())
+
+            val destDir = File(sandboxRoot, "dest-trailing").apply { mkdirs() }
+            try {
+                TarGzExtractor.extractStream(
+                    compressedStream = ByteArrayInputStream(trailingBomb),
+                    destDir = destDir,
+                    freshDir = true,
+                    maxTrailingDrainBytes = 1024L
+                )
+                fail("Expected IOException when trailing gzip drain exceeds maxTrailingDrainBytes")
+            } catch (e: IOException) {
+                assertTrue("Unexpected message: ${e.message}", e.message?.contains("max drain limit") == true)
+            }
+            assertFalse("freshDir must be cleaned on trailing drain bomb", File(destDir, "ok.txt").exists())
+
+            // Same archive succeeds when maxTrailingDrainBytes is large enough.
+            val destOk = File(sandboxRoot, "dest-ok").apply { mkdirs() }
+            TarGzExtractor.extractStream(
+                compressedStream = ByteArrayInputStream(trailingBomb),
+                destDir = destOk,
+                freshDir = true,
+                maxTrailingDrainBytes = 16 * 1024L
+            )
+            assertEquals("ok", File(destOk, "ok.txt").readText(Charsets.UTF_8))
+        } finally {
+            deleteRecursivelyNoFollow(sandboxRoot)
+        }
+    }
+
+    @Test
+    fun `TarGzExtractor counts linkOrCopy fallback copies toward uncompressed and single-file quotas`() {
+        val sandboxRoot = Files.createTempDirectory("targz-linkorcopy-quota-test").toFile()
+        try {
+            // 1. Immediate hardlink fallback copy exceeds total uncompressed byte quota.
+            val immediateArchive = buildTarGz(
+                listOf(
+                    TarTestEntry(name = "orig.bin", typeFlag = '0', content = ByteArray(600) { 'Z'.code.toByte() }),
+                    TarTestEntry(name = "copy1.bin", typeFlag = '1', linkName = "orig.bin"),
+                    TarTestEntry(name = "copy2.bin", typeFlag = '1', linkName = "orig.bin")
+                )
+            )
+            val destImm = File(sandboxRoot, "dest-imm").apply { mkdirs() }
+            try {
+                TarGzExtractor.extractStreamWithOptions(
+                    compressedStream = ByteArrayInputStream(immediateArchive),
+                    destDir = destImm,
+                    freshDir = true,
+                    maxUncompressedBytes = 1000L,
+                    allowHardlinks = false
+                )
+                fail("Expected IOException when linkOrCopy fallback copy exceeds maxUncompressedBytes")
+            } catch (e: IOException) {
+                assertTrue("Unexpected message: ${e.message}", e.message?.contains("max uncompressed") == true)
+            }
+            assertFalse(File(destImm, "orig.bin").exists())
+            assertFalse(File(destImm, "copy1.bin").exists())
+
+            // 2. Deferred hardlink fallback copy exceeds total uncompressed byte quota.
+            val deferredArchive = buildTarGz(
+                listOf(
+                    TarTestEntry(name = "later_copy.bin", typeFlag = '1', linkName = "target.bin"),
+                    TarTestEntry(name = "target.bin", typeFlag = '0', content = ByteArray(600) { 'Y'.code.toByte() })
+                )
+            )
+            val destDef = File(sandboxRoot, "dest-def").apply { mkdirs() }
+            try {
+                TarGzExtractor.extractStreamWithOptions(
+                    compressedStream = ByteArrayInputStream(deferredArchive),
+                    destDir = destDef,
+                    freshDir = true,
+                    maxUncompressedBytes = 1000L,
+                    allowHardlinks = false
+                )
+                fail("Expected IOException when deferred linkOrCopy fallback copy exceeds maxUncompressedBytes")
+            } catch (e: IOException) {
+                assertTrue("Unexpected message: ${e.message}", e.message?.contains("max uncompressed") == true)
+            }
+            assertFalse(File(destDef, "target.bin").exists())
+            assertFalse(File(destDef, "later_copy.bin").exists())
+
+            // 3. Within quota, fallback copy succeeds with exact content.
+            val destOk = File(sandboxRoot, "dest-ok").apply { mkdirs() }
+            TarGzExtractor.extractStreamWithOptions(
+                compressedStream = ByteArrayInputStream(deferredArchive),
+                destDir = destOk,
+                freshDir = true,
+                maxUncompressedBytes = 2000L,
+                allowHardlinks = false
+            )
+            assertEquals(600, File(destOk, "target.bin").readBytes().size)
+            assertEquals(600, File(destOk, "later_copy.bin").readBytes().size)
+        } finally {
+            deleteRecursivelyNoFollow(sandboxRoot)
+        }
+    }
+
+    @Test
+    fun `TarGzExtractor skipFully rejects premature EOF and parseOctal rejects invalid chars and overflow`() {
+        // 1. Direct skipFully EOF check.
+        try {
+            TarGzExtractor.skipFully(ByteArrayInputStream(ByteArray(5)), 10L)
+            fail("Expected IOException on premature EOF in skipFully")
+        } catch (e: IOException) {
+            assertTrue("Unexpected message: ${e.message}", e.message?.contains("Unexpected EOF") == true)
+        }
+
+        // 2. Truncated archive during skipFully (e.g., skipped entry declaring 1000 bytes with only 100 present).
+        val sandboxRoot = Files.createTempDirectory("targz-eof-octal-test").toFile()
+        try {
+            val truncatedSkipTar = ByteArrayOutputStream()
+            val skipHeader = buildRawTarHeader(name = "devnode", typeFlag = '3', sizeField = "00000001750\u0000") // 1000 bytes
+            truncatedSkipTar.write(skipHeader)
+            truncatedSkipTar.write(ByteArray(100)) // premature EOF!
+            val truncatedSkipGz = gzipBytes(truncatedSkipTar.toByteArray())
+
+            val destSkip = File(sandboxRoot, "dest-skip").apply { mkdirs() }
+            try {
+                TarGzExtractor.extractStream(ByteArrayInputStream(truncatedSkipGz), destSkip, freshDir = true)
+                fail("Expected IOException on truncated skipped entry payload")
+            } catch (e: IOException) {
+                assertTrue("Unexpected message: ${e.message}", e.message?.contains("Unexpected EOF") == true)
+            }
+
+            // 3. parseOctal valid inputs (leading/trailing spaces, NUL padding, max Long, base-256).
+            assertEquals(0x1A4L, TarGzExtractor.parseOctal("0000644\u0000".toByteArray(), 0, 8))
+            assertEquals(0x1EDL, TarGzExtractor.parseOctal("  0755 \u0000".toByteArray(), 0, 8))
+            assertEquals(0L, TarGzExtractor.parseOctal("\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000".toByteArray(), 0, 8))
+            assertEquals(0L, TarGzExtractor.parseOctal("        ".toByteArray(), 0, 8))
+            assertEquals(Long.MAX_VALUE, TarGzExtractor.parseOctal("777777777777777777777".toByteArray(), 0, 21))
+            val validBase256 = ByteArray(12).apply {
+                this[0] = 0x80.toByte()
+                this[11] = 0x2A
+            }
+            assertEquals(42L, TarGzExtractor.parseOctal(validBase256, 0, 12))
+
+            // 4. parseOctal rejects non-octal characters.
+            val invalidOctalSamples = listOf(
+                "0000008\u0000",
+                "00192\u0000\u0000\u0000",
+                "-000001\u0000",
+                "0000abc\u0000",
+                "0064 4\u0000\u0000"
+            )
+            for (sample in invalidOctalSamples) {
+                try {
+                    val raw = sample.toByteArray(Charsets.UTF_8)
+                    TarGzExtractor.parseOctal(raw, 0, raw.size)
+                    fail("Expected IOException for invalid octal sample: $sample")
+                } catch (_: IOException) {
+                    // expected
+                }
+            }
+
+            // 5. parseOctal rejects Long overflow (22 octal digits > Long.MAX_VALUE).
+            val overflowOctal = "1000000000000000000000".toByteArray(Charsets.UTF_8)
+            try {
+                TarGzExtractor.parseOctal(overflowOctal, 0, overflowOctal.size)
+                fail("Expected IOException on octal Long overflow")
+            } catch (e: IOException) {
+                assertTrue("Unexpected message: ${e.message}", e.message?.contains("overflow") == true)
+            }
+
+            // 6. End-to-end tar header with invalid octal digit '8' in size field is rejected.
+            val badOctalTar = ByteArrayOutputStream()
+            badOctalTar.write(buildRawTarHeader(name = "bad.txt", typeFlag = '0', sizeField = "00000000008\u0000"))
+            badOctalTar.write(ByteArray(1024))
+            val destBadOctal = File(sandboxRoot, "dest-bad-octal").apply { mkdirs() }
+            try {
+                TarGzExtractor.extractStream(ByteArrayInputStream(gzipBytes(badOctalTar.toByteArray())), destBadOctal)
+                fail("Expected IOException for invalid octal size in tar header")
+            } catch (_: IOException) {
+                // expected
+            }
+        } finally {
+            deleteRecursivelyNoFollow(sandboxRoot)
+        }
+    }
+
+    @Test
+    fun `TarGzExtractor rejects pre-existing symlinks and regular files blocking directories or overwrite targets`() {
+        val sandboxRoot = Files.createTempDirectory("targz-nofollow-conflict-test").toFile()
+        try {
+            val outsideDir = File(sandboxRoot, "outside").apply { mkdirs() }
+            val outsideSecret = File(outsideDir, "secret.txt").apply { writeText("untouched") }
+
+            // 1. Pre-existing regular file blocking a directory entry and a nested file entry.
+            val destFileBlock = File(sandboxRoot, "dest-file-block").apply { mkdirs() }
+            val blocker = File(destFileBlock, "blocker").apply { writeText("i-am-a-file") }
+
+            val dirOverFileArchive = buildTarGz(listOf(TarTestEntry(name = "blocker/", typeFlag = '5')))
+            try {
+                TarGzExtractor.extractStream(ByteArrayInputStream(dirOverFileArchive), destFileBlock, freshDir = false)
+                fail("Expected IOException when directory entry collides with existing regular file")
+            } catch (_: IOException) {
+                // expected
+            }
+            assertTrue(blocker.isFile)
+            assertEquals("i-am-a-file", blocker.readText(Charsets.UTF_8))
+
+            val nestedOverFileArchive = buildTarGz(
+                listOf(TarTestEntry(name = "blocker/child.txt", typeFlag = '0', content = "x".toByteArray()))
+            )
+            try {
+                TarGzExtractor.extractStream(ByteArrayInputStream(nestedOverFileArchive), destFileBlock, freshDir = false)
+                fail("Expected IOException when parent directory segment is an existing regular file")
+            } catch (_: IOException) {
+                // expected
+            }
+            assertTrue(blocker.isFile)
+
+            // 2. Pre-existing internal symlink blocking directory creation/traversal.
+            val destSymDir = File(sandboxRoot, "dest-sym-dir").apply { mkdirs() }
+            val realSub = File(destSymDir, "real_sub").apply { mkdirs() }
+            Files.createSymbolicLink(File(destSymDir, "sym_sub").toPath(), realSub.toPath())
+
+            val fileThroughInternalSym = buildTarGz(
+                listOf(TarTestEntry(name = "sym_sub/injected.txt", typeFlag = '0', content = "pwn".toByteArray()))
+            )
+            try {
+                TarGzExtractor.extractStream(ByteArrayInputStream(fileThroughInternalSym), destSymDir, freshDir = false)
+                fail("Expected IOException when traversing pre-existing symlink as directory")
+            } catch (_: IOException) {
+                // expected
+            }
+            assertFalse(File(realSub, "injected.txt").exists())
+
+            // 3. Pre-existing symlink at regular-file target (both freshDir = false and freshDir = true) must be rejected.
+            val overwriteArchive = buildTarGz(
+                listOf(TarTestEntry(name = "victim.txt", typeFlag = '0', content = "OVERWRITTEN".toByteArray()))
+            )
+            val destSymTargetNonFresh = File(sandboxRoot, "dest-sym-target-nonfresh").apply { mkdirs() }
+            Files.createSymbolicLink(File(destSymTargetNonFresh, "victim.txt").toPath(), outsideSecret.toPath())
+            try {
+                TarGzExtractor.extractStream(ByteArrayInputStream(overwriteArchive), destSymTargetNonFresh, freshDir = false)
+                fail("Expected IOException when overwriting pre-existing symlink (freshDir=false)")
+            } catch (_: IOException) {
+                // expected
+            }
+            assertEquals("untouched", outsideSecret.readText(Charsets.UTF_8))
+
+            val destSymTargetFresh = File(sandboxRoot, "dest-sym-target-fresh").apply { mkdirs() }
+            Files.createSymbolicLink(File(destSymTargetFresh, "victim.txt").toPath(), outsideSecret.toPath())
+            try {
+                TarGzExtractor.extractStream(ByteArrayInputStream(overwriteArchive), destSymTargetFresh, freshDir = true)
+                fail("Expected IOException when overwriting pre-existing symlink (freshDir=true)")
+            } catch (_: IOException) {
+                // expected
+            }
+            assertEquals("untouched", outsideSecret.readText(Charsets.UTF_8))
+        } finally {
+            deleteRecursivelyNoFollow(sandboxRoot)
+        }
+    }
+
+    @Test
+    fun `TarGzExtractor stages non-fresh verified overlays so SHA-256 mismatch leaves destination untouched`() {
+        val sandboxRoot = Files.createTempDirectory("targz-overlay-sha-test").toFile()
+        try {
+            val destDir = File(sandboxRoot, "ubuntu-24.04.5").apply { mkdirs() }
+            val existingFile = File(destDir, "usr/bin/existing.txt").apply {
+                parentFile?.mkdirs()
+                writeText("original-v1")
+            }
+            val keepFile = File(destDir, "usr/bin/keep.txt").apply {
+                writeText("keep-me")
+            }
+
+            val overlayArchive = buildTarGz(
+                listOf(
+                    TarTestEntry(name = "usr/bin/existing.txt", typeFlag = '0', content = "updated-v2".toByteArray()),
+                    TarTestEntry(name = "usr/lib/android-sdk/platform-tools/adb", typeFlag = '0', content = "adb-elf".toByteArray()),
+                    TarTestEntry(name = "usr/bin/adb", typeFlag = '2', linkName = "../lib/android-sdk/platform-tools/adb")
+                )
+            )
+            val goodSha = sha256Hex(overlayArchive)
+            val badSha = "0".repeat(64)
+
+            // 1. Mismatched SHA-256 on freshDir = false must fail with ZERO pollution of destDir.
+            try {
+                TarGzExtractor.extractStream(
+                    compressedStream = ByteArrayInputStream(overlayArchive),
+                    destDir = destDir,
+                    expectedSha256 = badSha,
+                    totalCompressedBytes = overlayArchive.size.toLong(),
+                    freshDir = false
+                )
+                fail("Expected IOException on SHA-256 mismatch for non-fresh overlay")
+            } catch (e: IOException) {
+                assertTrue("Unexpected message: ${e.message}", e.message?.contains("SHA-256 mismatch") == true)
+            }
+            assertEquals("original-v1", existingFile.readText(Charsets.UTF_8))
+            assertEquals("keep-me", keepFile.readText(Charsets.UTF_8))
+            assertFalse(File(destDir, "usr/lib/android-sdk/platform-tools/adb").exists())
+            assertFalse(Files.exists(File(destDir, "usr/bin/adb").toPath(), LinkOption.NOFOLLOW_LINKS))
+            assertEquals(
+                "No leftover staging directories should remain after SHA failure",
+                emptyList<String>(),
+                sandboxRoot.list()?.filter { it.contains(".stage-") } ?: emptyList<String>()
+            )
+
+            // 2. Staged overlay merge rejects pre-existing symlink target before mutating any file in destDir.
+            val outsideSecret = File(sandboxRoot, "outside-secret.txt").apply { writeText("secret") }
+            val conflictDest = File(sandboxRoot, "ubuntu-conflict").apply { mkdirs() }
+            val conflictExisting = File(conflictDest, "usr/bin/existing.txt").apply {
+                parentFile?.mkdirs()
+                writeText("stay-v1")
+            }
+            val adbParent = File(conflictDest, "usr/lib/android-sdk/platform-tools").apply { mkdirs() }
+            Files.createSymbolicLink(File(adbParent, "adb").toPath(), outsideSecret.toPath())
+            try {
+                TarGzExtractor.extractStream(
+                    compressedStream = ByteArrayInputStream(overlayArchive),
+                    destDir = conflictDest,
+                    expectedSha256 = goodSha,
+                    totalCompressedBytes = overlayArchive.size.toLong(),
+                    freshDir = false
+                )
+                fail("Expected IOException when staged overlay targets a pre-existing symlink")
+            } catch (_: IOException) {
+                // expected
+            }
+            assertEquals("secret", outsideSecret.readText(Charsets.UTF_8))
+            assertEquals("stay-v1", conflictExisting.readText(Charsets.UTF_8))
+            assertEquals(
+                "No leftover staging directories should remain after merge conflict",
+                emptyList<String>(),
+                sandboxRoot.list()?.filter { it.contains(".stage-") } ?: emptyList<String>()
+            )
+
+            // 3. Valid SHA-256 merges cleanly into destDir while preserving unrelated files and symlinks.
+            TarGzExtractor.extractStream(
+                compressedStream = ByteArrayInputStream(overlayArchive),
+                destDir = destDir,
+                expectedSha256 = goodSha,
+                totalCompressedBytes = overlayArchive.size.toLong(),
+                freshDir = false
+            )
+            assertEquals("updated-v2", existingFile.readText(Charsets.UTF_8))
+            assertEquals("keep-me", keepFile.readText(Charsets.UTF_8))
+            assertEquals("adb-elf", File(destDir, "usr/lib/android-sdk/platform-tools/adb").readText(Charsets.UTF_8))
+            val adbLink = File(destDir, "usr/bin/adb").toPath()
+            assertTrue(Files.isSymbolicLink(adbLink))
+            assertEquals(Paths.get("../lib/android-sdk/platform-tools/adb"), Files.readSymbolicLink(adbLink))
+            assertEquals(
+                "No leftover staging directories should remain after successful merge",
+                emptyList<String>(),
+                sandboxRoot.list()?.filter { it.contains(".stage-") } ?: emptyList<String>()
+            )
+        } finally {
+            deleteRecursivelyNoFollow(sandboxRoot)
+        }
+    }
+
     private data class TarTestEntry(
         val name: String,
         val typeFlag: Char,
@@ -486,6 +946,28 @@ class SafetyGateAndTarExtractorTest {
             }
         }
     }
+
+    private fun buildRawTarHeader(name: String, typeFlag: Char, sizeField: String): ByteArray {
+        val header = ByteArray(512)
+        writeAscii(header, 0, 100, name)
+        writeAscii(header, 100, 8, "0000644\u0000")
+        writeAscii(header, 108, 8, "0000000\u0000")
+        writeAscii(header, 116, 8, "0000000\u0000")
+        writeAscii(header, 124, 12, sizeField)
+        writeAscii(header, 136, 12, "00000000000\u0000")
+        for (i in 148 until 156) header[i] = ' '.code.toByte()
+        header[156] = typeFlag.code.toByte()
+        writeAscii(header, 257, 6, "ustar\u0000")
+        writeAscii(header, 263, 2, "00")
+        var checksum = 0
+        for (b in header) checksum += (b.toInt() and 0xFF)
+        val checksumStr = checksum.toString(8).padStart(6, '0') + "\u0000 "
+        writeAscii(header, 148, 8, checksumStr)
+        return header
+    }
+
+    private fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
     private fun gzipBytes(raw: ByteArray): ByteArray {
         val gzOut = ByteArrayOutputStream()

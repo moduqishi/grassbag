@@ -1791,6 +1791,317 @@ internal func gbValidateWebViewCookieSetRequest(
   return GbValidatedWebViewCookieRequest(url: url, host: host, isSecure: isSecure, pairs: pairs)
 }
 
+// MARK: - Incoming URL Confused-Deputy & Domain Bypass Hardening (R52-A1)
+
+internal let gbMacIncomingScriptAllowedExtensions: Set<String> = [
+  "scripting", "zip", "tsx", "ts", "jsx", "js",
+]
+internal let gbMacIncomingScriptMaxFileBytes: Int = 24 * 1024 * 1024
+internal let gbJsonStoreMaxBytes: Int = 16 * 1024 * 1024
+
+private func gbContainsControlCharacters(_ value: String) -> Bool {
+  for scalar in value.unicodeScalars {
+    if scalar.value == 0 || scalar.value < 0x20 || scalar.value == 0x7F || CharacterSet.controlCharacters.contains(scalar) {
+      return true
+    }
+  }
+  return false
+}
+
+private func gbHexDigitValue(_ byte: UInt8) -> UInt8? {
+  if byte >= 0x30 && byte <= 0x39 { return byte - 0x30 }
+  if byte >= 0x41 && byte <= 0x46 { return byte - 0x41 + 10 }
+  if byte >= 0x61 && byte <= 0x66 { return byte - 0x61 + 10 }
+  return nil
+}
+
+private func gbContainsPercentEncodedControlCharacters(_ value: String) -> Bool {
+  let bytes = Array(value.utf8)
+  var i = 0
+  while i + 2 < bytes.count {
+    if bytes[i] == 0x25, // '%'
+       let hi = gbHexDigitValue(bytes[i + 1]),
+       let lo = gbHexDigitValue(bytes[i + 2]) {
+      let decoded = (hi << 4) | lo
+      if decoded < 0x20 || decoded == 0x7F {
+        return true
+      }
+      i += 3
+      continue
+    }
+    i += 1
+  }
+  return false
+}
+
+private func gbNormalizedUrlPathSegments(_ path: String) -> [String] {
+  var stack: [String] = []
+  for part in path.split(separator: "/", omittingEmptySubsequences: true) {
+    let segment = String(part)
+    if segment == "." {
+      continue
+    }
+    if segment == ".." {
+      if !stack.isEmpty {
+        stack.removeLast()
+      }
+      continue
+    }
+    stack.append(segment)
+  }
+  return stack
+}
+
+internal func gbIsTrustedMacScriptingImportDeepLink(_ url: URL) -> Bool {
+  let raw = url.absoluteString
+  guard !raw.isEmpty,
+        !gbContainsControlCharacters(raw),
+        !gbContainsPercentEncodedControlCharacters(raw),
+        !gbContainsControlCharacters(url.path) else {
+    return false
+  }
+  if raw.contains("\\")
+      || raw.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) }) {
+    return false
+  }
+  guard let scheme = url.scheme?.lowercased(), !scheme.isEmpty else {
+    return false
+  }
+
+  if scheme == "scripting" {
+    guard raw.lowercased().hasPrefix("scripting://"),
+          raw.count > "scripting://".count,
+          !gbHasAuthorityUserInfo(raw),
+          url.user == nil,
+          url.password == nil else {
+      return false
+    }
+    if let comps = URLComponents(string: raw), comps.user != nil || comps.password != nil {
+      return false
+    }
+    let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+    let pathSegments = gbNormalizedUrlPathSegments(url.standardized.path)
+    guard !host.isEmpty || !pathSegments.isEmpty else {
+      return false
+    }
+    if !host.isEmpty {
+      let validHost = host.unicodeScalars.allSatisfy { s in
+        let v = s.value
+        return (v >= 0x61 && v <= 0x7A)
+          || (v >= 0x30 && v <= 0x39)
+          || v == 0x5F
+          || v == 0x2D
+          || v == 0x2E
+      }
+      guard validHost, !host.hasPrefix("."), !host.hasSuffix("."), !host.contains("..") else {
+        return false
+      }
+    }
+    return true
+  }
+
+  guard scheme == "http" || scheme == "https" else {
+    return false
+  }
+  guard raw.range(of: "://") != nil,
+        !gbHasAuthorityUserInfo(raw),
+        url.user == nil,
+        url.password == nil,
+        let comps = URLComponents(string: raw),
+        comps.user == nil,
+        comps.password == nil else {
+    return false
+  }
+  guard let compHost = comps.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+        !compHost.isEmpty,
+        let urlHost = url.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+        !urlHost.isEmpty,
+        let rawHost = gbExtractRawAuthorityHost(raw)?.lowercased(),
+        !rawHost.isEmpty,
+        rawHost == compHost,
+        compHost == urlHost else {
+    return false
+  }
+  guard !compHost.hasPrefix("."),
+        !compHost.hasSuffix("."),
+        !compHost.contains("..") else {
+    return false
+  }
+  let validDnsHost = compHost.unicodeScalars.allSatisfy { s in
+    let v = s.value
+    return (v >= 0x61 && v <= 0x7A) || (v >= 0x30 && v <= 0x39) || v == 0x2D || v == 0x2E
+  }
+  guard validDnsHost else {
+    return false
+  }
+  let trustedHost = (compHost == "scripting.fun")
+    || (compHost.hasSuffix(".scripting.fun") && compHost.count > ".scripting.fun".count)
+  guard trustedHost else {
+    return false
+  }
+  let compSegments = gbNormalizedUrlPathSegments(comps.path)
+  let stdSegments = gbNormalizedUrlPathSegments(url.standardized.path)
+  return compSegments.contains("import_scripts") && stdSegments.contains("import_scripts")
+}
+
+internal func gbDefaultMacIncomingImportPrivateRoots() -> [URL] {
+  let fm = FileManager.default
+  var roots: [URL] = []
+  let appSupportDirs = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)
+  roots.append(contentsOf: appSupportDirs)
+  for base in appSupportDirs {
+    let appDir = base.appendingPathComponent("dev.grassbag.grassbag", isDirectory: true)
+    roots.append(appDir)
+    roots.append(appDir.appendingPathComponent("json_store", isDirectory: true))
+  }
+  roots.append(contentsOf: fm.urls(for: .cachesDirectory, in: .userDomainMask))
+  roots.append(fm.temporaryDirectory)
+  let home = fm.homeDirectoryForCurrentUser
+  roots.append(home.appendingPathComponent(".dsh", isDirectory: true))
+  roots.append(home.appendingPathComponent("Library/Containers/dev.grassbag.grassbag", isDirectory: true))
+  if let bundleId = Bundle.main.bundleIdentifier,
+     !bundleId.isEmpty,
+     bundleId != "dev.grassbag.grassbag" {
+    roots.append(home.appendingPathComponent("Library/Containers/\(bundleId)", isDirectory: true))
+  }
+  roots.append(Bundle.main.bundleURL)
+  if ProcessInfo.processInfo.environment["APP_SANDBOX_CONTAINER_ID"] != nil {
+    roots.append(URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true))
+  }
+  return roots
+}
+
+private func gbRealPathString(_ path: String) -> String? {
+  guard !path.isEmpty else { return nil }
+  guard let resolvedPtr = path.withCString({ Darwin.realpath($0, nil) }) else {
+    return nil
+  }
+  defer { Darwin.free(resolvedPtr) }
+  let resolved = String(cString: resolvedPtr)
+  return resolved.isEmpty ? nil : gbStripTrailingSlashes(resolved)
+}
+
+private func gbResolveCanonicalFileURL(_ url: URL) -> URL? {
+  guard url.isFileURL else { return nil }
+  let stdPath = gbStripTrailingSlashes(url.standardizedFileURL.path)
+  guard !stdPath.isEmpty, stdPath != "/" else { return nil }
+  guard let real = gbRealPathString(stdPath), !real.isEmpty, real != "/" else {
+    return nil
+  }
+  return URL(fileURLWithPath: real).standardizedFileURL
+}
+
+private func gbIsCanonicalPathInsidePrivateRoot(_ canonicalFilePath: String, rootURL: URL) -> Bool {
+  let stdRoot = rootURL.standardizedFileURL
+  var candidateRoots: [String] = []
+  let resolvedRoot = gbStripTrailingSlashes(stdRoot.resolvingSymlinksInPath().path)
+  if !resolvedRoot.isEmpty {
+    candidateRoots.append(resolvedRoot)
+  }
+  if let realRoot = gbRealPathString(stdRoot.path), !candidateRoots.contains(realRoot) {
+    candidateRoots.append(realRoot)
+  }
+  let fileLower = canonicalFilePath.lowercased()
+  for root in candidateRoots {
+    if root == "/" { continue }
+    let rootPrefix = root.hasSuffix("/") ? root : (root + "/")
+    if canonicalFilePath == root || canonicalFilePath.hasPrefix(rootPrefix) {
+      return true
+    }
+    let rootLower = root.lowercased()
+    let rootPrefixLower = rootPrefix.lowercased()
+    if fileLower == rootLower || fileLower.hasPrefix(rootPrefixLower) {
+      return true
+    }
+  }
+  return false
+}
+
+internal func gbIsSafeMacIncomingImportFileURL(
+  _ url: URL,
+  privateRoots: [URL] = gbDefaultMacIncomingImportPrivateRoots(),
+  maxBytes: Int = gbMacIncomingScriptMaxFileBytes
+) -> Bool {
+  guard url.isFileURL, maxBytes > 0 else { return false }
+  let raw = url.absoluteString
+  guard !raw.isEmpty,
+        !gbContainsControlCharacters(raw),
+        !gbContainsPercentEncodedControlCharacters(raw) else {
+    return false
+  }
+  if url.user != nil || url.password != nil { return false }
+  if let host = url.host, !host.isEmpty, host.lowercased() != "localhost" { return false }
+
+  let incomingExt = url.pathExtension.lowercased()
+  guard gbMacIncomingScriptAllowedExtensions.contains(incomingExt) else {
+    return false
+  }
+
+  let standardizedPath = gbStripTrailingSlashes(url.standardizedFileURL.path)
+  guard !standardizedPath.isEmpty,
+        standardizedPath != "/",
+        !gbContainsControlCharacters(standardizedPath) else {
+    return false
+  }
+
+  guard let canonicalPath = gbRealPathString(standardizedPath),
+        !canonicalPath.isEmpty,
+        canonicalPath != "/",
+        !gbContainsControlCharacters(canonicalPath) else {
+    return false
+  }
+
+  let canonicalURL = URL(fileURLWithPath: canonicalPath).standardizedFileURL
+  let resolvedExt = canonicalURL.pathExtension.lowercased()
+  guard gbMacIncomingScriptAllowedExtensions.contains(resolvedExt) else {
+    return false
+  }
+
+  var resolvedSt = stat()
+  guard Darwin.lstat(canonicalPath, &resolvedSt) == 0,
+        (resolvedSt.st_mode & S_IFMT) == S_IFREG,
+        resolvedSt.st_size >= 0,
+        Int64(resolvedSt.st_size) <= Int64(maxBytes) else {
+    return false
+  }
+
+  guard let values = try? canonicalURL.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey]),
+        values.isRegularFile == true,
+        values.isDirectory != true else {
+    return false
+  }
+
+  let foundationResolvedPath = gbStripTrailingSlashes(url.resolvingSymlinksInPath().standardizedFileURL.path)
+  for root in privateRoots {
+    if gbIsCanonicalPathInsidePrivateRoot(canonicalPath, rootURL: root) {
+      return false
+    }
+    if !foundationResolvedPath.isEmpty,
+       gbIsCanonicalPathInsidePrivateRoot(foundationResolvedPath, rootURL: root) {
+      return false
+    }
+  }
+
+  return true
+}
+
+internal func gbIsAllowedMacPairingDeepLink(_ url: URL) -> Bool {
+  let raw = url.absoluteString
+  guard !raw.isEmpty,
+        !gbContainsControlCharacters(raw),
+        !gbContainsPercentEncodedControlCharacters(raw),
+        !gbContainsControlCharacters(url.path) else {
+    return false
+  }
+  guard let scheme = url.scheme?.lowercased(),
+        scheme == "grassbag",
+        raw.lowercased().hasPrefix("grassbag://"),
+        raw.count > "grassbag://".count else {
+    return false
+  }
+  return true
+}
+
 internal func gbSanitizeStoreKey(_ raw: String) -> String {
   var safe = raw.replacingOccurrences(of: "[^A-Za-z0-9_.-]", with: "_", options: .regularExpression)
   while safe.contains("..") {
@@ -1805,12 +2116,78 @@ internal func gbSanitizeStoreKey(_ raw: String) -> String {
 internal func gbResolveJsonStoreURL(name: String, baseDirectory: URL) -> URL {
   let dir = baseDirectory.standardizedFileURL.resolvingSymlinksInPath()
   let safe = gbSanitizeStoreKey(name)
-  let candidate = dir.appendingPathComponent("\(safe).json").standardizedFileURL.resolvingSymlinksInPath()
+  let candidate = dir.appendingPathComponent("\(safe).json").standardizedFileURL
   let dirPrefix = dir.path.hasSuffix("/") ? dir.path : (dir.path + "/")
-  if candidate.path != dir.path && candidate.path.hasPrefix(dirPrefix) {
+  if candidate.path != dir.path
+      && candidate.path.hasPrefix(dirPrefix)
+      && candidate.deletingLastPathComponent().path == dir.path {
     return candidate
   }
   return dir.appendingPathComponent("default.json")
+}
+
+internal func gbProtectedJsonStoreFileURL(name: String, storeDirectory: URL) -> URL? {
+  let dir = storeDirectory.standardizedFileURL
+  do {
+    try gbEnsureProtectedDirectory(dir)
+  } catch {
+    return nil
+  }
+  let resolvedDir = dir.resolvingSymlinksInPath()
+  let candidate = gbResolveJsonStoreURL(name: name, baseDirectory: resolvedDir)
+  let dirPrefix = resolvedDir.path.hasSuffix("/") ? resolvedDir.path : (resolvedDir.path + "/")
+  guard candidate.path != resolvedDir.path,
+        candidate.path.hasPrefix(dirPrefix),
+        candidate.deletingLastPathComponent().path == resolvedDir.path else {
+    return nil
+  }
+  return candidate
+}
+
+internal func gbReadProtectedJsonStore(
+  name: String,
+  storeDirectory: URL,
+  maxBytes: Int = gbJsonStoreMaxBytes
+) -> String? {
+  guard let url = gbProtectedJsonStoreFileURL(name: name, storeDirectory: storeDirectory) else {
+    return nil
+  }
+  guard let data = try? gbReadProtectedFile(at: url, maxBytes: maxBytes) else {
+    return nil
+  }
+  return String(data: data, encoding: .utf8)
+}
+
+internal func gbWriteProtectedJsonStore(
+  name: String,
+  data: String,
+  storeDirectory: URL
+) -> Bool {
+  guard let url = gbProtectedJsonStoreFileURL(name: name, storeDirectory: storeDirectory),
+        let raw = data.data(using: .utf8) else {
+    return false
+  }
+  do {
+    try gbWriteProtectedFileAtomic(data: raw, to: url)
+    return true
+  } catch {
+    return false
+  }
+}
+
+@discardableResult
+internal func gbDeleteProtectedJsonStore(name: String, storeDirectory: URL) -> Bool {
+  guard let url = gbProtectedJsonStoreFileURL(name: name, storeDirectory: storeDirectory) else {
+    return false
+  }
+  var st = stat()
+  guard Darwin.lstat(url.path, &st) == 0 else {
+    return false
+  }
+  guard (st.st_mode & S_IFMT) == S_IFREG else {
+    return false
+  }
+  return Darwin.unlink(url.path) == 0
 }
 
 internal func gbSafeChildProcessGroupToSignal(childPid: pid_t, childPgid: pid_t, parentPgid: pid_t) -> pid_t? {
@@ -2959,9 +3336,9 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
   private var eventChannel: FlutterEventChannel?
   private var eventSink: FlutterEventSink?
 
-  private var pendingPairingLink: String?
+  internal private(set) var pendingPairingLink: String?
   private var pendingNotificationPayload: [String: String]?
-  private var pendingScriptingImports: [[String: Any]] = []
+  internal private(set) var pendingScriptingImports: [[String: Any]] = []
 
   // Native Audio Player & CoreLocation
   private var mediaPlayer: AVPlayer?
@@ -2990,7 +3367,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
   private static let clipboardMaxImageDimensionPx = 8192
   private static let clipboardMaxImagePixelArea = 36_000_000
   private static let pickerMaxFileBytes = 64 * 1024 * 1024
-  private static let incomingScriptMaxFileBytes = 24 * 1024 * 1024
+  private static let incomingScriptMaxFileBytes = gbMacIncomingScriptMaxFileBytes
   private let clipboardQueue = DispatchQueue(label: "dev.grassbag.mac.clipboard", qos: .userInitiated)
   private var observersRegistered = false
   private var memoryPressureSource: DispatchSourceMemoryPressure?
@@ -3175,32 +3552,38 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
 
   func handleIncomingURL(_ url: URL) {
     let raw = url.absoluteString
-    guard !raw.isEmpty else { return }
-    let scheme = url.scheme?.lowercased() ?? ""
-    if scheme == "scripting" ||
-        (url.host?.lowercased().contains("scripting.fun") == true && url.path.contains("import_scripts")) {
+    guard !raw.isEmpty,
+          !gbContainsControlCharacters(raw),
+          !gbContainsPercentEncodedControlCharacters(raw) else {
+      return
+    }
+    if gbIsTrustedMacScriptingImportDeepLink(url) {
       enqueueScriptingImport(["kind": "url", "uri": raw])
       return
     }
     if url.isFileURL {
       let ext = url.pathExtension.lowercased()
-      if ["scripting", "zip", "tsx", "ts", "jsx", "js"].contains(ext) {
+      if gbMacIncomingScriptAllowedExtensions.contains(ext) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
           autoreleasepool {
             let accessed = url.startAccessingSecurityScopedResource()
             defer {
               if accessed { url.stopAccessingSecurityScopedResource() }
             }
+            guard gbIsSafeMacIncomingImportFileURL(url),
+                  let resolvedURL = gbResolveCanonicalFileURL(url) else {
+              return
+            }
             guard case .ok(let data) = Self.readBoundedFileData(
-              at: url,
+              at: resolvedURL,
               maxBytes: Self.incomingScriptMaxFileBytes
             ), !data.isEmpty else {
               return
             }
             let payload: [String: Any] = [
               "kind": "file",
-              "name": url.lastPathComponent,
-              "uri": raw,
+              "name": resolvedURL.lastPathComponent,
+              "uri": resolvedURL.absoluteString,
               "bytes": FlutterStandardTypedData(bytes: data),
             ]
             DispatchQueue.main.async {
@@ -3208,8 +3591,11 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
             }
           }
         }
-        return
       }
+      return
+    }
+    guard gbIsAllowedMacPairingDeepLink(url) else {
+      return
     }
     if eventSink != nil {
       emitEvent("pairing.deeplink", data: ["uri": raw])
@@ -3879,29 +4265,36 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     return base
   }
 
-  private func jsonStoreURL(name: String) -> URL {
-    let dir = appSupportDir().appendingPathComponent("json_store", isDirectory: true).standardizedFileURL
-    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    return gbResolveJsonStoreURL(name: name, baseDirectory: dir)
+  private func jsonStoreDirectory() -> URL? {
+    let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+      ?? FileManager.default.temporaryDirectory
+    let appDir = base.appendingPathComponent("dev.grassbag.grassbag", isDirectory: true).standardizedFileURL
+    do {
+      try gbEnsureProtectedDirectory(appDir)
+    } catch {
+      return nil
+    }
+    return appDir.appendingPathComponent("json_store", isDirectory: true).standardizedFileURL
+  }
+
+  private func jsonStoreURL(name: String) -> URL? {
+    guard let dir = jsonStoreDirectory() else { return nil }
+    return gbProtectedJsonStoreFileURL(name: name, storeDirectory: dir)
   }
 
   private func readJsonStore(name: String) -> String? {
-    let url = jsonStoreURL(name: name)
-    return try? String(contentsOf: url, encoding: .utf8)
+    guard let dir = jsonStoreDirectory() else { return nil }
+    return gbReadProtectedJsonStore(name: name, storeDirectory: dir)
   }
 
   private func writeJsonStore(name: String, data: String) -> Bool {
-    let url = jsonStoreURL(name: name)
-    do {
-      try data.write(to: url, atomically: true, encoding: .utf8)
-      return true
-    } catch {
-      return false
-    }
+    guard let dir = jsonStoreDirectory() else { return false }
+    return gbWriteProtectedJsonStore(name: name, data: data, storeDirectory: dir)
   }
 
   private func deleteJsonStore(name: String) {
-    try? FileManager.default.removeItem(at: jsonStoreURL(name: name))
+    guard let dir = jsonStoreDirectory() else { return }
+    _ = gbDeleteProtectedJsonStore(name: name, storeDirectory: dir)
   }
 
   // MARK: - File Picker, Save, Share, Clipboard, QR & PDFKit

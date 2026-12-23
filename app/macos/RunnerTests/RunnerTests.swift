@@ -1442,6 +1442,367 @@ final class RunnerTests: XCTestCase {
     bridge.stopAudioMac()
     XCTAssertFalse(fm.fileExists(atPath: trackB.path), "Active remote audio temp file must be deleted on stop")
   }
+
+  // MARK: - 9. handleIncomingURL Security & Protected json_store Hardening (R52-A1)
+
+  func testIsTrustedMacScriptingImportDeepLinkPositiveAndNegativeCases() {
+    let allowedLinks = [
+      "scripting://import_scripts?urls=%5B%22https%3A%2F%2Fexample.com%2Fa.scripting%22%5D",
+      "SCRIPTING://import_scripts?urls=abc",
+      "scripting://run/my_miniapp",
+      "scripting://run_single/demo_widget",
+      "scripting:///import_scripts?urls=abc",
+      "https://scripting.fun/import_scripts?urls=%5B%5D",
+      "http://scripting.fun/import_scripts",
+      "HTTPS://SCRIPTING.FUN/import_scripts/",
+      "https://sub.scripting.fun/import_scripts",
+      "https://app.scripting.fun/v1/import_scripts?urls=abc",
+      "https://sub.cdn.scripting.fun:443/import_scripts",
+    ]
+    for raw in allowedLinks {
+      guard let url = URL(string: raw) else {
+        XCTFail("Expected valid URL literal: \(raw)")
+        continue
+      }
+      XCTAssertTrue(
+        gbIsTrustedMacScriptingImportDeepLink(url),
+        "Expected trusted scripting deep link to be allowed: \(raw)"
+      )
+    }
+
+    let rejectedLinks = [
+      "https://evil-scripting.fun.attacker.com/import_scripts",
+      "https://scripting.fun.evil.com/import_scripts",
+      "https://evil-scripting.fun/import_scripts",
+      "https://.scripting.fun/import_scripts",
+      "https://a..scripting.fun/import_scripts",
+      "https://scripting.fun./import_scripts",
+      "ftp://scripting.fun/import_scripts",
+      "file://scripting.fun/import_scripts",
+      "javascript://scripting.fun/import_scripts",
+      "javascript:alert(1)",
+      "data:text/html,scripting.fun/import_scripts",
+      "http://user@scripting.fun/import_scripts",
+      "https://user:pass@scripting.fun/import_scripts",
+      "https://@scripting.fun/import_scripts",
+      "https://scripting.fun@attacker.com/import_scripts",
+      "scripting://",
+      "scripting:///",
+      "scripting://?urls=abc",
+      "scripting:import_scripts",
+      "scripting://user:pass@import_scripts",
+      // Non-import paths & substring spoofing
+      "https://scripting.fun/other_path",
+      "https://scripting.fun/not_import_scripts",
+      "https://scripting.fun/import_scripts_evil",
+      "https://scripting.fun/import_scripts.html",
+      "https://scripting.fun/other?q=import_scripts",
+      "https://scripting.fun/other#import_scripts",
+      "https://scripting.fun/import_scripts/../other",
+      "https://scripting.fun/import_scripts/%2e%2e/other",
+      // Pairing scheme is handled separately
+      "grassbag://pair?host=127.0.0.1&port=3081",
+      // Percent-encoded control chars
+      "https://scripting.fun/import_scripts%00",
+      "https://scripting.fun/import_scripts%0D%0A",
+      "https://scripting.fun/import_scripts?a=1%7F",
+      "scripting://import_scripts?urls=abc%00",
+    ]
+    for raw in rejectedLinks {
+      if let url = URL(string: raw) {
+        XCTAssertFalse(
+          gbIsTrustedMacScriptingImportDeepLink(url),
+          "Expected untrusted/spoofed deep link to be rejected: \(raw)"
+        )
+      }
+    }
+
+    let literalControlUrls = [
+      "scripting://import_scripts\r\nevil",
+      "https://scripting.fun/import_scripts\n",
+      "https://scripting.fun/import_scripts\u{0000}",
+      "https://scripting.fun\\@attacker.com/import_scripts",
+    ]
+    for raw in literalControlUrls {
+      if let url = URL(dataRepresentation: Data(raw.utf8), relativeTo: nil) {
+        XCTAssertFalse(
+          gbIsTrustedMacScriptingImportDeepLink(url),
+          "Expected control-char/backslash URL to be rejected: \(raw)"
+        )
+      }
+    }
+  }
+
+  func testIsSafeMacIncomingImportFileURLPositiveAndNegativeCases() throws {
+    let fm = FileManager.default
+    let sandbox = fm.temporaryDirectory.appendingPathComponent("r52_a1_incoming_file_\(UUID().uuidString)", isDirectory: true)
+    let externalDir = sandbox.appendingPathComponent("ExternalDownloads", isDirectory: true)
+    let appSupportDir = sandbox.appendingPathComponent("ApplicationSupport/dev.grassbag.grassbag", isDirectory: true)
+    let jsonStoreDir = appSupportDir.appendingPathComponent("json_store", isDirectory: true)
+    let cachesDir = sandbox.appendingPathComponent("Caches", isDirectory: true)
+    let privateTmpDir = sandbox.appendingPathComponent("PrivateTmp", isDirectory: true)
+    let dshDir = sandbox.appendingPathComponent(".dsh", isDirectory: true)
+    let containerDir = sandbox.appendingPathComponent("Containers/dev.grassbag.grassbag", isDirectory: true)
+
+    for dir in [externalDir, jsonStoreDir, cachesDir, privateTmpDir, dshDir, containerDir] {
+      try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+    defer { try? fm.removeItem(at: sandbox) }
+
+    let extScripting = externalDir.appendingPathComponent("demo.scripting")
+    let extZip = externalDir.appendingPathComponent("bundle.zip")
+    let extTsx = externalDir.appendingPathComponent("widget.tsx")
+    let extDisallowed = externalDir.appendingPathComponent("notes.json")
+    let extOversized = externalDir.appendingPathComponent("huge.scripting")
+    let extNonScriptTarget = externalDir.appendingPathComponent("id_rsa")
+    let extDirNamedScripting = externalDir.appendingPathComponent("folder.scripting", isDirectory: true)
+    try fm.createDirectory(at: extDirNamedScripting, withIntermediateDirectories: true)
+
+    let privateAppSupportJs = appSupportDir.appendingPathComponent("vault_leak.js")
+    let privateJsonStoreJs = jsonStoreDir.appendingPathComponent("store_leak.js")
+    let privateCacheZip = cachesDir.appendingPathComponent("cache_leak.zip")
+    let privateTmpTs = privateTmpDir.appendingPathComponent("tmp_leak.ts")
+    let privateDshJs = dshDir.appendingPathComponent("dsh_plugin.js")
+    let privateContainerScripting = containerDir.appendingPathComponent("inner.scripting")
+
+    for file in [
+      extScripting, extZip, extTsx, extDisallowed, extNonScriptTarget,
+      privateAppSupportJs, privateJsonStoreJs, privateCacheZip,
+      privateTmpTs, privateDshJs, privateContainerScripting,
+    ] {
+      try Data("console.log('ok');".utf8).write(to: file)
+    }
+    try Data(repeating: 0x41, count: 64).write(to: extOversized)
+
+    // Symlink attacks & special files
+    let symlinkToDsh = externalDir.appendingPathComponent("escape_dsh.js")
+    try fm.createSymbolicLink(at: symlinkToDsh, withDestinationURL: privateDshJs)
+
+    let symlinkToJsonStore = externalDir.appendingPathComponent("escape_store.scripting")
+    try fm.createSymbolicLink(at: symlinkToJsonStore, withDestinationURL: privateJsonStoreJs)
+
+    let dirSymlinkToPrivate = externalDir.appendingPathComponent("linked_dsh")
+    try fm.createSymbolicLink(at: dirSymlinkToPrivate, withDestinationURL: dshDir)
+    let fileViaDirSymlink = dirSymlinkToPrivate.appendingPathComponent("dsh_plugin.js")
+
+    let symlinkToNonScript = externalDir.appendingPathComponent("steal_key.js")
+    try fm.createSymbolicLink(at: symlinkToNonScript, withDestinationURL: extNonScriptTarget)
+
+    let brokenSymlink = externalDir.appendingPathComponent("broken.scripting")
+    try fm.createSymbolicLink(
+      at: brokenSymlink,
+      withDestinationURL: externalDir.appendingPathComponent("does_not_exist.scripting")
+    )
+
+    let fifoFile = externalDir.appendingPathComponent("pipe.js")
+    XCTAssertEqual(fifoFile.path.withCString { mkfifo($0, 0o600) }, 0)
+
+    let privateRoots = [appSupportDir, cachesDir, privateTmpDir, dshDir, containerDir]
+
+    // Positive cases
+    for allowed in [extScripting, extZip, extTsx] {
+      XCTAssertTrue(
+        gbIsSafeMacIncomingImportFileURL(allowed, privateRoots: privateRoots),
+        "Expected external regular import file to be allowed: \(allowed.lastPathComponent)"
+      )
+    }
+
+    // Negative cases
+    let rejected: [(URL, String)] = [
+      (privateAppSupportJs, "file directly in appSupportDir"),
+      (privateJsonStoreJs, "file directly in json_store"),
+      (privateCacheZip, "file directly in cachesDir"),
+      (privateTmpTs, "file directly in privateTmpDir"),
+      (privateDshJs, "file directly in ~/.dsh"),
+      (privateContainerScripting, "file directly in app container"),
+      (symlinkToDsh, "symlink pointing to ~/.dsh file"),
+      (symlinkToJsonStore, "symlink pointing to json_store file"),
+      (fileViaDirSymlink, "file reached via directory symlink to ~/.dsh"),
+      (symlinkToNonScript, "symlink pointing to non-whitelisted extension file"),
+      (extDirNamedScripting, "directory with .scripting suffix"),
+      (externalDir, "plain directory"),
+      (extDisallowed, "disallowed .json extension"),
+      (extNonScriptTarget, "file without extension"),
+      (brokenSymlink, "broken symlink"),
+      (externalDir.appendingPathComponent("missing.scripting"), "non-existent file"),
+      (fifoFile, "FIFO special file"),
+      (URL(string: "https://scripting.fun/demo.scripting")!, "non-file URL"),
+      (URL(string: "file://evil.example/tmp/demo.scripting")!, "remote-host file URL"),
+    ]
+    for (candidate, label) in rejected {
+      XCTAssertFalse(
+        gbIsSafeMacIncomingImportFileURL(candidate, privateRoots: privateRoots),
+        "Expected \(label) to be rejected"
+      )
+    }
+
+    // Oversized file rejected by maxBytes
+    XCTAssertFalse(
+      gbIsSafeMacIncomingImportFileURL(extOversized, privateRoots: privateRoots, maxBytes: 32),
+      "Expected file exceeding maxBytes to be rejected"
+    )
+    XCTAssertTrue(
+      gbIsSafeMacIncomingImportFileURL(extOversized, privateRoots: privateRoots, maxBytes: 64),
+      "Expected file within maxBytes to be allowed"
+    )
+
+    // Default private roots must cover temporaryDirectory (and reject files inside it)
+    XCTAssertFalse(
+      gbIsSafeMacIncomingImportFileURL(extScripting),
+      "Default privateRoots must reject files located under temporaryDirectory"
+    )
+  }
+
+  func testHandleIncomingURLRestrictsPairingDeeplinkAndDropsUnknownOrFileSchemes() {
+    let bridge = GrassBagMacBridge()
+
+    // Pairing helper unit checks
+    XCTAssertTrue(gbIsAllowedMacPairingDeepLink(URL(string: "grassbag://pair?host=127.0.0.1&port=3081")!))
+    XCTAssertTrue(gbIsAllowedMacPairingDeepLink(URL(string: "GRASSBAG://pair?code=ABC123")!))
+    XCTAssertFalse(gbIsAllowedMacPairingDeepLink(URL(string: "grassbag://")!))
+    XCTAssertFalse(gbIsAllowedMacPairingDeepLink(URL(string: "grassbag:pair")!))
+    XCTAssertFalse(gbIsAllowedMacPairingDeepLink(URL(string: "file:///Users/test/.ssh/id_rsa")!))
+    XCTAssertFalse(gbIsAllowedMacPairingDeepLink(URL(string: "unknown://pair?host=127.0.0.1")!))
+    XCTAssertFalse(gbIsAllowedMacPairingDeepLink(URL(string: "https://example.com/pair")!))
+    XCTAssertFalse(gbIsAllowedMacPairingDeepLink(URL(string: "grassbag://pair?code=1%00")!))
+    XCTAssertFalse(gbIsAllowedMacPairingDeepLink(URL(string: "grassbag://pair?code=1%0D%0A")!))
+
+    // Unknown schemes & non-whitelisted file:// must be silently dropped and never enter pendingPairingLink
+    let droppedURLs = [
+      "file:///Users/test/.ssh/id_rsa",
+      "file:///etc/passwd",
+      "unknownscheme://open/something",
+      "javascript:alert(1)",
+      "https://evil-scripting.fun.attacker.com/import_scripts",
+      "https://scripting.fun.evil.com/import_scripts",
+      "https://scripting.fun/other_path",
+      "ftp://scripting.fun/import_scripts",
+      "grassbag://pair?code=bad%00",
+    ]
+    for raw in droppedURLs {
+      if let url = URL(string: raw) {
+        bridge.handleIncomingURL(url)
+      }
+    }
+    XCTAssertNil(bridge.pendingPairingLink, "Non-grassbag and malformed URLs must never enter pendingPairingLink")
+    XCTAssertTrue(bridge.pendingScriptingImports.isEmpty, "Untrusted URLs must never enter pendingScriptingImports")
+
+    // Trusted scripting import URL enters pendingScriptingImports, NOT pendingPairingLink
+    let trustedScripting = URL(string: "https://sub.scripting.fun/import_scripts?urls=abc")!
+    bridge.handleIncomingURL(trustedScripting)
+    XCTAssertNil(bridge.pendingPairingLink)
+    XCTAssertEqual(bridge.pendingScriptingImports.count, 1)
+    XCTAssertEqual(bridge.pendingScriptingImports.first?["kind"] as? String, "url")
+    XCTAssertEqual(bridge.pendingScriptingImports.first?["uri"] as? String, trustedScripting.absoluteString)
+
+    // Legitimate grassbag:// pairing link enters pendingPairingLink
+    let validPairing = URL(string: "grassbag://pair?host=127.0.0.1&port=3081")!
+    bridge.handleIncomingURL(validPairing)
+    XCTAssertEqual(bridge.pendingPairingLink, validPairing.absoluteString)
+
+    // Subsequent unknown scheme / control-char URL must NOT overwrite pendingPairingLink
+    bridge.handleIncomingURL(URL(string: "file:///Users/test/.ssh/id_rsa")!)
+    if let ctrlPairing = URL(dataRepresentation: Data("grassbag://pair?code=1\r\n".utf8), relativeTo: nil) {
+      bridge.handleIncomingURL(ctrlPairing)
+    }
+    XCTAssertEqual(bridge.pendingPairingLink, validPairing.absoluteString)
+  }
+
+  func testProtectedJsonStoreEnforces0700Dir0600FileAndRejectsSymlinks() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("r52_a1_json_store_\(UUID().uuidString)", isDirectory: true)
+    let storeDir = root.appendingPathComponent("json_store", isDirectory: true)
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+
+    // 1. Missing key returns nil; write creates 0700 dir and 0600 file; read & empty-string round-trip work
+    XCTAssertNil(gbReadProtectedJsonStore(name: "missing_key", storeDirectory: storeDir))
+
+    let payload1 = "{\"theme\":\"dark\",\"count\":42}"
+    XCTAssertTrue(gbWriteProtectedJsonStore(name: "prefs", data: payload1, storeDirectory: storeDir))
+    XCTAssertEqual(gbReadProtectedJsonStore(name: "prefs", storeDirectory: storeDir), payload1)
+
+    var dirSt = stat()
+    XCTAssertEqual(Darwin.lstat(storeDir.path, &dirSt), 0)
+    XCTAssertEqual(dirSt.st_mode & S_IFMT, S_IFDIR)
+    XCTAssertEqual(dirSt.st_mode & 0o777, 0o700, "json_store directory must have strict 0700 permissions")
+
+    let prefsURL = storeDir.appendingPathComponent("prefs.json")
+    var fileSt = stat()
+    XCTAssertEqual(Darwin.lstat(prefsURL.path, &fileSt), 0)
+    XCTAssertEqual(fileSt.st_mode & S_IFMT, S_IFREG)
+    XCTAssertEqual(fileSt.st_mode & 0o777, 0o600, "json_store file must have strict 0600 permissions")
+
+    // Loose existing directory (0755) is tightened back to 0700
+    XCTAssertEqual(Darwin.chmod(storeDir.path, 0o755), 0)
+    XCTAssertTrue(gbWriteProtectedJsonStore(name: "empty_val", data: "", storeDirectory: storeDir))
+    XCTAssertEqual(gbReadProtectedJsonStore(name: "empty_val", storeDirectory: storeDir), "")
+    XCTAssertEqual(Darwin.lstat(storeDir.path, &dirSt), 0)
+    XCTAssertEqual(dirSt.st_mode & 0o777, 0o700, "Loose json_store directory must be tightened to 0700")
+
+    // Path traversal key stays strictly inside storeDir
+    XCTAssertTrue(gbWriteProtectedJsonStore(name: "../../outside_escape", data: "{\"ok\":true}", storeDirectory: storeDir))
+    XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("outside_escape.json").path))
+    XCTAssertEqual(gbReadProtectedJsonStore(name: "../../outside_escape", storeDirectory: storeDir), "{\"ok\":true}")
+
+    // Oversized read rejected by maxBytes
+    XCTAssertNil(gbReadProtectedJsonStore(name: "prefs", storeDirectory: storeDir, maxBytes: 8))
+
+    // Normal regular file delete removes file
+    XCTAssertTrue(gbDeleteProtectedJsonStore(name: "empty_val", storeDirectory: storeDir))
+    XCTAssertNil(gbReadProtectedJsonStore(name: "empty_val", storeDirectory: storeDir))
+
+    // 2. Symlink target outside storeDir: read, write, and delete must all be rejected without touching victim or default.json
+    let victimFile = root.appendingPathComponent("victim.txt")
+    let victimOriginal = Data("original-victim-secret".utf8)
+    try victimOriginal.write(to: victimFile)
+    let symlinkOutside = storeDir.appendingPathComponent("sym_out.json")
+    try fm.createSymbolicLink(at: symlinkOutside, withDestinationURL: victimFile)
+
+    XCTAssertNil(gbReadProtectedJsonStore(name: "sym_out", storeDirectory: storeDir))
+    XCTAssertFalse(gbWriteProtectedJsonStore(name: "sym_out", data: "{\"pwned\":true}", storeDirectory: storeDir))
+    XCTAssertFalse(gbDeleteProtectedJsonStore(name: "sym_out", storeDirectory: storeDir))
+    XCTAssertEqual(try Data(contentsOf: victimFile), victimOriginal, "External symlink target must not be modified")
+    XCTAssertTrue(Darwin.lstat(symlinkOutside.path, &fileSt) == 0 && (fileSt.st_mode & S_IFMT) == S_IFLNK)
+    XCTAssertFalse(
+      fm.fileExists(atPath: storeDir.appendingPathComponent("default.json").path),
+      "Rejected symlink key must not silently fall back to writing default.json"
+    )
+
+    // 3. Symlink target inside storeDir: must not follow to modify/read/delete sibling regular file
+    let symlinkInside = storeDir.appendingPathComponent("sym_in.json")
+    try fm.createSymbolicLink(at: symlinkInside, withDestinationURL: prefsURL)
+    XCTAssertNil(gbReadProtectedJsonStore(name: "sym_in", storeDirectory: storeDir))
+    XCTAssertFalse(gbWriteProtectedJsonStore(name: "sym_in", data: "{\"clobbered\":true}", storeDirectory: storeDir))
+    XCTAssertFalse(gbDeleteProtectedJsonStore(name: "sym_in", storeDirectory: storeDir))
+    XCTAssertEqual(
+      gbReadProtectedJsonStore(name: "prefs", storeDirectory: storeDir),
+      payload1,
+      "Internal symlink target must remain unmodified"
+    )
+
+    // 4. Directory and FIFO at <key>.json must be rejected on read/write/delete
+    let dirKey = storeDir.appendingPathComponent("dir_key.json", isDirectory: true)
+    try fm.createDirectory(at: dirKey, withIntermediateDirectories: true)
+    XCTAssertNil(gbReadProtectedJsonStore(name: "dir_key", storeDirectory: storeDir))
+    XCTAssertFalse(gbWriteProtectedJsonStore(name: "dir_key", data: "{}", storeDirectory: storeDir))
+    XCTAssertFalse(gbDeleteProtectedJsonStore(name: "dir_key", storeDirectory: storeDir))
+    XCTAssertTrue(fm.fileExists(atPath: dirKey.path), "Directory target must not be deleted")
+
+    let fifoKey = storeDir.appendingPathComponent("fifo_key.json")
+    XCTAssertEqual(fifoKey.path.withCString { mkfifo($0, 0o600) }, 0)
+    XCTAssertNil(gbReadProtectedJsonStore(name: "fifo_key", storeDirectory: storeDir))
+    XCTAssertFalse(gbWriteProtectedJsonStore(name: "fifo_key", data: "{}", storeDirectory: storeDir))
+    XCTAssertFalse(gbDeleteProtectedJsonStore(name: "fifo_key", storeDirectory: storeDir))
+
+    // 5. Symlinked storeDirectory itself must fail closed on read/write/delete
+    let symlinkStoreDir = root.appendingPathComponent("sym_store_dir", isDirectory: true)
+    try fm.createSymbolicLink(at: symlinkStoreDir, withDestinationURL: storeDir)
+    XCTAssertNil(gbReadProtectedJsonStore(name: "prefs", storeDirectory: symlinkStoreDir))
+    XCTAssertFalse(gbWriteProtectedJsonStore(name: "prefs", data: "{\"bad\":1}", storeDirectory: symlinkStoreDir))
+    XCTAssertFalse(gbDeleteProtectedJsonStore(name: "prefs", storeDirectory: symlinkStoreDir))
+    XCTAssertEqual(gbReadProtectedJsonStore(name: "prefs", storeDirectory: storeDir), payload1)
+  }
 }
 
 private enum GbProbeMockAction {

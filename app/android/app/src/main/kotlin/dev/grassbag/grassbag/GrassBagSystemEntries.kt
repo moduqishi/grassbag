@@ -22,6 +22,9 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.core.app.RemoteInput
@@ -32,6 +35,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.IOException
+import java.nio.file.FileSystemException
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
+import java.nio.file.attribute.BasicFileAttributes
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -522,9 +532,24 @@ class GrassBagNotificationListenerService : NotificationListenerService() {
  * home volume directly into Android's system Files app, Obsidian, Markor, and MT Manager!
  */
 class GrassBagDocumentsProvider : DocumentsProvider() {
+    internal enum class OpenAccessMode {
+        READ_ONLY,
+        WRITE_ONLY,
+        READ_WRITE,
+    }
+
+    internal data class OpenModeSpec(
+        val accessMode: OpenAccessMode,
+        val append: Boolean,
+        val truncate: Boolean,
+    )
+
     companion object {
         private const val ROOT_ID_WORKSPACE = "grassbag_workspace"
         private const val ROOT_ID_HOME = "grassbag_home"
+        private const val MAX_CREATE_DEDUP_ATTEMPTS = 10_000
+
+        internal val BLOCKED_HOME_SECRET_DIRS = setOf(".dsh", ".android", ".ssh", ".gnupg")
 
         private val DEFAULT_ROOT_PROJECTION = arrayOf(
             Root.COLUMN_ROOT_ID,
@@ -545,6 +570,131 @@ class GrassBagDocumentsProvider : DocumentsProvider() {
             Document.COLUMN_FLAGS,
             Document.COLUMN_SIZE
         )
+
+        private sealed class StatResult {
+            data class Found(
+                val isSymlink: Boolean,
+                val isDir: Boolean,
+                val isRegular: Boolean,
+            ) : StatResult()
+
+            data object NotFound : StatResult()
+            data object Error : StatResult()
+        }
+
+        private fun isAndroidOsUnavailable(t: Throwable): Boolean {
+            if (t is ErrnoException) return false
+            if (t is LinkageError || t is UnsupportedOperationException) return true
+            if (t is RuntimeException && t.message?.contains("not mocked", ignoreCase = true) == true) {
+                return true
+            }
+            return false
+        }
+
+        private fun statNoFollow(file: File): StatResult {
+            try {
+                val st = Os.lstat(file.absolutePath)
+                return StatResult.Found(
+                    isSymlink = OsConstants.S_ISLNK(st.st_mode),
+                    isDir = OsConstants.S_ISDIR(st.st_mode),
+                    isRegular = OsConstants.S_ISREG(st.st_mode),
+                )
+            } catch (e: ErrnoException) {
+                return if (e.errno == OsConstants.ENOENT || e.errno == OsConstants.ENOTDIR) {
+                    StatResult.NotFound
+                } else {
+                    StatResult.Error
+                }
+            } catch (t: Throwable) {
+                if (!isAndroidOsUnavailable(t)) {
+                    return StatResult.Error
+                }
+            }
+            return try {
+                val attrs = Files.readAttributes(
+                    file.toPath(),
+                    BasicFileAttributes::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                )
+                StatResult.Found(
+                    isSymlink = attrs.isSymbolicLink,
+                    isDir = attrs.isDirectory,
+                    isRegular = attrs.isRegularFile,
+                )
+            } catch (_: NoSuchFileException) {
+                StatResult.NotFound
+            } catch (_: FileSystemException) {
+                val path = file.toPath()
+                if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(path)) {
+                    StatResult.NotFound
+                } else {
+                    StatResult.Error
+                }
+            } catch (_: Throwable) {
+                StatResult.Error
+            }
+        }
+
+        internal fun isSymlinkNoFollow(file: File): Boolean = when (val st = statNoFollow(file)) {
+            is StatResult.Found -> st.isSymlink
+            StatResult.NotFound -> false
+            StatResult.Error -> true
+        }
+
+        internal fun isDirectoryNoFollow(file: File): Boolean = when (val st = statNoFollow(file)) {
+            is StatResult.Found -> st.isDir && !st.isSymlink
+            StatResult.NotFound, StatResult.Error -> false
+        }
+
+        internal fun isRegularFileNoFollow(file: File): Boolean = when (val st = statNoFollow(file)) {
+            is StatResult.Found -> st.isRegular && !st.isSymlink
+            StatResult.NotFound, StatResult.Error -> false
+        }
+
+        internal fun existsNoFollow(file: File): Boolean = when (statNoFollow(file)) {
+            is StatResult.Found -> true
+            StatResult.NotFound -> false
+            StatResult.Error -> true
+        }
+
+        internal fun isBlockedHomeRelativePath(rel: String): Boolean {
+            if (rel.isEmpty()) return false
+            if (rel.indexOf('\u0000') >= 0) return true
+            val normalizedSegments = ArrayDeque<String>()
+            for (rawSegment in rel.replace('\\', '/').split('/')) {
+                if (rawSegment.isEmpty() || rawSegment == ".") continue
+                if (rawSegment == "..") {
+                    if (normalizedSegments.isEmpty()) return true
+                    normalizedSegments.removeLast()
+                    continue
+                }
+                normalizedSegments.addLast(rawSegment)
+            }
+            val firstSegment = normalizedSegments.firstOrNull()?.lowercase(Locale.ROOT) ?: return false
+            return firstSegment in BLOCKED_HOME_SECRET_DIRS
+        }
+
+        internal fun hasSymlinkInRelativeChain(rootDir: File, relativePath: String): Boolean {
+            if (isSymlinkNoFollow(rootDir)) return true
+            val canonicalRoot = runCatching { rootDir.canonicalFile }.getOrNull() ?: return true
+            if (relativePath.isEmpty()) return false
+            val segments = relativePath.split('/')
+            var current = canonicalRoot
+            for (segment in segments) {
+                if (segment.isEmpty() || segment == "." || segment == ".." || segment.indexOf('\u0000') >= 0) {
+                    return true
+                }
+                current = File(current, segment)
+                when (val st = statNoFollow(current)) {
+                    is StatResult.Found -> {
+                        if (st.isSymlink) return true
+                    }
+                    StatResult.NotFound -> break
+                    StatResult.Error -> return true
+                }
+            }
+            return false
+        }
 
         internal fun isWithinDir(dir: File, candidate: File): Boolean {
             val dirPath = dir.canonicalPath.trimEnd(File.separatorChar)
@@ -583,7 +733,11 @@ class GrassBagDocumentsProvider : DocumentsProvider() {
             if (segments.any { it == ".." || it == "." || it.isEmpty() || it.contains('\\') }) {
                 throw SecurityException("Path escapes GrassBag home root")
             }
-            return segments.joinToString("/")
+            val normalized = segments.joinToString("/")
+            if (isBlockedHomeRelativePath(normalized)) {
+                throw SecurityException("Access to protected GrassBag secret directory is blocked")
+            }
+            return normalized
         }
 
         internal fun buildDocIdForFile(homeDir: File, file: File): String {
@@ -594,12 +748,260 @@ class GrassBagDocumentsProvider : DocumentsProvider() {
             }
             if (canon == home) return "home:"
             val rel = canon.path.removePrefix(home.path).trimStart(File.separatorChar)
+            if (isBlockedHomeRelativePath(rel)) {
+                throw SecurityException("Access to protected GrassBag secret directory is blocked")
+            }
             return "home:$rel"
         }
 
         internal fun isProtectedRoot(homeDir: File, workspaceDir: File, candidate: File): Boolean {
             val canon = candidate.canonicalFile
             return canon == homeDir.canonicalFile || canon == workspaceDir.canonicalFile
+        }
+
+        internal fun resolveSafeHomeFile(homeDir: File, docId: String): File {
+            if (isSymlinkNoFollow(homeDir)) {
+                throw SecurityException("GrassBag home root must not be a symlink")
+            }
+            val home = homeDir.canonicalFile
+            val rel = resolveDocRelativePath(docId)
+            if (hasSymlinkInRelativeChain(home, rel)) {
+                throw SecurityException("Refusing to traverse or access symlink via SAF: $docId")
+            }
+            val raw = if (rel.isEmpty()) home else File(home, rel)
+            val target = raw.canonicalFile
+            if (!isWithinDir(home, target)) {
+                throw SecurityException("Path escapes GrassBag home root")
+            }
+            if (target != home) {
+                val canonRel = target.path.removePrefix(home.path).trimStart(File.separatorChar)
+                if (isBlockedHomeRelativePath(canonRel)) {
+                    throw SecurityException("Access to protected GrassBag secret directory is blocked")
+                }
+            }
+            return target
+        }
+
+        internal fun resolveSafeQueryTarget(homeDir: File, docId: String): File {
+            val file = resolveSafeHomeFile(homeDir, docId)
+            when (val st = statNoFollow(file)) {
+                StatResult.NotFound -> throw FileNotFoundException("Not found: $docId")
+                StatResult.Error -> throw SecurityException("Unable to inspect document via SAF: $docId")
+                is StatResult.Found -> {
+                    if (st.isSymlink) {
+                        throw SecurityException("Refusing to access symlink via SAF: $docId")
+                    }
+                    if (!st.isDir && !st.isRegular) {
+                        throw SecurityException("Refusing to access non-regular file via SAF: $docId")
+                    }
+                }
+            }
+            return file
+        }
+
+        internal fun resolveSafeRegularFileForOpen(homeDir: File, docId: String): File {
+            val file = resolveSafeHomeFile(homeDir, docId)
+            when (val st = statNoFollow(file)) {
+                StatResult.NotFound -> throw FileNotFoundException("Not found: $docId")
+                StatResult.Error -> throw SecurityException("Unable to inspect document via SAF: $docId")
+                is StatResult.Found -> {
+                    if (st.isSymlink) {
+                        throw SecurityException("Refusing to open symlink via SAF: $docId")
+                    }
+                    if (!st.isRegular) {
+                        throw SecurityException("Refusing to open non-regular file via SAF: $docId")
+                    }
+                }
+            }
+            return file
+        }
+
+        internal fun isVisibleChildDocument(homeDir: File, parentDir: File, child: File): Boolean {
+            return runCatching {
+                if (isSymlinkNoFollow(homeDir) || isSymlinkNoFollow(parentDir)) {
+                    return false
+                }
+                val childStat = statNoFollow(child)
+                if (childStat !is StatResult.Found ||
+                    childStat.isSymlink ||
+                    (!childStat.isDir && !childStat.isRegular)
+                ) {
+                    return false
+                }
+                val home = homeDir.canonicalFile
+                val parent = parentDir.canonicalFile
+                if (!isWithinDir(home, parent)) return false
+                if (parent != home) {
+                    val parentRel = parent.path.removePrefix(home.path).trimStart(File.separatorChar)
+                    if (isBlockedHomeRelativePath(parentRel)) return false
+                }
+                val childCanon = child.canonicalFile
+                if (!isWithinDir(home, childCanon) || childCanon.parentFile != parent) return false
+                if (childCanon == home) return false
+                val rel = childCanon.path.removePrefix(home.path).trimStart(File.separatorChar)
+                !isBlockedHomeRelativePath(rel)
+            }.getOrDefault(false)
+        }
+
+        internal fun translatePfdMode(pfdMode: Int): OpenModeSpec {
+            val accessBits = pfdMode and (ParcelFileDescriptor.MODE_READ_ONLY or ParcelFileDescriptor.MODE_WRITE_ONLY)
+            val accessMode = when (accessBits) {
+                ParcelFileDescriptor.MODE_READ_ONLY -> OpenAccessMode.READ_ONLY
+                ParcelFileDescriptor.MODE_WRITE_ONLY -> OpenAccessMode.WRITE_ONLY
+                ParcelFileDescriptor.MODE_READ_WRITE -> OpenAccessMode.READ_WRITE
+                else -> throw IllegalArgumentException("Unsupported ParcelFileDescriptor mode: $pfdMode")
+            }
+            val append = (pfdMode and ParcelFileDescriptor.MODE_APPEND) != 0
+            val truncate = (pfdMode and ParcelFileDescriptor.MODE_TRUNCATE) != 0
+            if (accessMode == OpenAccessMode.READ_ONLY && (append || truncate)) {
+                throw IllegalArgumentException("Read-only mode cannot combine append or truncate")
+            }
+            return OpenModeSpec(
+                accessMode = accessMode,
+                append = append,
+                truncate = truncate,
+            )
+        }
+
+        internal fun createSafeDocument(
+            homeDir: File,
+            parentDocumentId: String,
+            mimeType: String,
+            displayName: String,
+        ): String {
+            val home = homeDir.canonicalFile
+            val parent = resolveSafeHomeFile(homeDir, parentDocumentId)
+            if (!isDirectoryNoFollow(parent)) {
+                throw FileNotFoundException("Parent is not a directory: $parentDocumentId")
+            }
+            val safeName = sanitizeDocumentName(displayName) ?: "untitled"
+            val parentRel = if (parent == home) "" else parent.path.removePrefix(home.path).trimStart(File.separatorChar)
+            val initialRel = if (parentRel.isEmpty()) safeName else "$parentRel/$safeName"
+            if (isBlockedHomeRelativePath(initialRel)) {
+                throw SecurityException("Refusing to create entry in protected GrassBag secret directory: $safeName")
+            }
+            var target = File(parent, safeName)
+            var seq = 1
+            while (true) {
+                when (statNoFollow(target)) {
+                    StatResult.NotFound -> break
+                    StatResult.Error -> throw SecurityException("Unable to inspect target path: ${target.name}")
+                    is StatResult.Found -> {
+                        if (seq > MAX_CREATE_DEDUP_ATTEMPTS) {
+                            throw FileNotFoundException("Too many conflicting files for $safeName")
+                        }
+                        val base = safeName.substringBeforeLast('.', safeName)
+                        val ext = safeName.substringAfterLast('.', "")
+                        val candidate = if (ext.isEmpty() || base == safeName) {
+                            "$safeName ($seq)"
+                        } else {
+                            "$base ($seq).$ext"
+                        }
+                        target = File(parent, candidate)
+                        seq++
+                    }
+                }
+            }
+            val finalRel = if (parentRel.isEmpty()) target.name else "$parentRel/${target.name}"
+            if (isBlockedHomeRelativePath(finalRel)) {
+                throw SecurityException("Refusing to create entry in protected GrassBag secret directory: ${target.name}")
+            }
+            if (hasSymlinkInRelativeChain(home, finalRel)) {
+                throw SecurityException("Refusing to create document through symlink: $finalRel")
+            }
+            val targetCanon = target.canonicalFile
+            if (!isWithinDir(home, targetCanon) || targetCanon.parentFile != parent) {
+                throw SecurityException("Target escapes GrassBag home root")
+            }
+            val isDirCreate = Document.MIME_TYPE_DIR == mimeType
+            val ok = if (isDirCreate) target.mkdir() else target.createNewFile()
+            if (!ok) throw FileNotFoundException("Failed to create $safeName")
+            if (isSymlinkNoFollow(target) || (isDirCreate && !isDirectoryNoFollow(target)) || (!isDirCreate && !isRegularFileNoFollow(target))) {
+                throw SecurityException("Created target failed file type verification: ${target.name}")
+            }
+            return buildDocIdForFile(home, target)
+        }
+
+        internal fun deleteSafeDocument(homeDir: File, workspaceDir: File, documentId: String) {
+            val home = homeDir.canonicalFile
+            val workspace = workspaceDir.canonicalFile
+            val file = resolveSafeHomeFile(homeDir, documentId)
+            if (isProtectedRoot(home, workspace, file)) {
+                throw SecurityException("Refusing to delete GrassBag root directory: $documentId")
+            }
+            when (val st = statNoFollow(file)) {
+                StatResult.NotFound -> throw FileNotFoundException("Not found: $documentId")
+                StatResult.Error -> throw SecurityException("Unable to inspect document via SAF: $documentId")
+                is StatResult.Found -> {
+                    if (st.isSymlink) {
+                        throw SecurityException("Refusing to delete symlink via SAF: $documentId")
+                    }
+                }
+            }
+            TarGzExtractor.deleteTreeNoFollow(file)
+            if (existsNoFollow(file)) {
+                throw FileNotFoundException("Failed to delete $documentId")
+            }
+        }
+
+        internal fun renameSafeDocument(
+            homeDir: File,
+            workspaceDir: File,
+            documentId: String,
+            displayName: String,
+        ): String {
+            val home = homeDir.canonicalFile
+            val workspace = workspaceDir.canonicalFile
+            val file = resolveSafeHomeFile(homeDir, documentId)
+            if (isProtectedRoot(home, workspace, file)) {
+                throw SecurityException("Refusing to rename GrassBag root directory: $documentId")
+            }
+            when (val st = statNoFollow(file)) {
+                StatResult.NotFound -> throw FileNotFoundException("Not found: $documentId")
+                StatResult.Error -> throw SecurityException("Unable to inspect document via SAF: $documentId")
+                is StatResult.Found -> {
+                    if (st.isSymlink) {
+                        throw SecurityException("Refusing to rename symlink via SAF: $documentId")
+                    }
+                    if (!st.isDir && !st.isRegular) {
+                        throw SecurityException("Refusing to rename non-regular file via SAF: $documentId")
+                    }
+                }
+            }
+            val parent = file.parentFile?.canonicalFile
+                ?: throw SecurityException("Cannot rename root directory")
+            if (!isWithinDir(home, parent) || isSymlinkNoFollow(parent)) {
+                throw SecurityException("Path escapes GrassBag home root")
+            }
+            val safeName = sanitizeDocumentName(displayName)
+                ?: throw IllegalArgumentException("Invalid document name")
+            val parentRel = if (parent == home) "" else parent.path.removePrefix(home.path).trimStart(File.separatorChar)
+            val destRel = if (parentRel.isEmpty()) safeName else "$parentRel/$safeName"
+            if (isBlockedHomeRelativePath(destRel)) {
+                throw SecurityException("Refusing to rename into protected GrassBag secret directory: $safeName")
+            }
+            if (hasSymlinkInRelativeChain(home, destRel)) {
+                throw SecurityException("Refusing to overwrite or traverse symlink: $safeName")
+            }
+            val dest = File(parent, safeName)
+            if (isSymlinkNoFollow(dest)) {
+                throw SecurityException("Refusing to overwrite symlink")
+            }
+            val destCanon = dest.canonicalFile
+            if (!isWithinDir(home, destCanon) || destCanon.parentFile != parent) {
+                throw SecurityException("Destination escapes GrassBag home root")
+            }
+            val destCanonRel = destCanon.path.removePrefix(home.path).trimStart(File.separatorChar)
+            if (isBlockedHomeRelativePath(destCanonRel)) {
+                throw SecurityException("Refusing to rename into protected GrassBag secret directory: $safeName")
+            }
+            if (destCanon != file && existsNoFollow(dest)) {
+                throw FileNotFoundException("Target already exists: $safeName")
+            }
+            if (!file.renameTo(dest)) {
+                throw FileNotFoundException("Failed to rename to $safeName")
+            }
+            return buildDocIdForFile(home, dest)
         }
     }
 
@@ -611,31 +1013,85 @@ class GrassBagDocumentsProvider : DocumentsProvider() {
     private fun workspaceBaseDir(): File =
         File(homeBaseDir(), "workspace").apply { mkdirs() }
 
-    private fun rawFileForDocId(docId: String): File {
-        val home = homeBaseDir().canonicalFile
-        val rel = resolveDocRelativePath(docId)
-        return if (rel.isEmpty()) home else File(home, rel)
-    }
-
-    private fun fileForDocId(docId: String): File {
-        val home = homeBaseDir().canonicalFile
-        val target = rawFileForDocId(docId).canonicalFile
-        if (!isWithinDir(home, target)) {
-            throw SecurityException("Path escapes GrassBag home root")
-        }
-        return target
-    }
+    private fun fileForDocId(docId: String): File = resolveSafeHomeFile(homeBaseDir(), docId)
 
     private fun docIdForFile(file: File): String = buildDocIdForFile(homeBaseDir(), file)
 
-    private fun isSymlink(file: File): Boolean {
-        val st = runCatching { android.system.Os.lstat(file.absolutePath) }.getOrNull() ?: return false
-        return android.system.OsConstants.S_ISLNK(st.st_mode)
+    private fun openRegularFileNoFollowPfd(
+        homeDir: File,
+        documentId: String,
+        file: File,
+        rel: String,
+        pfdMode: Int,
+    ): ParcelFileDescriptor {
+        val spec = translatePfdMode(pfdMode)
+        val accessFlag = when (spec.accessMode) {
+            OpenAccessMode.READ_ONLY -> OsConstants.O_RDONLY
+            OpenAccessMode.WRITE_ONLY -> OsConstants.O_WRONLY
+            OpenAccessMode.READ_WRITE -> OsConstants.O_RDWR
+        }
+        var openFlags = accessFlag or OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK or OsConstants.O_CLOEXEC
+        if (spec.append) {
+            openFlags = openFlags or OsConstants.O_APPEND
+        }
+        val fd = try {
+            Os.open(file.absolutePath, openFlags, 0)
+        } catch (e: ErrnoException) {
+            when (e.errno) {
+                OsConstants.ELOOP ->
+                    throw SecurityException("Refusing to open symlink via SAF: $documentId", e)
+                OsConstants.EISDIR ->
+                    throw SecurityException("Refusing to open directory via SAF: $documentId", e)
+                OsConstants.ENXIO ->
+                    throw SecurityException("Refusing to open non-regular file via SAF: $documentId", e)
+                OsConstants.ENOENT, OsConstants.ENOTDIR ->
+                    throw FileNotFoundException("Not found: $documentId")
+                else ->
+                    throw FileNotFoundException("Failed to open $documentId: ${e.message}")
+            }
+        }
+        return try {
+            val st = Os.fstat(fd)
+            if (!OsConstants.S_ISREG(st.st_mode)) {
+                throw SecurityException("Refusing to open non-regular file via SAF: $documentId")
+            }
+            if (hasSymlinkInRelativeChain(homeDir, rel)) {
+                throw SecurityException("Refusing to traverse symlink via SAF: $documentId")
+            }
+            val pathStat = try {
+                Os.lstat(file.absolutePath)
+            } catch (e: ErrnoException) {
+                throw SecurityException("Failed to re-verify target path identity for $documentId", e)
+            }
+            if (!OsConstants.S_ISREG(pathStat.st_mode) ||
+                pathStat.st_dev != st.st_dev ||
+                pathStat.st_ino != st.st_ino
+            ) {
+                throw SecurityException("Target file changed during open via SAF: $documentId")
+            }
+            if (spec.truncate) {
+                Os.ftruncate(fd, 0L)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val currentFlags = Os.fcntlInt(fd, OsConstants.F_GETFL, 0)
+                if ((currentFlags and OsConstants.O_NONBLOCK) != 0) {
+                    Os.fcntlInt(fd, OsConstants.F_SETFL, currentFlags and OsConstants.O_NONBLOCK.inv())
+                }
+            }
+            ParcelFileDescriptor.dup(fd)
+        } catch (e: ErrnoException) {
+            throw FileNotFoundException("Failed to prepare file descriptor for $documentId: ${e.message}")
+        } catch (e: IOException) {
+            if (e is FileNotFoundException) throw e
+            throw FileNotFoundException("Failed to duplicate file descriptor for $documentId: ${e.message}")
+        } finally {
+            runCatching { Os.close(fd) }
+        }
     }
 
     private fun mimeTypeForFile(file: File): String {
-        if (file.isDirectory) return Document.MIME_TYPE_DIR
-        val ext = file.extension.lowercase()
+        if (isDirectoryNoFollow(file)) return Document.MIME_TYPE_DIR
+        val ext = file.extension.lowercase(Locale.ROOT)
         if (ext.isNotEmpty()) {
             MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.let { return it }
         }
@@ -649,9 +1105,11 @@ class GrassBagDocumentsProvider : DocumentsProvider() {
 
     private fun includeFile(result: MatrixCursor, file: File) {
         var flags = 0
-        if (file.isDirectory) {
+        val isDir = isDirectoryNoFollow(file)
+        val isReg = isRegularFileNoFollow(file)
+        if (isDir) {
             if (file.canWrite()) flags = flags or Document.FLAG_DIR_SUPPORTS_CREATE
-        } else if (file.canWrite()) {
+        } else if (isReg && file.canWrite()) {
             flags = flags or Document.FLAG_SUPPORTS_WRITE
         }
         val homeCanon = homeBaseDir().canonicalFile
@@ -660,7 +1118,7 @@ class GrassBagDocumentsProvider : DocumentsProvider() {
         if (file.parentFile?.canWrite() == true &&
             fileCanon != homeCanon &&
             fileCanon != workspaceCanon &&
-            !isSymlink(file)
+            !isSymlinkNoFollow(file)
         ) {
             flags = flags or Document.FLAG_SUPPORTS_DELETE or Document.FLAG_SUPPORTS_RENAME
         }
@@ -670,7 +1128,7 @@ class GrassBagDocumentsProvider : DocumentsProvider() {
             add(Document.COLUMN_DISPLAY_NAME, if (fileCanon == homeCanon) "root" else file.name)
             add(Document.COLUMN_LAST_MODIFIED, file.lastModified())
             add(Document.COLUMN_FLAGS, flags)
-            add(Document.COLUMN_SIZE, if (file.isFile) file.length() else 0L)
+            add(Document.COLUMN_SIZE, if (isReg) file.length() else 0L)
         }
     }
 
@@ -715,8 +1173,7 @@ class GrassBagDocumentsProvider : DocumentsProvider() {
 
     override fun queryDocument(documentId: String, projection: Array<out String>?): Cursor {
         val result = MatrixCursor(projection ?: DEFAULT_DOCUMENT_PROJECTION)
-        val file = fileForDocId(documentId)
-        if (!file.exists()) throw FileNotFoundException("Not found: $documentId")
+        val file = resolveSafeQueryTarget(homeBaseDir(), documentId)
         includeFile(result, file)
         return result
     }
@@ -729,14 +1186,13 @@ class GrassBagDocumentsProvider : DocumentsProvider() {
         val result = MatrixCursor(projection ?: DEFAULT_DOCUMENT_PROJECTION)
         val home = homeBaseDir().canonicalFile
         val parent = fileForDocId(parentDocumentId)
+        if (!isDirectoryNoFollow(parent)) {
+            throw FileNotFoundException("Not a directory: $parentDocumentId")
+        }
         val children = parent.listFiles() ?: emptyArray()
         children
-            .filter { child ->
-                runCatching {
-                    !isSymlink(child) && isWithinDir(home, child.canonicalFile)
-                }.getOrDefault(false)
-            }
-            .sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }))
+            .filter { child -> isVisibleChildDocument(home, parent, child) }
+            .sortedWith(compareBy<File>({ !isDirectoryNoFollow(it) }, { it.name.lowercase(Locale.ROOT) }))
             .forEach { includeFile(result, it) }
         return result
     }
@@ -754,86 +1210,22 @@ class GrassBagDocumentsProvider : DocumentsProvider() {
         mode: String,
         signal: CancellationSignal?
     ): ParcelFileDescriptor {
-        val file = fileForDocId(documentId)
-        if (!file.exists()) throw FileNotFoundException("Not found: $documentId")
-        return ParcelFileDescriptor.open(file, ParcelFileDescriptor.parseMode(mode))
+        val pfdMode = ParcelFileDescriptor.parseMode(mode)
+        val rawHome = homeBaseDir()
+        val rel = resolveDocRelativePath(documentId)
+        val file = resolveSafeRegularFileForOpen(rawHome, documentId)
+        return openRegularFileNoFollowPfd(rawHome.canonicalFile, documentId, file, rel, pfdMode)
     }
 
     override fun createDocument(parentDocumentId: String, mimeType: String, displayName: String): String {
-        val home = homeBaseDir().canonicalFile
-        val parent = fileForDocId(parentDocumentId)
-        if (!parent.isDirectory) throw FileNotFoundException("Parent is not a directory: $parentDocumentId")
-        val safeName = sanitizeDocumentName(displayName) ?: "untitled"
-        var target = File(parent, safeName)
-        var seq = 1
-        while (target.exists() || isSymlink(target)) {
-            val base = safeName.substringBeforeLast('.', safeName)
-            val ext = safeName.substringAfterLast('.', "")
-            val candidate = if (ext.isEmpty() || base == safeName) "$safeName ($seq)" else "$base ($seq).$ext"
-            target = File(parent, candidate)
-            seq++
-        }
-        val targetCanon = target.canonicalFile
-        if (!isWithinDir(home, targetCanon) || targetCanon.parentFile != parent) {
-            throw SecurityException("Target escapes GrassBag home root")
-        }
-        val ok = if (Document.MIME_TYPE_DIR == mimeType) target.mkdirs() else target.createNewFile()
-        if (!ok && !target.exists()) throw FileNotFoundException("Failed to create $safeName")
-        return docIdForFile(target)
+        return createSafeDocument(homeBaseDir(), parentDocumentId, mimeType, displayName)
     }
 
     override fun deleteDocument(documentId: String) {
-        val home = homeBaseDir().canonicalFile
-        val workspace = workspaceBaseDir().canonicalFile
-        val raw = rawFileForDocId(documentId)
-        if (isSymlink(raw)) {
-            throw SecurityException("Refusing to delete symlink via SAF: $documentId")
-        }
-        val file = fileForDocId(documentId)
-        if (isProtectedRoot(home, workspace, file)) {
-            throw SecurityException("Refusing to delete GrassBag root directory: $documentId")
-        }
-        if (!file.exists()) {
-            throw FileNotFoundException("Not found: $documentId")
-        }
-        TarGzExtractor.deleteTreeNoFollow(file)
-        if (file.exists()) {
-            throw FileNotFoundException("Failed to delete $documentId")
-        }
+        deleteSafeDocument(homeBaseDir(), workspaceBaseDir(), documentId)
     }
 
     override fun renameDocument(documentId: String, displayName: String): String {
-        val home = homeBaseDir().canonicalFile
-        val workspace = workspaceBaseDir().canonicalFile
-        val raw = rawFileForDocId(documentId)
-        if (isSymlink(raw)) {
-            throw SecurityException("Refusing to rename symlink via SAF: $documentId")
-        }
-        val file = fileForDocId(documentId)
-        if (isProtectedRoot(home, workspace, file)) {
-            throw SecurityException("Refusing to rename GrassBag root directory: $documentId")
-        }
-        val parent = file.parentFile?.canonicalFile
-            ?: throw SecurityException("Cannot rename root directory")
-        if (!isWithinDir(home, parent)) {
-            throw SecurityException("Path escapes GrassBag home root")
-        }
-        val safeName = sanitizeDocumentName(displayName)
-            ?: throw IllegalArgumentException("Invalid document name")
-        val dest = File(parent, safeName)
-        if (isSymlink(dest)) {
-            throw SecurityException("Refusing to overwrite symlink")
-        }
-        val destCanon = dest.canonicalFile
-        if (!isWithinDir(home, destCanon) || destCanon.parentFile != parent) {
-            throw SecurityException("Destination escapes GrassBag home root")
-        }
-        if (destCanon != file && dest.exists()) {
-            throw FileNotFoundException("Target already exists: $safeName")
-        }
-        if (!file.renameTo(dest)) {
-            throw FileNotFoundException("Failed to rename to $safeName")
-        }
-        return docIdForFile(dest)
+        return renameSafeDocument(homeBaseDir(), workspaceBaseDir(), documentId, displayName)
     }
 }

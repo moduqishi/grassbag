@@ -10,6 +10,7 @@ import test from 'node:test';
 import zlib from 'node:zlib';
 
 import {
+  cancelResponseBodyQuietly,
   DEFAULT_MAX_DEPENDENCY_DEPTH,
   DEFAULT_MAX_PACKAGES,
   DEFAULT_MAX_REDIRECTS,
@@ -22,8 +23,12 @@ import {
   normalizeRegistries,
   parseIpv6Hextets,
   parseNpmDependencySpec,
+  parsePaxRecords,
+  readResponseBufferBounded,
+  readTarNumber,
   resolveAndValidateHost,
   verifyIntegrity,
+  writeRegularFileNoFollow,
 } from './ios-dsh-slot-installer.mjs';
 
 function buildTarHeader({
@@ -34,13 +39,15 @@ function buildTarHeader({
   mode = type === '5' ? 0o755 : 0o644,
   corruptChecksum = false,
   rawChecksum = null,
+  rawMode = null,
+  rawSize = null,
 }) {
   const header = Buffer.alloc(512, 0);
   header.write(name.slice(0, 100), 0, 'utf8');
-  header.write(`${mode.toString(8).padStart(7, '0')}\0`, 100, 'ascii');
+  header.write(rawMode !== null ? rawMode : `${mode.toString(8).padStart(7, '0')}\0`, 100, 8, 'ascii');
   header.write('0000000\0', 108, 'ascii');
   header.write('0000000\0', 116, 'ascii');
-  header.write(`${size.toString(8).padStart(11, '0')}\0`, 124, 'ascii');
+  header.write(rawSize !== null ? rawSize : `${size.toString(8).padStart(11, '0')}\0`, 124, 12, 'ascii');
   header.write(`${Math.floor(1735689600).toString(8).padStart(11, '0')}\0`, 136, 'ascii');
   header.fill(0x20, 148, 156);
   header.write(type, 156, 1, 'ascii');
@@ -68,11 +75,13 @@ function buildTestTarGz(entries) {
     const header = buildTarHeader({
       name: entry.name,
       type: entry.type || '0',
-      size: data.length,
+      size: entry.size !== undefined ? entry.size : data.length,
       linkName: entry.linkName || '',
       mode: entry.mode,
       corruptChecksum: entry.corruptChecksum,
       rawChecksum: entry.rawChecksum,
+      rawMode: entry.rawMode ?? null,
+      rawSize: entry.rawSize ?? null,
     });
     blocks.push(header);
     if (data.length > 0) {
@@ -1034,6 +1043,530 @@ test('hardening-8: verifyIntegrity enforces W3C SRI strongest-algorithm-group wi
       /完整性校验失败（dist\.integrity 最强算法 sha512 不匹配）/,
     );
     assert.equal(fs.existsSync(stageDir), false, 'stageDir must be cleaned up on SRI downgrade rejection');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+function buildPaxRecord(key, value) {
+  const body = ` ${key}=${value}\n`;
+  const bodyBytes = Buffer.byteLength(body, 'utf8');
+  let len = bodyBytes + 1;
+  while (String(len).length + bodyBytes !== len) {
+    len = String(len).length + bodyBytes;
+  }
+  return Buffer.from(`${len}${body}`, 'utf8');
+}
+
+test('hardening-9: readTarNumber and extractTarGzSafe strictly validate ASCII octal fields and reject invalid or overflowing values', async () => {
+  // Valid empty and octal values
+  assert.equal(readTarNumber(Buffer.alloc(12, 0), 0, 12), 0);
+  assert.equal(readTarNumber(Buffer.from('            ', 'ascii'), 0, 12), 0);
+  assert.equal(readTarNumber(Buffer.from('0000644\0', 'ascii'), 0, 8), 0o644);
+  assert.equal(readTarNumber(Buffer.from('  0000755 \0 ', 'ascii'), 0, 12), 0o755);
+
+  const maxSafeOctal = Number.MAX_SAFE_INTEGER.toString(8); // '377777777777777777'
+  assert.equal(readTarNumber(Buffer.from(maxSafeOctal, 'ascii'), 0, maxSafeOctal.length), Number.MAX_SAFE_INTEGER);
+  const maxSafePadded = `0000${maxSafeOctal}`;
+  assert.equal(readTarNumber(Buffer.from(maxSafePadded, 'ascii'), 0, maxSafePadded.length), Number.MAX_SAFE_INTEGER);
+
+  // Invalid non-octal / trailing / negative / sign / control characters MUST throw
+  const invalidOctals = ['128', '999', '007abc', '-5', '+7', '007 12', '007\n', '0x10', 'abc'];
+  for (const raw of invalidOctals) {
+    const b = Buffer.alloc(12, 0);
+    b.write(raw, 0, 'ascii');
+    assert.throws(
+      () => readTarNumber(b, 0, 12),
+      /拒绝非法 TAR 八进制数值字段/,
+      `must reject malformed octal field: ${JSON.stringify(raw)}`,
+    );
+  }
+
+  // Overflow beyond Number.MAX_SAFE_INTEGER MUST throw
+  const overflowOctals = ['400000000000000000', '777777777777777777', '7'.repeat(24)];
+  for (const raw of overflowOctals) {
+    const b = Buffer.from(raw, 'ascii');
+    assert.throws(
+      () => readTarNumber(b, 0, b.length),
+      /拒绝 TAR 溢出八进制数值字段/,
+      `must reject overflowing octal field: ${raw}`,
+    );
+  }
+
+  // End-to-end extractTarGzSafe rejects malformed octal in TAR header size/mode
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gb-ios-h9-'));
+  try {
+    const malformedTarCases = [
+      { label: 'bad-size-128', entry: { name: 'package/index.js', rawSize: '00000000128\0' } },
+      { label: 'bad-size-trailing', entry: { name: 'package/index.js', rawSize: '00000007abc\0' } },
+      { label: 'bad-size-negative', entry: { name: 'package/index.js', rawSize: '-5\0' } },
+      { label: 'bad-mode-trailing', entry: { name: 'package/index.js', rawMode: '007abc\0' } },
+    ];
+    for (const sc of malformedTarCases) {
+      const tgz = buildTestTarGz([sc.entry]);
+      await assert.rejects(
+        () => extractTarGzSafe(tgz, path.join(tmp, sc.label)),
+        /拒绝非法 TAR 八进制数值字段/,
+        `extractTarGzSafe must reject ${sc.label}`,
+      );
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('hardening-10: parsePaxRecords and extractTarGzSafe strictly validate PAX framing and pax.size', async () => {
+  // Valid PAX records (including multi-byte UTF-8)
+  assert.deepEqual(parsePaxRecords(Buffer.alloc(0)), {});
+  const validPaxBuf = Buffer.concat([
+    buildPaxRecord('path', 'package/中文文件.txt'),
+    buildPaxRecord('size', '42'),
+  ]);
+  assert.deepEqual(parsePaxRecords(validPaxBuf), {
+    path: 'package/中文文件.txt',
+    size: '42',
+  });
+
+  // Malformed PAX records MUST throw instead of silently breaking
+  const malformedPaxBuffers = [
+    { label: 'missing-space', buf: Buffer.from('10size=5\n', 'utf8'), pattern: /缺少长度分隔空格/ },
+    { label: 'leading-space', buf: Buffer.from(' 10 size=5\n', 'utf8'), pattern: /缺少长度分隔空格/ },
+    { label: 'non-decimal-len', buf: Buffer.from('12abc size=5\n', 'utf8'), pattern: /长度非法/ },
+    { label: 'negative-len', buf: Buffer.from('-9 size=5\n', 'utf8'), pattern: /长度非法/ },
+    { label: 'plus-len', buf: Buffer.from('+9 size=5\n', 'utf8'), pattern: /长度非法/ },
+    { label: 'zero-len', buf: Buffer.from('0 a=1\n', 'utf8'), pattern: /长度越界/ },
+    { label: 'too-short-len', buf: Buffer.from('4 a=1\n', 'utf8'), pattern: /长度越界/ },
+    { label: 'exceed-buffer-len', buf: Buffer.from('99 size=5\n', 'utf8'), pattern: /长度越界/ },
+    { label: 'missing-trailing-lf', buf: Buffer.from('10 size=12', 'utf8'), pattern: /缺少尾部换行符/ },
+    { label: 'missing-equals', buf: Buffer.from('8 foo12\n', 'utf8'), pattern: /缺少有效键值分隔符/ },
+    { label: 'empty-key', buf: Buffer.from('7 =bar\n', 'utf8'), pattern: /缺少有效键值分隔符/ },
+  ];
+  for (const sc of malformedPaxBuffers) {
+    assert.throws(
+      () => parsePaxRecords(sc.buf),
+      sc.pattern,
+      `parsePaxRecords must reject ${sc.label}`,
+    );
+  }
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gb-ios-h10-'));
+  try {
+    // 1. Malformed PAX record inside TAR archive MUST reject
+    const tgzBadPax = buildTestTarGz([
+      { name: 'package/PaxHeader', type: 'x', data: Buffer.from('10 size=12', 'utf8') },
+      { name: 'package/index.js', data: 'ok\n' },
+    ]);
+    await assert.rejects(
+      () => extractTarGzSafe(tgzBadPax, path.join(tmp, 'bad-pax-lf')),
+      /缺少尾部换行符/,
+    );
+
+    // 2. Invalid pax.size values (empty string, negative, float, non-numeric, overflow) MUST reject
+    const badPaxSizes = [
+      { label: 'empty', val: '', pattern: /拒绝非法 PAX size 字段/ },
+      { label: 'negative', val: '-1', pattern: /拒绝非法 PAX size 字段/ },
+      { label: 'float', val: '12.5', pattern: /拒绝非法 PAX size 字段/ },
+      { label: 'scientific', val: '1e2', pattern: /拒绝非法 PAX size 字段/ },
+      { label: 'trailing-junk', val: '12abc', pattern: /拒绝非法 PAX size 字段/ },
+      { label: 'whitespace', val: ' 12 ', pattern: /拒绝非法 PAX size 字段/ },
+      { label: 'overflow', val: '9007199254740992', pattern: /拒绝溢出或非法的 PAX size 字段/ },
+    ];
+    for (const sc of badPaxSizes) {
+      const tgzPerFile = buildTestTarGz([
+        { name: 'package/PaxHeader', type: 'x', data: buildPaxRecord('size', sc.val) },
+        { name: 'package/index.js', data: 'console.log(1);\n' },
+      ]);
+      await assert.rejects(
+        () => extractTarGzSafe(tgzPerFile, path.join(tmp, `bad-x-${sc.label}`)),
+        sc.pattern,
+        `extractTarGzSafe must reject per-file pax.size=${JSON.stringify(sc.val)}`,
+      );
+
+      const tgzGlobal = buildTestTarGz([
+        { name: 'package/GlobalPax', type: 'g', data: buildPaxRecord('size', sc.val) },
+        { name: 'package/index.js', data: 'console.log(1);\n' },
+      ]);
+      await assert.rejects(
+        () => extractTarGzSafe(tgzGlobal, path.join(tmp, `bad-g-${sc.label}`)),
+        sc.pattern,
+        `extractTarGzSafe must reject global pax.size=${JSON.stringify(sc.val)}`,
+      );
+    }
+
+    // 3. Valid PAX size overrides zero header size and extracts exact bytes
+    const payload = Buffer.from('hello-from-pax-ok', 'utf8');
+    const paxData = Buffer.concat([
+      buildPaxRecord('path', 'package/pax-ok.txt'),
+      buildPaxRecord('size', String(payload.length)),
+    ]);
+    const tgzValidPax = buildTestTarGz([
+      { name: 'package/PaxHeader', type: 'x', data: paxData },
+      { name: 'package/placeholder', size: 0, data: payload },
+    ]);
+    const destValid = path.join(tmp, 'valid-pax');
+    const res = await extractTarGzSafe(tgzValidPax, destValid, { filterUnused: false });
+    assert.equal(res.bytesWritten, payload.length);
+    assert.equal(fs.readFileSync(path.join(destValid, 'pax-ok.txt'), 'utf8'), 'hello-from-pax-ok');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('hardening-11: response body cancel() is always invoked on overflow, abort, stream error, and non-2xx packument/tarball responses', async () => {
+  // 1. cancelResponseBodyQuietly swallows cancel errors and supports Node IncomingMessage destroy()
+  let throwingCancelCalls = 0;
+  await cancelResponseBodyQuietly({
+    body: {
+      async cancel() {
+        throwingCancelCalls += 1;
+        throw new Error('already closed');
+      },
+    },
+  });
+  assert.equal(throwingCancelCalls, 1);
+
+  let destroyCalls = 0;
+  const fakeIncoming = {
+    destroyed: false,
+    destroy() {
+      destroyCalls += 1;
+      this.destroyed = true;
+    },
+  };
+  await cancelResponseBodyQuietly({ body: fakeIncoming });
+  await cancelResponseBodyQuietly({ body: fakeIncoming });
+  assert.equal(destroyCalls, 1, 'destroy() must be idempotent once destroyed');
+
+  // 2. readResponseBufferBounded: pre-aborted AbortSignal cancels body
+  {
+    const ac = new AbortController();
+    ac.abort('pre-cancelled');
+    let cancelled = 0;
+    const res = {
+      headers: new Map(),
+      body: {
+        async cancel() {
+          cancelled += 1;
+        },
+        async *[Symbol.asyncIterator]() {
+          yield Buffer.from('should-not-read');
+        },
+      },
+    };
+    await assert.rejects(() => readResponseBufferBounded(res, 1024, ac.signal), (err) => err?.name === 'AbortError');
+    assert.equal(cancelled, 1, 'pre-aborted signal must cancel response body');
+  }
+
+  // 3. readResponseBufferBounded: Content-Length > maxBytes cancels body before reading
+  {
+    let cancelled = 0;
+    let iterated = false;
+    const res = {
+      headers: new Map([['content-length', '4096']]),
+      body: {
+        async cancel() {
+          cancelled += 1;
+        },
+        async *[Symbol.asyncIterator]() {
+          iterated = true;
+          yield Buffer.alloc(16);
+        },
+      },
+    };
+    await assert.rejects(() => readResponseBufferBounded(res, 1024), /响应体积 \(4096 字节\) 超出安全上限/);
+    assert.equal(iterated, false);
+    assert.equal(cancelled, 1, 'Content-Length overflow must cancel response body');
+  }
+
+  // 4. readResponseBufferBounded: streaming chunk overflow cancels body
+  {
+    let cancelled = 0;
+    const res = {
+      headers: new Map(),
+      body: {
+        async cancel() {
+          cancelled += 1;
+        },
+        async *[Symbol.asyncIterator]() {
+          yield Buffer.alloc(600, 0x61);
+          yield Buffer.alloc(600, 0x62);
+          yield Buffer.alloc(600, 0x63);
+        },
+      },
+    };
+    await assert.rejects(() => readResponseBufferBounded(res, 1024), /下载体积超出安全上限 \(1024 字节\)/);
+    assert.equal(cancelled, 1, 'mid-stream overflow must cancel response body');
+  }
+
+  // 5. readResponseBufferBounded: mid-stream AbortSignal cancels body (between chunks and while waiting)
+  {
+    const ac = new AbortController();
+    let cancelled = 0;
+    const res = {
+      headers: new Map(),
+      body: {
+        async cancel() {
+          cancelled += 1;
+        },
+        async *[Symbol.asyncIterator]() {
+          yield Buffer.from('chunk-1');
+          ac.abort('mid-stream-cancel');
+          yield Buffer.from('chunk-2');
+        },
+      },
+    };
+    await assert.rejects(() => readResponseBufferBounded(res, 1024, ac.signal), (err) => err?.name === 'AbortError');
+    assert.equal(cancelled, 1, 'mid-stream abort must cancel response body');
+  }
+  {
+    const ac = new AbortController();
+    let cancelled = 0;
+    let unblock;
+    const res = {
+      headers: new Map(),
+      body: {
+        async cancel() {
+          cancelled += 1;
+          if (unblock) unblock();
+        },
+        async *[Symbol.asyncIterator]() {
+          yield Buffer.from('chunk-1');
+          await new Promise((resolve) => {
+            unblock = resolve;
+            queueMicrotask(() => ac.abort('blocked-stream-cancel'));
+          });
+          yield Buffer.from('chunk-2');
+        },
+      },
+    };
+    await assert.rejects(() => readResponseBufferBounded(res, 1024, ac.signal), (err) => err?.name === 'AbortError');
+    assert.equal(cancelled, 1, 'async mid-stream abort while waiting must cancel response body');
+  }
+
+  // 6. readResponseBufferBounded: stream error and arrayBuffer() failure both cancel body
+  {
+    let cancelled = 0;
+    const res = {
+      headers: new Map(),
+      body: {
+        async cancel() {
+          cancelled += 1;
+        },
+        async *[Symbol.asyncIterator]() {
+          yield Buffer.from('partial');
+          throw new Error('socket reset');
+        },
+      },
+    };
+    await assert.rejects(() => readResponseBufferBounded(res, 1024), /socket reset/);
+    assert.equal(cancelled, 1, 'stream error must cancel response body');
+  }
+  {
+    let cancelled = 0;
+    const res = {
+      headers: new Map(),
+      body: {
+        async cancel() {
+          cancelled += 1;
+        },
+      },
+      async arrayBuffer() {
+        throw new Error('arrayBuffer decode failure');
+      },
+    };
+    await assert.rejects(() => readResponseBufferBounded(res, 1024), /arrayBuffer decode failure/);
+    assert.equal(cancelled, 1, 'arrayBuffer() failure must cancel response body');
+  }
+
+  // 7. End-to-end fetchPackument and downloadTarballWithFallback cancel non-2xx responses
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gb-ios-h11-'));
+  try {
+    const validTgz = buildTestTarGz([
+      { name: 'package/package.json', data: JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.4.8' }) },
+      { name: 'package/lib/bin.js', data: 'export {};\n' },
+    ]);
+    const integrity = sriSha512(validTgz);
+
+    const makeTrackedResponse = (status, body) => {
+      const base = makeFakeResponse(status, body);
+      const tracker = { status, cancelCalls: 0 };
+      const origCancel = base.body.cancel.bind(base.body);
+      base.body.cancel = async () => {
+        tracker.cancelCalls += 1;
+        return origCancel();
+      };
+      return { res: base, tracker };
+    };
+
+    const packument503Trackers = [];
+    const tarball502Trackers = [];
+    const stageOk = path.join(tmp, 'stage-non2xx-fallback');
+
+    const result = await installDshIntoSlot({
+      version: '0.4.8',
+      stageDir: stageOk,
+      registries: ['https://reg-primary.example.test', 'https://reg-backup.example.test'],
+      fetcher: async (url) => {
+        if (url === 'https://reg-primary.example.test/@deepseek-ai%2Fdsh') {
+          const { res, tracker } = makeTrackedResponse(503, 'upstream unavailable');
+          packument503Trackers.push(tracker);
+          return res;
+        }
+        if (url === 'https://reg-backup.example.test/@deepseek-ai%2Fdsh') {
+          return makeFakeResponse(200, {
+            versions: {
+              '0.4.8': {
+                name: '@deepseek-ai/dsh',
+                version: '0.4.8',
+                dist: {
+                  tarball: 'https://reg-primary.example.test/dsh-0.4.8.tgz',
+                  integrity,
+                },
+              },
+            },
+          });
+        }
+        if (url === 'https://reg-primary.example.test/dsh-0.4.8.tgz') {
+          const { res, tracker } = makeTrackedResponse(502, 'bad gateway');
+          tarball502Trackers.push(tracker);
+          return res;
+        }
+        if (url === 'https://reg-backup.example.test/dsh-0.4.8.tgz') {
+          return makeFakeResponse(200, validTgz);
+        }
+        return makeFakeResponse(404, 'not found');
+      },
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(packument503Trackers.length, 1);
+    assert.equal(packument503Trackers[0].cancelCalls, 1, 'fetchPackument must cancel non-2xx response body');
+    assert.equal(tarball502Trackers.length, 1);
+    assert.equal(tarball502Trackers[0].cancelCalls, 1, 'downloadTarballWithFallback must cancel non-2xx response body');
+
+    // Also verify default performPinnedRequest Node IncomingMessage is destroyed on non-2xx response
+    const destroyedStreams = [];
+    const mockHttpsRequest = (options, cb) => {
+      const req = new EventEmitter();
+      req.destroyed = false;
+      req.destroy = () => {
+        req.destroyed = true;
+      };
+      req.end = () => {
+        queueMicrotask(() => {
+          const stream = Readable.from([Buffer.from('error body')]);
+          stream.statusCode = 500;
+          stream.headers = { 'content-type': 'text/plain' };
+          destroyedStreams.push(stream);
+          cb(stream);
+        });
+      };
+      return req;
+    };
+    const stagePinnedFail = path.join(tmp, 'stage-pinned-500');
+    await assert.rejects(
+      () =>
+        installDshIntoSlot({
+          version: '0.4.8',
+          stageDir: stagePinnedFail,
+          registries: ['https://reg-pinned.example.test'],
+          dnsLookup: async () => [{ address: '1.1.1.1', family: 4 }],
+          httpsRequest: mockHttpsRequest,
+        }),
+      /HTTP 500/,
+    );
+    assert.equal(destroyedStreams.length, 1);
+    assert.equal(destroyedStreams[0].destroyed, true, 'performPinnedRequest IncomingMessage must be destroyed on HTTP 500');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('hardening-12: writeRegularFileNoFollow and extractTarGzSafe enforce O_NOFOLLOW against symlink replacement and TOCTOU', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gb-ios-h12-'));
+  try {
+    const outsideSecret = path.join(tmp, 'outside-secret.txt');
+    const outsideNew = path.join(tmp, 'outside-new.txt');
+    fs.writeFileSync(outsideSecret, 'ORIGINAL_SECRET', 'utf8');
+
+    // 1. Regular writes (including empty & overwrite) work with expected mode
+    const regularPath = path.join(tmp, 'regular.bin');
+    writeRegularFileNoFollow(regularPath, Buffer.from('first-payload', 'utf8'), 0o755);
+    assert.equal(fs.readFileSync(regularPath, 'utf8'), 'first-payload');
+    writeRegularFileNoFollow(regularPath, Buffer.alloc(0), 0o644);
+    assert.equal(fs.readFileSync(regularPath).length, 0);
+
+    // 2. Direct writeRegularFileNoFollow refuses existing and dangling symlinks with O_NOFOLLOW
+    if (fs.constants.O_NOFOLLOW) {
+      const symExisting = path.join(tmp, 'sym-existing.txt');
+      const symDangling = path.join(tmp, 'sym-dangling.txt');
+      fs.symlinkSync(outsideSecret, symExisting);
+      fs.symlinkSync(outsideNew, symDangling);
+
+      assert.throws(
+        () => writeRegularFileNoFollow(symExisting, Buffer.from('OVERWRITTEN', 'utf8'), 0o644),
+        (err) => err?.code === 'ELOOP' || err?.code === 'EMLINK',
+        'O_NOFOLLOW must reject writing through existing symlink',
+      );
+      assert.equal(fs.readFileSync(outsideSecret, 'utf8'), 'ORIGINAL_SECRET', 'symlink target must remain untouched');
+
+      assert.throws(
+        () => writeRegularFileNoFollow(symDangling, Buffer.from('CREATED', 'utf8'), 0o644),
+        (err) => err?.code === 'ELOOP' || err?.code === 'EMLINK',
+        'O_NOFOLLOW must reject writing through dangling symlink',
+      );
+      assert.equal(fs.existsSync(outsideNew), false, 'dangling symlink target must not be created');
+    }
+
+    // 3. extractTarGzSafe rejects pre-existing symlink at targetPath without overwriting target
+    const destPreExisting = path.join(tmp, 'extract-preexisting');
+    fs.mkdirSync(destPreExisting, { recursive: true });
+    fs.symlinkSync(outsideSecret, path.join(destPreExisting, 'target.txt'));
+    const tgzTarget = buildTestTarGz([{ name: 'package/target.txt', data: 'ATTACK_PAYLOAD' }]);
+    await assert.rejects(
+      () => extractTarGzSafe(tgzTarget, destPreExisting, { filterUnused: false }),
+      /拒绝通过符号链接写入目标路径|ELOOP/,
+    );
+    assert.equal(fs.readFileSync(outsideSecret, 'utf8'), 'ORIGINAL_SECRET');
+
+    // 4. TOCTOU simulation: symlink is swapped in at targetPath right after assertNoSymlinkAncestor checks it
+    if (fs.constants.O_NOFOLLOW) {
+      const destToctou = path.join(tmp, 'extract-toctou');
+      fs.mkdirSync(destToctou, { recursive: true });
+      const raceTarget = path.resolve(destToctou, 'target.txt');
+      let swapped = false;
+      const origLstatSync = fs.lstatSync;
+      fs.lstatSync = function patchedLstatSync(p, ...rest) {
+        if (!swapped && path.resolve(String(p)) === raceTarget) {
+          swapped = true;
+          try {
+            return origLstatSync.call(fs, p, ...rest);
+          } catch (err) {
+            if (err && err.code === 'ENOENT') {
+              // Simulate attacker planting symlink immediately after lstatSync returns ENOENT
+              fs.symlinkSync(outsideSecret, raceTarget);
+            }
+            throw err;
+          }
+        }
+        return origLstatSync.call(fs, p, ...rest);
+      };
+      try {
+        await assert.rejects(
+          () => extractTarGzSafe(tgzTarget, destToctou, { filterUnused: false }),
+          (err) => err?.code === 'ELOOP' || err?.code === 'EMLINK',
+          'O_NOFOLLOW must reject TOCTOU symlink planted between lstatSync and openSync',
+        );
+      } finally {
+        fs.lstatSync = origLstatSync;
+      }
+      assert.equal(swapped, true, 'TOCTOU race hook must have fired');
+      assert.equal(
+        fs.readFileSync(outsideSecret, 'utf8'),
+        'ORIGINAL_SECRET',
+        'O_NOFOLLOW must prevent TOCTOU overwrite of symlink target',
+      );
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

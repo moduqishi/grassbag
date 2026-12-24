@@ -1127,9 +1127,7 @@ export async function fetchWithTimeout(
       return res;
     }
 
-    try {
-      await res?.body?.cancel?.();
-    } catch {}
+    await cancelResponseBodyQuietly(res);
 
     if (hop >= maxRedirects) {
       throw new Error(`重定向次数超出安全上限 (${maxRedirects}): ${currentUrl}`);
@@ -1164,38 +1162,87 @@ export async function fetchWithTimeout(
   throw new Error(`重定向次数超出安全上限 (${maxRedirects}): ${url}`);
 }
 
-async function readResponseBufferBounded(res, maxBytes, signal) {
-  throwIfAborted(signal);
-  const contentLengthHeader = res.headers?.get?.('content-length');
-  if (contentLengthHeader) {
-    const declared = Number(contentLengthHeader);
-    if (Number.isFinite(declared) && declared > maxBytes) {
-      throw new Error(`响应体积 (${declared} 字节) 超出安全上限 (${maxBytes} 字节)`);
+export async function cancelResponseBodyQuietly(res) {
+  if (!res) return;
+  const body = res.body;
+  if (body) {
+    if (typeof body.cancel === 'function') {
+      try {
+        await body.cancel();
+      } catch {}
+    }
+    if (typeof body.destroy === 'function' && !body.destroyed) {
+      try {
+        body.destroy();
+      } catch {}
     }
   }
+  if (typeof res.destroy === 'function' && !res.destroyed) {
+    try {
+      res.destroy();
+    } catch {}
+  }
+}
 
-  if (res.body && typeof res.body[Symbol.asyncIterator] === 'function') {
-    const chunks = [];
-    let total = 0;
-    for await (const chunk of res.body) {
-      throwIfAborted(signal);
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      total += buf.length;
-      if (total > maxBytes) {
-        throw new Error(`下载体积超出安全上限 (${maxBytes} 字节)`);
+export async function readResponseBufferBounded(res, maxBytes, signal) {
+  let cancelPromise = null;
+  const cancelOnce = () => {
+    if (!cancelPromise) {
+      cancelPromise = cancelResponseBodyQuietly(res);
+    }
+    return cancelPromise;
+  };
+  let onAbort = null;
+
+  try {
+    throwIfAborted(signal);
+    const contentLengthHeader = getResponseHeaderCaseInsensitive(res, 'content-length');
+    if (contentLengthHeader) {
+      const declared = Number(contentLengthHeader);
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        throw new Error(`响应体积 (${declared} 字节) 超出安全上限 (${maxBytes} 字节)`);
       }
-      chunks.push(buf);
     }
-    return Buffer.concat(chunks, total);
-  }
 
-  const ab = await res.arrayBuffer();
-  throwIfAborted(signal);
-  const buf = Buffer.from(ab);
-  if (buf.length > maxBytes) {
-    throw new Error(`下载体积超出安全上限 (${maxBytes} 字节)`);
+    if (res.body && typeof res.body[Symbol.asyncIterator] === 'function') {
+      if (signal) {
+        onAbort = () => {
+          if (!res?.body?.locked) {
+            void cancelOnce();
+          }
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      const chunks = [];
+      let total = 0;
+      for await (const chunk of res.body) {
+        throwIfAborted(signal);
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.length;
+        if (total > maxBytes) {
+          throw new Error(`下载体积超出安全上限 (${maxBytes} 字节)`);
+        }
+        chunks.push(buf);
+      }
+      throwIfAborted(signal);
+      return Buffer.concat(chunks, total);
+    }
+
+    const ab = await res.arrayBuffer();
+    throwIfAborted(signal);
+    const buf = Buffer.from(ab);
+    if (buf.length > maxBytes) {
+      throw new Error(`下载体积超出安全上限 (${maxBytes} 字节)`);
+    }
+    return buf;
+  } catch (err) {
+    await cancelOnce();
+    throw err;
+  } finally {
+    if (signal && onAbort) {
+      signal.removeEventListener('abort', onAbort);
+    }
   }
-  return buf;
 }
 
 export function verifyIntegrity(buffer, dist, pkgLabel = 'package') {
@@ -1285,28 +1332,54 @@ export function readTarNumber(buf, offset, length) {
     }
     return val;
   }
-  const raw = readTarString(buf, offset, length).trim();
+  const raw = readTarString(buf, offset, length).replace(/^ +| +$/g, '');
   if (!raw) return 0;
-  const parsed = parseInt(raw, 8);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+  if (!/^[0-7]+$/.test(raw)) {
+    throw new Error(`拒绝非法 TAR 八进制数值字段: ${raw}`);
+  }
+  let val = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const digit = raw.charCodeAt(i) - 0x30;
+    if (val > Math.floor((Number.MAX_SAFE_INTEGER - digit) / 8)) {
+      throw new Error(`拒绝 TAR 溢出八进制数值字段: ${raw}`);
+    }
+    val = val * 8 + digit;
+  }
+  return val;
 }
 
-function parsePaxRecords(dataBuf) {
+export function parsePaxRecords(dataBuf) {
   const out = {};
   let byteOffset = 0;
   while (byteOffset < dataBuf.length) {
     const spaceIdx = dataBuf.indexOf(0x20, byteOffset);
-    if (spaceIdx <= byteOffset) break;
-    const len = parseInt(dataBuf.subarray(byteOffset, spaceIdx).toString('ascii'), 10);
-    if (!Number.isInteger(len) || len <= 0 || byteOffset + len > dataBuf.length) break;
-    const recordBuf = dataBuf.subarray(spaceIdx + 1, byteOffset + len);
-    let recordStr = recordBuf.toString('utf8');
-    if (recordStr.endsWith('\n')) recordStr = recordStr.slice(0, -1);
-    const eq = recordStr.indexOf('=');
-    if (eq > 0) {
-      out[recordStr.slice(0, eq)] = recordStr.slice(eq + 1);
+    if (spaceIdx <= byteOffset) {
+      throw new Error('PAX 扩展头记录格式非法：缺少长度分隔空格');
     }
-    byteOffset += len;
+    const lenStr = dataBuf.subarray(byteOffset, spaceIdx).toString('ascii');
+    if (!/^\d+$/.test(lenStr)) {
+      throw new Error(`PAX 扩展头记录长度非法: ${lenStr}`);
+    }
+    const len = Number(lenStr);
+    const minLen = (spaceIdx - byteOffset) + 1 + 3; // <len> + ' ' + <key(>=1)> + '=' + '\n'
+    if (!Number.isSafeInteger(len) || len < minLen || byteOffset + len > dataBuf.length) {
+      throw new Error(`PAX 扩展头记录长度越界: ${lenStr}`);
+    }
+    const recordEnd = byteOffset + len;
+    if (dataBuf[recordEnd - 1] !== 0x0a) {
+      throw new Error('PAX 扩展头记录缺少尾部换行符');
+    }
+    const recordStr = dataBuf.subarray(spaceIdx + 1, recordEnd - 1).toString('utf8');
+    const eq = recordStr.indexOf('=');
+    if (eq <= 0) {
+      throw new Error('PAX 扩展头记录格式非法：缺少有效键值分隔符');
+    }
+    const key = recordStr.slice(0, eq);
+    const value = recordStr.slice(eq + 1);
+    if (key !== '__proto__' && key !== 'constructor' && key !== 'prototype') {
+      out[key] = value;
+    }
+    byteOffset = recordEnd;
   }
   return out;
 }
@@ -1501,6 +1574,28 @@ function gunzipBounded(gzipBuf, maxUnpackedBytes) {
   });
 }
 
+export function writeRegularFileNoFollow(targetPath, data, fileMode) {
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+  const openFlags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_TRUNC |
+    (fs.constants.O_NOFOLLOW ?? 0);
+  const fd = fs.openSync(targetPath, openFlags, fileMode);
+  try {
+    let written = 0;
+    while (written < buf.length) {
+      const n = fs.writeSync(fd, buf, written, buf.length - written);
+      if (n <= 0) {
+        throw new Error(`写入文件失败（写入字节数为 0）: ${targetPath}`);
+      }
+      written += n;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export async function extractTarGzSafe(
   tgzBuffer,
   destDir,
@@ -1561,8 +1656,14 @@ export async function extractTarGzSafe(
     const isMetaHeader = typeFlag === 'x' || typeFlag === 'g' || typeFlag === 'L' || typeFlag === 'K';
     const pax = !isMetaHeader && nextPax ? { ...globalPax, ...nextPax } : (!isMetaHeader ? globalPax : null);
     if (pax && pax.size !== undefined) {
+      if (typeof pax.size !== 'string' || !/^\d+$/.test(pax.size)) {
+        throw new Error(`拒绝非法 PAX size 字段: ${String(pax.size)}`);
+      }
       const paxSize = Number(pax.size);
-      if (Number.isFinite(paxSize) && paxSize >= 0) size = paxSize;
+      if (!Number.isSafeInteger(paxSize) || paxSize < 0) {
+        throw new Error(`拒绝溢出或非法的 PAX size 字段: ${pax.size}`);
+      }
+      size = paxSize;
     }
 
     if (!Number.isSafeInteger(size) || size < 0) {
@@ -1675,7 +1776,7 @@ export async function extractTarGzSafe(
       fs.mkdirSync(parentDir, { recursive: true });
       assertNoSymlinkAncestor(rootResolved, targetPath);
       const fileMode = (mode & 0o111) !== 0 ? 0o755 : 0o644;
-      fs.writeFileSync(targetPath, entryData, { mode: fileMode });
+      writeRegularFileNoFollow(targetPath, entryData, fileMode);
     }
   }
 
@@ -1906,6 +2007,7 @@ export async function installDshIntoSlot({
             httpsRequest,
           });
           if (!res.ok) {
+            await cancelResponseBodyQuietly(res);
             throw new Error(`HTTP ${res.status}`);
           }
           const rawBuf = await readResponseBufferBounded(res, maxPackumentBytes, signal);
@@ -2177,6 +2279,7 @@ export async function installDshIntoSlot({
             httpsRequest,
           });
           if (!res.ok) {
+            await cancelResponseBodyQuietly(res);
             throw new Error(`HTTP ${res.status}`);
           }
           const buf = await readResponseBufferBounded(res, maxTarballBytes, signal);

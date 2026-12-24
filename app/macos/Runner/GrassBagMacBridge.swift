@@ -607,94 +607,155 @@ private func gbStripTrailingSlashes(_ path: String) -> String {
   return p
 }
 
-internal func gbEnsureProtectedDirectory(_ directoryURL: URL) throws {
-  guard directoryURL.isFileURL else {
-    throw GbProtectedFileError.invalidPath
+internal func gbNormalizeProtectedPath(_ rawPath: String) -> String? {
+  guard !rawPath.isEmpty, !rawPath.contains("\0"), rawPath.hasPrefix("/") else {
+    return nil
   }
-  let dirPath = gbStripTrailingSlashes(directoryURL.path)
-  guard !dirPath.isEmpty else {
-    throw GbProtectedFileError.invalidPath
+  let rawComponents = rawPath.split(separator: "/", omittingEmptySubsequences: true)
+  var components: [Substring] = []
+  components.reserveCapacity(rawComponents.count + 1)
+  for comp in rawComponents {
+    if comp == "." {
+      continue
+    }
+    if comp == ".." {
+      return nil
+    }
+    components.append(comp)
   }
+  if components.isEmpty {
+    return "/"
+  }
+  // Normalize only known Apple fixed top-level system symlink prefixes.
+  // Never treat arbitrary user-controlled ancestor symlinks as trusted system links.
+  if let first = components.first, first == "var" || first == "tmp" || first == "etc" {
+    components.insert("private", at: 0)
+  }
+  return "/" + components.joined(separator: "/")
+}
 
-  var st = stat()
-  if Darwin.lstat(dirPath, &st) == 0 {
-    let modeType = st.st_mode & S_IFMT
-    if modeType == S_IFLNK {
+private func gbTightenProtectedDirectoryFd(at directoryPath: String) throws {
+  let fd = Darwin.open(directoryPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+  guard fd >= 0 else {
+    let openErr = errno
+    if openErr == ELOOP {
       throw GbProtectedFileError.symlinkNotAllowed
     }
-    guard modeType == S_IFDIR else {
+    if openErr == ENOTDIR {
       throw GbProtectedFileError.parentDirectoryInvalid
     }
-    if (st.st_mode & 0o777) != 0o700 {
-      guard Darwin.chmod(dirPath, mode_t(0o700)) == 0 else {
-        throw GbProtectedFileError.ioFailed(errno)
-      }
-    }
-    return
+    throw GbProtectedFileError.ioFailed(openErr)
   }
+  defer { _ = Darwin.close(fd) }
 
-  let initialErr = errno
-  guard initialErr == ENOENT else {
-    throw GbProtectedFileError.ioFailed(initialErr)
-  }
-
-  let parentURL = directoryURL.deletingLastPathComponent()
-  let parentPath = gbStripTrailingSlashes(parentURL.path)
-  if !parentPath.isEmpty && parentPath != dirPath {
-    do {
-      try FileManager.default.createDirectory(at: parentURL, withIntermediateDirectories: true)
-    } catch {
-      throw GbProtectedFileError.parentDirectoryInvalid
-    }
-  }
-
-  if Darwin.mkdir(dirPath, mode_t(0o700)) != 0 {
-    let mkdirErr = errno
-    if mkdirErr != EEXIST {
-      throw GbProtectedFileError.ioFailed(mkdirErr)
-    }
-  }
-
-  var postSt = stat()
-  guard Darwin.lstat(dirPath, &postSt) == 0 else {
+  var fst = stat()
+  guard Darwin.fstat(fd, &fst) == 0 else {
     throw GbProtectedFileError.ioFailed(errno)
   }
-  let postType = postSt.st_mode & S_IFMT
-  if postType == S_IFLNK {
-    throw GbProtectedFileError.symlinkNotAllowed
-  }
-  guard postType == S_IFDIR else {
+  guard (fst.st_mode & S_IFMT) == S_IFDIR else {
     throw GbProtectedFileError.parentDirectoryInvalid
   }
-  if (postSt.st_mode & 0o777) != 0o700 {
-    guard Darwin.chmod(dirPath, mode_t(0o700)) == 0 else {
+  if (fst.st_mode & 0o777) != 0o700 {
+    guard Darwin.fchmod(fd, mode_t(0o700)) == 0 else {
       throw GbProtectedFileError.ioFailed(errno)
     }
   }
+}
+
+private func gbEnsureProtectedDirectoryReturningPath(_ directoryURL: URL) throws -> String {
+  guard directoryURL.isFileURL else {
+    throw GbProtectedFileError.invalidPath
+  }
+  guard let normalizedPath = gbNormalizeProtectedPath(directoryURL.path),
+        normalizedPath != "/" else {
+    throw GbProtectedFileError.invalidPath
+  }
+
+  let components = normalizedPath.split(separator: "/", omittingEmptySubsequences: true)
+  var currentPath = ""
+  for component in components {
+    currentPath += "/" + component
+
+    var st = stat()
+    if Darwin.lstat(currentPath, &st) == 0 {
+      let modeType = st.st_mode & S_IFMT
+      if modeType == S_IFLNK {
+        throw GbProtectedFileError.symlinkNotAllowed
+      }
+      guard modeType == S_IFDIR else {
+        throw GbProtectedFileError.parentDirectoryInvalid
+      }
+      continue
+    }
+
+    let lstatErr = errno
+    if lstatErr == ELOOP {
+      throw GbProtectedFileError.symlinkNotAllowed
+    }
+    if lstatErr == ENOTDIR {
+      throw GbProtectedFileError.parentDirectoryInvalid
+    }
+    guard lstatErr == ENOENT else {
+      throw GbProtectedFileError.ioFailed(lstatErr)
+    }
+
+    var createdThisStep = false
+    if Darwin.mkdir(currentPath, mode_t(0o700)) == 0 {
+      createdThisStep = true
+    } else {
+      let mkdirErr = errno
+      if mkdirErr == ELOOP {
+        throw GbProtectedFileError.symlinkNotAllowed
+      }
+      if mkdirErr == ENOTDIR {
+        throw GbProtectedFileError.parentDirectoryInvalid
+      }
+      guard mkdirErr == EEXIST else {
+        throw GbProtectedFileError.ioFailed(mkdirErr)
+      }
+    }
+
+    var postSt = stat()
+    guard Darwin.lstat(currentPath, &postSt) == 0 else {
+      throw GbProtectedFileError.ioFailed(errno)
+    }
+    let postType = postSt.st_mode & S_IFMT
+    if postType == S_IFLNK {
+      throw GbProtectedFileError.symlinkNotAllowed
+    }
+    guard postType == S_IFDIR else {
+      throw GbProtectedFileError.parentDirectoryInvalid
+    }
+    if createdThisStep && (postSt.st_mode & 0o777) != 0o700 {
+      try gbTightenProtectedDirectoryFd(at: currentPath)
+    }
+  }
+
+  try gbTightenProtectedDirectoryFd(at: normalizedPath)
+  return normalizedPath
+}
+
+internal func gbEnsureProtectedDirectory(_ directoryURL: URL) throws {
+  _ = try gbEnsureProtectedDirectoryReturningPath(directoryURL)
 }
 
 internal func gbWriteProtectedFileAtomic(data: Data, to destinationURL: URL) throws {
   guard destinationURL.isFileURL else {
     throw GbProtectedFileError.invalidPath
   }
-  let destPath = gbStripTrailingSlashes(destinationURL.path)
-  guard !destPath.isEmpty, destPath != "/" else {
+  guard let normalizedDestPath = gbNormalizeProtectedPath(destinationURL.path),
+        normalizedDestPath != "/" else {
     throw GbProtectedFileError.invalidPath
   }
 
-  let parentURL = destinationURL.deletingLastPathComponent()
-  let parentPath = gbStripTrailingSlashes(parentURL.path)
-  var parentSt = stat()
-  guard Darwin.lstat(parentPath, &parentSt) == 0 else {
-    throw GbProtectedFileError.parentDirectoryInvalid
+  let normalizedDestURL = URL(fileURLWithPath: normalizedDestPath)
+  let parentURL = normalizedDestURL.deletingLastPathComponent()
+  let parentPath = try gbEnsureProtectedDirectoryReturningPath(parentURL)
+  let leafName = normalizedDestURL.lastPathComponent
+  guard !leafName.isEmpty, leafName != ".", leafName != "..", leafName != "/" else {
+    throw GbProtectedFileError.invalidPath
   }
-  let parentType = parentSt.st_mode & S_IFMT
-  if parentType == S_IFLNK {
-    throw GbProtectedFileError.symlinkNotAllowed
-  }
-  guard parentType == S_IFDIR else {
-    throw GbProtectedFileError.parentDirectoryInvalid
-  }
+  let destPath = parentPath + "/" + leafName
 
   var destSt = stat()
   if Darwin.lstat(destPath, &destSt) == 0 {
@@ -712,8 +773,8 @@ internal func gbWriteProtectedFileAtomic(data: Data, to destinationURL: URL) thr
     }
   }
 
-  let tmpName = ".\(destinationURL.lastPathComponent).tmp.\(UUID().uuidString)"
-  let tmpPath = parentURL.appendingPathComponent(tmpName).path
+  let tmpName = ".\(leafName).tmp.\(UUID().uuidString)"
+  let tmpPath = parentPath + "/" + tmpName
   let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
   guard fd >= 0 else {
     throw GbProtectedFileError.ioFailed(errno)
@@ -993,6 +1054,77 @@ internal final class GbFallbackVaultStore {
       return false
     }
   }
+}
+
+// MARK: - Atomic Keychain Upsert (R56-A2)
+
+internal typealias GbKeychainUpdateHandler = (_ query: CFDictionary, _ attributesToUpdate: CFDictionary) -> OSStatus
+internal typealias GbKeychainAddHandler = (_ attributes: CFDictionary) -> OSStatus
+
+internal func gbKeychainUpsertGenericPassword(
+  service: String,
+  account: String,
+  data: Data,
+  useDataProtectionKeychain: Bool = true,
+  accessible: CFString = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+  updateItem: GbKeychainUpdateHandler = { SecItemUpdate($0, $1) },
+  addItem: GbKeychainAddHandler = { SecItemAdd($0, nil) }
+) -> OSStatus {
+  var matchQuery: [String: Any] = [
+    kSecClass as String: kSecClassGenericPassword,
+    kSecAttrService as String: service,
+    kSecAttrAccount as String: account,
+  ]
+  if useDataProtectionKeychain {
+    matchQuery[kSecUseDataProtectionKeychain as String] = true
+  }
+  let attributesToUpdate: [String: Any] = [
+    kSecValueData as String: data,
+    kSecAttrAccessible as String: accessible,
+  ]
+
+  let updateStatus = updateItem(matchQuery as CFDictionary, attributesToUpdate as CFDictionary)
+  if updateStatus == errSecSuccess {
+    return errSecSuccess
+  }
+  guard updateStatus == errSecItemNotFound else {
+    return updateStatus
+  }
+
+  var addQuery = matchQuery
+  addQuery[kSecValueData as String] = data
+  addQuery[kSecAttrAccessible as String] = accessible
+  let addStatus = addItem(addQuery as CFDictionary)
+  if addStatus == errSecDuplicateItem {
+    return updateItem(matchQuery as CFDictionary, attributesToUpdate as CFDictionary)
+  }
+  return addStatus
+}
+
+internal func gbMacVaultPutWithFallback(
+  service: String,
+  key: String,
+  value: String,
+  data: Data,
+  fallbackStore: GbFallbackVaultStore,
+  updateItem: GbKeychainUpdateHandler = { SecItemUpdate($0, $1) },
+  addItem: GbKeychainAddHandler = { SecItemAdd($0, nil) }
+) -> Bool {
+  let status = gbKeychainUpsertGenericPassword(
+    service: service,
+    account: key,
+    data: data,
+    useDataProtectionKeychain: true,
+    updateItem: updateItem,
+    addItem: addItem
+  )
+  if status == errSecSuccess {
+    _ = fallbackStore.delete(key: key)
+    return true
+  }
+  // Ad-hoc unsigned macOS builds lack keychain-access-groups entitlement for DataProtectionKeychain;
+  // use locked AES-256-GCM atomic 0600 file in 0700 Application Support directory.
+  return fallbackStore.put(key: key, value: value)
 }
 
 // MARK: - Remote Audio DNS Validation & Anti-Redirect SSRF Prefetch (R50-A5)
@@ -3943,11 +4075,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
       result(vaultGet(key: key))
     case "vault.getBatch":
       let keys = (args["keys"] as? [String]) ?? []
-      var out: [String: String] = [:]
-      for k in keys {
-        if let v = vaultGet(key: k) { out[k] = v }
-      }
-      result(out)
+      result(vaultGetBatch(keys: keys))
     case "vault.delete":
       if let key = args["key"] as? String {
         _ = vaultDelete(key: key)
@@ -4399,22 +4527,13 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
   }
 
   private func vaultPutLocked(key: String, value: String, data: Data) -> Bool {
-    var query: [String: Any] = [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: vaultService,
-      kSecAttrAccount as String: key,
-      kSecUseDataProtectionKeychain as String: true,
-    ]
-    SecItemDelete(query as CFDictionary)
-    query[kSecValueData as String] = data
-    query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-    let status = SecItemAdd(query as CFDictionary, nil)
-    if status == errSecSuccess {
-      return true
-    }
-    // Ad-hoc unsigned macOS builds lack keychain-access-groups entitlement for DataProtectionKeychain;
-    // use locked AES-256-GCM atomic 0600 file in 0700 Application Support directory.
-    return fallbackVaultStore.put(key: key, value: value)
+    return gbMacVaultPutWithFallback(
+      service: vaultService,
+      key: key,
+      value: value,
+      data: data,
+      fallbackStore: fallbackVaultStore
+    )
   }
 
   private func vaultGet(key: String) -> String? {
@@ -4438,6 +4557,18 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
       return str
     }
     return fallbackVaultStore.get(key: key)
+  }
+
+  private func vaultGetBatch(keys: [String]) -> [String: String] {
+    vaultLock.lock()
+    defer { vaultLock.unlock() }
+    var out: [String: String] = [:]
+    for k in keys {
+      if let v = vaultGetLocked(key: k) {
+        out[k] = v
+      }
+    }
+    return out
   }
 
   private func vaultDelete(key: String) -> Bool {

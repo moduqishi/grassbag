@@ -11,6 +11,7 @@
 import AppKit
 import FlutterMacOS
 import Foundation
+import Security
 
 // MARK: - Minimal Test Messenger (same protocol as MacSmoke)
 
@@ -441,6 +442,8 @@ private enum AppleNativeFixesTests {
     testSurfaceFactoryDeinitAndProgressClamp()
     testMainThreadSafeChannelTeardownAndSurfaceAppearanceSync()
     testComposerSelectionAndPasteAndAsyncLayout()
+    testKeychainAtomicUpsertAndFallbackCleanup()
+    testProtectedDirectoryAncestorSymlinkBlockingAndFchmod()
 
     print("All Apple native P0/P1/P2 offline unit tests passed!")
   }
@@ -1391,5 +1394,348 @@ private enum AppleNativeFixesTests {
     precondition(afterRunloopCount == initialHeightCount + 1, "coalesced async height did not fire on next runloop")
 
     _ = messenger.call(channel, "dispose")
+  }
+
+  private static func testKeychainAtomicUpsertAndFallbackCleanup() {
+    let service = "dev.grassbag.test.vault"
+
+    // 1. Existing key updates in-place via SecItemUpdate without delete or add
+    do {
+      var store: [String: Data] = ["api_key": Data("old-secret".utf8)]
+      var ops: [String] = []
+      let status = gbKeychainUpsertGenericPassword(
+        service: service,
+        account: "api_key",
+        data: Data("new-secret".utf8),
+        useDataProtectionKeychain: true,
+        updateItem: { query, attrs in
+          ops.append("update")
+          let q = query as NSDictionary
+          let a = attrs as NSDictionary
+          precondition(q[kSecClass] as? String == (kSecClassGenericPassword as String))
+          precondition(q[kSecAttrService] as? String == service)
+          precondition(q[kSecAttrAccount] as? String == "api_key")
+          precondition(q[kSecUseDataProtectionKeychain] as? Bool == true)
+          precondition(a[kSecClass] == nil, "kSecClass must not appear in attributesToUpdate")
+          precondition(a[kSecAttrAccessible] != nil)
+          guard let key = q[kSecAttrAccount] as? String, store[key] != nil,
+                let newData = a[kSecValueData] as? Data else {
+            return errSecItemNotFound
+          }
+          store[key] = newData
+          return errSecSuccess
+        },
+        addItem: { _ in
+          ops.append("add")
+          return errSecSuccess
+        }
+      )
+      precondition(status == errSecSuccess)
+      precondition(ops == ["update"], "Updating existing key must only call update, got \(ops)")
+      precondition(store["api_key"] == Data("new-secret".utf8))
+    }
+
+    // 2. Update failure (e.g. locked keychain errSecInteractionNotAllowed) preserves old value without delete/add
+    do {
+      let store: [String: Data] = ["token": Data("existing-token".utf8)]
+      var ops: [String] = []
+      let status = gbKeychainUpsertGenericPassword(
+        service: service,
+        account: "token",
+        data: Data("replacement".utf8),
+        useDataProtectionKeychain: true,
+        updateItem: { _, _ in
+          ops.append("update")
+          return errSecInteractionNotAllowed
+        },
+        addItem: { _ in
+          ops.append("add")
+          return errSecSuccess
+        }
+      )
+      precondition(status == errSecInteractionNotAllowed)
+      precondition(ops == ["update"], "Non-notFound update failure must not fall through to add, got \(ops)")
+      precondition(store["token"] == Data("existing-token".utf8), "Existing credential must remain untouched")
+    }
+
+    // 3. Missing key falls through from errSecItemNotFound to SecItemAdd
+    do {
+      var store: [String: Data] = [:]
+      var ops: [String] = []
+      let status = gbKeychainUpsertGenericPassword(
+        service: service,
+        account: "fresh_key",
+        data: Data("fresh-val".utf8),
+        useDataProtectionKeychain: true,
+        updateItem: { query, attrs in
+          ops.append("update")
+          let q = query as NSDictionary
+          guard let key = q[kSecAttrAccount] as? String, store[key] != nil,
+                let newData = (attrs as NSDictionary)[kSecValueData] as? Data else {
+            return errSecItemNotFound
+          }
+          store[key] = newData
+          return errSecSuccess
+        },
+        addItem: { attrs in
+          ops.append("add")
+          let a = attrs as NSDictionary
+          precondition(a[kSecAttrAccessible] != nil)
+          precondition(a[kSecUseDataProtectionKeychain] as? Bool == true)
+          guard let key = a[kSecAttrAccount] as? String,
+                let val = a[kSecValueData] as? Data else {
+            return errSecParam
+          }
+          if store[key] != nil { return errSecDuplicateItem }
+          store[key] = val
+          return errSecSuccess
+        }
+      )
+      precondition(status == errSecSuccess)
+      precondition(ops == ["update", "add"], "Missing key must try update then add, got \(ops)")
+      precondition(store["fresh_key"] == Data("fresh-val".utf8))
+    }
+
+    // 4. Concurrent race: add collides with errSecDuplicateItem -> automatically retries update and succeeds
+    do {
+      var store: [String: Data] = [:]
+      var ops: [String] = []
+      let status = gbKeychainUpsertGenericPassword(
+        service: service,
+        account: "race_key",
+        data: Data("winner-val".utf8),
+        useDataProtectionKeychain: true,
+        updateItem: { query, attrs in
+          ops.append("update")
+          let q = query as NSDictionary
+          guard let key = q[kSecAttrAccount] as? String, store[key] != nil,
+                let newData = (attrs as NSDictionary)[kSecValueData] as? Data else {
+            return errSecItemNotFound
+          }
+          store[key] = newData
+          return errSecSuccess
+        },
+        addItem: { attrs in
+          ops.append("add")
+          // Simulate concurrent writer inserting the key right before our SecItemAdd
+          let a = attrs as NSDictionary
+          if let key = a[kSecAttrAccount] as? String {
+            store[key] = Data("concurrent-peer".utf8)
+          }
+          return errSecDuplicateItem
+        }
+      )
+      precondition(status == errSecSuccess)
+      precondition(ops == ["update", "add", "update"], "Duplicate race must retry update, got \(ops)")
+      precondition(store["race_key"] == Data("winner-val".utf8))
+    }
+
+    // 5. macOS vaultPutWithFallback clears stale fallbackVaultStore entry on Keychain success and preserves other keys
+    do {
+      let fm = FileManager.default
+      let root = fm.temporaryDirectory.appendingPathComponent("gb_r56_a2_vault_\(UUID().uuidString)", isDirectory: true)
+      let vaultDir = root.appendingPathComponent("vault", isDirectory: true)
+      defer { try? fm.removeItem(at: root) }
+
+      let fallback = GbFallbackVaultStore { vaultDir }
+      precondition(fallback.put(key: "migrated_key", value: "stale-fallback-secret"))
+      precondition(fallback.put(key: "other_key", value: "keep-in-fallback"))
+      precondition(fallback.get(key: "migrated_key") == "stale-fallback-secret")
+
+      var keychainStore: [String: Data] = [:]
+      let ok = gbMacVaultPutWithFallback(
+        service: service,
+        key: "migrated_key",
+        value: "fresh-keychain-secret",
+        data: Data("fresh-keychain-secret".utf8),
+        fallbackStore: fallback,
+        updateItem: { query, attrs in
+          let q = query as NSDictionary
+          guard let key = q[kSecAttrAccount] as? String, keychainStore[key] != nil,
+                let newData = (attrs as NSDictionary)[kSecValueData] as? Data else {
+            return errSecItemNotFound
+          }
+          keychainStore[key] = newData
+          return errSecSuccess
+        },
+        addItem: { attrs in
+          let a = attrs as NSDictionary
+          guard let key = a[kSecAttrAccount] as? String,
+                let data = a[kSecValueData] as? Data else {
+            return errSecParam
+          }
+          keychainStore[key] = data
+          return errSecSuccess
+        }
+      )
+      precondition(ok)
+      precondition(keychainStore["migrated_key"] == Data("fresh-keychain-secret".utf8))
+      precondition(fallback.get(key: "migrated_key") == nil, "Stale fallback key must be removed after Keychain success")
+      precondition(fallback.get(key: "other_key") == "keep-in-fallback", "Unrelated fallback keys must remain intact")
+
+      // When Keychain returns errSecMissingEntitlement, falls back to fallbackVaultStore without deleting keychainStore
+      let fallbackOk = gbMacVaultPutWithFallback(
+        service: service,
+        key: "migrated_key",
+        value: "fallback-after-err",
+        data: Data("fallback-after-err".utf8),
+        fallbackStore: fallback,
+        updateItem: { _, _ in errSecMissingEntitlement },
+        addItem: { _ in fatalError("addItem must not be called on errSecMissingEntitlement") }
+      )
+      precondition(fallbackOk)
+      precondition(keychainStore["migrated_key"] == Data("fresh-keychain-secret".utf8))
+      precondition(fallback.get(key: "migrated_key") == "fallback-after-err")
+    }
+  }
+
+  private static func testProtectedDirectoryAncestorSymlinkBlockingAndFchmod() {
+    // 1. Known Apple system symlink prefix normalization only applies to top-level /var, /tmp, /etc
+    precondition(gbNormalizeProtectedPath("/var/folders/ab/cd/T/foo") == "/private/var/folders/ab/cd/T/foo")
+    precondition(gbNormalizeProtectedPath("/tmp/grassbag/sub/") == "/private/tmp/grassbag/sub")
+    precondition(gbNormalizeProtectedPath("/etc/sub") == "/private/etc/sub")
+    precondition(gbNormalizeProtectedPath("/private/var/folders/ab/T") == "/private/var/folders/ab/T")
+    precondition(gbNormalizeProtectedPath("/var_evil/foo") == "/var_evil/foo")
+    precondition(gbNormalizeProtectedPath("/Users/test/var/foo") == "/Users/test/var/foo")
+    precondition(gbNormalizeProtectedPath("/var/folders/ab/../escape") == nil)
+    precondition(gbNormalizeProtectedPath("/tmp/a\0b") == nil)
+    precondition(gbNormalizeProtectedPath("relative/path") == nil)
+
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("gb_r56_a2_symlink_\(UUID().uuidString)", isDirectory: true)
+    let outsideDir = root.appendingPathComponent("outside", isDirectory: true)
+    let outsideExistingSub = outsideDir.appendingPathComponent("existing_sub", isDirectory: true)
+    try! fm.createDirectory(at: outsideExistingSub, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+
+    // 2. Intermediate symlink ancestor pointing to outsideDir must be rejected (both missing and existing child)
+    let midSymlink = root.appendingPathComponent("mid_sym", isDirectory: true)
+    try! fm.createSymbolicLink(at: midSymlink, withDestinationURL: outsideDir)
+
+    let throughMidMissing = midSymlink.appendingPathComponent("new_child/leaf", isDirectory: true)
+    do {
+      try gbEnsureProtectedDirectory(throughMidMissing)
+      fatalError("Expected .symlinkNotAllowed for intermediate symlink ancestor")
+    } catch let err as GbProtectedFileError {
+      precondition(err == .symlinkNotAllowed)
+    } catch {
+      fatalError("Unexpected error: \(error)")
+    }
+    precondition(!fm.fileExists(atPath: outsideDir.appendingPathComponent("new_child").path))
+
+    let throughMidExisting = midSymlink.appendingPathComponent("existing_sub", isDirectory: true)
+    do {
+      try gbEnsureProtectedDirectory(throughMidExisting)
+      fatalError("Expected .symlinkNotAllowed for existing subdir behind intermediate symlink")
+    } catch let err as GbProtectedFileError {
+      precondition(err == .symlinkNotAllowed)
+    } catch {
+      fatalError("Unexpected error: \(error)")
+    }
+
+    let atomicThroughMid = throughMidExisting.appendingPathComponent("secret.json")
+    do {
+      try gbWriteProtectedFileAtomic(data: Data("evil".utf8), to: atomicThroughMid)
+      fatalError("Expected .symlinkNotAllowed for atomic write under intermediate symlink")
+    } catch let err as GbProtectedFileError {
+      precondition(err == .symlinkNotAllowed)
+    } catch {
+      fatalError("Unexpected error: \(error)")
+    }
+    precondition(!fm.fileExists(atPath: outsideExistingSub.appendingPathComponent("secret.json").path))
+
+    // 3. Dangling intermediate symlink must be rejected without creating target
+    let danglingTarget = root.appendingPathComponent("never_created_target", isDirectory: true)
+    let danglingMid = root.appendingPathComponent("dangling_mid", isDirectory: true)
+    try! fm.createSymbolicLink(at: danglingMid, withDestinationURL: danglingTarget)
+
+    do {
+      try gbEnsureProtectedDirectory(danglingMid.appendingPathComponent("sub/leaf", isDirectory: true))
+      fatalError("Expected .symlinkNotAllowed for dangling intermediate symlink")
+    } catch let err as GbProtectedFileError {
+      precondition(err == .symlinkNotAllowed)
+    } catch {
+      fatalError("Unexpected error: \(error)")
+    }
+    precondition(!fm.fileExists(atPath: danglingTarget.path))
+
+    do {
+      try gbWriteProtectedFileAtomic(
+        data: Data("evil".utf8),
+        to: danglingMid.appendingPathComponent("sub/file.json")
+      )
+      fatalError("Expected .symlinkNotAllowed for atomic write under dangling intermediate symlink")
+    } catch let err as GbProtectedFileError {
+      precondition(err == .symlinkNotAllowed)
+    } catch {
+      fatalError("Unexpected error: \(error)")
+    }
+    precondition(!fm.fileExists(atPath: danglingTarget.path))
+
+    // 4. Leaf symlink, dangling leaf symlink, and plain file (leaf or intermediate) must be rejected
+    let leafSymlink = root.appendingPathComponent("leaf_sym", isDirectory: true)
+    try! fm.createSymbolicLink(at: leafSymlink, withDestinationURL: outsideDir)
+    do {
+      try gbEnsureProtectedDirectory(leafSymlink)
+      fatalError("Expected .symlinkNotAllowed for leaf symlink")
+    } catch let err as GbProtectedFileError {
+      precondition(err == .symlinkNotAllowed)
+    } catch {
+      fatalError("Unexpected error: \(error)")
+    }
+
+    let plainFile = root.appendingPathComponent("plain.txt")
+    try! Data("hi".utf8).write(to: plainFile)
+    do {
+      try gbEnsureProtectedDirectory(plainFile)
+      fatalError("Expected .parentDirectoryInvalid for plain file leaf")
+    } catch let err as GbProtectedFileError {
+      precondition(err == .parentDirectoryInvalid)
+    } catch {
+      fatalError("Unexpected error: \(error)")
+    }
+    do {
+      try gbEnsureProtectedDirectory(plainFile.appendingPathComponent("child", isDirectory: true))
+      fatalError("Expected .parentDirectoryInvalid for plain file intermediate ancestor")
+    } catch let err as GbProtectedFileError {
+      precondition(err == .parentDirectoryInvalid)
+    } catch {
+      fatalError("Unexpected error: \(error)")
+    }
+
+    // 5. Legitimate nested path under /var/folders/... creates 0700 dirs and tightens loose 0755 via fchmod
+    let varPrefixPath: String
+    if root.path.hasPrefix("/private/var/") {
+      varPrefixPath = String(root.path.dropFirst("/private".count))
+    } else {
+      varPrefixPath = root.path
+    }
+    let nestedUnderVar = URL(fileURLWithPath: varPrefixPath)
+      .appendingPathComponent("nested_a/nested_b/nested_c", isDirectory: true)
+    try! gbEnsureProtectedDirectory(nestedUnderVar)
+
+    var st = stat()
+    precondition(Darwin.lstat(nestedUnderVar.path, &st) == 0)
+    precondition((st.st_mode & S_IFMT) == S_IFDIR)
+    precondition((st.st_mode & 0o777) == 0o700, "Nested leaf dir must have 0700 mode")
+
+    let midDir = URL(fileURLWithPath: varPrefixPath).appendingPathComponent("nested_a/nested_b", isDirectory: true)
+    precondition(Darwin.lstat(midDir.path, &st) == 0)
+    precondition((st.st_mode & 0o777) == 0o700, "Newly created intermediate dir must have 0700 mode")
+
+    // Loose existing directory (0755) is tightened to 0700 via fchmod
+    precondition(Darwin.chmod(nestedUnderVar.path, 0o755) == 0)
+    try! gbEnsureProtectedDirectory(nestedUnderVar)
+    precondition(Darwin.lstat(nestedUnderVar.path, &st) == 0)
+    precondition((st.st_mode & 0o777) == 0o700)
+
+    // Atomic file write under /var/... nested dir succeeds with 0600 permissions
+    let nestedFile = nestedUnderVar.appendingPathComponent("state.json")
+    let payload = Data("{\"ok\":true}".utf8)
+    try! gbWriteProtectedFileAtomic(data: payload, to: nestedFile)
+    precondition(Darwin.lstat(nestedFile.path, &st) == 0)
+    precondition((st.st_mode & S_IFMT) == S_IFREG)
+    precondition((st.st_mode & 0o777) == 0o600)
+    precondition((try! gbReadProtectedFile(at: nestedFile)) == payload)
   }
 }

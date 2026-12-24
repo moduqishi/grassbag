@@ -65,6 +65,72 @@ class SafetyGateAndTarExtractorTest {
     }
 
     @Test
+    fun `SafetyGate handles CJK mixed OTP codes and short secret tokens without false positives`() {
+        // Positive CJK/English mixed OTP redaction cases (JDK 17+ Unicode \b regression guard).
+        assertEquals(
+            "您的验证码是[REDACTED_CODE]，5分钟内有效",
+            SafetyGate.sanitizeNotificationText("com.android.mms", "您的验证码是849201，5分钟内有效")
+        )
+        assertEquals(
+            "验证码[REDACTED_CODE]",
+            SafetyGate.sanitizeNotificationText("com.android.mms", "验证码492817")
+        )
+        assertEquals(
+            "您的OTP是[REDACTED_CODE]",
+            SafetyGate.sanitizeNotificationText("com.android.mms", "您的OTP是492817")
+        )
+        assertEquals(
+            "请输入PIN码[REDACTED_CODE]",
+            SafetyGate.sanitizeNotificationText("com.android.mms", "请输入PIN码1234")
+        )
+        assertEquals(
+            "卡片CVV码[REDACTED_CODE]",
+            SafetyGate.sanitizeNotificationText("com.android.mms", "卡片CVV码3892")
+        )
+        assertEquals(
+            "安全CVC码[REDACTED_CODE]",
+            SafetyGate.sanitizeNotificationText("com.android.mms", "安全CVC码4567")
+        )
+
+        // Positive CJK/English mixed sensitive input node detection cases.
+        assertTrue(SafetyGate.isSensitiveNode(isPassword = false, text = null, hint = "请输入PIN码", viewId = null))
+        assertTrue(SafetyGate.isSensitiveNode(isPassword = false, text = "您的OTP是492817", hint = null, viewId = null))
+        assertTrue(SafetyGate.isSensitiveNode(isPassword = false, text = null, hint = "卡片CVV码", viewId = null))
+        assertTrue(SafetyGate.isSensitiveNode(isPassword = false, text = null, hint = "安全CVC码", viewId = null))
+        assertTrue(SafetyGate.isSensitiveNode(isPassword = false, text = null, hint = "验证码492817", viewId = null))
+
+        // Negative anti-false-positive cases: normal English words containing "pin".
+        assertFalse(SafetyGate.isSensitiveNode(isPassword = false, text = "opinion", hint = null, viewId = null))
+        assertFalse(SafetyGate.isSensitiveNode(isPassword = false, text = null, hint = "spinning", viewId = null))
+        assertEquals(
+            "opinion",
+            SafetyGate.sanitizeNotificationText("com.example.chat", "opinion")
+        )
+        assertEquals(
+            "spinning",
+            SafetyGate.sanitizeNotificationText("com.example.chat", "spinning")
+        )
+        assertEquals(
+            "Share your opinion 1234",
+            SafetyGate.sanitizeNotificationText("com.example.chat", "Share your opinion 1234")
+        )
+        assertEquals(
+            "Wheel spinning 5678",
+            SafetyGate.sanitizeNotificationText("com.example.chat", "Wheel spinning 5678")
+        )
+
+        // Negative anti-false-positive cases: alphanumeric tokens and 9+ digit sequences must not be partially redacted.
+        assertEquals(
+            "您的验证码是ab1234cd",
+            SafetyGate.sanitizeNotificationText("com.android.mms", "您的验证码是ab1234cd")
+        )
+        assertEquals(
+            "您的验证码是123456789",
+            SafetyGate.sanitizeNotificationText("com.android.mms", "您的验证码是123456789")
+        )
+    }
+
+    @Test
     fun `SafetyGate trims session and turn keys consistently and isolates unrelated sessions`() {
         SafetyGate.beginTurn(turnId = " t-1 ", sessionId = " s-1 ")
         SafetyGate.beginTurn(turnId = " t-2 ", sessionId = " s-2 ")

@@ -5,6 +5,7 @@ name: Quality Gate
 #   2. dart_client:         packages/gbridge-client-dart 静态分析与单元测试
 #   3. flutter_analyze:     app Flutter 静态分析
 #   4. flutter_core_tests:  app 核心离线回归单元测试（零 Golden / 零字体 / 零外网依赖）
+#   5. android_unit_tests:  app/android 原生 Kotlin JVM 单元测试（JDK 17，:app:testDebugUnitTest）
 on:
   push:
     branches:
@@ -178,3 +179,38 @@ jobs:
             test/command_palette_and_ide_r6_test.dart \
             test/phone_control_ui_and_capsule_test.dart \
             test/phone_virtual_display_and_batch_test.dart
+
+  android_unit_tests:
+    name: Android Native Unit Tests (JVM)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Flutter SDK
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+          pub-cache-key: flutter-pub-:os:-:channel:-${{ env.FLUTTER_VERSION }}-:arch:-${{ hashFiles('app/pubspec.lock') }}
+
+      - name: Generate Android Gradle config & wrapper via Flutter
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build apk --debug --config-only --no-pub
+
+      - name: Run Android native JVM unit tests
+        working-directory: app/android
+        run: ./gradlew :app:testDebugUnitTest --no-daemon

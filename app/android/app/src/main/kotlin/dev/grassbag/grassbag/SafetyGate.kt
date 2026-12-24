@@ -149,8 +149,13 @@ object SafetyGate {
     private val secretInputKeywords = listOf(
         "password", "passcode", "密码", "支付密码", "验证码", "指纹", "人脸验证", "银行卡号"
     )
-    private val shortSecretTokenRe = Regex("\\b(pin|otp|cvv|cvc)\\b", RegexOption.IGNORE_CASE)
-    private val otpDigitsRe = Regex("""\b\d{4,8}\b""")
+    // Use explicit ASCII boundaries instead of \b so CJK/Unicode neighbors
+    // (e.g. "请输入PIN码", "您的验证码是849201") still match consistently under JDK 17+.
+    private val shortSecretTokenRe = Regex(
+        """(?<![A-Za-z0-9_])(pin|otp|cvv|cvc)(?![A-Za-z0-9_])""",
+        RegexOption.IGNORE_CASE
+    )
+    private val otpDigitsRe = Regex("""(?<![A-Za-z0-9])\d{4,8}(?![A-Za-z0-9])""")
 
     private val sensitiveActionKeywords = listOf(
         "发送", "删除", "清空", "支付", "付款", "转账", "下单", "立即购买", "提交订单",

@@ -639,6 +639,161 @@ class DroidBridgeAndShizukuHardeningTest {
     }
 
     @Test
+    fun `evaluateAdbExecGate blocks shell variable expansion globs low-level executors and expanded write subcommands`() {
+        val bypassCommands = listOf(
+            // 1. Shell variable assignments, positional parameters & parameter expansion concatenation
+            "a=in; b=put; \$a\$b tap 100 200",
+            "x=screen; \${x}cap /sdcard/a.png",
+            "c=pm; \$c uninstall com.foo",
+            "in\${u}put tap 100 200",
+            "\${SHELL} -c 'input tap 1 1'",
+            "\$0 -c 'pm clear com.foo'",
+            "set -- in put; \$1\$2 tap 1 1",
+            "set -- input tap 1 1",
+            "export X=input; \$X tap 1 1",
+            "declare x=pm; \$x uninstall com.foo",
+            "typeset x=input; \$x tap 1 1",
+            "local a=pm; \$a clear com.foo",
+            "readonly a=input; \$a tap 1 1",
+            "echo \"\$@\" tap 1 1",
+            "echo \"\$*\"",
+            "arr[0]=input",
+            "a+=put",
+            // 2. Command-word wildcards (globbing) & brace expansion
+            "/system/bin/inp?t tap 100 200",
+            "/system/bin/screen*ap /sdcard/a.png",
+            "/system/bin/i[n]put tap 100 200",
+            "in{p,q}ut tap 100 200",
+            "true; /system/bin/inp?t tap 1 1",
+            "true && /system/bin/screen*ap /sdcard/a.png",
+            "echo hi | /system/bin/i[n]put tap 1 1",
+            "(/system/bin/inp?t tap 1 1)",
+            "{ /system/bin/inp?t tap 1 1; }",
+            "</dev/null /system/bin/inp?t tap 1 1",
+            "/system/bin/p{a..z} uninstall com.foo",
+            // 3. Low-level device/VM & indirect executors
+            "sendevent /dev/input/event0 3 53 100",
+            "/system/bin/sendevent /dev/input/event0 1 330 1",
+            "2>/dev/null sendevent /dev/input/event0 0 0 0",
+            "app_process /system/bin com.example.Evil",
+            "/system/bin/app_process32 /system/bin com.example.Evil",
+            "/system/bin/app_process64 /system/bin com.example.Evil",
+            "dalvikvm -cp /sdcard/evil.dex Main",
+            "/system/bin/dalvikvm64 -cp /sdcard/evil.dex Main",
+            "awk 'BEGIN{system(\"input tap 1 2\")}'",
+            "gawk 'BEGIN{system(\"pm clear com.foo\")}'",
+            "mawk 'BEGIN{system(\"id\")}'",
+            "nawk 'BEGIN{system(\"id\")}'",
+            "su -c 'input tap 1 2'",
+            "/system/xbin/su 0 sh -c 'pm clear com.foo'",
+            "run-as com.example sh -c 'id'",
+            "setsid input tap 1 2",
+            "nice -n 10 input tap 1 2",
+            "ionice -c 3 pm uninstall com.foo",
+            "chrt -r 1 input tap 1 2",
+            "taskset 1 input tap 1 2",
+            "command input tap 1 2",
+            "command -p pm uninstall com.foo",
+            "python -c 'import os; os.system(\"input tap 1 2\")'",
+            "python3 -c 'import os; os.system(\"input tap 1 2\")'",
+            "/usr/bin/python3.11 -c 'pass'",
+            "perl -e 'system(\"input tap 1 2\")'",
+            "nohup pm uninstall com.foo &",
+            "timeout 5 pm uninstall com.foo",
+            "'sendevent' /dev/input/event0 1 2 3",
+            "find /sdcard -exec sh -c 'id' {} +",
+            "cat <(echo hi)",
+            // 4. Expanded high-risk write subcommands
+            "pm hide com.example.app",
+            "pm unhide com.example.app",
+            "pm suspend com.example.app",
+            "pm unsuspend com.example.app",
+            "pm enable com.example.app",
+            "pm set-home-activity com.evil/.HomeActivity",
+            "pm set-permission-flags com.example.app android.permission.CAMERA user-fixed",
+            "pm reset-permissions",
+            "pm --user 0 hide com.example.app",
+            "cmd package hide com.example.app",
+            "cmd package suspend com.example.app",
+            "cmd package set-home-activity com.evil/.HomeActivity",
+            "cmd package --user 0 reset-permissions",
+            "am crash com.example.app",
+            "am kill-all",
+            "am set-debug-app -w com.example.app",
+            "am start-user 10",
+            "am stop-user 10",
+            "am switch-user 10",
+            "am --user 0 crash com.example.app",
+            "cmd lock_settings set-pin 1234",
+            "cmd device_policy set-active-admin com.evil/.Admin",
+            "cmd autofill set log_level verbose",
+            "cmd credential list",
+            "cmd biometric reset",
+            "cmd telecom set-default-dialer com.evil",
+            "cmd isms send",
+            "cmd phone call 10086",
+            "cmd shortcut reset-throttling",
+            "cmd usb setFunctions mtp",
+            "settings reset global untrusted_defaults",
+            "settings --user 0 reset secure untrusted_defaults",
+            "appops reset com.example.app",
+            "appops --user 0 reset com.example.app"
+        )
+        val benignReadOnlyCommands = listOf(
+            "ls",
+            "ls -la /sdcard",
+            "ls /sdcard/*.png",
+            "cat /proc/cpuinfo",
+            "getprop ro.build.version.release",
+            "wm size",
+            "wm density",
+            "dumpsys window",
+            "dumpsys activity | grep timeout",
+            "dumpsys activity | grep timeout -i",
+            "dumpsys activity | grep sendevent",
+            "dumpsys activity | grep command",
+            "grep 'foo\$bar' /sdcard/a.txt",
+            "grep 'foo\${bar}' /sdcard/a.txt",
+            "grep 'foo*bar' /sdcard/a.txt",
+            "grep 'a?b[0-9]' /sdcard/a.txt",
+            "grep '{a,b}' /sdcard/a.txt",
+            "grep \"foo\$\" /sdcard/a.txt",
+            "pm list packages",
+            "pm --user 0 list packages",
+            "cmd package list packages",
+            "settings get global adb_enabled",
+            "content query --uri content://settings/system",
+            "content query --uri content://settings/system --where \"name='adb_enabled'\"",
+            "[ -f /sdcard/notes.txt ]",
+            "find /sdcard -name '*.log'"
+        )
+
+        SafetyGate.triggerEmergencyStop()
+        for (cmd in bypassCommands) {
+            assertTrue("Expected high-risk detection for: $cmd", DroidBridgeDaemon.isHighRiskAdbExecCommand(cmd))
+            val res = DroidBridgeDaemon.evaluateAdbExecGate(cmd, "com.example.safe", null)
+            assertFalse("Expected emergency stop to block: $cmd", res.allowed)
+            assertEquals(126, res.exitCode)
+        }
+        for (cmd in benignReadOnlyCommands) {
+            assertFalse("Expected benign command not to be flagged: $cmd", DroidBridgeDaemon.isHighRiskAdbExecCommand(cmd))
+            val res = DroidBridgeDaemon.evaluateAdbExecGate(cmd, "com.example.safe", null)
+            assertTrue("Expected benign command to stay allowed during emergency stop: $cmd", res.allowed)
+        }
+
+        SafetyGate.resetEmergencyStop()
+        for (cmd in bypassCommands) {
+            val res = DroidBridgeDaemon.evaluateAdbExecGate(cmd, "com.eg.android.AlipayGphone", null)
+            assertFalse("Expected protected window to block: $cmd", res.allowed)
+            assertEquals(126, res.exitCode)
+        }
+        for (cmd in benignReadOnlyCommands) {
+            val res = DroidBridgeDaemon.evaluateAdbExecGate(cmd, "com.eg.android.AlipayGphone", null)
+            assertTrue("Expected benign command to stay allowed over protected window: $cmd", res.allowed)
+        }
+    }
+
+    @Test
     fun `resolveShareTarget never downgrades blocked or missing file requests to plain text and records audit`() {
         val home = tempFolder.newFolder("share_home")
         val workspace = File(home, "workspace").apply { mkdirs() }

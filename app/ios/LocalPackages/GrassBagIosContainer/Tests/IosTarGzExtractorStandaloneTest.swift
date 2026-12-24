@@ -1459,6 +1459,444 @@ struct IosContainerStandaloneTests {
       }
     }
 
+    // 22. Dangling symlink parent directory escape blocked across file, directory, symlink, and hardlink entries (R55-A2)
+    run("Dangling symlink parent directory escape blocked and external directory never created") {
+      // Case A: Regular file under dangling parent symlink pointing to nonexistent directory outside destDir
+      do {
+        let outsideNonexistent = workDir.appendingPathComponent("dangling-outside-file-\(UUID().uuidString)", isDirectory: true)
+        let destURL = workDir.appendingPathComponent("out-dangling-parent-file", isDirectory: true)
+        try fm.createDirectory(at: destURL, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: destURL.appendingPathComponent("dangling").path, withDestinationPath: outsideNonexistent.path)
+
+        let evilPayload = Data("escaped-via-dangling-parent".utf8)
+        var tar = Data()
+        tar.append(makeTarHeader(name: "dangling/nested/pwn.txt", typeFlag: UInt8(ascii: "0"), size: Int64(evilPayload.count)))
+        tar.append(padTo512(evilPayload))
+        let archiveURL = workDir.appendingPathComponent("dangling-parent-file.tar.gz")
+        try writeTarGz(rawTar: tar, to: archiveURL)
+
+        var rejected = false
+        do {
+          try IosTarGzExtractor.extractTarGz(from: archiveURL, to: destURL)
+        } catch IosArchiveError.unsafeArchivePath {
+          rejected = true
+        }
+        check(rejected, "regular file through dangling parent symlink must throw unsafeArchivePath")
+        var st = stat()
+        check(lstat(outsideNonexistent.path, &st) != 0, "external directory targeted by dangling symlink must never be created")
+      }
+
+      // Case B: Directory entry under dangling parent symlink pointing to nonexistent external directory
+      do {
+        let outsideNonexistent = workDir.appendingPathComponent("dangling-outside-dir-\(UUID().uuidString)", isDirectory: true)
+        let destURL = workDir.appendingPathComponent("out-dangling-parent-dir", isDirectory: true)
+        try fm.createDirectory(at: destURL, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: destURL.appendingPathComponent("dangling").path, withDestinationPath: outsideNonexistent.path)
+
+        var tar = Data()
+        tar.append(makeTarHeader(name: "dangling/sub/", typeFlag: UInt8(ascii: "5"), size: 0, mode: 0o755))
+        let archiveURL = workDir.appendingPathComponent("dangling-parent-dir.tar.gz")
+        try writeTarGz(rawTar: tar, to: archiveURL)
+
+        var rejected = false
+        do {
+          try IosTarGzExtractor.extractTarGz(from: archiveURL, to: destURL)
+        } catch IosArchiveError.unsafeArchivePath {
+          rejected = true
+        }
+        check(rejected, "directory entry under dangling parent symlink must throw unsafeArchivePath")
+        var st = stat()
+        check(lstat(outsideNonexistent.path, &st) != 0, "external directory must never be created for directory entry under dangling symlink")
+      }
+
+      // Case C: Symlink chaining through dangling symlink pointing outside destDir
+      do {
+        let outsideNonexistent = workDir.appendingPathComponent("dangling-outside-sym-\(UUID().uuidString)", isDirectory: true)
+        let destURL = workDir.appendingPathComponent("out-dangling-parent-sym", isDirectory: true)
+        try fm.createDirectory(at: destURL, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: destURL.appendingPathComponent("dangling").path, withDestinationPath: outsideNonexistent.path)
+
+        var tar = Data()
+        tar.append(makeTarHeader(name: "sub/chain", typeFlag: UInt8(ascii: "2"), size: 0, linkName: "../dangling/escape.txt"))
+        let archiveURL = workDir.appendingPathComponent("dangling-chain-sym.tar.gz")
+        try writeTarGz(rawTar: tar, to: archiveURL)
+
+        var rejected = false
+        do {
+          try IosTarGzExtractor.extractTarGz(from: archiveURL, to: destURL)
+        } catch IosArchiveError.unsafeArchivePath {
+          rejected = true
+        }
+        check(rejected, "symlink targeting path through dangling escaping symlink must throw unsafeArchivePath")
+        var st = stat()
+        check(lstat(outsideNonexistent.path, &st) != 0, "external directory must not be created via symlink chain")
+      }
+
+      // Case D: Non-directory file occupying an intermediate parent component must be rejected
+      do {
+        let destURL = workDir.appendingPathComponent("out-nondir-parent", isDirectory: true)
+        try fm.createDirectory(at: destURL, withIntermediateDirectories: true)
+        try Data("blocker".utf8).write(to: destURL.appendingPathComponent("blocker"))
+
+        let payload = Data("child".utf8)
+        var tar = Data()
+        tar.append(makeTarHeader(name: "blocker/child.txt", typeFlag: UInt8(ascii: "0"), size: Int64(payload.count)))
+        tar.append(padTo512(payload))
+        let archiveURL = workDir.appendingPathComponent("nondir-parent.tar.gz")
+        try writeTarGz(rawTar: tar, to: archiveURL)
+
+        var rejected = false
+        do {
+          try IosTarGzExtractor.extractTarGz(from: archiveURL, to: destURL)
+        } catch IosArchiveError.unsafeArchivePath {
+          rejected = true
+        }
+        check(rejected, "non-directory intermediate parent must throw unsafeArchivePath")
+      }
+    }
+
+    // 23. High-compression-ratio Zlib bomb blocked in decryptBackupBundle & decompressZlibBounded without OOM (R55-A2)
+    run("High-compression-ratio Zlib bomb blocked in decryptBackupBundle and decompressZlibBounded") {
+      // Helper: streaming raw-DEFLATE generator so we can create multi-MiB bombs with tiny RAM footprint
+      func makeRawDeflateZeroBomb(uncompressedBytes: Int) -> Data {
+        var stream = z_stream()
+        let initRc = deflateInit2_(
+          &stream,
+          Z_BEST_COMPRESSION,
+          Z_DEFLATED,
+          -MAX_WBITS,
+          8,
+          Z_DEFAULT_STRATEGY,
+          ZLIB_VERSION,
+          Int32(MemoryLayout<z_stream>.size)
+        )
+        check(initRc == Z_OK, "deflateInit2_ succeeded for bomb fixture")
+        defer { deflateEnd(&stream) }
+
+        let inChunkSize = 64 * 1024
+        let zeroChunk = [UInt8](repeating: 0, count: inChunkSize)
+        var outChunk = [UInt8](repeating: 0, count: 16 * 1024)
+        var compressed = Data()
+        var remaining = uncompressedBytes
+
+        while remaining > 0 {
+          let feed = min(remaining, inChunkSize)
+          remaining -= feed
+          let flush: Int32 = (remaining == 0) ? Z_FINISH : Z_NO_FLUSH
+          zeroChunk.withUnsafeBytes { inPtr in
+            stream.next_in = UnsafeMutablePointer(mutating: inPtr.bindMemory(to: Bytef.self).baseAddress)
+            stream.avail_in = uInt(feed)
+            while true {
+              var produced = 0
+              var rc: Int32 = Z_OK
+              outChunk.withUnsafeMutableBytes { outPtr in
+                stream.next_out = outPtr.bindMemory(to: Bytef.self).baseAddress
+                stream.avail_out = uInt(16 * 1024)
+                rc = deflate(&stream, flush)
+                produced = (16 * 1024) - Int(stream.avail_out)
+              }
+              if produced > 0 { compressed.append(outChunk, count: produced) }
+              if flush == Z_FINISH {
+                if rc == Z_STREAM_END { break }
+              } else if stream.avail_in == 0 && produced < 16 * 1024 {
+                break
+              }
+            }
+          }
+        }
+        return compressed
+      }
+
+      // Case A: 140 MiB raw-DEFLATE bomb (~140 KiB compressed) rejected against default 128 MiB cap in decryptBackupBundle
+      let bombCompressed = makeRawDeflateZeroBomb(uncompressedBytes: 140 * 1024 * 1024)
+      check(bombCompressed.count < 512 * 1024, "140 MiB zero bomb compresses under 512 KiB (actual=\(bombCompressed.count))")
+
+      // Seal the bomb into a valid GBIOSBK1 encrypted backup envelope
+      let pass = "BombTestPass#2026"
+      var salt = Data(count: 16)
+      for i in 0..<16 { salt[i] = UInt8(0xA0 + i) }
+      let passKey = SymmetricKey(data: Data(pass.utf8))
+      var cur = Data(HMAC<SHA256>.authenticationCode(for: salt + Data([0, 0, 0, 1]), using: passKey))
+      var block = cur
+      for _ in 1..<4096 {
+        cur = Data(HMAC<SHA256>.authenticationCode(for: cur, using: passKey))
+        for i in 0..<block.count { block[i] ^= cur[i] }
+      }
+      let key = SymmetricKey(data: block)
+      let sealedBomb = try AES.GCM.seal(bombCompressed, using: key)
+      var bombEnvelope = Data("GBIOSBK1".utf8)
+      bombEnvelope.append(salt)
+      bombEnvelope.append(sealedBomb.combined!)
+
+      var defaultCapRejected = false
+      do {
+        _ = try IosTarGzExtractor.decryptBackupBundle(encryptedData: bombEnvelope, passphrase: pass)
+      } catch IosArchiveError.decompressionFailed {
+        defaultCapRejected = true
+      }
+      check(defaultCapRejected, "decryptBackupBundle must reject 140 MiB zlib bomb under default 128 MiB cap")
+
+      // Case B: Custom tighter cap (64 KiB) rejects 2 MiB bomb immediately via decryptBackupBundle
+      var customCapRejected = false
+      do {
+        _ = try IosTarGzExtractor.decryptBackupBundle(
+          encryptedData: bombEnvelope,
+          passphrase: pass,
+          maxUncompressedBytes: 64 * 1024
+        )
+      } catch IosArchiveError.decompressionFailed {
+        customCapRejected = true
+      }
+      check(customCapRejected, "decryptBackupBundle must enforce custom maxUncompressedBytes cap")
+
+      // Case C: Exact boundary succeeds while +1 byte fails, and truncated/corrupted deflate stream fails
+      let exactPlain = Data(repeating: 0x42, count: 4096)
+      let exactEnc = try IosTarGzExtractor.encryptBackupBundle(plainJsonData: exactPlain, passphrase: pass)
+      let exactDec = try IosTarGzExtractor.decryptBackupBundle(
+        encryptedData: exactEnc,
+        passphrase: pass,
+        maxUncompressedBytes: 4096
+      )
+      check(exactDec == exactPlain, "exact maxUncompressedBytes boundary succeeds")
+
+      var oneOverRejected = false
+      do {
+        _ = try IosTarGzExtractor.decryptBackupBundle(
+          encryptedData: exactEnc,
+          passphrase: pass,
+          maxUncompressedBytes: 4095
+        )
+      } catch IosArchiveError.decompressionFailed {
+        oneOverRejected = true
+      }
+      check(oneOverRejected, "1 byte over maxUncompressedBytes must throw decompressionFailed")
+
+      var truncatedRejected = false
+      do {
+        let validCompressed = try (exactPlain as NSData).compressed(using: .zlib) as Data
+        _ = try IosTarGzExtractor.decompressZlibBounded(
+          validCompressed.prefix(max(1, validCompressed.count / 2)),
+          maxUncompressedBytes: 8192
+        )
+      } catch IosArchiveError.decompressionFailed {
+        truncatedRejected = true
+      }
+      check(truncatedRejected, "truncated deflate stream must throw decompressionFailed")
+    }
+
+    // 24. TAR double zero-block EOF termination & malicious trailing all-zero stream DoS interception (R55-A2)
+    run("TAR double zero-block EOF stops parsing cleanly and massive zero-block DoS stream is blocked") {
+      // Case A: Two consecutive 512-byte zero blocks terminate TAR parsing; entries appended after EOF are ignored
+      do {
+        let beforeData = Data("before-eof\n".utf8)
+        let hiddenData = Data("hidden-after-eof\n".utf8)
+        var tar = Data()
+        tar.append(makeTarHeader(name: "before.txt", typeFlag: UInt8(ascii: "0"), size: Int64(beforeData.count)))
+        tar.append(padTo512(beforeData))
+        tar.append(Data(count: 1024)) // Double zero-block TAR EOF
+        tar.append(makeTarHeader(name: "hidden.txt", typeFlag: UInt8(ascii: "0"), size: Int64(hiddenData.count)))
+        tar.append(padTo512(hiddenData))
+        tar.append(Data(count: 1024))
+
+        let archiveURL = workDir.appendingPathComponent("double-zero-eof.tar.gz")
+        let destURL = workDir.appendingPathComponent("out-double-zero-eof", isDirectory: true)
+        try writeRawTarGz(rawTar: tar, to: archiveURL)
+        try IosTarGzExtractor.extractTarGz(from: archiveURL, to: destURL)
+
+        check(try Data(contentsOf: destURL.appendingPathComponent("before.txt")) == beforeData, "entry before double zero-block EOF extracted")
+        check(!fm.fileExists(atPath: destURL.appendingPathComponent("hidden.txt").path), "entry after double zero-block EOF must not be extracted")
+      }
+
+      // Case B: Massive over-compressed all-zero trailing stream (4 MiB zeros) rejected under maxTrailingDrainBytes
+      do {
+        let archiveURL = workDir.appendingPathComponent("zero-bomb.tar.gz")
+        guard let gz = gzopen(archiveURL.path, "wb9") else {
+          check(false, "gzopen failed for zero-bomb fixture")
+          return
+        }
+        let okData = Data("ok\n".utf8)
+        var head = Data()
+        head.append(makeTarHeader(name: "ok.txt", typeFlag: UInt8(ascii: "0"), size: Int64(okData.count)))
+        head.append(padTo512(okData))
+        _ = head.withUnsafeBytes { ptr in
+          gzwrite(gz, ptr.baseAddress, UInt32(head.count))
+        }
+        // Stream 4 MiB of zero blocks (compiles to ~4 KiB compressed)
+        let zeroChunk = [UInt8](repeating: 0, count: 64 * 1024)
+        for _ in 0..<64 {
+          _ = zeroChunk.withUnsafeBytes { ptr in
+            gzwrite(gz, ptr.baseAddress, UInt32(zeroChunk.count))
+          }
+        }
+        gzclose(gz)
+
+        let destURL = workDir.appendingPathComponent("out-zero-bomb", isDirectory: true)
+        var rejected = false
+        do {
+          try IosTarGzExtractor.extractTarGz(from: archiveURL, to: destURL)
+        } catch IosArchiveError.decompressionFailed {
+          rejected = true
+        }
+        check(rejected, "4 MiB trailing zero-block stream must throw decompressionFailed under default 1 MiB cap")
+      }
+
+      // Case C: Custom trailing drain cap allows normal padding and rejects over-cap trailing zeros
+      do {
+        var tar = Data()
+        tar.append(makeTarHeader(name: "a.txt", typeFlag: UInt8(ascii: "0"), size: 0))
+        tar.append(Data(count: 1024 + 4096)) // 2 EOF zero blocks + 4096 trailing zero bytes
+        let archiveURL = workDir.appendingPathComponent("trailing-cap.tar.gz")
+        try writeRawTarGz(rawTar: tar, to: archiveURL)
+
+        let destOk = workDir.appendingPathComponent("out-trailing-ok", isDirectory: true)
+        try IosTarGzExtractor.extractTarGz(from: archiveURL, to: destOk, maxTrailingDrainBytes: 4096)
+        check(fm.fileExists(atPath: destOk.appendingPathComponent("a.txt").path), "exact trailing drain cap allowed")
+
+        let destBad = workDir.appendingPathComponent("out-trailing-bad", isDirectory: true)
+        var rejected = false
+        do {
+          try IosTarGzExtractor.extractTarGz(from: archiveURL, to: destBad, maxTrailingDrainBytes: 2048)
+        } catch IosArchiveError.decompressionFailed {
+          rejected = true
+        }
+        check(rejected, "trailing zeros exceeding maxTrailingDrainBytes must throw decompressionFailed")
+      }
+    }
+
+    // 25. maxEntries and maxSingleFileBytes quota enforcement + incomplete target cleanup (R55-A2)
+    run("maxEntries and maxSingleFileBytes quotas enforced across all entry types with partial file cleanup") {
+      // Case A: maxEntries covers dirs, regular files, symlinks, and hardlinks
+      do {
+        var tar = Data()
+        tar.append(makeTarHeader(name: "d/", typeFlag: UInt8(ascii: "5"), size: 0, mode: 0o755))
+        tar.append(makeTarHeader(name: "d/f1.txt", typeFlag: UInt8(ascii: "0"), size: 0))
+        tar.append(makeTarHeader(name: "d/sym", typeFlag: UInt8(ascii: "2"), size: 0, linkName: "f1.txt"))
+        tar.append(makeTarHeader(name: "d/hl", typeFlag: UInt8(ascii: "1"), size: 0, linkName: "d/f1.txt"))
+
+        let archiveURL = workDir.appendingPathComponent("entries-quota.tar.gz")
+        try writeTarGz(rawTar: tar, to: archiveURL)
+
+        let destOk = workDir.appendingPathComponent("out-entries-ok", isDirectory: true)
+        try IosTarGzExtractor.extractTarGz(from: archiveURL, to: destOk, maxEntries: 4)
+        check(fm.fileExists(atPath: destOk.appendingPathComponent("d/hl").path), "exact maxEntries=4 succeeds")
+
+        let destBad = workDir.appendingPathComponent("out-entries-bad", isDirectory: true)
+        var rejected = false
+        do {
+          try IosTarGzExtractor.extractTarGz(from: archiveURL, to: destBad, maxEntries: 3)
+        } catch IosArchiveError.decompressionFailed {
+          rejected = true
+        }
+        check(rejected, "4 entries with maxEntries=3 must throw decompressionFailed")
+      }
+
+      // Case B: maxSingleFileBytes rejects single file exceeding cap while total stays below maxUncompressedBytes
+      do {
+        let content513 = Data(repeating: 0x61, count: 513)
+        var tar = Data()
+        tar.append(makeTarHeader(name: "big.bin", typeFlag: UInt8(ascii: "0"), size: Int64(content513.count)))
+        tar.append(padTo512(content513))
+        let archiveURL = workDir.appendingPathComponent("single-file-quota.tar.gz")
+        try writeTarGz(rawTar: tar, to: archiveURL)
+
+        let destBad = workDir.appendingPathComponent("out-single-bad", isDirectory: true)
+        var rejected = false
+        do {
+          try IosTarGzExtractor.extractTarGz(
+            from: archiveURL,
+            to: destBad,
+            maxUncompressedBytes: 1024 * 1024,
+            maxSingleFileBytes: 512
+          )
+        } catch IosArchiveError.decompressionFailed {
+          rejected = true
+        }
+        check(rejected, "513-byte file with maxSingleFileBytes=512 must throw decompressionFailed")
+        check(!fm.fileExists(atPath: destBad.appendingPathComponent("big.bin").path), "oversized file must not remain on disk")
+
+        let destOk = workDir.appendingPathComponent("out-single-ok", isDirectory: true)
+        try IosTarGzExtractor.extractTarGz(
+          from: archiveURL,
+          to: destOk,
+          maxUncompressedBytes: 1024 * 1024,
+          maxSingleFileBytes: 513
+        )
+        check(try Data(contentsOf: destOk.appendingPathComponent("big.bin")) == content513, "exact maxSingleFileBytes=513 succeeds")
+      }
+
+      // Case C: Truncated mid-file regular entry cleans up incomplete destination file
+      do {
+        var tar = Data()
+        tar.append(makeTarHeader(name: "partial.bin", typeFlag: UInt8(ascii: "0"), size: 4096))
+        tar.append(Data(repeating: 0x55, count: 128)) // Truncated mid-payload
+        let archiveURL = workDir.appendingPathComponent("partial-file.tar.gz")
+        try writeRawTarGz(rawTar: tar, to: archiveURL)
+
+        let destPartial = workDir.appendingPathComponent("out-partial-cleanup", isDirectory: true)
+        var rejected = false
+        do {
+          try IosTarGzExtractor.extractTarGz(from: archiveURL, to: destPartial)
+        } catch IosArchiveError.decompressionFailed {
+          rejected = true
+        }
+        check(rejected, "truncated regular file payload must throw decompressionFailed")
+        check(!fm.fileExists(atPath: destPartial.appendingPathComponent("partial.bin").path), "incomplete target file must be cleaned up on error")
+      }
+    }
+
+    // 26. parseOctal strictly rejects invalid octal characters ('8', '9', 'a', embedded garbage) & octal overflow (R55-A2)
+    run("parseOctal strictly rejects invalid octal digits ('8', '9', 'a'), embedded garbage, and overflow") {
+      // Valid octal cases remain accepted
+      check(try IosTarGzExtractor.parseOctal(Array("0000644\0".utf8)[...]) == 0o644, "standard octal 0644")
+      check(try IosTarGzExtractor.parseOctal(Array("  00755 \0".utf8)[...]) == 0o755, "leading/trailing space octal 0755")
+      check(try IosTarGzExtractor.parseOctal(Array("        ".utf8)[...]) == 0, "all-spaces parses as 0")
+      check(try IosTarGzExtractor.parseOctal([0, 0, 0, 0, 0, 0, 0, 0][...]) == 0, "all-NUL parses as 0")
+
+      // Invalid octal characters (previously silently truncated via `break` once started)
+      let invalidOctals: [(String, [UInt8])] = [
+        ("trailing digit 8", Array("0000128\0".utf8)),
+        ("trailing digit 9", Array("0000129\0".utf8)),
+        ("trailing letter a", Array("000012a\0".utf8)),
+        ("leading digit 8", Array("8\0".utf8)),
+        ("leading digit 9", Array("9\0".utf8)),
+        ("leading letter a", Array("a\0".utf8)),
+        ("space then digit", Array("0012 3\0".utf8)),
+        ("space then letter", Array("0012 x\0".utf8)),
+        ("negative sign", Array("-1\0".utf8)),
+        ("octal Int64 overflow", Array("7777777777777777777777\0".utf8)),
+      ]
+      for (label, rawBytes) in invalidOctals {
+        var rejected = false
+        do {
+          _ = try IosTarGzExtractor.parseOctal(rawBytes[...])
+        } catch IosArchiveError.decompressionFailed {
+          rejected = true
+        }
+        check(rejected, "parseOctal must reject \(label)")
+      }
+
+      // End-to-end tar.gz extraction with '8' or 'a' in TAR header size field must throw decompressionFailed
+      for (tag, badSizeField) in [
+        ("digit8", Array("00000000018\0".utf8)),
+        ("digit9", Array("00000000019\0".utf8)),
+        ("letterA", Array("0000000001a\0".utf8)),
+      ] {
+        var badTar = Data()
+        badTar.append(makeTarHeader(name: "bad-\(tag).txt", typeFlag: UInt8(ascii: "0"), size: 0, rawSizeOverride: badSizeField))
+        let archiveURL = workDir.appendingPathComponent("bad-octal-\(tag).tar.gz")
+        let destURL = workDir.appendingPathComponent("out-bad-octal-\(tag)", isDirectory: true)
+        try writeTarGz(rawTar: badTar, to: archiveURL)
+
+        var rejected = false
+        do {
+          try IosTarGzExtractor.extractTarGz(from: archiveURL, to: destURL)
+        } catch IosArchiveError.decompressionFailed {
+          rejected = true
+        }
+        check(rejected, "extractTarGz must reject invalid octal size header (\(tag))")
+      }
+    }
+
     print("ALL \(passed) STANDALONE SWIFT TESTS PASSED")
   }
 }

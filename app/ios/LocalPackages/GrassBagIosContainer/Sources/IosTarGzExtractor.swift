@@ -1014,7 +1014,11 @@ public enum IosRuntimeDownloadPolicy {
 }
 
 public enum IosTarGzExtractor {
-  private static let maxUncompressedBytes: Int64 = 1200 * 1024 * 1024
+  public static let defaultMaxUncompressedBytes: Int64 = 1200 * 1024 * 1024
+  public static let defaultMaxEntries: Int = 100_000
+  public static let defaultMaxSingleFileBytes: Int64 = 512 * 1024 * 1024
+  public static let defaultMaxTrailingDrainBytes: Int64 = 1024 * 1024
+  public static let defaultMaxBackupUncompressedBytes: Int = 128 * 1024 * 1024
   private static let maxMetadataPayloadBytes: Int64 = 1024 * 1024
   internal static let maxDeferredHardlinks: Int = 4096
 
@@ -1074,26 +1078,40 @@ public enum IosTarGzExtractor {
       }
       return Int64(val)
     }
+    var idx = bytes.startIndex
+    let end = bytes.endIndex
+    while idx < end && bytes[idx] == 0x20 { // leading spaces
+      bytes.formIndex(after: &idx)
+    }
+    if idx < end && bytes[idx] == 0 {
+      return 0
+    }
+
     var val: UInt64 = 0
-    var started = false
-    for b in bytes {
-      if b == 0 { break }
-      if b == 0x20 { // ' '
-        if started { break }
-        continue
-      }
+    while idx < end {
+      let b = bytes[idx]
       if b >= 0x30 && b <= 0x37 { // '0'...'7'
-        started = true
         let digit = UInt64(b - 0x30)
         if val > (UInt64(Int64.max) - digit) / 8 {
           throw IosArchiveError.decompressionFailed("八进制 tar 头字段数值溢出")
         }
         val = (val << 3) | digit
-      } else if started {
-        break
+        bytes.formIndex(after: &idx)
       } else {
-        throw IosArchiveError.decompressionFailed("非法八进制 tar 头字段")
+        break
       }
+    }
+
+    while idx < end {
+      let b = bytes[idx]
+      if b == 0 { break }
+      if b == 0x20 {
+        bytes.formIndex(after: &idx)
+        continue
+      }
+      throw IosArchiveError.decompressionFailed(
+        String(format: "非法八进制 tar 头字段字符 (0x%02x)", b)
+      )
     }
     return Int64(val)
   }
@@ -1168,8 +1186,19 @@ public enum IosTarGzExtractor {
     from archiveURL: URL,
     to destinationDir: URL,
     expectedSha256: String? = nil,
+    maxUncompressedBytes: Int64 = defaultMaxUncompressedBytes,
+    maxEntries: Int = defaultMaxEntries,
+    maxSingleFileBytes: Int64 = defaultMaxSingleFileBytes,
+    maxTrailingDrainBytes: Int64 = defaultMaxTrailingDrainBytes,
     onProgress: ((Int64) -> Void)? = nil
   ) throws {
+    guard maxUncompressedBytes >= 0,
+          maxEntries >= 0,
+          maxSingleFileBytes >= 0,
+          maxTrailingDrainBytes >= 0 else {
+      throw IosArchiveError.decompressionFailed("归档安全配额参数不能为负数")
+    }
+
     let fm = FileManager.default
     guard fm.fileExists(atPath: archiveURL.path) else {
       throw IosArchiveError.fileNotFound(archiveURL.path)
@@ -1190,6 +1219,69 @@ public enum IosTarGzExtractor {
 
     func isWithinCanonicalDest(_ path: String) -> Bool {
       return path == canonicalDestDir || path.hasPrefix(destPrefix)
+    }
+
+    func readSymlinkTarget(_ path: String) throws -> String {
+      var bufSize = Int(PATH_MAX)
+      while bufSize <= 64 * 1024 {
+        var buf = [CChar](repeating: 0, count: bufSize)
+        let len = Darwin.readlink(path, &buf, bufSize - 1)
+        if len < 0 {
+          throw IosArchiveError.unsafeArchivePath(path)
+        }
+        if len < bufSize - 1 {
+          buf[len] = 0
+          return String(cString: buf)
+        }
+        bufSize *= 2
+      }
+      throw IosArchiveError.unsafeArchivePath(path)
+    }
+
+    /// Resolves any symlink (including dangling symlinks that Darwin's `resolvingSymlinksInPath` leaves unresolved)
+    /// component-by-component under `canonicalDestDir` so escaping symlink chains are always detected.
+    func resolveSymlinksContained(_ url: URL, rawName: String, depth: Int = 0) throws -> URL {
+      guard depth <= 40 else {
+        throw IosArchiveError.unsafeArchivePath(rawName)
+      }
+      let stdURL = url.standardizedFileURL
+      let rawPath = stdURL.path
+      if rawPath == canonicalDestDir {
+        return canonicalDestURL
+      }
+      guard rawPath.hasPrefix(destPrefix) else {
+        return stdURL
+      }
+      let relPath = String(rawPath.dropFirst(destPrefix.count))
+      let segments = relPath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+      var currentURL = canonicalDestURL
+      for (index, seg) in segments.enumerated() {
+        currentURL = currentURL.appendingPathComponent(seg)
+        var st = stat()
+        if Darwin.lstat(currentURL.path, &st) != 0 {
+          if errno == ENOENT {
+            for rest in segments[(index + 1)...] {
+              currentURL = currentURL.appendingPathComponent(rest)
+            }
+            return currentURL.standardizedFileURL
+          }
+          throw IosArchiveError.unsafeArchivePath(rawName)
+        }
+        if (st.st_mode & S_IFMT) == S_IFLNK {
+          let linkTarget = try readSymlinkTarget(currentURL.path)
+          var nextURL: URL
+          if linkTarget.hasPrefix("/") {
+            nextURL = URL(fileURLWithPath: linkTarget)
+          } else {
+            nextURL = URL(fileURLWithPath: linkTarget, relativeTo: currentURL.deletingLastPathComponent())
+          }
+          for rest in segments[(index + 1)...] {
+            nextURL = nextURL.appendingPathComponent(rest)
+          }
+          return try resolveSymlinksContained(nextURL.standardizedFileURL, rawName: rawName, depth: depth + 1)
+        }
+      }
+      return currentURL.standardizedFileURL
     }
 
     guard let gz = gzopen(archiveURL.path, "rb") else {
@@ -1243,13 +1335,16 @@ public enum IosTarGzExtractor {
       return data
     }
 
-    func skipExactRequired(_ count: Int, context: String = "归档跳过块") throws {
+    func skipExactRequired(_ count: Int64, context: String = "归档跳过块") throws {
+      guard count >= 0 else {
+        throw IosArchiveError.decompressionFailed("\(context)长度非法：\(count)")
+      }
       var remaining = count
-      let chunkCap = 64 * 1024
+      let chunkCap: Int64 = 64 * 1024
       while remaining > 0 {
-        let want = min(remaining, chunkCap)
+        let want = Int(min(remaining, chunkCap))
         _ = try readExactRequired(want, context: context)
-        remaining -= want
+        remaining -= Int64(want)
       }
     }
 
@@ -1261,35 +1356,17 @@ public enum IosTarGzExtractor {
     }
 
     var totalExtracted: Int64 = 0
+    var entryCount: Int = 0
+    var metaHeaderCount: Int64 = 0
+    let maxMetaHeaders: Int64 = max(Int64(maxEntries) * 4, 16)
+    var consecutiveZeroBlocks: Int = 0
+    var interspersedZeroBytes: Int64 = 0
     var nextLongName: String?
     var nextLongLink: String?
     var nextPax: [String: String] = [:]
     var globalPax: [String: String] = [:]
     var createdDirs = Set<String>([canonicalDestDir])
     var deferredHardlinks: [DeferredHardlink] = []
-
-    func verifyParentContained(_ fileURL: URL, rawName: String, createIfNeeded: Bool) throws -> URL {
-      let parentURL = fileURL.deletingLastPathComponent().standardizedFileURL
-      let parentRawPath = parentURL.path
-      let preCanonURL = parentURL.resolvingSymlinksInPath().standardizedFileURL
-      guard isWithinCanonicalDest(preCanonURL.path) else {
-        throw IosArchiveError.unsafeArchivePath(rawName)
-      }
-      if createIfNeeded {
-        if !createdDirs.contains(parentRawPath) {
-          try fm.createDirectory(at: parentURL, withIntermediateDirectories: true)
-        }
-        let postCanonURL = parentURL.resolvingSymlinksInPath().standardizedFileURL
-        guard isWithinCanonicalDest(postCanonURL.path) else {
-          throw IosArchiveError.unsafeArchivePath(rawName)
-        }
-        if postCanonURL.path == parentRawPath {
-          createdDirs.insert(parentRawPath)
-        }
-        return URL(fileURLWithPath: postCanonURL.path, isDirectory: true)
-      }
-      return URL(fileURLWithPath: preCanonURL.path, isDirectory: true)
-    }
 
     func invalidateCachedDirs(for symlinkPath: String, canonicalSymlinkPath: String?) {
       let symPrefix = symlinkPath.hasSuffix("/") ? symlinkPath : (symlinkPath + "/")
@@ -1304,6 +1381,83 @@ public enum IosTarGzExtractor {
       }
     }
 
+    /// Walks every relative path component from `canonicalDestURL` down to `dirURL` using `Darwin.lstat`,
+    /// rejecting any existing `S_IFLNK` (including dangling symlinks) or non-`S_IFDIR` ancestor, and
+    /// creating missing directories step-by-step via `Darwin.mkdir` followed by `lstat` re-verification.
+    func ensureContainedDirectory(_ dirURL: URL, rawName: String, createIfNeeded: Bool) throws -> URL {
+      let stdDirURL = dirURL.standardizedFileURL
+      let dirRawPath = stdDirURL.path
+      if dirRawPath == canonicalDestDir {
+        return canonicalDestURL
+      }
+      guard dirRawPath.hasPrefix(destPrefix) else {
+        throw IosArchiveError.unsafeArchivePath(rawName)
+      }
+
+      let relPath = String(dirRawPath.dropFirst(destPrefix.count))
+      let segments = relPath.split(separator: "/", omittingEmptySubsequences: true)
+      var currentURL = canonicalDestURL
+      for segSub in segments {
+        let seg = String(segSub)
+        if seg == "." || seg == ".." || seg.contains("\0") {
+          throw IosArchiveError.unsafeArchivePath(rawName)
+        }
+        currentURL = currentURL.appendingPathComponent(seg, isDirectory: true)
+        let currentPath = currentURL.path
+
+        var st = stat()
+        if Darwin.lstat(currentPath, &st) == 0 {
+          let fileType = st.st_mode & S_IFMT
+          if fileType == S_IFLNK || fileType != S_IFDIR {
+            invalidateCachedDirs(for: currentPath, canonicalSymlinkPath: nil)
+            throw IosArchiveError.unsafeArchivePath(rawName)
+          }
+          if !createdDirs.contains(currentPath) {
+            let canonPath = currentURL.resolvingSymlinksInPath().standardizedFileURL.path
+            guard isWithinCanonicalDest(canonPath) else {
+              throw IosArchiveError.unsafeArchivePath(rawName)
+            }
+            if canonPath == currentPath {
+              createdDirs.insert(currentPath)
+            }
+          }
+        } else {
+          let err = errno
+          guard err == ENOENT else {
+            throw IosArchiveError.unsafeArchivePath(rawName)
+          }
+          if !createIfNeeded {
+            // All existing ancestors up to this point are verified real directories inside canonicalDestDir.
+            return URL(fileURLWithPath: dirRawPath, isDirectory: true)
+          }
+          if Darwin.mkdir(currentPath, 0o755) != 0 {
+            let mkdirErr = errno
+            if mkdirErr != EEXIST {
+              throw IosArchiveError.decompressionFailed("无法创建目标目录 \(seg) (errno=\(mkdirErr))")
+            }
+          }
+          var postStat = stat()
+          guard Darwin.lstat(currentPath, &postStat) == 0,
+                (postStat.st_mode & S_IFMT) == S_IFDIR else {
+            throw IosArchiveError.unsafeArchivePath(rawName)
+          }
+          let postCanonPath = currentURL.resolvingSymlinksInPath().standardizedFileURL.path
+          guard isWithinCanonicalDest(postCanonPath) else {
+            throw IosArchiveError.unsafeArchivePath(rawName)
+          }
+          if postCanonPath == currentPath {
+            createdDirs.insert(currentPath)
+          }
+        }
+      }
+      return URL(fileURLWithPath: currentURL.path, isDirectory: true)
+    }
+
+    func verifyParentContained(_ fileURL: URL, rawName: String, createIfNeeded: Bool) throws -> URL {
+      let parentURL = fileURL.deletingLastPathComponent().standardizedFileURL
+      return try ensureContainedDirectory(parentURL, rawName: rawName, createIfNeeded: createIfNeeded)
+    }
+
     func resolveHardlink(
       srcURL: URL,
       targetURL: URL,
@@ -1311,9 +1465,14 @@ public enum IosTarGzExtractor {
       rawLink: String,
       deferIfMissing: Bool
     ) throws {
+      let srcParentCanon = try verifyParentContained(srcURL, rawName: rawLink, createIfNeeded: false)
       var srcStat = stat()
-      if lstat(srcURL.path, &srcStat) != 0 {
-        let srcCanon = srcURL.resolvingSymlinksInPath().standardizedFileURL.path
+      if Darwin.lstat(srcURL.path, &srcStat) != 0 {
+        let err = errno
+        guard err == ENOENT else {
+          throw IosArchiveError.unsafeArchivePath(rawLink)
+        }
+        let srcCanon = srcParentCanon.appendingPathComponent(srcURL.lastPathComponent).standardizedFileURL.path
         guard isWithinCanonicalDest(srcCanon) else {
           throw IosArchiveError.unsafeArchivePath(rawLink)
         }
@@ -1333,9 +1492,8 @@ public enum IosTarGzExtractor {
       guard (srcStat.st_mode & S_IFMT) == S_IFREG else {
         throw IosArchiveError.unsafeArchivePath(rawLink)
       }
-      let srcParentCanon = srcURL.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path
       let srcCanon = srcURL.resolvingSymlinksInPath().standardizedFileURL.path
-      guard isWithinCanonicalDest(srcParentCanon), isWithinCanonicalDest(srcCanon) else {
+      guard isWithinCanonicalDest(srcParentCanon.path), isWithinCanonicalDest(srcCanon) else {
         throw IosArchiveError.unsafeArchivePath(rawLink)
       }
 
@@ -1350,16 +1508,19 @@ public enum IosTarGzExtractor {
       if srcCanon == canonicalTargetPath {
         return
       }
+      var existingTargetStat = stat()
+      if Darwin.lstat(targetURL.path, &existingTargetStat) == 0 && (existingTargetStat.st_mode & S_IFMT) == S_IFDIR {
+        invalidateCachedDirs(for: targetURL.path, canonicalSymlinkPath: canonicalTargetPath)
+      }
       deleteTreeNoFollow(targetURL)
       let preTargetCanon = targetURL.resolvingSymlinksInPath().standardizedFileURL.path
       guard isWithinCanonicalDest(preTargetCanon) else {
         throw IosArchiveError.unsafeArchivePath(rawName)
       }
-      do {
-        try fm.linkItem(at: srcURL, to: targetURL)
-      } catch {
+      guard Darwin.linkat(AT_FDCWD, srcURL.path, AT_FDCWD, targetURL.path, 0) == 0 else {
+        let linkErr = errno
         throw IosArchiveError.decompressionFailed(
-          "无法创建硬链接 \(rawName) -> \(rawLink)：\(error.localizedDescription)"
+          "无法创建硬链接 \(rawName) -> \(rawLink) (errno=\(linkErr))"
         )
       }
     }
@@ -1370,7 +1531,21 @@ public enum IosTarGzExtractor {
       }
       let bytes = [UInt8](headerData)
       if bytes.allSatisfy({ $0 == 0 }) {
+        consecutiveZeroBlocks += 1
+        if consecutiveZeroBlocks >= 2 {
+          // Standard TAR EOF: two consecutive 512-byte zero blocks terminate archive parsing.
+          break
+        }
         continue
+      }
+      if consecutiveZeroBlocks > 0 {
+        interspersedZeroBytes += Int64(consecutiveZeroBlocks) * 512
+        consecutiveZeroBlocks = 0
+        if interspersedZeroBytes > maxTrailingDrainBytes {
+          throw IosArchiveError.decompressionFailed(
+            "归档零块数量超过安全上限（\(maxTrailingDrainBytes) 字节）"
+          )
+        }
       }
 
       let rawName = readNullTerminated(bytes[0..<100])
@@ -1387,6 +1562,10 @@ public enum IosTarGzExtractor {
       // GNU LongName ('L') / LongLink ('K') / PAX ('x', 'g')
       if typeFlag == UInt8(ascii: "L") || typeFlag == UInt8(ascii: "K")
         || typeFlag == UInt8(ascii: "x") || typeFlag == UInt8(ascii: "g") {
+        metaHeaderCount += 1
+        guard metaHeaderCount <= maxMetaHeaders else {
+          throw IosArchiveError.decompressionFailed("归档元数据头数量超过安全上限（\(maxMetaHeaders)）")
+        }
         guard rawSize <= maxMetadataPayloadBytes else {
           throw IosArchiveError.decompressionFailed("归档元数据头超过安全上限：\(rawSize)")
         }
@@ -1414,6 +1593,11 @@ public enum IosTarGzExtractor {
         nextPax.removeAll(keepingCapacity: true)
       }
 
+      entryCount += 1
+      guard entryCount <= maxEntries else {
+        throw IosArchiveError.decompressionFailed("归档条目数量超过安全上限（\(maxEntries)）")
+      }
+
       let size: Int64
       if let rawPaxSize = nextPax["size"] ?? globalPax["size"] {
         guard let parsedPaxSize = Int64(rawPaxSize), parsedPaxSize >= 0 else {
@@ -1424,17 +1608,17 @@ public enum IosTarGzExtractor {
         size = rawSize
       }
 
-      if size < 0 || size > maxUncompressedBytes || totalExtracted > maxUncompressedBytes - size {
-        throw IosArchiveError.decompressionFailed("解压体积超过安全上限")
+      if size < 0 || size > Int64.max - 511 || size > maxUncompressedBytes || totalExtracted > maxUncompressedBytes - size {
+        throw IosArchiveError.decompressionFailed("解压体积超过安全上限（\(maxUncompressedBytes) 字节）")
       }
-      totalExtracted += size
-      let paddedSize = Int(((size + 511) / 512) * 512)
+      let paddedSize: Int64 = ((size + 511) / 512) * 512
 
       let combinedUstarName = prefix.isEmpty ? rawName : "\(prefix)/\(rawName)"
       let effectiveName = nextPax["path"] ?? nextLongName ?? globalPax["path"] ?? combinedUstarName
       let effectiveLink = nextPax["linkpath"] ?? nextLongLink ?? globalPax["linkpath"] ?? rawLink
 
       guard let cleanRel = try sanitizeRelativePath(effectiveName) else {
+        totalExtracted += size
         if paddedSize > 0 { try skipExactRequired(paddedSize, context: "跳过条目载荷") }
         continue
       }
@@ -1446,27 +1630,18 @@ public enum IosTarGzExtractor {
       let isRegular = (typeFlag == 0 || typeFlag == UInt8(ascii: "0") || typeFlag == UInt8(ascii: "7"))
 
       if isDir {
+        totalExtracted += size
         let parentCanonURL = try verifyParentContained(targetURL, rawName: effectiveName, createIfNeeded: true)
         var existingStat = stat()
-        if lstat(targetURL.path, &existingStat) == 0 && (existingStat.st_mode & S_IFMT) != S_IFDIR {
+        if Darwin.lstat(targetURL.path, &existingStat) == 0 && (existingStat.st_mode & S_IFMT) != S_IFDIR {
           deleteTreeNoFollow(targetURL)
           let canonicalTargetPath = parentCanonURL.appendingPathComponent(targetURL.lastPathComponent).standardizedFileURL.path
           invalidateCachedDirs(for: targetURL.path, canonicalSymlinkPath: canonicalTargetPath)
         }
-        let preTargetCanon = targetURL.resolvingSymlinksInPath().standardizedFileURL.path
-        guard isWithinCanonicalDest(preTargetCanon) else {
-          throw IosArchiveError.unsafeArchivePath(effectiveName)
-        }
-        try fm.createDirectory(at: targetURL, withIntermediateDirectories: true)
-        let postTargetCanon = targetURL.resolvingSymlinksInPath().standardizedFileURL.path
-        guard isWithinCanonicalDest(postTargetCanon) else {
-          throw IosArchiveError.unsafeArchivePath(effectiveName)
-        }
-        if postTargetCanon == targetURL.path {
-          createdDirs.insert(targetURL.path)
-        }
+        _ = try ensureContainedDirectory(targetURL, rawName: effectiveName, createIfNeeded: true)
         if paddedSize > 0 { try skipExactRequired(paddedSize, context: "目录条目载荷") }
       } else if isSymlink {
+        totalExtracted += size
         if paddedSize > 0 { try skipExactRequired(paddedSize, context: "符号链接条目载荷") }
         if effectiveLink.isEmpty { continue }
         if effectiveLink.hasPrefix("/") || effectiveLink.contains("\0") || effectiveLink.contains("\\") {
@@ -1474,9 +1649,11 @@ public enum IosTarGzExtractor {
         }
         let parentCanonURL = try verifyParentContained(targetURL, rawName: effectiveName, createIfNeeded: true)
         let lexicalLinkURL = URL(fileURLWithPath: effectiveLink, relativeTo: parentCanonURL).standardizedFileURL
-        let resolvedLinkURL = lexicalLinkURL.resolvingSymlinksInPath().standardizedFileURL
+        let resolvedLinkURL = try resolveSymlinksContained(lexicalLinkURL, rawName: effectiveLink)
+        let systemResolvedLinkURL = lexicalLinkURL.resolvingSymlinksInPath().standardizedFileURL
         guard isWithinCanonicalDest(lexicalLinkURL.path),
-              isWithinCanonicalDest(resolvedLinkURL.path) else {
+              isWithinCanonicalDest(resolvedLinkURL.path),
+              isWithinCanonicalDest(systemResolvedLinkURL.path) else {
           throw IosArchiveError.unsafeArchivePath(effectiveLink)
         }
         deleteTreeNoFollow(targetURL)
@@ -1484,6 +1661,7 @@ public enum IosTarGzExtractor {
         let canonicalSymPath = parentCanonURL.appendingPathComponent(targetURL.lastPathComponent).standardizedFileURL.path
         invalidateCachedDirs(for: targetURL.path, canonicalSymlinkPath: canonicalSymPath)
       } else if isHardlink {
+        totalExtracted += size
         if paddedSize > 0 { try skipExactRequired(paddedSize, context: "硬链接条目载荷") }
         if effectiveLink.isEmpty { continue }
         if effectiveLink.hasPrefix("/") || effectiveLink.contains("\0") || effectiveLink.contains("\\") {
@@ -1502,43 +1680,125 @@ public enum IosTarGzExtractor {
           deferIfMissing: true
         )
       } else if isRegular {
-        _ = try verifyParentContained(targetURL, rawName: effectiveName, createIfNeeded: true)
-        deleteTreeNoFollow(targetURL)
+        guard size <= maxSingleFileBytes else {
+          throw IosArchiveError.decompressionFailed(
+            "归档单文件体积超过安全上限（\(cleanRel): \(size) > \(maxSingleFileBytes) 字节）"
+          )
+        }
+        let parentCanonURL = try verifyParentContained(targetURL, rawName: effectiveName, createIfNeeded: true)
+        var existingStat = stat()
+        if Darwin.lstat(targetURL.path, &existingStat) == 0 {
+          if (existingStat.st_mode & S_IFMT) == S_IFDIR {
+            let canonicalTargetPath = parentCanonURL.appendingPathComponent(targetURL.lastPathComponent).standardizedFileURL.path
+            invalidateCachedDirs(for: targetURL.path, canonicalSymlinkPath: canonicalTargetPath)
+          }
+          deleteTreeNoFollow(targetURL)
+        }
         let preTargetCanon = targetURL.resolvingSymlinksInPath().standardizedFileURL.path
         guard isWithinCanonicalDest(preTargetCanon) else {
           throw IosArchiveError.unsafeArchivePath(effectiveName)
         }
         let fd = Darwin.open(targetURL.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o644)
         guard fd >= 0 else {
-          throw IosArchiveError.decompressionFailed("无法安全创建目标文件：\(cleanRel)")
+          let openErr = errno
+          if openErr == ELOOP {
+            throw IosArchiveError.unsafeArchivePath(effectiveName)
+          }
+          throw IosArchiveError.decompressionFailed("无法安全创建目标文件：\(cleanRel) (errno=\(openErr))")
+        }
+        var fdStat = stat()
+        guard Darwin.fstat(fd, &fdStat) == 0, (fdStat.st_mode & S_IFMT) == S_IFREG else {
+          Darwin.close(fd)
+          deleteTreeNoFollow(targetURL)
+          throw IosArchiveError.unsafeArchivePath(effectiveName)
         }
         let outHandle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        var remaining = Int(size)
-        let chunkCap = 128 * 1024
-        var writeBuf = Data(count: chunkCap)
-        while remaining > 0 {
-          let want = min(remaining, chunkCap)
-          let got: Int32 = writeBuf.withUnsafeMutableBytes { rawPtr in
-            guard let base = rawPtr.baseAddress else { return -1 }
-            return gzread(gz, base, UInt32(want))
+        var remaining: Int64 = size
+        var writtenForFile: Int64 = 0
+        let chunkCap: Int64 = 128 * 1024
+        var writeBuf = Data(count: Int(chunkCap))
+        do {
+          while remaining > 0 {
+            let want = Int(min(remaining, chunkCap))
+            let got: Int32 = writeBuf.withUnsafeMutableBytes { rawPtr in
+              guard let base = rawPtr.baseAddress else { return -1 }
+              return gzread(gz, base, UInt32(want))
+            }
+            if got <= 0 {
+              throw IosArchiveError.decompressionFailed("文件流提前结束：\(cleanRel)")
+            }
+            let gotBytes = Int64(got)
+            writtenForFile += gotBytes
+            if writtenForFile > maxSingleFileBytes {
+              throw IosArchiveError.decompressionFailed(
+                "归档单文件体积超过安全上限（\(cleanRel): \(writtenForFile) > \(maxSingleFileBytes) 字节）"
+              )
+            }
+            if gotBytes > maxUncompressedBytes - totalExtracted {
+              throw IosArchiveError.decompressionFailed("解压体积超过安全上限（\(maxUncompressedBytes) 字节）")
+            }
+            totalExtracted += gotBytes
+            try outHandle.write(contentsOf: writeBuf.prefix(Int(got)))
+            remaining -= gotBytes
           }
-          if got <= 0 {
-            try? outHandle.close()
-            throw IosArchiveError.decompressionFailed("文件流提前结束：\(cleanRel)")
-          }
-          try outHandle.write(contentsOf: writeBuf.prefix(Int(got)))
-          remaining -= Int(got)
+          let posixPerm = (mode & 0o111) != 0 ? 0o755 : 0o644
+          _ = Darwin.fchmod(fd, mode_t(posixPerm))
+          try outHandle.close()
+        } catch {
+          try? outHandle.close()
+          deleteTreeNoFollow(targetURL)
+          throw error
         }
-        let posixPerm = (mode & 0o111) != 0 ? 0o755 : 0o644
-        _ = Darwin.fchmod(fd, mode_t(posixPerm))
-        try outHandle.close()
-        let padBytes = paddedSize - Int(size)
+        let padBytes = paddedSize - size
         if padBytes > 0 {
-          _ = try readExactRequired(padBytes, context: "文件填充块(\(cleanRel))")
+          _ = try readExactRequired(Int(padBytes), context: "文件填充块(\(cleanRel))")
         }
         onProgress?(totalExtracted)
       } else {
+        totalExtracted += size
         if paddedSize > 0 { try skipExactRequired(paddedSize, context: "未知条目载荷") }
+      }
+    }
+
+    // Drain any trailing bytes after TAR double-zero-block EOF with a strict cap so gzip CRC32/ISIZE
+    // trailers are always verified while blocking over-compressed all-zero / trailing gzip bombs.
+    do {
+      var trailingDrained: Int64 = 0
+      let drainChunkCap: Int64 = 64 * 1024
+      var drainBuf = [UInt8](repeating: 0, count: Int(drainChunkCap))
+      while true {
+        let remainingCap = maxTrailingDrainBytes - trailingDrained
+        let want: Int = remainingCap >= drainChunkCap ? Int(drainChunkCap) : Int(remainingCap + 1)
+        let got: Int32 = drainBuf.withUnsafeMutableBytes { rawPtr in
+          guard let base = rawPtr.baseAddress else { return -1 }
+          return gzread(gz, base, UInt32(want))
+        }
+        if got < 0 {
+          var errnum: Int32 = Z_OK
+          let errMsg = gzerror(gz, &errnum).map { String(cString: $0) } ?? ""
+          throw IosArchiveError.decompressionFailed(
+            "gzip 尾部校验失败 (zlib=\(errnum)\(errMsg.isEmpty ? "" : ": \(errMsg)"))"
+          )
+        }
+        if got == 0 {
+          var errnum: Int32 = Z_OK
+          let errMsg = gzerror(gz, &errnum).map { String(cString: $0) } ?? ""
+          if errnum != Z_OK && errnum != Z_STREAM_END {
+            throw IosArchiveError.decompressionFailed(
+              "gzip 尾部校验失败 (zlib=\(errnum)\(errMsg.isEmpty ? "" : ": \(errMsg)"))"
+            )
+          }
+          if gzeof(gz) == 0 {
+            throw IosArchiveError.decompressionFailed("gzip 流异常中断（未到达合法 EOF）")
+          }
+          break
+        }
+        trailingDrained += Int64(got)
+        if trailingDrained > maxTrailingDrainBytes {
+          throw IosArchiveError.decompressionFailed(
+            "归档尾部零块/多余数据流超过安全上限（\(maxTrailingDrainBytes) 字节）"
+          )
+        }
       }
     }
 
@@ -1633,7 +1893,108 @@ public enum IosTarGzExtractor {
     return out
   }
 
-  public static func decryptBackupBundle(encryptedData: Data, passphrase: String) throws -> Data {
+  /// Streaming bounded raw-DEFLATE decompression (`zlib` `inflateInit2_` with `-MAX_WBITS`,
+  /// matching Apple `NSData.compressed(using: .zlib)`) with a strict output byte cap to prevent OOM bombs.
+  internal static func decompressZlibBounded(
+    _ compressed: Data,
+    maxUncompressedBytes: Int = defaultMaxBackupUncompressedBytes
+  ) throws -> Data {
+    guard maxUncompressedBytes >= 0 else {
+      throw IosArchiveError.decompressionFailed("非法备份解压体积上限：\(maxUncompressedBytes)")
+    }
+    guard !compressed.isEmpty else {
+      throw IosArchiveError.decompressionFailed("压缩备份流为空或截断")
+    }
+
+    var stream = z_stream()
+    let initRc = inflateInit2_(
+      &stream,
+      -MAX_WBITS,
+      ZLIB_VERSION,
+      Int32(MemoryLayout<z_stream>.size)
+    )
+    guard initRc == Z_OK else {
+      throw IosArchiveError.decompressionFailed("无法初始化 zlib 解压器 (zlib=\(initRc))")
+    }
+    defer { inflateEnd(&stream) }
+
+    var output = Data()
+    let chunkCap = 64 * 1024
+    var outBuf = [UInt8](repeating: 0, count: chunkCap)
+    var reachedStreamEnd = false
+
+    try compressed.withUnsafeBytes { rawIn in
+      guard let inBase = rawIn.bindMemory(to: Bytef.self).baseAddress else {
+        throw IosArchiveError.decompressionFailed("无法读取压缩备份缓冲区")
+      }
+      let totalIn = compressed.count
+      var inOffset = 0
+
+      while !reachedStreamEnd {
+        if stream.avail_in == 0 && inOffset < totalIn {
+          let feedLen = min(totalIn - inOffset, 64 * 1024)
+          stream.next_in = UnsafeMutablePointer(mutating: inBase.advanced(by: inOffset))
+          stream.avail_in = uInt(feedLen)
+          inOffset += feedLen
+        }
+
+        let remainingAllowed = maxUncompressedBytes - output.count
+        let outWindow = remainingAllowed >= chunkCap ? chunkCap : (remainingAllowed + 1)
+        var rc: Int32 = Z_OK
+        var produced = 0
+        let availInBefore = stream.avail_in
+
+        outBuf.withUnsafeMutableBytes { rawOut in
+          guard let outBase = rawOut.bindMemory(to: Bytef.self).baseAddress else {
+            rc = Z_STREAM_ERROR
+            return
+          }
+          stream.next_out = outBase
+          stream.avail_out = uInt(outWindow)
+          rc = inflate(&stream, Z_NO_FLUSH)
+          produced = outWindow - Int(stream.avail_out)
+        }
+
+        if produced > remainingAllowed {
+          throw IosArchiveError.decompressionFailed(
+            "备份解压体积超过安全上限（\(maxUncompressedBytes) 字节）"
+          )
+        }
+        if produced > 0 {
+          output.append(outBuf, count: produced)
+        }
+
+        if rc == Z_STREAM_END {
+          reachedStreamEnd = true
+          break
+        }
+        if rc == Z_OK {
+          if produced == 0 && stream.avail_in == availInBefore && inOffset >= totalIn {
+            throw IosArchiveError.decompressionFailed("压缩备份流截断（未到达合法结束标记）")
+          }
+          continue
+        }
+        if rc == Z_BUF_ERROR {
+          if inOffset < totalIn && stream.avail_in == 0 {
+            continue
+          }
+          throw IosArchiveError.decompressionFailed("压缩备份流截断或缓冲区不足 (zlib=\(rc))")
+        }
+        throw IosArchiveError.decompressionFailed("压缩备份流损坏 (zlib=\(rc))")
+      }
+    }
+
+    guard reachedStreamEnd else {
+      throw IosArchiveError.decompressionFailed("压缩备份流截断（未到达合法结束标记）")
+    }
+    return output
+  }
+
+  public static func decryptBackupBundle(
+    encryptedData: Data,
+    passphrase: String,
+    maxUncompressedBytes: Int = defaultMaxBackupUncompressedBytes
+  ) throws -> Data {
     let headerLen = backupMagicV2.count
     guard encryptedData.count > headerLen + 16 + 28 else {
       throw IosArchiveError.encryptionFailed("不是有效的 GrassBag 加密备份文件")
@@ -1652,6 +2013,6 @@ public enum IosTarGzExtractor {
     }
     let box = try AES.GCM.SealedBox(combined: combined)
     let compressed = try AES.GCM.open(box, using: key)
-    return try (compressed as NSData).decompressed(using: .zlib) as Data
+    return try decompressZlibBounded(compressed, maxUncompressedBytes: maxUncompressedBytes)
   }
 }

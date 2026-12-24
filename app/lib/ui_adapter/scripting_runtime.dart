@@ -1047,6 +1047,8 @@ class ScriptingEngine extends ChangeNotifier {
   static const int _maxStringLength = 1 << 20;
   static const int _maxArrayLength = 100000;
   static const int _maxBufferLength = 1 << 20;
+  static const int _maxStreamQueueEntries = 4096;
+  static const int _maxStreamQueueBytes = 2 * _maxBufferLength;
   static const int _maxTraversalNodes = 65536;
   static const int _maxJsonDepth = 128;
   static const int _maxProxyDepth = 64;
@@ -1066,6 +1068,7 @@ class ScriptingEngine extends ChangeNotifier {
   bool _microtaskCircuitLoggedThisTurn = false;
   Timer? _microtaskTurnResetTimer;
   Map<String, Object?>? _cachedScriptingExports;
+  Map<String, Object?>? _cachedWebStreamCtors;
   bool _disposed = false;
   bool _renderScheduled = false;
   bool _exited = false;
@@ -3089,14 +3092,7 @@ class ScriptingEngine extends ChangeNotifier {
       'IntentViewValue': <String, Object?>{'__ctor__': ScriptingHostFunction.sync((a) => <String, Object?>{'type': 'view', 'value': a.firstOrNull})},
       'IntentRequestConfirmationValue': <String, Object?>{'__ctor__': ScriptingHostFunction.sync((a) => <String, Object?>{'type': 'confirmation', 'value': a.firstOrNull})},
       'IntentSnippetIntentValue': <String, Object?>{'__ctor__': ScriptingHostFunction.sync((a) => <String, Object?>{'type': 'snippet', 'value': a.firstOrNull})},
-      'ReadableStream': _buildStreamStubCtor('ReadableStream'),
-      'ReadableStreamDefaultController': _buildStreamStubCtor('ReadableStreamDefaultController'),
-      'ReadableStreamDefaultReader': _buildStreamStubCtor('ReadableStreamDefaultReader'),
-      'WritableStream': _buildStreamStubCtor('WritableStream'),
-      'WritableStreamDefaultController': _buildStreamStubCtor('WritableStreamDefaultController'),
-      'WritableStreamDefaultWriter': _buildStreamStubCtor('WritableStreamDefaultWriter'),
-      'TransformStream': _buildStreamStubCtor('TransformStream'),
-      'TransformStreamDefaultController': _buildStreamStubCtor('TransformStreamDefaultController'),
+      ..._webStreamCtors(),
       'withAnimation': ScriptingHostFunction.sync((a) {
         ScriptingCallable? fn;
         if (a.length >= 2 && a[1] is ScriptingCallable) {
@@ -3763,6 +3759,18 @@ class ScriptingEngine extends ChangeNotifier {
             if (thisObj.containsKey('__gb_data_view__')) return '[object DataView]';
             if (thisObj.containsKey('__gb_uint8_clamped__')) return '[object Uint8ClampedArray]';
             if (thisObj.containsKey('__gb_uint8__')) return '[object Uint8Array]';
+            if (thisObj['__gb_stream__'] is String) {
+              return '[object ${thisObj['__gb_stream__']}]';
+            }
+            if (thisObj['__gb_stream_reader__'] is String) {
+              return '[object ${thisObj['__gb_stream_reader__']}]';
+            }
+            if (thisObj['__gb_stream_writer__'] is String) {
+              return '[object ${thisObj['__gb_stream_writer__']}]';
+            }
+            if (thisObj['__gb_stream_controller__'] is String) {
+              return '[object ${thisObj['__gb_stream_controller__']}]';
+            }
             if (thisObj['__gb_error__'] == true) return '[object Error]';
             return '[object Object]';
           }
@@ -5213,6 +5221,40 @@ class ScriptingEngine extends ChangeNotifier {
       });
     }
 
+    // Standard Web Streams API: ReadableStream, WritableStream, TransformStream
+    _webStreamCtors().forEach(env.define);
+    env.define('CountQueuingStrategy', <String, Object?>{
+      '__ctor__': ScriptingHostFunction.sync((a) {
+        final init = a.isNotEmpty && a[0] is Map ? a[0] as Map : const <String, Object?>{};
+        if (!init.containsKey('highWaterMark')) {
+          _throwJsTypeError('CountQueuingStrategy requires highWaterMark');
+        }
+        final hwm = _jsToNumber(init['highWaterMark']).toDouble();
+        return <String, Object?>{
+          'highWaterMark': hwm,
+          'size': ScriptingHostFunction.sync((_) => 1),
+        };
+      }),
+    });
+    env.define('ByteLengthQueuingStrategy', <String, Object?>{
+      '__ctor__': ScriptingHostFunction.sync((a) {
+        final init = a.isNotEmpty && a[0] is Map ? a[0] as Map : const <String, Object?>{};
+        if (!init.containsKey('highWaterMark')) {
+          _throwJsTypeError('ByteLengthQueuingStrategy requires highWaterMark');
+        }
+        final hwm = _jsToNumber(init['highWaterMark']).toDouble();
+        return <String, Object?>{
+          'highWaterMark': hwm,
+          'size': ScriptingHostFunction.sync((sArgs) {
+            final chunk = sArgs.firstOrNull;
+            if (chunk is _ScTypedArray) return chunk.byteLength;
+            if (chunk is Map && chunk['byteLength'] is num) return chunk['byteLength'];
+            return 0;
+          }),
+        };
+      }),
+    });
+
     // Dynamic `import(...)` and `import.meta`
     env.define('import', <String, Object?>{
       'meta': <String, Object?>{
@@ -5404,27 +5446,1141 @@ class ScriptingEngine extends ChangeNotifier {
     return g;
   }
 
-  Map<String, Object?> _buildStreamStubCtor(String name) => <String, Object?>{
-        '__ctor__': ScriptingHostFunction.sync((_) => <String, Object?>{
-              '__gb_stream__': name,
-              'locked': false,
-              'getReader': ScriptingHostFunction.sync((_) => <String, Object?>{
-                    'read': ScriptingHostFunction.async((_) async => const <String, Object?>{'done': true, 'value': null}),
-                    'cancel': ScriptingHostFunction.async((_) async => null),
-                    'releaseLock': ScriptingHostFunction.sync((_) => null),
-                  }),
-              'getWriter': ScriptingHostFunction.sync((_) => <String, Object?>{
-                    'write': ScriptingHostFunction.async((_) async => null),
-                    'close': ScriptingHostFunction.async((_) async => null),
-                    'abort': ScriptingHostFunction.async((_) async => null),
-                    'releaseLock': ScriptingHostFunction.sync((_) => null),
-                  }),
-              'cancel': ScriptingHostFunction.async((_) async => null),
-              'close': ScriptingHostFunction.async((_) async => null),
-              'pipeThrough': ScriptingHostFunction.sync((a) => a.firstOrNull),
-              'pipeTo': ScriptingHostFunction.async((_) async => null),
-            }),
+  static Map<String, Object?> _makeJsTypeError(String message) => <String, Object?>{
+        '__gb_error__': true,
+        'name': 'TypeError',
+        'message': message,
+        'toString': ScriptingHostFunction.sync((_) => 'TypeError: $message'),
       };
+
+  static Map<String, Object?> _makeJsRangeError(String message) => <String, Object?>{
+        '__gb_error__': true,
+        'name': 'RangeError',
+        'message': message,
+        'toString': ScriptingHostFunction.sync((_) => 'RangeError: $message'),
+      };
+
+  static Object _wrapStreamError(Object? reason) {
+    if (reason is _ScriptingResourceLimitError) return reason;
+    if (reason is _JsThrown) return reason;
+    if (reason is ScriptingJsException) return _JsThrown(reason.value);
+    return _JsThrown(reason);
+  }
+
+  static Object? _unwrapStreamError(Object err) {
+    if (err is _JsThrown) return err.value;
+    if (err is ScriptingJsException) return err.value;
+    return <String, Object?>{
+      '__gb_error__': true,
+      'name': 'Error',
+      'message': err.toString(),
+      'toString': ScriptingHostFunction.sync((_) => err.toString()),
+    };
+  }
+
+  static int _estimateStreamChunkBytes(Object? chunk) {
+    if (chunk == null) return 8;
+    if (chunk is String) return math.max(1, chunk.length * 2);
+    if (chunk is Uint8List) return math.max(1, chunk.length);
+    if (chunk is _ScTypedArray) return math.max(1, chunk.byteLength);
+    if (chunk is Map) {
+      if (chunk['__gb_uint8__'] is List<int>) {
+        return math.max(1, (chunk['__gb_uint8__'] as List<int>).length);
+      }
+      if (chunk.containsKey('__gb_data_view__')) {
+        return math.max(1, _toSafeInt(chunk['byteLength'], min: 0));
+      }
+      if (chunk.containsKey('__gb_arraybuffer__') ||
+          chunk.containsKey('__gb_array_buffer__')) {
+        return math.max(1, _toSafeInt(chunk['byteLength'], min: 0));
+      }
+      if (chunk['__gb_blob__'] is List<int>) {
+        return math.max(1, (chunk['__gb_blob__'] as List<int>).length);
+      }
+      return math.max(16, chunk.length * 16);
+    }
+    if (chunk is List) return math.max(16, chunk.length * 8);
+    return 16;
+  }
+
+  static ({double highWaterMark, ScriptingCallable? sizeFn}) _parseQueuingStrategy(
+    Object? rawStrategy, {
+    double defaultHighWaterMark = 1.0,
+  }) {
+    if (rawStrategy == null) {
+      return (highWaterMark: defaultHighWaterMark, sizeFn: null);
+    }
+    if (rawStrategy is! Map) {
+      _throwJsTypeError('Queuing strategy must be an object');
+    }
+    var hwm = defaultHighWaterMark;
+    if (rawStrategy.containsKey('highWaterMark') &&
+        rawStrategy['highWaterMark'] != null) {
+      final parsed = _jsToNumber(rawStrategy['highWaterMark']).toDouble();
+      if (parsed.isNaN || parsed < 0) {
+        _throwJsRangeError('Invalid highWaterMark: $parsed');
+      }
+      hwm = parsed;
+    }
+    ScriptingCallable? sizeFn;
+    if (rawStrategy.containsKey('size') && rawStrategy['size'] != null) {
+      sizeFn = _asCallable(rawStrategy['size']);
+      if (sizeFn == null) {
+        _throwJsTypeError('Queuing strategy size must be a function');
+      }
+    }
+    return (highWaterMark: hwm, sizeFn: sizeFn);
+  }
+
+  static Map<String, Object?> createJsReadableStreamFromBytes(
+    List<int> rawBytes, {
+    void Function()? onTick,
+    void Function(int)? consumeSteps,
+    bool Function()? isDisposed,
+  }) {
+    final snapshot = Uint8List.fromList(rawBytes);
+    const int chunkSize = 65536;
+    var offset = 0;
+    final source = <String, Object?>{
+      'start': ScriptingHostFunction.sync((a) {
+        final ctrl = a.firstOrNull;
+        if (snapshot.isEmpty && ctrl is Map && ctrl['close'] is ScriptingCallable) {
+          (ctrl['close'] as ScriptingCallable).callSync(const []);
+        }
+        return null;
+      }),
+      'pull': ScriptingHostFunction.sync((a) {
+        onTick?.call();
+        final ctrl = a.firstOrNull;
+        if (ctrl is! Map) return null;
+        if (offset >= snapshot.length) {
+          final closeFn = ctrl['close'];
+          if (closeFn is ScriptingCallable) {
+            closeFn.callSync(const []);
+          }
+          return null;
+        }
+        final end = math.min(offset + chunkSize, snapshot.length);
+        final slice = Uint8List.fromList(snapshot.sublist(offset, end));
+        offset = end;
+        final chunkObj = createJsUint8Array(slice, consumeSteps: consumeSteps);
+        final enqueueFn = ctrl['enqueue'];
+        if (enqueueFn is ScriptingCallable) {
+          enqueueFn.callSync(<Object?>[chunkObj]);
+        }
+        if (offset >= snapshot.length) {
+          final closeFn = ctrl['close'];
+          if (closeFn is ScriptingCallable) {
+            closeFn.callSync(const []);
+          }
+        }
+        return null;
+      }),
+    };
+    return _ScReadableStream(
+      underlyingSource: source,
+      strategy: null,
+      onTick: onTick,
+      consumeSteps: consumeSteps,
+      isDisposed: isDisposed,
+    ).jsObject;
+  }
+
+  /// Creates a Web-standard `ReadableStream` yielding `Uint8Array` chunks for [bytes].
+  Map<String, Object?> createReadableStreamFromBytes(List<int> bytes) =>
+      createJsReadableStreamFromBytes(
+        bytes,
+        onTick: _tickStep,
+        consumeSteps: _consumeSteps,
+        isDisposed: () => _disposed,
+      );
+
+  /// Creates a Web-standard `Blob` from [bytes] and optional MIME [type].
+  Map<String, Object?> createJsBlobFromBytes(
+    List<int> bytes, {
+    String type = '',
+  }) =>
+      _createJsBlob(<Object?>[
+        <Object?>[_createUint8Array(bytes)],
+        <String, Object?>{'type': type},
+      ]);
+
+  Map<String, Object?> _webStreamCtors() {
+    return _cachedWebStreamCtors ??= <String, Object?>{
+      'ReadableStream': <String, Object?>{
+        '__gb_builtin_type__': 'ReadableStream',
+        '__ctor__': ScriptingHostFunction.sync((a) => _createReadableStream(a)),
+      },
+      'ReadableStreamDefaultController': <String, Object?>{
+        '__gb_builtin_type__': 'ReadableStreamDefaultController',
+        '__ctor__': ScriptingHostFunction.sync(
+          (_) => _throwJsTypeError('Illegal constructor: ReadableStreamDefaultController'),
+        ),
+      },
+      'ReadableStreamDefaultReader': <String, Object?>{
+        '__gb_builtin_type__': 'ReadableStreamDefaultReader',
+        '__ctor__': ScriptingHostFunction.sync((a) {
+          final stream = a.firstOrNull;
+          if (stream is! Map || stream['__gb_readable_stream__'] is! _ScReadableStream) {
+            _throwJsTypeError('ReadableStreamDefaultReader requires a ReadableStream argument');
+          }
+          return (stream['__gb_readable_stream__'] as _ScReadableStream).getReader();
+        }),
+      },
+      'WritableStream': <String, Object?>{
+        '__gb_builtin_type__': 'WritableStream',
+        '__ctor__': ScriptingHostFunction.sync((a) => _createWritableStream(a)),
+      },
+      'WritableStreamDefaultController': <String, Object?>{
+        '__gb_builtin_type__': 'WritableStreamDefaultController',
+        '__ctor__': ScriptingHostFunction.sync(
+          (_) => _throwJsTypeError('Illegal constructor: WritableStreamDefaultController'),
+        ),
+      },
+      'WritableStreamDefaultWriter': <String, Object?>{
+        '__gb_builtin_type__': 'WritableStreamDefaultWriter',
+        '__ctor__': ScriptingHostFunction.sync((a) {
+          final stream = a.firstOrNull;
+          if (stream is! Map || stream['__gb_writable_stream__'] is! _ScWritableStream) {
+            _throwJsTypeError('WritableStreamDefaultWriter requires a WritableStream argument');
+          }
+          return (stream['__gb_writable_stream__'] as _ScWritableStream).getWriter();
+        }),
+      },
+      'TransformStream': <String, Object?>{
+        '__gb_builtin_type__': 'TransformStream',
+        '__ctor__': ScriptingHostFunction.sync((a) => _createTransformStream(a)),
+      },
+      'TransformStreamDefaultController': <String, Object?>{
+        '__gb_builtin_type__': 'TransformStreamDefaultController',
+        '__ctor__': ScriptingHostFunction.sync(
+          (_) => _throwJsTypeError('Illegal constructor: TransformStreamDefaultController'),
+        ),
+      },
+    };
+  }
+
+  Map<String, Object?> _createReadableStream(List<Object?> args) {
+    _tickStep();
+    final rawSource = args.isNotEmpty ? args[0] : null;
+    if (rawSource != null && rawSource is! Map) {
+      _throwJsTypeError('ReadableStream underlyingSource must be an object');
+    }
+    final rawStrategy = args.length > 1 ? args[1] : null;
+    return _ScReadableStream(
+      underlyingSource: rawSource is Map ? rawSource : null,
+      strategy: rawStrategy,
+      onTick: _tickStep,
+      consumeSteps: _consumeSteps,
+      isDisposed: () => _disposed,
+    ).jsObject;
+  }
+
+  Map<String, Object?> _createWritableStream(List<Object?> args) {
+    _tickStep();
+    final rawSink = args.isNotEmpty ? args[0] : null;
+    if (rawSink != null && rawSink is! Map) {
+      _throwJsTypeError('WritableStream underlyingSink must be an object');
+    }
+    final rawStrategy = args.length > 1 ? args[1] : null;
+    final abortPair = _createAbortSignalObject();
+    return _ScWritableStream(
+      underlyingSink: rawSink is Map ? rawSink : null,
+      strategy: rawStrategy,
+      controllerSignal: abortPair.signal,
+      triggerAbortSignal: abortPair.triggerAbort,
+      onTick: _tickStep,
+      consumeSteps: _consumeSteps,
+      isDisposed: () => _disposed,
+    ).jsObject;
+  }
+
+  Map<String, Object?> _createTransformStream(List<Object?> args) {
+    _tickStep();
+    final rawTransformer = args.isNotEmpty ? args[0] : null;
+    if (rawTransformer != null && rawTransformer is! Map) {
+      _throwJsTypeError('TransformStream transformer must be an object');
+    }
+    final rawWritableStrategy = args.length > 1 ? args[1] : null;
+    final rawReadableStrategy = args.length > 2 ? args[2] : null;
+    final abortPair = _createAbortSignalObject();
+    return _ScTransformStream(
+      transformer: rawTransformer is Map ? rawTransformer : null,
+      writableStrategy: rawWritableStrategy,
+      readableStrategy: rawReadableStrategy,
+      writableSignal: abortPair.signal,
+      triggerWritableAbort: abortPair.triggerAbort,
+      onTick: _tickStep,
+      consumeSteps: _consumeSteps,
+      isDisposed: () => _disposed,
+    ).jsObject;
+  }
+
+  Map<String, Object?> _createNodeStream({
+    required bool readable,
+    required bool writable,
+    bool isTransform = false,
+    bool isPassThrough = false,
+    Map<dynamic, dynamic>? options,
+  }) {
+    _tickStep();
+    final listeners = <String, List<ScriptingCallable>>{};
+    final rQueue = ListQueue<_StreamQueueEntry>();
+    var rQueuedBytes = 0;
+    final asyncWaiters = ListQueue<Completer<Object?>>();
+    var readableEnded = false;
+    var endEmitted = false;
+    var flowing = false;
+    var drainScheduled = false;
+    var readingInProgress = false;
+    var pushedDuringRead = false;
+    var destroyed = false;
+    Object? streamError;
+
+    // Writable / Transform state
+    final wQueue = ListQueue<({
+      bool isEnd,
+      Object? chunk,
+      String encoding,
+      int bytes,
+      ScriptingCallable? cb,
+    })>();
+    var wQueuedBytes = 0;
+    var writableEnded = false;
+    var writableFinished = false;
+    var wProcessing = false;
+
+    final hwm = options != null && options['highWaterMark'] is num
+        ? math.max(1, _toSafeInt(options['highWaterMark'], fallback: 16, min: 1))
+        : 16;
+
+    late final Map<String, Object?> stream;
+
+    bool emitEvent(String ev, List<Object?> args) {
+      final list = List<ScriptingCallable>.of(listeners[ev] ?? const []);
+      for (final fn in list) {
+        _tickStep();
+        fn.callSync(args, thisObj: stream);
+      }
+      return list.isNotEmpty;
+    }
+
+    void failAsyncWaiters(Object? err) {
+      final wrapped = _wrapStreamError(err);
+      while (asyncWaiters.isNotEmpty) {
+        final w = asyncWaiters.removeFirst();
+        if (!w.isCompleted) w.completeError(wrapped);
+      }
+    }
+
+    void finishAsyncWaiters() {
+      while (asyncWaiters.isNotEmpty) {
+        final w = asyncWaiters.removeFirst();
+        if (!w.isCompleted) {
+          w.complete(const <String, Object?>{'value': null, 'done': true});
+        }
+      }
+    }
+
+    ScriptingCallable? resolveReadFn() {
+      final optRead = options != null ? _asCallable(options['read']) : null;
+      if (optRead != null) return optRead;
+      return _asCallable(stream['_read']);
+    }
+
+    ScriptingCallable? resolveWriteFn() {
+      final optWrite = options != null ? _asCallable(options['write']) : null;
+      if (optWrite != null) return optWrite;
+      return _asCallable(stream['_write']);
+    }
+
+    ScriptingCallable? resolveFinalFn() {
+      final optFinal = options != null ? _asCallable(options['final']) : null;
+      if (optFinal != null) return optFinal;
+      return _asCallable(stream['_final']);
+    }
+
+    ScriptingCallable? resolveTransformFn() {
+      final optTransform = options != null ? _asCallable(options['transform']) : null;
+      if (optTransform != null) return optTransform;
+      return _asCallable(stream['_transform']);
+    }
+
+    ScriptingCallable? resolveFlushFn() {
+      final optFlush = options != null ? _asCallable(options['flush']) : null;
+      if (optFlush != null) return optFlush;
+      return _asCallable(stream['_flush']);
+    }
+
+    void triggerEndIfReady() {
+      if (!readable || destroyed || endEmitted) return;
+      if (readableEnded && rQueue.isEmpty) {
+        endEmitted = true;
+        finishAsyncWaiters();
+        emitEvent('end', const []);
+      }
+    }
+
+    void invokeReadOnce() {
+      if (!readable || destroyed || readableEnded || readingInProgress) return;
+      final readFn = resolveReadFn();
+      if (readFn == null) return;
+      readingInProgress = true;
+      pushedDuringRead = false;
+      try {
+        final res = readFn.callSync(<Object?>[hwm], thisObj: stream);
+        if (res is ScriptingPromise || res is Future) {
+          final fut = res is ScriptingPromise ? res.future : (res as Future);
+          fut.then(
+            (_) {},
+            onError: (Object err, StackTrace _) {
+              if (err is _ScriptingResourceLimitError) return;
+              final jsErr = _unwrapStreamError(err);
+              streamError = jsErr;
+              failAsyncWaiters(jsErr);
+              emitEvent('error', <Object?>[jsErr]);
+            },
+          );
+        }
+      } catch (err) {
+        if (err is _ScriptingResourceLimitError) rethrow;
+        final jsErr = _unwrapStreamError(err);
+        streamError = jsErr;
+        failAsyncWaiters(jsErr);
+        emitEvent('error', <Object?>[jsErr]);
+      } finally {
+        readingInProgress = false;
+      }
+    }
+
+    void scheduleDrain() {
+      if (!readable || destroyed || !flowing || drainScheduled) return;
+      drainScheduled = true;
+      Future<void>.microtask(() {
+        drainScheduled = false;
+        if (_disposed || destroyed || !flowing) return;
+        while (flowing && !destroyed) {
+          _tickStep();
+          if (rQueue.isNotEmpty) {
+            final entry = rQueue.removeFirst();
+            rQueuedBytes -= entry.bytes;
+            emitEvent('data', <Object?>[entry.value]);
+            continue;
+          }
+          if (readableEnded) {
+            triggerEndIfReady();
+            break;
+          }
+          if (resolveReadFn() != null) {
+            final prevEnded = readableEnded;
+            final prevLen = rQueue.length;
+            invokeReadOnce();
+            if (rQueue.isNotEmpty || (readableEnded && !prevEnded) || pushedDuringRead) {
+              pushedDuringRead = false;
+              continue;
+            }
+            if (rQueue.length == prevLen) break;
+          }
+          break;
+        }
+      });
+    }
+
+    bool pushChunk(Object? chunk) {
+      _tickStep();
+      if (!readable || destroyed || readableEnded) return false;
+      pushedDuringRead = true;
+      if (chunk == null) {
+        readableEnded = true;
+        finishAsyncWaiters();
+        if (flowing && rQueue.isEmpty) {
+          scheduleDrain();
+        }
+        return false;
+      }
+      final estBytes = _estimateStreamChunkBytes(chunk);
+      if (asyncWaiters.isNotEmpty) {
+        final w = asyncWaiters.removeFirst();
+        if (!w.isCompleted) {
+          w.complete(<String, Object?>{'value': chunk, 'done': false});
+        }
+        return rQueue.length < hwm;
+      }
+      if (flowing && rQueue.isEmpty && !drainScheduled &&
+          (listeners['data']?.isNotEmpty ?? false)) {
+        emitEvent('data', <Object?>[chunk]);
+        return true;
+      }
+      if (rQueue.length >= _maxStreamQueueEntries ||
+          rQueuedBytes + estBytes > _maxStreamQueueBytes) {
+        _throwJsRangeError('node:stream Readable queue exceeded maximum capacity');
+      }
+      rQueue.addLast(_StreamQueueEntry(value: chunk, size: 1.0, bytes: estBytes));
+      rQueuedBytes += estBytes;
+      if (flowing) {
+        scheduleDrain();
+      }
+      return rQueue.length < hwm;
+    }
+
+    void processWritableQueue() {
+      if (!writable || wProcessing || destroyed) return;
+      if (wQueue.isEmpty) return;
+      wProcessing = true;
+
+      void stepNext() {
+        if (_disposed || destroyed) {
+          wProcessing = false;
+          return;
+        }
+        if (wQueue.isEmpty) {
+          wProcessing = false;
+          return;
+        }
+        _tickStep();
+        final entry = wQueue.removeFirst();
+        wQueuedBytes -= entry.bytes;
+
+        if (entry.isEnd) {
+          void finishWriteSide([Object? err]) {
+            if (err != null) {
+              streamError = err;
+              failAsyncWaiters(err);
+              emitEvent('error', <Object?>[err]);
+              entry.cb?.callSync(<Object?>[err], thisObj: stream);
+              wProcessing = false;
+              return;
+            }
+            if (isTransform) {
+              pushChunk(null);
+            }
+            writableFinished = true;
+            entry.cb?.callSync(const [], thisObj: stream);
+            wProcessing = false;
+            Future<void>.microtask(() {
+              if (_disposed || destroyed) return;
+              emitEvent('finish', const []);
+            });
+          }
+
+          if (isTransform) {
+            final flushFn = resolveFlushFn();
+            if (flushFn != null) {
+              var called = false;
+              final doneCb = ScriptingHostFunction.sync((cbArgs) {
+                if (called) return null;
+                called = true;
+                final err = cbArgs.isNotEmpty ? cbArgs[0] : null;
+                if (err == null && cbArgs.length > 1 && cbArgs[1] != null) {
+                  pushChunk(cbArgs[1]);
+                }
+                finishWriteSide(err);
+                return null;
+              });
+              try {
+                final res = flushFn.callSync(<Object?>[doneCb], thisObj: stream);
+                if (res is ScriptingPromise || res is Future) {
+                  final fut = res is ScriptingPromise ? res.future : (res as Future);
+                  fut.then(
+                    (_) {
+                      if (!called) {
+                        called = true;
+                        finishWriteSide();
+                      }
+                    },
+                    onError: (Object err, StackTrace _) {
+                      if (err is _ScriptingResourceLimitError) return;
+                      if (!called) {
+                        called = true;
+                        finishWriteSide(_unwrapStreamError(err));
+                      }
+                    },
+                  );
+                }
+              } catch (err) {
+                if (err is _ScriptingResourceLimitError) rethrow;
+                if (!called) {
+                  called = true;
+                  finishWriteSide(_unwrapStreamError(err));
+                }
+              }
+              return;
+            }
+            finishWriteSide();
+            return;
+          }
+
+          final finalFn = resolveFinalFn();
+          if (finalFn != null) {
+            var called = false;
+            final doneCb = ScriptingHostFunction.sync((cbArgs) {
+              if (called) return null;
+              called = true;
+              finishWriteSide(cbArgs.isNotEmpty ? cbArgs[0] : null);
+              return null;
+            });
+            try {
+              final res = finalFn.callSync(<Object?>[doneCb], thisObj: stream);
+              if (res is ScriptingPromise || res is Future) {
+                final fut = res is ScriptingPromise ? res.future : (res as Future);
+                fut.then(
+                  (_) {
+                    if (!called) {
+                      called = true;
+                      finishWriteSide();
+                    }
+                  },
+                  onError: (Object err, StackTrace _) {
+                    if (err is _ScriptingResourceLimitError) return;
+                    if (!called) {
+                      called = true;
+                      finishWriteSide(_unwrapStreamError(err));
+                    }
+                  },
+                );
+              }
+            } catch (err) {
+              if (err is _ScriptingResourceLimitError) rethrow;
+              if (!called) {
+                called = true;
+                finishWriteSide(_unwrapStreamError(err));
+              }
+            }
+            return;
+          }
+          finishWriteSide();
+          return;
+        }
+
+        // Regular write entry
+        void onWriteDone([Object? err, Object? transformedData]) {
+          if (err != null) {
+            streamError = err;
+            failAsyncWaiters(err);
+            emitEvent('error', <Object?>[err]);
+            entry.cb?.callSync(<Object?>[err], thisObj: stream);
+            wProcessing = false;
+            return;
+          }
+          if (isTransform && transformedData != null) {
+            pushChunk(transformedData);
+          }
+          entry.cb?.callSync(const [], thisObj: stream);
+          stepNext();
+        }
+
+        if (isTransform) {
+          final transformFn = isPassThrough ? null : resolveTransformFn();
+          if (transformFn == null) {
+            pushChunk(entry.chunk);
+            onWriteDone();
+            return;
+          }
+          var called = false;
+          final doneCb = ScriptingHostFunction.sync((cbArgs) {
+            if (called) return null;
+            called = true;
+            final err = cbArgs.isNotEmpty ? cbArgs[0] : null;
+            final data = cbArgs.length > 1 ? cbArgs[1] : null;
+            onWriteDone(err, data);
+            return null;
+          });
+          try {
+            final res = transformFn.callSync(
+              <Object?>[entry.chunk, entry.encoding, doneCb],
+              thisObj: stream,
+            );
+            if (res is ScriptingPromise || res is Future) {
+              final fut = res is ScriptingPromise ? res.future : (res as Future);
+              fut.then(
+                (_) {
+                  if (!called) {
+                    called = true;
+                    onWriteDone();
+                  }
+                },
+                onError: (Object err, StackTrace _) {
+                  if (err is _ScriptingResourceLimitError) return;
+                  if (!called) {
+                    called = true;
+                    onWriteDone(_unwrapStreamError(err));
+                  }
+                },
+              );
+            }
+          } catch (err) {
+            if (err is _ScriptingResourceLimitError) rethrow;
+            if (!called) {
+              called = true;
+              onWriteDone(_unwrapStreamError(err));
+            }
+          }
+          return;
+        }
+
+        final writeFn = resolveWriteFn();
+        if (writeFn == null) {
+          onWriteDone();
+          return;
+        }
+        var called = false;
+        final doneCb = ScriptingHostFunction.sync((cbArgs) {
+          if (called) return null;
+          called = true;
+          onWriteDone(cbArgs.isNotEmpty ? cbArgs[0] : null);
+          return null;
+        });
+        try {
+          final res = writeFn.callSync(
+            <Object?>[entry.chunk, entry.encoding, doneCb],
+            thisObj: stream,
+          );
+          if (res is ScriptingPromise || res is Future) {
+            final fut = res is ScriptingPromise ? res.future : (res as Future);
+            fut.then(
+              (_) {
+                if (!called) {
+                  called = true;
+                  onWriteDone();
+                }
+              },
+              onError: (Object err, StackTrace _) {
+                if (err is _ScriptingResourceLimitError) return;
+                if (!called) {
+                  called = true;
+                  onWriteDone(_unwrapStreamError(err));
+                }
+              },
+            );
+          }
+        } catch (err) {
+          if (err is _ScriptingResourceLimitError) rethrow;
+          if (!called) {
+            called = true;
+            onWriteDone(_unwrapStreamError(err));
+          }
+        }
+      }
+
+      stepNext();
+    }
+
+    ScriptingHostFunction makeOnListener() => ScriptingHostFunction.sync((a) {
+          final ev = a.firstOrNull?.toString() ?? '';
+          final fn = a.length > 1 ? _asCallable(a[1]) : null;
+          if (fn != null) {
+            listeners.putIfAbsent(ev, () => <ScriptingCallable>[]).add(fn);
+            if (readable && ev == 'data') {
+              flowing = true;
+              scheduleDrain();
+            }
+          }
+          return stream;
+        });
+
+    stream = <String, Object?>{
+      '__gb_node_stream__': true,
+      '__gb_getters__': <String, ScriptingCallable>{
+        'readable': ScriptingHostFunction.sync((_) => readable && !destroyed && !endEmitted),
+        'readableEnded': ScriptingHostFunction.sync((_) => endEmitted),
+        'readableLength': ScriptingHostFunction.sync((_) => rQueue.length),
+        'writable': ScriptingHostFunction.sync((_) => writable && !destroyed && !writableEnded),
+        'writableEnded': ScriptingHostFunction.sync((_) => writableEnded),
+        'writableFinished': ScriptingHostFunction.sync((_) => writableFinished),
+        'destroyed': ScriptingHostFunction.sync((_) => destroyed),
+      },
+      'on': makeOnListener(),
+      'addListener': makeOnListener(),
+      'once': ScriptingHostFunction.sync((a) {
+        final ev = a.firstOrNull?.toString() ?? '';
+        final fn = a.length > 1 ? _asCallable(a[1]) : null;
+        if (fn != null) {
+          late ScriptingHostFunction wrapper;
+          wrapper = ScriptingHostFunction.sync((wArgs) {
+            listeners[ev]?.remove(wrapper);
+            return fn.callSync(wArgs, thisObj: stream);
+          });
+          listeners.putIfAbsent(ev, () => <ScriptingCallable>[]).add(wrapper);
+          if (readable && ev == 'data') {
+            flowing = true;
+            scheduleDrain();
+          }
+        }
+        return stream;
+      }),
+      'off': ScriptingHostFunction.sync((a) {
+        final ev = a.firstOrNull?.toString() ?? '';
+        if (a.length > 1) listeners[ev]?.remove(a[1]);
+        return stream;
+      }),
+      'removeListener': ScriptingHostFunction.sync((a) {
+        final ev = a.firstOrNull?.toString() ?? '';
+        if (a.length > 1) listeners[ev]?.remove(a[1]);
+        return stream;
+      }),
+      'removeAllListeners': ScriptingHostFunction.sync((a) {
+        if (a.isEmpty) {
+          listeners.clear();
+        } else {
+          listeners.remove(a.first?.toString() ?? '');
+        }
+        return stream;
+      }),
+      'emit': ScriptingHostFunction.sync((a) {
+        final ev = a.firstOrNull?.toString() ?? '';
+        final rest = a.length > 1 ? a.sublist(1) : const <Object?>[];
+        return emitEvent(ev, rest);
+      }),
+      'destroy': ScriptingHostFunction.sync((a) {
+        if (destroyed) return stream;
+        destroyed = true;
+        rQueue.clear();
+        rQueuedBytes = 0;
+        wQueue.clear();
+        wQueuedBytes = 0;
+        final err = a.isNotEmpty ? a[0] : null;
+        if (err != null) {
+          streamError = err;
+          failAsyncWaiters(err);
+          emitEvent('error', <Object?>[err]);
+        } else {
+          finishAsyncWaiters();
+        }
+        emitEvent('close', const []);
+        return stream;
+      }),
+      if (readable) ...<String, Object?>{
+        'push': ScriptingHostFunction.sync((a) => pushChunk(a.firstOrNull)),
+        'read': ScriptingHostFunction.sync((_) {
+          _tickStep();
+          if (destroyed) return null;
+          if (rQueue.isEmpty && !readableEnded) {
+            invokeReadOnce();
+          }
+          if (rQueue.isEmpty) {
+            if (readableEnded && !endEmitted) {
+              triggerEndIfReady();
+            }
+            return null;
+          }
+          final entry = rQueue.removeFirst();
+          rQueuedBytes -= entry.bytes;
+          if (rQueue.isEmpty && readableEnded && !endEmitted) {
+            Future<void>.microtask(triggerEndIfReady);
+          }
+          return entry.value;
+        }),
+        'pause': ScriptingHostFunction.sync((_) {
+          flowing = false;
+          return stream;
+        }),
+        'resume': ScriptingHostFunction.sync((_) {
+          flowing = true;
+          scheduleDrain();
+          return stream;
+        }),
+        'isPaused': ScriptingHostFunction.sync((_) => !flowing),
+        'pipe': ScriptingHostFunction.sync((a) {
+          final dest = a.firstOrNull;
+          if (dest is! Map || dest['write'] is! ScriptingCallable) {
+            _throwJsTypeError('pipe destination must be a Writable stream');
+          }
+          final pipeOpts = a.length > 1 && a[1] is Map ? a[1] as Map : const <String, Object?>{};
+          final endDest = pipeOpts.containsKey('end') ? _isTruthy(pipeOpts['end']) : true;
+          final writeFn = dest['write'] as ScriptingCallable;
+          final endFn = dest['end'] is ScriptingCallable ? dest['end'] as ScriptingCallable : null;
+          final onData = ScriptingHostFunction.sync((dArgs) {
+            writeFn.callSync(<Object?>[dArgs.firstOrNull], thisObj: dest);
+            return null;
+          });
+          final onEnd = ScriptingHostFunction.sync((_) {
+            if (endDest && endFn != null) {
+              endFn.callSync(const [], thisObj: dest);
+            }
+            return null;
+          });
+          (stream['on'] as ScriptingCallable).callSync(<Object?>['data', onData], thisObj: stream);
+          (stream['on'] as ScriptingCallable).callSync(<Object?>['end', onEnd], thisObj: stream);
+          return dest;
+        }),
+        'Symbol(Symbol.asyncIterator)': ScriptingHostFunction.sync((_) {
+          late final Map<String, Object?> iter;
+          iter = <String, Object?>{
+            'Symbol(Symbol.asyncIterator)': ScriptingHostFunction.sync((_) => iter),
+            'next': ScriptingHostFunction.sync((_) {
+              _tickStep();
+              if (rQueue.isNotEmpty) {
+                final entry = rQueue.removeFirst();
+                rQueuedBytes -= entry.bytes;
+                if (rQueue.isEmpty && readableEnded) {
+                  endEmitted = true;
+                }
+                return ScriptingPromise(
+                  Future<Object?>.value(<String, Object?>{'value': entry.value, 'done': false}),
+                );
+              }
+              if (streamError != null) {
+                return ScriptingPromise(Future<Object?>.error(_wrapStreamError(streamError)));
+              }
+              if (readableEnded || destroyed) {
+                endEmitted = true;
+                return ScriptingPromise(
+                  Future<Object?>.value(const <String, Object?>{'value': null, 'done': true}),
+                );
+              }
+              final completer = Completer<Object?>();
+              asyncWaiters.addLast(completer);
+              invokeReadOnce();
+              if (rQueue.isEmpty && (readableEnded || destroyed) && !completer.isCompleted) {
+                asyncWaiters.remove(completer);
+                completer.complete(const <String, Object?>{'value': null, 'done': true});
+              }
+              return ScriptingPromise(completer.future);
+            }),
+            'return': ScriptingHostFunction.sync((a) {
+              final retVal = a.isNotEmpty ? a[0] : null;
+              (stream['destroy'] as ScriptingCallable).callSync(const [], thisObj: stream);
+              return ScriptingPromise(
+                Future<Object?>.value(<String, Object?>{'value': retVal, 'done': true}),
+              );
+            }),
+          };
+          return iter;
+        }),
+      },
+      if (writable) ...<String, Object?>{
+        'write': ScriptingHostFunction.sync((a) {
+          _tickStep();
+          final chunk = a.firstOrNull;
+          var encoding = 'utf8';
+          ScriptingCallable? cb;
+          if (a.length > 1) {
+            if (_asCallable(a[1]) != null) {
+              cb = _asCallable(a[1]);
+            } else {
+              if (a[1] != null) encoding = a[1].toString();
+              if (a.length > 2) cb = _asCallable(a[2]);
+            }
+          }
+          if (destroyed || writableEnded) {
+            final err = _makeJsTypeError('write after end');
+            emitEvent('error', <Object?>[err]);
+            cb?.callSync(<Object?>[err], thisObj: stream);
+            return false;
+          }
+          final estBytes = _estimateStreamChunkBytes(chunk);
+          if (wQueue.length >= _maxStreamQueueEntries ||
+              wQueuedBytes + estBytes > _maxStreamQueueBytes) {
+            _throwJsRangeError('node:stream Writable queue exceeded maximum capacity');
+          }
+          wQueue.addLast((
+            isEnd: false,
+            chunk: chunk,
+            encoding: encoding,
+            bytes: estBytes,
+            cb: cb,
+          ));
+          wQueuedBytes += estBytes;
+          processWritableQueue();
+          return wQueue.length < hwm;
+        }),
+        'end': ScriptingHostFunction.sync((a) {
+          _tickStep();
+          ScriptingCallable? cb;
+          Object? finalChunk;
+          String encoding = 'utf8';
+          var hasChunk = false;
+          if (a.isNotEmpty) {
+            if (_asCallable(a[0]) != null) {
+              cb = _asCallable(a[0]);
+            } else if (a[0] != null) {
+              hasChunk = true;
+              finalChunk = a[0];
+              if (a.length > 1) {
+                if (_asCallable(a[1]) != null) {
+                  cb = _asCallable(a[1]);
+                } else {
+                  if (a[1] != null) encoding = a[1].toString();
+                  if (a.length > 2) cb = _asCallable(a[2]);
+                }
+              }
+            }
+          }
+          if (hasChunk && !writableEnded && !destroyed) {
+            (stream['write'] as ScriptingCallable).callSync(
+              <Object?>[finalChunk, encoding],
+              thisObj: stream,
+            );
+          }
+          if (writableEnded) {
+            cb?.callSync(const [], thisObj: stream);
+            return stream;
+          }
+          writableEnded = true;
+          wQueue.addLast((
+            isEnd: true,
+            chunk: null,
+            encoding: 'utf8',
+            bytes: 0,
+            cb: cb,
+          ));
+          processWritableQueue();
+          return stream;
+        }),
+      },
+    };
+
+    return stream;
+  }
+
+  Map<String, Object?> _buildNodeStreamModule() {
+    Map<String, Object?> makeReadableFrom(List<Object?> args) {
+      _tickStep();
+      final source = args.firstOrNull;
+      final opts = args.length > 1 && args[1] is Map ? args[1] as Map : null;
+      if (source == null) {
+        _throwJsTypeError('Readable.from requires an iterable argument');
+      }
+      // Async iterable (e.g. async generator, ReadableStream, another Readable)
+      if (source is Map && source['Symbol(Symbol.asyncIterator)'] is ScriptingCallable) {
+        final iterFn = source['Symbol(Symbol.asyncIterator)'] as ScriptingCallable;
+        final iter = iterFn.callSync(const [], thisObj: source);
+        if (iter is Map && iter['next'] is ScriptingCallable) {
+          final nextFn = iter['next'] as ScriptingCallable;
+          var pulling = false;
+          late final Map<String, Object?> r;
+          r = _createNodeStream(
+            readable: true,
+            writable: false,
+            options: <String, Object?>{
+              if (opts != null) ...Map<String, Object?>.from(opts),
+              'read': ScriptingHostFunction.sync((_) {
+                if (pulling) return null;
+                pulling = true;
+                () async {
+                  try {
+                    _tickStep();
+                    final raw = nextFn.callSync(const [], thisObj: iter);
+                    final step = raw is ScriptingPromise
+                        ? await raw.future
+                        : (raw is Future ? await raw : raw);
+                    pulling = false;
+                    if (_disposed) return;
+                    if (step is! Map || _isTruthy(step['done'])) {
+                      (r['push'] as ScriptingCallable).callSync(const [null], thisObj: r);
+                    } else {
+                      (r['push'] as ScriptingCallable).callSync(<Object?>[step['value']], thisObj: r);
+                    }
+                  } catch (err) {
+                    pulling = false;
+                    if (err is _ScriptingResourceLimitError) rethrow;
+                    (r['destroy'] as ScriptingCallable).callSync(
+                      <Object?>[_unwrapStreamError(err)],
+                      thisObj: r,
+                    );
+                  }
+                }();
+                return null;
+              }),
+            },
+          );
+          return r;
+        }
+      }
+      // Sync iterable
+      List<Object?> items;
+      if (source is String) {
+        items = _iterateStringCodePoints(source);
+      } else {
+        final extracted = _extractIterable(source);
+        if (extracted == null) {
+          _throwJsTypeError('Readable.from requires an iterable argument');
+        }
+        items = extracted;
+      }
+      var index = 0;
+      late final Map<String, Object?> r;
+      r = _createNodeStream(
+        readable: true,
+        writable: false,
+        options: <String, Object?>{
+          if (opts != null) ...Map<String, Object?>.from(opts),
+          'read': ScriptingHostFunction.sync((_) {
+            _tickStep();
+            if (index < items.length) {
+              (r['push'] as ScriptingCallable).callSync(<Object?>[items[index++]], thisObj: r);
+            } else {
+              (r['push'] as ScriptingCallable).callSync(const [null], thisObj: r);
+            }
+            return null;
+          }),
+        },
+      );
+      return r;
+    }
+
+    final readableCtor = <String, Object?>{
+      'from': ScriptingHostFunction.sync(makeReadableFrom),
+      '__ctor__': ScriptingHostFunction.sync(
+        (a) => _createNodeStream(
+          readable: true,
+          writable: false,
+          options: a.isNotEmpty && a[0] is Map ? a[0] as Map : null,
+        ),
+      ),
+    };
+    final writableCtor = <String, Object?>{
+      '__ctor__': ScriptingHostFunction.sync(
+        (a) => _createNodeStream(
+          readable: false,
+          writable: true,
+          options: a.isNotEmpty && a[0] is Map ? a[0] as Map : null,
+        ),
+      ),
+    };
+    final duplexCtor = <String, Object?>{
+      '__ctor__': ScriptingHostFunction.sync(
+        (a) => _createNodeStream(
+          readable: true,
+          writable: true,
+          options: a.isNotEmpty && a[0] is Map ? a[0] as Map : null,
+        ),
+      ),
+    };
+    final transformCtor = <String, Object?>{
+      '__ctor__': ScriptingHostFunction.sync(
+        (a) => _createNodeStream(
+          readable: true,
+          writable: true,
+          isTransform: true,
+          options: a.isNotEmpty && a[0] is Map ? a[0] as Map : null,
+        ),
+      ),
+    };
+    final passThroughCtor = <String, Object?>{
+      '__ctor__': ScriptingHostFunction.sync(
+        (a) => _createNodeStream(
+          readable: true,
+          writable: true,
+          isTransform: true,
+          isPassThrough: true,
+          options: a.isNotEmpty && a[0] is Map ? a[0] as Map : null,
+        ),
+      ),
+    };
+    final streamApi = <String, Object?>{
+      'Stream': duplexCtor,
+      'Readable': readableCtor,
+      'Writable': writableCtor,
+      'Transform': transformCtor,
+      'PassThrough': passThroughCtor,
+      'Duplex': duplexCtor,
+    };
+    return <String, Object?>{
+      'default': streamApi,
+      ...streamApi,
+    };
+  }
 
   Map<String, Object?> _createModifiersChain() {
     final ops = <Map<String, Object?>>[];
@@ -5847,45 +7003,82 @@ class ScriptingEngine extends ChangeNotifier {
             'from': ScriptingHostFunction.sync((a) {
               _tickStep();
               final first = a.firstOrNull;
-              final enc = a.length > 1 ? (a[1]?.toString().toLowerCase() ?? 'utf8') : 'utf8';
+              final enc = a.length > 1 && a[1] != null
+                  ? a[1].toString().toLowerCase()
+                  : 'utf8';
               if (first is String) {
-                if (enc == 'base64' || enc == 'base64url') {
-                  _consumeSteps(1 + (first.length >> 6));
-                  return _createUint8Array(
-                    _decodeBase64Bytes(first, isUrl: enc == 'base64url'),
-                  );
-                }
-                if (enc == 'hex') {
-                  final byteLen = first.length ~/ 2;
-                  if (byteLen > _maxBufferLength) {
-                    _throwJsRangeError('Buffer.from: maximum buffer length exceeded');
-                  }
-                  _consumeSteps(1 + (byteLen >> 6));
-                  final out = <int>[];
-                  for (var i = 0; i + 1 < first.length; i += 2) {
-                    out.add(int.tryParse(first.substring(i, i + 2), radix: 16) ?? 0);
-                  }
-                  return _createUint8Array(out);
-                }
-                _consumeSteps(1 + (first.length >> 6));
-                final encoded = utf8.encode(first);
-                if (encoded.length > _maxBufferLength) {
-                  _throwJsRangeError('Buffer.from: maximum buffer length exceeded');
-                }
-                return _createUint8Array(encoded);
+                final encoded = _encodeNodeBufferString(
+                  first,
+                  enc,
+                  methodName: 'Buffer.from',
+                );
+                return _createNodeBuffer(encoded);
               }
               if (_tryExtractArrayBuffer(first, consumeSteps: _consumeSteps) != null) {
-                return _createUint8ArrayFromArgs(a, clamped: false);
+                return _createUint8ArrayFromArgs(
+                  a,
+                  clamped: false,
+                  isNodeBuffer: true,
+                );
               }
-              return _createUint8Array(first);
+              return _createNodeBuffer(first);
             }),
             'alloc': ScriptingHostFunction.sync((a) {
+              _tickStep();
               final len = a.isNotEmpty ? _resolveBufferLength(a.first, 'Buffer.alloc') : 0;
-              return _createUint8Array(len);
+              _consumeSteps(1 + (len >> 6));
+              final bytes = Uint8List(len);
+              if (len > 0 && a.length > 1 && a[1] != null) {
+                final fill = a[1];
+                final enc = a.length > 2 && a[2] != null
+                    ? a[2].toString().toLowerCase()
+                    : 'utf8';
+                if (fill is num) {
+                  bytes.fillRange(0, len, _toByte(fill));
+                } else if (fill is bool) {
+                  bytes.fillRange(0, len, fill ? 1 : 0);
+                } else if (fill is String) {
+                  if (fill.isNotEmpty) {
+                    final pattern = _encodeNodeBufferString(
+                      fill,
+                      enc,
+                      methodName: 'Buffer.alloc',
+                    );
+                    if (pattern.isNotEmpty) {
+                      final patLen = pattern.length;
+                      for (var i = 0; i < len; i++) {
+                        if ((i & 63) == 63) _tickStep();
+                        bytes[i] = pattern[i % patLen] & 0xFF;
+                      }
+                    }
+                  }
+                } else {
+                  final pattern = _extractBufferSourceBytes(fill) ??
+                      (fill is Map && fill['__gb_uint8__'] is List<int>
+                          ? fill['__gb_uint8__'] as List<int>
+                          : (fill is List<int> ? fill : null));
+                  if (pattern != null && pattern.isNotEmpty) {
+                    final patLen = pattern.length;
+                    for (var i = 0; i < len; i++) {
+                      if ((i & 63) == 63) _tickStep();
+                      bytes[i] = pattern[i % patLen] & 0xFF;
+                    }
+                  }
+                }
+              }
+              final bufferObj = _createArrayBufferObject(bytes, consumeSteps: _consumeSteps);
+              return _buildUint8ArrayObject(
+                bytes,
+                bufferObj,
+                0,
+                clamped: false,
+                isNodeBuffer: true,
+                consumeSteps: _consumeSteps,
+              );
             }),
             'allocUnsafe': ScriptingHostFunction.sync((a) {
               final len = a.isNotEmpty ? _resolveBufferLength(a.first, 'Buffer.allocUnsafe') : 0;
-              return _createUint8Array(len);
+              return _createNodeBuffer(len);
             }),
             'concat': ScriptingHostFunction.sync((a) {
               _tickStep();
@@ -5949,11 +7142,20 @@ class ScriptingEngine extends ChangeNotifier {
               if (explicitTotal != null && merged.length < explicitTotal) {
                 merged.addAll(List<int>.filled(explicitTotal - merged.length, 0));
               }
-              return _createUint8Array(merged);
+              return _createNodeBuffer(merged);
             }),
             'byteLength': ScriptingHostFunction.sync((a) {
               final first = a.firstOrNull;
-              if (first is String) return utf8.encode(first).length;
+              if (first is String) {
+                final enc = a.length > 1 && a[1] != null
+                    ? a[1].toString().toLowerCase()
+                    : 'utf8';
+                return _encodeNodeBufferString(
+                  first,
+                  enc,
+                  methodName: 'Buffer.byteLength',
+                ).length;
+              }
               if (first is _ScTypedArray) return first.byteLength;
               if (first is Map) {
                 if (first['__gb_uint8__'] is List<int>) {
@@ -6069,15 +7271,7 @@ class ScriptingEngine extends ChangeNotifier {
           }),
         };
       case 'stream':
-        final sCtor = _buildStreamStubCtor('Stream');
-        return <String, Object?>{
-          'Stream': sCtor,
-          'Readable': sCtor,
-          'Writable': sCtor,
-          'Transform': sCtor,
-          'PassThrough': sCtor,
-          'Duplex': sCtor,
-        };
+        return _buildNodeStreamModule();
       case 'string_decoder':
         return <String, Object?>{
           'StringDecoder': <String, Object?>{
@@ -7178,7 +8372,10 @@ class ScriptingEngine extends ChangeNotifier {
       'type': mime,
       'text': ScriptingHostFunction.async((_) async => utf8.decode(bytes, allowMalformed: true)),
       'bytes': ScriptingHostFunction.async((_) async => _createUint8Array(bytes)),
-      'arrayBuffer': ScriptingHostFunction.async((_) async => _createUint8Array(bytes)),
+      'arrayBuffer': ScriptingHostFunction.async(
+        (_) async => createJsArrayBuffer(bytes, consumeSteps: _consumeSteps),
+      ),
+      'stream': ScriptingHostFunction.sync((_) => createReadableStreamFromBytes(bytes)),
       'slice': ScriptingHostFunction.sync((a) {
         final len = bytes.length;
         int clampOffset(Object? raw, int fallback) {
@@ -7245,7 +8442,9 @@ class ScriptingEngine extends ChangeNotifier {
       'text': ScriptingHostFunction.async((_) async => textBody),
       'json': ScriptingHostFunction.async((_) async => jsonDecode(textBody)),
       'bytes': ScriptingHostFunction.async((_) async => _createUint8Array(bytes)),
-      'arrayBuffer': ScriptingHostFunction.async((_) async => _createUint8Array(bytes)),
+      'arrayBuffer': ScriptingHostFunction.async(
+        (_) async => createJsArrayBuffer(bytes, consumeSteps: _consumeSteps),
+      ),
       'blob': ScriptingHostFunction.async((_) async {
         final headerType = (headers['get'] as ScriptingCallable).callSync(['content-type'])?.toString();
         final blobType = headerType ??
@@ -7271,9 +8470,18 @@ class ScriptingEngine extends ChangeNotifier {
     final headers = createJsHeaders(init['headers']);
     final bytes = _extractBodyBytes(rawBody);
     final textBody = utf8.decode(bytes, allowMalformed: true);
+    Map<String, Object?>? cachedBodyStream =
+        rawBody is Map<String, Object?> && rawBody['__gb_stream__'] == 'ReadableStream'
+            ? rawBody
+            : null;
     late final Map<String, Object?> resp;
     resp = <String, Object?>{
       '__gb_response__': true,
+      '__gb_getters__': <String, ScriptingCallable>{
+        'body': ScriptingHostFunction.sync(
+          (_) => cachedBodyStream ??= createReadableStreamFromBytes(bytes),
+        ),
+      },
       'type': type,
       'ok': status >= 200 && status < 300,
       'status': status,
@@ -7283,7 +8491,9 @@ class ScriptingEngine extends ChangeNotifier {
       'text': ScriptingHostFunction.async((_) async => textBody),
       'json': ScriptingHostFunction.async((_) async => jsonDecode(textBody)),
       'bytes': ScriptingHostFunction.async((_) async => _createUint8Array(bytes)),
-      'arrayBuffer': ScriptingHostFunction.async((_) async => _createUint8Array(bytes)),
+      'arrayBuffer': ScriptingHostFunction.async(
+        (_) async => createJsArrayBuffer(bytes, consumeSteps: _consumeSteps),
+      ),
       'blob': ScriptingHostFunction.async((_) async => _createJsBlob([
             <Object?>[_createUint8Array(bytes)],
             <String, Object?>{
@@ -8802,6 +10012,19 @@ class ScriptingEngine extends ChangeNotifier {
     return trunc.toInt();
   }
 
+  /// Creates a Web/Scripting-standard `ArrayBuffer` JS object backed by a copy of [bytes].
+  static Map<String, Object?> createJsArrayBuffer(
+    List<int> bytes, {
+    void Function(int)? consumeSteps,
+  }) {
+    if (bytes.length > _maxBufferLength) {
+      _throwJsRangeError('ArrayBuffer: maximum buffer length exceeded');
+    }
+    consumeSteps?.call(1 + (bytes.length >> 6));
+    final copy = Uint8List.fromList(bytes);
+    return _createArrayBufferObject(copy, consumeSteps: consumeSteps);
+  }
+
   static Map<String, Object?> _createArrayBufferObject(
     Uint8List bytes, {
     void Function(int)? consumeSteps,
@@ -9202,12 +10425,141 @@ class ScriptingEngine extends ChangeNotifier {
   Map<String, Object?> _createUint8Array(Object? init) =>
       createJsUint8Array(init, consumeSteps: _consumeSteps);
 
+  Map<String, Object?> _createNodeBuffer(Object? init) =>
+      createJsUint8Array(init, isNodeBuffer: true, consumeSteps: _consumeSteps);
+
+  List<int> _encodeNodeBufferString(
+    String raw,
+    String enc, {
+    required String methodName,
+  }) {
+    switch (enc) {
+      case 'utf8':
+      case 'utf-8':
+        _consumeSteps(1 + (raw.length >> 6));
+        final encoded = utf8.encode(raw);
+        if (encoded.length > _maxBufferLength) {
+          _throwJsRangeError('$methodName: maximum buffer length exceeded');
+        }
+        return encoded;
+      case 'base64':
+      case 'base64url':
+        _consumeSteps(1 + (raw.length >> 6));
+        final decoded = _decodeBase64Bytes(raw, isUrl: enc == 'base64url');
+        if (decoded.length > _maxBufferLength) {
+          _throwJsRangeError('$methodName: maximum buffer length exceeded');
+        }
+        return decoded;
+      case 'hex':
+        final maxPairBytes = raw.length ~/ 2;
+        if (maxPairBytes > _maxBufferLength) {
+          _throwJsRangeError('$methodName: maximum buffer length exceeded');
+        }
+        _consumeSteps(1 + (maxPairBytes >> 6));
+        final out = <int>[];
+        for (var i = 0; i + 1 < raw.length; i += 2) {
+          if ((i & 127) == 126) _tickStep();
+          final hi = _hexDigitValue(raw.codeUnitAt(i));
+          final lo = _hexDigitValue(raw.codeUnitAt(i + 1));
+          if (hi < 0 || lo < 0) break;
+          out.add((hi << 4) | lo);
+        }
+        return out;
+      case 'ascii':
+      case 'latin1':
+      case 'binary':
+        if (raw.length > _maxBufferLength) {
+          _throwJsRangeError('$methodName: maximum buffer length exceeded');
+        }
+        _consumeSteps(1 + (raw.length >> 6));
+        final out = Uint8List(raw.length);
+        for (var i = 0; i < raw.length; i++) {
+          if ((i & 63) == 63) _tickStep();
+          out[i] = raw.codeUnitAt(i) & 0xFF;
+        }
+        return out;
+      default:
+        _throwJsTypeError('Unknown encoding: $enc');
+    }
+  }
+
+  static String _formatNodeBufferToString(
+    List<int> bytes,
+    List<Object?> args, {
+    void Function(int)? consumeSteps,
+  }) {
+    consumeSteps?.call(1);
+    final rawEnc = args.isNotEmpty && args[0] != null ? args[0].toString().trim() : '';
+    final enc = rawEnc.isEmpty ? 'utf8' : rawEnc.toLowerCase();
+    final len = bytes.length;
+    var start = args.length > 1 && args[1] != null ? _toSafeInt(args[1]) : 0;
+    var end = args.length > 2 && args[2] != null ? _toSafeInt(args[2]) : len;
+    if (start < 0) start = 0;
+    if (start > len) start = len;
+    if (end < 0) end = 0;
+    if (end > len) end = len;
+    if (end <= start) return '';
+    final slice = (start == 0 && end == len) ? bytes : bytes.sublist(start, end);
+    consumeSteps?.call(1 + (slice.length >> 6));
+
+    switch (enc) {
+      case 'utf8':
+      case 'utf-8':
+        if (slice.length > _maxStringLength) {
+          _throwJsRangeError('Buffer.prototype.toString: maximum string length exceeded');
+        }
+        return utf8.decode(slice, allowMalformed: true);
+      case 'hex':
+        if (slice.length * 2 > _maxStringLength) {
+          _throwJsRangeError('Buffer.prototype.toString: maximum string length exceeded');
+        }
+        const digits = '0123456789abcdef';
+        final sb = StringBuffer();
+        for (var i = 0; i < slice.length; i++) {
+          final b = slice[i] & 0xFF;
+          sb.write(digits[b >> 4]);
+          sb.write(digits[b & 0x0F]);
+          if ((i & 63) == 63) consumeSteps?.call(1);
+        }
+        return sb.toString();
+      case 'base64':
+        if (((slice.length + 2) ~/ 3) * 4 > _maxStringLength) {
+          _throwJsRangeError('Buffer.prototype.toString: maximum string length exceeded');
+        }
+        return base64Encode(slice);
+      case 'base64url':
+        if (((slice.length + 2) ~/ 3) * 4 > _maxStringLength) {
+          _throwJsRangeError('Buffer.prototype.toString: maximum string length exceeded');
+        }
+        final encoded = base64UrlEncode(slice);
+        var trimmedEnd = encoded.length;
+        while (trimmedEnd > 0 && encoded.codeUnitAt(trimmedEnd - 1) == 0x3D) {
+          trimmedEnd--;
+        }
+        return trimmedEnd == encoded.length ? encoded : encoded.substring(0, trimmedEnd);
+      case 'ascii':
+        if (slice.length > _maxStringLength) {
+          _throwJsRangeError('Buffer.prototype.toString: maximum string length exceeded');
+        }
+        return String.fromCharCodes(List<int>.generate(slice.length, (i) => slice[i] & 0x7F));
+      case 'latin1':
+      case 'binary':
+        if (slice.length > _maxStringLength) {
+          _throwJsRangeError('Buffer.prototype.toString: maximum string length exceeded');
+        }
+        return String.fromCharCodes(List<int>.generate(slice.length, (i) => slice[i] & 0xFF));
+      default:
+        _throwJsTypeError('Unknown encoding: $enc');
+    }
+  }
+
   Map<String, Object?> _createUint8ClampedArray(Object? init) =>
       createJsUint8Array(init, clamped: true, consumeSteps: _consumeSteps);
 
   Map<String, Object?> _createUint8ArrayFromArgs(
     List<Object?> args, {
     required bool clamped,
+    bool isNodeBuffer = false,
   }) {
     final typeName = clamped ? 'Uint8ClampedArray' : 'Uint8Array';
     final raw = args.firstOrNull;
@@ -9243,10 +10595,16 @@ class ScriptingEngine extends ChangeNotifier {
         ab.bufferObj,
         offset,
         clamped: clamped,
+        isNodeBuffer: isNodeBuffer,
         consumeSteps: _consumeSteps,
       );
     }
-    return createJsUint8Array(raw, clamped: clamped, consumeSteps: _consumeSteps);
+    return createJsUint8Array(
+      raw,
+      clamped: clamped,
+      isNodeBuffer: isNodeBuffer,
+      consumeSteps: _consumeSteps,
+    );
   }
 
   Map<String, Object?> _createUint8ArrayFromStatic(
@@ -9316,6 +10674,7 @@ class ScriptingEngine extends ChangeNotifier {
     List<int> bytes,
     String name, {
     required bool clamped,
+    bool isNodeBuffer = false,
     void Function(int)? consumeSteps,
   }) {
     final coerce = clamped ? _toUint8Clamp : _toByte;
@@ -9356,6 +10715,7 @@ class ScriptingEngine extends ChangeNotifier {
             bufferObj,
             0,
             clamped: clamped,
+            isNodeBuffer: isNodeBuffer,
             consumeSteps: consumeSteps,
           );
         });
@@ -9381,12 +10741,14 @@ class ScriptingEngine extends ChangeNotifier {
               bufferObj,
               parentOffset + s,
               clamped: clamped,
+              isNodeBuffer: isNodeBuffer,
               consumeSteps: consumeSteps,
             );
           }
           return createJsUint8Array(
             bytes.sublist(s, e),
             clamped: clamped,
+            isNodeBuffer: isNodeBuffer,
             consumeSteps: consumeSteps,
           );
         });
@@ -9538,6 +10900,15 @@ class ScriptingEngine extends ChangeNotifier {
           return (norm >= 0 && norm < bytes.length) ? bytes[norm] : null;
         });
       case 'toString':
+        if (isNodeBuffer) {
+          return ScriptingHostFunction.sync(
+            (a) => _formatNodeBufferToString(
+              bytes,
+              a,
+              consumeSteps: consumeSteps,
+            ),
+          );
+        }
         return ScriptingHostFunction.sync(
           (_) => _joinJsUint8Array(
             bytes,
@@ -9556,11 +10927,13 @@ class ScriptingEngine extends ChangeNotifier {
     Map<String, Object?> bufferObj,
     int byteOffset, {
     required bool clamped,
+    bool isNodeBuffer = false,
     void Function(int)? consumeSteps,
   }) {
     final obj = <String, Object?>{
       '__gb_uint8__': viewBytes,
       if (clamped) '__gb_uint8_clamped__': true,
+      if (isNodeBuffer) '__gb_node_buffer__': true,
       if (consumeSteps != null) '__gb_uint8_step_bound__': true,
       'buffer': bufferObj,
       'byteOffset': byteOffset,
@@ -9588,6 +10961,7 @@ class ScriptingEngine extends ChangeNotifier {
         viewBytes,
         methodName,
         clamped: clamped,
+        isNodeBuffer: isNodeBuffer,
         consumeSteps: consumeSteps,
       );
     }
@@ -9598,6 +10972,7 @@ class ScriptingEngine extends ChangeNotifier {
   static Map<String, Object?> createJsUint8Array(
     Object? init, {
     bool clamped = false,
+    bool isNodeBuffer = false,
     void Function(int)? consumeSteps,
   }) {
     final typeName = clamped ? 'Uint8ClampedArray' : 'Uint8Array';
@@ -9611,6 +10986,7 @@ class ScriptingEngine extends ChangeNotifier {
         ab.bufferObj,
         0,
         clamped: clamped,
+        isNodeBuffer: isNodeBuffer,
         consumeSteps: consumeSteps,
       );
     }
@@ -9647,6 +11023,7 @@ class ScriptingEngine extends ChangeNotifier {
       bufferObj,
       0,
       clamped: clamped,
+      isNodeBuffer: isNodeBuffer,
       consumeSteps: consumeSteps,
     );
   }
@@ -12916,6 +14293,7 @@ class ScriptingEngine extends ChangeNotifier {
             bytes,
             key,
             clamped: obj['__gb_uint8_clamped__'] == true,
+            isNodeBuffer: obj['__gb_node_buffer__'] == true,
             consumeSteps: _consumeSteps,
           );
           if (boundMethod != null) return boundMethod;
@@ -15731,6 +17109,19 @@ class ScriptingEngine extends ChangeNotifier {
       'Response' => instance is Map && instance['__gb_response__'] == true,
       'Observable' => instance is Map && instance.containsKey('__gb_observable__'),
       'WebSocket' => instance is Map && instance['__gb_ws__'] == true,
+      'ReadableStream' => instance is Map && instance['__gb_stream__'] == 'ReadableStream',
+      'WritableStream' => instance is Map && instance['__gb_stream__'] == 'WritableStream',
+      'TransformStream' => instance is Map && instance['__gb_stream__'] == 'TransformStream',
+      'ReadableStreamDefaultReader' => instance is Map &&
+          instance['__gb_stream_reader__'] == 'ReadableStreamDefaultReader',
+      'ReadableStreamDefaultController' => instance is Map &&
+          instance['__gb_stream_controller__'] == 'ReadableStreamDefaultController',
+      'WritableStreamDefaultWriter' => instance is Map &&
+          instance['__gb_stream_writer__'] == 'WritableStreamDefaultWriter',
+      'WritableStreamDefaultController' => instance is Map &&
+          instance['__gb_stream_controller__'] == 'WritableStreamDefaultController',
+      'TransformStreamDefaultController' => instance is Map &&
+          instance['__gb_stream_controller__'] == 'TransformStreamDefaultController',
       'AggregateError' => instance is Map &&
           (instance['__gb_aggregate_error__'] == true ||
               (instance['__gb_error__'] == true && instance['name'] == 'AggregateError')),
@@ -17595,4 +18986,1585 @@ class ScriptingEngine extends ChangeNotifier {
     }
     super.dispose();
   }
+}
+
+Future<Object?> _awaitStreamJsValue(Object? v) async {
+  if (v is ScriptingPromise) return await v.future;
+  if (v is Future) return await v;
+  return v;
+}
+
+class _StreamQueueEntry {
+  _StreamQueueEntry({
+    required this.value,
+    required this.size,
+    required this.bytes,
+  });
+
+  final Object? value;
+  final double size;
+  final int bytes;
+}
+
+class _ScReadableStreamReader {
+  _ScReadableStreamReader(this.stream) {
+    closedPromise = ScriptingPromise(closedCompleter.future);
+    if (stream.state == 'closed') {
+      closedCompleter.complete(null);
+    } else if (stream.state == 'errored') {
+      closedCompleter.completeError(
+        ScriptingEngine._wrapStreamError(stream.storedError),
+      );
+    }
+    jsObject = <String, Object?>{
+      '__gb_stream_reader__': 'ReadableStreamDefaultReader',
+      '__gb_getters__': <String, ScriptingCallable>{
+        'closed': ScriptingHostFunction.sync((_) => closedPromise),
+      },
+      'read': ScriptingHostFunction.sync((_) => stream.readFromReader(this)),
+      'cancel': ScriptingHostFunction.sync(
+        (a) => stream.cancelFromReader(this, a.isNotEmpty ? a[0] : null),
+      ),
+      'releaseLock': ScriptingHostFunction.sync((_) {
+        stream.releaseLock(this);
+        return null;
+      }),
+    };
+  }
+
+  final _ScReadableStream stream;
+  bool released = false;
+  final Completer<Object?> closedCompleter = Completer<Object?>();
+  late final ScriptingPromise closedPromise;
+  late final Map<String, Object?> jsObject;
+}
+
+class _ScReadableStream {
+  _ScReadableStream({
+    required this.underlyingSource,
+    required Object? strategy,
+    this.onTick,
+    this.consumeSteps,
+    this.isDisposed,
+    this.onDequeue,
+  }) {
+    final parsed = ScriptingEngine._parseQueuingStrategy(
+      strategy,
+      defaultHighWaterMark: 1.0,
+    );
+    highWaterMark = parsed.highWaterMark;
+    sizeFn = parsed.sizeFn;
+
+    ScriptingCallable? startFn;
+    if (underlyingSource != null) {
+      if (underlyingSource!.containsKey('start') && underlyingSource!['start'] != null) {
+        startFn = ScriptingEngine._asCallable(underlyingSource!['start']);
+        if (startFn == null) {
+          ScriptingEngine._throwJsTypeError('ReadableStream start must be a function');
+        }
+      }
+      if (underlyingSource!.containsKey('pull') && underlyingSource!['pull'] != null) {
+        pullFn = ScriptingEngine._asCallable(underlyingSource!['pull']);
+        if (pullFn == null) {
+          ScriptingEngine._throwJsTypeError('ReadableStream pull must be a function');
+        }
+      }
+      if (underlyingSource!.containsKey('cancel') && underlyingSource!['cancel'] != null) {
+        cancelFn = ScriptingEngine._asCallable(underlyingSource!['cancel']);
+        if (cancelFn == null) {
+          ScriptingEngine._throwJsTypeError('ReadableStream cancel must be a function');
+        }
+      }
+    }
+
+    controllerObj = <String, Object?>{
+      '__gb_stream_controller__': 'ReadableStreamDefaultController',
+      '__gb_getters__': <String, ScriptingCallable>{
+        'desiredSize': ScriptingHostFunction.sync((_) => desiredSize),
+      },
+      'enqueue': ScriptingHostFunction.sync((a) {
+        enqueue(a.isNotEmpty ? a[0] : null);
+        return null;
+      }),
+      'close': ScriptingHostFunction.sync((_) {
+        close();
+        return null;
+      }),
+      'error': ScriptingHostFunction.sync((a) {
+        error(a.isNotEmpty ? a[0] : null);
+        return null;
+      }),
+    };
+
+    jsObject = <String, Object?>{
+      '__gb_stream__': 'ReadableStream',
+      '__gb_readable_stream__': this,
+      '__gb_getters__': <String, ScriptingCallable>{
+        'locked': ScriptingHostFunction.sync((_) => isLocked),
+      },
+      'getReader': ScriptingHostFunction.sync((_) => getReader()),
+      'cancel': ScriptingHostFunction.sync(
+        (a) => cancel(a.isNotEmpty ? a[0] : null),
+      ),
+      'pipeTo': ScriptingHostFunction.sync(
+        (a) => pipeTo(
+          a.isNotEmpty ? a[0] : null,
+          a.length > 1 ? a[1] : null,
+        ),
+      ),
+      'pipeThrough': ScriptingHostFunction.sync(
+        (a) => pipeThrough(
+          a.isNotEmpty ? a[0] : null,
+          a.length > 1 ? a[1] : null,
+        ),
+      ),
+      'tee': ScriptingHostFunction.sync((_) => tee()),
+      'values': ScriptingHostFunction.sync((a) {
+        final opts = a.isNotEmpty && a[0] is Map ? a[0] as Map : null;
+        final preventCancel = opts != null && ScriptingEngine._isTruthy(opts['preventCancel']);
+        return createAsyncIterator(preventCancel: preventCancel);
+      }),
+      'Symbol(Symbol.asyncIterator)': ScriptingHostFunction.sync((_) => createAsyncIterator()),
+    };
+
+    if (startFn != null) {
+      final startRes = startFn.callSync(<Object?>[controllerObj], thisObj: underlyingSource);
+      if (startRes is ScriptingPromise || startRes is Future) {
+        final fut = startRes is ScriptingPromise ? startRes.future : (startRes as Future);
+        fut.then(
+          (_) {
+            if (isDisposed?.call() == true) return;
+            started = true;
+            _callPullIfNeeded();
+          },
+          onError: (Object err, StackTrace _) {
+            if (err is _ScriptingResourceLimitError) return;
+            error(ScriptingEngine._unwrapStreamError(err));
+          },
+        );
+      } else {
+        started = true;
+        if (pullFn != null && _shouldCallPull()) {
+          Future<void>.microtask(() {
+            if (isDisposed?.call() == true) return;
+            _callPullIfNeeded();
+          });
+        }
+      }
+    } else {
+      started = true;
+      if (pullFn != null && _shouldCallPull()) {
+        Future<void>.microtask(() {
+          if (isDisposed?.call() == true) return;
+          _callPullIfNeeded();
+        });
+      }
+    }
+  }
+
+  final Map<dynamic, dynamic>? underlyingSource;
+  final void Function()? onTick;
+  final void Function(int)? consumeSteps;
+  final bool Function()? isDisposed;
+  final void Function()? onDequeue;
+
+  late final double highWaterMark;
+  ScriptingCallable? sizeFn;
+  ScriptingCallable? pullFn;
+  ScriptingCallable? cancelFn;
+
+  String state = 'readable';
+  Object? storedError;
+  bool closeRequested = false;
+  bool started = false;
+  bool pulling = false;
+  bool pullAgain = false;
+  bool disturbed = false;
+
+  final ListQueue<_StreamQueueEntry> queue = ListQueue<_StreamQueueEntry>();
+  double queueTotalSize = 0.0;
+  int queuedBytes = 0;
+
+  _ScReadableStreamReader? reader;
+  final ListQueue<Completer<Object?>> readRequests = ListQueue<Completer<Object?>>();
+
+  late final Map<String, Object?> controllerObj;
+  late final Map<String, Object?> jsObject;
+
+  bool get isLocked => reader != null;
+
+  double? get desiredSize {
+    if (state == 'errored') return null;
+    if (state == 'closed') return 0.0;
+    return highWaterMark - queueTotalSize;
+  }
+
+  bool _shouldCallPull() {
+    if (state != 'readable' || closeRequested || !started || pullFn == null) {
+      return false;
+    }
+    if (reader != null && readRequests.isNotEmpty) return true;
+    final ds = desiredSize;
+    return ds != null && ds > 0;
+  }
+
+  void _callPullIfNeeded() {
+    if (!_shouldCallPull()) return;
+    if (pulling) {
+      pullAgain = true;
+      return;
+    }
+    pulling = true;
+    try {
+      onTick?.call();
+      final res = pullFn!.callSync(<Object?>[controllerObj], thisObj: underlyingSource);
+      if (res is ScriptingPromise || res is Future) {
+        final fut = res is ScriptingPromise ? res.future : (res as Future);
+        fut.then(
+          (_) {
+            pulling = false;
+            if (isDisposed?.call() == true) return;
+            if (pullAgain) {
+              pullAgain = false;
+              _callPullIfNeeded();
+            }
+          },
+          onError: (Object err, StackTrace _) {
+            pulling = false;
+            if (err is _ScriptingResourceLimitError) return;
+            error(ScriptingEngine._unwrapStreamError(err));
+          },
+        );
+      } else {
+        pulling = false;
+        if (pullAgain) {
+          pullAgain = false;
+          Future<void>.microtask(() {
+            if (isDisposed?.call() == true) return;
+            _callPullIfNeeded();
+          });
+        }
+      }
+    } catch (err) {
+      pulling = false;
+      if (err is _ScriptingResourceLimitError) rethrow;
+      error(ScriptingEngine._unwrapStreamError(err));
+    }
+  }
+
+  void _closeStream() {
+    if (state != 'readable') return;
+    state = 'closed';
+    while (readRequests.isNotEmpty) {
+      final req = readRequests.removeFirst();
+      if (!req.isCompleted) {
+        req.complete(const <String, Object?>{'value': null, 'done': true});
+      }
+    }
+    final r = reader;
+    if (r != null && !r.closedCompleter.isCompleted) {
+      r.closedCompleter.complete(null);
+    }
+    onDequeue?.call();
+  }
+
+  void _errorStream(Object? reason) {
+    if (state != 'readable') return;
+    state = 'errored';
+    storedError = reason;
+    queue.clear();
+    queueTotalSize = 0.0;
+    queuedBytes = 0;
+    final wrapped = ScriptingEngine._wrapStreamError(reason);
+    while (readRequests.isNotEmpty) {
+      final req = readRequests.removeFirst();
+      if (!req.isCompleted) {
+        req.completeError(wrapped);
+      }
+    }
+    final r = reader;
+    if (r != null && !r.closedCompleter.isCompleted) {
+      r.closedCompleter.completeError(wrapped);
+    }
+    onDequeue?.call();
+  }
+
+  void enqueue(Object? chunk) {
+    onTick?.call();
+    if (closeRequested || state != 'readable') {
+      ScriptingEngine._throwJsTypeError(
+        'Cannot enqueue chunk into a closed or errored ReadableStream',
+      );
+    }
+    final estBytes = ScriptingEngine._estimateStreamChunkBytes(chunk);
+    if (readRequests.isNotEmpty) {
+      final req = readRequests.removeFirst();
+      if (!req.isCompleted) {
+        req.complete(<String, Object?>{'value': chunk, 'done': false});
+      }
+      _callPullIfNeeded();
+      return;
+    }
+    if (queue.length >= ScriptingEngine._maxStreamQueueEntries ||
+        queuedBytes + estBytes > ScriptingEngine._maxStreamQueueBytes) {
+      ScriptingEngine._throwJsRangeError(
+        'ReadableStream: queue capacity exceeded',
+      );
+    }
+    var chunkSize = 1.0;
+    if (sizeFn != null) {
+      try {
+        final rawSize = sizeFn!.callSync(<Object?>[chunk]);
+        chunkSize = ScriptingEngine._jsToNumber(rawSize).toDouble();
+      } catch (err) {
+        if (err is _ScriptingResourceLimitError) rethrow;
+        _errorStream(ScriptingEngine._unwrapStreamError(err));
+        rethrow;
+      }
+      if (chunkSize.isNaN || chunkSize < 0 || chunkSize.isInfinite) {
+        final rangeErr = ScriptingEngine._makeJsRangeError('Invalid chunk size: $chunkSize');
+        _errorStream(rangeErr);
+        throw _JsThrown(rangeErr);
+      }
+    }
+    queue.addLast(_StreamQueueEntry(value: chunk, size: chunkSize, bytes: estBytes));
+    queueTotalSize += chunkSize;
+    queuedBytes += estBytes;
+    _callPullIfNeeded();
+  }
+
+  void close() {
+    onTick?.call();
+    if (closeRequested || state != 'readable') {
+      ScriptingEngine._throwJsTypeError(
+        'Cannot close a closed or errored ReadableStream',
+      );
+    }
+    closeRequested = true;
+    if (queue.isEmpty) {
+      _closeStream();
+    }
+  }
+
+  void error(Object? reason) {
+    if (state != 'readable') return;
+    _errorStream(reason);
+  }
+
+  Map<String, Object?> getReader() {
+    onTick?.call();
+    if (isLocked) {
+      ScriptingEngine._throwJsTypeError('ReadableStream is already locked to a reader');
+    }
+    final r = _ScReadableStreamReader(this);
+    reader = r;
+    return r.jsObject;
+  }
+
+  ScriptingPromise readFromReader(_ScReadableStreamReader r) {
+    onTick?.call();
+    if (r.released || !identical(reader, r)) {
+      return ScriptingPromise(
+        Future<Object?>.error(
+          _JsThrown(ScriptingEngine._makeJsTypeError('Cannot read from a released reader')),
+        ),
+      );
+    }
+    disturbed = true;
+    if (queue.isNotEmpty) {
+      final entry = queue.removeFirst();
+      queueTotalSize = math.max(0.0, queueTotalSize - entry.size);
+      queuedBytes = math.max(0, queuedBytes - entry.bytes);
+      onDequeue?.call();
+      if (closeRequested && queue.isEmpty) {
+        _closeStream();
+      } else {
+        _callPullIfNeeded();
+      }
+      return ScriptingPromise(
+        Future<Object?>.value(<String, Object?>{'value': entry.value, 'done': false}),
+      );
+    }
+    if (state == 'closed') {
+      return ScriptingPromise(
+        Future<Object?>.value(const <String, Object?>{'value': null, 'done': true}),
+      );
+    }
+    if (state == 'errored') {
+      return ScriptingPromise(
+        Future<Object?>.error(ScriptingEngine._wrapStreamError(storedError)),
+      );
+    }
+    final req = Completer<Object?>();
+    readRequests.addLast(req);
+    _callPullIfNeeded();
+    return ScriptingPromise(req.future);
+  }
+
+  ScriptingPromise _cancelInternal(Object? reason) {
+    onTick?.call();
+    disturbed = true;
+    if (state == 'closed') {
+      return ScriptingPromise(Future<Object?>.value(null));
+    }
+    if (state == 'errored') {
+      return ScriptingPromise(
+        Future<Object?>.error(ScriptingEngine._wrapStreamError(storedError)),
+      );
+    }
+    queue.clear();
+    queueTotalSize = 0.0;
+    queuedBytes = 0;
+    _closeStream();
+    final fn = cancelFn;
+    if (fn == null) {
+      return ScriptingPromise(Future<Object?>.value(null));
+    }
+    return ScriptingPromise(() async {
+      final res = fn.callSync(<Object?>[reason], thisObj: underlyingSource);
+      await _awaitStreamJsValue(res);
+      return null;
+    }());
+  }
+
+  ScriptingPromise cancelFromReader(_ScReadableStreamReader r, Object? reason) {
+    if (r.released || !identical(reader, r)) {
+      return ScriptingPromise(
+        Future<Object?>.error(
+          _JsThrown(ScriptingEngine._makeJsTypeError('Cannot cancel a released reader')),
+        ),
+      );
+    }
+    return _cancelInternal(reason);
+  }
+
+  ScriptingPromise cancel(Object? reason) {
+    if (isLocked) {
+      return ScriptingPromise(
+        Future<Object?>.error(
+          _JsThrown(ScriptingEngine._makeJsTypeError('Cannot cancel a locked ReadableStream')),
+        ),
+      );
+    }
+    return _cancelInternal(reason);
+  }
+
+  void releaseLock(_ScReadableStreamReader r) {
+    if (r.released || !identical(reader, r)) return;
+    r.released = true;
+    reader = null;
+    final releasedErr = _JsThrown(
+      ScriptingEngine._makeJsTypeError('ReadableStream reader lock was released'),
+    );
+    while (readRequests.isNotEmpty) {
+      final req = readRequests.removeFirst();
+      if (!req.isCompleted) {
+        req.completeError(releasedErr);
+      }
+    }
+    if (!r.closedCompleter.isCompleted) {
+      r.closedCompleter.completeError(releasedErr);
+    }
+  }
+
+  ScriptingPromise pipeTo(Object? dest, [Object? options]) {
+    onTick?.call();
+    if (dest is! Map || dest['getWriter'] is! ScriptingCallable) {
+      return ScriptingPromise(
+        Future<Object?>.error(
+          _JsThrown(ScriptingEngine._makeJsTypeError('pipeTo destination must be a WritableStream')),
+        ),
+      );
+    }
+    if (isLocked) {
+      return ScriptingPromise(
+        Future<Object?>.error(
+          _JsThrown(ScriptingEngine._makeJsTypeError('Cannot pipeTo from a locked ReadableStream')),
+        ),
+      );
+    }
+    final destWritable = dest['__gb_writable_stream__'] is _ScWritableStream
+        ? dest['__gb_writable_stream__'] as _ScWritableStream
+        : null;
+    if (destWritable != null && destWritable.isLocked) {
+      return ScriptingPromise(
+        Future<Object?>.error(
+          _JsThrown(ScriptingEngine._makeJsTypeError('Cannot pipeTo a locked WritableStream')),
+        ),
+      );
+    }
+    final opts = options is Map ? options : const <String, Object?>{};
+    final preventClose = ScriptingEngine._isTruthy(opts['preventClose']);
+    final preventAbort = ScriptingEngine._isTruthy(opts['preventAbort']);
+    final preventCancel = ScriptingEngine._isTruthy(opts['preventCancel']);
+    final signal = opts['signal'] is Map ? opts['signal'] as Map : null;
+
+    final readerObj = getReader();
+    final Object? writerObj;
+    try {
+      writerObj = (dest['getWriter'] as ScriptingCallable).callSync(const [], thisObj: dest);
+    } catch (err) {
+      (readerObj['releaseLock'] as ScriptingCallable).callSync(const [], thisObj: readerObj);
+      if (err is _ScriptingResourceLimitError) rethrow;
+      return ScriptingPromise(Future<Object?>.error(err));
+    }
+    if (writerObj is! Map) {
+      (readerObj['releaseLock'] as ScriptingCallable).callSync(const [], thisObj: readerObj);
+      return ScriptingPromise(
+        Future<Object?>.error(
+          _JsThrown(ScriptingEngine._makeJsTypeError('WritableStream.getWriter() did not return a writer')),
+        ),
+      );
+    }
+    final writerMap = writerObj;
+
+    final readerRead = readerObj['read'] as ScriptingCallable;
+    final readerCancel = readerObj['cancel'] as ScriptingCallable;
+    final readerRelease = readerObj['releaseLock'] as ScriptingCallable;
+    final writerWrite = writerMap['write'] as ScriptingCallable;
+    final writerClose = writerMap['close'] as ScriptingCallable;
+    final writerAbort = writerMap['abort'] as ScriptingCallable;
+    final writerRelease = writerMap['releaseLock'] as ScriptingCallable;
+
+    Object? readWriterReady() {
+      final getters = writerMap['__gb_getters__'];
+      if (getters is Map && getters['ready'] is ScriptingCallable) {
+        return (getters['ready'] as ScriptingCallable).callSync(const [], thisObj: writerMap);
+      }
+      return writerMap['ready'];
+    }
+
+    return ScriptingPromise(() async {
+      try {
+        while (true) {
+          if (isDisposed?.call() == true) break;
+          onTick?.call();
+          if (signal != null && signal['aborted'] == true) {
+            final reason = signal['reason'] ?? ScriptingEngine._makeAbortReason(null);
+            if (!preventAbort) {
+              try {
+                await _awaitStreamJsValue(writerAbort.callSync(<Object?>[reason], thisObj: writerObj));
+              } catch (_) {}
+            }
+            if (!preventCancel) {
+              try {
+                await _awaitStreamJsValue(readerCancel.callSync(<Object?>[reason], thisObj: readerObj));
+              } catch (_) {}
+            }
+            throw ScriptingEngine._wrapStreamError(reason);
+          }
+
+          try {
+            await _awaitStreamJsValue(readWriterReady());
+          } catch (writeErr) {
+            if (writeErr is _ScriptingResourceLimitError) rethrow;
+            if (!preventCancel) {
+              try {
+                await _awaitStreamJsValue(
+                  readerCancel.callSync(
+                    <Object?>[ScriptingEngine._unwrapStreamError(writeErr)],
+                    thisObj: readerObj,
+                  ),
+                );
+              } catch (_) {}
+            }
+            rethrow;
+          }
+
+          final Object? step;
+          try {
+            step = await _awaitStreamJsValue(readerRead.callSync(const [], thisObj: readerObj));
+          } catch (readErr) {
+            if (readErr is _ScriptingResourceLimitError) rethrow;
+            if (!preventAbort) {
+              try {
+                await _awaitStreamJsValue(
+                  writerAbort.callSync(
+                    <Object?>[ScriptingEngine._unwrapStreamError(readErr)],
+                    thisObj: writerObj,
+                  ),
+                );
+              } catch (_) {}
+            }
+            rethrow;
+          }
+
+          if (step is! Map || ScriptingEngine._isTruthy(step['done'])) {
+            if (!preventClose) {
+              await _awaitStreamJsValue(writerClose.callSync(const [], thisObj: writerObj));
+            }
+            return null;
+          }
+
+          try {
+            await _awaitStreamJsValue(
+              writerWrite.callSync(<Object?>[step['value']], thisObj: writerObj),
+            );
+          } catch (writeErr) {
+            if (writeErr is _ScriptingResourceLimitError) rethrow;
+            if (!preventCancel) {
+              try {
+                await _awaitStreamJsValue(
+                  readerCancel.callSync(
+                    <Object?>[ScriptingEngine._unwrapStreamError(writeErr)],
+                    thisObj: readerObj,
+                  ),
+                );
+              } catch (_) {}
+            }
+            rethrow;
+          }
+        }
+        return null;
+      } finally {
+        try {
+          readerRelease.callSync(const [], thisObj: readerObj);
+        } catch (_) {}
+        try {
+          writerRelease.callSync(const [], thisObj: writerObj);
+        } catch (_) {}
+      }
+    }());
+  }
+
+  Object? pipeThrough(Object? transform, [Object? options]) {
+    onTick?.call();
+    if (transform is! Map || transform['readable'] == null || transform['writable'] == null) {
+      ScriptingEngine._throwJsTypeError(
+        'pipeThrough requires a transform object with readable and writable streams',
+      );
+    }
+    if (isLocked) {
+      ScriptingEngine._throwJsTypeError('Cannot pipeThrough a locked ReadableStream');
+    }
+    final writable = transform['writable'];
+    if (writable is Map && writable['__gb_writable_stream__'] is _ScWritableStream) {
+      if ((writable['__gb_writable_stream__'] as _ScWritableStream).isLocked) {
+        ScriptingEngine._throwJsTypeError('pipeThrough writable stream is locked');
+      }
+    }
+    pipeTo(writable, options);
+    return transform['readable'];
+  }
+
+  List<Object?> tee() {
+    onTick?.call();
+    if (isLocked) {
+      ScriptingEngine._throwJsTypeError('Cannot tee a locked ReadableStream');
+    }
+    final parentReaderObj = getReader();
+    final parentRead = parentReaderObj['read'] as ScriptingCallable;
+    final parentCancel = parentReaderObj['cancel'] as ScriptingCallable;
+    final parentRelease = parentReaderObj['releaseLock'] as ScriptingCallable;
+
+    var reading = false;
+    var readAgain = false;
+    var canceled1 = false;
+    var canceled2 = false;
+    Object? reason1;
+    Object? reason2;
+    final cancelCompleter = Completer<Object?>();
+    late _ScReadableStream branch1;
+    late _ScReadableStream branch2;
+
+    void pullAlgorithm() {
+      if (reading) {
+        readAgain = true;
+        return;
+      }
+      reading = true;
+      () async {
+        try {
+          onTick?.call();
+          final step = await _awaitStreamJsValue(
+            parentRead.callSync(const [], thisObj: parentReaderObj),
+          );
+          reading = false;
+          if (isDisposed?.call() == true) return;
+          if (step is! Map || ScriptingEngine._isTruthy(step['done'])) {
+            if (!canceled1 && branch1.state == 'readable' && !branch1.closeRequested) {
+              branch1.close();
+            }
+            if (!canceled2 && branch2.state == 'readable' && !branch2.closeRequested) {
+              branch2.close();
+            }
+            if (!cancelCompleter.isCompleted) cancelCompleter.complete(null);
+            parentRelease.callSync(const [], thisObj: parentReaderObj);
+            return;
+          }
+          final chunk = step['value'];
+          final needAgain = readAgain;
+          readAgain = false;
+          if (!canceled1 && branch1.state == 'readable' && !branch1.closeRequested) {
+            branch1.enqueue(chunk);
+          }
+          if (!canceled2 && branch2.state == 'readable' && !branch2.closeRequested) {
+            branch2.enqueue(chunk);
+          }
+          if (needAgain) {
+            pullAlgorithm();
+          }
+        } catch (err) {
+          reading = false;
+          if (err is _ScriptingResourceLimitError) rethrow;
+          final jsErr = ScriptingEngine._unwrapStreamError(err);
+          branch1.error(jsErr);
+          branch2.error(jsErr);
+          if (!cancelCompleter.isCompleted) {
+            cancelCompleter.completeError(ScriptingEngine._wrapStreamError(jsErr));
+          }
+        }
+      }();
+    }
+
+    ScriptingPromise cancelBranch(int which, Object? reason) {
+      if (which == 1) {
+        canceled1 = true;
+        reason1 = reason;
+      } else {
+        canceled2 = true;
+        reason2 = reason;
+      }
+      if (canceled1 && canceled2 && !cancelCompleter.isCompleted) {
+        () async {
+          try {
+            await _awaitStreamJsValue(
+              parentCancel.callSync(<Object?>[<Object?>[reason1, reason2]], thisObj: parentReaderObj),
+            );
+            parentRelease.callSync(const [], thisObj: parentReaderObj);
+            if (!cancelCompleter.isCompleted) cancelCompleter.complete(null);
+          } catch (err) {
+            if (!cancelCompleter.isCompleted) cancelCompleter.completeError(err);
+          }
+        }();
+      }
+      return ScriptingPromise(cancelCompleter.future);
+    }
+
+    branch1 = _ScReadableStream(
+      underlyingSource: <String, Object?>{
+        'pull': ScriptingHostFunction.sync((_) {
+          pullAlgorithm();
+          return null;
+        }),
+        'cancel': ScriptingHostFunction.sync(
+          (a) => cancelBranch(1, a.isNotEmpty ? a[0] : null),
+        ),
+      },
+      strategy: null,
+      onTick: onTick,
+      consumeSteps: consumeSteps,
+      isDisposed: isDisposed,
+    );
+    branch2 = _ScReadableStream(
+      underlyingSource: <String, Object?>{
+        'pull': ScriptingHostFunction.sync((_) {
+          pullAlgorithm();
+          return null;
+        }),
+        'cancel': ScriptingHostFunction.sync(
+          (a) => cancelBranch(2, a.isNotEmpty ? a[0] : null),
+        ),
+      },
+      strategy: null,
+      onTick: onTick,
+      consumeSteps: consumeSteps,
+      isDisposed: isDisposed,
+    );
+
+    return <Object?>[branch1.jsObject, branch2.jsObject];
+  }
+
+  Map<String, Object?> createAsyncIterator({bool preventCancel = false}) {
+    final readerObj = getReader();
+    final readFn = readerObj['read'] as ScriptingCallable;
+    final cancelFnObj = readerObj['cancel'] as ScriptingCallable;
+    final releaseFn = readerObj['releaseLock'] as ScriptingCallable;
+    var finished = false;
+    late final Map<String, Object?> iter;
+    iter = <String, Object?>{
+      'Symbol(Symbol.asyncIterator)': ScriptingHostFunction.sync((_) => iter),
+      'next': ScriptingHostFunction.sync((_) {
+        if (finished) {
+          return ScriptingPromise(
+            Future<Object?>.value(const <String, Object?>{'value': null, 'done': true}),
+          );
+        }
+        return ScriptingPromise(() async {
+          try {
+            final step = await _awaitStreamJsValue(
+              readFn.callSync(const [], thisObj: readerObj),
+            );
+            if (step is! Map || ScriptingEngine._isTruthy(step['done'])) {
+              finished = true;
+              releaseFn.callSync(const [], thisObj: readerObj);
+              return const <String, Object?>{'value': null, 'done': true};
+            }
+            return step;
+          } catch (err) {
+            finished = true;
+            try {
+              releaseFn.callSync(const [], thisObj: readerObj);
+            } catch (_) {}
+            rethrow;
+          }
+        }());
+      }),
+      'return': ScriptingHostFunction.sync((a) {
+        final retVal = a.isNotEmpty ? a[0] : null;
+        if (finished) {
+          return ScriptingPromise(
+            Future<Object?>.value(<String, Object?>{'value': retVal, 'done': true}),
+          );
+        }
+        finished = true;
+        return ScriptingPromise(() async {
+          try {
+            if (!preventCancel) {
+              await _awaitStreamJsValue(
+                cancelFnObj.callSync(<Object?>[retVal], thisObj: readerObj),
+              );
+            }
+          } finally {
+            try {
+              releaseFn.callSync(const [], thisObj: readerObj);
+            } catch (_) {}
+          }
+          return <String, Object?>{'value': retVal, 'done': true};
+        }());
+      }),
+    };
+    return iter;
+  }
+}
+
+class _WriteQueueEntry {
+  _WriteQueueEntry({
+    required this.isClose,
+    required this.chunk,
+    required this.size,
+    required this.bytes,
+    required this.completer,
+  });
+
+  final bool isClose;
+  final Object? chunk;
+  final double size;
+  final int bytes;
+  final Completer<Object?> completer;
+}
+
+class _ScWritableStreamWriter {
+  _ScWritableStreamWriter(this.stream) {
+    closedPromise = ScriptingPromise(closedCompleter.future);
+    readyPromise = ScriptingPromise(readyCompleter.future);
+    if (stream.state == 'closed') {
+      closedCompleter.complete(null);
+      readyCompleter.complete(null);
+    } else if (stream.state == 'errored') {
+      final wrapped = ScriptingEngine._wrapStreamError(stream.storedError);
+      closedCompleter.completeError(wrapped);
+      readyCompleter.completeError(wrapped);
+    } else {
+      final ds = stream.desiredSize;
+      if (ds != null && ds > 0) {
+        readyCompleter.complete(null);
+      }
+    }
+    jsObject = <String, Object?>{
+      '__gb_stream_writer__': 'WritableStreamDefaultWriter',
+      '__gb_getters__': <String, ScriptingCallable>{
+        'desiredSize': ScriptingHostFunction.sync(
+          (_) => released ? null : stream.desiredSize,
+        ),
+        'ready': ScriptingHostFunction.sync((_) => readyPromise),
+        'closed': ScriptingHostFunction.sync((_) => closedPromise),
+      },
+      'write': ScriptingHostFunction.sync(
+        (a) => stream.writeFromWriter(this, a.isNotEmpty ? a[0] : null),
+      ),
+      'close': ScriptingHostFunction.sync((_) => stream.closeFromWriter(this)),
+      'abort': ScriptingHostFunction.sync(
+        (a) => stream.abortFromWriter(this, a.isNotEmpty ? a[0] : null),
+      ),
+      'releaseLock': ScriptingHostFunction.sync((_) {
+        stream.releaseLock(this);
+        return null;
+      }),
+    };
+  }
+
+  final _ScWritableStream stream;
+  bool released = false;
+  Completer<Object?> closedCompleter = Completer<Object?>();
+  late ScriptingPromise closedPromise;
+  Completer<Object?> readyCompleter = Completer<Object?>();
+  late ScriptingPromise readyPromise;
+  late final Map<String, Object?> jsObject;
+
+  void resetReadyPending() {
+    if (readyCompleter.isCompleted) {
+      readyCompleter = Completer<Object?>();
+      readyPromise = ScriptingPromise(readyCompleter.future);
+    }
+  }
+
+  void resolveReady() {
+    if (!readyCompleter.isCompleted) {
+      readyCompleter.complete(null);
+    }
+  }
+
+  void rejectReady(Object wrappedErr) {
+    if (!readyCompleter.isCompleted) {
+      readyCompleter.completeError(wrappedErr);
+    } else {
+      readyCompleter = Completer<Object?>()..completeError(wrappedErr);
+      readyPromise = ScriptingPromise(readyCompleter.future);
+    }
+  }
+}
+
+class _ScWritableStream {
+  _ScWritableStream({
+    required this.underlyingSink,
+    required Object? strategy,
+    this.controllerSignal,
+    this.triggerAbortSignal,
+    this.onTick,
+    this.consumeSteps,
+    this.isDisposed,
+  }) {
+    final parsed = ScriptingEngine._parseQueuingStrategy(
+      strategy,
+      defaultHighWaterMark: 1.0,
+    );
+    highWaterMark = parsed.highWaterMark;
+    sizeFn = parsed.sizeFn;
+
+    ScriptingCallable? startFn;
+    if (underlyingSink != null) {
+      if (underlyingSink!.containsKey('start') && underlyingSink!['start'] != null) {
+        startFn = ScriptingEngine._asCallable(underlyingSink!['start']);
+        if (startFn == null) {
+          ScriptingEngine._throwJsTypeError('WritableStream start must be a function');
+        }
+      }
+      if (underlyingSink!.containsKey('write') && underlyingSink!['write'] != null) {
+        writeFn = ScriptingEngine._asCallable(underlyingSink!['write']);
+        if (writeFn == null) {
+          ScriptingEngine._throwJsTypeError('WritableStream write must be a function');
+        }
+      }
+      if (underlyingSink!.containsKey('close') && underlyingSink!['close'] != null) {
+        closeFn = ScriptingEngine._asCallable(underlyingSink!['close']);
+        if (closeFn == null) {
+          ScriptingEngine._throwJsTypeError('WritableStream close must be a function');
+        }
+      }
+      if (underlyingSink!.containsKey('abort') && underlyingSink!['abort'] != null) {
+        abortFn = ScriptingEngine._asCallable(underlyingSink!['abort']);
+        if (abortFn == null) {
+          ScriptingEngine._throwJsTypeError('WritableStream abort must be a function');
+        }
+      }
+    }
+
+    controllerObj = <String, Object?>{
+      '__gb_stream_controller__': 'WritableStreamDefaultController',
+      if (controllerSignal != null) 'signal': controllerSignal,
+      'error': ScriptingHostFunction.sync((a) {
+        error(a.isNotEmpty ? a[0] : null);
+        return null;
+      }),
+    };
+
+    jsObject = <String, Object?>{
+      '__gb_stream__': 'WritableStream',
+      '__gb_writable_stream__': this,
+      '__gb_getters__': <String, ScriptingCallable>{
+        'locked': ScriptingHostFunction.sync((_) => isLocked),
+      },
+      'getWriter': ScriptingHostFunction.sync((_) => getWriter()),
+      'abort': ScriptingHostFunction.sync(
+        (a) => abort(a.isNotEmpty ? a[0] : null),
+      ),
+      'close': ScriptingHostFunction.sync((_) => close()),
+    };
+
+    if (startFn != null) {
+      final startRes = startFn.callSync(<Object?>[controllerObj], thisObj: underlyingSink);
+      if (startRes is ScriptingPromise || startRes is Future) {
+        final fut = startRes is ScriptingPromise ? startRes.future : (startRes as Future);
+        fut.then(
+          (_) {
+            if (isDisposed?.call() == true) return;
+            started = true;
+            _advanceQueue();
+          },
+          onError: (Object err, StackTrace _) {
+            if (err is _ScriptingResourceLimitError) return;
+            error(ScriptingEngine._unwrapStreamError(err));
+          },
+        );
+      } else {
+        started = true;
+      }
+    } else {
+      started = true;
+    }
+  }
+
+  final Map<dynamic, dynamic>? underlyingSink;
+  final Map<String, Object?>? controllerSignal;
+  final void Function([Object? reason])? triggerAbortSignal;
+  final void Function()? onTick;
+  final void Function(int)? consumeSteps;
+  final bool Function()? isDisposed;
+
+  late final double highWaterMark;
+  ScriptingCallable? sizeFn;
+  ScriptingCallable? writeFn;
+  ScriptingCallable? closeFn;
+  ScriptingCallable? abortFn;
+
+  String state = 'writable';
+  Object? storedError;
+  bool started = false;
+  bool closeQueued = false;
+  bool advancing = false;
+
+  final ListQueue<_WriteQueueEntry> queue = ListQueue<_WriteQueueEntry>();
+  double queueTotalSize = 0.0;
+  int queuedBytes = 0;
+
+  _ScWritableStreamWriter? writer;
+
+  late final Map<String, Object?> controllerObj;
+  late final Map<String, Object?> jsObject;
+
+  bool get isLocked => writer != null;
+
+  double? get desiredSize {
+    if (state == 'errored') return null;
+    if (state == 'closed') return 0.0;
+    return highWaterMark - queueTotalSize;
+  }
+
+  void _updateReady() {
+    final w = writer;
+    if (w == null || w.released) return;
+    if (state == 'errored') {
+      w.rejectReady(ScriptingEngine._wrapStreamError(storedError));
+      return;
+    }
+    if (state == 'closed') {
+      w.resolveReady();
+      return;
+    }
+    final ds = desiredSize;
+    if (ds != null && ds > 0) {
+      w.resolveReady();
+    } else {
+      w.resetReadyPending();
+    }
+  }
+
+  void error(Object? reason) {
+    if (state != 'writable') return;
+    state = 'errored';
+    storedError = reason;
+    triggerAbortSignal?.call(reason);
+    final wrapped = ScriptingEngine._wrapStreamError(reason);
+    while (queue.isNotEmpty) {
+      final entry = queue.removeFirst();
+      if (!entry.completer.isCompleted) {
+        entry.completer.completeError(wrapped);
+      }
+    }
+    queueTotalSize = 0.0;
+    queuedBytes = 0;
+    final w = writer;
+    if (w != null && !w.released) {
+      w.rejectReady(wrapped);
+      if (!w.closedCompleter.isCompleted) {
+        w.closedCompleter.completeError(wrapped);
+      }
+    }
+  }
+
+  Map<String, Object?> getWriter() {
+    onTick?.call();
+    if (isLocked) {
+      ScriptingEngine._throwJsTypeError('WritableStream is already locked to a writer');
+    }
+    final w = _ScWritableStreamWriter(this);
+    writer = w;
+    return w.jsObject;
+  }
+
+  void releaseLock(_ScWritableStreamWriter w) {
+    if (w.released || !identical(writer, w)) return;
+    w.released = true;
+    writer = null;
+    final releasedErr = _JsThrown(
+      ScriptingEngine._makeJsTypeError('WritableStream writer lock was released'),
+    );
+    if (!w.readyCompleter.isCompleted) {
+      w.readyCompleter.completeError(releasedErr);
+    }
+    if (!w.closedCompleter.isCompleted) {
+      w.closedCompleter.completeError(releasedErr);
+    }
+  }
+
+  ScriptingPromise writeFromWriter(_ScWritableStreamWriter w, Object? chunk) {
+    onTick?.call();
+    if (w.released || !identical(writer, w)) {
+      return ScriptingPromise(
+        Future<Object?>.error(
+          _JsThrown(ScriptingEngine._makeJsTypeError('Cannot write to a released writer')),
+        ),
+      );
+    }
+    if (state == 'errored') {
+      return ScriptingPromise(
+        Future<Object?>.error(ScriptingEngine._wrapStreamError(storedError)),
+      );
+    }
+    if (state != 'writable' || closeQueued) {
+      return ScriptingPromise(
+        Future<Object?>.error(
+          _JsThrown(
+            ScriptingEngine._makeJsTypeError('Cannot write to a closed or closing WritableStream'),
+          ),
+        ),
+      );
+    }
+    final estBytes = ScriptingEngine._estimateStreamChunkBytes(chunk);
+    if (queue.length >= ScriptingEngine._maxStreamQueueEntries ||
+        queuedBytes + estBytes > ScriptingEngine._maxStreamQueueBytes) {
+      return ScriptingPromise(
+        Future<Object?>.error(
+          _JsThrown(ScriptingEngine._makeJsRangeError('WritableStream: queue capacity exceeded')),
+        ),
+      );
+    }
+    var chunkSize = 1.0;
+    if (sizeFn != null) {
+      try {
+        final rawSize = sizeFn!.callSync(<Object?>[chunk]);
+        chunkSize = ScriptingEngine._jsToNumber(rawSize).toDouble();
+      } catch (err) {
+        if (err is _ScriptingResourceLimitError) rethrow;
+        final jsErr = ScriptingEngine._unwrapStreamError(err);
+        error(jsErr);
+        return ScriptingPromise(Future<Object?>.error(ScriptingEngine._wrapStreamError(jsErr)));
+      }
+      if (chunkSize.isNaN || chunkSize < 0 || chunkSize.isInfinite) {
+        final rangeErr = ScriptingEngine._makeJsRangeError('Invalid chunk size: $chunkSize');
+        error(rangeErr);
+        return ScriptingPromise(Future<Object?>.error(_JsThrown(rangeErr)));
+      }
+    }
+    final completer = Completer<Object?>();
+    queue.addLast(_WriteQueueEntry(
+      isClose: false,
+      chunk: chunk,
+      size: chunkSize,
+      bytes: estBytes,
+      completer: completer,
+    ));
+    queueTotalSize += chunkSize;
+    queuedBytes += estBytes;
+    _updateReady();
+    _advanceQueue();
+    return ScriptingPromise(completer.future);
+  }
+
+  ScriptingPromise _enqueueClose() {
+    onTick?.call();
+    if (state == 'errored') {
+      return ScriptingPromise(
+        Future<Object?>.error(ScriptingEngine._wrapStreamError(storedError)),
+      );
+    }
+    if (state != 'writable' || closeQueued) {
+      return ScriptingPromise(
+        Future<Object?>.error(
+          _JsThrown(ScriptingEngine._makeJsTypeError('WritableStream is already closed or closing')),
+        ),
+      );
+    }
+    closeQueued = true;
+    final completer = Completer<Object?>();
+    queue.addLast(_WriteQueueEntry(
+      isClose: true,
+      chunk: null,
+      size: 0.0,
+      bytes: 0,
+      completer: completer,
+    ));
+    _advanceQueue();
+    return ScriptingPromise(completer.future);
+  }
+
+  ScriptingPromise closeFromWriter(_ScWritableStreamWriter w) {
+    if (w.released || !identical(writer, w)) {
+      return ScriptingPromise(
+        Future<Object?>.error(
+          _JsThrown(ScriptingEngine._makeJsTypeError('Cannot close a released writer')),
+        ),
+      );
+    }
+    return _enqueueClose();
+  }
+
+  ScriptingPromise close() {
+    if (isLocked) {
+      return ScriptingPromise(
+        Future<Object?>.error(
+          _JsThrown(ScriptingEngine._makeJsTypeError('Cannot close a locked WritableStream')),
+        ),
+      );
+    }
+    return _enqueueClose();
+  }
+
+  ScriptingPromise _abortInternal(Object? reason) {
+    onTick?.call();
+    if (state == 'closed') {
+      return ScriptingPromise(Future<Object?>.value(null));
+    }
+    if (state == 'errored') {
+      return ScriptingPromise(
+        Future<Object?>.error(ScriptingEngine._wrapStreamError(storedError)),
+      );
+    }
+    final abortReason = reason ??
+        ScriptingEngine._makeAbortReason(
+          null,
+          defaultName: 'AbortError',
+          defaultMessage: 'WritableStream aborted',
+        );
+    error(abortReason);
+    final fn = abortFn;
+    if (fn == null) {
+      return ScriptingPromise(Future<Object?>.value(null));
+    }
+    return ScriptingPromise(() async {
+      final res = fn.callSync(<Object?>[abortReason], thisObj: underlyingSink);
+      await _awaitStreamJsValue(res);
+      return null;
+    }());
+  }
+
+  ScriptingPromise abortFromWriter(_ScWritableStreamWriter w, Object? reason) {
+    if (w.released || !identical(writer, w)) {
+      return ScriptingPromise(
+        Future<Object?>.error(
+          _JsThrown(ScriptingEngine._makeJsTypeError('Cannot abort a released writer')),
+        ),
+      );
+    }
+    return _abortInternal(reason);
+  }
+
+  ScriptingPromise abort(Object? reason) {
+    if (isLocked) {
+      return ScriptingPromise(
+        Future<Object?>.error(
+          _JsThrown(ScriptingEngine._makeJsTypeError('Cannot abort a locked WritableStream')),
+        ),
+      );
+    }
+    return _abortInternal(reason);
+  }
+
+  void _advanceQueue() {
+    if (!started || advancing || state != 'writable' || queue.isEmpty) return;
+    advancing = true;
+    () async {
+      try {
+        while (state == 'writable' && queue.isNotEmpty) {
+          if (isDisposed?.call() == true) break;
+          onTick?.call();
+          final entry = queue.removeFirst();
+          if (entry.isClose) {
+            try {
+              if (closeFn != null) {
+                final res = closeFn!.callSync(const [], thisObj: underlyingSink);
+                await _awaitStreamJsValue(res);
+              }
+              if (state == 'writable') {
+                state = 'closed';
+                if (!entry.completer.isCompleted) entry.completer.complete(null);
+                final w = writer;
+                if (w != null && !w.released) {
+                  w.resolveReady();
+                  if (!w.closedCompleter.isCompleted) w.closedCompleter.complete(null);
+                }
+              } else if (!entry.completer.isCompleted) {
+                entry.completer.completeError(
+                  ScriptingEngine._wrapStreamError(storedError),
+                );
+              }
+            } catch (err) {
+              if (err is _ScriptingResourceLimitError) rethrow;
+              final jsErr = ScriptingEngine._unwrapStreamError(err);
+              error(jsErr);
+              if (!entry.completer.isCompleted) {
+                entry.completer.completeError(ScriptingEngine._wrapStreamError(jsErr));
+              }
+            }
+            break;
+          }
+
+          try {
+            if (writeFn != null) {
+              final res = writeFn!.callSync(
+                <Object?>[entry.chunk, controllerObj],
+                thisObj: underlyingSink,
+              );
+              await _awaitStreamJsValue(res);
+            }
+            queueTotalSize = math.max(0.0, queueTotalSize - entry.size);
+            queuedBytes = math.max(0, queuedBytes - entry.bytes);
+            if (!entry.completer.isCompleted) entry.completer.complete(null);
+            _updateReady();
+          } catch (err) {
+            if (err is _ScriptingResourceLimitError) rethrow;
+            final jsErr = ScriptingEngine._unwrapStreamError(err);
+            error(jsErr);
+            if (!entry.completer.isCompleted) {
+              entry.completer.completeError(ScriptingEngine._wrapStreamError(jsErr));
+            }
+            break;
+          }
+        }
+      } finally {
+        advancing = false;
+      }
+    }();
+  }
+}
+
+class _ScTransformStream {
+  _ScTransformStream({
+    required Map<dynamic, dynamic>? transformer,
+    required Object? writableStrategy,
+    required Object? readableStrategy,
+    Map<String, Object?>? writableSignal,
+    void Function([Object? reason])? triggerWritableAbort,
+    this.onTick,
+    this.consumeSteps,
+    this.isDisposed,
+  }) {
+    ScriptingCallable? startFn;
+    ScriptingCallable? transformFn;
+    ScriptingCallable? flushFn;
+
+    if (transformer != null) {
+      if (transformer.containsKey('start') && transformer['start'] != null) {
+        startFn = ScriptingEngine._asCallable(transformer['start']);
+        if (startFn == null) {
+          ScriptingEngine._throwJsTypeError('TransformStream start must be a function');
+        }
+      }
+      if (transformer.containsKey('transform') && transformer['transform'] != null) {
+        transformFn = ScriptingEngine._asCallable(transformer['transform']);
+        if (transformFn == null) {
+          ScriptingEngine._throwJsTypeError('TransformStream transform must be a function');
+        }
+      }
+      if (transformer.containsKey('flush') && transformer['flush'] != null) {
+        flushFn = ScriptingEngine._asCallable(transformer['flush']);
+        if (flushFn == null) {
+          ScriptingEngine._throwJsTypeError('TransformStream flush must be a function');
+        }
+      }
+    }
+
+    Completer<void>? backpressureWaiter;
+    final startCompleter = Completer<void>();
+
+    void maybeReleaseBackpressure() {
+      final w = backpressureWaiter;
+      if (w != null && !w.isCompleted) {
+        if (readable.state != 'readable' ||
+            (readable.queue.length < 256 &&
+                readable.queuedBytes < ScriptingEngine._maxStreamQueueBytes ~/ 2)) {
+          backpressureWaiter = null;
+          w.complete();
+        }
+      }
+    }
+
+    late final Map<String, Object?> transformControllerObj;
+
+    readable = _ScReadableStream(
+      underlyingSource: <String, Object?>{
+        'start': ScriptingHostFunction.sync((_) => ScriptingPromise(startCompleter.future)),
+        'cancel': ScriptingHostFunction.sync((a) {
+          final reason = a.isNotEmpty ? a[0] : null;
+          writable.error(reason);
+          maybeReleaseBackpressure();
+          return null;
+        }),
+      },
+      strategy: readableStrategy,
+      onTick: onTick,
+      consumeSteps: consumeSteps,
+      isDisposed: isDisposed,
+      onDequeue: maybeReleaseBackpressure,
+    );
+
+    transformControllerObj = <String, Object?>{
+      '__gb_stream_controller__': 'TransformStreamDefaultController',
+      '__gb_getters__': <String, ScriptingCallable>{
+        'desiredSize': ScriptingHostFunction.sync((_) => readable.desiredSize),
+      },
+      'enqueue': ScriptingHostFunction.sync((a) {
+        readable.enqueue(a.isNotEmpty ? a[0] : null);
+        return null;
+      }),
+      'terminate': ScriptingHostFunction.sync((_) {
+        if (readable.state == 'readable' && !readable.closeRequested) {
+          readable.close();
+        }
+        writable.error(
+          ScriptingEngine._makeJsTypeError('TransformStream has been terminated'),
+        );
+        maybeReleaseBackpressure();
+        return null;
+      }),
+      'error': ScriptingHostFunction.sync((a) {
+        final reason = a.isNotEmpty ? a[0] : null;
+        readable.error(reason);
+        writable.error(reason);
+        maybeReleaseBackpressure();
+        return null;
+      }),
+    };
+
+    writable = _ScWritableStream(
+      underlyingSink: <String, Object?>{
+        'start': ScriptingHostFunction.sync((_) => ScriptingPromise(startCompleter.future)),
+        'write': ScriptingHostFunction.async((a) async {
+          onTick?.call();
+          final chunk = a.isNotEmpty ? a[0] : null;
+          if (readable.state == 'errored') {
+            throw ScriptingEngine._wrapStreamError(readable.storedError);
+          }
+          if (readable.state == 'closed' || readable.closeRequested) {
+            ScriptingEngine._throwJsTypeError(
+              'Cannot write to a TransformStream whose readable side is closed',
+            );
+          }
+          if (readable.queue.length >= 256 ||
+              readable.queuedBytes >= ScriptingEngine._maxStreamQueueBytes ~/ 2) {
+            backpressureWaiter ??= Completer<void>();
+            await backpressureWaiter!.future;
+            if (readable.state == 'errored') {
+              throw ScriptingEngine._wrapStreamError(readable.storedError);
+            }
+            if (readable.state == 'closed' || readable.closeRequested) {
+              ScriptingEngine._throwJsTypeError(
+                'Cannot write to a TransformStream whose readable side is closed',
+              );
+            }
+          }
+          try {
+            if (transformFn == null) {
+              readable.enqueue(chunk);
+            } else {
+              final res = transformFn.callSync(
+                <Object?>[chunk, transformControllerObj],
+                thisObj: transformer,
+              );
+              await _awaitStreamJsValue(res);
+            }
+          } catch (err) {
+            if (err is _ScriptingResourceLimitError) rethrow;
+            readable.error(ScriptingEngine._unwrapStreamError(err));
+            rethrow;
+          }
+          return null;
+        }),
+        'close': ScriptingHostFunction.async((_) async {
+          onTick?.call();
+          try {
+            if (flushFn != null) {
+              final res = flushFn.callSync(
+                <Object?>[transformControllerObj],
+                thisObj: transformer,
+              );
+              await _awaitStreamJsValue(res);
+            }
+            if (readable.state == 'readable' && !readable.closeRequested) {
+              readable.close();
+            }
+          } catch (err) {
+            if (err is _ScriptingResourceLimitError) rethrow;
+            readable.error(ScriptingEngine._unwrapStreamError(err));
+            rethrow;
+          }
+          return null;
+        }),
+        'abort': ScriptingHostFunction.sync((a) {
+          final reason = a.isNotEmpty ? a[0] : null;
+          readable.error(reason);
+          maybeReleaseBackpressure();
+          return null;
+        }),
+      },
+      strategy: writableStrategy,
+      controllerSignal: writableSignal,
+      triggerAbortSignal: triggerWritableAbort,
+      onTick: onTick,
+      consumeSteps: consumeSteps,
+      isDisposed: isDisposed,
+    );
+
+    if (startFn != null) {
+      final startRes = startFn.callSync(
+        <Object?>[transformControllerObj],
+        thisObj: transformer,
+      );
+      if (startRes is ScriptingPromise || startRes is Future) {
+        final fut = startRes is ScriptingPromise ? startRes.future : (startRes as Future);
+        fut.then(
+          (_) {
+            if (!startCompleter.isCompleted) startCompleter.complete();
+          },
+          onError: (Object err, StackTrace _) {
+            if (err is _ScriptingResourceLimitError) return;
+            final jsErr = ScriptingEngine._unwrapStreamError(err);
+            readable.error(jsErr);
+            writable.error(jsErr);
+            if (!startCompleter.isCompleted) startCompleter.complete();
+          },
+        );
+      } else {
+        startCompleter.complete();
+      }
+    } else {
+      startCompleter.complete();
+    }
+
+    jsObject = <String, Object?>{
+      '__gb_stream__': 'TransformStream',
+      '__gb_transform_stream__': this,
+      'readable': readable.jsObject,
+      'writable': writable.jsObject,
+    };
+  }
+
+  final void Function()? onTick;
+  final void Function(int)? consumeSteps;
+  final bool Function()? isDisposed;
+
+  late final _ScReadableStream readable;
+  late final _ScWritableStream writable;
+  late final Map<String, Object?> jsObject;
 }

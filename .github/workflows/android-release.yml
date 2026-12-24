@@ -64,13 +64,13 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           fetch-tags: true
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '24'
 
@@ -175,7 +175,7 @@ jobs:
 
       - name: Upload dsh-gbridge plugin artifact
         if: steps.gate.outputs.should_release == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gbridge-plugin-dist
           path: ${{ runner.temp }}/plugin-dist/dsh-gbridge.tgz
@@ -204,7 +204,7 @@ jobs:
 
     steps:
       - name: Checkout release commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           ref: ${{ needs.prepare_release.outputs.release_checkout_ref }}
@@ -213,12 +213,12 @@ jobs:
         run: bash scripts/free_runner_disk.sh
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '24'
 
       - name: Set up Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
@@ -333,7 +333,7 @@ jobs:
           ls -lh "${RUNNER_TEMP}/android-dist"
 
       - name: Upload Android release artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: android-release-dist
           path: ${{ runner.temp }}/android-dist/*
@@ -367,13 +367,13 @@ jobs:
 
     steps:
       - name: Checkout release commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           ref: ${{ needs.prepare_release.outputs.release_checkout_ref }}
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '24'
 
@@ -415,7 +415,7 @@ jobs:
             --dart-define=GRASSBAG_GBRIDGE_VERSION=${{ needs.prepare_release.outputs.plugin_version }}
 
       - name: Cache iOS NodeMobile & iSH-ARM64 prebuilt vendors
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             runtime/.staging/dl
@@ -494,7 +494,7 @@ jobs:
           ls -lh "${RUNNER_TEMP}/apple-dist"
 
       - name: Upload Apple release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: apple-release-dist
           path: ${{ runner.temp }}/apple-dist/*
@@ -522,30 +522,30 @@ jobs:
 
     steps:
       - name: Checkout release commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           ref: ${{ needs.prepare_release.outputs.release_checkout_ref }}
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '24'
 
       - name: Download dsh-gbridge plugin artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: gbridge-plugin-dist
           path: ${{ runner.temp }}/release-assets
 
       - name: Download Android release artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: android-release-dist
           path: ${{ runner.temp }}/release-assets
 
       - name: Download Apple release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: apple-release-dist
           path: ${{ runner.temp }}/release-assets

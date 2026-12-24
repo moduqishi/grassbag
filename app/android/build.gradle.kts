@@ -8,6 +8,9 @@ allprojects {
                 maven { url = uri("https://maven.aliyun.com/repository/public") }
             }
             google()
+            if (!useCnMirrors) {
+                maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
+            }
             mavenCentral()
         }
     }
@@ -17,6 +20,9 @@ allprojects {
             maven { url = uri("https://maven.aliyun.com/repository/public") }
         }
         google()
+        if (!useCnMirrors) {
+            maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
+        }
         mavenCentral()
     }
 }

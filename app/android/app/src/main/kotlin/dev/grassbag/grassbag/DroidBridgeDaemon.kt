@@ -657,36 +657,414 @@ class DroidBridgeDaemon(
         private val BLOCKED_HOME_SECRET_DIRS = setOf(".dsh", ".android", ".ssh", ".gnupg")
         private val BLOCKED_OPEN_ARCHIVE_EXTENSIONS = setOf("apk", "apks", "xapk")
         private const val ANDROID_PACKAGE_ARCHIVE_MIME = "application/vnd.android.package-archive"
+        private const val QUOTED_MASK_CHAR = '\u0001'
         private const val ADB_EXEC_PREFIX_FLAGS = """(?:\s+-[a-zA-Z0-9_-]+(?:=\S+|\s+[^-\s]\S*)?)*"""
-        private val IFS_VAR_REGEX = Regex("""\$\{IFS\b[^}]*\}|\${'$'}IFS\b""")
+        private const val PM_HIGH_RISK_SUBCOMMANDS =
+            """install|uninstall|clear|disable(?:-user)?|enable|grant|revoke|""" +
+                """hide|unhide|suspend|unsuspend|set-home-activity|set-permission-flags|reset-permissions"""
         private val SHELL_LINE_CONTINUATION_REGEX = Regex("""\\\r?\n""")
+        private val PYTHON_BIN_REGEX = Regex("""^python(?:\d+(?:\.\d+)*)?$""")
         private val HIGH_RISK_ADB_EXEC_REGEX = Regex(
             """\b(?:""" +
                 """input|screencap|screenrecord|uiautomator|monkey|""" +
                 """wm(?![ \t]+(?:size|density)(?:[ \t]*$|[ \t]*[|;&\n]))|""" +
-                """am$ADB_EXEC_PREFIX_FLAGS\s+(?:start(?:-activity|-service|-foreground-service)?|startservice|broadcast|force-stop|kill|instrument)|""" +
-                """pm$ADB_EXEC_PREFIX_FLAGS\s+(?:install|uninstall|clear|disable(?:-user)?|grant|revoke)|""" +
-                """cmd$ADB_EXEC_PREFIX_FLAGS\s+package$ADB_EXEC_PREFIX_FLAGS\s+(?:install|uninstall|clear|disable(?:-user)?|grant|revoke)|""" +
-                """cmd$ADB_EXEC_PREFIX_FLAGS\s+(?:activity|input|statusbar|window|appops|settings|clipboard|overlay|accessibility|notification|device_config)|""" +
-                """settings$ADB_EXEC_PREFIX_FLAGS\s+(?:put|delete)|""" +
-                """appops$ADB_EXEC_PREFIX_FLAGS\s+set|""" +
+                """am$ADB_EXEC_PREFIX_FLAGS\s+(?:start(?:-activity|-service|-foreground-service|-user)?|startservice|broadcast|force-stop|kill(?:-all)?|instrument|crash|set-debug-app|stop-user|switch-user)|""" +
+                """pm$ADB_EXEC_PREFIX_FLAGS\s+(?:$PM_HIGH_RISK_SUBCOMMANDS)|""" +
+                """cmd$ADB_EXEC_PREFIX_FLAGS\s+package$ADB_EXEC_PREFIX_FLAGS\s+(?:$PM_HIGH_RISK_SUBCOMMANDS)|""" +
+                """cmd$ADB_EXEC_PREFIX_FLAGS\s+(?:activity|input|statusbar|window|appops|settings|clipboard|overlay|accessibility|notification|device_config|lock_settings|device_policy|autofill|credential|biometric|telecom|isms|phone|shortcut|usb)|""" +
+                """settings$ADB_EXEC_PREFIX_FLAGS\s+(?:put|delete|reset)|""" +
+                """appops$ADB_EXEC_PREFIX_FLAGS\s+(?:set|reset)|""" +
                 """content$ADB_EXEC_PREFIX_FLAGS\s+(?:insert|update|delete|call)|""" +
                 """service$ADB_EXEC_PREFIX_FLAGS\s+call""" +
                 """)\b"""
         )
-        private val SHELL_INDIRECT_ADB_EXEC_REGEX = Regex(
-            """(?:^|[;&|(\s])(?:/\S*/)?(?:ba|a|da|z|k|mk)?sh(?:\s+\S|\s*<)|""" +
-                """(?:^|[;&|(\n])[ \t]*(?:[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(?:\.|source)\s+\S|""" +
-                """(?:^|[;&|(\s])(?:/\S*/)?(?:xargs|busybox|toybox)\b|""" +
-                """(?:^|[;&|(\s])(?:/\S*/)?(?:env|nohup|timeout)\s+\S|""" +
-                """\b(?:eval|exec)\b|""" +
-                """\|\s*(?:(?:/\S*/)?env\s+)?(?:/\S*/)?(?:ba|a|da|z|k|mk)?sh\b|""" +
-                """\$\{IFS\b[^}]*\}|\${'$'}IFS\b|""" +
-                """\$'|\$\(|`"""
-        )
         private val SHELL_TOKEN_SPLIT_OBFUSCATION_REGEX = Regex(
             """[A-Za-z0-9_](?:\\|''|""|['"][A-Za-z0-9_])"""
         )
+        private val SHELL_COMMAND_PREFIX_KEYWORDS = setOf(
+            "{", "}", "!", "if", "then", "elif", "else", "do", "while", "until", "time", "coproc", "fi", "done", "esac"
+        )
+        private val SHELL_VAR_DECLARATION_BUILTINS = setOf(
+            "export", "declare", "typeset", "local", "readonly"
+        )
+        private val FIND_EXEC_FLAGS = setOf("-exec", "-execdir", "-ok", "-okdir")
+        private val HIGH_RISK_SHELL_COMMAND_WORDS = setOf(
+            // Direct device/UI/VM high-risk binaries
+            "input", "screencap", "screenrecord", "uiautomator", "monkey",
+            "sendevent",
+            "app_process", "app_process32", "app_process64",
+            "dalvikvm", "dalvikvm32", "dalvikvm64",
+            // Shells, sourcing & evaluation builtins
+            "sh", "bash", "ash", "dash", "zsh", "ksh", "mksh",
+            ".", "source", "eval", "exec", "builtin",
+            // Indirect executors, wrappers & privilege escalators
+            "xargs", "busybox", "toybox",
+            "env", "nohup", "timeout",
+            "su", "run-as",
+            "setsid", "nice", "ionice", "chrt", "taskset", "command",
+            // Script interpreters capable of spawning commands
+            "awk", "gawk", "mawk", "nawk",
+            "perl", "python", "python2", "python3"
+        )
+
+        private data class ShellWord(
+            val raw: String,
+            val unquoted: String,
+            val unquotedMask: String
+        )
+
+        private fun nextCharAfterLineContinuations(cmd: String, startIdx: Int): Char? {
+            var i = startIdx
+            while (i < cmd.length) {
+                if (cmd[i] == '\\') {
+                    if (i + 1 < cmd.length && cmd[i + 1] == '\n') {
+                        i += 2
+                        continue
+                    }
+                    if (i + 2 < cmd.length && cmd[i + 1] == '\r' && cmd[i + 2] == '\n') {
+                        i += 3
+                        continue
+                    }
+                }
+                return cmd[i]
+            }
+            return null
+        }
+
+        private fun isShellParameterExpansionAt(cmd: String, dollarIdx: Int, inDoubleQuote: Boolean): Boolean {
+            val next = nextCharAfterLineContinuations(cmd, dollarIdx + 1) ?: return false
+            return when {
+                next == '{' || next == '(' -> true
+                next in 'A'..'Z' || next in 'a'..'z' || next == '_' -> true
+                next in '0'..'9' -> true
+                next == '@' || next == '*' || next == '#' || next == '?' || next == '$' || next == '!' || next == '-' -> true
+                !inDoubleQuote && (next == '\'' || next == '"') -> true
+                else -> false
+            }
+        }
+
+        private fun hasUnquotedGlob(mask: String): Boolean {
+            if ('*' in mask || '?' in mask) return true
+            var openBracket = -1
+            for (idx in mask.indices) {
+                when (mask[idx]) {
+                    '[' -> if (openBracket < 0) openBracket = idx
+                    ']' -> if (openBracket >= 0 && idx > openBracket + 1) return true
+                }
+            }
+            return false
+        }
+
+        private fun hasUnquotedBraceExpansion(mask: String): Boolean {
+            if ('{' !in mask) return false
+            val stack = ArrayDeque<Boolean>()
+            var idx = 0
+            while (idx < mask.length) {
+                when (mask[idx]) {
+                    '{' -> stack.addLast(false)
+                    ',' -> if (stack.isNotEmpty()) {
+                        stack.removeLast()
+                        stack.addLast(true)
+                    }
+                    '.' -> if (stack.isNotEmpty() && idx + 1 < mask.length && mask[idx + 1] == '.') {
+                        stack.removeLast()
+                        stack.addLast(true)
+                        idx++
+                    }
+                    '}' -> if (stack.isNotEmpty()) {
+                        if (stack.removeLast()) return true
+                    }
+                }
+                idx++
+            }
+            return false
+        }
+
+        private fun isShellVariableAssignment(mask: String): Boolean {
+            val eqIdx = mask.indexOf('=')
+            if (eqIdx <= 0) return false
+            var end = eqIdx
+            if (mask[end - 1] == '+') {
+                end--
+                if (end <= 0) return false
+            }
+            if (mask[end - 1] == ']') {
+                val openIdx = mask.indexOf('[')
+                if (openIdx <= 0 || openIdx >= end - 1) return false
+                end = openIdx
+            }
+            val first = mask[0]
+            if (!(first in 'A'..'Z' || first in 'a'..'z' || first == '_')) return false
+            for (idx in 1 until end) {
+                val ch = mask[idx]
+                if (!(ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' || ch == '_')) return false
+            }
+            return true
+        }
+
+        private fun isHighRiskSimpleCommand(tokens: List<ShellWord>): Boolean {
+            var idx = 0
+            while (idx < tokens.size) {
+                val token = tokens[idx]
+                if (token.raw == token.unquoted && token.unquoted in SHELL_COMMAND_PREFIX_KEYWORDS) {
+                    idx++
+                    if (token.unquoted == "time") {
+                        while (idx < tokens.size && tokens[idx].raw == tokens[idx].unquoted && tokens[idx].unquoted == "-p") {
+                            idx++
+                        }
+                    }
+                    continue
+                }
+                break
+            }
+            if (idx >= tokens.size) return false
+
+            val cmdToken = tokens[idx]
+            if (isShellVariableAssignment(cmdToken.unquotedMask)) return true
+            if (hasUnquotedGlob(cmdToken.unquotedMask) || hasUnquotedBraceExpansion(cmdToken.unquotedMask)) return true
+
+            val cmdBase = cmdToken.unquoted.substringAfterLast('/')
+            if (cmdBase.isEmpty()) return false
+            if (cmdBase in HIGH_RISK_SHELL_COMMAND_WORDS || PYTHON_BIN_REGEX.matches(cmdBase)) {
+                return true
+            }
+            if (cmdBase in SHELL_VAR_DECLARATION_BUILTINS && idx + 1 < tokens.size) {
+                return true
+            }
+            if (cmdBase == "set" && idx + 1 < tokens.size) {
+                return true
+            }
+            if (cmdBase == "find") {
+                for (argIdx in (idx + 1) until tokens.size) {
+                    if (tokens[argIdx].unquoted in FIND_EXEC_FLAGS) return true
+                }
+            }
+            return false
+        }
+
+        /**
+         * Single-pass linear-time lexical check for shell parameter expansion, variable assignment,
+         * command-word glob/brace expansion, and indirect/high-risk command words while respecting
+         * single-quoted literals and avoiding false positives on arguments such as `grep timeout`.
+         */
+        private fun hasHighRiskShellLexicalConstruct(cmd: String): Boolean {
+            val n = cmd.length
+            var i = 0
+            var inSingleQuote = false
+            var inDoubleQuote = false
+            val currentCommand = mutableListOf<ShellWord>()
+            var expectRedirTarget = false
+
+            val rawBuf = StringBuilder()
+            val unquotedBuf = StringBuilder()
+            val maskBuf = StringBuilder()
+            var inWord = false
+
+            fun flushWord() {
+                if (!inWord) return
+                val word = ShellWord(
+                    raw = rawBuf.toString(),
+                    unquoted = unquotedBuf.toString(),
+                    unquotedMask = maskBuf.toString()
+                )
+                rawBuf.setLength(0)
+                unquotedBuf.setLength(0)
+                maskBuf.setLength(0)
+                inWord = false
+                if (expectRedirTarget) {
+                    expectRedirTarget = false
+                } else {
+                    currentCommand.add(word)
+                }
+            }
+
+            fun flushCommand(): Boolean {
+                flushWord()
+                expectRedirTarget = false
+                if (currentCommand.isEmpty()) return false
+                val risky = isHighRiskSimpleCommand(currentCommand)
+                currentCommand.clear()
+                return risky
+            }
+
+            fun isPureUnquotedDigits(): Boolean {
+                if (!inWord || maskBuf.isEmpty()) return false
+                for (idx in 0 until maskBuf.length) {
+                    if (maskBuf[idx] !in '0'..'9') return false
+                }
+                return true
+            }
+
+            while (i < n) {
+                val ch = cmd[i]
+
+                if (inSingleQuote) {
+                    rawBuf.append(ch)
+                    maskBuf.append(QUOTED_MASK_CHAR)
+                    if (ch == '\'') {
+                        inSingleQuote = false
+                    } else {
+                        unquotedBuf.append(ch)
+                    }
+                    i++
+                    continue
+                }
+
+                if (inDoubleQuote) {
+                    if (ch == '\\' && i + 1 < n) {
+                        val next = cmd[i + 1]
+                        if (next == '\n') {
+                            i += 2
+                            continue
+                        }
+                        if (next == '\r' && i + 2 < n && cmd[i + 2] == '\n') {
+                            i += 3
+                            continue
+                        }
+                        if (next == '$' || next == '`' || next == '"' || next == '\\') {
+                            rawBuf.append(ch).append(next)
+                            unquotedBuf.append(next)
+                            maskBuf.append(QUOTED_MASK_CHAR).append(QUOTED_MASK_CHAR)
+                            i += 2
+                            continue
+                        }
+                    }
+                    if (ch == '"') {
+                        rawBuf.append(ch)
+                        maskBuf.append(QUOTED_MASK_CHAR)
+                        inDoubleQuote = false
+                        i++
+                        continue
+                    }
+                    if (ch == '`') return true
+                    if (ch == '$' && isShellParameterExpansionAt(cmd, i, inDoubleQuote = true)) return true
+                    rawBuf.append(ch)
+                    unquotedBuf.append(ch)
+                    maskBuf.append(QUOTED_MASK_CHAR)
+                    i++
+                    continue
+                }
+
+                if (ch == '\\') {
+                    if (i + 1 < n && cmd[i + 1] == '\n') {
+                        i += 2
+                        continue
+                    }
+                    if (i + 2 < n && cmd[i + 1] == '\r' && cmd[i + 2] == '\n') {
+                        i += 3
+                        continue
+                    }
+                    inWord = true
+                    rawBuf.append(ch)
+                    maskBuf.append(QUOTED_MASK_CHAR)
+                    if (i + 1 < n) {
+                        val next = cmd[i + 1]
+                        rawBuf.append(next)
+                        unquotedBuf.append(next)
+                        maskBuf.append(QUOTED_MASK_CHAR)
+                        i += 2
+                    } else {
+                        i++
+                    }
+                    continue
+                }
+
+                if (ch == '\'') {
+                    inWord = true
+                    inSingleQuote = true
+                    rawBuf.append(ch)
+                    maskBuf.append(QUOTED_MASK_CHAR)
+                    i++
+                    continue
+                }
+
+                if (ch == '"') {
+                    inWord = true
+                    inDoubleQuote = true
+                    rawBuf.append(ch)
+                    maskBuf.append(QUOTED_MASK_CHAR)
+                    i++
+                    continue
+                }
+
+                if (ch == '`') return true
+                if (ch == '$' && isShellParameterExpansionAt(cmd, i, inDoubleQuote = false)) return true
+
+                if ((ch == '<' || ch == '>') && i + 1 < n && cmd[i + 1] == '(') {
+                    return true
+                }
+
+                if (ch == '#' && !inWord) {
+                    while (i < n && cmd[i] != '\n' && cmd[i] != '\r') {
+                        i++
+                    }
+                    continue
+                }
+
+                if (ch == ' ' || ch == '\t') {
+                    flushWord()
+                    i++
+                    continue
+                }
+
+                if (ch == '\n' || ch == '\r' || ch == ';' || ch == '(' || ch == ')') {
+                    if (flushCommand()) return true
+                    i++
+                    continue
+                }
+
+                if (ch == '|') {
+                    if (flushCommand()) return true
+                    i += if (i + 1 < n && (cmd[i + 1] == '|' || cmd[i + 1] == '&')) 2 else 1
+                    continue
+                }
+
+                if (ch == '&') {
+                    if (i + 1 < n && cmd[i + 1] == '>') {
+                        flushWord()
+                        expectRedirTarget = true
+                        i += if (i + 2 < n && cmd[i + 2] == '>') 3 else 2
+                        continue
+                    }
+                    if (flushCommand()) return true
+                    i += if (i + 1 < n && cmd[i + 1] == '&') 2 else 1
+                    continue
+                }
+
+                if (ch == '<' || ch == '>') {
+                    if (isPureUnquotedDigits()) {
+                        rawBuf.setLength(0)
+                        unquotedBuf.setLength(0)
+                        maskBuf.setLength(0)
+                        inWord = false
+                    } else {
+                        flushWord()
+                    }
+                    expectRedirTarget = true
+                    if (ch == '<') {
+                        i += when {
+                            i + 2 < n && cmd[i + 1] == '<' && cmd[i + 2] == '<' -> 3
+                            i + 1 < n && (cmd[i + 1] == '<' || cmd[i + 1] == '&' || cmd[i + 1] == '>') -> 2
+                            else -> 1
+                        }
+                    } else {
+                        i += when {
+                            i + 1 < n && (cmd[i + 1] == '>' || cmd[i + 1] == '&' || cmd[i + 1] == '|') -> 2
+                            else -> 1
+                        }
+                    }
+                    continue
+                }
+
+                inWord = true
+                rawBuf.append(ch)
+                unquotedBuf.append(ch)
+                maskBuf.append(ch)
+                i++
+            }
+
+            return flushCommand()
+        }
 
         internal fun isHttpLikeTarget(target: String): Boolean =
             target.startsWith("http://", ignoreCase = true) ||
@@ -737,14 +1115,13 @@ class DroidBridgeDaemon(
 
         internal fun isHighRiskAdbExecCommand(cmd: String): Boolean {
             if (HIGH_RISK_ADB_EXEC_REGEX.containsMatchIn(cmd) ||
-                SHELL_INDIRECT_ADB_EXEC_REGEX.containsMatchIn(cmd) ||
-                SHELL_TOKEN_SPLIT_OBFUSCATION_REGEX.containsMatchIn(cmd)
+                SHELL_TOKEN_SPLIT_OBFUSCATION_REGEX.containsMatchIn(cmd) ||
+                hasHighRiskShellLexicalConstruct(cmd)
             ) {
                 return true
             }
             val normalized = cmd
                 .replace(SHELL_LINE_CONTINUATION_REGEX, "")
-                .replace(IFS_VAR_REGEX, " ")
                 .replace("\r\n", "\n")
                 .replace('\r', '\n')
                 .replace('\t', ' ')
@@ -752,10 +1129,7 @@ class DroidBridgeDaemon(
                 .replace("\\", "")
                 .replace("'", "")
                 .replace("\"", "")
-            return deobfuscated != cmd && (
-                HIGH_RISK_ADB_EXEC_REGEX.containsMatchIn(deobfuscated) ||
-                    SHELL_INDIRECT_ADB_EXEC_REGEX.containsMatchIn(deobfuscated)
-                )
+            return deobfuscated != cmd && HIGH_RISK_ADB_EXEC_REGEX.containsMatchIn(deobfuscated)
         }
 
         internal fun evaluateAdbExecGate(

@@ -824,13 +824,17 @@ class GbridgeHttpTransport {
     JSObject? activeAbortCtrl;
     JSObject? activeReader;
 
-    void triggerCancel() {
-      if (finished || cancelled) return;
-      cancelled = true;
+    void abortActiveTransfer() {
       try {
         activeReader?.callMethod<JSAny?>('cancel'.toJS);
       } catch (_) {}
       _abortQuietly(activeAbortCtrl);
+    }
+
+    void triggerCancel() {
+      if (finished || cancelled) return;
+      cancelled = true;
+      abortActiveTransfer();
     }
 
     if (cancelSignal != null) {
@@ -852,25 +856,43 @@ class GbridgeHttpTransport {
     init.setProperty('headers'.toJS, headersObj);
 
     try {
-      final fetched = await _fetchWithAbort(uri, init);
+      final fetched = await _fetchWithAbort(
+        uri,
+        init,
+        cancelSignal: cancelSignal,
+      );
       activeAbortCtrl = fetched.abortCtrl;
-      if (cancelled) {
-        _abortQuietly(fetched.abortCtrl);
-        throw const GbridgeException(status: 0, code: 'gbridge/cancelled', message: 'download cancelled');
+      if (cancelled || _closed) {
+        abortActiveTransfer();
+        throw _closed
+            ? const GbridgeException(status: 0, code: 'gbridge/client_closed', message: 'transport is closed')
+            : const GbridgeException(status: 0, code: 'gbridge/cancelled', message: 'download cancelled');
       }
       final response = fetched.response;
       final status = (response.getProperty<JSNumber>('status'.toJS)).toDartInt;
       if (status == 401 && retryAuth && (endpoint.token?.isNotEmpty ?? false)) {
         String errBody = '';
         try {
-          errBody = (await response
-                  .callMethod<JSPromise<JSString>>('text'.toJS)
-                  .toDart
-                  .timeout(const Duration(seconds: 3)))
+          errBody = (await _raceWithCancel(
+            response
+                .callMethod<JSPromise<JSString>>('text'.toJS)
+                .toDart
+                .timeout(const Duration(seconds: 3)),
+            cancelSignal,
+            isCancelled: () => cancelled,
+            onCancel: triggerCancel,
+          ))
               .toDart;
+        } on GbridgeException catch (e) {
+          if (e.isCancelled) rethrow;
         } catch (_) {}
         _abortQuietly(fetched.abortCtrl);
-        final exchanged = await exchangeAuthToken();
+        final exchanged = await _raceWithCancel(
+          exchangeAuthToken(),
+          cancelSignal,
+          isCancelled: () => cancelled,
+          onCancel: triggerCancel,
+        );
         if (_closed) {
           throw const GbridgeException(status: 0, code: 'gbridge/client_closed', message: 'transport is closed');
         }
@@ -899,10 +921,15 @@ class GbridgeHttpTransport {
       if (status >= 400) {
         String text;
         try {
-          text = (await response
-                  .callMethod<JSPromise<JSString>>('text'.toJS)
-                  .toDart
-                  .timeout(_remainingFor(fetched.deadline)))
+          text = (await _raceWithCancel(
+            response
+                .callMethod<JSPromise<JSString>>('text'.toJS)
+                .toDart
+                .timeout(_remainingFor(fetched.deadline)),
+            cancelSignal,
+            isCancelled: () => cancelled,
+            onCancel: triggerCancel,
+          ))
               .toDart;
         } on TimeoutException {
           _abortQuietly(fetched.abortCtrl);
@@ -910,7 +937,12 @@ class GbridgeHttpTransport {
         }
         if (status == 503 && reloadRetryAttempt < 4 && _shouldRetry503Text(text, method)) {
           const delaysMs = <int>[220, 420, 700, 1100];
-          await Future<void>.delayed(Duration(milliseconds: delaysMs[reloadRetryAttempt]));
+          await _raceWithCancel(
+            Future<void>.delayed(Duration(milliseconds: delaysMs[reloadRetryAttempt])),
+            cancelSignal,
+            isCancelled: () => cancelled,
+            onCancel: triggerCancel,
+          );
           if (_closed) {
             throw const GbridgeException(status: 0, code: 'gbridge/client_closed', message: 'transport is closed');
           }
@@ -964,15 +996,26 @@ class GbridgeHttpTransport {
         activeReader = reader;
         while (true) {
           if (cancelled || _closed) {
-            triggerCancel();
+            abortActiveTransfer();
             throw _closed
                 ? const GbridgeException(status: 0, code: 'gbridge/client_closed', message: 'transport is closed')
                 : const GbridgeException(status: 0, code: 'gbridge/cancelled', message: 'download cancelled');
           }
-          final step = await reader
-              .callMethod<JSPromise<JSObject>>('read'.toJS)
-              .toDart
-              .timeout(timeout);
+          final step = await _raceWithCancel(
+            reader
+                .callMethod<JSPromise<JSObject>>('read'.toJS)
+                .toDart
+                .timeout(timeout),
+            cancelSignal,
+            isCancelled: () => cancelled,
+            onCancel: triggerCancel,
+          );
+          if (cancelled || _closed) {
+            abortActiveTransfer();
+            throw _closed
+                ? const GbridgeException(status: 0, code: 'gbridge/client_closed', message: 'transport is closed')
+                : const GbridgeException(status: 0, code: 'gbridge/cancelled', message: 'download cancelled');
+          }
           final doneAny = step.getProperty<JSAny?>('done'.toJS);
           if (doneAny != null && doneAny.isA<JSBoolean>() && (doneAny as JSBoolean).toDart) {
             break;
@@ -982,7 +1025,7 @@ class GbridgeHttpTransport {
             final chunk = (valAny as JSUint8Array).toDart;
             received += chunk.length;
             if (maxBytes != null && received > maxBytes) {
-              triggerCancel();
+              abortActiveTransfer();
               throw GbridgeException(
                 status: 413,
                 code: 'gbridge/response_too_large',
@@ -999,7 +1042,14 @@ class GbridgeHttpTransport {
           fetched.abortCtrl,
           fetched.deadline,
           maxBytes ?? defaultMaxBytes,
+          cancelSignal: cancelSignal,
         );
+        if (cancelled || _closed) {
+          abortActiveTransfer();
+          throw _closed
+              ? const GbridgeException(status: 0, code: 'gbridge/client_closed', message: 'transport is closed')
+              : const GbridgeException(status: 0, code: 'gbridge/cancelled', message: 'download cancelled');
+        }
         received = bytes.length;
         sink.add(bytes);
         onProgress?.call(received, declared ?? received);
@@ -1012,7 +1062,23 @@ class GbridgeHttpTransport {
       }
       return received;
     } on TimeoutException {
-      triggerCancel();
+      abortActiveTransfer();
+      rethrow;
+    } catch (_) {
+      abortActiveTransfer();
+      if (cancelled || _closed) {
+        throw _closed
+            ? const GbridgeException(
+                status: 0,
+                code: 'gbridge/client_closed',
+                message: 'transport is closed',
+              )
+            : const GbridgeException(
+                status: 0,
+                code: 'gbridge/cancelled',
+                message: 'download cancelled',
+              );
+      }
       rethrow;
     } finally {
       finished = true;
@@ -1248,6 +1314,8 @@ class GbridgeStreamClient {
   int _pendingReplayRemaining = 0;
   int _pendingReplayTargetSeq = 0;
   int _connEpoch = 0;
+  int _lastInboundAtMs = 0;
+  int _missedHeartbeats = 0;
   int _lastAckedSeq = 0;
   Timer? _pongTimeoutTimer;
   Completer<bool>? _livenessProbe;
@@ -1293,7 +1361,7 @@ class GbridgeStreamClient {
   Stream<StreamFrame> get frames => _framesController.stream;
   Stream<ConnectionPhase> get phases => _phaseController.stream;
   Stream<WelcomeInfo> get welcomes => _welcomeController.stream;
-  ConnectionPhase get phase => _phase;
+  ConnectionPhase get phase => _vanillaMux?.phase ?? _phase;
   WelcomeInfo? get lastWelcome => _lastWelcome;
   String? get lastBootId => _lastBootId;
   int get lastSeq => _lastSeq;
@@ -1305,6 +1373,8 @@ class GbridgeStreamClient {
     _heartbeatTimer = null;
     _pongTimeoutTimer?.cancel();
     _pongTimeoutTimer = null;
+    _lastInboundAtMs = 0;
+    _missedHeartbeats = 0;
     final probe = _livenessProbe;
     _livenessProbe = null;
     _livenessProbeId = null;
@@ -1406,6 +1476,8 @@ class GbridgeStreamClient {
         'onopen'.toJS,
         ((JSAny? _) {
           if (epoch != _connEpoch) return;
+          _lastInboundAtMs = DateTime.now().millisecondsSinceEpoch;
+          _missedHeartbeats = 0;
           _sentHelloChannels = Set<String>.of(_channels);
           final pairCode = _transport.activePairCode?.trim();
           _sendJson({
@@ -1478,7 +1550,9 @@ class GbridgeStreamClient {
               autoReconnect && !_manualDisconnect && !_disposed && !_reconnectPaused;
           if (willReconnect) {
             _setPhase(ConnectionPhase.reconnecting);
-            if (_reconnectTimer == null) _scheduleReconnect();
+            if (!_pendingImmediateReconnect && _reconnectTimer == null) {
+              _scheduleReconnect();
+            }
           } else {
             _pendingImmediateReconnect = false;
             _setPhase(_reconnectPaused ? ConnectionPhase.disconnected : ConnectionPhase.error);
@@ -1560,6 +1634,7 @@ class GbridgeStreamClient {
       return;
     }
     _reconnectPaused = true;
+    _pendingImmediateReconnect = false;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     if (_phase == ConnectionPhase.reconnecting && _activeConnects == 0) {
@@ -1636,11 +1711,25 @@ class GbridgeStreamClient {
           )));
       return false;
     }
+    final epoch = _connEpoch;
+    // Coalesce concurrent probes; if this caller's shorter timeout expires while still on the
+    // same epoch, clean up probe state and tear down the half-open dead connection!
     final existingProbe = _livenessProbe;
     if (existingProbe != null && !existingProbe.isCompleted) {
-      return existingProbe.future.timeout(timeout, onTimeout: () => false);
+      final ok = await existingProbe.future.timeout(timeout, onTimeout: () => false);
+      if (!ok && epoch == _connEpoch && !_disposed && !_manualDisconnect) {
+        if (identical(_livenessProbe, existingProbe)) {
+          _livenessProbe = null;
+          _livenessProbeId = null;
+          _livenessProbeRequirePong = false;
+        }
+        if (!existingProbe.isCompleted) {
+          existingProbe.complete(false);
+        }
+        _handleDisconnect(epoch);
+      }
+      return ok;
     }
-    final epoch = _connEpoch;
     final completer = Completer<bool>();
     final probeId = 'liveness-${DateTime.now().microsecondsSinceEpoch}';
     _livenessProbe = completer;
@@ -1669,8 +1758,6 @@ class GbridgeStreamClient {
   }
 
   void _onRawMessage(String raw) {
-    _pongTimeoutTimer?.cancel();
-    _pongTimeoutTimer = null;
     Map<String, dynamic> parsed;
     try {
       final decoded = jsonDecode(raw);
@@ -1679,6 +1766,10 @@ class GbridgeStreamClient {
     } catch (_) {
       return;
     }
+    _lastInboundAtMs = DateTime.now().millisecondsSinceEpoch;
+    _missedHeartbeats = 0;
+    _pongTimeoutTimer?.cancel();
+    _pongTimeoutTimer = null;
     final frame = StreamFrame.fromJson(parsed);
     final probe = _livenessProbe;
     if (probe != null && !probe.isCompleted) {
@@ -1709,7 +1800,8 @@ class GbridgeStreamClient {
         _pendingReplayRemaining = welcome.replayedCount;
         _pendingReplayTargetSeq = welcome.currentSeq;
       }
-      _setPhase(ConnectionPhase.connected);
+      // Reconcile channels subscribed/unsubscribed during `hello -> welcome` BEFORE notifying
+      // `_setPhase(ConnectionPhase.connected)` so phase listeners never trigger duplicate `sub` frames!
       for (final ch in _channels) {
         if (!_sentHelloChannels.contains(ch)) {
           _sendJson({'op': 'sub', 'channel': ch});
@@ -1721,6 +1813,7 @@ class GbridgeStreamClient {
         }
       }
       _sentHelloChannels = Set<String>.of(_channels);
+      _setPhase(ConnectionPhase.connected);
       if (!_welcomeController.isClosed) _welcomeController.add(welcome);
       final pending = _pendingWelcome;
       if (pending != null && !pending.isCompleted) {
@@ -1755,17 +1848,45 @@ class GbridgeStreamClient {
   void _startHeartbeat(int heartbeatMs) {
     _heartbeatTimer?.cancel();
     _pongTimeoutTimer?.cancel();
+    _missedHeartbeats = 0;
     final epoch = _connEpoch;
-    final periodMs = heartbeatMs.clamp(5000, 60000);
+    final periodMs = heartbeatMs.clamp(8000, 60000);
     final period = Duration(milliseconds: periodMs);
-    final pongTimeoutMs = (periodMs * 0.6).round().clamp(3000, 10000);
+    // Keep pong deadline strictly shorter than heartbeat period so the next periodic tick
+    // never cancels an unexpired pong timer on a blackholed socket!
+    final pongTimeoutMs = (periodMs * 0.6).round().clamp(4000, 12000);
+    // Keep follow-up retry timeout strictly below `periodMs - pongTimeoutMs` (with a safe floor)
+    // so short heartbeat periods (e.g. 8s-12s) never cancel the retry timer on the next tick.
+    final retryTimeoutMs = (periodMs - pongTimeoutMs - 500).clamp(1000, 5000);
     _heartbeatTimer = Timer.periodic(period, (_) {
       if (_phase == ConnectionPhase.connected && epoch == _connEpoch) {
         sendPing();
         _pongTimeoutTimer?.cancel();
         _pongTimeoutTimer = Timer(Duration(milliseconds: pongTimeoutMs), () {
-          if (epoch == _connEpoch && _phase == ConnectionPhase.connected) {
+          if (epoch != _connEpoch || _phase != ConnectionPhase.connected) return;
+          final sinceLastInbound = DateTime.now().millisecondsSinceEpoch - _lastInboundAtMs;
+          if (_lastInboundAtMs > 0 && sinceLastInbound < pongTimeoutMs) {
+            _missedHeartbeats = 0;
+            return;
+          }
+          _missedHeartbeats++;
+          // Require 2 consecutive missed heartbeats before tearing down the socket, arming a
+          // crisp follow-up pong timer on retry so blackholed sockets drop promptly while
+          // protecting live connections from browser background tab timer throttling/coalescing.
+          if (_missedHeartbeats >= 2) {
             _handleDisconnect(epoch);
+          } else {
+            sendPing('retry-${DateTime.now().millisecondsSinceEpoch}');
+            _pongTimeoutTimer?.cancel();
+            _pongTimeoutTimer = Timer(Duration(milliseconds: retryTimeoutMs), () {
+              if (epoch != _connEpoch || _phase != ConnectionPhase.connected) return;
+              final sinceRetry = DateTime.now().millisecondsSinceEpoch - _lastInboundAtMs;
+              if (_lastInboundAtMs == 0 || sinceRetry >= retryTimeoutMs) {
+                _handleDisconnect(epoch);
+              } else {
+                _missedHeartbeats = 0;
+              }
+            });
           }
         });
       }
@@ -1876,6 +1997,9 @@ class GbridgeStreamClient {
   Future<void> disconnect() async {
     _manualDisconnect = true;
     _reconnectPaused = false;
+    _pendingImmediateReconnect = false;
+    _lastInboundAtMs = 0;
+    _missedHeartbeats = 0;
     _connEpoch++;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;

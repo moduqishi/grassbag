@@ -263,7 +263,7 @@ export function run() {
     dvSetInfErr,
     dvReads,
     bufLens: [b1.byteLength, b2.byteLength, b3.byteLength],
-    bcStr: bc.toString(),
+    bcStr: bc.join(','),
   };
 }
 ''');

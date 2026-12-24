@@ -729,7 +729,7 @@ class MiniAppHostBridge {
     );
     final storageObj = _buildStorageApi();
     final fileManagerObj = _buildFileManagerApi();
-    final fetchFn = _buildFetchApi();
+    final fetchFn = _buildFetchApi(engine);
     final pasteboardObj = _buildPasteboardApi();
     final hapticObj = _buildHapticApi();
     final notificationObj = _buildNotificationApi();
@@ -1457,7 +1457,7 @@ class MiniAppHostBridge {
   // ---------------------------------------------------------------------------
   // 3. fetch(input, init) — Web/Scripting standard Request/Headers/FormData/Response
   // ---------------------------------------------------------------------------
-  ScriptingHostFunction _buildFetchApi() {
+  ScriptingHostFunction _buildFetchApi(ScriptingEngine engine) {
     void absorbHeaders(Object? rawHeaders, Map<String, String> target) {
       if (rawHeaders is Map) {
         if (rawHeaders['__gb_headers__'] is Map<String, String>) {
@@ -1481,8 +1481,14 @@ class MiniAppHostBridge {
 
     Map<String, Object?> buildResponseObj(MiniAppHttpResponse resp) {
       final headersObj = ScriptingEngine.createJsHeaders(resp.headers);
+      Map<String, Object?>? cachedBodyStream;
       return <String, Object?>{
         '__gb_response__': true,
+        '__gb_getters__': <String, ScriptingCallable>{
+          'body': ScriptingHostFunction.sync(
+            (_) => cachedBodyStream ??= engine.createReadableStreamFromBytes(resp.bodyBytes),
+          ),
+        },
         'ok': resp.ok,
         'status': resp.status,
         'statusText': resp.statusText,
@@ -1492,20 +1498,14 @@ class MiniAppHostBridge {
         'json': ScriptingHostFunction.async((_) async => jsonDecode(resp.bodyText)),
         'bytes': ScriptingHostFunction.async((_) async => ScriptingEngine.createJsUint8Array(resp.bodyBytes)),
         'arrayBuffer': ScriptingHostFunction.async(
-          (_) async => ScriptingEngine.createJsUint8Array(resp.bodyBytes),
+          (_) async => ScriptingEngine.createJsArrayBuffer(resp.bodyBytes),
         ),
-        'blob': ScriptingHostFunction.async((_) async => <String, Object?>{
-              '__gb_blob__': resp.bodyBytes.toList(),
-              'size': resp.bodyBytes.length,
-              'type': resp.headers['content-type'] ?? '',
-              'text': ScriptingHostFunction.async((_) async => resp.bodyText),
-              'bytes': ScriptingHostFunction.async(
-                (_) async => ScriptingEngine.createJsUint8Array(resp.bodyBytes),
-              ),
-              'arrayBuffer': ScriptingHostFunction.async(
-                (_) async => ScriptingEngine.createJsUint8Array(resp.bodyBytes),
-              ),
-            }),
+        'blob': ScriptingHostFunction.async(
+          (_) async => engine.createJsBlobFromBytes(
+            resp.bodyBytes,
+            type: resp.headers['content-type'] ?? '',
+          ),
+        ),
         'data': ScriptingHostFunction.async((_) async => _makeDataObject(resp.bodyBytes)),
         'clone': ScriptingHostFunction.sync((_) => buildResponseObj(resp)),
       };

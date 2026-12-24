@@ -20,7 +20,7 @@ jobs:
       FLUTTER_VERSION: '3.41.4'
       FLUTTER_SUPPRESS_ANALYTICS: 'true'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Read pinned runtime Node
@@ -30,7 +30,7 @@ jobs:
           version="$(node -p 'require("./runtime/runtime-lock.json").nodeVersion')"
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ steps.node.outputs.version }}
       - uses: subosito/flutter-action@v2

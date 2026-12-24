@@ -18,6 +18,9 @@ pluginManagement {
             maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
         }
         google()
+        if (!useCn) {
+            maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
+        }
         mavenCentral()
         gradlePluginPortal()
     }
@@ -43,6 +46,19 @@ if (useCnMirrorsInSettings) {
         repositories {
             maven { url = uri("https://maven.aliyun.com/repository/google") }
             maven { url = uri("https://maven.aliyun.com/repository/public") }
+        }
+    }
+} else {
+    gradle.beforeProject {
+        buildscript {
+            repositories {
+                google()
+                maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
+            }
+        }
+        repositories {
+            google()
+            maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
         }
     }
 }

@@ -3,6 +3,7 @@ import Darwin
 import Flutter
 import GrassBagIosContainer
 @testable import Runner
+import Security
 import UIKit
 import XCTest
 
@@ -1737,6 +1738,221 @@ final class RunnerTests: XCTestCase {
       XCTAssertEqual(err as? GbProtectedFileError, .symlinkNotAllowed)
     }
     XCTAssertFalse(fm.fileExists(atPath: outsideDir.appendingPathComponent("child").path))
+  }
+
+  // MARK: - R56-A2: Atomic Keychain Upsert & Ancestor Symlink Hardening
+
+  func testKeychainAtomicUpsertUpdatesInPlacePreservesOnErrorAndRetriesDuplicate() {
+    let service = "dev.grassbag.ios.test.vault"
+
+    // 1. Existing key updates in-place without calling add or delete
+    do {
+      var store: [String: Data] = ["token": Data("old-val".utf8)]
+      var ops: [String] = []
+      let status = gbKeychainUpsertGenericPassword(
+        service: service,
+        account: "token",
+        data: Data("new-val".utf8),
+        updateItem: { query, attrs in
+          ops.append("update")
+          let q = query as NSDictionary
+          let a = attrs as NSDictionary
+          XCTAssertEqual(q[kSecClass] as? String, kSecClassGenericPassword as String)
+          XCTAssertEqual(q[kSecAttrService] as? String, service)
+          XCTAssertEqual(q[kSecAttrAccount] as? String, "token")
+          XCTAssertNil(a[kSecClass])
+          XCTAssertNotNil(a[kSecAttrAccessible])
+          guard let key = q[kSecAttrAccount] as? String, store[key] != nil,
+                let data = a[kSecValueData] as? Data else {
+            return errSecItemNotFound
+          }
+          store[key] = data
+          return errSecSuccess
+        },
+        addItem: { _ in
+          ops.append("add")
+          return errSecSuccess
+        }
+      )
+      XCTAssertEqual(status, errSecSuccess)
+      XCTAssertEqual(ops, ["update"])
+      XCTAssertEqual(store["token"], Data("new-val".utf8))
+    }
+
+    // 2. Update failure (errSecInteractionNotAllowed) preserves existing credential
+    do {
+      let store: [String: Data] = ["token": Data("preserve-me".utf8)]
+      var ops: [String] = []
+      let status = gbKeychainUpsertGenericPassword(
+        service: service,
+        account: "token",
+        data: Data("new-val".utf8),
+        updateItem: { _, _ in
+          ops.append("update")
+          return errSecInteractionNotAllowed
+        },
+        addItem: { _ in
+          ops.append("add")
+          return errSecSuccess
+        }
+      )
+      XCTAssertEqual(status, errSecInteractionNotAllowed)
+      XCTAssertEqual(ops, ["update"])
+      XCTAssertEqual(store["token"], Data("preserve-me".utf8))
+    }
+
+    // 3. Missing key falls through to add
+    do {
+      var store: [String: Data] = [:]
+      var ops: [String] = []
+      let status = gbKeychainUpsertGenericPassword(
+        service: service,
+        account: "fresh",
+        data: Data("created".utf8),
+        updateItem: { _, _ in
+          ops.append("update")
+          return errSecItemNotFound
+        },
+        addItem: { attrs in
+          ops.append("add")
+          let a = attrs as NSDictionary
+          guard let key = a[kSecAttrAccount] as? String,
+                let data = a[kSecValueData] as? Data else {
+            return errSecParam
+          }
+          store[key] = data
+          return errSecSuccess
+        }
+      )
+      XCTAssertEqual(status, errSecSuccess)
+      XCTAssertEqual(ops, ["update", "add"])
+      XCTAssertEqual(store["fresh"], Data("created".utf8))
+    }
+
+    // 4. Duplicate collision on add retries update and succeeds
+    do {
+      var store: [String: Data] = [:]
+      var ops: [String] = []
+      let status = gbKeychainUpsertGenericPassword(
+        service: service,
+        account: "race",
+        data: Data("winner".utf8),
+        updateItem: { query, attrs in
+          ops.append("update")
+          let q = query as NSDictionary
+          guard let key = q[kSecAttrAccount] as? String, store[key] != nil,
+                let data = (attrs as NSDictionary)[kSecValueData] as? Data else {
+            return errSecItemNotFound
+          }
+          store[key] = data
+          return errSecSuccess
+        },
+        addItem: { attrs in
+          ops.append("add")
+          if let key = (attrs as NSDictionary)[kSecAttrAccount] as? String {
+            store[key] = Data("peer".utf8)
+          }
+          return errSecDuplicateItem
+        }
+      )
+      XCTAssertEqual(status, errSecSuccess)
+      XCTAssertEqual(ops, ["update", "add", "update"])
+      XCTAssertEqual(store["race"], Data("winner".utf8))
+    }
+  }
+
+  func testEnsureProtectedDirectoryAndAtomicWriteBlockAncestorSymlinksAndSupportVarFolders() throws {
+    XCTAssertEqual(gbNormalizeProtectedPath("/var/folders/x/y/T/app"), "/private/var/folders/x/y/T/app")
+    XCTAssertEqual(gbNormalizeProtectedPath("/tmp/app/sub/"), "/private/tmp/app/sub")
+    XCTAssertEqual(gbNormalizeProtectedPath("/etc/app"), "/private/etc/app")
+    XCTAssertEqual(gbNormalizeProtectedPath("/var_other/app"), "/var_other/app")
+    XCTAssertNil(gbNormalizeProtectedPath("/var/folders/x/../escape"))
+    XCTAssertNil(gbNormalizeProtectedPath("relative/dir"))
+
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("r56_a2_ios_sym_\(UUID().uuidString)", isDirectory: true)
+    let outsideDir = root.appendingPathComponent("outside", isDirectory: true)
+    let outsideSub = outsideDir.appendingPathComponent("existing", isDirectory: true)
+    try fm.createDirectory(at: outsideSub, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+
+    // Intermediate symlink ancestor (missing & existing child)
+    let midSymlink = root.appendingPathComponent("mid_sym", isDirectory: true)
+    try fm.createSymbolicLink(at: midSymlink, withDestinationURL: outsideDir)
+
+    XCTAssertThrowsError(try gbEnsureProtectedDirectory(midSymlink.appendingPathComponent("child/leaf", isDirectory: true))) { err in
+      XCTAssertEqual(err as? GbProtectedFileError, .symlinkNotAllowed)
+    }
+    XCTAssertFalse(fm.fileExists(atPath: outsideDir.appendingPathComponent("child").path))
+
+    XCTAssertThrowsError(try gbEnsureProtectedDirectory(midSymlink.appendingPathComponent("existing", isDirectory: true))) { err in
+      XCTAssertEqual(err as? GbProtectedFileError, .symlinkNotAllowed)
+    }
+    XCTAssertThrowsError(
+      try gbWriteProtectedFileAtomic(
+        data: Data("evil".utf8),
+        to: midSymlink.appendingPathComponent("existing/escape.json")
+      )
+    ) { err in
+      XCTAssertEqual(err as? GbProtectedFileError, .symlinkNotAllowed)
+    }
+    XCTAssertFalse(fm.fileExists(atPath: outsideSub.appendingPathComponent("escape.json").path))
+
+    // Dangling intermediate symlink
+    let danglingTarget = root.appendingPathComponent("dangling_target", isDirectory: true)
+    let danglingMid = root.appendingPathComponent("dangling_mid", isDirectory: true)
+    try fm.createSymbolicLink(at: danglingMid, withDestinationURL: danglingTarget)
+
+    XCTAssertThrowsError(try gbEnsureProtectedDirectory(danglingMid.appendingPathComponent("sub/leaf", isDirectory: true))) { err in
+      XCTAssertEqual(err as? GbProtectedFileError, .symlinkNotAllowed)
+    }
+    XCTAssertThrowsError(
+      try gbWriteProtectedFileAtomic(data: Data("evil".utf8), to: danglingMid.appendingPathComponent("sub/f.json"))
+    ) { err in
+      XCTAssertEqual(err as? GbProtectedFileError, .symlinkNotAllowed)
+    }
+    XCTAssertFalse(fm.fileExists(atPath: danglingTarget.path))
+
+    // Leaf symlink & plain file (leaf and intermediate)
+    let leafSymlink = root.appendingPathComponent("leaf_sym", isDirectory: true)
+    try fm.createSymbolicLink(at: leafSymlink, withDestinationURL: outsideDir)
+    XCTAssertThrowsError(try gbEnsureProtectedDirectory(leafSymlink)) { err in
+      XCTAssertEqual(err as? GbProtectedFileError, .symlinkNotAllowed)
+    }
+
+    let plainFile = root.appendingPathComponent("not_a_dir.txt")
+    try Data("x".utf8).write(to: plainFile)
+    XCTAssertThrowsError(try gbEnsureProtectedDirectory(plainFile)) { err in
+      XCTAssertEqual(err as? GbProtectedFileError, .parentDirectoryInvalid)
+    }
+    XCTAssertThrowsError(try gbEnsureProtectedDirectory(plainFile.appendingPathComponent("child", isDirectory: true))) { err in
+      XCTAssertEqual(err as? GbProtectedFileError, .parentDirectoryInvalid)
+    }
+
+    // Legitimate nested directory under /var/folders/... succeeds with 0700 & atomic write 0600
+    let varBasePath = root.path.hasPrefix("/private/var/")
+      ? String(root.path.dropFirst("/private".count))
+      : root.path
+    let nestedDir = URL(fileURLWithPath: varBasePath).appendingPathComponent("a/b/c", isDirectory: true)
+    try gbEnsureProtectedDirectory(nestedDir)
+
+    var st = stat()
+    XCTAssertEqual(Darwin.lstat(nestedDir.path, &st), 0)
+    XCTAssertEqual(st.st_mode & S_IFMT, S_IFDIR)
+    XCTAssertEqual(st.st_mode & 0o777, 0o700)
+
+    XCTAssertEqual(Darwin.chmod(nestedDir.path, 0o755), 0)
+    try gbEnsureProtectedDirectory(nestedDir)
+    XCTAssertEqual(Darwin.lstat(nestedDir.path, &st), 0)
+    XCTAssertEqual(st.st_mode & 0o777, 0o700)
+
+    let targetFile = nestedDir.appendingPathComponent("state.json")
+    let payload = Data("{\"secure\":true}".utf8)
+    try gbWriteProtectedFileAtomic(data: payload, to: targetFile)
+    XCTAssertEqual(Darwin.lstat(targetFile.path, &st), 0)
+    XCTAssertEqual(st.st_mode & S_IFMT, S_IFREG)
+    XCTAssertEqual(st.st_mode & 0o777, 0o600)
+    XCTAssertEqual(try gbReadProtectedFile(at: targetFile), payload)
   }
 }
 

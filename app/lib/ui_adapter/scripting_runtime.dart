@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart';
 
 import 'scripting_modules.dart';
 import 'scripting_parser.dart';
+import 'scripting_zlib.dart';
 
 class ScriptingRuntimeError implements Exception {
   const ScriptingRuntimeError(this.message);
@@ -339,54 +340,109 @@ enum _ScTypedArrayKind {
 
 /// Fixed-length ECMA-262 numeric TypedArray (`Int8Array`, `Int16Array`,
 /// `Uint16Array`, `Int32Array`, `Uint32Array`, `Float32Array`, `Float64Array`)
-/// exposing safe coerced element writes and Dart [List] interoperability.
+/// backed by a shared [Uint8List] / `ArrayBuffer` view with safe coerced element
+/// writes and Dart [List] interoperability.
 class _ScTypedArray extends ListBase<Object?> {
-  _ScTypedArray.filled(this.kind, int length)
-      : _intData = kind.isFloat ? null : List<int>.filled(length, 0),
-        _doubleData = kind.isFloat ? List<double>.filled(length, 0.0) : null;
+  _ScTypedArray._view(
+    this.kind,
+    this._bufferBytes,
+    this.bufferObject,
+    this.byteOffset,
+    this._length,
+  ) : _byteData = ByteData.sublistView(
+          _bufferBytes,
+          byteOffset,
+          byteOffset + _length * kind.bytesPerElement,
+        );
 
-  _ScTypedArray.fromCoercedInts(this.kind, List<int> data)
-      : _intData = data,
-        _doubleData = null;
-
-  _ScTypedArray.fromCoercedDoubles(this.kind, List<double> data)
-      : _intData = null,
-        _doubleData = data;
-
-  final _ScTypedArrayKind kind;
-  final List<int>? _intData;
-  final List<double>? _doubleData;
-
-  int get bytesPerElement => kind.bytesPerElement;
-  int get byteOffset => 0;
-  int get byteLength => length * kind.bytesPerElement;
-
-  _ScTypedArray clone() {
-    if (_intData != null) {
-      return _ScTypedArray.fromCoercedInts(kind, List<int>.of(_intData, growable: false));
-    }
-    return _ScTypedArray.fromCoercedDoubles(kind, List<double>.of(_doubleData!, growable: false));
+  factory _ScTypedArray.filled(
+    _ScTypedArrayKind kind,
+    int length, {
+    void Function(int)? consumeSteps,
+  }) {
+    final bytes = Uint8List(length * kind.bytesPerElement);
+    final bufferObj = ScriptingEngine._createArrayBufferObject(
+      bytes,
+      consumeSteps: consumeSteps,
+    );
+    return _ScTypedArray._view(kind, bytes, bufferObj, 0, length);
   }
 
-  _ScTypedArray sliceRange(int start, int end) {
+  factory _ScTypedArray.onBuffer(
+    _ScTypedArrayKind kind,
+    Uint8List bufferBytes,
+    Map<String, Object?> bufferObject,
+    int byteOffset,
+    int length,
+  ) {
+    return _ScTypedArray._view(
+      kind,
+      bufferBytes,
+      bufferObject,
+      byteOffset,
+      length,
+    );
+  }
+
+  final _ScTypedArrayKind kind;
+  final Uint8List _bufferBytes;
+  final Map<String, Object?> bufferObject;
+  final int byteOffset;
+  final int _length;
+  final ByteData _byteData;
+
+  int get bytesPerElement => kind.bytesPerElement;
+  int get byteLength => _length * kind.bytesPerElement;
+  Uint8List get viewBytes =>
+      Uint8List.sublistView(_bufferBytes, byteOffset, byteOffset + byteLength);
+
+  _ScTypedArray clone({void Function(int)? consumeSteps}) {
+    final copy = Uint8List(byteLength);
+    if (byteLength > 0) {
+      copy.setRange(0, byteLength, _bufferBytes, byteOffset);
+    }
+    final bufferObj = ScriptingEngine._createArrayBufferObject(
+      copy,
+      consumeSteps: consumeSteps,
+    );
+    return _ScTypedArray._view(kind, copy, bufferObj, 0, _length);
+  }
+
+  _ScTypedArray sliceRange(
+    int start,
+    int end, {
+    void Function(int)? consumeSteps,
+  }) {
     final count = end - start;
-    if (_intData != null) {
-      final out = List<int>.filled(count, 0);
-      for (var i = 0; i < count; i++) {
-        out[i] = _intData[start + i];
-      }
-      return _ScTypedArray.fromCoercedInts(kind, out);
+    final sliceByteLen = count * kind.bytesPerElement;
+    final copy = Uint8List(sliceByteLen);
+    if (sliceByteLen > 0) {
+      copy.setRange(
+        0,
+        sliceByteLen,
+        _bufferBytes,
+        byteOffset + start * kind.bytesPerElement,
+      );
     }
-    final src = _doubleData!;
-    final out = List<double>.filled(count, 0.0);
-    for (var i = 0; i < count; i++) {
-      out[i] = src[start + i];
-    }
-    return _ScTypedArray.fromCoercedDoubles(kind, out);
+    final bufferObj = ScriptingEngine._createArrayBufferObject(
+      copy,
+      consumeSteps: consumeSteps,
+    );
+    return _ScTypedArray._view(kind, copy, bufferObj, 0, count);
+  }
+
+  _ScTypedArray subarrayRange(int start, int end) {
+    return _ScTypedArray._view(
+      kind,
+      _bufferBytes,
+      bufferObject,
+      byteOffset + start * kind.bytesPerElement,
+      end - start,
+    );
   }
 
   @override
-  int get length => _intData?.length ?? _doubleData!.length;
+  int get length => _length;
 
   @override
   set length(int newLength) {
@@ -397,19 +453,68 @@ class _ScTypedArray extends ListBase<Object?> {
 
   @override
   num operator [](int index) {
-    final ints = _intData;
-    if (ints != null) return ints[index];
-    return _doubleData![index];
+    final off = index * kind.bytesPerElement;
+    return switch (kind) {
+      _ScTypedArrayKind.int8 => _byteData.getInt8(off),
+      _ScTypedArrayKind.int16 => _byteData.getInt16(off, Endian.host),
+      _ScTypedArrayKind.uint16 => _byteData.getUint16(off, Endian.host),
+      _ScTypedArrayKind.int32 => _byteData.getInt32(off, Endian.host),
+      _ScTypedArrayKind.uint32 => _byteData.getUint32(off, Endian.host),
+      _ScTypedArrayKind.float32 => _byteData.getFloat32(off, Endian.host),
+      _ScTypedArrayKind.float64 => _byteData.getFloat64(off, Endian.host),
+    };
   }
 
   @override
   void operator []=(int index, Object? value) {
-    if (index < 0 || index >= length) return;
-    final ints = _intData;
-    if (ints != null) {
-      ints[index] = ScriptingEngine._coerceTypedArrayInt(kind, value);
-    } else {
-      _doubleData![index] = ScriptingEngine._jsToNumber(value).toDouble();
+    if (index < 0 || index >= _length) return;
+    final off = index * kind.bytesPerElement;
+    switch (kind) {
+      case _ScTypedArrayKind.int8:
+        _byteData.setInt8(off, ScriptingEngine._coerceTypedArrayInt(kind, value));
+        break;
+      case _ScTypedArrayKind.int16:
+        _byteData.setInt16(
+          off,
+          ScriptingEngine._coerceTypedArrayInt(kind, value),
+          Endian.host,
+        );
+        break;
+      case _ScTypedArrayKind.uint16:
+        _byteData.setUint16(
+          off,
+          ScriptingEngine._coerceTypedArrayInt(kind, value),
+          Endian.host,
+        );
+        break;
+      case _ScTypedArrayKind.int32:
+        _byteData.setInt32(
+          off,
+          ScriptingEngine._coerceTypedArrayInt(kind, value),
+          Endian.host,
+        );
+        break;
+      case _ScTypedArrayKind.uint32:
+        _byteData.setUint32(
+          off,
+          ScriptingEngine._coerceTypedArrayInt(kind, value),
+          Endian.host,
+        );
+        break;
+      case _ScTypedArrayKind.float32:
+        _byteData.setFloat32(
+          off,
+          ScriptingEngine._jsToNumber(value).toDouble(),
+          Endian.host,
+        );
+        break;
+      case _ScTypedArrayKind.float64:
+        _byteData.setFloat64(
+          off,
+          ScriptingEngine._jsToNumber(value).toDouble(),
+          Endian.host,
+        );
+        break;
     }
   }
 }
@@ -3651,6 +3756,11 @@ class ScriptingEngine extends ChangeNotifier {
             if (thisObj.containsKey('__gb_set__')) return '[object Set]';
             if (thisObj.containsKey('__gb_weakmap__')) return '[object WeakMap]';
             if (thisObj.containsKey('__gb_weakset__')) return '[object WeakSet]';
+            if (thisObj.containsKey('__gb_arraybuffer__') ||
+                thisObj.containsKey('__gb_array_buffer__')) {
+              return '[object ArrayBuffer]';
+            }
+            if (thisObj.containsKey('__gb_data_view__')) return '[object DataView]';
             if (thisObj.containsKey('__gb_uint8_clamped__')) return '[object Uint8ClampedArray]';
             if (thisObj.containsKey('__gb_uint8__')) return '[object Uint8Array]';
             if (thisObj['__gb_error__'] == true) return '[object Error]';
@@ -4584,9 +4694,14 @@ class ScriptingEngine extends ChangeNotifier {
 
     env.define('Uint8Array', <String, Object?>{
       '__gb_builtin_type__': 'Uint8Array',
-      'from': ScriptingHostFunction.sync((a) => _createUint8Array(a.firstOrNull)),
+      'BYTES_PER_ELEMENT': 1,
+      'from': ScriptingHostFunction.sync(
+        (a) => _createUint8ArrayFromStatic(a, clamped: false),
+      ),
       'of': ScriptingHostFunction.sync((a) => _createUint8Array(a)),
-      '__ctor__': ScriptingHostFunction.sync((a) => _createUint8Array(a.firstOrNull)),
+      '__ctor__': ScriptingHostFunction.sync(
+        (a) => _createUint8ArrayFromArgs(a, clamped: false),
+      ),
     });
 
     env.define('TextEncoder', <String, Object?>{
@@ -4847,203 +4962,62 @@ class ScriptingEngine extends ChangeNotifier {
       '__gb_builtin_type__': 'DataView',
       '__ctor__': ScriptingHostFunction.sync((args) {
         final rawBuf = args.firstOrNull;
-        List<int> bytes;
-        if (rawBuf is Map && rawBuf['__gb_uint8__'] is List<int>) {
-          bytes = rawBuf['__gb_uint8__'] as List<int>;
-        } else if (rawBuf is Map && rawBuf.containsKey('__gb_array_buffer__')) {
-          bytes = _tryExtractByteList(rawBuf['__gb_array_buffer__']) ?? <int>[];
-        } else if (rawBuf is Map && rawBuf.containsKey('__gb_arraybuffer__')) {
-          bytes = _tryExtractByteList(rawBuf['__gb_arraybuffer__']) ?? <int>[];
-        } else if (rawBuf is List<int>) {
-          bytes = rawBuf;
-        } else {
-          bytes = <int>[];
-        }
-        final byteOffset = args.length > 1 ? _toSafeInt(args[1], min: 0, max: bytes.length) : 0;
-        final byteLength = args.length > 2 && args[2] != null
-            ? _toSafeInt(args[2], min: 0, max: bytes.length - byteOffset)
-            : bytes.length - byteOffset;
-        int checkOffset(Object? rawOffset, int width) {
-          final int off;
-          if (rawOffset == null) {
-            off = 0;
+        final ab = _tryExtractArrayBuffer(rawBuf, consumeSteps: _consumeSteps);
+        final Uint8List bytes;
+        final Map<String, Object?> bufferObj;
+        final int baseOffset;
+        final int availLength;
+        if (ab != null) {
+          bytes = ab.bytes;
+          bufferObj = ab.bufferObj;
+          baseOffset = 0;
+          availLength = bytes.length;
+        } else if (rawBuf is Map && rawBuf['__gb_uint8__'] is List<int>) {
+          final u8Bytes = rawBuf['__gb_uint8__'] as List<int>;
+          final backingAb = _tryExtractArrayBuffer(
+            rawBuf['buffer'],
+            consumeSteps: _consumeSteps,
+          );
+          if (backingAb != null) {
+            bytes = backingAb.bytes;
+            bufferObj = backingAb.bufferObj;
+            baseOffset = (rawBuf['byteOffset'] as int?) ?? 0;
+            availLength = u8Bytes.length;
           } else {
-            final n = _jsToNumber(rawOffset);
-            if (n.isNaN) {
-              off = 0;
-            } else if (!n.isFinite) {
-              _throwJsRangeError('Offset is outside the bounds of the DataView');
-            } else {
-              final trunc = n.truncateToDouble();
-              if (trunc < 0 || trunc > 9007199254740991.0) {
-                _throwJsRangeError('Offset is outside the bounds of the DataView');
-              }
-              off = trunc.toInt();
-            }
+            bytes = u8Bytes is Uint8List ? u8Bytes : Uint8List.fromList(u8Bytes);
+            bufferObj = _createArrayBufferObject(bytes, consumeSteps: _consumeSteps);
+            baseOffset = 0;
+            availLength = bytes.length;
           }
-          if (off < 0 || off + width > byteLength || byteOffset + off + width > bytes.length) {
-            _throwJsRangeError('Offset is outside the bounds of the DataView');
+        } else if (rawBuf is List<int>) {
+          bytes = rawBuf is Uint8List ? rawBuf : Uint8List.fromList(rawBuf);
+          bufferObj = _createArrayBufferObject(bytes, consumeSteps: _consumeSteps);
+          baseOffset = 0;
+          availLength = bytes.length;
+        } else {
+          _throwJsTypeError('First argument to DataView constructor must be an ArrayBuffer');
+        }
+        final relOffset = args.length > 1 && args[1] != null
+            ? _toJsIndex(args[1], 'Start offset is outside the bounds of the buffer')
+            : 0;
+        if (relOffset > availLength) {
+          _throwJsRangeError('Start offset $relOffset is outside the bounds of the buffer');
+        }
+        final int byteLength;
+        if (args.length > 2 && args[2] != null) {
+          byteLength = _toJsIndex(args[2], 'Invalid DataView length');
+          if (byteLength > availLength - relOffset) {
+            _throwJsRangeError('Invalid DataView length $byteLength');
           }
-          return off;
+        } else {
+          byteLength = availLength - relOffset;
         }
-
-        int at(int off) => bytes[byteOffset + off] & 0xFF;
-
-        void put(int off, int val) {
-          bytes[byteOffset + off] = val & 0xFF;
-        }
-
-        ByteData readBytes(Object? rawOffset, int width) {
-          final o = checkOffset(rawOffset, width);
-          final bd = ByteData(width);
-          for (var i = 0; i < width; i++) {
-            bd.setUint8(i, at(o + i));
-          }
-          return bd;
-        }
-
-        void writeBytes(Object? rawOffset, int width, void Function(ByteData bd) fill) {
-          final o = checkOffset(rawOffset, width);
-          final bd = ByteData(width);
-          fill(bd);
-          for (var i = 0; i < width; i++) {
-            put(o + i, bd.getUint8(i));
-          }
-        }
-
-        return <String, Object?>{
-          '__gb_data_view__': bytes,
-          'buffer': rawBuf,
-          'byteOffset': byteOffset,
-          'byteLength': byteLength,
-          'getInt8': ScriptingHostFunction.sync((a) {
-            final o = checkOffset(a.firstOrNull, 1);
-            final u = at(o);
-            return u >= 0x80 ? u - 0x100 : u;
-          }),
-          'setInt8': ScriptingHostFunction.sync((a) {
-            final o = checkOffset(a.firstOrNull, 1);
-            put(o, a.length > 1 ? _toByte(a[1]) : 0);
-            return null;
-          }),
-          'getUint8': ScriptingHostFunction.sync((a) {
-            final o = checkOffset(a.firstOrNull, 1);
-            return at(o);
-          }),
-          'setUint8': ScriptingHostFunction.sync((a) {
-            final o = checkOffset(a.firstOrNull, 1);
-            put(o, a.length > 1 ? _toByte(a[1]) : 0);
-            return null;
-          }),
-          'getInt16': ScriptingHostFunction.sync((a) {
-            final o = checkOffset(a.firstOrNull, 2);
-            final le = a.length > 1 && _isTruthy(a[1]);
-            final u = le ? (at(o) | (at(o + 1) << 8)) : ((at(o) << 8) | at(o + 1));
-            return u >= 0x8000 ? u - 0x10000 : u;
-          }),
-          'setInt16': ScriptingHostFunction.sync((a) {
-            final o = checkOffset(a.firstOrNull, 2);
-            final v = a.length > 1 ? (_toUint32(_jsToNumber(a[1])) & 0xFFFF) : 0;
-            final le = a.length > 2 && _isTruthy(a[2]);
-            if (le) {
-              put(o, v & 0xFF);
-              put(o + 1, (v >> 8) & 0xFF);
-            } else {
-              put(o, (v >> 8) & 0xFF);
-              put(o + 1, v & 0xFF);
-            }
-            return null;
-          }),
-          'getUint16': ScriptingHostFunction.sync((a) {
-            final o = checkOffset(a.firstOrNull, 2);
-            final le = a.length > 1 && _isTruthy(a[1]);
-            return le ? (at(o) | (at(o + 1) << 8)) : ((at(o) << 8) | at(o + 1));
-          }),
-          'setUint16': ScriptingHostFunction.sync((a) {
-            final o = checkOffset(a.firstOrNull, 2);
-            final v = a.length > 1 ? (_toUint32(_jsToNumber(a[1])) & 0xFFFF) : 0;
-            final le = a.length > 2 && _isTruthy(a[2]);
-            if (le) {
-              put(o, v & 0xFF);
-              put(o + 1, (v >> 8) & 0xFF);
-            } else {
-              put(o, (v >> 8) & 0xFF);
-              put(o + 1, v & 0xFF);
-            }
-            return null;
-          }),
-          'getUint32': ScriptingHostFunction.sync((a) {
-            final o = checkOffset(a.firstOrNull, 4);
-            final le = a.length > 1 && _isTruthy(a[1]);
-            return le
-                ? (at(o) | (at(o + 1) << 8) | (at(o + 2) << 16) | (at(o + 3) << 24))
-                : ((at(o) << 24) | (at(o + 1) << 16) | (at(o + 2) << 8) | at(o + 3));
-          }),
-          'setUint32': ScriptingHostFunction.sync((a) {
-            final o = checkOffset(a.firstOrNull, 4);
-            final v = a.length > 1 ? _toUint32(_jsToNumber(a[1])) : 0;
-            final le = a.length > 2 && _isTruthy(a[2]);
-            if (le) {
-              put(o, v & 0xFF);
-              put(o + 1, (v >> 8) & 0xFF);
-              put(o + 2, (v >> 16) & 0xFF);
-              put(o + 3, (v >> 24) & 0xFF);
-            } else {
-              put(o, (v >> 24) & 0xFF);
-              put(o + 1, (v >> 16) & 0xFF);
-              put(o + 2, (v >> 8) & 0xFF);
-              put(o + 3, v & 0xFF);
-            }
-            return null;
-          }),
-          'getInt32': ScriptingHostFunction.sync((a) {
-            final o = checkOffset(a.firstOrNull, 4);
-            final le = a.length > 1 && _isTruthy(a[1]);
-            final u = le
-                ? (at(o) | (at(o + 1) << 8) | (at(o + 2) << 16) | (at(o + 3) << 24))
-                : ((at(o) << 24) | (at(o + 1) << 16) | (at(o + 2) << 8) | at(o + 3));
-            return u >= 0x80000000 ? u - 0x100000000 : u;
-          }),
-          'setInt32': ScriptingHostFunction.sync((a) {
-            final o = checkOffset(a.firstOrNull, 4);
-            final v = a.length > 1 ? _toUint32(_jsToNumber(a[1])) : 0;
-            final le = a.length > 2 && _isTruthy(a[2]);
-            if (le) {
-              put(o, v & 0xFF);
-              put(o + 1, (v >> 8) & 0xFF);
-              put(o + 2, (v >> 16) & 0xFF);
-              put(o + 3, (v >> 24) & 0xFF);
-            } else {
-              put(o, (v >> 24) & 0xFF);
-              put(o + 1, (v >> 16) & 0xFF);
-              put(o + 2, (v >> 8) & 0xFF);
-              put(o + 3, v & 0xFF);
-            }
-            return null;
-          }),
-          'getFloat32': ScriptingHostFunction.sync((a) {
-            final bd = readBytes(a.firstOrNull, 4);
-            final le = a.length > 1 && _isTruthy(a[1]);
-            return bd.getFloat32(0, le ? Endian.little : Endian.big);
-          }),
-          'setFloat32': ScriptingHostFunction.sync((a) {
-            final v = _jsToNumber(a.length > 1 ? a[1] : null).toDouble();
-            final le = a.length > 2 && _isTruthy(a[2]);
-            writeBytes(a.firstOrNull, 4, (bd) => bd.setFloat32(0, v, le ? Endian.little : Endian.big));
-            return null;
-          }),
-          'getFloat64': ScriptingHostFunction.sync((a) {
-            final bd = readBytes(a.firstOrNull, 8);
-            final le = a.length > 1 && _isTruthy(a[1]);
-            return bd.getFloat64(0, le ? Endian.little : Endian.big);
-          }),
-          'setFloat64': ScriptingHostFunction.sync((a) {
-            final v = _jsToNumber(a.length > 1 ? a[1] : null).toDouble();
-            final le = a.length > 2 && _isTruthy(a[2]);
-            writeBytes(a.firstOrNull, 8, (bd) => bd.setFloat64(0, v, le ? Endian.little : Endian.big));
-            return null;
-          }),
-        };
+        return _createDataViewObject(
+          bytes,
+          bufferObj,
+          baseOffset + relOffset,
+          byteLength,
+        );
       }),
     });
 
@@ -5084,9 +5058,8 @@ class ScriptingEngine extends ChangeNotifier {
       }),
       '__ctor__': ScriptingHostFunction.sync((a) {
         final len = a.isNotEmpty ? _resolveBufferLength(a.first, 'ArrayBuffer') : 0;
-        final ab = _createUint8Array(len);
-        ab['__gb_array_buffer__'] = ab['__gb_uint8__'];
-        return ab;
+        _consumeSteps(1 + (len >> 6));
+        return _createArrayBufferObject(Uint8List(len), consumeSteps: _consumeSteps);
       }),
     });
     for (final kind in _ScTypedArrayKind.values) {
@@ -5109,42 +5082,26 @@ class ScriptingEngine extends ChangeNotifier {
           );
         }),
         'of': ScriptingHostFunction.sync((a) => _createNumericTypedArray(kind, a, fromMode: true)),
-        '__ctor__': ScriptingHostFunction.sync((a) => _createNumericTypedArray(kind, a.firstOrNull)),
+        '__ctor__': ScriptingHostFunction.sync(
+          (a) => _createNumericTypedArray(
+            kind,
+            a.firstOrNull,
+            byteOffsetArg: a.length > 1 ? a[1] : null,
+            lengthArg: a.length > 2 ? a[2] : null,
+          ),
+        ),
       });
     }
     env.define('Uint8ClampedArray', <String, Object?>{
       '__gb_builtin_type__': 'Uint8ClampedArray',
       'BYTES_PER_ELEMENT': 1,
-      'from': ScriptingHostFunction.sync((a) {
-        _tickStep();
-        final raw = a.firstOrNull;
-        final mapFn = a.length > 1 && a[1] != null ? _asCallable(a[1]) : null;
-        if (a.length > 1 && a[1] != null && mapFn == null) {
-          _throwJsTypeError('${_toJsString(a[1])} is not a function');
-        }
-        final thisArg = a.length > 2 ? a[2] : null;
-        final items = _extractIterable(raw) ??
-            (raw is String
-                ? _iterateStringCodePoints(raw, methodName: 'Uint8ClampedArray.from')
-                : null);
-        if (items == null) return _createUint8ClampedArray(raw);
-        if (items.length > _maxBufferLength) {
-          _throwJsRangeError('Uint8ClampedArray.from: maximum buffer length exceeded');
-        }
-        if (mapFn != null) {
-          final mapped = <Object?>[
-            for (var i = 0; i < items.length; i++)
-              () {
-                _tickStep();
-                return mapFn.callSync(<Object?>[items[i], i], thisObj: thisArg);
-              }(),
-          ];
-          return _createUint8ClampedArray(mapped);
-        }
-        return _createUint8ClampedArray(items);
-      }),
+      'from': ScriptingHostFunction.sync(
+        (a) => _createUint8ArrayFromStatic(a, clamped: true),
+      ),
       'of': ScriptingHostFunction.sync((a) => _createUint8ClampedArray(a)),
-      '__ctor__': ScriptingHostFunction.sync((a) => _createUint8ClampedArray(a.firstOrNull)),
+      '__ctor__': ScriptingHostFunction.sync(
+        (a) => _createUint8ArrayFromArgs(a, clamped: true),
+      ),
     });
 
     env.define('Intl', <String, Object?>{
@@ -5917,6 +5874,9 @@ class ScriptingEngine extends ChangeNotifier {
                 }
                 return _createUint8Array(encoded);
               }
+              if (_tryExtractArrayBuffer(first, consumeSteps: _consumeSteps) != null) {
+                return _createUint8ArrayFromArgs(a, clamped: false);
+              }
               return _createUint8Array(first);
             }),
             'alloc': ScriptingHostFunction.sync((a) {
@@ -5994,12 +5954,26 @@ class ScriptingEngine extends ChangeNotifier {
             'byteLength': ScriptingHostFunction.sync((a) {
               final first = a.firstOrNull;
               if (first is String) return utf8.encode(first).length;
-              if (first is Map && first['__gb_uint8__'] is List<int>) {
-                return (first['__gb_uint8__'] as List<int>).length;
+              if (first is _ScTypedArray) return first.byteLength;
+              if (first is Map) {
+                if (first['__gb_uint8__'] is List<int>) {
+                  return (first['__gb_uint8__'] as List<int>).length;
+                }
+                if (first.containsKey('__gb_data_view__')) {
+                  return _toSafeInt(first['byteLength'], min: 0);
+                }
+                final ab = _tryExtractArrayBuffer(first);
+                if (ab != null) return ab.bytes.length;
               }
               return 0;
             }),
-            'isBuffer': ScriptingHostFunction.sync((a) => a.firstOrNull is Map && (a.firstOrNull as Map).containsKey('__gb_uint8__')),
+            'isBuffer': ScriptingHostFunction.sync((a) {
+              final first = a.firstOrNull;
+              return first is Map &&
+                  first.containsKey('__gb_uint8__') &&
+                  !first.containsKey('__gb_arraybuffer__') &&
+                  !first.containsKey('__gb_array_buffer__');
+            }),
           },
         };
       case 'util':
@@ -6134,10 +6108,18 @@ class ScriptingEngine extends ChangeNotifier {
         };
       case 'zlib':
         return <String, Object?>{
-          'gzipSync': ScriptingHostFunction.sync((a) => _createUint8Array(a.firstOrNull)),
-          'gunzipSync': ScriptingHostFunction.sync((a) => _createUint8Array(a.firstOrNull)),
-          'deflateSync': ScriptingHostFunction.sync((a) => _createUint8Array(a.firstOrNull)),
-          'inflateSync': ScriptingHostFunction.sync((a) => _createUint8Array(a.firstOrNull)),
+          'gzipSync': ScriptingHostFunction.sync(
+            (a) => _runNodeZlibSync(a, 'zlib.gzipSync', scriptingGzipSync),
+          ),
+          'gunzipSync': ScriptingHostFunction.sync(
+            (a) => _runNodeZlibSync(a, 'zlib.gunzipSync', scriptingGunzipSync),
+          ),
+          'deflateSync': ScriptingHostFunction.sync(
+            (a) => _runNodeZlibSync(a, 'zlib.deflateSync', scriptingDeflateSync),
+          ),
+          'inflateSync': ScriptingHostFunction.sync(
+            (a) => _runNodeZlibSync(a, 'zlib.inflateSync', scriptingInflateSync),
+          ),
         };
       case 'vm':
         return <String, Object?>{
@@ -7088,6 +7070,7 @@ class ScriptingEngine extends ChangeNotifier {
 
   static List<int>? _extractBufferSourceBytes(Object? raw) {
     if (raw == null) return null;
+    if (raw is _ScTypedArray) return raw.viewBytes;
     if (raw is Map) {
       if (raw.containsKey('__gb_data_view__')) {
         List<int>? baseBytes = _tryExtractByteList(raw['__gb_data_view__']);
@@ -7126,11 +7109,22 @@ class ScriptingEngine extends ChangeNotifier {
 
   static List<int> _extractBodyBytes(Object? rawBody) {
     if (rawBody == null) return const <int>[];
+    if (rawBody is _ScTypedArray) {
+      return List<int>.from(rawBody.viewBytes);
+    }
+    if (rawBody is Map && rawBody.containsKey('__gb_data_view__')) {
+      final dvBytes = _extractBufferSourceBytes(rawBody);
+      if (dvBytes != null) return List<int>.from(dvBytes);
+    }
     if (rawBody is Map && rawBody['__gb_uint8__'] is List<int>) {
       return List<int>.from(rawBody['__gb_uint8__'] as List<int>);
     }
-    if (rawBody is Map && rawBody.containsKey('__gb_arraybuffer__')) {
-      final ab = _tryExtractByteList(rawBody['__gb_arraybuffer__']);
+    if (rawBody is Map &&
+        (rawBody.containsKey('__gb_arraybuffer__') ||
+            rawBody.containsKey('__gb_array_buffer__'))) {
+      final ab = _tryExtractByteList(
+        rawBody['__gb_arraybuffer__'] ?? rawBody['__gb_array_buffer__'],
+      );
       if (ab != null) return List<int>.from(ab);
     }
     if (rawBody is Map && rawBody['__gb_blob__'] is List<int>) {
@@ -7155,10 +7149,19 @@ class ScriptingEngine extends ChangeNotifier {
     for (final p in parts) {
       if (p is String) {
         bytes.addAll(utf8.encode(p));
+      } else if (p is _ScTypedArray) {
+        bytes.addAll(p.viewBytes);
+      } else if (p is Map && p.containsKey('__gb_data_view__')) {
+        final dvBytes = _extractBufferSourceBytes(p);
+        if (dvBytes != null) bytes.addAll(dvBytes);
       } else if (p is Map && p['__gb_uint8__'] is List<int>) {
         bytes.addAll(p['__gb_uint8__'] as List<int>);
-      } else if (p is Map && p.containsKey('__gb_arraybuffer__')) {
-        final ab = _tryExtractByteList(p['__gb_arraybuffer__']);
+      } else if (p is Map &&
+          (p.containsKey('__gb_arraybuffer__') ||
+              p.containsKey('__gb_array_buffer__'))) {
+        final ab = _tryExtractByteList(
+          p['__gb_arraybuffer__'] ?? p['__gb_array_buffer__'],
+        );
         if (ab != null) bytes.addAll(ab);
       } else if (p is Map && p['__gb_blob__'] is List<int>) {
         bytes.addAll(p['__gb_blob__'] as List<int>);
@@ -7399,7 +7402,7 @@ class ScriptingEngine extends ChangeNotifier {
       }
       if (value is _ScTypedArray) {
         _consumeSteps(1 + (value.length >> 6));
-        final cloned = value.clone();
+        final cloned = value.clone(consumeSteps: _consumeSteps);
         seen[value] = cloned;
         return cloned;
       }
@@ -7426,6 +7429,25 @@ class ScriptingEngine extends ChangeNotifier {
           seen[value] = clonedDate;
           return clonedDate;
         }
+        if (value.containsKey('__gb_arraybuffer__') ||
+            value.containsKey('__gb_array_buffer__')) {
+          final ab = _tryExtractArrayBuffer(value, consumeSteps: _consumeSteps);
+          final srcBytes = ab?.bytes ?? Uint8List(0);
+          _consumeSteps(1 + (srcBytes.length >> 6));
+          final copy = Uint8List.fromList(srcBytes);
+          final clonedAb = _createArrayBufferObject(copy, consumeSteps: _consumeSteps);
+          seen[value] = clonedAb;
+          return clonedAb;
+        }
+        if (value.containsKey('__gb_data_view__')) {
+          final sliceBytes = _extractBufferSourceBytes(value) ?? const <int>[];
+          _consumeSteps(1 + (sliceBytes.length >> 6));
+          final copy = Uint8List.fromList(sliceBytes);
+          final clonedAb = _createArrayBufferObject(copy, consumeSteps: _consumeSteps);
+          final clonedDv = _createDataViewObject(copy, clonedAb, 0, copy.length);
+          seen[value] = clonedDv;
+          return clonedDv;
+        }
         if (value['__gb_uint8__'] is List<int>) {
           final rawBytes = value['__gb_uint8__'] as List<int>;
           final isClamped = value['__gb_uint8_clamped__'] == true;
@@ -7434,9 +7456,6 @@ class ScriptingEngine extends ChangeNotifier {
             clamped: isClamped,
             consumeSteps: _consumeSteps,
           );
-          if (value.containsKey('__gb_array_buffer__')) {
-            clonedTyped['__gb_array_buffer__'] = clonedTyped['__gb_uint8__'];
-          }
           seen[value] = clonedTyped;
           return clonedTyped;
         }
@@ -8769,21 +8788,391 @@ class ScriptingEngine extends ChangeNotifier {
     return obj;
   }
 
+  static int _toJsIndex(Object? raw, String message) {
+    if (raw == null) return 0;
+    final n = _jsToNumber(raw).toDouble();
+    if (n.isNaN) return 0;
+    if (!n.isFinite) {
+      _throwJsRangeError(message);
+    }
+    final trunc = n.truncateToDouble();
+    if (trunc < 0 || trunc > 9007199254740991.0) {
+      _throwJsRangeError(message);
+    }
+    return trunc.toInt();
+  }
+
+  static Map<String, Object?> _createArrayBufferObject(
+    Uint8List bytes, {
+    void Function(int)? consumeSteps,
+  }) {
+    return <String, Object?>{
+      '__gb_arraybuffer__': bytes,
+      '__gb_array_buffer__': bytes,
+      'byteLength': bytes.length,
+      'slice': ScriptingHostFunction.sync((a) {
+        final len = bytes.length;
+        var s = a.isNotEmpty && a[0] != null ? _toSafeInt(a[0], min: -len, max: len) : 0;
+        var e = a.length > 1 && a[1] != null ? _toSafeInt(a[1], min: -len, max: len) : len;
+        if (s < 0) s = (len + s).clamp(0, len);
+        if (e < 0) e = (len + e).clamp(0, len);
+        s = s.clamp(0, len);
+        e = e.clamp(s, len);
+        consumeSteps?.call(1 + ((e - s) >> 6));
+        final copy = Uint8List(e - s);
+        if (e > s) {
+          copy.setRange(0, e - s, bytes, s);
+        }
+        return _createArrayBufferObject(copy, consumeSteps: consumeSteps);
+      }),
+    };
+  }
+
+  static ({Map<String, Object?> bufferObj, Uint8List bytes})? _tryExtractArrayBuffer(
+    Object? raw, {
+    void Function(int)? consumeSteps,
+  }) {
+    if (raw is! Map) return null;
+    if (!raw.containsKey('__gb_arraybuffer__') &&
+        !raw.containsKey('__gb_array_buffer__')) {
+      return null;
+    }
+    final storage = raw['__gb_arraybuffer__'] ?? raw['__gb_array_buffer__'];
+    final Uint8List bytes;
+    if (storage is Uint8List) {
+      bytes = storage;
+    } else if (storage is List) {
+      if (storage.length > _maxBufferLength) {
+        _throwJsRangeError('ArrayBuffer: maximum buffer length exceeded');
+      }
+      bytes = Uint8List(storage.length);
+      for (var i = 0; i < storage.length; i++) {
+        bytes[i] = _toByte(storage[i]);
+      }
+      if (raw is Map<String, Object?>) {
+        try {
+          raw['__gb_arraybuffer__'] = bytes;
+          raw['__gb_array_buffer__'] = bytes;
+          raw['byteLength'] ??= bytes.length;
+        } catch (_) {}
+      }
+    } else {
+      return null;
+    }
+    final bufferObj = raw is Map<String, Object?>
+        ? raw
+        : _createArrayBufferObject(bytes, consumeSteps: consumeSteps);
+    return (bufferObj: bufferObj, bytes: bytes);
+  }
+
+  Map<String, Object?> _createDataViewObject(
+    Uint8List bytes,
+    Map<String, Object?> bufferObj,
+    int byteOffset,
+    int byteLength,
+  ) {
+    int checkOffset(Object? rawOffset, int width) {
+      final off = _toJsIndex(rawOffset, 'Offset is outside the bounds of the DataView');
+      if (off < 0 || off + width > byteLength || byteOffset + off + width > bytes.length) {
+        _throwJsRangeError('Offset is outside the bounds of the DataView');
+      }
+      return off;
+    }
+
+    int at(int off) => bytes[byteOffset + off] & 0xFF;
+
+    void put(int off, int val) {
+      bytes[byteOffset + off] = val & 0xFF;
+    }
+
+    ByteData readBytes(Object? rawOffset, int width) {
+      final o = checkOffset(rawOffset, width);
+      final bd = ByteData(width);
+      for (var i = 0; i < width; i++) {
+        bd.setUint8(i, at(o + i));
+      }
+      return bd;
+    }
+
+    void writeBytes(Object? rawOffset, int width, void Function(ByteData bd) fill) {
+      final o = checkOffset(rawOffset, width);
+      final bd = ByteData(width);
+      fill(bd);
+      for (var i = 0; i < width; i++) {
+        put(o + i, bd.getUint8(i));
+      }
+    }
+
+    return <String, Object?>{
+      '__gb_data_view__': bytes,
+      'buffer': bufferObj,
+      'byteOffset': byteOffset,
+      'byteLength': byteLength,
+      'getInt8': ScriptingHostFunction.sync((a) {
+        final o = checkOffset(a.firstOrNull, 1);
+        final u = at(o);
+        return u >= 0x80 ? u - 0x100 : u;
+      }),
+      'setInt8': ScriptingHostFunction.sync((a) {
+        final o = checkOffset(a.firstOrNull, 1);
+        put(o, a.length > 1 ? _toByte(a[1]) : 0);
+        return null;
+      }),
+      'getUint8': ScriptingHostFunction.sync((a) {
+        final o = checkOffset(a.firstOrNull, 1);
+        return at(o);
+      }),
+      'setUint8': ScriptingHostFunction.sync((a) {
+        final o = checkOffset(a.firstOrNull, 1);
+        put(o, a.length > 1 ? _toByte(a[1]) : 0);
+        return null;
+      }),
+      'getInt16': ScriptingHostFunction.sync((a) {
+        final o = checkOffset(a.firstOrNull, 2);
+        final le = a.length > 1 && _isTruthy(a[1]);
+        final u = le ? (at(o) | (at(o + 1) << 8)) : ((at(o) << 8) | at(o + 1));
+        return u >= 0x8000 ? u - 0x10000 : u;
+      }),
+      'setInt16': ScriptingHostFunction.sync((a) {
+        final o = checkOffset(a.firstOrNull, 2);
+        final v = a.length > 1 ? (_toUint32(_jsToNumber(a[1])) & 0xFFFF) : 0;
+        final le = a.length > 2 && _isTruthy(a[2]);
+        if (le) {
+          put(o, v & 0xFF);
+          put(o + 1, (v >> 8) & 0xFF);
+        } else {
+          put(o, (v >> 8) & 0xFF);
+          put(o + 1, v & 0xFF);
+        }
+        return null;
+      }),
+      'getUint16': ScriptingHostFunction.sync((a) {
+        final o = checkOffset(a.firstOrNull, 2);
+        final le = a.length > 1 && _isTruthy(a[1]);
+        return le ? (at(o) | (at(o + 1) << 8)) : ((at(o) << 8) | at(o + 1));
+      }),
+      'setUint16': ScriptingHostFunction.sync((a) {
+        final o = checkOffset(a.firstOrNull, 2);
+        final v = a.length > 1 ? (_toUint32(_jsToNumber(a[1])) & 0xFFFF) : 0;
+        final le = a.length > 2 && _isTruthy(a[2]);
+        if (le) {
+          put(o, v & 0xFF);
+          put(o + 1, (v >> 8) & 0xFF);
+        } else {
+          put(o, (v >> 8) & 0xFF);
+          put(o + 1, v & 0xFF);
+        }
+        return null;
+      }),
+      'getUint32': ScriptingHostFunction.sync((a) {
+        final o = checkOffset(a.firstOrNull, 4);
+        final le = a.length > 1 && _isTruthy(a[1]);
+        return le
+            ? (at(o) | (at(o + 1) << 8) | (at(o + 2) << 16) | (at(o + 3) << 24))
+            : ((at(o) << 24) | (at(o + 1) << 16) | (at(o + 2) << 8) | at(o + 3));
+      }),
+      'setUint32': ScriptingHostFunction.sync((a) {
+        final o = checkOffset(a.firstOrNull, 4);
+        final v = a.length > 1 ? _toUint32(_jsToNumber(a[1])) : 0;
+        final le = a.length > 2 && _isTruthy(a[2]);
+        if (le) {
+          put(o, v & 0xFF);
+          put(o + 1, (v >> 8) & 0xFF);
+          put(o + 2, (v >> 16) & 0xFF);
+          put(o + 3, (v >> 24) & 0xFF);
+        } else {
+          put(o, (v >> 24) & 0xFF);
+          put(o + 1, (v >> 16) & 0xFF);
+          put(o + 2, (v >> 8) & 0xFF);
+          put(o + 3, v & 0xFF);
+        }
+        return null;
+      }),
+      'getInt32': ScriptingHostFunction.sync((a) {
+        final o = checkOffset(a.firstOrNull, 4);
+        final le = a.length > 1 && _isTruthy(a[1]);
+        final u = le
+            ? (at(o) | (at(o + 1) << 8) | (at(o + 2) << 16) | (at(o + 3) << 24))
+            : ((at(o) << 24) | (at(o + 1) << 16) | (at(o + 2) << 8) | at(o + 3));
+        return u >= 0x80000000 ? u - 0x100000000 : u;
+      }),
+      'setInt32': ScriptingHostFunction.sync((a) {
+        final o = checkOffset(a.firstOrNull, 4);
+        final v = a.length > 1 ? _toUint32(_jsToNumber(a[1])) : 0;
+        final le = a.length > 2 && _isTruthy(a[2]);
+        if (le) {
+          put(o, v & 0xFF);
+          put(o + 1, (v >> 8) & 0xFF);
+          put(o + 2, (v >> 16) & 0xFF);
+          put(o + 3, (v >> 24) & 0xFF);
+        } else {
+          put(o, (v >> 24) & 0xFF);
+          put(o + 1, (v >> 16) & 0xFF);
+          put(o + 2, (v >> 8) & 0xFF);
+          put(o + 3, v & 0xFF);
+        }
+        return null;
+      }),
+      'getFloat32': ScriptingHostFunction.sync((a) {
+        final bd = readBytes(a.firstOrNull, 4);
+        final le = a.length > 1 && _isTruthy(a[1]);
+        return bd.getFloat32(0, le ? Endian.little : Endian.big);
+      }),
+      'setFloat32': ScriptingHostFunction.sync((a) {
+        final v = _jsToNumber(a.length > 1 ? a[1] : null).toDouble();
+        final le = a.length > 2 && _isTruthy(a[2]);
+        writeBytes(a.firstOrNull, 4, (bd) => bd.setFloat32(0, v, le ? Endian.little : Endian.big));
+        return null;
+      }),
+      'getFloat64': ScriptingHostFunction.sync((a) {
+        final bd = readBytes(a.firstOrNull, 8);
+        final le = a.length > 1 && _isTruthy(a[1]);
+        return bd.getFloat64(0, le ? Endian.little : Endian.big);
+      }),
+      'setFloat64': ScriptingHostFunction.sync((a) {
+        final v = _jsToNumber(a.length > 1 ? a[1] : null).toDouble();
+        final le = a.length > 2 && _isTruthy(a[2]);
+        writeBytes(a.firstOrNull, 8, (bd) => bd.setFloat64(0, v, le ? Endian.little : Endian.big));
+        return null;
+      }),
+    };
+  }
+
+  Map<String, Object?> _runNodeZlibSync(
+    List<Object?> args,
+    String fnName,
+    Uint8List Function(Uint8List data, {required int maxOutputBytes}) codec,
+  ) {
+    _tickStep();
+    final raw = args.firstOrNull;
+    final Uint8List inputBytes;
+    if (raw is String) {
+      if (raw.length > _maxBufferLength) {
+        _throwJsRangeError('$fnName: input exceeds maximum buffer length');
+      }
+      _consumeSteps(1 + (raw.length >> 6));
+      final encoded = utf8.encode(raw);
+      if (encoded.length > _maxBufferLength) {
+        _throwJsRangeError('$fnName: input exceeds maximum buffer length');
+      }
+      inputBytes = Uint8List.fromList(encoded);
+    } else if (raw is _ScTypedArray) {
+      inputBytes = raw.viewBytes;
+    } else if (raw is Map &&
+        (raw.containsKey('__gb_uint8__') ||
+            raw.containsKey('__gb_arraybuffer__') ||
+            raw.containsKey('__gb_array_buffer__') ||
+            raw.containsKey('__gb_data_view__'))) {
+      final extracted = _extractBufferSourceBytes(raw) ?? const <int>[];
+      if (extracted.length > _maxBufferLength) {
+        _throwJsRangeError('$fnName: input exceeds maximum buffer length');
+      }
+      inputBytes = extracted is Uint8List ? extracted : Uint8List.fromList(extracted);
+    } else {
+      _throwJsTypeError(
+        '$fnName: The "buffer" argument must be of type string or an instance of Buffer, TypedArray, DataView, or ArrayBuffer.',
+      );
+    }
+    var maxOutputBytes = _maxBufferLength;
+    if (args.length > 1 && args[1] is Map) {
+      final opts = args[1] as Map;
+      if (opts['maxOutputLength'] != null) {
+        final requested = _toJsIndex(
+          opts['maxOutputLength'],
+          '$fnName: invalid maxOutputLength',
+        );
+        maxOutputBytes = math.min(requested, _maxBufferLength);
+      }
+    }
+    _consumeSteps(1 + (inputBytes.length >> 6));
+    try {
+      final output = codec(inputBytes, maxOutputBytes: maxOutputBytes);
+      _consumeSteps(1 + (output.length >> 6));
+      final bufferObj = _createArrayBufferObject(output, consumeSteps: _consumeSteps);
+      return _buildUint8ArrayObject(
+        output,
+        bufferObj,
+        0,
+        clamped: false,
+        consumeSteps: _consumeSteps,
+      );
+    } on RangeError catch (e) {
+      _throwJsRangeError(e.message?.toString() ?? e.toString());
+    } on UnsupportedError catch (e) {
+      throw _JsThrown(<String, Object?>{
+        '__gb_error__': true,
+        'name': 'Error',
+        'message': e.message ?? e.toString(),
+      });
+    } catch (e) {
+      if (e is _JsThrown || e is _ScriptingResourceLimitError) rethrow;
+      throw _JsThrown(<String, Object?>{
+        '__gb_error__': true,
+        'name': 'Error',
+        'message': '$fnName failed: $e',
+      });
+    }
+  }
+
   _ScTypedArray _createNumericTypedArray(
     _ScTypedArrayKind kind,
     Object? raw, {
     bool fromMode = false,
     ScriptingCallable? mapFn,
     Object? thisArg,
+    Object? byteOffsetArg,
+    Object? lengthArg,
   }) {
     if (raw == null) {
       _tickStep();
-      return _ScTypedArray.filled(kind, 0);
+      return _ScTypedArray.filled(kind, 0, consumeSteps: _consumeSteps);
     }
-    if (!fromMode && (raw is num || raw is String)) {
-      final len = _resolveTypedArrayLength(raw, kind.typeName);
-      _consumeSteps(1 + (len >> 6));
-      return _ScTypedArray.filled(kind, len);
+    if (!fromMode) {
+      final ab = _tryExtractArrayBuffer(raw, consumeSteps: _consumeSteps);
+      if (ab != null) {
+        final elementSize = kind.bytesPerElement;
+        final offset = byteOffsetArg != null
+            ? _toJsIndex(
+                byteOffsetArg,
+                'start offset of ${kind.typeName} is outside the bounds of the buffer',
+              )
+            : 0;
+        if (offset % elementSize != 0) {
+          _throwJsRangeError(
+            'start offset of ${kind.typeName} should be a multiple of $elementSize',
+          );
+        }
+        if (offset > ab.bytes.length) {
+          _throwJsRangeError(
+            'Start offset $offset is outside the bounds of the buffer',
+          );
+        }
+        final int len;
+        if (lengthArg != null) {
+          len = _toJsIndex(lengthArg, 'Invalid typed array length');
+          if (len > (ab.bytes.length - offset) ~/ elementSize) {
+            _throwJsRangeError('Invalid typed array length: $len');
+          }
+        } else {
+          final remaining = ab.bytes.length - offset;
+          if (remaining % elementSize != 0) {
+            _throwJsRangeError(
+              'byte length of ${kind.typeName} should be a multiple of $elementSize',
+            );
+          }
+          len = remaining ~/ elementSize;
+        }
+        if (len > _maxArrayLength) {
+          _throwJsRangeError('${kind.typeName}: maximum array length exceeded');
+        }
+        _tickStep();
+        return _ScTypedArray.onBuffer(kind, ab.bytes, ab.bufferObj, offset, len);
+      }
+      if (raw is num || raw is String) {
+        final len = _resolveTypedArrayLength(raw, kind.typeName);
+        _consumeSteps(1 + (len >> 6));
+        return _ScTypedArray.filled(kind, len, consumeSteps: _consumeSteps);
+      }
     }
     final items = _extractIterable(raw) ??
         (fromMode && raw is String
@@ -8791,26 +9180,13 @@ class ScriptingEngine extends ChangeNotifier {
             : null);
     if (items == null) {
       _tickStep();
-      return _ScTypedArray.filled(kind, 0);
+      return _ScTypedArray.filled(kind, 0, consumeSteps: _consumeSteps);
     }
     if (items.length > _maxArrayLength) {
       _throwJsRangeError('${kind.typeName}: maximum array length exceeded');
     }
     _consumeSteps(1 + (items.length >> 6));
-    if (kind.isFloat) {
-      final data = List<double>.filled(items.length, 0.0);
-      for (var i = 0; i < items.length; i++) {
-        final v = mapFn != null
-            ? () {
-                _tickStep();
-                return mapFn.callSync(<Object?>[items[i], i], thisObj: thisArg);
-              }()
-            : items[i];
-        data[i] = _jsToNumber(v).toDouble();
-      }
-      return _ScTypedArray.fromCoercedDoubles(kind, data);
-    }
-    final data = List<int>.filled(items.length, 0);
+    final out = _ScTypedArray.filled(kind, items.length, consumeSteps: _consumeSteps);
     for (var i = 0; i < items.length; i++) {
       final v = mapFn != null
           ? () {
@@ -8818,9 +9194,9 @@ class ScriptingEngine extends ChangeNotifier {
               return mapFn.callSync(<Object?>[items[i], i], thisObj: thisArg);
             }()
           : items[i];
-      data[i] = _coerceTypedArrayInt(kind, v);
+      out[i] = v;
     }
-    return _ScTypedArray.fromCoercedInts(kind, data);
+    return out;
   }
 
   Map<String, Object?> _createUint8Array(Object? init) =>
@@ -8828,6 +9204,112 @@ class ScriptingEngine extends ChangeNotifier {
 
   Map<String, Object?> _createUint8ClampedArray(Object? init) =>
       createJsUint8Array(init, clamped: true, consumeSteps: _consumeSteps);
+
+  Map<String, Object?> _createUint8ArrayFromArgs(
+    List<Object?> args, {
+    required bool clamped,
+  }) {
+    final typeName = clamped ? 'Uint8ClampedArray' : 'Uint8Array';
+    final raw = args.firstOrNull;
+    final ab = _tryExtractArrayBuffer(raw, consumeSteps: _consumeSteps);
+    if (ab != null) {
+      final offset = args.length > 1 && args[1] != null
+          ? _toJsIndex(
+              args[1],
+              'Start offset of $typeName is outside the bounds of the buffer',
+            )
+          : 0;
+      if (offset > ab.bytes.length) {
+        _throwJsRangeError(
+          'Start offset $offset is outside the bounds of the buffer',
+        );
+      }
+      final int len;
+      if (args.length > 2 && args[2] != null) {
+        len = _toJsIndex(args[2], 'Invalid typed array length');
+        if (len > ab.bytes.length - offset) {
+          _throwJsRangeError('Invalid typed array length: $len');
+        }
+      } else {
+        len = ab.bytes.length - offset;
+      }
+      if (len > _maxBufferLength) {
+        _throwJsRangeError('$typeName: maximum buffer length exceeded');
+      }
+      _tickStep();
+      final view = Uint8List.sublistView(ab.bytes, offset, offset + len);
+      return _buildUint8ArrayObject(
+        view,
+        ab.bufferObj,
+        offset,
+        clamped: clamped,
+        consumeSteps: _consumeSteps,
+      );
+    }
+    return createJsUint8Array(raw, clamped: clamped, consumeSteps: _consumeSteps);
+  }
+
+  Map<String, Object?> _createUint8ArrayFromStatic(
+    List<Object?> a, {
+    required bool clamped,
+  }) {
+    _tickStep();
+    final typeName = clamped ? 'Uint8ClampedArray' : 'Uint8Array';
+    final coerce = clamped ? _toUint8Clamp : _toByte;
+    final raw = a.firstOrNull;
+    final mapFn = a.length > 1 && a[1] != null ? _asCallable(a[1]) : null;
+    if (a.length > 1 && a[1] != null && mapFn == null) {
+      _throwJsTypeError('${_toJsString(a[1])} is not a function');
+    }
+    final thisArg = a.length > 2 ? a[2] : null;
+    List<Object?>? items = _extractIterable(raw);
+    if (items == null && raw is String) {
+      items = _iterateStringCodePoints(raw, methodName: '$typeName.from');
+    } else if (items == null &&
+        raw != null &&
+        (raw is Map || raw is _ScProxy || raw is ScriptingCallable)) {
+      final rawLength = _getProperty(raw, 'length');
+      if (rawLength != null) {
+        final len = _resolveBufferLength(rawLength, '$typeName.from');
+        items = <Object?>[
+          for (var i = 0; i < len; i++)
+            () {
+              _tickStep();
+              return _getProperty(raw, '$i');
+            }(),
+        ];
+      }
+    }
+    if (items == null) {
+      return createJsUint8Array(
+        const <int>[],
+        clamped: clamped,
+        consumeSteps: _consumeSteps,
+      );
+    }
+    if (items.length > _maxBufferLength) {
+      _throwJsRangeError('$typeName.from: maximum buffer length exceeded');
+    }
+    _consumeSteps(1 + (items.length >> 6));
+    final bytes = Uint8List(items.length);
+    for (var i = 0; i < items.length; i++) {
+      final v = mapFn != null
+          ? () {
+              _tickStep();
+              return mapFn.callSync(<Object?>[items![i], i], thisObj: thisArg);
+            }()
+          : items[i];
+      bytes[i] = coerce(v);
+    }
+    final bufferObj = _createArrayBufferObject(bytes, consumeSteps: _consumeSteps);
+    return _buildUint8ArrayObject(
+      bytes,
+      bufferObj,
+      0,
+      clamped: clamped,
+      consumeSteps: _consumeSteps,
+    );
+  }
 
   static ScriptingHostFunction? _buildUint8ArrayMethod(
     Map<String, Object?> obj,
@@ -8855,6 +9337,28 @@ class ScriptingEngine extends ChangeNotifier {
           return obj;
         });
       case 'slice':
+        return ScriptingHostFunction.sync((a) {
+          final len = bytes.length;
+          var s = a.isNotEmpty ? _toSafeInt(a[0], min: -len, max: len) : 0;
+          var e = a.length > 1 && a[1] != null ? _toSafeInt(a[1], min: -len, max: len) : len;
+          if (s < 0) s = (len + s).clamp(0, len);
+          if (e < 0) e = (len + e).clamp(0, len);
+          s = s.clamp(0, len);
+          e = e.clamp(s, len);
+          consumeSteps?.call(1 + ((e - s) >> 6));
+          final copy = Uint8List(e - s);
+          if (e > s) {
+            copy.setRange(0, e - s, bytes, s);
+          }
+          final bufferObj = _createArrayBufferObject(copy, consumeSteps: consumeSteps);
+          return _buildUint8ArrayObject(
+            copy,
+            bufferObj,
+            0,
+            clamped: clamped,
+            consumeSteps: consumeSteps,
+          );
+        });
       case 'subarray':
         return ScriptingHostFunction.sync((a) {
           final len = bytes.length;
@@ -8865,6 +9369,21 @@ class ScriptingEngine extends ChangeNotifier {
           s = s.clamp(0, len);
           e = e.clamp(s, len);
           consumeSteps?.call(1 + ((e - s) >> 6));
+          final parentOffset = (obj['byteOffset'] as int?) ?? 0;
+          final rawBuffer = obj['buffer'];
+          if (bytes is Uint8List) {
+            final subBytes = Uint8List.sublistView(bytes, s, e);
+            final bufferObj = rawBuffer is Map<String, Object?>
+                ? rawBuffer
+                : _createArrayBufferObject(bytes, consumeSteps: consumeSteps);
+            return _buildUint8ArrayObject(
+              subBytes,
+              bufferObj,
+              parentOffset + s,
+              clamped: clamped,
+              consumeSteps: consumeSteps,
+            );
+          }
           return createJsUint8Array(
             bytes.sublist(s, e),
             clamped: clamped,
@@ -8927,10 +9446,11 @@ class ScriptingEngine extends ChangeNotifier {
         return ScriptingHostFunction.sync((a) {
           consumeSteps?.call(1);
           final fn = _asCallable(a.firstOrNull);
+          final thisArg = a.length > 1 ? a[1] : null;
           if (fn != null) {
             for (var i = 0; i < bytes.length; i++) {
               consumeSteps?.call(1);
-              fn.callSync([bytes[i], i, obj]);
+              fn.callSync([bytes[i], i, obj], thisObj: thisArg);
             }
           }
           return null;
@@ -8939,6 +9459,7 @@ class ScriptingEngine extends ChangeNotifier {
         return ScriptingHostFunction.sync((a) {
           consumeSteps?.call(1);
           final fn = _asCallable(a.firstOrNull);
+          final thisArg = a.length > 1 ? a[1] : null;
           if (fn == null) {
             return createJsUint8Array(
               bytes,
@@ -8946,13 +9467,16 @@ class ScriptingEngine extends ChangeNotifier {
               consumeSteps: consumeSteps,
             );
           }
-          final out = <int>[];
+          final out = Uint8List(bytes.length);
           for (var i = 0; i < bytes.length; i++) {
             consumeSteps?.call(1);
-            out.add(coerce(fn.callSync([bytes[i], i, obj])));
+            out[i] = coerce(fn.callSync([bytes[i], i, obj], thisObj: thisArg));
           }
-          return createJsUint8Array(
+          final bufferObj = _createArrayBufferObject(out, consumeSteps: consumeSteps);
+          return _buildUint8ArrayObject(
             out,
+            bufferObj,
+            0,
             clamped: clamped,
             consumeSteps: consumeSteps,
           );
@@ -8961,6 +9485,7 @@ class ScriptingEngine extends ChangeNotifier {
         return ScriptingHostFunction.sync((a) {
           consumeSteps?.call(1);
           final fn = _asCallable(a.firstOrNull);
+          final thisArg = a.length > 1 ? a[1] : null;
           if (fn == null) {
             return createJsUint8Array(
               const <int>[],
@@ -8971,7 +9496,7 @@ class ScriptingEngine extends ChangeNotifier {
           final out = <int>[];
           for (var i = 0; i < bytes.length; i++) {
             consumeSteps?.call(1);
-            if (_isTruthy(fn.callSync([bytes[i], i, obj]))) {
+            if (_isTruthy(fn.callSync([bytes[i], i, obj], thisObj: thisArg))) {
               out.add(bytes[i]);
             }
           }
@@ -8985,10 +9510,11 @@ class ScriptingEngine extends ChangeNotifier {
         return ScriptingHostFunction.sync((a) {
           consumeSteps?.call(1);
           final fn = _asCallable(a.firstOrNull);
+          final thisArg = a.length > 1 ? a[1] : null;
           if (fn == null) return true;
           for (var i = 0; i < bytes.length; i++) {
             consumeSteps?.call(1);
-            if (!_isTruthy(fn.callSync([bytes[i], i, obj]))) return false;
+            if (!_isTruthy(fn.callSync([bytes[i], i, obj], thisObj: thisArg))) return false;
           }
           return true;
         });
@@ -8996,10 +9522,11 @@ class ScriptingEngine extends ChangeNotifier {
         return ScriptingHostFunction.sync((a) {
           consumeSteps?.call(1);
           final fn = _asCallable(a.firstOrNull);
+          final thisArg = a.length > 1 ? a[1] : null;
           if (fn == null) return false;
           for (var i = 0; i < bytes.length; i++) {
             consumeSteps?.call(1);
-            if (_isTruthy(fn.callSync([bytes[i], i, obj]))) return true;
+            if (_isTruthy(fn.callSync([bytes[i], i, obj], thisObj: thisArg))) return true;
           }
           return false;
         });
@@ -9024,40 +9551,21 @@ class ScriptingEngine extends ChangeNotifier {
     }
   }
 
-  /// Creates a Web/Scripting-standard `Uint8Array` (or `Uint8ClampedArray`) JS object.
-  static Map<String, Object?> createJsUint8Array(
-    Object? init, {
-    bool clamped = false,
+  static Map<String, Object?> _buildUint8ArrayObject(
+    Uint8List viewBytes,
+    Map<String, Object?> bufferObj,
+    int byteOffset, {
+    required bool clamped,
     void Function(int)? consumeSteps,
   }) {
-    final typeName = clamped ? 'Uint8ClampedArray' : 'Uint8Array';
-    final coerce = clamped ? _toUint8Clamp : _toByte;
-    final bytes = <int>[];
-    if (init is num) {
-      final n = _resolveBufferLength(init, typeName);
-      consumeSteps?.call(1 + (n >> 6));
-      bytes.addAll(List<int>.filled(n, 0));
-    } else {
-      final iter = _extractIterable(init);
-      if (iter != null) {
-        if (iter.length > _maxBufferLength) {
-          _throwJsRangeError('$typeName: maximum buffer length exceeded');
-        }
-        consumeSteps?.call(1 + (iter.length >> 6));
-        for (final v in iter) {
-          bytes.add(coerce(v));
-        }
-      } else {
-        consumeSteps?.call(1);
-      }
-    }
     final obj = <String, Object?>{
-      '__gb_uint8__': bytes,
+      '__gb_uint8__': viewBytes,
       if (clamped) '__gb_uint8_clamped__': true,
       if (consumeSteps != null) '__gb_uint8_step_bound__': true,
-      'buffer': bytes,
-      'byteOffset': 0,
-      'byteLength': bytes.length,
+      'buffer': bufferObj,
+      'byteOffset': byteOffset,
+      'byteLength': viewBytes.length,
+      'BYTES_PER_ELEMENT': 1,
     };
     for (final methodName in const <String>[
       'fill',
@@ -9077,13 +9585,70 @@ class ScriptingEngine extends ChangeNotifier {
     ]) {
       obj[methodName] = _buildUint8ArrayMethod(
         obj,
-        bytes,
+        viewBytes,
         methodName,
         clamped: clamped,
         consumeSteps: consumeSteps,
       );
     }
     return obj;
+  }
+
+  /// Creates a Web/Scripting-standard `Uint8Array` (or `Uint8ClampedArray`) JS object.
+  static Map<String, Object?> createJsUint8Array(
+    Object? init, {
+    bool clamped = false,
+    void Function(int)? consumeSteps,
+  }) {
+    final typeName = clamped ? 'Uint8ClampedArray' : 'Uint8Array';
+    final coerce = clamped ? _toUint8Clamp : _toByte;
+    final ab = _tryExtractArrayBuffer(init, consumeSteps: consumeSteps);
+    if (ab != null) {
+      consumeSteps?.call(1);
+      final view = Uint8List.sublistView(ab.bytes);
+      return _buildUint8ArrayObject(
+        view,
+        ab.bufferObj,
+        0,
+        clamped: clamped,
+        consumeSteps: consumeSteps,
+      );
+    }
+    final Uint8List bytes;
+    if (init is num) {
+      final n = _resolveBufferLength(init, typeName);
+      consumeSteps?.call(1 + (n >> 6));
+      bytes = Uint8List(n);
+    } else if (init is Uint8List) {
+      if (init.length > _maxBufferLength) {
+        _throwJsRangeError('$typeName: maximum buffer length exceeded');
+      }
+      consumeSteps?.call(1 + (init.length >> 6));
+      bytes = Uint8List.fromList(init);
+    } else {
+      final iter = _extractIterable(init);
+      if (iter != null) {
+        if (iter.length > _maxBufferLength) {
+          _throwJsRangeError('$typeName: maximum buffer length exceeded');
+        }
+        consumeSteps?.call(1 + (iter.length >> 6));
+        bytes = Uint8List(iter.length);
+        for (var i = 0; i < iter.length; i++) {
+          bytes[i] = coerce(iter[i]);
+        }
+      } else {
+        consumeSteps?.call(1);
+        bytes = Uint8List(0);
+      }
+    }
+    final bufferObj = _createArrayBufferObject(bytes, consumeSteps: consumeSteps);
+    return _buildUint8ArrayObject(
+      bytes,
+      bufferObj,
+      0,
+      clamped: clamped,
+      consumeSteps: consumeSteps,
+    );
   }
 
   /// ECMA-262 `%TypedArray%.prototype.includes` / `indexOf` exact target check for
@@ -12424,6 +12989,7 @@ class ScriptingEngine extends ChangeNotifier {
       if (key == 'byteLength') return obj.byteLength;
       if (key == 'byteOffset') return obj.byteOffset;
       if (key == 'BYTES_PER_ELEMENT') return obj.bytesPerElement;
+      if (key == 'buffer') return obj.bufferObject;
       final idx = _toIndexOrNull(prop);
       if (idx != null) return (idx >= 0 && idx < obj.length) ? obj[idx] : null;
       return _typedArrayMethod(obj, key);
@@ -12802,6 +13368,18 @@ class ScriptingEngine extends ChangeNotifier {
           return arr;
         });
       case 'subarray':
+        return ScriptingHostFunction.sync((a) {
+          _tickStep();
+          final len = arr.length;
+          var start = a.isNotEmpty ? _toSafeInt(a[0], min: -len, max: len) : 0;
+          var end = a.length > 1 && a[1] != null ? _toSafeInt(a[1], min: -len, max: len) : len;
+          if (start < 0) start = (len + start).clamp(0, len);
+          if (end < 0) end = (len + end).clamp(0, len);
+          start = start.clamp(0, len);
+          end = end.clamp(start, len);
+          _consumeSteps((end - start) >> 6);
+          return arr.subarrayRange(start, end);
+        });
       case 'slice':
         return ScriptingHostFunction.sync((a) {
           _tickStep();
@@ -12813,18 +13391,23 @@ class ScriptingEngine extends ChangeNotifier {
           start = start.clamp(0, len);
           end = end.clamp(start, len);
           _consumeSteps((end - start) >> 6);
-          return arr.sliceRange(start, end);
+          return arr.sliceRange(start, end, consumeSteps: _consumeSteps);
         });
       case 'set':
         return ScriptingHostFunction.sync((a) {
           _tickStep();
-          final src = _extractIterable(a.firstOrNull);
+          final rawSrc = a.firstOrNull;
+          final src = _extractIterable(rawSrc);
           final offset = a.length > 1 ? _toSafeInt(a[1], min: 0, max: arr.length) : 0;
           if (src != null) {
             final count = math.min(src.length, arr.length - offset);
             _consumeSteps(count >> 6);
+            final values = (rawSrc is _ScTypedArray &&
+                    identical(rawSrc._bufferBytes, arr._bufferBytes))
+                ? List<Object?>.generate(count, (i) => src[i], growable: false)
+                : src;
             for (var i = 0; i < count; i++) {
-              arr[offset + i] = src[i];
+              arr[offset + i] = values[i];
             }
           }
           return null;
@@ -12875,7 +13458,7 @@ class ScriptingEngine extends ChangeNotifier {
         return ScriptingHostFunction.sync((_) {
           _tickStep();
           _consumeSteps(arr.length >> 4);
-          final copy = arr.clone();
+          final copy = arr.clone(consumeSteps: _consumeSteps);
           for (var l = 0, r = copy.length - 1; l < r; l++, r--) {
             final tmp = copy[l];
             copy[l] = copy[r];
@@ -12893,7 +13476,7 @@ class ScriptingEngine extends ChangeNotifier {
             _throwJsRangeError('Invalid index : $idx');
           }
           _consumeSteps(len >> 4);
-          final copy = arr.clone();
+          final copy = arr.clone(consumeSteps: _consumeSteps);
           copy[resolved] = a.length > 1 ? a[1] : null;
           return copy;
         });
@@ -12940,7 +13523,11 @@ class ScriptingEngine extends ChangeNotifier {
         return ScriptingHostFunction.sync((a) {
           _tickStep();
           final fn = _requireCallable(a.firstOrNull, '${arr.kind.typeName}.prototype.map');
-          final out = _ScTypedArray.filled(arr.kind, arr.length);
+          final out = _ScTypedArray.filled(
+            arr.kind,
+            arr.length,
+            consumeSteps: _consumeSteps,
+          );
           for (var i = 0; i < arr.length; i++) {
             _tickStep();
             out[i] = fn.callSync([arr[i], i, arr]);
@@ -13106,7 +13693,7 @@ class ScriptingEngine extends ChangeNotifier {
             _throwJsTypeError('The comparison function must be either a function or undefined');
           }
           _consumeSteps(arr.length >> 4);
-          final copy = arr.clone();
+          final copy = arr.clone(consumeSteps: _consumeSteps);
           _stableSortJsList(copy, cmp, numericDefault: true);
           return copy;
         });
@@ -15131,7 +15718,8 @@ class ScriptingEngine extends ChangeNotifier {
       'Uint8Array' => instance is Map &&
           instance.containsKey('__gb_uint8__') &&
           instance['__gb_uint8_clamped__'] != true &&
-          !instance.containsKey('__gb_array_buffer__'),
+          !instance.containsKey('__gb_array_buffer__') &&
+          !instance.containsKey('__gb_arraybuffer__'),
       'ArrayBuffer' => instance is Map &&
           (instance.containsKey('__gb_array_buffer__') ||
               instance.containsKey('__gb_arraybuffer__')),

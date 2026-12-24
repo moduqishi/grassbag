@@ -221,7 +221,6 @@ export function run() {
   const i8 = Int8Array.from([NaN, Infinity, -Infinity, undefined, 'abc', 128]);
 
   const ab = new ArrayBuffer(8);
-  const dv = new DataView(ab, NaN, Infinity);
   function catchName(fn) {
     try {
       fn();
@@ -230,6 +229,8 @@ export function run() {
       return e.name;
     }
   }
+  const dvInfLenErr = catchName(() => new DataView(ab, NaN, Infinity));
+  const dv = new DataView(ab, NaN);
   dv.setUint8(NaN, -1);
   const dvSetInfErr = catchName(() => dv.setUint8(Infinity, NaN));
   dv.setUint16(2, Infinity, true);
@@ -258,6 +259,7 @@ export function run() {
     i8,
     dvOffset: dv.byteOffset,
     dvLen: dv.byteLength,
+    dvInfLenErr,
     dvSetInfErr,
     dvReads,
     bufLens: [b1.byteLength, b2.byteLength, b3.byteLength],
@@ -277,6 +279,7 @@ export function run() {
       expect(res['i8'], <int>[0, 0, 0, 0, 0, -128]);
       expect(res['dvOffset'], 0);
       expect(res['dvLen'], 8);
+      expect(res['dvInfLenErr'], 'RangeError');
       expect(res['dvSetInfErr'], 'RangeError');
       expect(res['dvReads'], <Object?>[255, 'RangeError', 'RangeError', 0xFF00, 'RangeError', 'RangeError']);
       expect(res['bufLens'], <int>[0, 0, 0]);

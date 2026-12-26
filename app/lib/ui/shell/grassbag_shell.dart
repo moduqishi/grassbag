@@ -879,22 +879,35 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     // frame. Claim the drawer now, and release it after the closing edge.
     _phoneDrawerTargetsOpen = clamped > 0.5;
     _syncDrawerBackState();
-    if ((_drawerCtrl.value == clamped && velocity == 0.0) ||
-        (mounted && GrassBagMotion.reduceMotion(context))) {
+    const drawerTolerance = Tolerance(distance: 0.002, velocity: 0.02);
+    final clampedVelocity = velocity.clamp(-7.5, 7.5);
+    if ((mounted && GrassBagMotion.reduceMotion(context)) ||
+        ((_drawerCtrl.value - clamped).abs() <= drawerTolerance.distance &&
+            clampedVelocity.abs() <= drawerTolerance.velocity) ||
+        (clamped == 0.0 && _drawerCtrl.value <= 0.0 && clampedVelocity <= 0.0)) {
       _drawerCtrl.value = clamped;
       return;
     }
     // Exact UiUi SheetPresentationController critically damped spring (`dampingRatio = 1.0`,
-    // response `~0.34s`) so opening glides smoothly and fast swipe-close NEVER rebounds past 0.0!
-    final spring = UiUiSpring.fromResponse(0.34, 1.0).toSpringDescription();
+    // `0.34s` smooth open / brisk `0.28s` close) with `snapToEnd: true` so the closing tail
+    // NEVER stops inside `(0.001, 0.005)` and leaves an invisible full-screen scrim trapping taps!
+    final spring = UiUiSpring.fromResponse(
+      clamped > 0.5 ? 0.34 : 0.28,
+      1.0,
+    ).toSpringDescription();
     final sim = SpringSimulation(
       spring,
       _drawerCtrl.value,
       clamped,
-      velocity.clamp(-7.5, 7.5),
-      tolerance: const Tolerance(distance: 0.005, velocity: 0.02),
+      clampedVelocity,
+      snapToEnd: true,
+      tolerance: drawerTolerance,
     );
-    _drawerCtrl.animateWith(sim);
+    if (clamped < _drawerCtrl.value) {
+      _drawerCtrl.animateBackWith(sim);
+    } else {
+      _drawerCtrl.animateWith(sim);
+    }
   }
 
   void _closePopoversKeepKeyboard() {
@@ -4521,6 +4534,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                                           ctrl.setTabletWorkbenchOpen(false);
                                                         }
                                                         ctrl.setTabletSidebarOpen(true);
+                                                      } else if (_phoneDrawerTargetsOpen ||
+                                                          _drawerCtrl.value > 0.5) {
+                                                        _closePhoneDrawer();
                                                       } else {
                                                         _openPhoneDrawer();
                                                       }
@@ -5506,10 +5522,12 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         ],
     );
 
-    if (isTab && _drawerCtrl.value > 0.0) {
+    if (isTab && (_drawerCtrl.value > 0.0 || _phoneDrawerTargetsOpen)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _drawerCtrl.value > 0.0) {
+        if (mounted && (_drawerCtrl.value > 0.0 || _phoneDrawerTargetsOpen)) {
+          _phoneDrawerTargetsOpen = false;
           _drawerCtrl.value = 0.0;
+          _syncDrawerBackState();
         }
       });
     }
@@ -5819,32 +5837,38 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                       ),
 
                       if (drawerActive)
-                        // Interactive Backdrop Scrim tracking linear drawer progress (zero double-easing!)
+                        // Interactive Backdrop Scrim tracking linear drawer progress (zero double-easing!).
+                        // Release hit-testing in lockstep with `stageChild` once a closing drawer
+                        // crosses `_phoneDrawerFocusThreshold` so the main UI responds immediately!
                         Positioned.fill(
-                          child: GestureDetector(
-                            onTap: _closePhoneDrawer,
-                            onHorizontalDragStart: (_) => _beginPhoneDrawerDrag(),
-                            onHorizontalDragUpdate: (d) {
-                              final rawDelta = d.delta.dx / effectiveDrawerW;
-                              final cur = _drawerCtrl.value;
-                              _drawerCtrl.value = (cur >= 1.0 && rawDelta > 0)
-                                  ? (cur + rawDelta * 0.18).clamp(0.0, 1.05)
-                                  : (cur + rawDelta).clamp(0.0, 1.05);
-                            },
-                            onHorizontalDragEnd: (d) {
-                              final vel = d.velocity.pixelsPerSecond.dx / effectiveDrawerW;
-                              if (vel > 0.5) {
-                                _animateDrawerTo(1.0, velocity: vel);
-                              } else if (vel < -0.5 || _drawerCtrl.value < 0.65) {
-                                _animateDrawerTo(0.0, velocity: vel, haptic: true);
-                              } else {
-                                _animateDrawerTo(1.0, velocity: vel);
-                              }
-                            },
-                            onHorizontalDragCancel: () =>
-                                _animateDrawerTo(_drawerCtrl.value > 0.5 ? 1.0 : 0.0),
-                            child: ColoredBox(
-                              color: Colors.black.withValues(alpha: (t.isDark ? 0.18 : 0.12) * v),
+                          child: IgnorePointer(
+                            ignoring: !_phoneDrawerTargetsOpen && v <= _phoneDrawerFocusThreshold,
+                            child: GestureDetector(
+                              key: const ValueKey('phone-drawer-scrim'),
+                              onTap: _closePhoneDrawer,
+                              onHorizontalDragStart: (_) => _beginPhoneDrawerDrag(),
+                              onHorizontalDragUpdate: (d) {
+                                final rawDelta = d.delta.dx / effectiveDrawerW;
+                                final cur = _drawerCtrl.value;
+                                _drawerCtrl.value = (cur >= 1.0 && rawDelta > 0)
+                                    ? (cur + rawDelta * 0.18).clamp(0.0, 1.05)
+                                    : (cur + rawDelta).clamp(0.0, 1.05);
+                              },
+                              onHorizontalDragEnd: (d) {
+                                final vel = d.velocity.pixelsPerSecond.dx / effectiveDrawerW;
+                                if (vel > 0.5) {
+                                  _animateDrawerTo(1.0, velocity: vel);
+                                } else if (vel < -0.5 || _drawerCtrl.value < 0.65) {
+                                  _animateDrawerTo(0.0, velocity: vel, haptic: true);
+                                } else {
+                                  _animateDrawerTo(1.0, velocity: vel);
+                                }
+                              },
+                              onHorizontalDragCancel: () =>
+                                  _animateDrawerTo(_drawerCtrl.value > 0.5 ? 1.0 : 0.0),
+                              child: ColoredBox(
+                                color: Colors.black.withValues(alpha: (t.isDark ? 0.18 : 0.12) * v),
+                              ),
                             ),
                           ),
                         ),
@@ -6011,24 +6035,24 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       bindings: <ShortcutActivator, VoidCallback>{
         const SingleActivator(LogicalKeyboardKey.keyN, meta: true): () {
           if (_inChatSearchOpen) _closeInChatSearch();
-          if (!isTab && _drawerCtrl.value > 0.05) _closePhoneDrawer();
+          if (!isTab && (_phoneDrawerTargetsOpen || _drawerCtrl.value > 0.05)) _closePhoneDrawer();
           _requestStartNewChat();
         },
         if (!GrassBagAppleNativeUi.isApplePlatform)
           const SingleActivator(LogicalKeyboardKey.keyN, control: true): () {
             if (_inChatSearchOpen) _closeInChatSearch();
-            if (!isTab && _drawerCtrl.value > 0.05) _closePhoneDrawer();
+            if (!isTab && (_phoneDrawerTargetsOpen || _drawerCtrl.value > 0.05)) _closePhoneDrawer();
             _requestStartNewChat();
           },
         const SingleActivator(LogicalKeyboardKey.keyN, meta: true, shift: true): () {
           if (_inChatSearchOpen) _closeInChatSearch();
-          if (!isTab && _drawerCtrl.value > 0.05) _closePhoneDrawer();
+          if (!isTab && (_phoneDrawerTargetsOpen || _drawerCtrl.value > 0.05)) _closePhoneDrawer();
           ctrl.toggleTemporaryChatMode();
         },
         if (!GrassBagAppleNativeUi.isApplePlatform)
           const SingleActivator(LogicalKeyboardKey.keyN, control: true, shift: true): () {
             if (_inChatSearchOpen) _closeInChatSearch();
-            if (!isTab && _drawerCtrl.value > 0.05) _closePhoneDrawer();
+            if (!isTab && (_phoneDrawerTargetsOpen || _drawerCtrl.value > 0.05)) _closePhoneDrawer();
             ctrl.toggleTemporaryChatMode();
           },
         const SingleActivator(LogicalKeyboardKey.keyF, meta: true): _openInChatSearch,
@@ -6037,7 +6061,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         const SingleActivator(LogicalKeyboardKey.keyB, meta: true): () {
           if (isTab) {
             ctrl.setTabletSidebarOpen(!shellSlice.tabletSidebarOpen);
-          } else if (_drawerCtrl.value > 0.5) {
+          } else if (_phoneDrawerTargetsOpen || _drawerCtrl.value > 0.5) {
             _closePhoneDrawer();
           } else {
             _openPhoneDrawer();
@@ -6061,7 +6085,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
           const SingleActivator(LogicalKeyboardKey.keyB, control: true): () {
             if (isTab) {
               ctrl.setTabletSidebarOpen(!shellSlice.tabletSidebarOpen);
-            } else if (_drawerCtrl.value > 0.5) {
+            } else if (_phoneDrawerTargetsOpen || _drawerCtrl.value > 0.5) {
               _closePhoneDrawer();
             } else {
               _openPhoneDrawer();
@@ -6085,7 +6109,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         if (!GrassBagAppleNativeUi.isApplePlatform)
           const SingleActivator(LogicalKeyboardKey.comma, control: true): () => _openSettings(),
         const SingleActivator(LogicalKeyboardKey.keyL, meta: true): () {
-          if (!isTab && _drawerCtrl.value > 0.05) {
+          if (!isTab && (_phoneDrawerTargetsOpen || _drawerCtrl.value > 0.05)) {
             _closePhoneDrawer();
             WidgetsBinding.instance.addPostFrameCallback((_) {
               if (mounted) _composerFocus.requestFocus();
@@ -6096,7 +6120,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         },
         if (!GrassBagAppleNativeUi.isApplePlatform)
           const SingleActivator(LogicalKeyboardKey.keyL, control: true): () {
-            if (!isTab && _drawerCtrl.value > 0.05) {
+            if (!isTab && (_phoneDrawerTargetsOpen || _drawerCtrl.value > 0.05)) {
               _closePhoneDrawer();
               WidgetsBinding.instance.addPostFrameCallback((_) {
                 if (mounted) _composerFocus.requestFocus();
@@ -6152,11 +6176,13 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             _closeInChatSearch();
             return;
           }
-          final drawerVisible = isTab ? shellSlice.tabletSidebarOpen : _drawerCtrl.value > 0.05;
-          if (!isTab && drawerVisible && _drawerBackHandler.value?.call() == true) {
+          final drawerVisible = isTab
+              ? shellSlice.tabletSidebarOpen
+              : (_phoneDrawerTargetsOpen || _drawerCtrl.value > 0.05);
+          if (!isTab && _drawerCtrl.value > 0.05 && _drawerBackHandler.value?.call() == true) {
             return;
           }
-          if (!isTab && _drawerCtrl.value > 0.05) {
+          if (!isTab && drawerVisible) {
             _closePhoneDrawer();
           } else if (_suggestionsOpenNotifier.value) {
             _suggestionsOpenNotifier.value = false;
@@ -6309,7 +6335,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                   onSelected: () {
                     if (isTab) {
                       ctrl.setTabletSidebarOpen(!shellSlice.tabletSidebarOpen);
-                    } else if (_drawerCtrl.value > 0.5) {
+                    } else if (_phoneDrawerTargetsOpen || _drawerCtrl.value > 0.5) {
                       _closePhoneDrawer();
                     } else {
                       _openPhoneDrawer();
@@ -7003,6 +7029,7 @@ class _ImeMotionCoordinatorState extends State<_ImeMotionCoordinator>
         _insetNotifier.value,
         rawKb,
         _insetCtrl.velocity.clamp(-2800.0, 2800.0),
+        snapToEnd: true,
         tolerance: const Tolerance(distance: 0.4, velocity: 1.0),
       );
       _insetCtrl.animateWith(sim);
@@ -7030,6 +7057,7 @@ class _ImeMotionCoordinatorState extends State<_ImeMotionCoordinator>
           _openProgressNotifier.value,
           nextOpenTarget,
           _openCtrl.velocity.clamp(-8.0, 8.0),
+          snapToEnd: true,
           tolerance: const Tolerance(distance: 0.002, velocity: 0.01),
         );
         _openCtrl.animateWith(sim);
@@ -8718,19 +8746,28 @@ class _AnimatedTabletPaneState extends State<_AnimatedTabletPane>
     if (oldWidget.open != widget.open) {
       final target = widget.open ? 1.0 : 0.0;
       final reduceMotion = mounted && GrassBagMotion.reduceMotion(context);
-      if (reduceMotion || (widget.snapClose && !widget.open)) {
+      const paneTolerance = Tolerance(distance: 0.004, velocity: 0.015);
+      final clampedVel = _ctrl.velocity.clamp(-6.0, 6.0);
+      if (reduceMotion ||
+          (widget.snapClose && !widget.open) ||
+          ((_ctrl.value - target).abs() <= paneTolerance.distance &&
+              clampedVel.abs() <= paneTolerance.velocity)) {
         _ctrl.value = target;
       } else {
         final spring = GrassBagMotion.smooth(duration: const Duration(milliseconds: 320));
-        _ctrl.animateWith(
-          SpringSimulation(
-            spring,
-            _ctrl.value,
-            target,
-            _ctrl.velocity.clamp(-6.0, 6.0),
-            tolerance: const Tolerance(distance: 0.004, velocity: 0.015),
-          ),
+        final sim = SpringSimulation(
+          spring,
+          _ctrl.value,
+          target,
+          clampedVel,
+          snapToEnd: true,
+          tolerance: paneTolerance,
         );
+        if (target < _ctrl.value) {
+          _ctrl.animateBackWith(sim);
+        } else {
+          _ctrl.animateWith(sim);
+        }
       }
     }
   }

@@ -6,7 +6,6 @@ import {
   rmdirSync,
   unlinkSync,
 } from 'node:fs';
-import { lstat, readdir, rmdir, unlink } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { ignoreCleanupError } from './diagnostics.js';
 import {
@@ -124,22 +123,6 @@ export function safeUnlinkRegularFileSync(filePath, allowedRoot) {
   }
 }
 
-export async function safeUnlinkRegularFileAsync(filePath, allowedRoot) {
-  if (!filePath || !allowedRoot) return false;
-  const resolvedRoot = resolve(allowedRoot);
-  const resolvedTarget = resolve(filePath);
-  if (!isStrictlyWithinRoot(resolvedTarget, resolvedRoot)) return false;
-  try {
-    const st = await lstat(resolvedTarget);
-    if (st.isSymbolicLink() || !st.isFile()) return false;
-    await unlink(resolvedTarget);
-    return true;
-  } catch (err) {
-    ignoreCleanupError(err);
-    return false;
-  }
-}
-
 function tryRemoveEmptyBucketDirSync(bucketDir, parentRoot) {
   if (!bucketDir || !parentRoot) return false;
   const resolvedParent = resolve(parentRoot);
@@ -149,22 +132,6 @@ function tryRemoveEmptyBucketDirSync(bucketDir, parentRoot) {
     const st = lstatSync(resolvedBucket, { throwIfNoEntry: false });
     if (!st || st.isSymbolicLink() || !st.isDirectory()) return false;
     rmdirSync(resolvedBucket);
-    return true;
-  } catch (err) {
-    ignoreCleanupError(err);
-    return false;
-  }
-}
-
-async function tryRemoveEmptyBucketDirAsync(bucketDir, parentRoot) {
-  if (!bucketDir || !parentRoot) return false;
-  const resolvedParent = resolve(parentRoot);
-  const resolvedBucket = resolve(bucketDir);
-  if (!isStrictlyWithinRoot(resolvedBucket, resolvedParent)) return false;
-  try {
-    const st = await lstat(resolvedBucket);
-    if (st.isSymbolicLink() || !st.isDirectory()) return false;
-    await rmdir(resolvedBucket);
     return true;
   } catch (err) {
     ignoreCleanupError(err);
@@ -253,6 +220,33 @@ function isPathUnderWorkDir(rawCwd, workDir) {
   }
 }
 
+function collectWorkDirProjcacheSidsSync(projDirPath, workDir, discoveredSids, otherLiveSids) {
+  if (!workDir) return;
+  let entries = [];
+  try {
+    entries = readdirSync(projDirPath, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const ent of entries) {
+    if (ent.isSymbolicLink() || !ent.isFile() || !ent.name.endsWith('.json')) continue;
+    const stem = ent.name.slice(0, -5);
+    if (!isSafeSegment(stem) || discoveredSids.has(stem) || otherLiveSids.has(stem)) continue;
+    const rawBuf = readRegularFileBoundedSync(join(projDirPath, ent.name), MAX_PROJCACHE_FILE_BYTES, {
+      rejectEmpty: true,
+    });
+    if (!rawBuf) continue;
+    try {
+      const parsed = JSON.parse(rawBuf.toString('utf8'));
+      if (extractProjcacheCwds(parsed).some((c) => isPathUnderWorkDir(c, workDir))) {
+        discoveredSids.add(stem);
+      }
+    } catch {
+      // Ignore malformed JSON.
+    }
+  }
+}
+
 /**
  * Purges `storages/session_projcache/sessions/<sid>.json` (plus `.deleting`, `.bak.*`, `.tmp`
  * sidecars and any entries whose `workingDirectory`/`cwd` falls inside `workDir`) and evicts
@@ -265,40 +259,12 @@ export async function purgeSessionProjectionCacheAsync({
   workDir = '',
   otherLiveSids = new Set(),
 } = {}) {
-  let deletedFiles = 0;
-  const sidSet = new Set([...(targetSids ?? [])].filter(isSafeSegment));
-  clearSessionProjectionCacheDirtyTimers(ctx, sidSet);
+  const discoveredSids = new Set([...(targetSids ?? [])].filter(isSafeSegment));
+  clearSessionProjectionCacheDirtyTimers(ctx, discoveredSids);
 
   const projDirCheck = verifySafeDirChainSync(dshHome, 'storages', 'session_projcache', 'sessions');
-  const discoveredSids = new Set(sidSet);
-
-  // Fallback scan by `workDir` inside `storages/session_projcache/sessions` so any child/fork
-  // projection file pointing to this ephemeral sandbox is also purged.
   if (workDir && projDirCheck.ok && projDirCheck.exists) {
-    let entries = [];
-    try {
-      entries = await readdir(projDirCheck.path, { withFileTypes: true });
-    } catch {
-      entries = [];
-    }
-    for (const ent of entries) {
-      if (ent.isSymbolicLink() || !ent.isFile() || !ent.name.endsWith('.json')) continue;
-      const stem = ent.name.slice(0, -5);
-      if (!isSafeSegment(stem) || discoveredSids.has(stem) || otherLiveSids.has(stem)) continue;
-      const full = join(projDirCheck.path, ent.name);
-      const rawBuf = readRegularFileBoundedSync(full, MAX_PROJCACHE_FILE_BYTES, { rejectEmpty: true });
-      if (!rawBuf) continue;
-      let parsed = null;
-      try {
-        parsed = JSON.parse(rawBuf.toString('utf8'));
-      } catch {
-        continue;
-      }
-      const cwds = extractProjcacheCwds(parsed);
-      if (cwds.some((c) => isPathUnderWorkDir(c, workDir))) {
-        discoveredSids.add(stem);
-      }
-    }
+    collectWorkDirProjcacheSidsSync(projDirCheck.path, workDir, discoveredSids, otherLiveSids);
   }
 
   // Delete through DSH's `KvTable` write chain first so any already-queued `put()`
@@ -319,37 +285,7 @@ export async function purgeSessionProjectionCacheAsync({
     ignoreCleanupError(err);
   }
 
-  if (projDirCheck.ok && projDirCheck.exists && discoveredSids.size > 0) {
-    let entries = [];
-    try {
-      entries = await readdir(projDirCheck.path, { withFileTypes: true });
-    } catch {
-      entries = [];
-    }
-    for (const ent of entries) {
-      if (ent.isSymbolicLink() || !ent.isFile()) continue;
-      let matched = false;
-      for (const sid of discoveredSids) {
-        if (matchesProjcacheSidecarForSid(ent.name, sid)) {
-          matched = true;
-          break;
-        }
-      }
-      if (!matched) continue;
-      if (await safeUnlinkRegularFileAsync(join(projDirCheck.path, ent.name), projDirCheck.path)) {
-        deletedFiles += 1;
-      }
-    }
-  }
-
-  const feedbackDirCheck = verifySafeDirChainSync(dshHome, 'storages', 'message_feedback');
-  if (feedbackDirCheck.ok && feedbackDirCheck.exists && discoveredSids.size > 0) {
-    for (const sid of discoveredSids) {
-      await safeUnlinkRegularFileAsync(join(feedbackDirCheck.path, `${sid}.json`), feedbackDirCheck.path);
-    }
-  }
-
-  return { deletedFiles, purgedSids: discoveredSids };
+  return purgeSessionProjectionCacheSync({ dshHome, targetSids: discoveredSids, workDir: '', otherLiveSids });
 }
 
 export function purgeSessionProjectionCacheSync({
@@ -363,32 +299,16 @@ export function purgeSessionProjectionCacheSync({
   const projDirCheck = verifySafeDirChainSync(dshHome, 'storages', 'session_projcache', 'sessions');
 
   if (projDirCheck.ok && projDirCheck.exists) {
-    let entries = [];
-    try {
-      entries = readdirSync(projDirCheck.path, { withFileTypes: true });
-    } catch {
-      entries = [];
-    }
     if (workDir) {
-      for (const ent of entries) {
-        if (ent.isSymbolicLink() || !ent.isFile() || !ent.name.endsWith('.json')) continue;
-        const stem = ent.name.slice(0, -5);
-        if (!isSafeSegment(stem) || discoveredSids.has(stem) || otherLiveSids.has(stem)) continue;
-        const rawBuf = readRegularFileBoundedSync(join(projDirCheck.path, ent.name), MAX_PROJCACHE_FILE_BYTES, {
-          rejectEmpty: true,
-        });
-        if (!rawBuf) continue;
-        try {
-          const parsed = JSON.parse(rawBuf.toString('utf8'));
-          if (extractProjcacheCwds(parsed).some((c) => isPathUnderWorkDir(c, workDir))) {
-            discoveredSids.add(stem);
-          }
-        } catch {
-          // Ignore malformed JSON.
-        }
-      }
+      collectWorkDirProjcacheSidsSync(projDirCheck.path, workDir, discoveredSids, otherLiveSids);
     }
     if (discoveredSids.size > 0) {
+      let entries = [];
+      try {
+        entries = readdirSync(projDirCheck.path, { withFileTypes: true });
+      } catch {
+        entries = [];
+      }
       for (const ent of entries) {
         if (ent.isSymbolicLink() || !ent.isFile()) continue;
         let matched = false;
@@ -806,47 +726,8 @@ export function collectSessionRequestImageHashesToPurgeSync({
  * `<dshHome>/cache/attachments/request-images/<aa>/` and removes emptied 2-hex bucket dirs.
  * Strictly uses `lstat` + containment checks and never follows symlinks.
  */
-export async function purgeRequestImageHashesAsync({ dshHome, variantHashes = new Set() } = {}) {
-  if (!dshHome || !variantHashes || variantHashes.size === 0) return 0;
-  const rootCheck = verifySafeDirChainSync(dshHome, 'cache', 'attachments', 'request-images');
-  if (!rootCheck.ok || !rootCheck.exists) return 0;
-
-  let deletedCount = 0;
-  const touchedBuckets = new Set();
-
-  for (const rawHex of variantHashes) {
-    const hex = normalizeSha256Ref(rawHex);
-    if (!hex) continue;
-    const prefix = hex.slice(0, 2);
-    const bucketCheck = verifySafeDirChainSync(rootCheck.path, prefix);
-    if (!bucketCheck.ok || !bucketCheck.exists) continue;
-
-    if (await safeUnlinkRegularFileAsync(join(bucketCheck.path, hex), bucketCheck.path)) {
-      deletedCount += 1;
-      touchedBuckets.add(bucketCheck.path);
-    }
-
-    // Remove any `<hex>.*.tmp` partial write files in the same bucket.
-    let entries = [];
-    try {
-      entries = await readdir(bucketCheck.path, { withFileTypes: true });
-    } catch {
-      entries = [];
-    }
-    for (const ent of entries) {
-      if (ent.isSymbolicLink() || !ent.isFile()) continue;
-      if (ent.name.startsWith(`${hex}.`) && ent.name.endsWith('.tmp')) {
-        if (await safeUnlinkRegularFileAsync(join(bucketCheck.path, ent.name), bucketCheck.path)) {
-          touchedBuckets.add(bucketCheck.path);
-        }
-      }
-    }
-  }
-
-  for (const bucketPath of touchedBuckets) {
-    await tryRemoveEmptyBucketDirAsync(bucketPath, rootCheck.path);
-  }
-  return deletedCount;
+export async function purgeRequestImageHashesAsync(opts = {}) {
+  return purgeRequestImageHashesSync(opts);
 }
 
 export function purgeRequestImageHashesSync({ dshHome, variantHashes = new Set() } = {}) {

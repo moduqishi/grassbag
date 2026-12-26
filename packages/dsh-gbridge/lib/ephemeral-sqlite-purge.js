@@ -1001,6 +1001,164 @@ export function filterSurvivingSqliteAttachmentDigestsSync({ dshHome, remaining,
   }
 }
 
+function isRegularSqliteFileNoFollow(dshHome) {
+  try {
+    let cur = dshHome;
+    for (const seg of ['', 'sessions', '.segments']) {
+      cur = join(cur, seg);
+      const st = lstatSync(cur, { throwIfNoEntry: false });
+      if (!st) return { exists: false, safe: true, path: join(dshHome, 'sessions', '.segments', 'sessions.sqlite') };
+      if (st.isSymbolicLink() || !st.isDirectory()) return { exists: true, safe: false, path: cur };
+    }
+    const sqlitePath = join(dshHome, 'sessions', '.segments', 'sessions.sqlite');
+    const st = lstatSync(sqlitePath, { throwIfNoEntry: false });
+    if (!st) return { exists: false, safe: true, path: sqlitePath };
+    if (st.isSymbolicLink() || !st.isFile()) return { exists: true, safe: false, path: sqlitePath };
+    return { exists: true, safe: true, path: sqlitePath };
+  } catch {
+    return { exists: true, safe: false, path: join(dshHome, 'sessions', '.segments', 'sessions.sqlite') };
+  }
+}
+
+/**
+ * Lists all session IDs currently stored in `<dshHome>/sessions/.segments/sessions.sqlite`.
+ * Returns `{ readable, hasDb, sessionIds }`. When `sessions.sqlite` exists but cannot be
+ * safely opened/queried, `readable` is `false` so callers never mistake unreadability for absence.
+ */
+export function listPersistedSqliteSessionIdsSync({ dshHome } = {}) {
+  const sessionIds = new Set();
+  if (!dshHome) return { readable: false, hasDb: false, sessionIds };
+  const probe = isRegularSqliteFileNoFollow(dshHome);
+  if (!probe.safe) return { readable: false, hasDb: probe.exists, sessionIds };
+  if (!probe.exists) return { readable: true, hasDb: false, sessionIds };
+  const DatabaseSync = getDatabaseSync();
+  if (!DatabaseSync) return { readable: false, hasDb: true, sessionIds };
+  let db = null;
+  try {
+    db = new DatabaseSync(probe.path, { timeout: 1500 });
+    const appId = Number(db.prepare('PRAGMA application_id').get()?.application_id ?? 0);
+    if (appId !== SEGMENT_STORE_APP_ID) {
+      return { readable: false, hasDb: true, sessionIds };
+    }
+    const tables = listTableNames(db);
+    if (tables.has('sessions')) {
+      for (const row of db.prepare('SELECT session_id FROM sessions').all()) {
+        const sid = String(row?.session_id ?? '').trim();
+        if (sid) sessionIds.add(sid);
+      }
+      return { readable: true, hasDb: true, sessionIds };
+    }
+    if (tables.has('traces')) {
+      for (const row of db.prepare('SELECT trace_uuid FROM traces').all()) {
+        const sid = String(row?.trace_uuid ?? '').trim();
+        if (sid) sessionIds.add(sid);
+      }
+      return { readable: true, hasDb: true, sessionIds };
+    }
+    return { readable: true, hasDb: true, sessionIds };
+  } catch (err) {
+    ignoreCleanupError(err);
+    return { readable: false, hasDb: true, sessionIds };
+  } finally {
+    try { db?.close(); } catch (err) { ignoreCleanupError(err); }
+  }
+}
+
+/**
+ * Collects all attachment SHA-256 digests referenced by surviving sessions in
+ * `<dshHome>/sessions/.segments/sessions.sqlite`.
+ * Returns `{ readable, digests }` so callers can bail out conservatively if SQLite is unreadable.
+ */
+export function collectSurvivingSqliteAttachmentDigestsSync({ dshHome, excludedSids = null } = {}) {
+  const digests = new Set();
+  if (!dshHome) return { readable: false, digests };
+  const probe = isRegularSqliteFileNoFollow(dshHome);
+  if (!probe.safe) return { readable: false, digests };
+  if (!probe.exists) return { readable: true, digests };
+  const DatabaseSync = getDatabaseSync();
+  if (!DatabaseSync) return { readable: false, digests };
+  let db = null;
+  try {
+    db = new DatabaseSync(probe.path, { timeout: 1500 });
+    const appId = Number(db.prepare('PRAGMA application_id').get()?.application_id ?? 0);
+    if (appId !== SEGMENT_STORE_APP_ID) return { readable: false, digests };
+    const tables = listTableNames(db);
+    if (tables.has('sessions') && tables.has('segment_paths') && tables.has('events')) {
+      const excludedList = [...(excludedSids ?? [])];
+      const rows = excludedList.length > 0
+        ? db
+            .prepare(
+              `SELECT DISTINCT m.member_id AS segment_id
+               FROM sessions s
+               JOIN segment_paths m ON m.segment_id = s.head_segment_id
+               WHERE s.session_id NOT IN (${placeholders(excludedList.length)})`,
+            )
+            .all(...excludedList)
+        : db
+            .prepare(
+              `SELECT DISTINCT m.member_id AS segment_id
+               FROM sessions s
+               JOIN segment_paths m ON m.segment_id = s.head_segment_id`,
+            )
+            .all();
+      const archiveDir = `${probe.path}.cold`;
+      const hasCold = tables.has('cold_segments');
+      const evStmt = db.prepare('SELECT codec, data FROM events WHERE segment_id = ?');
+      const coldStmt = hasCold ? db.prepare('SELECT archive FROM cold_segments WHERE segment_id = ?') : null;
+      for (const r of rows) {
+        const segId = Number(r.segment_id);
+        let sawCold = false;
+        for (const ev of evStmt.all(segId)) {
+          if (Number(ev.codec) === 254) {
+            sawCold = true;
+            continue;
+          }
+          const text = decodeSqliteEventPayload(Number(ev.codec), ev.data);
+          if (text) scanAttachmentDigests(text, { digestsOut: digests });
+        }
+        if (sawCold && coldStmt) {
+          const cr = coldStmt.get(segId);
+          const archivePath = resolveSafeColdArchivePath(archiveDir, cr?.archive);
+          if (archivePath) {
+            const coldText = decodeColdArchiveTextSync(archivePath);
+            if (coldText) scanAttachmentDigests(coldText, { digestsOut: digests });
+          }
+        }
+      }
+      return { readable: true, digests };
+    }
+    if (tables.has('traces') && tables.has('frames')) {
+      const excludedSet = new Set(excludedSids ?? []);
+      const decompress = getZstdDecompressSync();
+      const traces = db.prepare('SELECT trace_uuid, tail_segment_uuid FROM traces').all();
+      const frameStmt = db.prepare('SELECT codec, payload FROM frames WHERE segment_uuid = ?');
+      for (const row of traces) {
+        if (excludedSet.has(String(row.trace_uuid ?? ''))) continue;
+        const segUuid = String(row.tail_segment_uuid ?? '');
+        if (!segUuid) continue;
+        for (const fr of frameStmt.all(segUuid)) {
+          try {
+            const bytes = Number(fr.codec) === 1 && typeof decompress === 'function'
+              ? decompress(fr.payload, { maxOutputLength: MAX_COLD_ARCHIVE_DECOMPRESSED_BYTES })
+              : fr.payload;
+            const text = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8');
+            scanAttachmentDigests(text, { digestsOut: digests });
+          } catch (err) {
+            ignoreCleanupError(err);
+          }
+        }
+      }
+      return { readable: true, digests };
+    }
+    return { readable: true, digests };
+  } catch (err) {
+    ignoreCleanupError(err);
+    return { readable: false, digests };
+  } finally {
+    try { db?.close(); } catch (err) { ignoreCleanupError(err); }
+  }
+}
+
 function purgeQueryIndexOnDb(db, targetSids, { includeTempLive = false } = {}) {
   const appId = Number(db.prepare('PRAGMA application_id').get()?.application_id ?? 0);
   if (appId !== SESSION_QUERY_APP_ID) return false;

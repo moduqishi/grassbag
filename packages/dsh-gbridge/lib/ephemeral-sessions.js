@@ -38,6 +38,18 @@ import {
   scrubFlatStorageJsonFilesSync,
   teardownLiveSessionsInMemoryAsync,
 } from './ephemeral-sqlite-purge.js';
+import {
+  clearSessionProjectionCacheDirtyTimers,
+  collectSessionRequestImageHashesToPurgeSync,
+  purgeRequestImageHashesAsync,
+  purgeRequestImageHashesSync,
+  purgeSessionProjectionCacheAsync,
+  purgeSessionProjectionCacheSync,
+  scrubDeepSeekUploadIndexSync,
+  snapshotRequestImageHashesSync,
+  sweepOrphanedRequestImagesSync,
+  sweepOrphanedSessionProjcacheSync,
+} from './ephemeral-cache-cleanup.js';
 
 function encodeDshSessionDirSegment(raw) {
   const s = String(raw || '');
@@ -152,6 +164,8 @@ function decodeZstdSyncOnDemand(buffer) {
 const DEFAULT_ORPHAN_TTL_MS = 60 * 1000;
 const MAX_PURGED_IDS = 512;
 const MAX_DELETED_PERSISTENT_IDS = 4096;
+const MAX_TRACKED_REQUEST_VARIANTS = 4096;
+const REQUEST_IMAGE_WRAP_SYM = Symbol('grassbag.gbridge.requestImageObserved');
 const MAX_OWNER_MARKER_BYTES = 1024 * 1024;
 const MAX_DELETED_STATE_BYTES = 512 * 1024;
 const MAX_TRANSCRIPT_READ_BYTES = 32 * 1024 * 1024;
@@ -548,8 +562,12 @@ function shredEntryStaticSync({
   sessionIds = [],
   workDir = '',
   token = '',
+  createdAtMs = 0,
   createdDigests = [],
   borrowedDigests = [],
+  baselineRequestImages = null,
+  runtimeVariantToAttachment = null,
+  runtimeAttachmentToVariants = null,
   scratchRoots = [],
   activeRecords = [],
 }) {
@@ -577,21 +595,19 @@ function shredEntryStaticSync({
     scrubWorkspaceJson: true,
     isScratchPathFn: (p) => Boolean(workDir && (p === workDir || p.startsWith(workDir + sep))),
   });
-  const targetDirNames = expandTargetSessionDirNames(targetSidSet);
-  for (const sid of targetSidSet) {
-    if (isSafeSessionIdSegment(sid)) {
-      try {
-        rmSync(join(dshHome, 'storages', 'session_projcache', 'sessions', `${sid}.json`), { force: true });
-      } catch (err) {
-        ignoreCleanupError(err);
-      }
-      try {
-        rmSync(join(dshHome, 'storages', 'message_feedback', `${sid}.json`), { force: true });
-      } catch (err) {
-        ignoreCleanupError(err);
-      }
-    }
+  const otherLiveSids = new Set();
+  for (const rec of activeRecords ?? []) {
+    if (!rec || targetSidSet.has(rec.sessionId)) continue;
+    otherLiveSids.add(rec.sessionId);
+    for (const cid of rec.childSessionIds ?? []) otherLiveSids.add(cid);
   }
+  purgeSessionProjectionCacheSync({
+    dshHome,
+    targetSids: targetSidSet,
+    workDir,
+    otherLiveSids,
+  });
+  const targetDirNames = expandTargetSessionDirNames(targetSidSet);
   try {
     if (existsSync(sessionsRoot)) {
       for (const ent of readdirSync(sessionsRoot, { withFileTypes: true })) {
@@ -634,13 +650,28 @@ function shredEntryStaticSync({
 
   // A digest already present before the upload is not owned by this
   // scratch session, even if DSH refreshed its mtime or echoed its ID.
-  for (const hex of borrowedDigests) allCandidateDigests.delete(hex);
+  const protectedAttachmentDigests = new Set();
+  for (const hex of borrowedDigests) {
+    const norm = String(hex || '').toLowerCase();
+    if (HEX_64_RE.test(norm)) protectedAttachmentDigests.add(norm);
+    allCandidateDigests.delete(norm);
+  }
+  for (const rec of activeRecords ?? []) {
+    if (!rec || targetSidSet.has(rec.sessionId)) continue;
+    for (const activeHex of [...(rec.createdDigests ?? []), ...(rec.borrowedDigests ?? [])]) {
+      const norm = String(activeHex || '').toLowerCase();
+      if (HEX_64_RE.test(norm)) protectedAttachmentDigests.add(norm);
+    }
+  }
   const exclusiveDigests = filterUnreferencedAttachmentDigestsStaticSync(
     allCandidateDigests,
     targetSidSet,
     dshHome,
     activeRecords,
   );
+  for (const hex of allCandidateDigests) {
+    if (!exclusiveDigests.has(hex)) protectedAttachmentDigests.add(hex);
+  }
   const attRoot = join(dshHome, 'attachments', 'v1');
   for (const hex of exclusiveDigests) {
     const prefix = hex.slice(0, 2);
@@ -650,6 +681,26 @@ function shredEntryStaticSync({
     }
     try { rmSync(join(attRoot, 'files', prefix, hex), { recursive: true, force: true }); } catch (err) { ignoreCleanupError(err); }
     try { rmdirSync(join(attRoot, 'files', prefix)); } catch (err) { ignoreCleanupError(err); }
+  }
+
+  const reqImgVariants = collectSessionRequestImageHashesToPurgeSync({
+    dshHome,
+    exclusiveDigests,
+    protectedAttachmentDigests,
+    baselineHashes: baselineRequestImages,
+    createdAtMs,
+    runtimeVariantToAttachment,
+    runtimeAttachmentToVariants,
+    includeSessionLifetimeDiff: true,
+  });
+  if (reqImgVariants.size > 0) {
+    purgeRequestImageHashesSync({ dshHome, variantHashes: reqImgVariants });
+  }
+  if (exclusiveDigests.size > 0 || reqImgVariants.size > 0) {
+    scrubDeepSeekUploadIndexSync(dshHome, {
+      removeAttachmentDigests: exclusiveDigests,
+      removeVariantDigests: reqImgVariants,
+    });
   }
 
   if (workDir && isContainedScratchDirInRoots(workDir, scratchRoots)) {
@@ -665,8 +716,10 @@ function shredStashedSession(item, survivors) {
     sessionIds: [item.sessionId, ...(item.childSessionIds ?? [])],
     workDir: item.workDir,
     token: item.token,
+    createdAtMs: item.createdAtMs ?? 0,
     createdDigests: item.createdDigests ?? [],
     borrowedDigests: item.borrowedDigests ?? [],
+    baselineRequestImages: item.baselineRequestImages ? new Set(item.baselineRequestImages) : null,
     scratchRoots: item.scratchRoots ?? [],
     activeRecords: survivors,
   });
@@ -758,6 +811,10 @@ export class EphemeralSessionManager {
     this._guardDisposers = [];
     this._disposed = false;
     this._periodicSweepTimer = null;
+    this._variantToAttachment = new Map();
+    this._attachmentToVariants = new Map();
+    this._lateProjcacheEvictInFlight = new Set();
+    this.lastCacheSweepStats = null;
 
     this._deletedStateFile = join(this.fallbackEphemeralRootDir, 'deleted-sessions.json');
     this._loadPersistedDeletedStateSync();
@@ -782,12 +839,126 @@ export class EphemeralSessionManager {
     this._periodicSweepTimer = setInterval(() => {
       if (this._disposed) return;
       try {
-        this.sweepOrphanedOnBoot();
+        this.sweepOrphanedOnBoot({ periodic: true });
       } catch (err) {
         ignoreCleanupError(err);
       }
     }, intervalMs);
     this._periodicSweepTimer.unref?.();
+  }
+
+  _recordRequestImageVariant(rawAttachmentId, rawVariantId) {
+    const attHex = String(rawAttachmentId ?? '').trim().replace(/^sha256:/i, '').toLowerCase();
+    const varHex = String(rawVariantId ?? '').trim().replace(/^sha256:/i, '').toLowerCase();
+    if (!HEX_64_RE.test(attHex) || !HEX_64_RE.test(varHex)) return;
+    if (this._variantToAttachment.has(varHex)) this._variantToAttachment.delete(varHex);
+    this._variantToAttachment.set(varHex, attHex);
+    let set = this._attachmentToVariants.get(attHex);
+    if (!set) {
+      set = new Set();
+      this._attachmentToVariants.set(attHex, set);
+    }
+    set.add(varHex);
+    while (this._variantToAttachment.size > MAX_TRACKED_REQUEST_VARIANTS) {
+      const oldest = this._variantToAttachment.entries().next().value;
+      if (!oldest) break;
+      const [oldVar, oldAtt] = oldest;
+      this._variantToAttachment.delete(oldVar);
+      const oldSet = this._attachmentToVariants.get(oldAtt);
+      if (oldSet) {
+        oldSet.delete(oldVar);
+        if (oldSet.size === 0) this._attachmentToVariants.delete(oldAtt);
+      }
+    }
+  }
+
+  _forgetTrackedRequestVariants(variantHashes, attachmentHashes) {
+    for (const rawVar of variantHashes ?? []) {
+      const vHex = String(rawVar ?? '').toLowerCase();
+      const att = this._variantToAttachment.get(vHex);
+      this._variantToAttachment.delete(vHex);
+      if (att) {
+        const set = this._attachmentToVariants.get(att);
+        if (set) {
+          set.delete(vHex);
+          if (set.size === 0) this._attachmentToVariants.delete(att);
+        }
+      }
+    }
+    for (const rawAtt of attachmentHashes ?? []) {
+      const aHex = String(rawAtt ?? '').toLowerCase();
+      const set = this._attachmentToVariants.get(aHex);
+      if (!set) continue;
+      for (const vHex of set) this._variantToAttachment.delete(vHex);
+      this._attachmentToVariants.delete(aHex);
+    }
+  }
+
+  _observeAttachmentsService(attSvc) {
+    if (!attSvc || typeof attSvc.readImageRequest !== 'function') return null;
+    if (attSvc[REQUEST_IMAGE_WRAP_SYM]) return null;
+    const orig = attSvc.readImageRequest;
+    const manager = this;
+    const wrapped = function observedReadImageRequest(ref, ...rest) {
+      const res = orig.call(this, ref, ...rest);
+      const recordFromResult = (val) => {
+        if (!val || typeof val !== 'object') return;
+        const attId = val.attachment?.attachmentId ?? ref?.attachmentId;
+        const varId = val.variantId;
+        if (attId && varId) manager._recordRequestImageVariant(attId, varId);
+      };
+      if (res && typeof res.then === 'function') {
+        return res.then((val) => {
+          try { recordFromResult(val); } catch (err) { ignoreCleanupError(err); }
+          return val;
+        });
+      }
+      try { recordFromResult(res); } catch (err) { ignoreCleanupError(err); }
+      return res;
+    };
+    try {
+      attSvc.readImageRequest = wrapped;
+      attSvc[REQUEST_IMAGE_WRAP_SYM] = true;
+      return () => {
+        try {
+          if (attSvc.readImageRequest === wrapped) {
+            attSvc.readImageRequest = orig;
+          }
+          delete attSvc[REQUEST_IMAGE_WRAP_SYM];
+        } catch (err) {
+          ignoreCleanupError(err);
+        }
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  _scheduleLateProjcacheEviction(sid, ctx) {
+    if (this._disposed || !isSafeSessionIdSegment(sid)) return;
+    if (this.records.has(sid)) return;
+    try {
+      if (ctx?.get?.('sessions')?.get?.(sid)) return;
+    } catch {
+      // Ignore strict proxy errors.
+    }
+    if (this._lateProjcacheEvictInFlight.has(sid)) return;
+    this._lateProjcacheEvictInFlight.add(sid);
+    setImmediate(() => {
+      if (this._disposed || this.records.has(sid)) {
+        this._lateProjcacheEvictInFlight.delete(sid);
+        return;
+      }
+      purgeSessionProjectionCacheAsync({
+        dshHome: this.dshHome,
+        ctx: ctx ?? this._runtimeDeps?.ctx,
+        targetSids: new Set([sid]),
+      })
+        .catch(ignoreCleanupError)
+        .finally(() => {
+          this._lateProjcacheEvictInFlight.delete(sid);
+        });
+    });
   }
 
   attachRuntimeDeps(deps) {
@@ -864,9 +1035,77 @@ export class EphemeralSessionManager {
       if (typeof disposeWd === 'function') {
         this._guardDisposers.push(disposeWd);
       }
+
+      // Post-purge race guard: DSH's `SessionProjectionCache` triggers an async
+      // `flushSoft(session, 'detach')` on `session/disposed`. If any delayed write
+      // lands in `session_projcache` for an already-purged ephemeral or deleted
+      // persistent session, evict it immediately from memory and disk.
+      const disposeDomainChanged = ctx.on(
+        'domain/changed',
+        (event) => {
+          if (this._disposed || !event || typeof event !== 'object') return;
+          if (event.domain !== 'session_projcache' || event.table !== 'sessions' || event.operation !== 'put') {
+            return;
+          }
+          const sid = String(event.key ?? '');
+          if (sid && this.isClosedOrDeletedSession(sid) && !this.records.has(sid)) {
+            this._scheduleLateProjcacheEviction(sid, ctx);
+          }
+        },
+        { global: true },
+      );
+      if (typeof disposeDomainChanged === 'function') {
+        this._guardDisposers.push(disposeDomainChanged);
+      }
+
+      const disposeSessionDisposed = ctx.on(
+        'session/disposed',
+        (session) => {
+          if (this._disposed || !session) return;
+          const sid = String(session?.id ?? session?.header?.id ?? '');
+          if (sid && this.isClosedOrDeletedSession(sid) && !this.records.has(sid)) {
+            this._scheduleLateProjcacheEviction(sid, ctx);
+          }
+        },
+        { global: true },
+      );
+      if (typeof disposeSessionDisposed === 'function') {
+        this._guardDisposers.push(disposeSessionDisposed);
+      }
+    }
+
+    if (typeof ctx.get === 'function') {
+      try {
+        const directAtt = ctx.get('attachments');
+        const disposeDirectAtt = this._observeAttachmentsService(directAtt);
+        if (typeof disposeDirectAtt === 'function') {
+          this._guardDisposers.push(disposeDirectAtt);
+        }
+      } catch {
+        // Strict Cordis Context Proxy without inject: handled by ctx.inject(['attachments']) below.
+      }
     }
 
     if (typeof ctx.inject === 'function') {
+      try {
+        const offAttInject = ctx.inject(['attachments'], (attCtx) => {
+          if (this._disposed) return;
+          const svc = attCtx?.attachments ?? attCtx?.get?.('attachments') ?? null;
+          const restore = this._observeAttachmentsService(svc);
+          if (typeof restore === 'function') {
+            if (typeof attCtx?.effect === 'function') {
+              attCtx.effect(() => restore, 'gbridge: ephemeral attachments variant observer');
+            } else {
+              this._guardDisposers.push(restore);
+            }
+          }
+        });
+        if (typeof offAttInject === 'function') {
+          this._guardDisposers.push(offAttInject);
+        }
+      } catch (err) {
+        logSuppressed(this.logger, 'ephemeral', err, { level: 'debug', detail: 'ctx.inject(attachments) skipped' });
+      }
       try {
         const offWdInject = ctx.inject(['workingDirectory'], (wdCtx) => {
           if (this._disposed) return;
@@ -1031,6 +1270,9 @@ export class EphemeralSessionManager {
         expiresAt: item.expiresAt,
         createdDigests: new Set(item.createdDigests ?? []),
         borrowedDigests: new Set(item.borrowedDigests ?? []),
+        baselineRequestImages: item.baselineRequestImages
+          ? new Set(item.baselineRequestImages)
+          : snapshotRequestImageHashesSync(this.dshHome),
         childSessionIds: new Set(item.childSessionIds ?? []),
         subscribedChannels: new Set(),
         legacyHasSubscribers: false,
@@ -1288,14 +1530,21 @@ export class EphemeralSessionManager {
    * Synchronously sweep any orphaned ephemeral scratch workspaces, session logs, and tracked
    * attachments left behind by a previous crashed process or reloaded Cordis bootId.
    */
-  sweepOrphanedOnBoot() {
+  sweepOrphanedOnBoot({ periodic = false } = {}) {
     let sweptCount = 0;
     const markers = new Set();
     this.cleanupPending = false;
     const liveTokens = new Set();
     const liveIds = new Set();
+    const protectedBootDigests = new Set();
+    let hasActiveOtherProcess = false;
     for (const rec of this.records.values()) {
       if (rec.token) liveTokens.add(String(rec.token));
+      if (rec.sessionId) liveIds.add(String(rec.sessionId));
+      for (const cid of rec.childSessionIds ?? []) liveIds.add(String(cid));
+      for (const hex of [...(rec.createdDigests ?? []), ...(rec.borrowedDigests ?? [])]) {
+        protectedBootDigests.add(String(hex).toLowerCase());
+      }
     }
     // Protect any ephemeral scratch directories still referenced by live in-memory DSH sessions
     // (e.g. when `dsh-gbridge` reloads without process restart).
@@ -1311,6 +1560,14 @@ export class EphemeralSessionManager {
         if (!cwd || !this._isContainedScratchDir(cwd)) continue;
         const tok = basename(safeRealpathLocal(cwd) || resolve(cwd));
         if (tok.startsWith('ephem-')) liveTokens.add(tok);
+      }
+      const liveAgents = this._runtimeDeps?.ctx?.get?.('agents');
+      const agentEntries = liveAgents instanceof Map
+        ? [...liveAgents.values()]
+        : (liveAgents?.store instanceof Map ? [...liveAgents.store.values()] : []);
+      for (const a of agentEntries) {
+        const id = a?.session?.id ?? a?.session?.header?.id ?? a?.id;
+        if (id) liveIds.add(String(id));
       }
     } catch (err) {
       ignoreCleanupError(err);
@@ -1343,9 +1600,16 @@ export class EphemeralSessionManager {
         }
         const conflicting = [meta.sessionId, ...(meta.childSessionIds ?? [])]
           .some(id => id && (liveIds.has(id) || this._findRecordForSessionOrCwd(id)));
-        if (conflicting || writerMayBeAlive(meta.pid) || liveTokens.has(meta.token)) {
+        const aliveWriter = writerMayBeAlive(meta.pid);
+        if (conflicting || aliveWriter || liveTokens.has(meta.token)) {
           if (conflicting && !liveTokens.has(meta.token)) this.cleanupPending = true;
+          if (aliveWriter) hasActiveOtherProcess = true;
           if (meta.token) liveTokens.add(String(meta.token));
+          if (meta.sessionId) liveIds.add(String(meta.sessionId));
+          for (const cid of meta.childSessionIds ?? []) liveIds.add(String(cid));
+          for (const hex of [...(meta.createdDigests ?? []), ...(meta.borrowedDigests ?? [])]) {
+            protectedBootDigests.add(String(hex).toLowerCase());
+          }
           continue;
         }
         this._shredEntrySync({
@@ -1378,6 +1642,42 @@ export class EphemeralSessionManager {
         }
       } catch { this.cleanupPending = true; }
     }
+
+    if (!periodic) {
+      const deletedSessionIds = new Set([
+        ...this.deletedPersistentSessionIds,
+        ...this.purgedSessionIds,
+      ]);
+      const projSweep = sweepOrphanedSessionProjcacheSync({
+        dshHome: this.dshHome,
+        ctx: this._runtimeDeps?.ctx ?? null,
+        liveSessionIds: liveIds,
+        deletedSessionIds,
+        isEphemeralPathFn: (p) => this.isEphemeralWorkDir(p),
+      });
+      const flatScrubSids = new Set([...deletedSessionIds, ...projSweep.deletedSids]);
+      if (flatScrubSids.size > 0) {
+        scrubFlatStorageJsonFilesSync({
+          dshHome: this.dshHome,
+          targetSids: flatScrubSids,
+          scrubWorkspaceJson: false,
+        });
+      }
+      const reqImgSweep = sweepOrphanedRequestImagesSync({
+        dshHome: this.dshHome,
+        ctx: this._runtimeDeps?.ctx ?? null,
+        protectedAttachmentDigests: protectedBootDigests,
+        hasActiveSessions: liveIds.size > 0 || hasActiveOtherProcess,
+        runtimeVariantToAttachment: this._variantToAttachment,
+        decodeZstdFn: decodeZstdSyncOnDemand,
+      });
+      this.lastCacheSweepStats = {
+        deletedProjcacheFiles: projSweep.deletedFiles,
+        deletedRequestImages: reqImgSweep.deletedFiles,
+        scrubbedUploadIndexRecords: reqImgSweep.scrubbedIndexRecords,
+      };
+    }
+
     this._reconcileDeferredUnarchivesAsync();
     return sweptCount;
   }
@@ -1467,6 +1767,7 @@ export class EphemeralSessionManager {
       feedbackByMessageId: new Map(),
       createdDigests: new Set(),
       borrowedDigests: new Set(),
+      baselineRequestImages: snapshotRequestImageHashesSync(this.dshHome),
       childSessionIds: new Set(),
       subscribedChannels: new Set(),
       legacyHasSubscribers: false,
@@ -2060,6 +2361,9 @@ export class EphemeralSessionManager {
       createdAtMs: rec.createdAtMs,
       createdDigests: new Set(rec.createdDigests),
       borrowedDigests: new Set(rec.borrowedDigests ?? []),
+      baselineRequestImages: rec.baselineRequestImages
+        ? new Set(rec.baselineRequestImages)
+        : snapshotRequestImageHashesSync(this.dshHome),
       childSessionIds: nextChildIds,
       lease: rec.lease,
       deliveries: new Map(),
@@ -2148,7 +2452,11 @@ export class EphemeralSessionManager {
     if (typeof ctx?.parallel === 'function') {
       await Promise.resolve(ctx.parallel('workspace/session-stop', { sessionId: oldSid })).catch(ignoreCleanupError);
     }
+    clearSessionProjectionCacheDirtyTimers(ctx, new Set([oldSid]));
     await teardownLiveSessionsInMemoryAsync(ctx, new Set([oldSid]));
+    // Allow any `session/disposed` async `flushSoft(session, 'detach')` listener to enqueue
+    // onto `sessionProjectionCache`'s write chain before we delete `oldSid`.
+    await new Promise((r) => setImmediate(r));
     const forkSqlitePurged = await purgeSqlitePersistenceAsync({
       dshHome: this.dshHome,
       ctx,
@@ -2163,11 +2471,11 @@ export class EphemeralSessionManager {
     await purgeSqliteQueryIndexAsync({ dshHome: this.dshHome, ctx, targetSids: new Set([oldSid]) });
     purgeToolSpillsSync({ ctx, targetSids: new Set([oldSid]) });
     scrubFlatStorageJsonFilesSync({ dshHome: this.dshHome, targetSids: new Set([oldSid]) });
-    await Promise.resolve(ctx?.get?.('sessionProjectionCache')?.table?.delete?.(oldSid)).catch(ignoreCleanupError);
-    if (isSafeSessionIdSegment(oldSid)) {
-      await rm(join(this.dshHome, 'storages', 'session_projcache', 'sessions', `${oldSid}.json`), { force: true }).catch(ignoreCleanupError);
-      await rm(join(this.dshHome, 'storages', 'message_feedback', `${oldSid}.json`), { force: true }).catch(ignoreCleanupError);
-    }
+    await purgeSessionProjectionCacheAsync({
+      dshHome: this.dshHome,
+      ctx,
+      targetSids: new Set([oldSid]),
+    });
     hub?.purgeSession?.(oldSid);
     normalizer?.purgeSession?.(oldSid);
 
@@ -2414,17 +2722,16 @@ export class EphemeralSessionManager {
       if (typeof ctx?.parallel === 'function') {
         await Promise.resolve(ctx.parallel('workspace/session-stop', { sessionId: targetSid })).catch(ignoreCleanupError);
       }
-      await Promise.resolve(ctx?.get?.('sessionProjectionCache')?.table?.delete?.(targetSid)).catch(ignoreCleanupError);
-      if (isSafeSessionIdSegment(targetSid)) {
-        await rm(join(this.dshHome, 'storages', 'session_projcache', 'sessions', `${targetSid}.json`), { force: true }).catch(ignoreCleanupError);
-        await rm(join(this.dshHome, 'storages', 'message_feedback', `${targetSid}.json`), { force: true }).catch(ignoreCleanupError);
-      }
       hub?.purgeSession?.(targetSid);
       normalizer?.purgeSession?.(targetSid);
     }
 
-    // Tear down live in-memory agents & sessions (`ctx.get('agents')`, `ctx.get('sessions')`,
-    // and SQLite write handles) BEFORE purging SQLite/FTS/disk so no buffered write flushes late!
+    // Clear throttled projection-cache timers BEFORE tearing down live sessions,
+    // then tear down live in-memory agents & sessions (`ctx.get('agents')`, `ctx.get('sessions')`,
+    // and SQLite write handles) BEFORE purging `session_projcache` / SQLite / FTS / disk so
+    // DSH's `session/disposed` async `flushSoft(session, 'detach')` cannot recreate projcache
+    // after deletion!
+    clearSessionProjectionCacheDirtyTimers(ctx, targetSids);
     await teardownLiveSessionsInMemoryAsync(ctx, targetSids);
 
     // Purge DSH 0.3.0+ SQLite segment persistence, harvesting any SQLite-stored attachment digests
@@ -2448,12 +2755,24 @@ export class EphemeralSessionManager {
       }
     }
     // If SQLite discovery found additional child subagents, ensure they are torn down too.
+    clearSessionProjectionCacheDirtyTimers(ctx, targetSids);
     await teardownLiveSessionsInMemoryAsync(ctx, targetSids);
+    // Let any `session/disposed` async `flushSoft(session, 'detach')` enqueue onto
+    // `sessionProjectionCache`'s write chain so our subsequent delete supersedes it.
+    await new Promise((r) => setImmediate(r));
 
-    // Purge SQLite FTS5 query index, tool output spill directories, and flat JSON storage caches.
+    // Purge SQLite FTS5 query index, tool output spill directories, flat JSON storage caches,
+    // and per-record `storages/session_projcache/sessions/*.json` AFTER teardown!
     await purgeSqliteQueryIndexAsync({ dshHome: this.dshHome, ctx, targetSids });
     purgeToolSpillsSync({ ctx, targetSids });
     scrubFlatStorageJsonFilesSync({ dshHome: this.dshHome, targetSids });
+    const projcachePurge = await purgeSessionProjectionCacheAsync({
+      dshHome: this.dshHome,
+      ctx,
+      targetSids,
+      workDir: discoveredWorkDir,
+      otherLiveSids,
+    });
 
     // Scrub direct in-process `workspaceRegistry` references if present (unconditional detachSession
     // because DSH `ws.sessionIds` is a filtered getter that hides archived session IDs).
@@ -2518,12 +2837,78 @@ export class EphemeralSessionManager {
     }
 
     let deletedAttachments = 0;
-    for (const hex of rec?.borrowedDigests ?? []) digestsToPurge.delete(hex);
+    const protectedAttachmentDigests = new Set();
+    for (const hex of rec?.borrowedDigests ?? []) {
+      const norm = String(hex || '').toLowerCase();
+      if (HEX_64_RE.test(norm)) protectedAttachmentDigests.add(norm);
+      digestsToPurge.delete(norm);
+    }
+    for (const other of this.records.values()) {
+      if (rec && other.sessionId === rec.sessionId) continue;
+      for (const activeHex of [...other.createdDigests, ...(other.borrowedDigests ?? [])]) {
+        const norm = String(activeHex || '').toLowerCase();
+        if (HEX_64_RE.test(norm)) protectedAttachmentDigests.add(norm);
+      }
+    }
+    // Also protect any attachment digests referenced by other live non-target in-memory sessions.
+    try {
+      const effectiveCtx = ctx ?? this._runtimeDeps?.ctx;
+      const liveSessions = effectiveCtx?.get?.('sessions');
+      const liveList = typeof liveSessions?.list === 'function' ? liveSessions.list() : null;
+      if (Array.isArray(liveList)) {
+        for (const entry of liveList) {
+          const lSid = String(entry?.sessionId ?? entry?.id ?? '');
+          if (lSid && targetSids.has(lSid)) continue;
+          let serialized = '';
+          try { serialized = JSON.stringify(entry); } catch { serialized = ''; }
+          if (!serialized) continue;
+          ATTACHMENT_ID_SCAN_RE.lastIndex = 0;
+          let m;
+          while ((m = ATTACHMENT_ID_SCAN_RE.exec(serialized)) !== null) {
+            const hex = m[1].toLowerCase();
+            if (HEX_64_RE.test(hex)) protectedAttachmentDigests.add(hex);
+          }
+        }
+      }
+    } catch (err) {
+      ignoreCleanupError(err);
+    }
+    let exclusiveDigests = new Set();
     if (digestsToPurge.size > 0) {
-      const exclusiveDigests = await this._filterUnreferencedAttachmentDigests(digestsToPurge, targetSids, ctx);
+      exclusiveDigests = await this._filterUnreferencedAttachmentDigests(digestsToPurge, targetSids, ctx);
+      for (const hex of digestsToPurge) {
+        if (!exclusiveDigests.has(hex)) protectedAttachmentDigests.add(hex);
+      }
       if (exclusiveDigests.size > 0) {
         deletedAttachments = await this._purgeAttachmentDigests(exclusiveDigests);
       }
+    }
+
+    // Purge derived model request images in `<dshHome>/cache/attachments/request-images/`
+    // and scrub matching mappings from `<dshHome>/llm-deepseek/files-v3.json`.
+    let deletedRequestImages = 0;
+    const reqImgVariants = collectSessionRequestImageHashesToPurgeSync({
+      dshHome: this.dshHome,
+      exclusiveDigests,
+      protectedAttachmentDigests,
+      baselineHashes: rec?.baselineRequestImages ?? null,
+      createdAtMs,
+      runtimeVariantToAttachment: this._variantToAttachment,
+      runtimeAttachmentToVariants: this._attachmentToVariants,
+      includeSessionLifetimeDiff: true,
+    });
+    if (reqImgVariants.size > 0) {
+      deletedRequestImages = await purgeRequestImageHashesAsync({
+        dshHome: this.dshHome,
+        variantHashes: reqImgVariants,
+      });
+    }
+    if (exclusiveDigests.size > 0 || reqImgVariants.size > 0) {
+      scrubDeepSeekUploadIndexSync(this.dshHome, {
+        removeAttachmentDigests: exclusiveDigests,
+        removeVariantDigests: reqImgVariants,
+      });
+      this._forgetTrackedRequestVariants(reqImgVariants, exclusiveDigests);
     }
 
     let deletedWorkDir = false;
@@ -2545,6 +2930,8 @@ export class EphemeralSessionManager {
       deletedSessionDirs,
       deletedWorkDir,
       deletedAttachments,
+      deletedRequestImages,
+      deletedProjcacheFiles: projcachePurge.deletedFiles,
     };
   }
 
@@ -2898,10 +3285,6 @@ export class EphemeralSessionManager {
       if (typeof ctx?.parallel === 'function') {
         await Promise.resolve(ctx.parallel('workspace/session-stop', { sessionId: targetSid })).catch(ignoreCleanupError);
       }
-      await Promise.resolve(ctx?.get?.('sessionProjectionCache')?.table?.delete?.(targetSid)).catch(ignoreCleanupError);
-      if (isSafeSessionIdSegment(targetSid)) {
-        await rm(join(this.dshHome, 'storages', 'session_projcache', 'sessions', `${targetSid}.json`), { force: true }).catch(ignoreCleanupError);
-      }
       this._rememberDeletedPersistent(targetSid, { persist: false });
       deferredStateChanged = true;
       hub?.purgeSession?.(targetSid);
@@ -2928,7 +3311,10 @@ export class EphemeralSessionManager {
       }
     }
 
-    // 5. Tear down live sessions, purge SQLite segment store / FTS5 query index / spills, and physically delete `<dshHome>/sessions/**`.
+    // 5. Clear projection-cache timers, tear down live sessions FIRST, drain any `session/disposed`
+    //    async flush onto the write chain, THEN purge `session_projcache`, SQLite segment store,
+    //    FTS5 query index, tool spills, and `<dshHome>/sessions/**`.
+    clearSessionProjectionCacheDirtyTimers(ctx, targetSids);
     await teardownLiveSessionsInMemoryAsync(ctx, targetSids);
     const persistentSqlitePurge = await purgeSqlitePersistenceAsync({
       dshHome: this.dshHome,
@@ -2938,9 +3324,18 @@ export class EphemeralSessionManager {
     for (const hex of persistentSqlitePurge.harvestedDigests) {
       candidateDigests.add(hex);
     }
+    clearSessionProjectionCacheDirtyTimers(ctx, targetSids);
+    await teardownLiveSessionsInMemoryAsync(ctx, targetSids);
+    await new Promise((r) => setImmediate(r));
+
     await purgeSqliteQueryIndexAsync({ dshHome: this.dshHome, ctx, targetSids });
     purgeToolSpillsSync({ ctx, targetSids });
     scrubFlatStorageJsonFilesSync({ dshHome: this.dshHome, targetSids });
+    await purgeSessionProjectionCacheAsync({
+      dshHome: this.dshHome,
+      ctx,
+      targetSids,
+    });
     if (this.pendingDeferredUnarchiveIds.size > 0) {
       this._reconcileDeferredUnarchivesAsync();
     }
@@ -2989,12 +3384,42 @@ export class EphemeralSessionManager {
       }
     }
 
-    // 6. Garbage-collect `<dshHome>/attachments/v1/**` blobs & symlinks referenced ONLY by deleted sessions.
+    // 6. Garbage-collect `<dshHome>/attachments/v1/**`, derived `<dshHome>/cache/attachments/request-images/**`,
+    //    and `<dshHome>/llm-deepseek/files-v3.json` entries referenced ONLY by deleted sessions.
     let deletedAttachments = 0;
+    let deletedRequestImages = 0;
     if (candidateDigests.size > 0) {
       const exclusiveDigests = await this._filterUnreferencedAttachmentDigests(candidateDigests, targetSids, ctx);
       if (exclusiveDigests.size > 0) {
         deletedAttachments = await this._purgeAttachmentDigests(exclusiveDigests);
+        const protectedAttachmentDigests = new Set();
+        for (const hex of candidateDigests) {
+          if (!exclusiveDigests.has(hex)) protectedAttachmentDigests.add(hex);
+        }
+        for (const activeRec of this.records.values()) {
+          for (const hex of [...activeRec.createdDigests, ...(activeRec.borrowedDigests ?? [])]) {
+            protectedAttachmentDigests.add(String(hex).toLowerCase());
+          }
+        }
+        const reqImgVariants = collectSessionRequestImageHashesToPurgeSync({
+          dshHome: this.dshHome,
+          exclusiveDigests,
+          protectedAttachmentDigests,
+          runtimeVariantToAttachment: this._variantToAttachment,
+          runtimeAttachmentToVariants: this._attachmentToVariants,
+          includeSessionLifetimeDiff: false,
+        });
+        if (reqImgVariants.size > 0) {
+          deletedRequestImages = await purgeRequestImageHashesAsync({
+            dshHome: this.dshHome,
+            variantHashes: reqImgVariants,
+          });
+        }
+        scrubDeepSeekUploadIndexSync(this.dshHome, {
+          removeAttachmentDigests: exclusiveDigests,
+          removeVariantDigests: reqImgVariants,
+        });
+        this._forgetTrackedRequestVariants(reqImgVariants, exclusiveDigests);
       }
     }
 
@@ -3004,6 +3429,7 @@ export class EphemeralSessionManager {
       deletedSessionDirs,
       deletedSessionFiles,
       deletedAttachments,
+      deletedRequestImages,
       archived: usedArchiveFallback,
       result: upstreamResult,
     };
@@ -3018,14 +3444,27 @@ export class EphemeralSessionManager {
     );
   }
 
-  _shredEntrySync({ dshHome, sessionIds = [], workDir = '', token = '', createdDigests = [], borrowedDigests = [] }) {
+  _shredEntrySync({
+    dshHome,
+    sessionIds = [],
+    workDir = '',
+    token = '',
+    createdAtMs = 0,
+    createdDigests = [],
+    borrowedDigests = [],
+    baselineRequestImages = null,
+  }) {
     shredEntryStaticSync({
       dshHome: dshHome || this.dshHome,
       sessionIds,
       workDir,
       token,
+      createdAtMs,
       createdDigests,
       borrowedDigests,
+      baselineRequestImages,
+      runtimeVariantToAttachment: this._variantToAttachment,
+      runtimeAttachmentToVariants: this._attachmentToVariants,
       scratchRoots: this._candidateScratchRoots(),
       activeRecords: this.records.values(),
     });
@@ -3047,8 +3486,10 @@ export class EphemeralSessionManager {
         sessionIds: [rec.sessionId, ...rec.childSessionIds],
         workDir: rec.workDir,
         token: rec.token,
+        createdAtMs: rec.createdAtMs,
         createdDigests: [...rec.createdDigests],
         borrowedDigests: [...rec.borrowedDigests],
+        baselineRequestImages: rec.baselineRequestImages ?? null,
       });
       this._removeRegistryMarkerSync(rec.token);
       this.records.delete(rec.sessionId);
@@ -3086,6 +3527,7 @@ export class EphemeralSessionManager {
           createdAtMs: rec.createdAtMs,
           createdDigests: [...rec.createdDigests],
           borrowedDigests: [...(rec.borrowedDigests ?? [])],
+          baselineRequestImages: rec.baselineRequestImages ? [...rec.baselineRequestImages] : null,
           childSessionIds: [...rec.childSessionIds],
           isTurnActive: rec.isTurnActive,
           lease: rec.lease,

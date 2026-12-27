@@ -68,13 +68,13 @@ enum SettingsSection {
 const Map<SettingsSection, String> kSettingsSearchAliases = {
   SettingsSection.account: '账号 登录 余额 充值 account balance sign in',
   SettingsSection.general:
-      '通用 对话 权限 审批 预设 角色 折叠 字体 字号 回车 发送 换行 输入 插话 排队 代码块 preset permission language locale font enter send keyboard wrap',
+      '通用 对话 权限 审批 预设 角色 折叠 字体 字号 回车 发送 换行 输入 插话 排队 代码块 启动 主页 默认主机 上次聊天 上次的聊天 新会话 欢迎页 preset permission language locale font enter send keyboard wrap startup home default host last chat new chat',
   SettingsSection.model: '模型 渠道 中转 聚合 base url api key 密钥 openai claude gemini deepseek 思考深度 model provider',
   SettingsSection.webSearch: '联网 搜索 抓取 网页 web search fetch tavily brave exa',
   SettingsSection.agentRuntime: '子代理 子智能体 并发 循环 终端 沙箱 subagent sandbox bash loop',
   SettingsSection.mcp: 'mcp 工具 服务器 协议 stdio sse http server',
   SettingsSection.plugins: '插件 市场 扩展 模块 plugin market',
-  SettingsSection.hosts: '主机 远程 本机 容器 引擎 更新 局域网 代理 proxy 镜像 下载源 mirror 备份 backup 缓存 槽位 分区 token 证书 桌面端 ubuntu proot tawcroot',
+  SettingsSection.hosts: '主机 远程 本机 默认主机 主页默认 启动 容器 引擎 更新 局域网 代理 proxy 镜像 下载源 mirror 备份 backup 缓存 槽位 分区 token 证书 桌面端 ubuntu proot tawcroot default host startup',
   SettingsSection.local:
       '本机 容器 本机引擎 引擎更新 引擎 内置连接桥 连接桥更新 gbridge 工具链 toolkit 备份 下载源 镜像 槽位 分区 ubuntu proot tawcroot mirror backup proxy',
   SettingsSection.appearance:
@@ -2138,6 +2138,8 @@ class _SettingsDetailBody extends ConsumerWidget {
                 s.scanningLan,
                 s.containerToolkits,
                 s.useSystemProxy,
+                s.homeDefaultHostMode,
+                s.homeDefaultHostId,
               ),
             SettingsSection.appearance => (
                 s.isDark,
@@ -3016,6 +3018,10 @@ class _SettingsDetailBody extends ConsumerWidget {
                         const SizedBox(width: 5),
                         _SmallPill(label: '当前', bg: t.fill1, fg: t.text2),
                       ],
+                      if (state.isHomeDefaultHost(local.id)) ...[
+                        const SizedBox(width: 5),
+                        _SmallPill(label: '默认', bg: t.primarySoft, fg: t.primary),
+                      ],
                     ],
                   ),
                   subtitle: Text(
@@ -3198,6 +3204,10 @@ class _SettingsDetailBody extends ConsumerWidget {
                             if (state.activeHostId == remote.id) ...[
                               const SizedBox(width: 5),
                               _SmallPill(label: '当前', bg: t.fill1, fg: t.text2),
+                            ],
+                            if (state.isHomeDefaultHost(remote.id)) ...[
+                              const SizedBox(width: 5),
+                              _SmallPill(label: '默认', bg: t.primarySoft, fg: t.primary),
                             ],
                           ],
                         ),
@@ -4286,8 +4296,33 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
     final ctrl = ref.read(appProvider.notifier);
     final tier = ref.watch(appProvider.select((s) => s.glassTier));
     final kernel = ref.watch(appProvider.select((s) => s.kernel));
+    final homeDefaultSlice = ref.watch(
+      appProvider.select((s) => (s.homeDefaultHostMode, s.homeDefaultHostId)),
+    );
+    final isHomeDefault = host.isLocal
+        ? homeDefaultSlice.$1 == HomeDefaultHostMode.local
+        : (homeDefaultSlice.$1 == HomeDefaultHostMode.specificHost &&
+            homeDefaultSlice.$2 == host.id);
     final kernelShortName = kernel.kernelShortName;
     final t = GrassBagTokens.of(context);
+
+    void toggleHostAsHomeDefault(bool enabled) {
+      if (enabled) {
+        if (host.isLocal) {
+          ctrl.setHomeDefaultHost(HomeDefaultHostMode.local, persistImmediately: true);
+        } else {
+          ctrl.setHomeDefaultHost(
+            HomeDefaultHostMode.specificHost,
+            hostId: host.id,
+            persistImmediately: true,
+          );
+        }
+        ctrl.showToast('已将「${host.name}」设为主页默认主机', tone: ToastTone.ok);
+      } else {
+        ctrl.setHomeDefaultHost(HomeDefaultHostMode.lastUsed, persistImmediately: true);
+        ctrl.showToast('已取消默认主机，将记住上次使用的主机', tone: ToastTone.info);
+      }
+    }
 
     if (host.isLocal) {
       ref.watch(
@@ -4690,6 +4725,39 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
               onTap: () => ctrl.switchHost('local'),
             ),
           ],
+          const SizedBox(height: 16),
+          GrassBagGroupedSection(
+            header: '启动与主页',
+            dividerIndent: 62,
+            children: [
+              GrassBagListTile(
+                key: ValueKey('host-detail-home-default-tile-${host.id}'),
+                leading: GrassBagSquircleIcon(
+                  icon: CupertinoIcons.house_fill,
+                  color: isHomeDefault ? t.primary : t.text2,
+                  size: 34,
+                  iconSize: 16,
+                  filled: isHomeDefault,
+                ),
+                title: Text(
+                  isHomeDefault ? '已设为主页默认主机' : '设为主页默认主机',
+                  style: TextStyle(fontWeight: FontWeight.w600, color: t.text),
+                ),
+                subtitle: Text(
+                  isHomeDefault
+                      ? '下次启动默认进入本机 · 点击取消'
+                      : '每次启动应用时默认进入本机环境',
+                ),
+                trailing: GrassBagGlassSwitch(
+                  key: ValueKey('host-detail-home-default-switch-${host.id}'),
+                  value: isHomeDefault,
+                  tier: tier,
+                  onChanged: toggleHostAsHomeDefault,
+                ),
+                onTap: () => toggleHostAsHomeDefault(!isHomeDefault),
+              ),
+            ],
+          ),
           const SizedBox(height: 18),
           GrassBagGroupedSection(
             header: '版本与更新',
@@ -5848,6 +5916,22 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
         const SizedBox(height: 14),
         GrassBagGroupedSection(
           children: [
+            GrassBagListTile(
+              key: ValueKey('host-detail-home-default-tile-${host.id}'),
+              title: Text(isHomeDefault ? '已设为主页默认主机' : '设为主页默认主机'),
+              subtitle: Text(
+                isHomeDefault
+                    ? '下次启动默认进入此主机 · 点击取消'
+                    : '每次启动应用时默认进入此远程主机',
+              ),
+              trailing: GrassBagGlassSwitch(
+                key: ValueKey('host-detail-home-default-switch-${host.id}'),
+                value: isHomeDefault,
+                tier: tier,
+                onChanged: toggleHostAsHomeDefault,
+              ),
+              onTap: () => toggleHostAsHomeDefault(!isHomeDefault),
+            ),
             if (canWebViewLogin && !host.isDesktopLanBridge)
               GrassBagListTile(
                 title: const Text('App 内网页登录'),

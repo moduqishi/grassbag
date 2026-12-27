@@ -105,6 +105,11 @@ Future<void> main() async {
   try {
     final startupBundle = await GrassBagStorage.instance.preloadStartupBundle();
     final preloaded = startupBundle.prefs;
+    final preloadedHosts = startupBundle.savedHosts;
+    if (preloadedHosts != null) {
+      GrassBagController.preloadedInitialHosts = preloadedHosts;
+    }
+    final startupHosts = GrassBagController.parseSavedHostsForStartup(preloadedHosts);
     if (preloaded != null) {
       if (preloaded['useAppleNativeUi'] is bool) {
         GrassBagAppleNativeUi.enabled.value = preloaded['useAppleNativeUi'] as bool;
@@ -128,6 +133,10 @@ Future<void> main() async {
         savedAccent,
         initialDark ? Brightness.dark : Brightness.light,
       );
+      final resolvedStartupHostId = GrassBagController.resolveStartupHostId(
+        preloaded,
+        startupHosts,
+      );
       unawaited(
         GrassBagNativeBridge.instance.syncThemeMode(
           initialDark,
@@ -135,7 +144,7 @@ Future<void> main() async {
           accentHi: resolved.primaryHi.toARGB32(),
           bgSolid: resolved.bgSolid.toARGB32(),
           followSystemTheme: !hasExplicitDark,
-          activeHostId: preloaded['activeHostId']?.toString(),
+          activeHostId: resolvedStartupHostId,
         ),
       );
     } else {
@@ -152,10 +161,6 @@ Future<void> main() async {
           followSystemTheme: true,
         ),
       );
-    }
-    final preloadedHosts = startupBundle.savedHosts;
-    if (preloadedHosts != null) {
-      GrassBagController.preloadedInitialHosts = preloadedHosts;
     }
     final preloadedContexts = startupBundle.hostContexts;
     if (preloadedContexts != null) {

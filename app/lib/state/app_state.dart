@@ -91,6 +91,10 @@ enum SessionGroupMode {
   final String label;
 }
 
+enum HomeDefaultHostMode { lastUsed, local, specificHost }
+
+enum HomeStartupDisplay { lastChat, newChat }
+
 enum SessionFilter {
   all('全部'),
   running('运行中'),
@@ -1249,6 +1253,9 @@ class GrassBagAppState {
     this.requestedWorkbenchTab,
     this.workbenchTabSignal = 0,
     this.activeHostId = 'local',
+    this.homeDefaultHostMode = HomeDefaultHostMode.lastUsed,
+    this.homeDefaultHostId,
+    this.homeStartupDisplay = HomeStartupDisplay.lastChat,
     this.hosts = const [],
     this.workspaces = const [],
     this.activeWorkspace = '',
@@ -1473,6 +1480,9 @@ class GrassBagAppState {
   final int? requestedWorkbenchTab;
   final int workbenchTabSignal;
   final String activeHostId;
+  final HomeDefaultHostMode homeDefaultHostMode;
+  final String? homeDefaultHostId;
+  final HomeStartupDisplay homeStartupDisplay;
   final List<ManagedHost> hosts;
   final List<WorkspaceItem> workspaces;
   final String activeWorkspace;
@@ -1936,6 +1946,41 @@ class GrassBagAppState {
     return hosts.first;
   }
 
+  ManagedHost? get configuredHomeDefaultHost {
+    switch (homeDefaultHostMode) {
+      case HomeDefaultHostMode.lastUsed:
+        return null;
+      case HomeDefaultHostMode.local:
+        return localHost;
+      case HomeDefaultHostMode.specificHost:
+        final id = homeDefaultHostId;
+        if (id == null || id.isEmpty) return null;
+        for (final h in hosts) {
+          if (h.id == id && !h.isLocal) return h;
+        }
+        return null;
+    }
+  }
+
+  String get homeDefaultHostSummary {
+    switch (homeDefaultHostMode) {
+      case HomeDefaultHostMode.lastUsed:
+        return '记住上次使用的主机';
+      case HomeDefaultHostMode.local:
+        return localHost.name;
+      case HomeDefaultHostMode.specificHost:
+        return configuredHomeDefaultHost?.name ?? '记住上次使用的主机';
+    }
+  }
+
+  bool isHomeDefaultHost(String hostId) {
+    if (hostId == 'local') {
+      return homeDefaultHostMode == HomeDefaultHostMode.local;
+    }
+    return homeDefaultHostMode == HomeDefaultHostMode.specificHost &&
+        homeDefaultHostId == hostId;
+  }
+
   PresetOption get activePreset {
     for (final p in presets) {
       if (p.id == activePresetId) return p;
@@ -2347,6 +2392,10 @@ class GrassBagAppState {
     int? requestedWorkbenchTab,
     int? workbenchTabSignal,
     String? activeHostId,
+    HomeDefaultHostMode? homeDefaultHostMode,
+    String? homeDefaultHostId,
+    bool clearHomeDefaultHostId = false,
+    HomeStartupDisplay? homeStartupDisplay,
     List<ManagedHost>? hosts,
     List<WorkspaceItem>? workspaces,
     String? activeWorkspace,
@@ -2613,6 +2662,11 @@ class GrassBagAppState {
       requestedWorkbenchTab: requestedWorkbenchTab ?? this.requestedWorkbenchTab,
       workbenchTabSignal: workbenchTabSignal ?? this.workbenchTabSignal,
       activeHostId: activeHostId ?? this.activeHostId,
+      homeDefaultHostMode: homeDefaultHostMode ?? this.homeDefaultHostMode,
+      homeDefaultHostId: clearHomeDefaultHostId
+          ? null
+          : (homeDefaultHostId ?? this.homeDefaultHostId),
+      homeStartupDisplay: homeStartupDisplay ?? this.homeStartupDisplay,
       hosts: hosts ?? this.hosts,
       workspaces: workspaces ?? this.workspaces,
       activeWorkspace: activeWorkspace ?? this.activeWorkspace,
@@ -5946,6 +6000,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     List<ChatSessionItem>? fallbackSessions,
   }) {
     if (!mounted || _liveClient != null || _userNavigatedSinceHostBind) return base;
+    if (base.homeStartupDisplay == HomeStartupDisplay.newChat) return base;
     if (base.activeSessionId != null) return base;
     final effectiveSessions = base.sessions.isNotEmpty
         ? base.sessions
@@ -6555,6 +6610,124 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     });
   }
 
+  /// Parses persisted host entries for cold-start host resolution alongside the
+  /// built-in `'local'` host placeholder.
+  static List<ManagedHost> parseSavedHostsForStartup(
+    List<Map<String, dynamic>>? rawHosts, {
+    ManagedHost? localHost,
+  }) {
+    final hosts = <ManagedHost>[
+      localHost ??
+          const ManagedHost(
+            id: 'local',
+            isLocal: true,
+            name: '本机',
+            address: '本机内置运行环境',
+            latency: '本地',
+            online: false,
+            bridged: false,
+          ),
+    ];
+    if (rawHosts != null) {
+      for (final raw in rawHosts) {
+        try {
+          final h = ManagedHost.fromJson(raw);
+          if (!h.isLocal && hosts.every((e) => e.id != h.id)) {
+            hosts.add(h);
+          }
+        } catch (_) {}
+      }
+    }
+    return hosts;
+  }
+
+  static (HomeDefaultHostMode mode, String? hostId) parseHomeDefaultHostPref(
+    Map<String, dynamic>? prefs,
+    List<ManagedHost> hosts,
+  ) {
+    final rawMode = prefs?['homeDefaultHostMode']?.toString().trim();
+    final parsedMode = HomeDefaultHostMode.values.firstWhere(
+      (m) => m.name == rawMode,
+      orElse: () => HomeDefaultHostMode.lastUsed,
+    );
+    final rawHostId = prefs?['homeDefaultHostId']?.toString().trim();
+    switch (parsedMode) {
+      case HomeDefaultHostMode.lastUsed:
+        return (HomeDefaultHostMode.lastUsed, null);
+      case HomeDefaultHostMode.local:
+        return (HomeDefaultHostMode.local, null);
+      case HomeDefaultHostMode.specificHost:
+        if (rawHostId == null || rawHostId.isEmpty) {
+          return (HomeDefaultHostMode.lastUsed, null);
+        }
+        if (rawHostId == 'local') {
+          return (HomeDefaultHostMode.local, null);
+        }
+        if (hosts.any((h) => h.id == rawHostId && !h.isLocal)) {
+          return (HomeDefaultHostMode.specificHost, rawHostId);
+        }
+        return (HomeDefaultHostMode.lastUsed, null);
+    }
+  }
+
+  static HomeStartupDisplay parseHomeStartupDisplayPref(
+    Map<String, dynamic>? prefs,
+  ) {
+    final raw = prefs?['homeStartupDisplay']?.toString().trim();
+    return HomeStartupDisplay.values.firstWhere(
+      (d) => d.name == raw,
+      orElse: () => HomeStartupDisplay.lastChat,
+    );
+  }
+
+  /// Single source of truth for cold-start host selection shared across `main.dart`,
+  /// `_initialState()`, and `_hydrateFromStorageAndNative()`.
+  static String resolveStartupHostId(
+    Map<String, dynamic>? prefs,
+    List<ManagedHost> hosts,
+  ) {
+    final rawMode = prefs?['homeDefaultHostMode']?.toString().trim();
+    final mode = HomeDefaultHostMode.values.firstWhere(
+      (m) => m.name == rawMode,
+      orElse: () => HomeDefaultHostMode.lastUsed,
+    );
+    final savedActiveHostId = prefs?['activeHostId']?.toString().trim();
+    String fallbackLastUsed() {
+      if (savedActiveHostId != null &&
+          savedActiveHostId.isNotEmpty &&
+          hosts.any((h) => h.id == savedActiveHostId)) {
+        return savedActiveHostId;
+      }
+      return 'local';
+    }
+
+    switch (mode) {
+      case HomeDefaultHostMode.local:
+        return 'local';
+      case HomeDefaultHostMode.specificHost:
+        final configuredId = prefs?['homeDefaultHostId']?.toString().trim();
+        if (configuredId != null &&
+            configuredId.isNotEmpty &&
+            hosts.any((h) => h.id == configuredId)) {
+          return configuredId;
+        }
+        return fallbackLastUsed();
+      case HomeDefaultHostMode.lastUsed:
+        return fallbackLastUsed();
+    }
+  }
+
+  static String _effectiveNextStartupHostId(GrassBagAppState s) {
+    return resolveStartupHostId(
+      <String, dynamic>{
+        'activeHostId': s.activeHostId,
+        'homeDefaultHostMode': s.homeDefaultHostMode.name,
+        if (s.homeDefaultHostId != null) 'homeDefaultHostId': s.homeDefaultHostId,
+      },
+      s.hosts,
+    );
+  }
+
   static GrassBagAppState _initialState() {
     final isMacNative = !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
     final defaultWebHostUrl = kIsWeb
@@ -6618,38 +6791,28 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     );
     final initialSkippedVer = p?['skippedAppUpdateVersion']?.toString().trim() ?? '';
 
-    final initialHosts = <ManagedHost>[
-      ManagedHost(
-        id: 'local',
-        isLocal: true,
-        name: kIsWeb
-            ? kDefaultAgentKernel.formatLocalHostTitle()
-            : (isMacNative ? '本机 Mac' : '本机'),
-        address: defaultWebHostUrl,
-        latency: '本地',
-        online: false,
-        bridged: false,
-        dshVersion: '检测中',
-        containerVersion: ManagedHost.defaultLocalContainerEnv(),
-        token: defaultWebToken,
-      ),
-    ];
-    final preHosts = preloadedInitialHosts;
-    if (preHosts != null) {
-      for (final raw in preHosts) {
-        try {
-          final h = ManagedHost.fromJson(raw);
-          if (!h.isLocal && initialHosts.every((e) => e.id != h.id)) {
-            initialHosts.add(h);
-          }
-        } catch (_) {}
-      }
-    }
-    final savedActiveHostId = p?['activeHostId']?.toString();
-    final initialActiveHostId = (savedActiveHostId != null &&
-            initialHosts.any((h) => h.id == savedActiveHostId))
-        ? savedActiveHostId
-        : 'local';
+    final localPlaceholder = ManagedHost(
+      id: 'local',
+      isLocal: true,
+      name: kIsWeb
+          ? kDefaultAgentKernel.formatLocalHostTitle()
+          : (isMacNative ? '本机 Mac' : '本机'),
+      address: defaultWebHostUrl,
+      latency: '本地',
+      online: false,
+      bridged: false,
+      dshVersion: '检测中',
+      containerVersion: ManagedHost.defaultLocalContainerEnv(),
+      token: defaultWebToken,
+    );
+    final initialHosts = parseSavedHostsForStartup(
+      preloadedInitialHosts,
+      localHost: localPlaceholder,
+    );
+    final (initialDefaultHostMode, initialDefaultHostId) =
+        parseHomeDefaultHostPref(p, initialHosts);
+    final initialStartupDisplay = parseHomeStartupDisplayPref(p);
+    final initialActiveHostId = resolveStartupHostId(p, initialHosts);
     final initialActiveHost = initialHosts.firstWhere(
       (h) => h.id == initialActiveHostId,
       orElse: () => initialHosts.first,
@@ -6726,6 +6889,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       skippedAppUpdateVersion: initialSkippedVer,
       onboardingCompleted: initialOnboarding,
       activeHostId: initialActiveHostId,
+      homeDefaultHostMode: initialDefaultHostMode,
+      homeDefaultHostId: initialDefaultHostId,
+      homeStartupDisplay: initialStartupDisplay,
       nativeStatusHydrated: !GrassBagNativeBridge.instance.supportsMobileContainer,
       connectionPhase: !initialActiveHost.isLocal
           ? ConnectionPhase.connecting
@@ -8020,13 +8186,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         candidates.add(h);
       }
 
-      // Active-host-first Keystore hydration: ONLY read the active host's secret on the critical
-      // path (in ONE `vault.getBatch` IPC), deferring inactive hosts to the background!
-      final savedActiveCandidateId = prefs?['activeHostId']?.toString();
-      final effectiveActiveId = (savedActiveCandidateId != null &&
-              candidates.any((h) => h.id == savedActiveCandidateId))
-          ? savedActiveCandidateId
-          : state.activeHostId;
+      // Active-host-first Keystore hydration: ONLY read the resolved startup host's secret on the
+      // critical path (in ONE `vault.getBatch` IPC), deferring inactive hosts to the background!
+      final hostsForResolution = candidates.any((h) => h.isLocal)
+          ? candidates
+          : <ManagedHost>[state.localHost, ...candidates];
+      final effectiveActiveId = resolveStartupHostId(prefs, hostsForResolution);
       final activeSecretCandidate = candidates
           .where((h) =>
               h.id == effectiveActiveId &&
@@ -8077,9 +8242,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           parsed.insert(0, state.localHost);
         }
         restoredHosts = parsed;
-        if (savedActiveCandidateId != null && parsed.any((h) => h.id == savedActiveCandidateId)) {
-          restoredActiveHostId = savedActiveCandidateId;
-        }
+        restoredActiveHostId = resolveStartupHostId(prefs, parsed);
       }
     }
     if (!mounted) return;
@@ -8152,7 +8315,23 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             ];
       final nextActiveHostId = userSwitchedDuringHydrate
           ? nextState.activeHostId
-          : (restoredActiveHostId ?? nextState.activeHostId);
+          : (restoredActiveHostId ??
+              (prefs != null ? resolveStartupHostId(prefs, mergedHosts) : nextState.activeHostId));
+      final (hydratedDefaultHostMode, hydratedDefaultHostId) = prefs != null
+          ? parseHomeDefaultHostPref(prefs, mergedHosts)
+          : (nextState.homeDefaultHostMode, nextState.homeDefaultHostId);
+      final hydratedStartupDisplay = prefs != null
+          ? parseHomeStartupDisplayPref(prefs)
+          : nextState.homeStartupDisplay;
+      final nextDefaultHostMode = _userEditedHomeDefaultHost
+          ? nextState.homeDefaultHostMode
+          : hydratedDefaultHostMode;
+      final nextDefaultHostId = _userEditedHomeDefaultHost
+          ? nextState.homeDefaultHostId
+          : hydratedDefaultHostId;
+      final nextStartupDisplay = _userEditedHomeStartupDisplay
+          ? nextState.homeStartupDisplay
+          : hydratedStartupDisplay;
       final nextActiveIsRemote = mergedHosts.any((h) => h.id == nextActiveHostId && !h.isLocal);
       final markRemoteConnecting = !userSwitchedDuringHydrate &&
           nextActiveIsRemote &&
@@ -8252,6 +8431,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         ),
         hosts: mergedHosts,
         activeHostId: nextActiveHostId,
+        homeDefaultHostMode: nextDefaultHostMode,
+        homeDefaultHostId: nextDefaultHostId,
+        clearHomeDefaultHostId: nextDefaultHostId == null,
+        homeStartupDisplay: nextStartupDisplay,
         connectionPhase: markRemoteConnecting ? ConnectionPhase.connecting : nextState.connectionPhase,
         draftHydratedSignal:
             hasNewSavedContexts ? nextState.draftHydratedSignal + 1 : nextState.draftHydratedSignal,
@@ -8261,7 +8444,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     // Hydrate warm UI preview (cached recent sessions, workspaces, models & signed-in status)
     // AND offline session turns into the SAME atomic commit before the splash can dissolve!
     if (!userSwitchedDuringHydrate && _liveClient == null) {
-      final savedSidHint = _hostContexts[nextState.activeHostId]?['lastSessionId']?.toString().trim();
+      final savedSidHint = nextState.homeStartupDisplay == HomeStartupDisplay.lastChat
+          ? (_hostContexts[nextState.activeHostId]?['lastSessionId']?.toString().trim())
+          : null;
       final offlineSessions = _offlineHistoryByHost.isNotEmpty
           ? _hydrateOfflineCacheForHost(
               nextState.activeHostId,
@@ -8855,6 +9040,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           'autoUpdatePlugins': state.autoUpdatePlugins,
           'sessionGroupMode': state.sessionGroupMode.name,
           'activeHostId': state.activeHostId,
+          'homeDefaultHostMode': state.homeDefaultHostMode.name,
+          if (state.homeDefaultHostMode == HomeDefaultHostMode.specificHost &&
+              state.homeDefaultHostId != null &&
+              state.homeDefaultHostId!.isNotEmpty)
+            'homeDefaultHostId': state.homeDefaultHostId,
+          'homeStartupDisplay': state.homeStartupDisplay.name,
           if (_temporaryChatConfigByHost.isNotEmpty)
             'temporaryChatConfigs': <String, dynamic>{
               for (final entry in _temporaryChatConfigByHost.entries)
@@ -8866,7 +9057,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             'lastAppUpdateCheckedAtMs': state.lastAppUpdateCheckedAt!.millisecondsSinceEpoch,
         }),
       );
-      unawaited(GrassBagNativeBridge.instance.syncActiveHost(state.activeHostId));
+      unawaited(GrassBagNativeBridge.instance.syncActiveHost(_effectiveNextStartupHostId(state)));
     }
     if (immediate) {
       flush();
@@ -10739,7 +10930,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         accentHi: tokens.primaryHi.toARGB32(),
         bgSolid: tokens.bgSolid.toARGB32(),
         followSystemTheme: !_hasExplicitThemePref,
-        activeHostId: state.activeHostId,
+        activeHostId: _effectiveNextStartupHostId(state),
       ),
     );
   }
@@ -10774,6 +10965,67 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   bool _userEditedEnterToSend = false;
   bool _userEditedCodeBlockWrap = false;
+  bool _userEditedHomeDefaultHost = false;
+  bool _userEditedHomeStartupDisplay = false;
+
+  void setHomeDefaultHost(
+    HomeDefaultHostMode mode, {
+    String? hostId,
+    bool persistImmediately = true,
+  }) {
+    _userEditedHomeDefaultHost = true;
+    final normalizedId = hostId?.trim();
+    final HomeDefaultHostMode nextMode;
+    final String? nextHostId;
+    switch (mode) {
+      case HomeDefaultHostMode.lastUsed:
+        nextMode = HomeDefaultHostMode.lastUsed;
+        nextHostId = null;
+      case HomeDefaultHostMode.local:
+        nextMode = HomeDefaultHostMode.local;
+        nextHostId = null;
+      case HomeDefaultHostMode.specificHost:
+        if (normalizedId == null || normalizedId.isEmpty) {
+          nextMode = HomeDefaultHostMode.lastUsed;
+          nextHostId = null;
+        } else if (normalizedId == 'local') {
+          nextMode = HomeDefaultHostMode.local;
+          nextHostId = null;
+        } else if (state.hosts.any((h) => h.id == normalizedId && !h.isLocal)) {
+          nextMode = HomeDefaultHostMode.specificHost;
+          nextHostId = normalizedId;
+        } else {
+          nextMode = HomeDefaultHostMode.lastUsed;
+          nextHostId = null;
+        }
+    }
+    final changed = state.homeDefaultHostMode != nextMode ||
+        state.homeDefaultHostId != nextHostId;
+    if (changed) {
+      state = state.copyWith(
+        homeDefaultHostMode: nextMode,
+        homeDefaultHostId: nextHostId,
+        clearHomeDefaultHostId: nextHostId == null,
+      );
+    }
+    if (changed || persistImmediately) {
+      _persistPrefs(immediate: persistImmediately);
+    }
+  }
+
+  void setHomeStartupDisplay(
+    HomeStartupDisplay display, {
+    bool persistImmediately = true,
+  }) {
+    _userEditedHomeStartupDisplay = true;
+    final changed = state.homeStartupDisplay != display;
+    if (changed) {
+      state = state.copyWith(homeStartupDisplay: display);
+    }
+    if (changed || persistImmediately) {
+      _persistPrefs(immediate: persistImmediately);
+    }
+  }
 
   void setEnterToSend(bool enabled, {bool persistImmediately = false}) {
     _userEditedEnterToSend = true;
@@ -20968,6 +21220,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         'safetyPolicy': state.safetyPolicy,
         'phoneConfirmHighRisk': state.phoneConfirmHighRisk,
         'sessionGroupMode': state.sessionGroupMode.name,
+        'homeDefaultHostMode': state.homeDefaultHostMode.name,
+        if (state.homeDefaultHostMode == HomeDefaultHostMode.specificHost &&
+            state.homeDefaultHostId != null &&
+            state.homeDefaultHostId!.isNotEmpty)
+          'homeDefaultHostId': state.homeDefaultHostId,
+        'homeStartupDisplay': state.homeStartupDisplay.name,
       },
       'hosts': sanitizedHosts,
     };
@@ -21077,7 +21335,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             (m) => m.name == prefs['sessionGroupMode']?.toString(),
             orElse: () => state.sessionGroupMode,
           ),
+          homeStartupDisplay: prefs.containsKey('homeStartupDisplay')
+              ? parseHomeStartupDisplayPref(prefs)
+              : state.homeStartupDisplay,
         );
+        if (prefs.containsKey('homeStartupDisplay')) {
+          _userEditedHomeStartupDisplay = true;
+        }
         final native = GrassBagNativeBridge.instance;
         final tok = GrassBagTokens.resolve(
           nextAccent,
@@ -21195,6 +21459,26 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             }
           }
         }
+      }
+      if (hasPrefs &&
+          (prefs.containsKey('homeDefaultHostMode') ||
+              prefs.containsKey('homeDefaultHostId'))) {
+        final (validatedMode, validatedHostId) =
+            parseHomeDefaultHostPref(prefs, state.hosts);
+        _userEditedHomeDefaultHost = true;
+        state = state.copyWith(
+          homeDefaultHostMode: validatedMode,
+          homeDefaultHostId: validatedHostId,
+          clearHomeDefaultHostId: validatedHostId == null,
+        );
+      } else if (state.homeDefaultHostMode == HomeDefaultHostMode.specificHost &&
+          (state.homeDefaultHostId == null ||
+              !state.hosts.any((h) => h.id == state.homeDefaultHostId && !h.isLocal))) {
+        _userEditedHomeDefaultHost = true;
+        state = state.copyWith(
+          homeDefaultHostMode: HomeDefaultHostMode.lastUsed,
+          clearHomeDefaultHostId: true,
+        );
       }
       _persistPrefs();
       showToast('已成功导入客户端偏好与主机清单（$_kernelName 配置将随主机连接自动同步）');
@@ -28968,6 +29252,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           if (attempt == 0) deferredActiveWorkbenchSid = state.activeSessionId;
         }
       } else if (restoreLastSession &&
+          state.homeStartupDisplay == HomeStartupDisplay.lastChat &&
           !state.isTemporaryChat &&
           !_launchSplashCompleted &&
           !_userNavigatedSinceHostBind &&
@@ -32465,10 +32750,19 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _hostProbeGen.remove(hostId);
     _persistHostContexts();
     final nextHosts = state.hosts.where((h) => h.id != hostId).toList(growable: false);
+    final removedDefaultHost =
+        state.homeDefaultHostMode == HomeDefaultHostMode.specificHost &&
+            state.homeDefaultHostId == hostId;
     state = state.copyWith(
       hosts: nextHosts,
+      homeDefaultHostMode: removedDefaultHost ? HomeDefaultHostMode.lastUsed : null,
+      clearHomeDefaultHostId: removedDefaultHost,
     );
     _persistHosts();
+    if (removedDefaultHost) {
+      _userEditedHomeDefaultHost = true;
+      _persistPrefs(immediate: true);
+    }
     unawaited(GrassBagNativeBridge.instance.deleteSecret('host_token_$hostId'));
     unawaited(GrassBagNativeBridge.instance.deleteSecret('host_cookie_$hostId'));
     showToast('已移除远程主机', tone: ToastTone.info);

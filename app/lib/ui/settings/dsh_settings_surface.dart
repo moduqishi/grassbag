@@ -114,6 +114,9 @@ class DshSettingsViewport extends ConsumerWidget {
           s.enterToSend,
           s.codeBlockWrap,
           s.busyEnterMode,
+          s.homeDefaultHostMode,
+          s.homeDefaultHostId,
+          s.homeStartupDisplay,
           s.kernel,
         )));
     final state = ref.read(appProvider);
@@ -205,7 +208,33 @@ class DshSettingsViewport extends ConsumerWidget {
           if (namespaces.containsKey(id)) namespace(namespaces[id]!),
       ];
       final defaultPermId = _effectiveDefaultPermissionId(state, namespaces);
+      final isNewChatStartup = state.homeStartupDisplay == HomeStartupDisplay.newChat;
       entries.addAll([
+        group('startup', '启动与主页', [
+          item(
+              'home-default-host',
+              '主页默认主机',
+              state.homeDefaultHostSummary,
+              'house.fill',
+              () => unawaited(showHomeDefaultHostPickerSheet(context, ref))),
+          GbElementNode(
+              id: const GbNodeId('home-startup-display'),
+              kind: GbElement.picker,
+              props: {
+                'title': '启动默认显示',
+                'options': const ['上次的聊天', '新会话'],
+                'subtitle': isNewChatStartup
+                    ? '启动进入主页时直接展示新会话欢迎页'
+                    : '启动进入主页时自动恢复上次打开的聊天',
+                'value': isNewChatStartup ? 1 : 0,
+                'pickerStyle': 'segmented'
+              },
+              handlers: {
+                GbInput.change: (i) => ctrl.setHomeStartupDisplay(
+                    i == 1 ? HomeStartupDisplay.newChat : HomeStartupDisplay.lastChat,
+                    persistImmediately: true)
+              }),
+        ]),
         group('permissions', '默认操作权限（新对话生效）', [
           for (final option in state.effectivePermissionTiers.where((o) => o.id != 'auto'))
             item(

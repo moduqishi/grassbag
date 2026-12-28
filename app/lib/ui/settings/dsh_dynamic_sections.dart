@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -78,6 +79,372 @@ class _DshOfflineBannerCard extends StatelessWidget {
   }
 }
 
+/// Opens the Apple Liquid Glass sheet for selecting the default host used when
+/// launching GrassBag into the home screen.
+Future<void> showHomeDefaultHostPickerSheet(
+  BuildContext context,
+  WidgetRef ref,
+) {
+  return showGrassBagSheet<void>(
+    context,
+    title: '选择主页默认主机',
+    subtitle: '下次启动应用时生效，不影响当前对话',
+    icon: CupertinoIcons.house_fill,
+    bodyBuilder: (sheetCtx) => HomeDefaultHostPickerSheetBody(
+      onSelected: () {
+        if (sheetCtx.mounted) {
+          Navigator.of(sheetCtx).pop();
+        }
+      },
+    ),
+  );
+}
+
+/// Reusable Liquid Glass body for the home default host picker sheet.
+class HomeDefaultHostPickerSheetBody extends ConsumerWidget {
+  const HomeDefaultHostPickerSheetBody({
+    super.key,
+    this.onSelected,
+  });
+
+  final VoidCallback? onSelected;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    ref.watch(
+      appProvider.select(
+        (s) => (
+          hosts: s.hosts,
+          activeHostId: s.activeHostId,
+          homeDefaultHostMode: s.homeDefaultHostMode,
+          homeDefaultHostId: s.homeDefaultHostId,
+          glassTier: s.glassTier,
+        ),
+      ),
+    );
+    final state = ref.read(appProvider);
+    final ctrl = ref.read(appProvider.notifier);
+    final t = GrassBagTokens.of(context);
+    final local = state.localHost;
+    final remotes = state.hosts.where((h) => !h.isLocal).toList(growable: false);
+    final isMobilePlatform = !kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.android ||
+            defaultTargetPlatform == TargetPlatform.iOS);
+    final isLastUsed = state.homeDefaultHostMode == HomeDefaultHostMode.lastUsed;
+    final isLocalSelected = state.homeDefaultHostMode == HomeDefaultHostMode.local;
+
+    Widget buildCurrentBadge() => Container(
+          padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2),
+          decoration: ShapeDecoration(
+            color: t.fill1,
+            shape: const StadiumBorder(),
+          ),
+          child: Text(
+            '当前',
+            style: TextStyle(
+              fontSize: 10.5,
+              fontWeight: FontWeight.w600,
+              color: t.text2,
+            ),
+          ),
+        );
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        GrassBagSheetSection(
+          dividerIndent: 59,
+          children: [
+            GrassBagListTile(
+              key: const ValueKey('home-default-host-opt-lastUsed'),
+              leading: GrassBagSquircleIcon(
+                icon: CupertinoIcons.clock_fill,
+                color: t.primary,
+                size: 32,
+                iconSize: 15,
+                filled: isLastUsed,
+              ),
+              title: Text(
+                '记住上次使用的主机',
+                style: TextStyle(fontWeight: FontWeight.w600, color: t.text),
+              ),
+              subtitle: const Text('启动时自动回到上次退出时所在的主机（默认）'),
+              trailing: isLastUsed
+                  ? Icon(
+                      CupertinoIcons.checkmark_circle_fill,
+                      size: 19,
+                      color: t.primary,
+                    )
+                  : null,
+              onTap: () {
+                ctrl.setHomeDefaultHost(
+                  HomeDefaultHostMode.lastUsed,
+                  persistImmediately: true,
+                );
+                ctrl.showToast('启动时将记住上次使用的主机', tone: ToastTone.info);
+                onSelected?.call();
+              },
+            ),
+            GrassBagListTile(
+              key: const ValueKey('home-default-host-opt-local'),
+              leading: GrassBagSquircleIcon(
+                icon: isMobilePlatform
+                    ? CupertinoIcons.device_phone_portrait
+                    : CupertinoIcons.desktopcomputer,
+                color: t.primary,
+                size: 32,
+                iconSize: 15,
+                filled: isLocalSelected,
+              ),
+              title: Row(
+                children: [
+                  Flexible(
+                    child: Text(
+                      local.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontWeight: FontWeight.w600, color: t.text),
+                    ),
+                  ),
+                  if (state.activeHostId == local.id) ...[
+                    const SizedBox(width: 6),
+                    buildCurrentBadge(),
+                  ],
+                ],
+              ),
+              subtitle: Text(
+                local.address,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              trailing: isLocalSelected
+                  ? Icon(
+                      CupertinoIcons.checkmark_circle_fill,
+                      size: 19,
+                      color: t.primary,
+                    )
+                  : null,
+              onTap: () {
+                ctrl.setHomeDefaultHost(
+                  HomeDefaultHostMode.local,
+                  persistImmediately: true,
+                );
+                ctrl.showToast('已将主页默认主机设为「${local.name}」', tone: ToastTone.ok);
+                onSelected?.call();
+              },
+            ),
+            for (final remote in remotes)
+              () {
+                final isSelected =
+                    state.homeDefaultHostMode == HomeDefaultHostMode.specificHost &&
+                        state.homeDefaultHostId == remote.id;
+                return GrassBagListTile(
+                  key: ValueKey('home-default-host-opt-${remote.id}'),
+                  leading: GrassBagSquircleIcon(
+                    icon: CupertinoIcons.desktopcomputer,
+                    color: remote.isConnectedUsable ? t.ok : t.primary,
+                    size: 32,
+                    iconSize: 15,
+                    filled: isSelected,
+                  ),
+                  title: Row(
+                    children: [
+                      Flexible(
+                        child: Text(
+                          remote.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontWeight: FontWeight.w600, color: t.text),
+                        ),
+                      ),
+                      if (state.activeHostId == remote.id) ...[
+                        const SizedBox(width: 6),
+                        buildCurrentBadge(),
+                      ],
+                    ],
+                  ),
+                  subtitle: Text(
+                    remote.address,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 11.5,
+                      color: t.text3,
+                    ),
+                  ),
+                  trailing: isSelected
+                      ? Icon(
+                          CupertinoIcons.checkmark_circle_fill,
+                          size: 19,
+                          color: t.primary,
+                        )
+                      : null,
+                  onTap: () {
+                    ctrl.setHomeDefaultHost(
+                      HomeDefaultHostMode.specificHost,
+                      hostId: remote.id,
+                      persistImmediately: true,
+                    );
+                    ctrl.showToast('已将主页默认主机设为「${remote.name}」', tone: ToastTone.ok);
+                    onSelected?.call();
+                  },
+                );
+              }(),
+          ],
+        ),
+        if (remotes.isEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(6, 10, 6, 2),
+            child: Text(
+              '在「本机与远程主机」保存远程主机后，也可在此将其设为启动默认主机。',
+              style: TextStyle(fontSize: 12, height: 1.4, color: t.text3),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+/// App-local persistent grouped section for Home startup host & initial view display.
+/// Fully interactive even when offline or no host is currently connected.
+class HomeStartupSettingsSection extends ConsumerWidget {
+  const HomeStartupSettingsSection({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    ref.watch(
+      appProvider.select(
+        (s) => (
+          hosts: s.hosts,
+          homeDefaultHostMode: s.homeDefaultHostMode,
+          homeDefaultHostId: s.homeDefaultHostId,
+          homeStartupDisplay: s.homeStartupDisplay,
+          glassTier: s.glassTier,
+        ),
+      ),
+    );
+    final state = ref.read(appProvider);
+    final ctrl = ref.read(appProvider.notifier);
+    final t = GrassBagTokens.of(context);
+    final configuredHost = state.configuredHomeDefaultHost;
+    final defaultHostTrailing = switch (state.homeDefaultHostMode) {
+      HomeDefaultHostMode.lastUsed => '记住上次',
+      HomeDefaultHostMode.local => state.localHost.name,
+      HomeDefaultHostMode.specificHost => configuredHost?.name ?? '记住上次',
+    };
+    final defaultHostSubtitle = switch (state.homeDefaultHostMode) {
+      HomeDefaultHostMode.lastUsed => '启动时回到上次主机',
+      HomeDefaultHostMode.local => '启动时固定进入本机',
+      HomeDefaultHostMode.specificHost => configuredHost != null
+          ? '启动时固定进入此主机'
+          : '启动时回到上次主机',
+    };
+    final isNewChat = state.homeStartupDisplay == HomeStartupDisplay.newChat;
+
+    return GrassBagGroupedSection(
+      key: const ValueKey('settings-home-startup-section'),
+      header: '启动与主页',
+      dividerIndent: 57,
+      children: [
+        GrassBagListTile(
+          key: const ValueKey('setting-home-default-host-tile'),
+          leading: GrassBagSquircleIcon(
+            icon: CupertinoIcons.house_fill,
+            color: t.primary,
+            size: 30,
+            iconSize: 15,
+          ),
+          title: const Text('主页默认主机'),
+          subtitle: Text(
+            defaultHostSubtitle,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+          trailing: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 144),
+            child: Text(
+              defaultHostTrailing,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.right,
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w500,
+                color: t.text2,
+              ),
+            ),
+          ),
+          showChevron: true,
+          onTap: () => showHomeDefaultHostPickerSheet(context, ref),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(15, 12, 15, 13),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  GrassBagSquircleIcon(
+                    icon: isNewChat
+                        ? CupertinoIcons.square_pencil
+                        : CupertinoIcons.chat_bubble_text_fill,
+                    color: t.isDark ? const Color(0xFF7FA3F2) : const Color(0xFF425EA8),
+                    size: 30,
+                    iconSize: 14.5,
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '启动默认显示',
+                          style: TextStyle(
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w500,
+                            color: t.text,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          isNewChat
+                              ? '启动进入主页时直接展示新会话欢迎页'
+                              : '启动进入主页时自动恢复上次打开的聊天',
+                          style: TextStyle(
+                            fontSize: 12,
+                            height: 1.35,
+                            color: t.text3,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              GrassBagSegmentedControl(
+                key: const ValueKey('setting-home-startup-display-seg'),
+                labels: const ['上次的聊天', '新会话'],
+                selectedIndex: isNewChat ? 1 : 0,
+                tier: state.glassTier,
+                height: 36,
+                onSelected: (idx) {
+                  ctrl.setHomeStartupDisplay(
+                    idx == 1 ? HomeStartupDisplay.newChat : HomeStartupDisplay.lastChat,
+                    persistImmediately: true,
+                  );
+                },
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 /// General & Conversation Settings Page (`general` manifest section, driven by
 /// [KernelSettingsPort] semantic domains).
 class DshGeneralSettingsView extends ConsumerWidget {
@@ -140,6 +507,9 @@ class DshGeneralSettingsView extends ConsumerWidget {
           ),
           const SizedBox(height: 16),
         ],
+        // 0. App-local Startup & Home preferences (always available offline)
+        const HomeStartupSettingsSection(),
+        const SizedBox(height: 16),
         // 1. Default Permissions (Direct inline selector)
         GrassBagGroupedSection(
           header: '默认操作权限',

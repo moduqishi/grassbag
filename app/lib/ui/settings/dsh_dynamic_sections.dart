@@ -258,6 +258,16 @@ class HomeDefaultHostPickerSheetBody extends ConsumerWidget {
                           style: TextStyle(fontWeight: FontWeight.w600, color: t.text),
                         ),
                       ),
+                      if (remote.kernelId != kDefaultKernelId) ...[
+                        const SizedBox(width: 6),
+                        GrassBagKernelBadge(
+                          key: ValueKey('home-default-kernel-badge-${remote.id}'),
+                          label: KernelRegistry.resolve(remote.kernelId)
+                              .descriptor
+                              .effectiveShortName,
+                          compact: true,
+                        ),
+                      ],
                       if (state.activeHostId == remote.id) ...[
                         const SizedBox(width: 6),
                         buildCurrentBadge(),

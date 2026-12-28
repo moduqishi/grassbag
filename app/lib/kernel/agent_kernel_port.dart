@@ -732,6 +732,7 @@ class KernelClientConfig {
     this.coalesceMs = 16,
     this.autoReconnect = true,
     this.onCookieUpdated,
+    this.onAuthCredentialsRotated,
     this.reconnectRandom,
     this.authMode = 'auto',
     this.authUsername,
@@ -748,6 +749,13 @@ class KernelClientConfig {
   final int coalesceMs;
   final bool autoReconnect;
   final void Function(String cookieHeader)? onCookieUpdated;
+
+  /// Optional callback invoked whenever the kernel client rotates bearer /
+  /// refresh / login credentials (e.g. via Singleflight refresh) so the App
+  /// immediately persists them into the encrypted Native Vault.
+  final void Function(KernelAuthCredentialsResult credentials)?
+      onAuthCredentialsRotated;
+
   final math.Random? reconnectRandom;
 
   /// Optional neutral authentication & profile hints consumed by multi-kernel
@@ -822,6 +830,74 @@ abstract interface class KernelClientFactory {
   /// Probes a host endpoint using this kernel's authentication/discovery flow
   /// and disposes any temporary probe client cleanly before returning.
   Future<KernelHostDiagnosis> diagnoseHost(KernelHostDiagnosisRequest request);
+}
+
+/// Optional opt-in authentication & discovery orchestration contract implemented
+/// by kernels supporting native dual-mode login (username/password, RFC 8252
+/// browser PKCE, deployment session tokens, cloud portal discovery, and
+/// single-device remote logout).
+abstract interface class KernelAuthFlowPort {
+  /// Runs unauthenticated discovery against [baseUri] to inspect reachability,
+  /// supported login providers, and reverse-proxy / TLS diagnostics.
+  Future<KernelRemoteDiscovery> discoverRemoteHost(
+    Uri baseUri, {
+    bool allowBadCertificates = false,
+    bool probeReverseProxyHints = true,
+    String? accessToken,
+    String? cookieHeader,
+  });
+
+  /// Authenticates against [baseUri] using native username/password credentials.
+  Future<KernelAuthCredentialsResult> loginWithPassword({
+    required Uri baseUri,
+    required String username,
+    required String password,
+    String? provider,
+    bool allowBadCertificates = false,
+  });
+
+  /// Authenticates against [baseUri] using RFC 8252 browser PKCE loopback flow.
+  Future<KernelAuthCredentialsResult> loginWithBrowser({
+    required Uri baseUri,
+    required Future<void> Function(Uri authorizeUri) openBrowser,
+    Future<void> Function()? onBrowserCallbackReceived,
+    String? provider,
+    bool allowBadCertificates = false,
+    Duration timeout = const Duration(minutes: 3),
+  });
+
+  /// Authenticates against [baseUri] using a static deployment session token.
+  Future<KernelAuthCredentialsResult> authenticateWithSessionToken({
+    required Uri baseUri,
+    required String sessionToken,
+    bool allowBadCertificates = false,
+  });
+
+  /// Signs into the kernel's cloud portal via browser PKCE and lists hosted instances.
+  Future<KernelCloudDiscoveryResult> discoverCloudInstances({
+    required Future<void> Function(Uri authorizeUri) openBrowser,
+    Future<void> Function()? onBrowserCallbackReceived,
+    Uri? portalBaseUri,
+    Duration timeout = const Duration(minutes: 3),
+  });
+
+  /// Exchanges a cloud portal access token for instance-scoped credentials.
+  Future<KernelAuthCredentialsResult> exchangeCloudInstanceCredentials({
+    required String portalAccessToken,
+    String? portalRefreshToken,
+    required String instanceId,
+    Uri? portalBaseUri,
+  });
+
+  /// Performs single-device logout on the remote host without affecting other devices.
+  Future<void> logoutRemoteHost({
+    required Uri baseUri,
+    String? accessToken,
+    String? loginId,
+    String? cookieHeader,
+    String? authMode,
+    bool allowBadCertificates = false,
+  });
 }
 
 /// Top-level Agent Kernel adapter contract.
@@ -1041,6 +1117,15 @@ extension AgentKernelPortHelpers on AgentKernelPort {
 
   /// Returns true when this kernel adapter provides a [KernelClientFactory].
   bool get supportsClientFactory => this is KernelClientFactory;
+
+  /// Returns this adapter's [KernelAuthFlowPort] when supported, or `null`.
+  KernelAuthFlowPort? get authFlowPort {
+    final Object self = this;
+    return self is KernelAuthFlowPort ? self : null;
+  }
+
+  /// Returns true when this kernel supports native dual-mode authentication flows.
+  bool get supportsAuthFlow => this is KernelAuthFlowPort;
 
   /// Instantiates a live [AgentKernelClient] via this kernel's client factory.
   AgentKernelClient createClient(KernelClientConfig config) {

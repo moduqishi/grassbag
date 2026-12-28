@@ -4126,6 +4126,24 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
       case .rejected(let reason):
         result(FlutterError(code: "URL_SCHEME_BLOCKED", message: reason, details: nil))
       }
+    case "auth.openWebBrowser":
+      switch gbValidateExternalOpenUrl(args["url"] as? String) {
+      case .allowed(let url):
+        let scheme = (url.scheme ?? "").lowercased()
+        guard scheme == "http" || scheme == "https" else {
+          result(FlutterError(code: "URL_SCHEME_BLOCKED", message: "Only http/https auth URLs are allowed", details: nil))
+          return
+        }
+        result(NSWorkspace.shared.open(url))
+      case .rejected(let reason):
+        result(FlutterError(code: "URL_SCHEME_BLOCKED", message: reason, details: nil))
+      }
+    case "auth.activateApp":
+      DispatchQueue.main.async { [weak self] in
+        NSApp.activate(ignoringOtherApps: true)
+        self?.mainWindow?.makeKeyAndOrderFront(nil)
+        result(true)
+      }
     case "device.shareText":
       let text = (args["text"] as? String) ?? ""
       shareItemsMac([text], args: args, result: result)

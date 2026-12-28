@@ -16,9 +16,16 @@ import '../common/grassbag_sheets.dart';
 import 'deepseek_signin_page.dart' show isAllowedAuthWebViewUrl;
 import 'web_ssl_utils.dart';
 
-/// In-App WebView authentication & automatic 30-day session cookie capture page
+typedef RemoteWebCredentialVerifier = Future<
+    ({
+      bool ok,
+      String? message,
+      bool isTransientError,
+    })> Function(String cookieHeader, String currentUrl);
+
+/// In-App WebView authentication & automatic session cookie capture page
 /// for remote Agent kernel hosts (supports reverse proxies, Cloudflare Access,
-/// Authelia/SSO, and pasting a one-time launch URL to mint a 30-day session cookie).
+/// Authelia/SSO, and pasting a one-time launch URL to mint a session cookie).
 ///
 /// Pops with the captured `Cookie` header string as soon as authentication succeeds,
 /// or `null` if cancelled.
@@ -27,12 +34,16 @@ class RemoteWebLoginPage extends ConsumerStatefulWidget {
     super.key,
     required this.hostName,
     required this.baseAddress,
+    this.kernelId,
     this.allowBadCertificates = false,
+    this.onVerifyCredentials,
   });
 
   final String hostName;
   final String baseAddress;
+  final String? kernelId;
   final bool allowBadCertificates;
+  final RemoteWebCredentialVerifier? onVerifyCredentials;
 
   @override
   ConsumerState<RemoteWebLoginPage> createState() => _RemoteWebLoginPageState();
@@ -61,6 +72,14 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
       (defaultTargetPlatform == TargetPlatform.android ||
           defaultTargetPlatform == TargetPlatform.iOS ||
           defaultTargetPlatform == TargetPlatform.macOS);
+
+  AgentKernelPort _resolveTargetKernel() {
+    final kid = widget.kernelId?.trim();
+    if (kid != null && kid.isNotEmpty) {
+      return KernelRegistry.resolve(kid);
+    }
+    return ref.read(appProvider).kernel;
+  }
 
   static String _localizeWebError(
     String description,
@@ -146,7 +165,7 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
               },
               onWebResourceError: (err) {
                 if (err.isForMainFrame == false || !mounted) return;
-                final kernelName = ref.read(appProvider).kernel.descriptor.effectiveShortName;
+                final kernelName = _resolveTargetKernel().descriptor.effectiveShortName;
                 setState(() {
                   _hasLoadError = true;
                   _progress.value = 1.0;
@@ -221,7 +240,8 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
       }
       return;
     }
-    final kernelName = ref.read(appProvider).kernel.descriptor.effectiveShortName;
+    final targetKernel = _resolveTargetKernel();
+    final kernelName = targetKernel.descriptor.effectiveShortName;
     if (_verifying) {
       if (!silent) {
         _pendingManualVerify = true;
@@ -261,9 +281,30 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
       if (silent && merged == _lastCheckedCookie) {
         return;
       }
+      final customVerifier = widget.onVerifyCredentials;
+      if (customVerifier != null) {
+        final verified = await customVerifier(merged, _currentUrl);
+        if (!mounted || _completed) return;
+        if (verified.ok) {
+          _lastCheckedCookie = merged;
+          _completed = true;
+          _pollTimer?.cancel();
+          HapticFeedback.mediumImpact();
+          Navigator.of(context).pop<String>(merged);
+          return;
+        }
+        if (!verified.isTransientError) {
+          _lastCheckedCookie = merged;
+        }
+        if (!silent && mounted && (verified.message ?? '').trim().isNotEmpty) {
+          setState(() => _statusText = verified.message!.trim());
+        }
+        return;
+      }
       final diag = await ref.read(appProvider.notifier).diagnoseRemoteHost(
             widget.baseAddress,
             cookie: merged,
+            kernelId: widget.kernelId,
             allowBadCertificates: widget.allowBadCertificates,
           );
       if (!mounted || _completed) return;
@@ -304,7 +345,11 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
       ref.read(appProvider.notifier).showToast('剪贴板为空', tone: ToastTone.info);
       return;
     }
-    final parsed = parseRemoteHostInput(text);
+    final targetKernel = _resolveTargetKernel();
+    final parsed = parseRemoteHostInput(
+      text,
+      defaultDshPort: targetKernel.descriptor.defaultPort,
+    );
     final baseUri = parsed == null ? null : Uri.tryParse(parsed.address);
     if (parsed == null || baseUri == null || !baseUri.hasScheme) {
       ref.read(appProvider.notifier).showToast('剪贴板中未识别到有效链接', tone: ToastTone.warn);
@@ -335,6 +380,7 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
       final diag = await ref.read(appProvider.notifier).diagnoseRemoteHost(
             parsed.address,
             token: parsed.token,
+            kernelId: widget.kernelId,
             allowBadCertificates: widget.allowBadCertificates,
           );
       if (!mounted) return;
@@ -371,9 +417,26 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
       _statusText = '正在验证粘贴的 Cookie 凭证…';
     });
     try {
+      final customVerifier = widget.onVerifyCredentials;
+      if (customVerifier != null) {
+        final verified = await customVerifier(cleanCookie, _currentUrl);
+        if (!mounted) return;
+        if (verified.ok) {
+          _completed = true;
+          _pollTimer?.cancel();
+          Navigator.of(context).pop<String>(cleanCookie);
+          return;
+        }
+        setState(
+          () => _statusText =
+              (verified.message ?? '').trim().isNotEmpty ? verified.message!.trim() : 'Cookie 校验未通过',
+        );
+        return;
+      }
       final diag = await ref.read(appProvider.notifier).diagnoseRemoteHost(
             widget.baseAddress,
             cookie: cleanCookie,
+            kernelId: widget.kernelId,
             allowBadCertificates: widget.allowBadCertificates,
           );
       if (!mounted) return;

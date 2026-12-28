@@ -2164,6 +2164,43 @@ class GrassBagNativeBridge {
     return (await _safeInvoke<bool>('device.openUrl', {'url': url})) == true;
   }
 
+  /// Opens an `http://` or `https://` URL in the platform's secure native
+  /// authentication browser:
+  /// - iOS / iPadOS: in-app `SFSafariViewController` (shares Safari Passkey/SSO
+  ///   while keeping foreground loopback HTTP callback server 100% alive!)
+  /// - Android: Chrome Custom Tabs / system browser (strict http/https check)
+  /// - macOS: default system browser via `NSWorkspace.shared.open`
+  Future<bool> openAuthWebBrowser(String url) async {
+    final parsed = Uri.tryParse(url.trim());
+    if (parsed == null ||
+        (parsed.scheme != 'http' && parsed.scheme != 'https') ||
+        parsed.host.trim().isEmpty) {
+      return false;
+    }
+    if (!hasNativeChannel) {
+      return openUrlInNewTab(parsed.toString());
+    }
+    final res = await _safeInvoke<bool>('auth.openWebBrowser', {
+      'url': parsed.toString(),
+    });
+    if (res != null) return res;
+    return openExternalUrl(parsed.toString());
+  }
+
+  /// Dismisses an active in-app authentication browser sheet (iOS `SFSafariViewController`)
+  /// as soon as the RFC 8252 loopback callback completes.
+  Future<bool> dismissAuthWebBrowser() async {
+    if (!hasNativeChannel || !isIosNative) return false;
+    return (await _safeInvoke<bool>('auth.dismissWebBrowser')) == true;
+  }
+
+  /// Brings the GrassBag desktop window back to the foreground after an external
+  /// browser OAuth callback completes on macOS.
+  Future<bool> activateAppWindow() async {
+    if (!hasNativeChannel || !isMacOsNative) return false;
+    return (await _safeInvoke<bool>('auth.activateApp')) == true;
+  }
+
   Future<List<DiscoveredLanHost>> scanLanHosts({int port = 3080}) async {
     final res = await _safeInvoke<List<Object?>>('lan.scan', {'port': port});
     if (res == null) return const [];

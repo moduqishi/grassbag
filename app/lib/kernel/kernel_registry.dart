@@ -1,8 +1,12 @@
 import 'agent_kernel_port.dart';
 import 'dsh/dsh_kernel_adapter.dart';
+import 'hermes/hermes_kernel_adapter.dart';
 
 /// Canonical default kernel identifier (`dsh`).
 const String kDefaultKernelId = 'dsh';
+
+/// Canonical remote Hermes kernel identifier (`hermes`).
+const String kHermesKernelId = 'hermes';
 
 /// Default active [AgentKernelPort] adapter binding for the App.
 ///
@@ -14,16 +18,19 @@ const AgentKernelPort kDefaultAgentKernel = DshKernelAdapter.instance;
 /// Composition-root registry mapping host `kernelId` values to concrete
 /// [AgentKernelPort] implementations.
 ///
-/// Built-in default: `'dsh'` -> [DshKernelAdapter.instance].
-/// Additional adapters (such as remote-only `'hermes'` or test fakes) register
-/// via [register] without leaking concrete adapter imports outside
-/// `app/lib/kernel/`.
+/// Built-in defaults:
+/// - `'dsh'` -> [DshKernelAdapter.instance] (local + remote)
+/// - `'hermes'` -> [HermesKernelAdapter.instance] (strictly remote only)
+///
+/// Additional adapters (or test fakes) register via [register] without leaking
+/// concrete adapter imports outside `app/lib/kernel/`.
 class KernelRegistry {
   KernelRegistry._();
 
   static final Map<String, AgentKernelPort> _adapters =
       <String, AgentKernelPort>{
     kDefaultKernelId: DshKernelAdapter.instance,
+    kHermesKernelId: HermesKernelAdapter.instance,
   };
 
   /// Normalizes a raw `kernelId` string to lowercase trimmed form, defaulting
@@ -54,6 +61,20 @@ class KernelRegistry {
   static List<String> get registeredKernelIds =>
       List<String>.unmodifiable(_adapters.keys);
 
+  /// Unmodifiable snapshot of all registered adapters available for remote hosts.
+  static List<AgentKernelPort> get remoteAdapters =>
+      List<AgentKernelPort>.unmodifiable(_adapters.values);
+
+  /// Unmodifiable snapshot of registered adapters permitted for local container mode.
+  ///
+  /// Strictly filters out any remote-only kernel (such as `'hermes'`).
+  static List<AgentKernelPort> get localAdapters =>
+      List<AgentKernelPort>.unmodifiable(
+        _adapters.values.where(
+          (a) => isLocalKernelAllowed(a.descriptor.kernelId),
+        ),
+      );
+
   /// Registers (or replaces) the [AgentKernelPort] bound to [kernelId]
   /// (defaults to `adapter.descriptor.kernelId`).
   static void register(AgentKernelPort adapter, {String? kernelId}) {
@@ -63,13 +84,16 @@ class KernelRegistry {
 
   /// Removes a previously registered custom kernel adapter.
   ///
-  /// The built-in default kernel (`'dsh'`) is restored to
-  /// [DshKernelAdapter.instance] rather than left absent so [resolve] always
-  /// has a valid fallback.
+  /// Built-in kernels (`'dsh'` and `'hermes'`) are restored to their canonical
+  /// singletons rather than left absent so [resolve] always has valid bindings.
   static void unregister(String kernelId) {
     final key = normalizeKernelId(kernelId);
     if (key == kDefaultKernelId) {
       _adapters[kDefaultKernelId] = DshKernelAdapter.instance;
+      return;
+    }
+    if (key == kHermesKernelId) {
+      _adapters[kHermesKernelId] = HermesKernelAdapter.instance;
       return;
     }
     _adapters.remove(key);
@@ -83,7 +107,7 @@ class KernelRegistry {
   /// local container mode.
   static bool isLocalKernelAllowed(String kernelId) {
     final normalized = normalizeKernelId(kernelId);
-    if (normalized == 'hermes') {
+    if (normalized == kHermesKernelId) {
       return false;
     }
     return resolve(normalized).descriptor.supportsLocalContainer;
@@ -93,6 +117,7 @@ class KernelRegistry {
   static void resetForTest() {
     _adapters
       ..clear()
-      ..[kDefaultKernelId] = DshKernelAdapter.instance;
+      ..[kDefaultKernelId] = DshKernelAdapter.instance
+      ..[kHermesKernelId] = HermesKernelAdapter.instance;
   }
 }

@@ -1334,6 +1334,156 @@ class ProviderDeletePatch {
   final List<FormMutationOp> mutationOps;
 }
 
+/// Kernel-agnostic authentication provider option advertised by a remote host.
+@immutable
+class KernelAuthProviderOption {
+  const KernelAuthProviderOption({
+    required this.id,
+    required this.displayName,
+    this.supportsPassword = false,
+  });
+
+  final String id;
+  final String displayName;
+  final bool supportsPassword;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is KernelAuthProviderOption &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          displayName == other.displayName &&
+          supportsPassword == other.supportsPassword;
+
+  @override
+  int get hashCode => Object.hash(id, displayName, supportsPassword);
+}
+
+/// Severity level for a remote host discovery / reverse-proxy diagnostic item.
+enum KernelDiagnosticSeverity { info, warning, error }
+
+/// Kernel-agnostic diagnostic finding produced during unauthenticated host discovery.
+@immutable
+class KernelDiscoveryDiagnostic {
+  const KernelDiscoveryDiagnostic({
+    required this.code,
+    required this.severity,
+    required this.title,
+    required this.message,
+    this.suggestion,
+  });
+
+  final String code;
+  final KernelDiagnosticSeverity severity;
+  final String title;
+  final String message;
+  final String? suggestion;
+}
+
+/// Result of unauthenticated remote host discovery (health, version, auth flows,
+/// providers, and reverse-proxy / TLS diagnostic hints).
+@immutable
+class KernelRemoteDiscovery {
+  const KernelRemoteDiscovery({
+    required this.reachable,
+    this.version = '',
+    this.authRequired = false,
+    this.supportsNativePkce = false,
+    this.supportsPasswordLogin = false,
+    this.isSessionTokenOnly = false,
+    this.providers = const <KernelAuthProviderOption>[],
+    this.diagnostics = const <KernelDiscoveryDiagnostic>[],
+    this.latencyMs,
+    this.hostName,
+    this.activeProfile,
+    this.authenticatedUser,
+  });
+
+  final bool reachable;
+  final String version;
+  final bool authRequired;
+  final bool supportsNativePkce;
+  final bool supportsPasswordLogin;
+  final bool isSessionTokenOnly;
+  final List<KernelAuthProviderOption> providers;
+  final List<KernelDiscoveryDiagnostic> diagnostics;
+  final int? latencyMs;
+  final String? hostName;
+  final String? activeProfile;
+  final String? authenticatedUser;
+
+  List<KernelAuthProviderOption> get browserProviders =>
+      providers.where((p) => !p.supportsPassword).toList(growable: false);
+
+  bool get hasErrors =>
+      diagnostics.any((d) => d.severity == KernelDiagnosticSeverity.error);
+  bool get hasWarnings =>
+      diagnostics.any((d) => d.severity == KernelDiagnosticSeverity.warning);
+}
+
+/// Kernel-agnostic credential bundle returned by login / token rotation flows.
+@immutable
+class KernelAuthCredentialsResult {
+  const KernelAuthCredentialsResult({
+    this.accessToken,
+    this.refreshToken,
+    this.loginId,
+    this.cookieHeader,
+    this.authMode = 'auto',
+    this.provider,
+    this.username,
+    this.expiresAtEpochSec,
+    this.authMetaJson,
+    this.activeProfile,
+  });
+
+  final String? accessToken;
+  final String? refreshToken;
+  final String? loginId;
+  final String? cookieHeader;
+  final String authMode;
+  final String? provider;
+  final String? username;
+  final int? expiresAtEpochSec;
+  final String? authMetaJson;
+  final String? activeProfile;
+
+  bool get hasCredentials =>
+      (accessToken != null && accessToken!.trim().isNotEmpty) ||
+      (cookieHeader != null && cookieHeader!.trim().isNotEmpty);
+}
+
+/// Hosted cloud agent/gateway instance discovered via a kernel's cloud portal.
+@immutable
+class KernelCloudInstance {
+  const KernelCloudInstance({
+    required this.id,
+    required this.name,
+    required this.url,
+    this.status = 'unknown',
+  });
+
+  final String id;
+  final String name;
+  final String url;
+  final String status;
+}
+
+/// Result of signing into a kernel's cloud portal and discovering hosted instances.
+@immutable
+class KernelCloudDiscoveryResult {
+  const KernelCloudDiscoveryResult({
+    required this.portalAccessToken,
+    this.portalRefreshToken,
+    this.instances = const <KernelCloudInstance>[],
+  });
+
+  final String portalAccessToken;
+  final String? portalRefreshToken;
+  final List<KernelCloudInstance> instances;
+}
+
 dynamic _deepCopyFormValue(dynamic src) {
   if (src is Map) {
     return <String, dynamic>{

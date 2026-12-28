@@ -8955,6 +8955,7 @@ class GrassBagTextField extends StatefulWidget {
     this.suffix,
     this.style,
     this.hasError = false,
+    this.autofillHints,
   });
 
   final TextEditingController? controller;
@@ -8979,6 +8980,7 @@ class GrassBagTextField extends StatefulWidget {
   final Widget? suffix;
   final TextStyle? style;
   final bool hasError;
+  final Iterable<String>? autofillHints;
 
   @override
   State<GrassBagTextField> createState() => _GrassBagTextFieldState();
@@ -9110,6 +9112,7 @@ class _GrassBagTextFieldState extends State<GrassBagTextField> {
         keyboardType: widget.keyboardType,
         textInputAction: widget.textInputAction,
         obscureText: widget.obscureText,
+        autofillHints: widget.autofillHints,
         autocorrect: !(widget.monospace || widget.obscureText),
         enableSuggestions: !(widget.monospace || widget.obscureText),
         smartQuotesType: (widget.monospace || widget.obscureText)
@@ -13592,6 +13595,48 @@ class GrassBagCopyMorphIcon extends StatelessWidget {
         key: ValueKey(copied),
         size: size,
         color: copied ? (copiedColor ?? color) : color,
+      ),
+    );
+  }
+}
+
+/// Restrained Apple Liquid Glass pill badge identifying a non-default remote
+/// agent kernel (e.g. `Hermes`) alongside host titles in switchers and details.
+class GrassBagKernelBadge extends StatelessWidget {
+  const GrassBagKernelBadge({
+    super.key,
+    required this.label,
+    this.compact = false,
+  });
+
+  final String label;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final accent = t.isDark ? t.primaryHi : t.primary;
+    return GrassBagFresnelGlassSurface(
+      isPill: true,
+      innerWell: true,
+      paintTopSheen: false,
+      tintColor: accent.withValues(alpha: t.isDark ? 0.22 : 0.12),
+      padding: EdgeInsets.symmetric(
+        horizontal: compact ? 6.0 : 7.0,
+        vertical: compact ? 1.5 : 2.0,
+      ),
+      child: Text(
+        label,
+        maxLines: 1,
+        overflow: TextOverflow.fade,
+        softWrap: false,
+        style: TextStyle(
+          fontSize: compact ? 9.8 : 10.5,
+          fontWeight: FontWeight.w600,
+          letterSpacing: 0.15,
+          height: 1.15,
+          color: accent,
+        ),
       ),
     );
   }

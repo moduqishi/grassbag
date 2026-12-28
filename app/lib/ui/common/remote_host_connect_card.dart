@@ -42,8 +42,11 @@ class RemoteHostConnectCard extends ConsumerStatefulWidget {
     this.initialPairCode,
     this.initialName,
     this.initialAllowBadCerts = false,
+    this.initialKernelId,
+    this.initialDiscovery,
     this.initialDiagnosis,
     this.readyActionLabel,
+    this.launchExternalBrowserOverride,
     this.onDraftChanged,
     this.onDiagnosisChanged,
   });
@@ -98,11 +101,20 @@ class RemoteHostConnectCard extends ConsumerStatefulWidget {
   final String? initialName;
   final bool initialAllowBadCerts;
 
+  /// Optional preselected remote kernel ID (defaults to `kDefaultKernelId`).
+  final String? initialKernelId;
+
+  /// Optional preloaded remote discovery result (useful for tests & previews).
+  final KernelRemoteDiscovery? initialDiscovery;
+
   /// Optional prefilled diagnosis from an earlier attempt.
   final RemoteHostDiagnosis? initialDiagnosis;
 
   /// Optional override label for the primary button on the verified Ready card.
   final String? readyActionLabel;
+
+  /// Optional external browser launcher override (for widget tests).
+  final Future<bool> Function(Uri authUrl)? launchExternalBrowserOverride;
 
   /// Notifies parent when the user edits address/token/name/TLS flags so state survives step switches.
   final void Function({
@@ -123,10 +135,17 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
   final TextEditingController _addrCtrl = TextEditingController();
   final TextEditingController _nameCtrl = TextEditingController();
   final TextEditingController _tokenCtrl = TextEditingController();
+  final TextEditingController _usernameCtrl = TextEditingController();
+  final TextEditingController _passwordCtrl = TextEditingController();
+  final TextEditingController _portalUrlCtrl = TextEditingController(
+    text: 'https://portal.nousresearch.com',
+  );
   final FocusNode _addrFocus = FocusNode();
   final FocusNode _tokenFocus = FocusNode();
 
+  late String _selectedKernelId;
   bool _showAdvanced = false;
+  bool _showDualAdvanced = false;
   late bool _showGuide;
   int _guideTab = 0; // 0: 我用 DSH Desktop, 1: 我已运行 dsh web
   bool _showCliCommands = false;
@@ -137,13 +156,27 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
   bool _tokenManuallyEdited = false;
   String? _lastParsedHost;
   bool _obscureToken = true;
+  bool _obscurePassword = true;
   bool _explicitEmptyScan = false;
   bool _awaitingDeepLinkConfirm = false;
   bool _showTechnicalDetail = false;
+  bool _discovering = false;
+  bool _discoveringCloud = false;
+  Timer? _discoveryDebounce;
+  int _discoveryGen = 0;
+  KernelRemoteDiscovery? _discovery;
+  KernelCloudDiscoveryResult? _cloudDiscovery;
+  String? _selectedOidcProviderId;
   String? _pairCode;
   String? _capturedCookie;
   String? _selectedLanAddr;
   RemoteHostDiagnosis? _diagnosis;
+
+  AgentKernelPort get _selectedKernel => KernelRegistry.resolve(_selectedKernelId);
+
+  bool get _isDualLoginKernel =>
+      _selectedKernel.capabilities.passwordAuth ||
+      _selectedKernel.capabilities.browserPkceAuth;
 
   PairingStage _stage = PairingStage.idle;
   String? _targetComputerName;
@@ -194,10 +227,19 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
   @override
   void initState() {
     super.initState();
+    _selectedKernelId = KernelRegistry.normalizeKernelId(widget.initialKernelId);
+    _discovery = widget.initialDiscovery;
+    final initialOidc = _discovery?.browserProviders ?? const <KernelAuthProviderOption>[];
+    if (initialOidc.isNotEmpty) {
+      _selectedOidcProviderId = initialOidc.first.id;
+    }
     _showGuide = widget.initiallyShowGuide;
     _allowBadCerts = widget.initialAllowBadCerts;
     if (widget.initialInput != null && widget.initialInput!.trim().isNotEmpty) {
-      final parsed = parseRemoteHostInput(widget.initialInput!.trim());
+      final parsed = parseRemoteHostInput(
+        widget.initialInput!.trim(),
+        defaultDshPort: _selectedKernel.descriptor.defaultPort,
+      );
       if (parsed != null) {
         _addrCtrl.text = parsed.address;
         if (parsed.token != null && parsed.token!.isNotEmpty) {
@@ -264,12 +306,319 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
   @override
   void dispose() {
     _connectRunGen++;
+    _discoveryGen++;
+    _discoveryDebounce?.cancel();
     _addrCtrl.dispose();
     _nameCtrl.dispose();
     _tokenCtrl.dispose();
+    _usernameCtrl.dispose();
+    _passwordCtrl.dispose();
+    _portalUrlCtrl.dispose();
     _addrFocus.dispose();
     _tokenFocus.dispose();
     super.dispose();
+  }
+
+  void _selectKernel(String kernelId) {
+    final normalized = KernelRegistry.normalizeKernelId(kernelId);
+    if (normalized == _selectedKernelId || _isPairingInProgress) return;
+    _discoveryDebounce?.cancel();
+    _discoveryGen++;
+    setState(() {
+      _selectedKernelId = normalized;
+      _discovering = false;
+      _discovery = null;
+      _cloudDiscovery = null;
+      _selectedOidcProviderId = null;
+      _allowInsecurePublicHttp = false;
+      _stage = PairingStage.idle;
+      _setDiagnosisState(null);
+    });
+    if (_isDualLoginKernel && _addrCtrl.text.trim().isNotEmpty) {
+      unawaited(_probeDualKernelServer(silent: true));
+    }
+  }
+
+  void _scheduleDualDiscovery(String raw) {
+    _discoveryDebounce?.cancel();
+    final trimmed = raw.trim();
+    if (!_isDualLoginKernel || trimmed.length < 4) {
+      if (_discovery != null || _discovering) {
+        setState(() {
+          _discovering = false;
+          _discovery = null;
+        });
+      }
+      return;
+    }
+    _discoveryDebounce = Timer(const Duration(milliseconds: 650), () {
+      if (mounted && _isDualLoginKernel && _addrCtrl.text.trim() == trimmed) {
+        unawaited(_probeDualKernelServer(silent: true));
+      }
+    });
+  }
+
+  Future<void> _probeDualKernelServer({bool silent = false}) async {
+    final raw = _addrCtrl.text.trim();
+    if (raw.isEmpty) {
+      if (!silent) {
+        _addrFocus.requestFocus();
+        ref.read(appProvider.notifier).showToast(
+              '请先输入 ${_selectedKernel.descriptor.effectiveShortName} 服务器地址',
+              tone: ToastTone.warn,
+            );
+      }
+      return;
+    }
+    final gen = ++_discoveryGen;
+    setState(() => _discovering = true);
+    try {
+      final result = await ref.read(appProvider.notifier).discoverRemoteKernelHost(
+            raw,
+            kernelId: _selectedKernelId,
+            allowBadCertificates: _allowBadCerts,
+            probeReverseProxyHints: true,
+          );
+      if (!mounted || gen != _discoveryGen) return;
+      final oidcProviders = result.browserProviders;
+      setState(() {
+        _discovering = false;
+        _discovery = result;
+        if (oidcProviders.isNotEmpty &&
+            (_selectedOidcProviderId == null ||
+                !oidcProviders.any((p) => p.id == _selectedOidcProviderId))) {
+          _selectedOidcProviderId = oidcProviders.first.id;
+        }
+      });
+    } catch (e) {
+      if (!mounted || gen != _discoveryGen) return;
+      final readable = e.toString().replaceFirst(RegExp(r'^[A-Za-z_]+:\s*'), '').trim();
+      setState(() {
+        _discovering = false;
+        _discovery = KernelRemoteDiscovery(
+          reachable: false,
+          diagnostics: <KernelDiscoveryDiagnostic>[
+            KernelDiscoveryDiagnostic(
+              code: 'probe_failed',
+              severity: KernelDiagnosticSeverity.error,
+              title: '暂时无法连接服务器',
+              message: readable.isEmpty ? '请检查地址与网络连通性' : readable,
+            ),
+          ],
+        );
+      });
+    }
+  }
+
+  Future<void> _submitDualPasswordLogin() async {
+    if (_isPairingInProgress) return;
+    final raw = _addrCtrl.text.trim();
+    final user = _usernameCtrl.text.trim();
+    final pwd = _passwordCtrl.text;
+    if (raw.isEmpty) {
+      _addrFocus.requestFocus();
+      ref.read(appProvider.notifier).showToast('请先输入远程服务器地址', tone: ToastTone.warn);
+      return;
+    }
+    if (user.isEmpty || pwd.isEmpty) {
+      ref.read(appProvider.notifier).showToast('请输入用户名和密码', tone: ToastTone.warn);
+      return;
+    }
+    final myGen = ++_connectRunGen;
+    final initialComputer = _nameCtrl.text.trim().isNotEmpty ? _nameCtrl.text.trim() : raw;
+    setState(() {
+      _verifiedHost = null;
+      _verifiedSessionCount = null;
+      _targetComputerName = initialComputer;
+      _stage = PairingStage.authorizing;
+      _setDiagnosisState(null);
+    });
+    final outcome = await ref.read(appProvider.notifier).loginRemoteHostWithPassword(
+          rawInput: raw,
+          kernelId: _selectedKernelId,
+          username: user,
+          password: pwd,
+          hostName: _nameCtrl.text.trim().isEmpty ? null : _nameCtrl.text.trim(),
+          allowBadCertificates: _allowBadCerts,
+          allowInsecurePublicHttp: _allowInsecurePublicHttp,
+          switchOnSuccess: widget.connectImmediately,
+          isCancelled: () => !mounted || _connectRunGen != myGen,
+          onStageChanged: (nextStage, {String? computerName}) {
+            if (!mounted || _connectRunGen != myGen) return;
+            setState(() {
+              _stage = nextStage;
+              if (computerName != null && computerName.trim().isNotEmpty) {
+                _targetComputerName = computerName.trim();
+              }
+            });
+          },
+        );
+    _finishDualConnectOutcome(outcome, raw, myGen);
+  }
+
+  Future<void> _submitDualBrowserLogin({String? providerId}) async {
+    if (_isPairingInProgress) return;
+    final raw = _addrCtrl.text.trim();
+    if (raw.isEmpty) {
+      _addrFocus.requestFocus();
+      ref.read(appProvider.notifier).showToast('请先输入远程服务器地址', tone: ToastTone.warn);
+      return;
+    }
+    final myGen = ++_connectRunGen;
+    final initialComputer = _nameCtrl.text.trim().isNotEmpty ? _nameCtrl.text.trim() : raw;
+    setState(() {
+      _verifiedHost = null;
+      _verifiedSessionCount = null;
+      _targetComputerName = initialComputer;
+      _stage = PairingStage.authorizing;
+      _setDiagnosisState(null);
+    });
+    final outcome = await ref.read(appProvider.notifier).loginRemoteHostWithBrowser(
+          rawInput: raw,
+          kernelId: _selectedKernelId,
+          providerId: providerId ?? _selectedOidcProviderId,
+          hostName: _nameCtrl.text.trim().isEmpty ? null : _nameCtrl.text.trim(),
+          allowBadCertificates: _allowBadCerts,
+          allowInsecurePublicHttp: _allowInsecurePublicHttp,
+          switchOnSuccess: widget.connectImmediately,
+          launchExternalBrowserOverride: widget.launchExternalBrowserOverride,
+          isCancelled: () => !mounted || _connectRunGen != myGen,
+          onStageChanged: (nextStage, {String? computerName}) {
+            if (!mounted || _connectRunGen != myGen) return;
+            setState(() {
+              _stage = nextStage;
+              if (computerName != null && computerName.trim().isNotEmpty) {
+                _targetComputerName = computerName.trim();
+              }
+            });
+          },
+        );
+    _finishDualConnectOutcome(outcome, raw, myGen);
+  }
+
+  Future<void> _submitDualSessionToken() async {
+    if (_isPairingInProgress) return;
+    final raw = _addrCtrl.text.trim();
+    final tok = _tokenCtrl.text.trim();
+    if (raw.isEmpty) {
+      _addrFocus.requestFocus();
+      ref.read(appProvider.notifier).showToast('请先输入远程服务器地址', tone: ToastTone.warn);
+      return;
+    }
+    if (tok.isEmpty) {
+      _tokenFocus.requestFocus();
+      ref.read(appProvider.notifier).showToast('请先输入 Deployment Session Token', tone: ToastTone.warn);
+      return;
+    }
+    final myGen = ++_connectRunGen;
+    setState(() {
+      _verifiedHost = null;
+      _verifiedSessionCount = null;
+      _targetComputerName = _nameCtrl.text.trim().isNotEmpty ? _nameCtrl.text.trim() : raw;
+      _stage = PairingStage.authorizing;
+      _setDiagnosisState(null);
+    });
+    final outcome = await ref.read(appProvider.notifier).loginRemoteHostWithSessionToken(
+          rawInput: raw,
+          kernelId: _selectedKernelId,
+          sessionToken: tok,
+          hostName: _nameCtrl.text.trim().isEmpty ? null : _nameCtrl.text.trim(),
+          allowBadCertificates: _allowBadCerts,
+          allowInsecurePublicHttp: _allowInsecurePublicHttp,
+          switchOnSuccess: widget.connectImmediately,
+          isCancelled: () => !mounted || _connectRunGen != myGen,
+          onStageChanged: (nextStage, {String? computerName}) {
+            if (!mounted || _connectRunGen != myGen) return;
+            setState(() {
+              _stage = nextStage;
+              if (computerName != null && computerName.trim().isNotEmpty) {
+                _targetComputerName = computerName.trim();
+              }
+            });
+          },
+        );
+    _finishDualConnectOutcome(outcome, raw, myGen);
+  }
+
+  Future<void> _discoverCloudInstances() async {
+    if (_discoveringCloud || _isPairingInProgress) return;
+    final portalUrl = _portalUrlCtrl.text.trim();
+    if (portalUrl.isEmpty) {
+      ref.read(appProvider.notifier).showToast('请输入云端门户地址', tone: ToastTone.warn);
+      return;
+    }
+    setState(() => _discoveringCloud = true);
+    try {
+      final res = await ref.read(appProvider.notifier).discoverCloudKernelInstances(
+            kernelId: _selectedKernelId,
+            portalBaseUrl: portalUrl,
+            allowBadCertificates: _allowBadCerts,
+            launchExternalBrowserOverride: widget.launchExternalBrowserOverride,
+          );
+      if (!mounted) return;
+      setState(() {
+        _discoveringCloud = false;
+        _cloudDiscovery = res;
+      });
+      if (res.instances.isEmpty) {
+        ref.read(appProvider.notifier).showToast('当前账号下未发现可用的云端实例', tone: ToastTone.info);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _discoveringCloud = false);
+      ref.read(appProvider.notifier).showError('发现云端实例失败', error: e);
+    }
+  }
+
+  Future<void> _connectCloudInstance(KernelCloudInstance instance) async {
+    final cloud = _cloudDiscovery;
+    if (cloud == null || _isPairingInProgress) return;
+    final myGen = ++_connectRunGen;
+    setState(() {
+      _verifiedHost = null;
+      _verifiedSessionCount = null;
+      _targetComputerName = instance.name;
+      _stage = PairingStage.authorizing;
+      _setDiagnosisState(null);
+    });
+    final outcome = await ref.read(appProvider.notifier).connectCloudKernelInstance(
+          kernelId: _selectedKernelId,
+          portalBaseUrl: _portalUrlCtrl.text.trim(),
+          portalAccessToken: cloud.portalAccessToken,
+          instance: instance,
+          allowBadCertificates: _allowBadCerts,
+          switchOnSuccess: widget.connectImmediately,
+          isCancelled: () => !mounted || _connectRunGen != myGen,
+          onStageChanged: (nextStage, {String? computerName}) {
+            if (!mounted || _connectRunGen != myGen) return;
+            setState(() {
+              _stage = nextStage;
+              if (computerName != null && computerName.trim().isNotEmpty) {
+                _targetComputerName = computerName.trim();
+              }
+            });
+          },
+        );
+    _finishDualConnectOutcome(outcome, instance.url, myGen);
+  }
+
+  void _finishDualConnectOutcome(RemoteConnectOutcome outcome, String raw, int myGen) {
+    if (!mounted || _connectRunGen != myGen) return;
+    if (outcome.cancelled) {
+      setState(() => _stage = PairingStage.idle);
+      return;
+    }
+    setState(() {
+      _applyDiagnosisFields(outcome.diagnosis, raw);
+      if (outcome.connected && outcome.host != null) {
+        _verifiedHost = outcome.host;
+        _verifiedSessionCount = outcome.sessionCount;
+        _targetComputerName = outcome.host!.name;
+        _stage = PairingStage.ready;
+      } else {
+        _stage = PairingStage.failed;
+      }
+    });
   }
 
   Future<void> _scanQrCode() async {
@@ -375,18 +724,22 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
   }
 
   Future<void> _openInAppWebLogin() async {
-    final parsed = parseRemoteHostInput(_addrCtrl.text.trim());
+    final parsed = parseRemoteHostInput(
+      _addrCtrl.text.trim(),
+      defaultDshPort: _selectedKernel.descriptor.defaultPort,
+    );
     if (parsed == null) {
-      ref.read(appProvider.notifier).showToast('请先填写或粘贴电脑连接链接', tone: ToastTone.warn);
+      ref.read(appProvider.notifier).showToast('请先填写或粘贴远程服务器地址', tone: ToastTone.warn);
       return;
     }
     final displayName =
-        _nameCtrl.text.trim().isNotEmpty ? _nameCtrl.text.trim() : (parsed.suggestedName ?? '远程电脑');
+        _nameCtrl.text.trim().isNotEmpty ? _nameCtrl.text.trim() : (parsed.suggestedName ?? '远程主机');
     final cookie = await Navigator.of(context).push<String>(
       GrassBagPageRoute<String>(
         builder: (_) => RemoteWebLoginPage(
           hostName: displayName,
           baseAddress: parsed.address,
+          kernelId: _selectedKernelId,
           allowBadCertificates: _allowBadCerts,
         ),
       ),
@@ -466,6 +819,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
       token: tokenText.isEmpty ? null : tokenText,
       pairCode: _pairCode,
       cookie: _capturedCookie,
+      kernelId: _selectedKernelId,
       allowBadCertificates: _allowBadCerts,
       allowInsecurePublicHttp: _allowInsecurePublicHttp,
       switchOnSuccess: widget.connectImmediately,
@@ -578,12 +932,22 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
           glassTier: s.glassTier,
           scanningLan: s.scanningLan,
           discoveredLanHosts: s.discoveredLanHosts,
+          kernel: s.kernel,
           kernelDesc: s.kernel.descriptor,
         ),
       ),
     );
     final ctrl = ref.read(appProvider.notifier);
     final diag = _diagnosis;
+    final remoteKernels = <AgentKernelPort>[
+      for (final k in KernelRegistry.remoteAdapters)
+        k.descriptor.kernelId == kDefaultKernelId ? slice.kernel : k,
+    ];
+    final selectedKernelIdx = remoteKernels
+        .indexWhere((k) =>
+            k.descriptor.kernelId == _selectedKernelId ||
+            (_selectedKernelId == kDefaultKernelId && identical(k, slice.kernel)))
+        .clamp(0, remoteKernels.isEmpty ? 0 : remoteKernels.length - 1);
 
     final body = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -603,7 +967,9 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      '连接电脑',
+                      _isDualLoginKernel
+                          ? '连接远程 ${_selectedKernel.descriptor.effectiveShortName}'
+                          : '连接电脑',
                       style: TextStyle(
                         fontSize: 15.5,
                         fontWeight: FontWeight.w700,
@@ -614,6 +980,32 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
                 ),
               ),
             ],
+          ),
+          const SizedBox(height: 12),
+        ],
+
+        if (remoteKernels.length > 1 &&
+            !_awaitingDeepLinkConfirm &&
+            !_isPairingInProgress &&
+            _stage != PairingStage.ready) ...[
+          GrassBagLiquidSegmentedControl(
+            key: const ValueKey('pair-kernel-segmented'),
+            labels: [
+              for (final k in remoteKernels) k.descriptor.effectiveShortName,
+            ],
+            selectedIndex: selectedKernelIdx,
+            height: 36,
+            tier: slice.glassTier,
+            onSelected: (idx) {
+              if (idx >= 0 && idx < remoteKernels.length) {
+                final picked = remoteKernels[idx];
+                _selectKernel(
+                  identical(picked, slice.kernel)
+                      ? kDefaultKernelId
+                      : picked.descriptor.kernelId,
+                );
+              }
+            },
           ),
           const SizedBox(height: 12),
         ],
@@ -665,7 +1057,13 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
           ),
         ]
         // -------------------------------------------------------------------
-        // D. Normal / Recovery first-screen pairing actions
+        // D. Dual-Mode Login flow for remote password / browser PKCE kernels
+        // -------------------------------------------------------------------
+        else if (_isDualLoginKernel) ...[
+          _buildDualLoginFlow(t, slice.glassTier, diag),
+        ]
+        // -------------------------------------------------------------------
+        // E. Normal / Recovery first-screen pairing actions (DSH)
         // -------------------------------------------------------------------
         else ...[
           // Action 1: Scan QR code on computer (mobile / macOS camera devices)
@@ -1098,6 +1496,635 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
       borderRadius: 24,
       padding: const EdgeInsets.all(15),
       child: body,
+    );
+  }
+
+  Widget _buildDualLoginFlow(
+    GrassBagTokens t,
+    GrassBagGlassTier tier,
+    RemoteHostDiagnosis? diag,
+  ) {
+    final kernel = _selectedKernel;
+    final discovery = _discovery;
+    final oidcProviders = discovery?.browserProviders ?? const <KernelAuthProviderOption>[];
+    final showPasswordSection = kernel.capabilities.passwordAuth &&
+        (discovery == null || !discovery.reachable || discovery.supportsPasswordLogin);
+    final showBrowserSection = kernel.capabilities.browserPkceAuth &&
+        (discovery == null ||
+            !discovery.reachable ||
+            discovery.supportsNativePkce ||
+            oidcProviders.isNotEmpty);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // 1. Server URL Input + One-Tap Discovery Probe
+        GrassBagTextField(
+          key: const ValueKey('dual-login-addr-input'),
+          controller: _addrCtrl,
+          focusNode: _addrFocus,
+          placeholder: kernel.formatHostAddressPlaceholder(),
+          insideGlass: true,
+          monospace: true,
+          keyboardType: TextInputType.url,
+          textInputAction: TextInputAction.next,
+          fontSize: 13,
+          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 11),
+          suffix: Padding(
+            padding: const EdgeInsets.only(right: 5),
+            child: GrassBagSpringTap(
+              key: const ValueKey('dual-login-probe-btn'),
+              enablePointerGlow: false,
+              haptic: true,
+              onTap: () {
+                if (!_discovering) {
+                  unawaited(_probeDualKernelServer(silent: false));
+                }
+              },
+              child: GrassBagFresnelGlassSurface(
+                borderRadius: 10,
+                innerWell: true,
+                interactive: !_discovering,
+                tintColor: t.primarySoft,
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (_discovering)
+                      GrassBagActivityIndicator(radius: 6.5, color: t.primary)
+                    else
+                      Icon(CupertinoIcons.antenna_radiowaves_left_right, size: 12.5, color: t.primary),
+                    const SizedBox(width: 4),
+                    Text(
+                      _discovering ? '探测中' : '探测',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: t.primary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          onChanged: (v) {
+            _allowInsecurePublicHttp = false;
+            _emitDraftChanged();
+            if (_diagnosis != null) {
+              setState(() {
+                _stage = PairingStage.idle;
+                _setDiagnosisState(null);
+              });
+            }
+            _scheduleDualDiscovery(v);
+          },
+          onSubmitted: (_) => _probeDualKernelServer(silent: false),
+        ),
+
+        // 2. Refined Liquid Glass Discovery & Reverse-Proxy Diagnostics Banner
+        if (discovery != null) ...[
+          const SizedBox(height: 10),
+          _buildDiscoveryBanner(t, tier, discovery),
+        ],
+
+        // 3. Failure Banner (429 / Wrong Password / Public HTTP / Self-Signed TLS)
+        if (diag != null && _stage == PairingStage.failed) ...[
+          const SizedBox(height: 10),
+          GrassBagStatusBanner(
+            key: const ValueKey('dual-login-failure-banner'),
+            tone: diag.kind == RemoteDiagnosisKind.insecurePublicHttp ||
+                    diag.kind == RemoteDiagnosisKind.selfSignedTls
+                ? GrassBagBannerTone.warn
+                : GrassBagBannerTone.error,
+            icon: diag.kind == RemoteDiagnosisKind.insecurePublicHttp
+                ? CupertinoIcons.exclamationmark_shield_fill
+                : CupertinoIcons.exclamationmark_triangle_fill,
+            title: diag.title,
+            message: diag.message,
+            padding: const EdgeInsets.all(12),
+            borderRadius: 16,
+            action: diag.kind == RemoteDiagnosisKind.selfSignedTls
+                ? GrassBagSecondaryGlassButton(
+                    label: '信任自签名证书并重测',
+                    icon: CupertinoIcons.checkmark_shield_fill,
+                    height: 34,
+                    tier: tier,
+                    insideGlass: true,
+                    accentForeground: true,
+                    onTap: () {
+                      setState(() {
+                        _allowBadCerts = true;
+                        _setDiagnosisState(null);
+                        _stage = PairingStage.idle;
+                      });
+                      unawaited(_probeDualKernelServer(silent: false));
+                    },
+                  )
+                : (diag.kind == RemoteDiagnosisKind.insecurePublicHttp
+                    ? GrassBagSecondaryGlassButton(
+                        label: '我已了解明文风险，允许继续',
+                        icon: CupertinoIcons.exclamationmark_shield,
+                        height: 34,
+                        tier: tier,
+                        insideGlass: true,
+                        onTap: () {
+                          setState(() {
+                            _allowInsecurePublicHttp = true;
+                            _setDiagnosisState(null);
+                            _stage = PairingStage.idle;
+                          });
+                        },
+                      )
+                    : null),
+          ),
+        ],
+
+        // 4. Dual-Mode Login Area: Native Username/Password + Browser PKCE OAuth/OIDC
+        if (showPasswordSection) ...[
+          const SizedBox(height: 12),
+          GrassBagSheetSection(
+            key: const ValueKey('dual-login-password-section'),
+            borderRadius: 18,
+            padding: const EdgeInsets.all(12),
+            children: [
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Icon(
+                        CupertinoIcons.person_crop_circle,
+                        size: 14,
+                        color: t.primary,
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        '账号密码登录',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: t.text,
+                        ),
+                      ),
+                      const Spacer(),
+                      Text(
+                        '加密存入保险库',
+                        style: TextStyle(fontSize: 11, color: t.text3),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 9),
+                  AutofillGroup(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        GrassBagTextField(
+                          key: const ValueKey('dual-login-username-input'),
+                          controller: _usernameCtrl,
+                          placeholder: '用户名',
+                          insideGlass: true,
+                          autofillHints: const [AutofillHints.username],
+                          textInputAction: TextInputAction.next,
+                          fontSize: 13.5,
+                          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10.5),
+                        ),
+                        const SizedBox(height: 8),
+                        GrassBagTextField(
+                          key: const ValueKey('dual-login-password-input'),
+                          controller: _passwordCtrl,
+                          placeholder: '密码',
+                          insideGlass: true,
+                          obscureText: _obscurePassword,
+                          autofillHints: const [AutofillHints.password],
+                          textInputAction: TextInputAction.done,
+                          fontSize: 13.5,
+                          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10.5),
+                          suffix: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () => setState(() => _obscurePassword = !_obscurePassword),
+                            child: SizedBox(
+                              width: 34,
+                              height: 34,
+                              child: Center(
+                                child: Icon(
+                                  _obscurePassword
+                                      ? CupertinoIcons.eye
+                                      : CupertinoIcons.eye_slash,
+                                  size: 15.5,
+                                  color: t.text3,
+                                ),
+                              ),
+                            ),
+                          ),
+                          onSubmitted: (_) => _submitDualPasswordLogin(),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  GrassBagPrimaryGlassButton(
+                    key: const ValueKey('dual-login-password-submit-btn'),
+                    label: '账号密码登录并连接',
+                    icon: CupertinoIcons.person_crop_circle_badge_checkmark,
+                    height: 42,
+                    tier: tier,
+                    insideGlass: true,
+                    onTap: _submitDualPasswordLogin,
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ],
+
+        if (showBrowserSection) ...[
+          const SizedBox(height: 10),
+          GrassBagSheetSection(
+            key: const ValueKey('dual-login-browser-section'),
+            borderRadius: 18,
+            padding: const EdgeInsets.all(12),
+            children: [
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Icon(CupertinoIcons.globe, size: 14, color: t.primary),
+                      const SizedBox(width: 5),
+                      Text(
+                        '浏览器登录（OAuth / OIDC / SSO）',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: t.text,
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (oidcProviders.length > 1) ...[
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final prov in oidcProviders)
+                          () {
+                            final isSelected = _selectedOidcProviderId == prov.id;
+                            final selectedAccent = t.isDark ? t.primaryHi : t.primary;
+                            return GrassBagSpringTap(
+                              key: ValueKey('dual-login-provider-${prov.id}'),
+                              haptic: true,
+                              enablePointerGlow: false,
+                              onTap: () => setState(() => _selectedOidcProviderId = prov.id),
+                              child: GrassBagFresnelGlassSurface(
+                                isPill: true,
+                                innerWell: true,
+                                paintTopSheen: false,
+                                tintColor: isSelected
+                                    ? selectedAccent.withValues(alpha: t.isDark ? 0.24 : 0.14)
+                                    : (t.isDark
+                                        ? Colors.white.withValues(alpha: 0.09)
+                                        : Colors.black.withValues(alpha: 0.055)),
+                                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5.5),
+                                child: Text(
+                                  prov.displayName,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: isSelected ? FontWeight.w600 : FontWeight.w500,
+                                    color: isSelected ? selectedAccent : t.text2,
+                                  ),
+                                ),
+                              ),
+                            );
+                          }(),
+                      ],
+                    ),
+                  ],
+                  const SizedBox(height: 9),
+                  GrassBagSecondaryGlassButton(
+                    key: const ValueKey('dual-login-browser-btn'),
+                    label: oidcProviders.length == 1
+                        ? '使用 ${oidcProviders.first.displayName} 浏览器登录'
+                        : '打开系统浏览器登录',
+                    icon: CupertinoIcons.arrow_up_right_square,
+                    height: 40,
+                    tier: tier,
+                    insideGlass: true,
+                    accentForeground: true,
+                    onTap: () => _submitDualBrowserLogin(),
+                  ),
+                  if (_supportsInAppWebLogin) ...[
+                    const SizedBox(height: 6),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: GestureDetector(
+                        key: const ValueKey('dual-login-proxy-webview-btn'),
+                        behavior: HitTestBehavior.opaque,
+                        onTap: _openInAppWebLogin,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 3, horizontal: 2),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                '处于 Cloudflare Access / 反代门禁？使用反代网页登录',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: t.text3,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                              const SizedBox(width: 2),
+                              Icon(CupertinoIcons.chevron_right, size: 11.5, color: t.text3),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ],
+          ),
+        ],
+
+        // 5. Collapsible Advanced Options (Session Token / Portal Cloud / Name / Self-Signed TLS)
+        const SizedBox(height: 8),
+        GestureDetector(
+          key: const ValueKey('dual-login-advanced-toggle'),
+          behavior: HitTestBehavior.opaque,
+          onTap: () => setState(() => _showDualAdvanced = !_showDualAdvanced),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 2),
+            child: Row(
+              children: [
+                Icon(
+                  _showDualAdvanced ? CupertinoIcons.chevron_down : CupertinoIcons.chevron_right,
+                  size: 11.5,
+                  color: t.text3,
+                ),
+                const SizedBox(width: 5),
+                Text(
+                  '高级选项（Session Token / 云端实例 / 自签名证书）',
+                  style: TextStyle(fontSize: 12, color: t.text3, fontWeight: FontWeight.w500),
+                ),
+              ],
+            ),
+          ),
+        ),
+        GrassBagSmoothDisclosure(
+          expanded: _showDualAdvanced,
+          fade: false,
+          child: !_showDualAdvanced
+              ? const SizedBox.shrink()
+              : Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      GrassBagTextField(
+                        key: const ValueKey('dual-login-session-token-input'),
+                        controller: _tokenCtrl,
+                        focusNode: _tokenFocus,
+                        placeholder: 'Deployment Session Token（选填）',
+                        insideGlass: true,
+                        monospace: true,
+                        obscureText: _obscureToken,
+                        fontSize: 13,
+                        padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
+                        suffix: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () => setState(() => _obscureToken = !_obscureToken),
+                          child: SizedBox(
+                            width: 34,
+                            height: 34,
+                            child: Center(
+                              child: Icon(
+                                _obscureToken ? CupertinoIcons.eye : CupertinoIcons.eye_slash,
+                                size: 15,
+                                color: t.text3,
+                              ),
+                            ),
+                          ),
+                        ),
+                        onSubmitted: (_) => _submitDualSessionToken(),
+                      ),
+                      const SizedBox(height: 8),
+                      GrassBagSecondaryGlassButton(
+                        key: const ValueKey('dual-login-session-token-btn'),
+                        label: '使用 Session Token 连接',
+                        icon: CupertinoIcons.lock_shield_fill,
+                        height: 38,
+                        tier: tier,
+                        insideGlass: true,
+                        onTap: _submitDualSessionToken,
+                      ),
+                      if (kernel.capabilities.portalCloudAuth) ...[
+                        const SizedBox(height: 10),
+                        GrassBagTextField(
+                          key: const ValueKey('dual-login-portal-url-input'),
+                          controller: _portalUrlCtrl,
+                          placeholder: '云端门户地址',
+                          insideGlass: true,
+                          monospace: true,
+                          fontSize: 12.5,
+                          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9.5),
+                        ),
+                        const SizedBox(height: 7),
+                        GrassBagSecondaryGlassButton(
+                          key: const ValueKey('dual-login-cloud-portal-btn'),
+                          label: _discoveringCloud ? '正在发现云端实例…' : '一键发现云端实例',
+                          icon: CupertinoIcons.cloud_download,
+                          height: 38,
+                          tier: tier,
+                          insideGlass: true,
+                          accentForeground: true,
+                          enabled: !_discoveringCloud,
+                          onTap: _discoveringCloud ? null : _discoverCloudInstances,
+                        ),
+                        if (_cloudDiscovery != null && _cloudDiscovery!.instances.isNotEmpty) ...[
+                          const SizedBox(height: 8),
+                          GrassBagSheetSection(
+                            borderRadius: 14,
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                            children: [
+                              for (final inst in _cloudDiscovery!.instances)
+                                GrassBagListTile(
+                                  leading: GrassBagSquircleIcon(
+                                    icon: CupertinoIcons.cloud_fill,
+                                    color: t.primary,
+                                    size: 30,
+                                    iconSize: 14,
+                                  ),
+                                  title: Text(
+                                    inst.name,
+                                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: t.text),
+                                  ),
+                                  subtitle: Text(
+                                    '${inst.url}${inst.status.isNotEmpty && inst.status != 'unknown' ? ' · ${inst.status}' : ''}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(fontFamily: 'monospace', fontSize: 11, color: t.text3),
+                                  ),
+                                  trailing: GrassBagSecondaryGlassButton(
+                                    label: '连接',
+                                    height: 28,
+                                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                                    tier: tier,
+                                    insideGlass: true,
+                                    accentForeground: true,
+                                    onTap: () => _connectCloudInstance(inst),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ],
+                      ],
+                      const SizedBox(height: 8),
+                      GrassBagTextField(
+                        controller: _nameCtrl,
+                        placeholder: '备注名（选填，如：云端工作站）',
+                        insideGlass: true,
+                        fontSize: 13,
+                        padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
+                        onChanged: (_) => _emitDraftChanged(),
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              '信任自签名 HTTPS 证书',
+                              style: TextStyle(fontSize: 12, color: t.text2),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          GrassBagGlassSwitch(
+                            key: const ValueKey('dual-login-self-signed-switch'),
+                            value: _allowBadCerts,
+                            tier: tier,
+                            onChanged: (v) {
+                              setState(() {
+                                _allowBadCerts = v;
+                                _setDiagnosisState(null);
+                              });
+                              _emitDraftChanged();
+                              if (_addrCtrl.text.trim().isNotEmpty) {
+                                unawaited(_probeDualKernelServer(silent: true));
+                              }
+                            },
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildDiscoveryBanner(
+    GrassBagTokens t,
+    GrassBagGlassTier tier,
+    KernelRemoteDiscovery discovery,
+  ) {
+    final hasError = discovery.diagnostics
+        .any((d) => d.severity == KernelDiagnosticSeverity.error);
+    final hasWarn = discovery.diagnostics
+        .any((d) => d.severity == KernelDiagnosticSeverity.warning);
+    final tint = !discovery.reachable || hasError
+        ? t.errSoft
+        : (hasWarn ? t.warnSoft : t.okSoft);
+    final accent = !discovery.reachable || hasError
+        ? t.err
+        : (hasWarn ? t.warn : t.ok);
+    final methodBadges = <String>[
+      if (discovery.supportsPasswordLogin) '账号密码',
+      if (discovery.supportsNativePkce) '浏览器 OAuth',
+      if (discovery.isSessionTokenOnly) 'Session Token',
+    ];
+    final cleanVersion = discovery.version.trim();
+    final summaryText = discovery.reachable
+        ? '已探测到 ${_selectedKernel.descriptor.effectiveShortName}'
+            '${(discovery.hostName ?? '').trim().isNotEmpty ? '（${discovery.hostName!.trim()}）' : ''}'
+        : '暂时无法连通远程服务器';
+    return GrassBagFresnelGlassSurface(
+      key: const ValueKey('dual-login-discovery-banner'),
+      borderRadius: 16,
+      innerWell: true,
+      tintColor: tint,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Icon(
+                discovery.reachable
+                    ? (hasWarn
+                        ? CupertinoIcons.exclamationmark_circle_fill
+                        : CupertinoIcons.checkmark_seal_fill)
+                    : CupertinoIcons.wifi_exclamationmark,
+                size: 14.5,
+                color: accent,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  summaryText,
+                  style: TextStyle(
+                    fontSize: 12.2,
+                    fontWeight: FontWeight.w600,
+                    color: accent,
+                  ),
+                ),
+              ),
+              if (discovery.latencyMs != null)
+                Text(
+                  '${discovery.latencyMs}ms',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontFamily: 'monospace',
+                    color: accent.withValues(alpha: 0.85),
+                  ),
+                ),
+            ],
+          ),
+          if (discovery.reachable && (cleanVersion.isNotEmpty || methodBadges.isNotEmpty)) ...[
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 5,
+              runSpacing: 4,
+              children: [
+                if (cleanVersion.isNotEmpty)
+                  GrassBagKernelBadge(
+                    label: cleanVersion.startsWith('v') ? cleanVersion : 'v$cleanVersion',
+                    compact: true,
+                  ),
+                for (final badge in methodBadges)
+                  GrassBagKernelBadge(label: badge, compact: true),
+              ],
+            ),
+          ],
+          for (final item in discovery.diagnostics) ...[
+            const SizedBox(height: 6),
+            Text(
+              '• ${item.title}：${item.message}',
+              style: TextStyle(
+                fontSize: 11.5,
+                height: 1.4,
+                color: item.severity == KernelDiagnosticSeverity.error
+                    ? t.err
+                    : (item.severity == KernelDiagnosticSeverity.warning
+                        ? t.warn
+                        : t.text2),
+              ),
+            ),
+          ],
+        ],
+      ),
     );
   }
 

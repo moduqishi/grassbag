@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:gbridge_client/gbridge_client.dart';
 import 'package:hermes_client/hermes_client.dart';
 
@@ -629,6 +631,7 @@ class HermesKernelStream implements AgentKernelStream {
         );
         return;
 
+      case HermesNotificationMethods.reasoningStarted:
       case HermesNotificationMethods.reasoningDelta:
       case HermesNotificationMethods.reasoningAvailable:
       case HermesNotificationMethods.thinkingDelta:
@@ -1159,7 +1162,7 @@ class HermesKernelStream implements AgentKernelStream {
     if (!_client.gateway.isConnected) return false;
     try {
       final res = await _client.gateway.ping().timeout(timeout);
-      return res['pong'] == true || res.isNotEmpty;
+      return res['ok'] == true || res['pong'] == true || res.isNotEmpty;
     } catch (_) {
       return false;
     }
@@ -1231,6 +1234,12 @@ class HermesKernelClient
           initialCredentials: initialBundle,
           httpTimeout: config.timeout ?? const Duration(seconds: 25),
           clientName: config.clientId,
+          clientPlatform: kIsWeb
+              ? 'webapp'
+              : (defaultTargetPlatform == TargetPlatform.android ||
+                      defaultTargetPlatform == TargetPlatform.iOS)
+                  ? 'mobile'
+                  : 'desktop',
           autoReconnect: config.autoReconnect,
           random: config.reconnectRandom,
           onCredentialsChanged: _handleCredentialsChanged,
@@ -1524,12 +1533,17 @@ class HermesKernelClient
         _activeProfile = hostIdentity.profile;
       }
 
+      final statusRaw = discovery.status?.raw ?? const <String, dynamic>{};
       final hostName = (hostIdentity?.hostname.isNotEmpty == true)
           ? hostIdentity!.hostname
-          : endpoint.baseUri!.host;
+          : ((statusRaw['hostname']?.toString().trim().isNotEmpty == true)
+              ? statusRaw['hostname'].toString().trim()
+              : endpoint.baseUri!.host);
       final installId = (hostIdentity?.installId.isNotEmpty == true)
           ? hostIdentity!.installId
-          : 'hermes-${endpoint.baseUri!.host}';
+          : ((statusRaw['install_id']?.toString().trim().isNotEmpty == true)
+              ? statusRaw['install_id'].toString().trim()
+              : 'hermes-${endpoint.baseUri!.host}');
 
       final caps = _buildCapabilities(
         version: version,
@@ -1541,7 +1555,16 @@ class HermesKernelClient
 
       Map<String, dynamic>? bootstrapPayload;
       if (includeBootstrap) {
-        bootstrapPayload = await getBootstrap(includeArchived: true);
+        bootstrapPayload = await getBootstrap(includeArchived: true).timeout(
+          const Duration(seconds: 12),
+          onTimeout: () => _buildBootstrapPayload(
+            caps: caps,
+            sessions: const <SessionSummary>[],
+            workspaces: const <String, dynamic>{'workspaces': <Object>[]},
+            models: const <String, dynamic>{},
+            account: const <String, dynamic>{},
+          ),
+        );
       }
 
       return HostProbeFull(caps, bootstrapPayload: bootstrapPayload);
@@ -1565,11 +1588,17 @@ class HermesKernelClient
     return _wrapErrors(() async {
       final results = await Future.wait<Object?>(<Future<Object?>>[
         listSessions(includeArchived: includeArchived)
+            .timeout(const Duration(seconds: 8))
             .catchError((_) => const <SessionSummary>[]),
         listWorkspaces()
+            .timeout(const Duration(seconds: 8))
             .catchError((_) => const <String, dynamic>{'workspaces': <Object>[]}),
-        getModels().catchError((_) => const <String, dynamic>{}),
-        getAccount(fast: true).catchError((_) => const <String, dynamic>{}),
+        getModels()
+            .timeout(const Duration(seconds: 8))
+            .catchError((_) => const <String, dynamic>{}),
+        getAccount(fast: true)
+            .timeout(const Duration(seconds: 6))
+            .catchError((_) => const <String, dynamic>{}),
       ]);
 
       final sessions = results[0] as List<SessionSummary>;
@@ -1583,7 +1612,24 @@ class HermesKernelClient
             installId: 'hermes-${endpoint.baseUri!.host}',
           );
 
-      return <String, dynamic>{
+      return _buildBootstrapPayload(
+        caps: caps,
+        sessions: sessions,
+        workspaces: workspaces,
+        models: models,
+        account: account,
+      );
+    });
+  }
+
+  static Map<String, dynamic> _buildBootstrapPayload({
+    required Capabilities caps,
+    required List<SessionSummary> sessions,
+    required Map<String, dynamic> workspaces,
+    required Map<String, dynamic> models,
+    required Map<String, dynamic> account,
+  }) =>
+      <String, dynamic>{
         'capabilities': <String, dynamic>{
           'v': caps.v,
           'bridgeVersion': caps.bridgeVersion,
@@ -1616,8 +1662,6 @@ class HermesKernelClient
         'accountOk': true,
         'account': account,
       };
-    });
-  }
 
   @override
   Future<OverviewSnapshot> getOverview() async {
@@ -1740,14 +1784,19 @@ class HermesKernelClient
           );
           final rawRecents =
               sidebar.data['recents'] ?? sidebar.data['sessions'];
-          if (rawRecents is List && rawRecents.isNotEmpty) {
-            return asJsonMapList(rawRecents)
+          // Real `hermes_cli/web_routers/profiles.py` returns
+          // `{"recents": {"sessions": [...]}, "cron": {"sessions": [...]}, ...}`.
+          final Object? sessionRows = rawRecents is Map
+              ? (rawRecents['sessions'] ?? rawRecents['items'])
+              : rawRecents;
+          if (sessionRows is List && sessionRows.isNotEmpty) {
+            return asJsonMapList(sessionRows)
                 .map(HermesSession.fromJson)
                 .map(_mapSessionSummary)
                 .toList(growable: false);
           }
         } on HermesException catch (e) {
-          if (!e.isNotFound) rethrow;
+          if (e.isUnauthorized || e.isForbidden) rethrow;
         }
       }
 
@@ -1776,23 +1825,45 @@ class HermesKernelClient
     return _wrapErrors(() async {
       final resolvedCwd = cwd ?? (workspaceId != null ? _workspaceCwdById[workspaceId] : null);
       if (_client.gateway.isConnected) {
-        final res = await _client.gateway.requestMap(
-          'session.create',
-          <String, dynamic>{
-            if (_activeProfile != null) 'profile': _activeProfile,
-            'source': 'desktop',
-            if (workspaceId != null && workspaceId.isNotEmpty)
-              'project_id': workspaceId,
-            if (resolvedCwd != null && resolvedCwd.isNotEmpty)
-              'cwd': resolvedCwd,
-            if (title != null && title.isNotEmpty) 'title': title,
-            if (provider != null && provider.isNotEmpty) 'provider': provider,
-            if (model != null && model.isNotEmpty) 'model': model,
-            if (reasoningEffort != null && reasoningEffort.isNotEmpty)
-              'reasoning_effort': reasoningEffort,
-            if (ephemeral) 'close_on_disconnect': true,
-          },
-        );
+        final isCanonical = _client.gateway.lastReady?.sessionAuthority == true;
+        final createParams = <String, dynamic>{
+          if (_activeProfile != null) 'profile': _activeProfile,
+          // Official `CanonicalCreateParams` only permits cli|tui|gui|acp|tool|oneshot.
+          'source': 'gui',
+          if (workspaceId != null && workspaceId.isNotEmpty)
+            'project_id': workspaceId,
+          if (resolvedCwd != null && resolvedCwd.isNotEmpty) 'cwd': resolvedCwd,
+          if (title != null && title.isNotEmpty) 'title': title,
+          if (provider != null && provider.isNotEmpty) 'provider': provider,
+          if (model != null && model.isNotEmpty) 'model': model,
+          if (reasoningEffort != null && reasoningEffort.isNotEmpty)
+            (isCanonical ? 'reasoning' : 'reasoning_effort'): reasoningEffort,
+          if (!isCanonical && ephemeral) 'close_on_disconnect': true,
+        };
+        Map<String, dynamic> res;
+        try {
+          res = await _client.gateway.requestMap('session.create', createParams);
+        } on HermesException catch (e) {
+          if (e.rpcCode == 4000 || e.rpcCode == 4001) {
+            // Retry with minimal universal `session.create` parameters if an older
+            // gateway rejects an optional field.
+            res = await _client.gateway.requestMap(
+              'session.create',
+              <String, dynamic>{
+                if (_activeProfile != null) 'profile': _activeProfile,
+                'source': 'gui',
+                if (resolvedCwd != null && resolvedCwd.isNotEmpty)
+                  'cwd': resolvedCwd,
+                if (title != null && title.isNotEmpty) 'title': title,
+                if (provider != null && provider.isNotEmpty)
+                  'provider': provider,
+                if (model != null && model.isNotEmpty) 'model': model,
+              },
+            );
+          } else {
+            rethrow;
+          }
+        }
         final sid = (res['session_id'] ??
                 res['stored_session_id'] ??
                 res['id'] ??
@@ -3454,8 +3525,9 @@ class HermesKernelClient
               ? <String, String>{'profile': _activeProfile!}
               : null,
           body: <String, dynamic>{
+            'scope': 'main',
+            'provider': provider ?? '',
             'model': model,
-            if (provider != null && provider.isNotEmpty) 'provider': provider,
             if (reasoning != null && reasoning.isNotEmpty)
               'reasoning_effort': reasoning,
           },
@@ -4220,11 +4292,21 @@ class HermesKernelClient
     );
   }
 
+  static int? _parseHermesTimestampMs(String? raw) {
+    if (raw == null) return null;
+    final clean = raw.trim();
+    if (clean.isEmpty) return null;
+    final numVal = num.tryParse(clean);
+    if (numVal != null) {
+      // Real Hermes emits float/int epoch seconds (e.g. 1744000000.123).
+      return numVal >= 100000000000 ? numVal.round() : (numVal * 1000).round();
+    }
+    return DateTime.tryParse(clean)?.millisecondsSinceEpoch;
+  }
+
   static SessionSummary _mapSessionSummary(HermesSession s) {
-    final parsedUpdated =
-        s.updatedAt != null ? DateTime.tryParse(s.updatedAt!) : null;
-    final updatedMs = parsedUpdated?.millisecondsSinceEpoch ??
-        int.tryParse(s.updatedAt ?? '');
+    final updatedMs = _parseHermesTimestampMs(s.updatedAt) ??
+        _parseHermesTimestampMs(s.createdAt);
     return SessionSummary(
       id: s.id,
       title: s.title.trim().isNotEmpty ? s.title.trim() : '新对话',
@@ -4290,9 +4372,7 @@ class HermesKernelClient
       final role = m.role.toLowerCase();
       if (role == 'user') {
         flushTurn();
-        final createdAt = m.createdAt != null
-            ? DateTime.tryParse(m.createdAt!)?.millisecondsSinceEpoch
-            : null;
+        final createdAt = _parseHermesTimestampMs(m.createdAt);
         currentUser = NormalizedUserMessage(
           id: m.id.isNotEmpty ? m.id : 'u-${m.rowId ?? turnSeq}',
           text: m.content,

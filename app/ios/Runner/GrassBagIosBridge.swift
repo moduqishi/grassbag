@@ -2702,7 +2702,8 @@ final class GrassBagIosBridge: NSObject,
   UINavigationControllerDelegate,
   AVSpeechSynthesizerDelegate,
   UNUserNotificationCenterDelegate,
-  CLLocationManagerDelegate
+  CLLocationManagerDelegate,
+  SFSafariViewControllerDelegate
 {
   static let shared = GrassBagIosBridge()
 
@@ -2715,6 +2716,7 @@ final class GrassBagIosBridge: NSObject,
   private var pendingScriptingImports: [[String: Any]] = []
   private var pendingPickerResult: FlutterResult?
   private weak var activeAuthSafariVc: SFSafariViewController?
+  private var suppressingAuthSafariDismissEvent: Bool = false
   private weak var activeMenuAnchor: IosAnchorMenuButton?
   private var pendingContextMenuResolve: ((String?) -> Void)?
   private var activeMenuToken: UUID?
@@ -3047,8 +3049,10 @@ final class GrassBagIosBridge: NSObject,
           config.entersReaderIfAvailable = false
           config.barCollapsingEnabled = false
           let safari = SFSafariViewController(url: url, configuration: config)
+          safari.delegate = self
           safari.dismissButtonStyle = .cancel
           safari.modalPresentationStyle = .pageSheet
+          self.suppressingAuthSafariDismissEvent = false
           self.activeAuthSafariVc = safari
           presenter.present(safari, animated: true) {
             result(true)
@@ -3064,12 +3068,15 @@ final class GrassBagIosBridge: NSObject,
           return
         }
         if let safari = self.activeAuthSafariVc, !safari.isBeingDismissed {
+          self.suppressingAuthSafariDismissEvent = true
           self.activeAuthSafariVc = nil
           safari.dismiss(animated: true) {
+            self.suppressingAuthSafariDismissEvent = false
             result(true)
           }
         } else {
           self.activeAuthSafariVc = nil
+          self.suppressingAuthSafariDismissEvent = false
           result(false)
         }
       }
@@ -6813,5 +6820,18 @@ extension GrassBagIosBridge: IosNativeOffloadDelegate {
       screen.brightness = CGFloat(clamped)
     }
     result(["ok": true, "brightness": clamped])
+  }
+
+  // MARK: - SFSafariViewControllerDelegate
+
+  func safariViewControllerDidFinish(_ controller: SFSafariViewController) {
+    let wasSuppressed = suppressingAuthSafariDismissEvent
+    if activeAuthSafariVc === controller {
+      activeAuthSafariVc = nil
+    }
+    suppressingAuthSafariDismissEvent = false
+    if !wasSuppressed {
+      emitEvent("auth.browser_dismissed", data: ["reason": "user_cancelled"])
+    }
   }
 }

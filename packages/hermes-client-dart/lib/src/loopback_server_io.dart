@@ -50,11 +50,23 @@ class HermesLoopbackCallbackServer {
   }
 
   /// Waits for a valid callback matching [expectedState], rejecting forged states
-  /// and automatically shutting down the socket on completion or [timeout].
+  /// and automatically shutting down the socket on completion, cancellation, or [timeout].
+  ///
+  /// Matches official `NousResearch/hermes-agent` (`native-oauth-login.ts`):
+  /// - Default timeout is 5 minutes;
+  /// - Stray/prefetched requests with a mismatched `state` receive HTTP 400 and
+  ///   are ignored by default (`failOnStateMismatch: false`) so the login continues
+  ///   waiting for the legitimate browser redirect;
+  /// - Passing [cancelSignal] immediately closes the loopback listener and aborts
+  ///   with `hermes/login_cancelled` (HTTP 499);
+  /// - Passing [returnAppUri] (e.g. `grassbag://auth/done`) triggers an automatic
+  ///   app return redirect + clickable fallback button on mobile browsers / Custom Tabs.
   Future<HermesLoopbackCallbackResult> waitForCallback({
     required String expectedState,
-    Duration timeout = const Duration(minutes: 3),
-    bool failOnStateMismatch = true,
+    Duration timeout = const Duration(minutes: 5),
+    bool failOnStateMismatch = false,
+    Future<void>? cancelSignal,
+    String? returnAppUri,
   }) async {
     if (_closed) {
       throw const HermesException(
@@ -94,6 +106,24 @@ class HermesLoopbackCallbackServer {
       if (!completer.isCompleted) {
         completer.complete(result);
       }
+    }
+
+    if (cancelSignal != null) {
+      unawaited(
+        cancelSignal.then((_) {
+          return finishError(const HermesException(
+            status: 499,
+            code: 'hermes/login_cancelled',
+            message: 'Browser login was cancelled',
+          ));
+        }, onError: (_) {
+          return finishError(const HermesException(
+            status: 499,
+            code: 'hermes/login_cancelled',
+            message: 'Browser login was cancelled',
+          ));
+        }),
+      );
     }
 
     timer = Timer(timeout, () {
@@ -172,7 +202,8 @@ class HermesLoopbackCallbackServer {
           req.response,
           HttpStatus.ok,
           title: '登录成功 / Sign-in Complete',
-          body: '已安全完成 Hermes 授权，你现在可以关闭此页面并返回 GrassBag。',
+          body: '已安全完成授权，正在自动返回 GrassBag…如未自动跳转，请点击下方按钮或关闭此页面。',
+          returnAppUri: returnAppUri,
         );
         await finishSuccess(HermesLoopbackCallbackResult(code: code, state: state));
       } catch (e) {
@@ -193,29 +224,46 @@ class HermesLoopbackCallbackServer {
     int statusCode, {
     required String title,
     required String body,
+    String? returnAppUri,
   }) async {
     response.statusCode = statusCode;
     response.headers.contentType = ContentType.html;
     response.headers.set('Cache-Control', 'no-store');
     final escapedTitle = const HtmlEscape().convert(title);
     final escapedBody = const HtmlEscape().convert(body);
+    final cleanReturnUri = returnAppUri?.trim();
+    final hasReturnUri = cleanReturnUri != null &&
+        cleanReturnUri.isNotEmpty &&
+        RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*://').hasMatch(cleanReturnUri);
+    final escapedReturnAttr = hasReturnUri
+        ? const HtmlEscape(HtmlEscapeMode.attribute).convert(cleanReturnUri)
+        : '';
+    final jsReturnLiteral = hasReturnUri ? jsonEncode(cleanReturnUri) : '';
+    final redirectMeta = hasReturnUri
+        ? '\n  <meta http-equiv="refresh" content="0;url=$escapedReturnAttr" />'
+        : '';
+    final actionBlock = hasReturnUri
+        ? '\n    <div style="margin-top:20px"><a class="btn" href="$escapedReturnAttr">返回 GrassBag</a></div>'
+            '\n    <script>try{window.location.replace($jsReturnLiteral);}catch(_){}</script>'
+        : '';
     response.write('''<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />$redirectMeta
   <title>$escapedTitle</title>
   <style>
     body{font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;background:#0e141b;color:#f3f6fa}
     .card{max-width:420px;padding:28px 32px;border-radius:20px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.14);text-align:center}
     h1{font-size:19px;margin:0 0 10px}
     p{font-size:14px;line-height:1.55;margin:0;color:#c2ccd8}
+    .btn{display:inline-block;padding:10px 22px;border-radius:12px;background:#2f81f7;color:#fff;text-decoration:none;font-size:14px;font-weight:600}
   </style>
 </head>
 <body>
   <div class="card">
     <h1>$escapedTitle</h1>
-    <p>$escapedBody</p>
+    <p>$escapedBody</p>$actionBlock
   </div>
 </body>
 </html>''');

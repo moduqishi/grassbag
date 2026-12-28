@@ -118,10 +118,18 @@ class HermesIoHttpTransport extends HermesHttpTransport {
       final cacheKey = uri.toString();
       final cached =
           (useEtagCache && method.toUpperCase() == 'GET') ? etagCache.get(cacheKey) : null;
+      final deadline = DateTime.now().add(effectiveTimeout);
+      Duration remainingBudget() {
+        final left = deadline.difference(DateTime.now());
+        if (left <= Duration.zero) {
+          throw TimeoutException('Total request deadline exceeded', effectiveTimeout);
+        }
+        return left;
+      }
 
       HttpClientRequest? req;
       try {
-        req = await _client.openUrl(method.toUpperCase(), uri).timeout(effectiveTimeout);
+        req = await _client.openUrl(method.toUpperCase(), uri).timeout(remainingBudget());
         req.followRedirects = followRedirects;
 
         if (includeAuth) {
@@ -148,16 +156,19 @@ class HermesIoHttpTransport extends HermesHttpTransport {
           req.add(bodyBytes);
         }
 
-        final res = await req.close().timeout(effectiveTimeout);
+        final res = await req.close().timeout(remainingBudget());
         final resHeaders = <String, List<String>>{};
         res.headers.forEach((name, values) {
           resHeaders[name.toLowerCase()] = List<String>.unmodifiable(values);
         });
 
         final chunks = BytesBuilder(copy: false);
-        await for (final chunk in res.timeout(effectiveTimeout)) {
-          chunks.add(chunk);
-        }
+        await () async {
+          await for (final chunk in res) {
+            chunks.add(chunk);
+          }
+        }()
+            .timeout(remainingBudget());
         final resBytes = chunks.takeBytes();
 
         if (res.statusCode == HttpStatus.notModified && cached != null) {

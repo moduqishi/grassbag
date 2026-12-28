@@ -120,6 +120,7 @@ void main() {
         final waitFuture = server.waitForCallback(
           expectedState: 'expected-state-xyz',
           timeout: const Duration(seconds: 2),
+          failOnStateMismatch: true,
         );
         // Attach matcher immediately before triggering HTTP request to avoid unhandled error zone race
         final expectation = expectLater(

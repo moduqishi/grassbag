@@ -131,7 +131,8 @@ class RemoteHostConnectCard extends ConsumerStatefulWidget {
   ConsumerState<RemoteHostConnectCard> createState() => _RemoteHostConnectCardState();
 }
 
-class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
+class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard>
+    with WidgetsBindingObserver {
   final TextEditingController _addrCtrl = TextEditingController();
   final TextEditingController _nameCtrl = TextEditingController();
   final TextEditingController _tokenCtrl = TextEditingController();
@@ -183,6 +184,11 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
   ManagedHost? _verifiedHost;
   int? _verifiedSessionCount;
   int _connectRunGen = 0;
+  Completer<void>? _activeAuthCancelCompleter;
+  Completer<void>? _cloudDiscoveryCancelCompleter;
+  bool _awaitingBrowserCallback = false;
+  bool _returnedFromBrowserWithoutCallback = false;
+  String? _progressSubStatus;
 
   bool get _isPairingInProgress =>
       _stage == PairingStage.connecting ||
@@ -227,6 +233,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _selectedKernelId = KernelRegistry.normalizeKernelId(widget.initialKernelId);
     _discovery = widget.initialDiscovery;
     final initialOidc = _discovery?.browserProviders ?? const <KernelAuthProviderOption>[];
@@ -304,9 +311,67 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed &&
+        mounted &&
+        _awaitingBrowserCallback &&
+        _stage == PairingStage.authorizing) {
+      setState(() {
+        _returnedFromBrowserWithoutCallback = true;
+        _progressSubStatus =
+            '已切回 GrassBag，但尚未收到系统浏览器回跳回调。可点击下方改用「应用内浏览器登录」或取消重试。';
+      });
+    }
+  }
+
+  void _completeActiveAuthCancel() {
+    final c = _activeAuthCancelCompleter;
+    _activeAuthCancelCompleter = null;
+    if (c != null && !c.isCompleted) {
+      c.complete();
+    }
+    _awaitingBrowserCallback = false;
+    _returnedFromBrowserWithoutCallback = false;
+    _progressSubStatus = null;
+  }
+
+  void _completeCloudDiscoveryCancel() {
+    final c = _cloudDiscoveryCancelCompleter;
+    _cloudDiscoveryCancelCompleter = null;
+    if (c != null && !c.isCompleted) {
+      c.complete();
+    }
+  }
+
+  Future<Uri?> _runInAppPkceBrowser(
+    Uri authorizeUri,
+    String redirectPrefix, {
+    required String hostLabel,
+  }) async {
+    if (!mounted) return null;
+    final callbackUrl = await Navigator.of(context).push<String>(
+      GrassBagPageRoute<String>(
+        builder: (_) => RemoteWebLoginPage(
+          hostName: hostLabel,
+          baseAddress: authorizeUri.toString(),
+          kernelId: _selectedKernelId,
+          allowBadCertificates: _allowBadCerts,
+          interceptRedirectPrefix: redirectPrefix,
+          statusHint: '请在应用内完成登录授权，通过后将自动返回',
+        ),
+      ),
+    );
+    if (callbackUrl == null || callbackUrl.trim().isEmpty) return null;
+    return Uri.tryParse(callbackUrl.trim());
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _connectRunGen++;
     _discoveryGen++;
+    _completeActiveAuthCancel();
+    _completeCloudDiscoveryCancel();
     _discoveryDebounce?.cancel();
     _addrCtrl.dispose();
     _nameCtrl.dispose();
@@ -425,38 +490,64 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
       return;
     }
     final myGen = ++_connectRunGen;
+    _completeActiveAuthCancel();
     final initialComputer = _nameCtrl.text.trim().isNotEmpty ? _nameCtrl.text.trim() : raw;
     setState(() {
       _verifiedHost = null;
       _verifiedSessionCount = null;
       _targetComputerName = initialComputer;
       _stage = PairingStage.authorizing;
+      _progressSubStatus = '正在验证账号密码并签发会话凭证…';
       _setDiagnosisState(null);
     });
-    final outcome = await ref.read(appProvider.notifier).loginRemoteHostWithPassword(
-          rawInput: raw,
-          kernelId: _selectedKernelId,
-          username: user,
-          password: pwd,
-          hostName: _nameCtrl.text.trim().isEmpty ? null : _nameCtrl.text.trim(),
-          allowBadCertificates: _allowBadCerts,
-          allowInsecurePublicHttp: _allowInsecurePublicHttp,
-          switchOnSuccess: widget.connectImmediately,
-          isCancelled: () => !mounted || _connectRunGen != myGen,
-          onStageChanged: (nextStage, {String? computerName}) {
-            if (!mounted || _connectRunGen != myGen) return;
-            setState(() {
-              _stage = nextStage;
-              if (computerName != null && computerName.trim().isNotEmpty) {
-                _targetComputerName = computerName.trim();
-              }
-            });
-          },
-        );
-    _finishDualConnectOutcome(outcome, raw, myGen);
+    try {
+      final outcome = await ref.read(appProvider.notifier).loginRemoteHostWithPassword(
+            rawInput: raw,
+            kernelId: _selectedKernelId,
+            username: user,
+            password: pwd,
+            hostName: _nameCtrl.text.trim().isEmpty ? null : _nameCtrl.text.trim(),
+            allowBadCertificates: _allowBadCerts,
+            allowInsecurePublicHttp: _allowInsecurePublicHttp,
+            switchOnSuccess: widget.connectImmediately,
+            isCancelled: () => !mounted || _connectRunGen != myGen,
+            onStageChanged: (nextStage, {String? computerName}) {
+              if (!mounted || _connectRunGen != myGen) return;
+              setState(() {
+                _stage = nextStage;
+                if (nextStage == PairingStage.openingSession) {
+                  _progressSubStatus = '正在建立实时网关连接并拉取会话…';
+                }
+                if (computerName != null && computerName.trim().isNotEmpty) {
+                  _targetComputerName = computerName.trim();
+                }
+              });
+            },
+          );
+      _finishDualConnectOutcome(outcome, raw, myGen);
+    } catch (e) {
+      if (!mounted || _connectRunGen != myGen) return;
+      _finishDualConnectOutcome(
+        RemoteConnectOutcome(
+          diagnosis: RemoteHostDiagnosis(
+            kind: RemoteDiagnosisKind.needsAuth,
+            title: '账号密码登录失败',
+            message: GrassBagController.formatReadableError(e),
+            technicalDetail: e.toString(),
+            normalizedAddress: raw,
+          ),
+          connected: false,
+        ),
+        raw,
+        myGen,
+      );
+    }
   }
 
-  Future<void> _submitDualBrowserLogin({String? providerId}) async {
+  Future<void> _submitDualBrowserLogin({
+    String? providerId,
+    bool inAppWebView = false,
+  }) async {
     if (_isPairingInProgress) return;
     final raw = _addrCtrl.text.trim();
     if (raw.isEmpty) {
@@ -465,35 +556,80 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
       return;
     }
     final myGen = ++_connectRunGen;
+    _completeActiveAuthCancel();
+    final cancelCompleter = Completer<void>();
+    _activeAuthCancelCompleter = cancelCompleter;
     final initialComputer = _nameCtrl.text.trim().isNotEmpty ? _nameCtrl.text.trim() : raw;
     setState(() {
       _verifiedHost = null;
       _verifiedSessionCount = null;
       _targetComputerName = initialComputer;
       _stage = PairingStage.authorizing;
+      _awaitingBrowserCallback = !inAppWebView;
+      _returnedFromBrowserWithoutCallback = false;
+      _progressSubStatus = inAppWebView
+          ? '正在应用内浏览器完成授权…'
+          : '正在等待系统浏览器完成授权并返回…';
       _setDiagnosisState(null);
     });
-    final outcome = await ref.read(appProvider.notifier).loginRemoteHostWithBrowser(
-          rawInput: raw,
-          kernelId: _selectedKernelId,
-          providerId: providerId ?? _selectedOidcProviderId,
-          hostName: _nameCtrl.text.trim().isEmpty ? null : _nameCtrl.text.trim(),
-          allowBadCertificates: _allowBadCerts,
-          allowInsecurePublicHttp: _allowInsecurePublicHttp,
-          switchOnSuccess: widget.connectImmediately,
-          launchExternalBrowserOverride: widget.launchExternalBrowserOverride,
-          isCancelled: () => !mounted || _connectRunGen != myGen,
-          onStageChanged: (nextStage, {String? computerName}) {
-            if (!mounted || _connectRunGen != myGen) return;
-            setState(() {
-              _stage = nextStage;
-              if (computerName != null && computerName.trim().isNotEmpty) {
-                _targetComputerName = computerName.trim();
-              }
-            });
-          },
-        );
-    _finishDualConnectOutcome(outcome, raw, myGen);
+    try {
+      final outcome = await ref.read(appProvider.notifier).loginRemoteHostWithBrowser(
+            rawInput: raw,
+            kernelId: _selectedKernelId,
+            providerId: providerId ?? _selectedOidcProviderId,
+            hostName: _nameCtrl.text.trim().isEmpty ? null : _nameCtrl.text.trim(),
+            allowBadCertificates: _allowBadCerts,
+            allowInsecurePublicHttp: _allowInsecurePublicHttp,
+            switchOnSuccess: widget.connectImmediately,
+            launchExternalBrowserOverride: widget.launchExternalBrowserOverride,
+            runInAppBrowser: inAppWebView
+                ? (authUri, prefix) => _runInAppPkceBrowser(
+                      authUri,
+                      prefix,
+                      hostLabel: initialComputer,
+                    )
+                : null,
+            cancelSignal: cancelCompleter.future,
+            isCancelled: () => !mounted || _connectRunGen != myGen,
+            onStageChanged: (nextStage, {String? computerName}) {
+              if (!mounted || _connectRunGen != myGen) return;
+              setState(() {
+                _stage = nextStage;
+                if (nextStage == PairingStage.openingSession) {
+                  _awaitingBrowserCallback = false;
+                  _returnedFromBrowserWithoutCallback = false;
+                  _progressSubStatus = '已获取授权令牌，正在建立实时网关连接…';
+                }
+                if (computerName != null && computerName.trim().isNotEmpty) {
+                  _targetComputerName = computerName.trim();
+                }
+              });
+            },
+          );
+      _finishDualConnectOutcome(outcome, raw, myGen);
+    } catch (e) {
+      if (!mounted || _connectRunGen != myGen) return;
+      _finishDualConnectOutcome(
+        RemoteConnectOutcome(
+          diagnosis: RemoteHostDiagnosis(
+            kind: RemoteDiagnosisKind.needsAuth,
+            title: '浏览器登录未完成',
+            message: GrassBagController.formatReadableError(e),
+            technicalDetail: e.toString(),
+            normalizedAddress: raw,
+          ),
+          connected: false,
+        ),
+        raw,
+        myGen,
+      );
+    } finally {
+      if (identical(_activeAuthCancelCompleter, cancelCompleter)) {
+        _activeAuthCancelCompleter = null;
+      }
+      _awaitingBrowserCallback = false;
+      _returnedFromBrowserWithoutCallback = false;
+    }
   }
 
   Future<void> _submitDualSessionToken() async {
@@ -511,42 +647,68 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
       return;
     }
     final myGen = ++_connectRunGen;
+    _completeActiveAuthCancel();
     setState(() {
       _verifiedHost = null;
       _verifiedSessionCount = null;
       _targetComputerName = _nameCtrl.text.trim().isNotEmpty ? _nameCtrl.text.trim() : raw;
       _stage = PairingStage.authorizing;
+      _progressSubStatus = '正在校验 Session Token…';
       _setDiagnosisState(null);
     });
-    final outcome = await ref.read(appProvider.notifier).loginRemoteHostWithSessionToken(
-          rawInput: raw,
-          kernelId: _selectedKernelId,
-          sessionToken: tok,
-          hostName: _nameCtrl.text.trim().isEmpty ? null : _nameCtrl.text.trim(),
-          allowBadCertificates: _allowBadCerts,
-          allowInsecurePublicHttp: _allowInsecurePublicHttp,
-          switchOnSuccess: widget.connectImmediately,
-          isCancelled: () => !mounted || _connectRunGen != myGen,
-          onStageChanged: (nextStage, {String? computerName}) {
-            if (!mounted || _connectRunGen != myGen) return;
-            setState(() {
-              _stage = nextStage;
-              if (computerName != null && computerName.trim().isNotEmpty) {
-                _targetComputerName = computerName.trim();
-              }
-            });
-          },
-        );
-    _finishDualConnectOutcome(outcome, raw, myGen);
+    try {
+      final outcome = await ref.read(appProvider.notifier).loginRemoteHostWithSessionToken(
+            rawInput: raw,
+            kernelId: _selectedKernelId,
+            sessionToken: tok,
+            hostName: _nameCtrl.text.trim().isEmpty ? null : _nameCtrl.text.trim(),
+            allowBadCertificates: _allowBadCerts,
+            allowInsecurePublicHttp: _allowInsecurePublicHttp,
+            switchOnSuccess: widget.connectImmediately,
+            isCancelled: () => !mounted || _connectRunGen != myGen,
+            onStageChanged: (nextStage, {String? computerName}) {
+              if (!mounted || _connectRunGen != myGen) return;
+              setState(() {
+                _stage = nextStage;
+                if (nextStage == PairingStage.openingSession) {
+                  _progressSubStatus = '正在建立实时网关连接并拉取会话…';
+                }
+                if (computerName != null && computerName.trim().isNotEmpty) {
+                  _targetComputerName = computerName.trim();
+                }
+              });
+            },
+          );
+      _finishDualConnectOutcome(outcome, raw, myGen);
+    } catch (e) {
+      if (!mounted || _connectRunGen != myGen) return;
+      _finishDualConnectOutcome(
+        RemoteConnectOutcome(
+          diagnosis: RemoteHostDiagnosis(
+            kind: RemoteDiagnosisKind.needsAuth,
+            title: '令牌校验失败',
+            message: GrassBagController.formatReadableError(e),
+            technicalDetail: e.toString(),
+            normalizedAddress: raw,
+          ),
+          connected: false,
+        ),
+        raw,
+        myGen,
+      );
+    }
   }
 
-  Future<void> _discoverCloudInstances() async {
+  Future<void> _discoverCloudInstances({bool inAppWebView = false}) async {
     if (_discoveringCloud || _isPairingInProgress) return;
     final portalUrl = _portalUrlCtrl.text.trim();
     if (portalUrl.isEmpty) {
       ref.read(appProvider.notifier).showToast('请输入云端门户地址', tone: ToastTone.warn);
       return;
     }
+    _completeCloudDiscoveryCancel();
+    final cancelCompleter = Completer<void>();
+    _cloudDiscoveryCancelCompleter = cancelCompleter;
     setState(() => _discoveringCloud = true);
     try {
       final res = await ref.read(appProvider.notifier).discoverCloudKernelInstances(
@@ -554,6 +716,16 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
             portalBaseUrl: portalUrl,
             allowBadCertificates: _allowBadCerts,
             launchExternalBrowserOverride: widget.launchExternalBrowserOverride,
+            runInAppBrowser: inAppWebView
+                ? (authUri, prefix) => _runInAppPkceBrowser(
+                      authUri,
+                      prefix,
+                      hostLabel: '云端门户登录',
+                    )
+                : null,
+            cancelSignal: cancelCompleter.future,
+            existingPortalAccessToken: _cloudDiscovery?.portalAccessToken,
+            existingPortalRefreshToken: _cloudDiscovery?.portalRefreshToken,
           );
       if (!mounted) return;
       setState(() {
@@ -566,7 +738,15 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
     } catch (e) {
       if (!mounted) return;
       setState(() => _discoveringCloud = false);
+      if (cancelCompleter.isCompleted || e.toString().contains('login_cancelled')) {
+        ref.read(appProvider.notifier).showToast('已取消云端实例发现', tone: ToastTone.info);
+        return;
+      }
       ref.read(appProvider.notifier).showError('发现云端实例失败', error: e);
+    } finally {
+      if (identical(_cloudDiscoveryCancelCompleter, cancelCompleter)) {
+        _cloudDiscoveryCancelCompleter = null;
+      }
     }
   }
 
@@ -574,36 +754,63 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
     final cloud = _cloudDiscovery;
     if (cloud == null || _isPairingInProgress) return;
     final myGen = ++_connectRunGen;
+    _completeActiveAuthCancel();
     setState(() {
       _verifiedHost = null;
       _verifiedSessionCount = null;
       _targetComputerName = instance.name;
       _stage = PairingStage.authorizing;
+      _progressSubStatus = '正在签发云端实例连接凭证…';
       _setDiagnosisState(null);
     });
-    final outcome = await ref.read(appProvider.notifier).connectCloudKernelInstance(
-          kernelId: _selectedKernelId,
-          portalBaseUrl: _portalUrlCtrl.text.trim(),
-          portalAccessToken: cloud.portalAccessToken,
-          instance: instance,
-          allowBadCertificates: _allowBadCerts,
-          switchOnSuccess: widget.connectImmediately,
-          isCancelled: () => !mounted || _connectRunGen != myGen,
-          onStageChanged: (nextStage, {String? computerName}) {
-            if (!mounted || _connectRunGen != myGen) return;
-            setState(() {
-              _stage = nextStage;
-              if (computerName != null && computerName.trim().isNotEmpty) {
-                _targetComputerName = computerName.trim();
-              }
-            });
-          },
-        );
-    _finishDualConnectOutcome(outcome, instance.url, myGen);
+    try {
+      final outcome = await ref.read(appProvider.notifier).connectCloudKernelInstance(
+            kernelId: _selectedKernelId,
+            portalBaseUrl: _portalUrlCtrl.text.trim(),
+            portalAccessToken: cloud.portalAccessToken,
+            instance: instance,
+            allowBadCertificates: _allowBadCerts,
+            switchOnSuccess: widget.connectImmediately,
+            isCancelled: () => !mounted || _connectRunGen != myGen,
+            onStageChanged: (nextStage, {String? computerName}) {
+              if (!mounted || _connectRunGen != myGen) return;
+              setState(() {
+                _stage = nextStage;
+                if (nextStage == PairingStage.openingSession) {
+                  _progressSubStatus = '正在建立云端实时网关连接…';
+                }
+                if (computerName != null && computerName.trim().isNotEmpty) {
+                  _targetComputerName = computerName.trim();
+                }
+              });
+            },
+          );
+      _finishDualConnectOutcome(outcome, instance.url, myGen);
+    } catch (e) {
+      if (!mounted || _connectRunGen != myGen) return;
+      _finishDualConnectOutcome(
+        RemoteConnectOutcome(
+          diagnosis: RemoteHostDiagnosis(
+            kind: RemoteDiagnosisKind.needsAuth,
+            title: '连接云端实例失败',
+            message: GrassBagController.formatReadableError(e),
+            technicalDetail: e.toString(),
+            normalizedAddress: instance.url,
+            hostName: instance.name,
+          ),
+          connected: false,
+        ),
+        instance.url,
+        myGen,
+      );
+    }
   }
 
   void _finishDualConnectOutcome(RemoteConnectOutcome outcome, String raw, int myGen) {
     if (!mounted || _connectRunGen != myGen) return;
+    _awaitingBrowserCallback = false;
+    _returnedFromBrowserWithoutCallback = false;
+    _progressSubStatus = null;
     if (outcome.cancelled) {
       setState(() => _stage = PairingStage.idle);
       return;
@@ -716,6 +923,8 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
   void _cancelPairing() {
     if (!_isPairingInProgress) return;
     _connectRunGen++;
+    _completeActiveAuthCancel();
+    unawaited(GrassBagNativeBridge.instance.dismissAuthWebBrowser());
     setState(() {
       _stage = PairingStage.idle;
       _setDiagnosisState(null);
@@ -746,7 +955,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
     );
     if (!mounted || cookie == null || cookie.trim().isEmpty) return;
     setState(() => _capturedCookie = cookie.trim());
-    await _connectNow();
+    await _connectNow(preferCapturedCookie: true);
   }
 
   void _applyDiagnosisFields(RemoteHostDiagnosis diag, String raw) {
@@ -771,7 +980,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
     _emitDraftChanged();
   }
 
-  Future<void> _connectNow() async {
+  Future<void> _connectNow({bool preferCapturedCookie = false}) async {
     if (_isPairingInProgress) return;
     final raw = _addrCtrl.text.trim();
     if (raw.isEmpty) {
@@ -779,11 +988,15 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
       ref.read(appProvider.notifier).showToast('请先扫码，或粘贴电脑上的连接链接', tone: ToastTone.warn);
       return;
     }
-    final parsed = parseRemoteHostInput(raw);
+    final parsed = parseRemoteHostInput(
+      raw,
+      defaultDshPort: _selectedKernel.descriptor.defaultPort,
+    );
     final initialComputer = _nameCtrl.text.trim().isNotEmpty
         ? _nameCtrl.text.trim()
         : (parsed?.suggestedName ?? raw);
     final myGen = ++_connectRunGen;
+    _completeActiveAuthCancel();
 
     setState(() {
       _awaitingDeepLinkConfirm = false;
@@ -791,6 +1004,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
       _verifiedSessionCount = null;
       _targetComputerName = initialComputer;
       _stage = PairingStage.connecting;
+      _progressSubStatus = null;
       _setDiagnosisState(null);
     });
 
@@ -809,54 +1023,72 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
     if (parsed != null) {
       _lastParsedHost = parsed.address;
     }
-    final tokenText = (embeddedToken != null && embeddedToken.isNotEmpty && !_tokenManuallyEdited)
-        ? embeddedToken
-        : _tokenCtrl.text.trim();
+    final tokenText = preferCapturedCookie
+        ? ''
+        : ((embeddedToken != null && embeddedToken.isNotEmpty && !_tokenManuallyEdited)
+            ? embeddedToken
+            : _tokenCtrl.text.trim());
 
-    final outcome = await ctrl.connectRemoteInput(
-      raw,
-      name: _nameCtrl.text.trim().isEmpty ? null : _nameCtrl.text.trim(),
-      token: tokenText.isEmpty ? null : tokenText,
-      pairCode: _pairCode,
-      cookie: _capturedCookie,
-      kernelId: _selectedKernelId,
-      allowBadCertificates: _allowBadCerts,
-      allowInsecurePublicHttp: _allowInsecurePublicHttp,
-      switchOnSuccess: widget.connectImmediately,
-      isCancelled: () => !mounted || _connectRunGen != myGen,
-      onStageChanged: (nextStage, {String? computerName}) {
-        if (!mounted || _connectRunGen != myGen) return;
+    try {
+      final outcome = await ctrl.connectRemoteInput(
+        raw,
+        name: _nameCtrl.text.trim().isEmpty ? null : _nameCtrl.text.trim(),
+        token: tokenText.isEmpty ? null : tokenText,
+        pairCode: _pairCode,
+        cookie: _capturedCookie,
+        kernelId: _selectedKernelId,
+        authMode: preferCapturedCookie ? 'cookie' : ManagedHost.defaultAuthMode,
+        allowBadCertificates: _allowBadCerts,
+        allowInsecurePublicHttp: _allowInsecurePublicHttp,
+        switchOnSuccess: widget.connectImmediately,
+        isCancelled: () => !mounted || _connectRunGen != myGen,
+        onStageChanged: (nextStage, {String? computerName}) {
+          if (!mounted || _connectRunGen != myGen) return;
+          setState(() {
+            _stage = nextStage;
+            if (computerName != null && computerName.trim().isNotEmpty) {
+              _targetComputerName = computerName.trim();
+            }
+          });
+        },
+      );
+
+      if (!mounted || _connectRunGen != myGen) return;
+      if (outcome.cancelled) {
         setState(() {
-          _stage = nextStage;
-          if (computerName != null && computerName.trim().isNotEmpty) {
-            _targetComputerName = computerName.trim();
-          }
+          _stage = PairingStage.idle;
         });
-      },
-    );
-
-    if (!mounted || _connectRunGen != myGen) return;
-    if (outcome.cancelled) {
-      setState(() {
-        _stage = PairingStage.idle;
-      });
-      return;
-    }
-
-    setState(() {
-      _applyDiagnosisFields(outcome.diagnosis, raw);
-      if (outcome.connected && outcome.host != null) {
-        _verifiedHost = outcome.host;
-        _verifiedSessionCount = outcome.sessionCount;
-        _targetComputerName = outcome.host!.name;
-        _stage = PairingStage.ready;
-      } else {
-        _stage = PairingStage.failed;
-        if (outcome.diagnosis.kind == RemoteDiagnosisKind.needsAuth) {
-          _showAdvanced = true;
-        }
+        return;
       }
-    });
+
+      setState(() {
+        _applyDiagnosisFields(outcome.diagnosis, raw);
+        if (outcome.connected && outcome.host != null) {
+          _verifiedHost = outcome.host;
+          _verifiedSessionCount = outcome.sessionCount;
+          _targetComputerName = outcome.host!.name;
+          _stage = PairingStage.ready;
+        } else {
+          _stage = PairingStage.failed;
+          if (outcome.diagnosis.kind == RemoteDiagnosisKind.needsAuth) {
+            _showAdvanced = true;
+          }
+        }
+      });
+    } catch (e) {
+      if (!mounted || _connectRunGen != myGen) return;
+      setState(() {
+        _stage = PairingStage.failed;
+        _setDiagnosisState(RemoteHostDiagnosis(
+          kind: RemoteDiagnosisKind.unreachable,
+          title: '连接未完成',
+          message: GrassBagController.formatReadableError(e),
+          technicalDetail: e.toString(),
+          normalizedAddress: parsed?.address ?? raw,
+          hostName: initialComputer,
+        ));
+      });
+    }
   }
 
   Future<void> _onTapLanHost(DiscoveredLanHost h) async {
@@ -1036,7 +1268,24 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
             computerName: _targetComputerName ?? _addrCtrl.text.trim(),
             address: _addrCtrl.text.trim(),
             stage: _stage,
+            subStatus: _progressSubStatus,
             tier: slice.glassTier,
+            onSwitchToInAppBrowser: (_awaitingBrowserCallback &&
+                    _supportsInAppWebLogin &&
+                    _isDualLoginKernel)
+                ? () {
+                    _cancelPairing();
+                    unawaited(_submitDualBrowserLogin(inAppWebView: true));
+                  }
+                : null,
+            onSwitchToProxyWebLogin: (_returnedFromBrowserWithoutCallback &&
+                    _supportsInAppWebLogin &&
+                    _isDualLoginKernel)
+                ? () {
+                    _cancelPairing();
+                    unawaited(_openInAppWebLogin());
+                  }
+                : null,
             onCancel: _cancelPairing,
           ),
         ]
@@ -1815,6 +2064,16 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
                     onTap: () => _submitDualBrowserLogin(),
                   ),
                   if (_supportsInAppWebLogin) ...[
+                    const SizedBox(height: 8),
+                    GrassBagSecondaryGlassButton(
+                      key: const ValueKey('dual-login-inapp-pkce-btn'),
+                      label: '应用内浏览器登录（免系统回跳）',
+                      icon: CupertinoIcons.device_phone_portrait,
+                      height: 36,
+                      tier: tier,
+                      insideGlass: true,
+                      onTap: () => _submitDualBrowserLogin(inAppWebView: true),
+                    ),
                     const SizedBox(height: 6),
                     Align(
                       alignment: Alignment.centerRight,
@@ -1932,16 +2191,54 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
                           padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9.5),
                         ),
                         const SizedBox(height: 7),
-                        GrassBagSecondaryGlassButton(
-                          key: const ValueKey('dual-login-cloud-portal-btn'),
-                          label: _discoveringCloud ? '正在发现云端实例…' : '一键发现云端实例',
-                          icon: CupertinoIcons.cloud_download,
-                          height: 38,
-                          tier: tier,
-                          insideGlass: true,
-                          accentForeground: true,
-                          enabled: !_discoveringCloud,
-                          onTap: _discoveringCloud ? null : _discoverCloudInstances,
+                        Row(
+                          children: [
+                            Expanded(
+                              child: GrassBagSecondaryGlassButton(
+                                key: const ValueKey('dual-login-cloud-portal-btn'),
+                                label: _discoveringCloud ? '正在发现云端实例…' : '一键发现云端实例',
+                                icon: CupertinoIcons.cloud_download,
+                                height: 38,
+                                tier: tier,
+                                insideGlass: true,
+                                accentForeground: true,
+                                enabled: !_discoveringCloud,
+                                onTap: _discoveringCloud
+                                    ? null
+                                    : () => _discoverCloudInstances(),
+                              ),
+                            ),
+                            if (_discoveringCloud) ...[
+                              const SizedBox(width: 8),
+                              GrassBagSecondaryGlassButton(
+                                key: const ValueKey('dual-login-cloud-portal-cancel-btn'),
+                                label: '取消',
+                                icon: CupertinoIcons.xmark,
+                                height: 38,
+                                padding: const EdgeInsets.symmetric(horizontal: 12),
+                                tier: tier,
+                                insideGlass: true,
+                                onTap: () {
+                                  _completeCloudDiscoveryCancel();
+                                  unawaited(
+                                    GrassBagNativeBridge.instance.dismissAuthWebBrowser(),
+                                  );
+                                },
+                              ),
+                            ] else if (_supportsInAppWebLogin) ...[
+                              const SizedBox(width: 8),
+                              GrassBagSecondaryGlassButton(
+                                key: const ValueKey('dual-login-cloud-inapp-btn'),
+                                label: '应用内登录',
+                                icon: CupertinoIcons.device_phone_portrait,
+                                height: 38,
+                                padding: const EdgeInsets.symmetric(horizontal: 11),
+                                tier: tier,
+                                insideGlass: true,
+                                onTap: () => _discoverCloudInstances(inAppWebView: true),
+                              ),
+                            ],
+                          ],
                         ),
                         if (_cloudDiscovery != null && _cloudDiscovery!.instances.isNotEmpty) ...[
                           const SizedBox(height: 8),
@@ -2830,6 +3127,9 @@ class _PairingProgressCard extends StatelessWidget {
     required this.computerName,
     required this.address,
     required this.stage,
+    this.subStatus,
+    this.onSwitchToInAppBrowser,
+    this.onSwitchToProxyWebLogin,
     required this.tier,
     required this.onCancel,
   });
@@ -2837,6 +3137,9 @@ class _PairingProgressCard extends StatelessWidget {
   final String computerName;
   final String address;
   final PairingStage stage;
+  final String? subStatus;
+  final VoidCallback? onSwitchToInAppBrowser;
+  final VoidCallback? onSwitchToProxyWebLogin;
   final GrassBagGlassTier tier;
   final VoidCallback onCancel;
 
@@ -2972,7 +3275,44 @@ class _PairingProgressCard extends StatelessWidget {
             steps: steps,
             activeIndex: activeIdx,
           ),
-          const SizedBox(height: 14),
+          if (subStatus != null && subStatus!.trim().isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Text(
+              subStatus!,
+              key: const ValueKey('pair-progress-substatus'),
+              style: TextStyle(
+                fontSize: 12,
+                height: 1.4,
+                color: t.text2,
+              ),
+            ),
+          ],
+          if (onSwitchToInAppBrowser != null) ...[
+            const SizedBox(height: 10),
+            GrassBagSecondaryGlassButton(
+              key: const ValueKey('pair-switch-inapp-browser-btn'),
+              label: '改用应用内浏览器登录',
+              icon: CupertinoIcons.device_phone_portrait,
+              height: 36,
+              tier: ambientTier,
+              insideGlass: true,
+              accentForeground: true,
+              onTap: onSwitchToInAppBrowser,
+            ),
+          ],
+          if (onSwitchToProxyWebLogin != null) ...[
+            const SizedBox(height: 8),
+            GrassBagSecondaryGlassButton(
+              key: const ValueKey('pair-switch-proxy-webview-btn'),
+              label: '改用反代网页登录',
+              icon: CupertinoIcons.shield_lefthalf_fill,
+              height: 36,
+              tier: ambientTier,
+              insideGlass: true,
+              onTap: onSwitchToProxyWebLogin,
+            ),
+          ],
+          const SizedBox(height: 12),
           GrassBagSecondaryGlassButton(
             key: const ValueKey('pair-cancel-btn'),
             label: '取消',

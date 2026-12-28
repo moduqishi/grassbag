@@ -189,6 +189,7 @@ jobs:
             test/home_startup_preferences_test.dart \
             test/pluggable_kernel_registry_test.dart \
             test/hermes_kernel_adapter_test.dart \
+            test/login_authorizing_stuck_regression_test.dart \
             test/kernel_feature_hubs_test.dart \
             test/kernel_ecosystem_panels_test.dart
 

@@ -71,4 +71,24 @@ class AuthWebBrowserBridgeTest {
             xml.contains("""android:scheme="grassbag"""") && xml.contains("""android:host="auth""""),
         )
     }
+
+    @Test
+    fun `buildAuthBrowserIntent keeps Custom Tab in GrassBag task by default to avoid loopback freeze`() {
+        val pluginSource = listOf(
+            File("src/main/kotlin/dev/grassbag/grassbag/GrassBagBridgePlugin.kt"),
+            File("app/src/main/kotlin/dev/grassbag/grassbag/GrassBagBridgePlugin.kt"),
+            File("app/android/app/src/main/kotlin/dev/grassbag/grassbag/GrassBagBridgePlugin.kt"),
+        ).firstOrNull { it.isFile }
+        assertNotNull("Expected GrassBagBridgePlugin.kt to exist", pluginSource)
+        val src = pluginSource!!.readText()
+        assertTrue(
+            "Expected launchInNewTask default false on buildAuthBrowserIntent",
+            src.contains("launchInNewTask: Boolean = false"),
+        )
+        assertTrue(
+            "Expected auth.openWebBrowser to launch in current task first before NEW_TASK fallback",
+            src.contains("buildAuthBrowserIntent(uri, launchInNewTask = false)") &&
+                src.contains("buildAuthBrowserIntent(uri, launchInNewTask = true)"),
+        )
+    }
 }

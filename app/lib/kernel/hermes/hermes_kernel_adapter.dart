@@ -149,6 +149,7 @@ class HermesKernelAdapter
         baseUri: baseUri,
         tlsPolicy: HermesTlsPolicy(allowSelfSigned: allowBadCertificates),
       ),
+      httpTimeout: const Duration(seconds: 12),
       initialCredentials: HermesTokenBundle(
         kind: (accessToken != null && accessToken.trim().isNotEmpty)
             ? HermesAuthKind.nativePkce
@@ -224,6 +225,7 @@ class HermesKernelAdapter
         baseUri: baseUri,
         tlsPolicy: HermesTlsPolicy(allowSelfSigned: allowBadCertificates),
       ),
+      httpTimeout: const Duration(seconds: 15),
       autoReconnect: false,
     );
     try {
@@ -236,7 +238,9 @@ class HermesKernelAdapter
       );
       String? activeProfile;
       try {
-        final identity = await client.discovery.fetchHostIdentity();
+        final identity = await client.discovery
+            .fetchHostIdentity()
+            .timeout(const Duration(seconds: 5));
         if (identity.profile.isNotEmpty) activeProfile = identity.profile;
       } catch (_) {}
       return _bundleToCredentialsResult(
@@ -259,23 +263,61 @@ class HermesKernelAdapter
     required Uri baseUri,
     required Future<void> Function(Uri authorizeUri) openBrowser,
     Future<void> Function()? onBrowserCallbackReceived,
+    Future<Uri?> Function(Uri authorizeUri, String redirectPrefix)?
+        runInAppBrowser,
     String? provider,
     bool allowBadCertificates = false,
-    Duration timeout = const Duration(minutes: 3),
+    Duration timeout = const Duration(minutes: 5),
+    Future<void>? cancelSignal,
+    String? returnAppUri,
   }) async {
     final client = HermesClient(
       endpoint: HermesEndpoint(
         baseUri: baseUri,
         tlsPolicy: HermesTlsPolicy(allowSelfSigned: allowBadCertificates),
       ),
+      httpTimeout: const Duration(seconds: 15),
       autoReconnect: false,
     );
     try {
-      final bundle = await client.auth.loginWithBrowser(
-        openBrowser: openBrowser,
-        provider: provider,
-        timeout: timeout,
-      );
+      final HermesTokenBundle bundle;
+      if (runInAppBrowser != null) {
+        final pkce = HermesPkcePair.generate();
+        final redirectUri = Uri.parse('http://127.0.0.1:1/callback');
+        final authorizeUri = client.auth.buildBrowserAuthorizeUri(
+          pkce: pkce,
+          redirectUri: redirectUri,
+          provider: provider,
+        );
+        final callbackUri = await runInAppBrowser(
+          authorizeUri,
+          'http://127.0.0.1:1/callback',
+        );
+        if (callbackUri == null) {
+          throw const HermesException(
+            status: 499,
+            code: 'hermes/login_cancelled',
+            message: 'Browser login was cancelled',
+          );
+        }
+        final parsed = HermesAuthManager.parseAuthorizeCallbackUri(
+          callbackUri,
+          expectedState: pkce.state,
+        );
+        bundle = await client.auth.exchangeAuthorizationCode(
+          code: parsed.code,
+          codeVerifier: pkce.codeVerifier,
+          fallbackProvider: provider,
+        );
+      } else {
+        bundle = await client.auth.loginWithBrowser(
+          openBrowser: openBrowser,
+          provider: provider,
+          timeout: timeout,
+          cancelSignal: cancelSignal,
+          returnAppUri: returnAppUri,
+        );
+      }
       if (onBrowserCallbackReceived != null) {
         try {
           await onBrowserCallbackReceived();
@@ -283,7 +325,9 @@ class HermesKernelAdapter
       }
       String? activeProfile;
       try {
-        final identity = await client.discovery.fetchHostIdentity();
+        final identity = await client.discovery
+            .fetchHostIdentity()
+            .timeout(const Duration(seconds: 5));
         if (identity.profile.isNotEmpty) activeProfile = identity.profile;
       } catch (_) {}
       return _bundleToCredentialsResult(
@@ -309,6 +353,7 @@ class HermesKernelAdapter
         baseUri: baseUri,
         tlsPolicy: HermesTlsPolicy(allowSelfSigned: allowBadCertificates),
       ),
+      httpTimeout: const Duration(seconds: 15),
       autoReconnect: false,
     );
     try {
@@ -316,7 +361,9 @@ class HermesKernelAdapter
       String? userId;
       String? activeProfile;
       try {
-        final me = await client.discovery.fetchAuthMe();
+        final me = await client.discovery
+            .fetchAuthMe()
+            .timeout(const Duration(seconds: 8));
         userId = me.displayName.isNotEmpty ? me.displayName : me.userId;
       } on HermesException catch (e) {
         if (e.isUnauthorized || e.isForbidden) {
@@ -324,7 +371,9 @@ class HermesKernelAdapter
         }
       }
       try {
-        final identity = await client.discovery.fetchHostIdentity();
+        final identity = await client.discovery
+            .fetchHostIdentity()
+            .timeout(const Duration(seconds: 5));
         if (identity.profile.isNotEmpty) activeProfile = identity.profile;
       } catch (_) {}
       return _bundleToCredentialsResult(
@@ -342,23 +391,95 @@ class HermesKernelAdapter
   Future<KernelCloudDiscoveryResult> discoverCloudInstances({
     required Future<void> Function(Uri authorizeUri) openBrowser,
     Future<void> Function()? onBrowserCallbackReceived,
+    Future<Uri?> Function(Uri authorizeUri, String redirectPrefix)?
+        runInAppBrowser,
     Uri? portalBaseUri,
-    Duration timeout = const Duration(minutes: 3),
+    Duration timeout = const Duration(minutes: 5),
+    Future<void>? cancelSignal,
+    String? returnAppUri,
+    String? existingPortalAccessToken,
+    String? existingPortalRefreshToken,
   }) async {
-    final portal = HermesPortalClient(portalBaseUri: portalBaseUri);
+    final portal = HermesPortalClient(
+      portalBaseUri: portalBaseUri,
+      transport: createHermesHttpTransport(
+        HermesEndpoint(
+          baseUri: portalBaseUri ?? Uri.parse('https://portal.nousresearch.com'),
+        ),
+        timeout: const Duration(seconds: 15),
+      ),
+    );
     try {
-      final tokenMap = await portal.loginWithBrowser(
-        openBrowser: openBrowser,
-        timeout: timeout,
-      );
+      var portalAccessToken = existingPortalAccessToken?.trim() ?? '';
+      var portalRefreshToken = existingPortalRefreshToken?.trim();
+
+      if (portalAccessToken.isNotEmpty) {
+        try {
+          final cachedAgents = await portal.listCloudAgents(portalAccessToken);
+          return KernelCloudDiscoveryResult(
+            portalAccessToken: portalAccessToken,
+            portalRefreshToken: portalRefreshToken,
+            instances: <KernelCloudInstance>[
+              for (final a in cachedAgents)
+                KernelCloudInstance(
+                  id: a.agentId,
+                  name: a.name,
+                  url: a.url,
+                  status: a.status,
+                ),
+            ],
+          );
+        } on HermesException catch (e) {
+          if (!e.isUnauthorized && !e.isForbidden) {
+            throw _localizeAuthError(e, isCloudPortal: true);
+          }
+          portalAccessToken = '';
+        }
+      }
+
+      final Map<String, dynamic> tokenMap;
+      if (runInAppBrowser != null) {
+        final pkce = HermesPkcePair.generate();
+        final redirectUri = Uri.parse('http://127.0.0.1:1/callback');
+        final authUri = portal.buildAuthorizeUri(
+          pkce: pkce,
+          redirectUri: redirectUri,
+        );
+        final callbackUri = await runInAppBrowser(
+          authUri,
+          'http://127.0.0.1:1/callback',
+        );
+        if (callbackUri == null) {
+          throw const HermesException(
+            status: 499,
+            code: 'hermes/login_cancelled',
+            message: 'Browser login was cancelled',
+          );
+        }
+        final parsed = HermesAuthManager.parseAuthorizeCallbackUri(
+          callbackUri,
+          expectedState: pkce.state,
+        );
+        tokenMap = await portal.exchangeAuthorizationCode(
+          code: parsed.code,
+          codeVerifier: pkce.codeVerifier,
+          redirectUri: redirectUri,
+        );
+      } else {
+        tokenMap = await portal.loginWithBrowser(
+          openBrowser: openBrowser,
+          timeout: timeout,
+          cancelSignal: cancelSignal,
+          returnAppUri: returnAppUri,
+        );
+      }
       if (onBrowserCallbackReceived != null) {
         try {
           await onBrowserCallbackReceived();
         } catch (_) {}
       }
-      final portalAccessToken = (tokenMap['access_token'] ?? '').toString().trim();
-      final portalRefreshToken =
-          asNonEmptyString(tokenMap['refresh_token']);
+      portalAccessToken = (tokenMap['access_token'] ?? '').toString().trim();
+      portalRefreshToken = asNonEmptyString(tokenMap['refresh_token']);
       if (portalAccessToken.isEmpty) {
         throw const HermesException(
           status: 502,
@@ -381,7 +502,7 @@ class HermesKernelAdapter
         ],
       );
     } on HermesException catch (e) {
-      throw _localizeAuthError(e);
+      throw _localizeAuthError(e, isCloudPortal: true);
     } finally {
       portal.close();
     }
@@ -431,6 +552,7 @@ class HermesKernelAdapter
         baseUri: baseUri,
         tlsPolicy: HermesTlsPolicy(allowSelfSigned: allowBadCertificates),
       ),
+      httpTimeout: const Duration(seconds: 12),
       initialCredentials: HermesTokenBundle(
         kind: kind,
         accessToken: hasBearer ? accessToken.trim() : null,
@@ -545,7 +667,51 @@ class HermesKernelAdapter
     );
   }
 
-  static HermesException _localizeAuthError(HermesException e) {
+  static HermesException _localizeAuthError(
+    HermesException e, {
+    bool isCloudPortal = false,
+  }) {
+    if (e.code == 'hermes/login_cancelled') {
+      return const HermesException(
+        status: 499,
+        code: 'hermes/login_cancelled',
+        message: '已取消浏览器登录。',
+      );
+    }
+    if (e.code == 'hermes/browser_login_timeout') {
+      return HermesException(
+        status: 408,
+        code: 'hermes/browser_login_timeout',
+        message: isCloudPortal
+            ? '等待 Nous Portal 浏览器登录回调超时。手机端请确认浏览器未拦截本机回环跳转，或切换「应用内浏览器」重试。'
+            : '等待浏览器登录回调超时。若手机系统浏览器在后台未回跳，可改用「应用内浏览器登录」「反代网页登录」或「账号密码登录」。',
+      );
+    }
+    if (e.code == 'hermes/proxy_html_intercepted') {
+      return const HermesException(
+        status: 502,
+        code: 'hermes/proxy_html_intercepted',
+        message: '请求被前置反向代理（如 Cloudflare Access / Authelia）拦截并返回了 HTML 页面，请改用「反代网页登录」。',
+      );
+    }
+    if (e.code == 'hermes/timeout') {
+      return HermesException(
+        status: 0,
+        code: e.code,
+        message: isCloudPortal
+            ? '连接 Nous Portal 超时，请检查当前网络或代理是否可访问 portal.nousresearch.com。'
+            : '请求远程 Hermes 主机超时，请检查主机地址与网络连通性。',
+      );
+    }
+    if (e.code == 'hermes/network_error' || e.code == 'hermes/http_io_error') {
+      return HermesException(
+        status: 0,
+        code: e.code,
+        message: isCloudPortal
+            ? '无法连接 Nous Portal（portal.nousresearch.com），请检查网络或代理设置后重试。'
+            : '无法连接到远程 Hermes 主机：${e.message}',
+      );
+    }
     if (e.isRateLimited) {
       final retry = e.retryAfterSeconds != null
           ? '，请 ${e.retryAfterSeconds} 秒后再试'

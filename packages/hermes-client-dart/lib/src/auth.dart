@@ -106,7 +106,7 @@ class HermesAuthManager {
     final pkce = HermesPkcePair.generate(random: _random);
 
     // Step 1: GET /auth/native/authorize without following 302
-    final step1 = await _transport.sendRaw(
+    var step1 = await _transport.sendRaw(
       method: 'GET',
       path: '/auth/native/authorize',
       query: <String, String>{
@@ -120,6 +120,26 @@ class HermesAuthManager {
       includeAuth: false,
       allowAuthRetry: false,
     );
+
+    // Follow at most one `public_host_hop=1` redirect when gateway is reached via an alias host.
+    if (step1.statusCode >= 300 &&
+        step1.statusCode < 400 &&
+        step1.headerValues('set-cookie').isEmpty) {
+      final loc = step1.headerValue('location')?.trim() ?? '';
+      final locUri = Uri.tryParse(loc);
+      if (locUri != null &&
+          locUri.hasScheme &&
+          locUri.path.endsWith('/auth/native/authorize')) {
+        step1 = await _transport.sendRaw(
+          method: 'GET',
+          path: '/auth/native/authorize',
+          overrideUri: locUri,
+          followRedirects: false,
+          includeAuth: false,
+          allowAuthRetry: false,
+        );
+      }
+    }
 
     if (step1.statusCode == 404 ||
         step1.statusCode == 405 ||
@@ -171,7 +191,32 @@ class HermesAuthManager {
       throw buildHttpException(step2);
     }
 
-    final step2Json = asJsonMap(step2.decodeJson());
+    final step2ContentType = (step2.contentType ?? '').toLowerCase();
+    final step2Text = step2.decodeText().trimLeft();
+    if (step2ContentType.contains('text/html') ||
+        step2Text.startsWith('<!doctype') ||
+        step2Text.startsWith('<!DOCTYPE') ||
+        step2Text.startsWith('<html')) {
+      throw const HermesException(
+        status: 502,
+        code: 'hermes/proxy_html_intercepted',
+        message: 'Reverse proxy intercepted /auth/password-login and returned HTML',
+      );
+    }
+
+    final Object? decodedStep2;
+    try {
+      decodedStep2 = step2.decodeJson();
+    } on FormatException catch (e) {
+      throw HermesException(
+        status: 502,
+        code: 'hermes/invalid_response',
+        message: 'Invalid JSON response from /auth/password-login: ${e.message}',
+        details: e,
+      );
+    }
+
+    final step2Json = asJsonMap(decodedStep2);
     if (step2Json['ok'] == false) {
       throw HermesException(
         status: 401,
@@ -184,17 +229,34 @@ class HermesAuthManager {
     }
 
     final nextRaw = asNonEmptyString(step2Json['next']);
-    if (nextRaw == null) {
-      throw const HermesException(
-        status: 502,
-        code: 'hermes/missing_broker_redirect',
-        message: 'Password login succeeded without returning PKCE broker next URL',
-      );
-    }
-    final nextUri = Uri.tryParse(nextRaw);
+    final nextUri = nextRaw != null ? Uri.tryParse(nextRaw) : null;
     final authCode = nextUri?.queryParameters['code']?.trim() ?? '';
     final returnedState = nextUri?.queryParameters['state']?.trim() ?? '';
+
     if (authCode.isEmpty) {
+      // If the gateway authenticated the credentials directly via session cookies
+      // (e.g. proxy stripped PKCE cookie or older server ignored broker), accept it cleanly.
+      final fallbackCookies = mergeSetCookieHeaders(
+        null,
+        step2.headerValues('set-cookie'),
+      );
+      if (fallbackCookies.isNotEmpty) {
+        final bundle = HermesTokenBundle(
+          kind: HermesAuthKind.legacyCookie,
+          provider: provider,
+          userId: username,
+          cookieHeader: fallbackCookies,
+        );
+        setCredentials(bundle);
+        return bundle;
+      }
+      if (nextRaw == null) {
+        throw const HermesException(
+          status: 502,
+          code: 'hermes/missing_broker_redirect',
+          message: 'Password login succeeded without returning PKCE broker next URL',
+        );
+      }
       throw HermesException(
         status: 502,
         code: 'hermes/missing_auth_code',
@@ -323,26 +385,70 @@ class HermesAuthManager {
     );
   }
 
+  /// Validates and extracts `code` + `state` from an intercepted RFC 8252 loopback
+  /// callback URI (e.g. intercepted directly inside an in-app WebView on mobile).
+  static HermesLoopbackCallbackResult parseAuthorizeCallbackUri(
+    Uri callbackUri, {
+    required String expectedState,
+  }) {
+    final error = callbackUri.queryParameters['error']?.trim();
+    final errorDesc = callbackUri.queryParameters['error_description']?.trim();
+    if (error != null && error.isNotEmpty) {
+      throw HermesException(
+        status: 400,
+        code: 'hermes/oauth_error',
+        message: errorDesc?.isNotEmpty == true ? '$error: $errorDesc' : error,
+      );
+    }
+    final code = callbackUri.queryParameters['code']?.trim() ?? '';
+    final state = callbackUri.queryParameters['state']?.trim() ?? '';
+    if (code.isEmpty) {
+      throw const HermesException(
+        status: 400,
+        code: 'hermes/missing_auth_code',
+        message: 'Authorization callback missing code',
+      );
+    }
+    if (state.isEmpty || !constantTimeEquals(state, expectedState)) {
+      throw const HermesException(
+        status: 400,
+        code: 'hermes/state_mismatch',
+        message: 'Authorization callback state mismatch (possible CSRF)',
+      );
+    }
+    return HermesLoopbackCallbackResult(code: code, state: state);
+  }
+
   /// Runs a complete RFC 8252 browser login flow using an ephemeral loopback
   /// callback server (`127.0.0.1:0`), delegating browser presentation to [openBrowser].
   Future<HermesTokenBundle> loginWithBrowser({
     required Future<void> Function(Uri authorizeUri) openBrowser,
     String? provider,
-    Duration timeout = const Duration(minutes: 3),
+    Duration timeout = const Duration(minutes: 5),
+    Future<void>? cancelSignal,
+    String? returnAppUri,
   }) async {
     final pkce = HermesPkcePair.generate(random: _random);
     final loopback = await HermesLoopbackCallbackServer.start();
+    Future<HermesLoopbackCallbackResult>? callbackFuture;
     try {
       final authorizeUri = buildBrowserAuthorizeUri(
         pkce: pkce,
         redirectUri: loopback.redirectUri,
         provider: provider,
       );
-      final callbackFuture = loopback.waitForCallback(
+      callbackFuture = loopback.waitForCallback(
         expectedState: pkce.state,
         timeout: timeout,
+        cancelSignal: cancelSignal,
+        returnAppUri: returnAppUri,
       );
-      await openBrowser(authorizeUri);
+      try {
+        await openBrowser(authorizeUri);
+      } catch (_) {
+        callbackFuture.ignore();
+        rethrow;
+      }
       final callback = await callbackFuture;
       return await exchangeAuthorizationCode(
         code: callback.code,
@@ -668,31 +774,50 @@ class HermesPortalClient {
     required Uri redirectUri,
     String? scopeOverride,
   }) {
-    return _transport.endpoint.resolveHttpUri('/oauth/authorize', <String, String>{
-      'client_id': clientId,
-      'response_type': 'code',
-      'scope': scopeOverride ?? scope,
-      'code_challenge': pkce.codeChallenge,
-      'code_challenge_method': pkce.codeChallengeMethod,
-      'redirect_uri': redirectUri.toString(),
-      'state': pkce.state,
-    });
+    // Official `portal-oauth.ts` contract: space in `scope` MUST be `%20` (not `+`).
+    final base = _transport.endpoint.resolveHttpUri('/oauth/authorize');
+    final params = <MapEntry<String, String>>[
+      MapEntry('client_id', clientId),
+      const MapEntry('response_type', 'code'),
+      MapEntry('scope', scopeOverride ?? scope),
+      MapEntry('code_challenge', pkce.codeChallenge),
+      MapEntry('code_challenge_method', pkce.codeChallengeMethod),
+      MapEntry('redirect_uri', redirectUri.toString()),
+      MapEntry('state', pkce.state),
+    ];
+    final query = params
+        .map(
+          (e) =>
+              '${Uri.encodeComponent(e.key)}=${Uri.encodeComponent(e.value)}',
+        )
+        .join('&');
+    return base.replace(query: query);
   }
 
   /// Performs RFC 8252 loopback login against Nous Portal and returns the Portal token map.
   Future<Map<String, dynamic>> loginWithBrowser({
     required Future<void> Function(Uri authorizeUri) openBrowser,
-    Duration timeout = const Duration(minutes: 3),
+    Duration timeout = const Duration(minutes: 5),
+    Future<void>? cancelSignal,
+    String? returnAppUri,
   }) async {
     final pkce = HermesPkcePair.generate(random: _random);
     final loopback = await HermesLoopbackCallbackServer.start();
+    Future<HermesLoopbackCallbackResult>? cbFuture;
     try {
       final authUri = buildAuthorizeUri(pkce: pkce, redirectUri: loopback.redirectUri);
-      final cbFuture = loopback.waitForCallback(
+      cbFuture = loopback.waitForCallback(
         expectedState: pkce.state,
         timeout: timeout,
+        cancelSignal: cancelSignal,
+        returnAppUri: returnAppUri,
       );
-      await openBrowser(authUri);
+      try {
+        await openBrowser(authUri);
+      } catch (_) {
+        cbFuture.ignore();
+        rethrow;
+      }
       final cb = await cbFuture;
       return await exchangeAuthorizationCode(
         code: cb.code,

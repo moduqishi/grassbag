@@ -23,12 +23,12 @@ typedef RemoteWebCredentialVerifier = Future<
       bool isTransientError,
     })> Function(String cookieHeader, String currentUrl);
 
-/// In-App WebView authentication & automatic session cookie capture page
-/// for remote Agent kernel hosts (supports reverse proxies, Cloudflare Access,
-/// Authelia/SSO, and pasting a one-time launch URL to mint a session cookie).
+/// In-App WebView authentication page supporting BOTH:
+/// 1. Reverse-proxy / SSO web session cookie capture (pops with `Cookie` header);
+/// 2. Direct RFC 8252 PKCE callback interception via [interceptRedirectPrefix]
+///    (pops with the intercepted callback URL string, requiring zero loopback socket!).
 ///
-/// Pops with the captured `Cookie` header string as soon as authentication succeeds,
-/// or `null` if cancelled.
+/// Pops with `null` if cancelled.
 class RemoteWebLoginPage extends ConsumerStatefulWidget {
   const RemoteWebLoginPage({
     super.key,
@@ -37,6 +37,8 @@ class RemoteWebLoginPage extends ConsumerStatefulWidget {
     this.kernelId,
     this.allowBadCertificates = false,
     this.onVerifyCredentials,
+    this.interceptRedirectPrefix,
+    this.statusHint,
   });
 
   final String hostName;
@@ -45,6 +47,13 @@ class RemoteWebLoginPage extends ConsumerStatefulWidget {
   final bool allowBadCertificates;
   final RemoteWebCredentialVerifier? onVerifyCredentials;
 
+  /// When non-empty (e.g. `http://127.0.0.1:1/callback`), the WebView intercepts
+  /// any navigation to this prefix and immediately pops with the full callback URL.
+  final String? interceptRedirectPrefix;
+
+  /// Optional custom status hint shown in the top bar.
+  final String? statusHint;
+
   @override
   ConsumerState<RemoteWebLoginPage> createState() => _RemoteWebLoginPageState();
 }
@@ -52,6 +61,30 @@ class RemoteWebLoginPage extends ConsumerStatefulWidget {
 class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
   static const String _defaultStatusText =
       '完成网页登录或粘贴启动链接，通过后自动返回';
+
+  bool get _isRedirectInterceptMode =>
+      widget.interceptRedirectPrefix != null &&
+      widget.interceptRedirectPrefix!.trim().isNotEmpty;
+
+  String get _effectiveDefaultStatus =>
+      (widget.statusHint != null && widget.statusHint!.trim().isNotEmpty)
+          ? widget.statusHint!.trim()
+          : (_isRedirectInterceptMode
+              ? '请在应用内完成登录授权，通过后将自动返回'
+              : _defaultStatusText);
+
+  bool _tryInterceptCallbackUrl(String rawUrl) {
+    final prefix = widget.interceptRedirectPrefix?.trim();
+    if (prefix == null || prefix.isEmpty || _completed) return false;
+    if (!rawUrl.startsWith(prefix)) return false;
+    _completed = true;
+    _pollTimer?.cancel();
+    HapticFeedback.mediumImpact();
+    if (mounted) {
+      Navigator.of(context).pop<String>(rawUrl);
+    }
+    return true;
+  }
 
   WebViewController? _controller;
   final ValueNotifier<double> _progress = ValueNotifier<double>(0.0);
@@ -120,6 +153,7 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
   void initState() {
     super.initState();
     _currentUrl = widget.baseAddress;
+    _statusText = _effectiveDefaultStatus;
     if (_supportsNativeWebView) {
       final isDarkNow = ref.read(appProvider).isDark;
       try {
@@ -132,6 +166,9 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
             NavigationDelegate(
               onNavigationRequest: (req) {
                 if (!mounted) return NavigationDecision.prevent;
+                if (_tryInterceptCallbackUrl(req.url)) {
+                  return NavigationDecision.prevent;
+                }
                 return isAllowedAuthWebViewUrl(req.url)
                     ? NavigationDecision.navigate
                     : NavigationDecision.prevent;
@@ -141,13 +178,14 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
                 _progress.value = (p / 100.0).clamp(0.0, 1.0);
               },
               onPageStarted: (url) {
+                if (_tryInterceptCallbackUrl(url)) return;
                 if (mounted) {
                   setState(() {
                     _currentUrl = url;
                     if (_hasLoadError) {
                       _hasLoadError = false;
                       if (!_manualVerifying) {
-                        _statusText = _defaultStatusText;
+                        _statusText = _effectiveDefaultStatus;
                       }
                     }
                   });
@@ -156,10 +194,11 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
               },
               onPageFinished: (url) {
                 if (!mounted) return;
+                if (_tryInterceptCallbackUrl(url)) return;
                 _progress.value = 1.0;
                 setState(() => _currentUrl = url);
                 unawaited(_syncCanGoBack());
-                if (!_hasLoadError) {
+                if (!_hasLoadError && !_isRedirectInterceptMode) {
                   unawaited(_checkCookiesAndComplete(silent: true));
                 }
               },
@@ -207,11 +246,13 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
           _statusText = '远程主机地址格式无效，请检查后重试：${widget.baseAddress}';
         }
         _controller = ctrl;
-        _pollTimer = Timer.periodic(const Duration(milliseconds: 2400), (_) {
-          if (!_hasLoadError) {
-            unawaited(_checkCookiesAndComplete(silent: true));
-          }
-        });
+        if (!_isRedirectInterceptMode) {
+          _pollTimer = Timer.periodic(const Duration(milliseconds: 2400), (_) {
+            if (!_hasLoadError) {
+              unawaited(_checkCookiesAndComplete(silent: true));
+            }
+          });
+        }
       } catch (e) {
         _controller = null;
         _hasLoadError = true;
@@ -323,6 +364,10 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
       }
       if (!silent && mounted) {
         setState(() => _statusText = diag.message);
+      }
+    } catch (e) {
+      if (!silent && mounted) {
+        setState(() => _statusText = '验证失败，请重试：$e');
       }
     } finally {
       _verifying = false;

@@ -22,6 +22,9 @@ class MockHermesGateway {
   bool simulateHtmlProxyInterception = false;
   bool simulatePasswordRateLimit = false;
   bool resumedHandshake = true;
+  bool useCanonicalEventEnvelope = true;
+  bool rejectSubprotocolTicket = false;
+  bool rejectClientHelloWithMethodNotFound = false;
   int? forceRefreshStatusCode;
   Duration refreshDelay = Duration.zero;
   String replayEpoch = 'epoch-1';
@@ -411,7 +414,7 @@ class MockHermesGateway {
     }
     if (method == 'POST' && path == '/api/auth/ws-ticket') {
       final ticket = _mintTicket('gateway');
-      return _json(req, 200, {'ticket': ticket, 'expires_in': 30});
+      return _json(req, 200, {'ticket': ticket, 'ttl_seconds': 30});
     }
     if (method == 'POST' && path == '/api/webapp/socket-ticket') {
       final socketParam = req.uri.queryParameters['socket'];
@@ -420,7 +423,7 @@ class MockHermesGateway {
         return _json(req, 200, {
           'ticket': ticket,
           'socket': socketParam,
-          'expires_in': 30,
+          'ttl_seconds': 30,
         });
       }
       final body = await _readJsonBody(req);
@@ -429,11 +432,20 @@ class MockHermesGateway {
       for (final s in sockets) {
         map[s] = _mintTicket(s);
       }
-      return _json(req, 200, {'tickets': map, 'expires_in': 30});
+      return _json(req, 200, {'tickets': map, 'ttl_seconds': 30});
     }
 
     // --- 12 Domain REST Endpoints ---
     if (method == 'GET' && path == '/api/sessions') {
+      final archivedParam = req.uri.queryParameters['archived'];
+      if (archivedParam != null &&
+          archivedParam != 'exclude' &&
+          archivedParam != 'only' &&
+          archivedParam != 'include') {
+        return _json(req, 400, {
+          'detail': 'archived must be one of: exclude, only, include',
+        });
+      }
       sessionsGetCount++;
       if (req.headers.value(HttpHeaders.ifNoneMatchHeader) == sessionsEtag) {
         notModifiedCount++;
@@ -673,6 +685,14 @@ class MockHermesGateway {
         }
       }
 
+      if (rejectSubprotocolTicket &&
+          (req.headers.value('sec-websocket-protocol') ?? '')
+              .contains('hermes-gateway-ticket.')) {
+        req.response.statusCode = 400;
+        req.response.write('proxy rejected ticket subprotocol');
+        await req.response.close();
+        return;
+      }
       wsUpgradeCount++;
       final ws = await WebSocketTransformer.upgrade(
         req,
@@ -681,22 +701,34 @@ class MockHermesGateway {
       );
       activeGatewaySockets.add(ws);
 
-      // Immediately emit gateway.ready
-      ws.add(jsonEncode({
-        'jsonrpc': '2.0',
-        'method': 'gateway.ready',
-        'params': {
-          'skin': {'name': 'default'},
-          'skin_etag': 'skin-v1',
-          'change_events': true,
-          'replay_epoch': replayEpoch,
-          'heartbeat': true,
-          'session_authority': true,
-          'reply_surface': true,
-          'resumed_handshake': resumedHandshake,
-          'replay_paging': true,
-        },
-      }));
+      // Immediately emit gateway.ready (real `tui_gateway/ws.py` wraps in `method: "event"`!)
+      final readyPayload = <String, dynamic>{
+        'skin': {'name': 'default'},
+        'skin_etag': 'skin-v1',
+        'change_events': true,
+        'replay_epoch': replayEpoch,
+        'heartbeat': true,
+        'session_authority': true,
+        'reply_surface': true,
+        'resumed_handshake': resumedHandshake,
+        'replay_paging': true,
+      };
+      ws.add(jsonEncode(
+        useCanonicalEventEnvelope
+            ? {
+                'jsonrpc': '2.0',
+                'method': 'event',
+                'params': {
+                  'type': 'gateway.ready',
+                  'payload': readyPayload,
+                },
+              }
+            : {
+                'jsonrpc': '2.0',
+                'method': 'gateway.ready',
+                'params': readyPayload,
+              },
+      ));
 
       ws.listen(
         (dynamic raw) => _handleGatewayWsMessage(ws, raw),
@@ -837,24 +869,64 @@ class MockHermesGateway {
 
       if (method == 'client.hello') {
         receivedClientHelloParams.add(params);
-        ws.add(jsonEncode({
-          'jsonrpc': '2.0',
-          'id': id,
-          'result': {
-            'capabilities_result': {'accepted': true},
-            'skin_etag': 'skin-v1',
-            'per_session_replay': nextPerSessionReplay,
-            'open_requests': nextOpenRequests,
-          },
-        }));
+        if (rejectClientHelloWithMethodNotFound) {
+          if (ws.readyState == WebSocket.open) {
+            ws.add(jsonEncode({
+              'jsonrpc': '2.0',
+              'id': id,
+              'error': {'code': -32601, 'message': 'Method not found: client.hello'},
+            }));
+          }
+          return;
+        }
+        // Strict Pydantic parity with `ClientHelloParams` & `CanonicalClientIdentity`!
+        final caps = asJsonMap(params['capabilities']);
+        final clientInfo = asJsonMap(caps['client']);
+        if (params.containsKey('skin_etag') || clientInfo.containsKey('platform')) {
+          if (ws.readyState == WebSocket.open) {
+            ws.add(jsonEncode({
+              'jsonrpc': '2.0',
+              'id': id,
+              'error': {
+                'code': 4000,
+                'message': 'Unknown key in client.hello / client identity',
+              },
+            }));
+          }
+          return;
+        }
+        if (ws.readyState == WebSocket.open) {
+          ws.add(jsonEncode({
+            'jsonrpc': '2.0',
+            'id': id,
+            'result': {
+              'capabilities_result': {'server_requests': ['approval', 'clarify']},
+              'skin_etag': 'skin-v1',
+              'per_session_replay': nextPerSessionReplay,
+              'open_requests': nextOpenRequests,
+            },
+          }));
+        }
+        return;
+      }
+      if (method == 'gateway.ping') {
+        if (ws.readyState == WebSocket.open) {
+          ws.add(jsonEncode({
+            'jsonrpc': '2.0',
+            'id': id,
+            'result': {'ok': true},
+          }));
+        }
         return;
       }
       if (method == 'ping') {
-        ws.add(jsonEncode({
-          'jsonrpc': '2.0',
-          'id': id,
-          'result': {'pong': true},
-        }));
+        if (ws.readyState == WebSocket.open) {
+          ws.add(jsonEncode({
+            'jsonrpc': '2.0',
+            'id': id,
+            'result': {'pong': true},
+          }));
+        }
         return;
       }
       if (method == 'display.observe') {
@@ -892,11 +964,13 @@ class MockHermesGateway {
         }));
         return;
       }
-      ws.add(jsonEncode({
-        'jsonrpc': '2.0',
-        'id': id,
-        'result': {'ok': true, 'method': method, 'echo': params},
-      }));
+      if (ws.readyState == WebSocket.open) {
+        ws.add(jsonEncode({
+          'jsonrpc': '2.0',
+          'id': id,
+          'result': {'ok': true, 'method': method, 'echo': params},
+        }));
+      }
     }
   }
 

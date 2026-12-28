@@ -154,7 +154,8 @@ class HermesSessionsApi {
       '/api/sessions',
       query: _profileQuery(profile, <String, String>{
         if (projectId != null && projectId.isNotEmpty) 'project_id': projectId,
-        if (archived != null) 'archived': archived ? 'true' : 'false',
+        // Real `hermes_cli/web_routers/sessions.py` requires: exclude | only | include
+        if (archived != null) 'archived': archived ? 'only' : 'exclude',
         if (limit != null) 'limit': '$limit',
         if (offset != null) 'offset': '$offset',
       }),
@@ -483,7 +484,7 @@ class HermesSessionsApi {
     String sessionId, {
     String? profile,
   }) =>
-      _gateway.requestMap('session.select', <String, dynamic>{
+      _gateway.requestMap('session.activate', <String, dynamic>{
         'session_id': sessionId,
         if (profile != null) 'profile': profile,
       });
@@ -493,10 +494,10 @@ class HermesSessionsApi {
     int? atRowId,
     String? title,
   }) =>
-      _gateway.requestMap('session.fork', <String, dynamic>{
+      _gateway.requestMap('session.branch', <String, dynamic>{
         'session_id': sessionId,
-        if (atRowId != null) 'row_id': atRowId,
-        if (title != null) 'title': title,
+        if (atRowId != null) 'count': atRowId,
+        if (title != null) 'name': title,
       });
 }
 
@@ -520,23 +521,23 @@ class HermesChatApi {
     String? reasoningEffort,
     bool? background,
   }) =>
-      _gateway.requestMap('chat.send', <String, dynamic>{
-        'session_id': sessionId,
-        'text': text,
-        if (attachments != null && attachments.isNotEmpty)
-          'attachments': attachments,
-        if (profile != null) 'profile': profile,
-        if (model != null) 'model': model,
-        if (reasoningEffort != null) 'reasoning_effort': reasoningEffort,
-        if (background == true) 'background': true,
-      });
+      _gateway.requestMap(
+        background == true ? 'prompt.background' : 'prompt.submit',
+        <String, dynamic>{
+          'session_id': sessionId,
+          'text': text,
+          if (attachments != null && attachments.isNotEmpty)
+            'attachments': attachments,
+          if (profile != null) 'profile': profile,
+        },
+      );
 
   Future<Map<String, dynamic>> sendBtw(
     String sessionId,
     String text, {
     String? profile,
   }) =>
-      _gateway.requestMap('btw.ask', <String, dynamic>{
+      _gateway.requestMap('prompt.btw', <String, dynamic>{
         'session_id': sessionId,
         'text': text,
         if (profile != null) 'profile': profile,
@@ -645,7 +646,7 @@ class HermesChatApi {
     String command, {
     String? profile,
   }) =>
-      _gateway.requestMap('command.execute', <String, dynamic>{
+      _gateway.requestMap('slash.exec', <String, dynamic>{
         'session_id': sessionId,
         'command': command,
         if (profile != null) 'profile': profile,
@@ -1559,14 +1560,18 @@ class HermesModelsApi {
     String? provider,
     String? reasoningEffort,
     String? profile,
+    String scope = 'main',
+    String task = '',
   }) =>
       _transport.requestJson(
-        'PUT',
-        '/api/models/set',
+        'POST',
+        '/api/model/set',
         query: _profileQuery(profile),
         body: <String, dynamic>{
+          'scope': scope,
+          'provider': provider ?? '',
           'model': model,
-          if (provider != null) 'provider': provider,
+          if (task.isNotEmpty) 'task': task,
           if (reasoningEffort != null) 'reasoning_effort': reasoningEffort,
         },
       );

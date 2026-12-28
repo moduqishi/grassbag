@@ -35,8 +35,10 @@ class HermesLoopbackCallbackServer {
 
   Future<HermesLoopbackCallbackResult> waitForCallback({
     required String expectedState,
-    Duration timeout = const Duration(minutes: 3),
-    bool failOnStateMismatch = true,
+    Duration timeout = const Duration(minutes: 5),
+    bool failOnStateMismatch = false,
+    Future<void>? cancelSignal,
+    String? returnAppUri,
   }) async {
     throw const HermesException(
       status: 501,

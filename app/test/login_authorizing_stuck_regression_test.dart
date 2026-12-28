@@ -415,11 +415,13 @@ class _StrictRealHermesServer {
         return;
       }
       if (ws.readyState == WebSocket.open) {
-        ws.add(jsonEncode({
-          'jsonrpc': '2.0',
-          'id': id,
-          'result': {'ok': true},
-        }));
+        try {
+          ws.add(jsonEncode({
+            'jsonrpc': '2.0',
+            'id': id,
+            'result': {'ok': true},
+          }));
+        } catch (_) {}
       }
     }, onDone: () => _sockets.remove(ws));
   }

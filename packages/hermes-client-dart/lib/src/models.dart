@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:meta/meta.dart';
 
 /// Helper parsers for loose JSON payloads returned by Hermes Gateway.
@@ -958,6 +960,7 @@ abstract final class HermesNotificationMethods {
   static const String sessionInfo = 'session.info';
   static const String sessionUsage = 'session.usage';
   static const String sessionTitle = 'session.title';
+  static const String sessionUpdated = 'session.updated';
   static const String sessionControlUpdate = 'session.control.update';
   static const String sessionReclaimed = 'session.reclaimed';
   static const String sessionResumeProgress = 'session.resume_progress';
@@ -968,9 +971,13 @@ abstract final class HermesNotificationMethods {
   static const String notificationShow = 'notification.show';
   static const String notificationClear = 'notification.clear';
 
-  // 5. Interaction Cancel, BTW, Background & Review (5)
+  // 5. Interaction Cancel, Canonical Prompts, BTW, Background & Review
   static const String requestCancel = 'request.cancel';
   static const String approvalCancelled = 'approval.cancelled';
+  static const String approvalRequest = 'approval.request';
+  static const String approvalSettled = 'approval.settled';
+  static const String clarifyRequest = 'clarify.request';
+  static const String clarifySettled = 'clarify.settled';
   static const String btwComplete = 'btw.complete';
   static const String backgroundComplete = 'background.complete';
   static const String reviewSummary = 'review.summary';
@@ -1066,6 +1073,7 @@ abstract final class HermesNotificationMethods {
     sessionInfo,
     sessionUsage,
     sessionTitle,
+    sessionUpdated,
     sessionControlUpdate,
     sessionReclaimed,
     sessionResumeProgress,
@@ -1080,6 +1088,10 @@ abstract final class HermesNotificationMethods {
   static const Set<String> interactionEvents = <String>{
     requestCancel,
     approvalCancelled,
+    approvalRequest,
+    approvalSettled,
+    clarifyRequest,
+    clarifySettled,
     btwComplete,
     backgroundComplete,
     reviewSummary,
@@ -1190,6 +1202,8 @@ class HermesGatewayEvent {
     this.sessionId,
     this.seq,
     this.epoch,
+    this.authorityEpoch,
+    this.executionGeneration,
   });
 
   factory HermesGatewayEvent.fromNotification(
@@ -1203,6 +1217,8 @@ class HermesGatewayEvent {
       sessionId: asNonEmptyString(params['session_id']),
       seq: asIntOrNull(params['seq']),
       epoch: asNonEmptyString(params['replay_epoch'] ?? params['epoch']),
+      authorityEpoch: asIntOrNull(params['authority_epoch']),
+      executionGeneration: asIntOrNull(params['execution_generation']),
     );
   }
 
@@ -1212,6 +1228,8 @@ class HermesGatewayEvent {
   final String? sessionId;
   final int? seq;
   final String? epoch;
+  final int? authorityEpoch;
+  final int? executionGeneration;
 
   bool get isChangeSignal => category == HermesEventCategory.changeSignal;
 }
@@ -1242,13 +1260,17 @@ class HermesSession {
     this.storedSessionId,
     this.lineageRootId,
     this.title = '',
+    this.preview = '',
     this.profile = 'default',
     this.source = '',
     this.cwd,
+    this.projectId,
+    this.gitBranch,
     this.model,
     this.provider,
     this.archived = false,
     this.hidden = false,
+    this.isInternalChild = false,
     this.pinned = false,
     this.unread = false,
     this.running = false,
@@ -1261,27 +1283,34 @@ class HermesSession {
   });
 
   factory HermesSession.fromJson(Map<String, dynamic> json) {
-    final id = (json['session_id'] ?? json['id'] ?? '').toString();
+    final id = (json['id'] ?? json['session_id'] ?? '').toString();
     final rawCreated = json['created_at'] ?? json['started_at'];
     final rawUpdated =
-        json['updated_at'] ?? json['last_active'] ?? json['last_active_at'];
+        json['last_active'] ?? json['updated_at'] ?? json['last_active_at'] ?? rawCreated;
+    final rawTitle = (json['title'] ?? '').toString().trim();
+    final rawPreview = (json['preview'] ?? '').toString().trim();
     return HermesSession(
       id: id,
       storedSessionId: asNonEmptyString(json['stored_session_id']),
       lineageRootId: asNonEmptyString(
         json['lineage_root_id'] ?? json['_lineage_root_id'],
       ),
-      title: json['title']?.toString() ?? '',
-      profile: json['profile']?.toString() ?? 'default',
-      source: json['source']?.toString() ?? '',
+      title: rawTitle,
+      preview: rawPreview,
+      profile: asNonEmptyString(json['profile']) ?? 'default',
+      source: (json['source'] ?? '').toString(),
       cwd: asNonEmptyString(json['cwd']),
+      projectId: asNonEmptyString(json['project_id']),
+      gitBranch: asNonEmptyString(json['git_branch']),
       model: asNonEmptyString(json['model']),
       provider: asNonEmptyString(json['provider']),
       archived: json['archived'] == true,
       hidden: json['hidden'] == true,
+      isInternalChild: json['is_internal_child'] == true,
       pinned: json['pinned'] == true,
       unread: json['unread'] == true,
-      running: json['running'] == true ||
+      running: json['is_running'] == true ||
+          json['running'] == true ||
           json['is_active'] == true ||
           json['status'] == 'running',
       messageCount: asIntOrNull(json['message_count']) ?? 0,
@@ -1294,17 +1323,24 @@ class HermesSession {
     );
   }
 
+  /// Display title matching official Hermes Desktop/Mobile fallback (`title` -> `preview`).
+  String get displayTitle => title.isNotEmpty ? title : preview;
+
   final String id;
   final String? storedSessionId;
   final String? lineageRootId;
   final String title;
+  final String preview;
   final String profile;
   final String source;
   final String? cwd;
+  final String? projectId;
+  final String? gitBranch;
   final String? model;
   final String? provider;
   final bool archived;
   final bool hidden;
+  final bool isInternalChild;
   final bool pinned;
   final bool unread;
   final bool running;
@@ -1328,27 +1364,154 @@ class HermesMessage {
     this.toolCalls = const <Map<String, dynamic>>[],
     this.toolCallId,
     this.toolName,
+    this.displayKind,
     this.truncated = false,
     this.createdAt,
     this.raw = const <String, dynamic>{},
   });
 
   factory HermesMessage.fromJson(Map<String, dynamic> json) {
-    final rawContent = json['content'] ?? json['text'] ?? '';
+    final extracted = _extractHermesMessageContent(json);
+    final extractedReasoning = _extractHermesMessageReasoning(json, extracted.thinking);
+    final parsedToolCalls = _parseToolCalls(json['tool_calls']);
+    final rowId = asIntOrNull(json['row_id'] ?? (json['id'] is int ? json['id'] : null));
     return HermesMessage(
       id: (json['id'] ?? json['message_id'] ?? json['row_id'] ?? '').toString(),
       role: json['role']?.toString() ?? 'assistant',
-      content: rawContent is String ? rawContent : rawContent.toString(),
-      rowId: asIntOrNull(json['row_id']),
+      content: extracted.text,
+      rowId: rowId,
       turnId: asNonEmptyString(json['turn_id']),
-      reasoning: asNonEmptyString(json['reasoning']),
-      toolCalls: asJsonMapList(json['tool_calls']),
+      reasoning: extractedReasoning,
+      toolCalls: parsedToolCalls,
       toolCallId: asNonEmptyString(json['tool_call_id']),
       toolName: asNonEmptyString(json['tool_name'] ?? json['name']),
+      displayKind: asNonEmptyString(json['display_kind']),
       truncated: json['truncated'] == true,
-      createdAt: (json['created_at'] ?? json['timestamp'])?.toString(),
+      createdAt: (json['timestamp'] ?? json['created_at'])?.toString(),
       raw: Map<String, dynamic>.unmodifiable(json),
     );
+  }
+
+  static ({String text, String? thinking}) _extractHermesMessageContent(
+    Map<String, dynamic> json,
+  ) {
+    // Real Hermes `TranscriptRow.as_wire_row()` sets `display_content` as the
+    // UI-ready projection (when present), and `content` as String | null | List<block>.
+    final rawDisplay = json['display_content'];
+    if (rawDisplay is String && rawDisplay.isNotEmpty) {
+      return (text: rawDisplay, thinking: null);
+    }
+
+    final rawContent = json['content'] ?? json['text'];
+    if (rawContent is String) {
+      if (rawContent.isNotEmpty) return (text: rawContent, thinking: null);
+    } else if (rawContent is List) {
+      final textParts = <String>[];
+      final thinkingParts = <String>[];
+      for (final block in rawContent) {
+        if (block is String) {
+          if (block.isNotEmpty) textParts.add(block);
+          continue;
+        }
+        if (block is! Map) continue;
+        final b = asJsonMap(block);
+        final type = (b['type'] ?? '').toString().toLowerCase();
+        if (type == 'thinking' || type == 'reasoning' || type == 'redacted_thinking') {
+          final t = (b['thinking'] ?? b['text'] ?? b['summary'] ?? '').toString();
+          if (t.isNotEmpty) thinkingParts.add(t);
+        } else if (type == 'text' || type == 'output_text' || type == 'input_text') {
+          final t = (b['text'] ?? b['content'] ?? '').toString();
+          if (t.isNotEmpty) textParts.add(t);
+        } else if (type == 'image_url' || type == 'image') {
+          textParts.add('[图片附件]');
+        } else if (type == 'input_audio' || type == 'audio') {
+          textParts.add('[语音附件]');
+        } else if (b['text'] is String && (b['text'] as String).isNotEmpty) {
+          textParts.add(b['text'] as String);
+        }
+      }
+      final joinedText = textParts.join('\n');
+      final joinedThinking = thinkingParts.isEmpty ? null : thinkingParts.join('\n');
+      if (joinedText.isNotEmpty || joinedThinking != null) {
+        return (text: joinedText, thinking: joinedThinking);
+      }
+    } else if (rawContent is Map) {
+      final m = asJsonMap(rawContent);
+      final t = (m['text'] ?? m['content'] ?? '').toString();
+      if (t.isNotEmpty) return (text: t, thinking: null);
+    }
+
+    // Fallback for Responses-API assistant rows (`codex_message_items`).
+    final codexItems = json['codex_message_items'];
+    if (codexItems is List && codexItems.isNotEmpty) {
+      final parts = <String>[];
+      for (final item in codexItems) {
+        if (item is! Map) continue;
+        final m = asJsonMap(item);
+        final c = m['content'];
+        if (c is String && c.isNotEmpty) {
+          parts.add(c);
+        } else if (c is List) {
+          for (final sub in c) {
+            if (sub is Map) {
+              final t = (sub['text'] ?? '').toString();
+              if (t.isNotEmpty) parts.add(t);
+            }
+          }
+        } else if (m['text'] is String && (m['text'] as String).isNotEmpty) {
+          parts.add(m['text'] as String);
+        }
+      }
+      if (parts.isNotEmpty) {
+        return (text: parts.join('\n'), thinking: null);
+      }
+    }
+
+    return (text: '', thinking: null);
+  }
+
+  static String? _extractHermesMessageReasoning(
+    Map<String, dynamic> json,
+    String? blockThinking,
+  ) {
+    final direct = asNonEmptyString(
+      json['display_reasoning'] ??
+          json['reasoning'] ??
+          json['reasoning_content'] ??
+          json['thinking'],
+    );
+    if (direct != null) return direct;
+    if (blockThinking != null && blockThinking.trim().isNotEmpty) {
+      return blockThinking;
+    }
+    final details = json['reasoning_details'];
+    if (details is List && details.isNotEmpty) {
+      final parts = <String>[];
+      for (final d in details) {
+        if (d is String && d.trim().isNotEmpty) {
+          parts.add(d.trim());
+        } else if (d is Map) {
+          final t = (d['text'] ?? d['summary'] ?? d['thinking'] ?? '').toString().trim();
+          if (t.isNotEmpty) parts.add(t);
+        }
+      }
+      if (parts.isNotEmpty) return parts.join('\n');
+    }
+    return null;
+  }
+
+  static List<Map<String, dynamic>> _parseToolCalls(Object? raw) {
+    if (raw == null) return const <Map<String, dynamic>>[];
+    if (raw is List) return asJsonMapList(raw);
+    if (raw is String) {
+      final trimmed = raw.trim();
+      if (trimmed.isEmpty) return const <Map<String, dynamic>>[];
+      try {
+        final decoded = jsonDecode(trimmed);
+        if (decoded is List) return asJsonMapList(decoded);
+      } catch (_) {}
+    }
+    return const <Map<String, dynamic>>[];
   }
 
   final String id;
@@ -1360,8 +1523,31 @@ class HermesMessage {
   final List<Map<String, dynamic>> toolCalls;
   final String? toolCallId;
   final String? toolName;
+  final String? displayKind;
   final bool truncated;
   final String? createdAt;
+  final Map<String, dynamic> raw;
+}
+
+/// Paginated response from `GET /api/sessions/{session_id}/messages`.
+@immutable
+class HermesMessagesPage {
+  const HermesMessagesPage({
+    required this.messages,
+    this.hasMore = false,
+    this.nextCursor,
+    this.total,
+    this.etag,
+    this.fromCache = false,
+    this.raw = const <String, dynamic>{},
+  });
+
+  final List<HermesMessage> messages;
+  final bool hasMore;
+  final int? nextCursor;
+  final int? total;
+  final String? etag;
+  final bool fromCache;
   final Map<String, dynamic> raw;
 }
 
@@ -1497,15 +1683,26 @@ class HermesMemoryState {
     this.userMd = '',
     this.activeProvider,
     this.providers = const <Map<String, dynamic>>[],
+    this.builtinFiles = const <String, int>{},
+    this.pendingCount = 0,
     this.raw = const <String, dynamic>{},
   });
 
   factory HermesMemoryState.fromJson(Map<String, dynamic> json) {
+    final rawFiles = asJsonMap(json['builtin_files']);
+    final builtinFiles = <String, int>{
+      for (final e in rawFiles.entries)
+        e.key: asIntOrNull(e.value) ?? 0,
+    };
     return HermesMemoryState(
       memoryMd: (json['memory'] ?? json['memory_md'] ?? '').toString(),
       userMd: (json['user'] ?? json['user_md'] ?? '').toString(),
-      activeProvider: asNonEmptyString(json['provider'] ?? json['active_provider']),
+      activeProvider: asNonEmptyString(
+        json['active'] ?? json['provider'] ?? json['active_provider'],
+      ),
       providers: asJsonMapList(json['providers']),
+      builtinFiles: Map<String, int>.unmodifiable(builtinFiles),
+      pendingCount: asIntOrNull(json['pending_count']) ?? 0,
       raw: Map<String, dynamic>.unmodifiable(json),
     );
   }
@@ -1514,6 +1711,8 @@ class HermesMemoryState {
   final String userMd;
   final String? activeProvider;
   final List<Map<String, dynamic>> providers;
+  final Map<String, int> builtinFiles;
+  final int pendingCount;
   final Map<String, dynamic> raw;
 }
 
@@ -1526,17 +1725,40 @@ class HermesPendingMemory {
     this.action = 'add',
     this.sessionId,
     this.createdAt,
+    this.summary = '',
+    this.stale = false,
+    this.operations = const <Map<String, dynamic>>[],
     this.raw = const <String, dynamic>{},
   });
 
   factory HermesPendingMemory.fromJson(Map<String, dynamic> json) {
+    final ops = asJsonMapList(json['operations']);
+    final summary = (json['summary'] ?? '').toString().trim();
+    var content = (json['content'] ?? json['text'] ?? '').toString().trim();
+    if (content.isEmpty) {
+      final parts = <String>[];
+      if (summary.isNotEmpty) parts.add(summary);
+      for (final op in ops) {
+        final opAction = (op['action'] ?? '').toString().trim();
+        final opContent = (op['content'] ?? op['new_text'] ?? op['entry'] ?? op['old_text'] ?? '')
+            .toString()
+            .trim();
+        if (opContent.isNotEmpty) {
+          parts.add(opAction.isNotEmpty ? '[$opAction] $opContent' : opContent);
+        }
+      }
+      content = parts.join('\n');
+    }
     return HermesPendingMemory(
       id: (json['id'] ?? '').toString(),
-      content: (json['content'] ?? json['text'] ?? '').toString(),
+      content: content,
       target: json['target']?.toString() ?? 'memory',
       action: json['action']?.toString() ?? 'add',
       sessionId: asNonEmptyString(json['session_id']),
-      createdAt: asNonEmptyString(json['created_at']),
+      createdAt: (json['created_at'])?.toString(),
+      summary: summary,
+      stale: json['stale'] == true,
+      operations: List<Map<String, dynamic>>.unmodifiable(ops),
       raw: Map<String, dynamic>.unmodifiable(json),
     );
   }
@@ -1547,6 +1769,9 @@ class HermesPendingMemory {
   final String action;
   final String? sessionId;
   final String? createdAt;
+  final String summary;
+  final bool stale;
+  final List<Map<String, dynamic>> operations;
   final Map<String, dynamic> raw;
 }
 
@@ -1570,7 +1795,7 @@ class HermesSkill {
     return HermesSkill(
       name: (json['name'] ?? json['id'] ?? '').toString(),
       description: json['description']?.toString() ?? '',
-      source: json['source']?.toString() ?? 'local',
+      source: (json['provenance'] ?? json['source'] ?? 'local').toString(),
       enabled: json['disabled'] == true ? false : (json['enabled'] != false),
       locked: json['locked'] == true,
       path: asNonEmptyString(json['path']),
@@ -1724,14 +1949,29 @@ class HermesCronRun {
   });
 
   factory HermesCronRun.fromJson(Map<String, dynamic> json) {
+    final rawOutcome = json['execution_outcome'];
+    final outcome = asJsonMap(rawOutcome);
+    final derivedStatus = asNonEmptyString(
+          (rawOutcome is String ? rawOutcome : null) ??
+              outcome['status'] ??
+              json['status'],
+        ) ??
+        (json['is_active'] == true || json['scheduler_owned'] == true
+            ? 'running'
+            : (json['ended_at'] != null ? 'completed' : 'unknown'));
+    final id = (json['id'] ?? json['run_id'] ?? json['execution_id'] ?? '').toString();
+    final isSessionRow =
+        !id.startsWith('cron_output:') && (json['source'] == 'cron' || json['session_id'] != null);
     return HermesCronRun(
-      id: (json['id'] ?? json['run_id'] ?? json['execution_id'] ?? '').toString(),
-      status: json['status']?.toString() ?? 'unknown',
-      startedAt: asNonEmptyString(json['started_at']),
-      finishedAt: asNonEmptyString(json['finished_at']),
-      sessionId: asNonEmptyString(json['session_id']),
+      id: id,
+      status: derivedStatus,
+      startedAt: (json['started_at'])?.toString(),
+      finishedAt: (json['finished_at'] ?? json['ended_at'])?.toString(),
+      sessionId: asNonEmptyString(json['session_id']) ?? (isSessionRow && id.isNotEmpty ? id : null),
       error: asNonEmptyString(json['error'] ?? json['failure_reason']),
-      outputPreview: asNonEmptyString(json['output_preview'] ?? json['summary']),
+      outputPreview: asNonEmptyString(
+        json['output_preview'] ?? json['preview'] ?? json['summary'] ?? json['title'],
+      ),
       raw: Map<String, dynamic>.unmodifiable(json),
     );
   }
@@ -1834,12 +2074,12 @@ class HermesEnvEntry {
     this.raw = const <String, dynamic>{},
   });
 
-  factory HermesEnvEntry.fromJson(Map<String, dynamic> json) {
+  factory HermesEnvEntry.fromJson(Map<String, dynamic> json, {String? keyOverride}) {
     return HermesEnvEntry(
-      key: (json['key'] ?? json['name'] ?? '').toString(),
+      key: keyOverride ?? (json['key'] ?? json['name'] ?? '').toString(),
       isSet: json['is_set'] == true,
       redactedValue: json['redacted_value']?.toString() ?? '',
-      provider: asNonEmptyString(json['provider']),
+      provider: asNonEmptyString(json['provider_label'] ?? json['provider']),
       channelManaged: json['channel_managed'] == true,
       raw: Map<String, dynamic>.unmodifiable(json),
     );
@@ -1862,9 +2102,28 @@ class HermesConfigSchema {
   });
 
   factory HermesConfigSchema.fromJson(Map<String, dynamic> json) {
+    final tabs = asStringList(
+      json['category_order'] ?? json['tabs'] ?? json['groups'] ?? json['sections'],
+    );
+    final rawFields = json['fields'] ?? json['properties'];
+    final fields = <Map<String, dynamic>>[];
+    if (rawFields is List) {
+      fields.addAll(asJsonMapList(rawFields));
+    } else if (rawFields is Map) {
+      for (final entry in rawFields.entries) {
+        if (entry.value is Map) {
+          final m = asJsonMap(entry.value);
+          fields.add(<String, dynamic>{
+            'key': entry.key.toString(),
+            'path': entry.key.toString(),
+            ...m,
+          });
+        }
+      }
+    }
     return HermesConfigSchema(
-      tabs: asStringList(json['tabs'] ?? json['groups'] ?? json['sections']),
-      fields: asJsonMapList(json['fields'] ?? json['properties']),
+      tabs: tabs,
+      fields: List<Map<String, dynamic>>.unmodifiable(fields),
       raw: Map<String, dynamic>.unmodifiable(json),
     );
   }
@@ -1891,12 +2150,18 @@ class HermesMessagingPlatform {
 
   factory HermesMessagingPlatform.fromJson(Map<String, dynamic> json) {
     final id = (json['id'] ?? json['platform'] ?? json['name'] ?? '').toString();
+    final state = (json['state'] ?? json['gateway_state'] ?? json['status'] ?? 'disconnected')
+        .toString();
+    final stateLower = state.toLowerCase();
     return HermesMessagingPlatform(
       id: id,
-      name: (json['display_name'] ?? json['name'] ?? id).toString(),
+      name: (json['display_name'] ?? json['label'] ?? json['name'] ?? id).toString(),
       enabled: json['enabled'] == true,
-      connected: json['connected'] == true || json['status'] == 'connected',
-      status: json['status']?.toString() ?? 'disconnected',
+      connected: json['connected'] == true ||
+          stateLower == 'connected' ||
+          stateLower == 'running' ||
+          stateLower == 'ok',
+      status: state,
       raw: Map<String, dynamic>.unmodifiable(json),
     );
   }
@@ -1953,9 +2218,12 @@ class HermesWorkspaceFile {
     return HermesWorkspaceFile(
       name: (json['name'] ?? path.split('/').last).toString(),
       path: path,
-      isDir: json['is_dir'] == true || json['type'] == 'dir' || json['type'] == 'directory',
+      isDir: json['isDirectory'] == true ||
+          json['is_dir'] == true ||
+          json['type'] == 'dir' ||
+          json['type'] == 'directory',
       size: asIntOrNull(json['size']),
-      modifiedAt: asNonEmptyString(json['modified_at'] ?? json['mtime']),
+      modifiedAt: (json['modified_at'] ?? json['mtime'])?.toString(),
       raw: Map<String, dynamic>.unmodifiable(json),
     );
   }

@@ -328,8 +328,15 @@ class _LoopbackEcosystemGateway {
         'message': '网关握手与消息回环正常',
       });
     }
-    if (method == 'POST' && path == '/api/messaging/onboarding/start') {
-      final pid = (body['platform'] ?? 'whatsapp').toString();
+    if (method == 'POST' &&
+        path.startsWith('/api/messaging/') &&
+        path.endsWith('/onboarding/start')) {
+      final pid = Uri.decodeComponent(
+        path.substring(
+          '/api/messaging/'.length,
+          path.length - '/onboarding/start'.length,
+        ),
+      );
       onboardingStatus = 'qr_ready';
       return _json(req, 200, {
         'id': 'onb-$pid-1',
@@ -341,26 +348,13 @@ class _LoopbackEcosystemGateway {
         'can_apply': true,
       });
     }
-    if (method == 'GET' && path.startsWith('/api/messaging/onboarding/')) {
-      final oid = Uri.decodeComponent(
-        path.substring('/api/messaging/onboarding/'.length),
-      );
-      return _json(req, 200, {
-        'id': oid,
-        'status': onboardingStatus,
-        'instructions': '已检测到扫码确认，可点击应用接入。',
-        'pairing_code': 'WA-4829-K7',
-        'can_apply': true,
-      });
-    }
     if (method == 'POST' &&
-        path.startsWith('/api/messaging/onboarding/') &&
+        path.startsWith('/api/messaging/') &&
+        path.contains('/onboarding/') &&
         path.endsWith('/apply')) {
+      final idx = path.indexOf('/onboarding/');
       final oid = Uri.decodeComponent(
-        path.substring(
-          '/api/messaging/onboarding/'.length,
-          path.length - '/apply'.length,
-        ),
+        path.substring(idx + '/onboarding/'.length, path.length - '/apply'.length),
       );
       onboardingStatus = 'applied';
       return _json(req, 200, {
@@ -369,7 +363,22 @@ class _LoopbackEcosystemGateway {
         'instructions': '平台凭据已写入并激活。',
       });
     }
-    if (method == 'DELETE' && path.startsWith('/api/messaging/onboarding/')) {
+    if (method == 'GET' &&
+        path.startsWith('/api/messaging/') &&
+        path.contains('/onboarding/')) {
+      final idx = path.indexOf('/onboarding/');
+      final oid = Uri.decodeComponent(path.substring(idx + '/onboarding/'.length));
+      return _json(req, 200, {
+        'id': oid,
+        'status': onboardingStatus,
+        'instructions': '已检测到扫码确认，可点击应用接入。',
+        'pairing_code': 'WA-4829-K7',
+        'can_apply': true,
+      });
+    }
+    if (method == 'DELETE' &&
+        path.startsWith('/api/messaging/') &&
+        path.contains('/onboarding/')) {
       onboardingStatus = 'cancelled';
       return _json(req, 200, {'ok': true});
     }
@@ -392,7 +401,7 @@ class _LoopbackEcosystemGateway {
       return _json(req, 200, {'ok': true});
     }
     if (method == 'POST' && path == '/api/pairing/revoke') {
-      final key = (body['code'] ?? body['id'] ?? '').toString();
+      final key = (body['user_id'] ?? body['code'] ?? body['id'] ?? '').toString();
       pendingPairings.removeWhere((e) => e['code'] == key || e['id'] == key);
       approvedPairings.removeWhere((e) => e['code'] == key || e['id'] == key);
       return _json(req, 200, {'ok': true});
@@ -531,7 +540,7 @@ class _LoopbackEcosystemGateway {
     }
     if (method == 'POST' && path == '/api/git/worktree/add') {
       gitWorktrees.add({
-        'path': body['path'],
+        'path': body['name'] ?? body['worktreePath'] ?? body['path'],
         'branch': body['branch'] ?? 'wt-new',
         'is_main': false,
         'is_current': false,
@@ -539,7 +548,8 @@ class _LoopbackEcosystemGateway {
       return _json(req, 200, {'ok': true});
     }
     if (method == 'POST' && path == '/api/git/worktree/remove') {
-      gitWorktrees.removeWhere((w) => w['path'] == body['path']);
+      final target = body['worktreePath'] ?? body['path'];
+      gitWorktrees.removeWhere((w) => w['path'] == target);
       return _json(req, 200, {'ok': true});
     }
     if (method == 'GET' && path == '/api/git/review/list') {
@@ -550,7 +560,7 @@ class _LoopbackEcosystemGateway {
     }
     if (method == 'GET' &&
         (path == '/api/git/review/diff' || path == '/api/git/file-diff')) {
-      final fp = req.uri.queryParameters['path'] ?? '';
+      final fp = req.uri.queryParameters['file'] ?? req.uri.queryParameters['path'] ?? '';
       return _json(req, 200, {
         'path': fp,
         'staged': req.uri.queryParameters['staged'] == 'true',
@@ -583,8 +593,10 @@ class _LoopbackEcosystemGateway {
       });
     }
     if (method == 'POST' && path == '/api/git/review/stage') {
-      final paths = (body['paths'] as List).cast<String>();
-      for (final p in paths) {
+      final files = body['file'] != null
+          ? <String>[body['file'].toString()]
+          : (body['paths'] as List? ?? const []).cast<String>();
+      for (final p in files) {
         final idx = gitUnstaged.indexWhere((f) => f['path'] == p);
         if (idx >= 0) {
           final f = Map<String, dynamic>.from(gitUnstaged.removeAt(idx));
@@ -595,8 +607,10 @@ class _LoopbackEcosystemGateway {
       return _json(req, 200, {'ok': true});
     }
     if (method == 'POST' && path == '/api/git/review/unstage') {
-      final paths = (body['paths'] as List).cast<String>();
-      for (final p in paths) {
+      final files = body['file'] != null
+          ? <String>[body['file'].toString()]
+          : (body['paths'] as List? ?? const []).cast<String>();
+      for (final p in files) {
         final idx = gitStaged.indexWhere((f) => f['path'] == p);
         if (idx >= 0) {
           final f = Map<String, dynamic>.from(gitStaged.removeAt(idx));
@@ -607,8 +621,10 @@ class _LoopbackEcosystemGateway {
       return _json(req, 200, {'ok': true});
     }
     if (method == 'POST' && path == '/api/git/review/revert') {
-      final paths = (body['paths'] as List).cast<String>();
-      gitUnstaged.removeWhere((f) => paths.contains(f['path']));
+      final files = body['file'] != null
+          ? <String>[body['file'].toString()]
+          : (body['paths'] as List? ?? const []).cast<String>();
+      gitUnstaged.removeWhere((f) => files.contains(f['path']));
       return _json(req, 200, {'ok': true});
     }
     if (method == 'POST' && path == '/api/git/review/commit') {
@@ -748,12 +764,15 @@ class _LoopbackEcosystemGateway {
           final rid = params['room_id']?.toString() ?? '';
           final list = groupMessages.putIfAbsent(rid, () => []);
           final nextSeq = list.isEmpty ? 1 : ((list.last['seq'] as int) + 1);
+          final payloadMap = params['payload'] is Map
+              ? (params['payload'] as Map).cast<String, dynamic>()
+              : const <String, dynamic>{};
           list.add({
             'seq': nextSeq,
             'sender_id': 'user',
             'sender_name': '我',
             'sender_kind': 'user',
-            'text': params['text'] ?? '',
+            'text': payloadMap['text'] ?? params['text'] ?? '',
             'timestamp': '刚刚',
           });
           reply({'ok': true, 'seq': nextSeq});

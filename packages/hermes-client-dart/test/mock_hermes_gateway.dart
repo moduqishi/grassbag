@@ -435,7 +435,77 @@ class MockHermesGateway {
       return _json(req, 200, {'tickets': map, 'ttl_seconds': 30});
     }
 
-    // --- 12 Domain REST Endpoints ---
+    // --- 12 Domain REST Endpoints (aligned 1:1 with NousResearch/hermes-agent) ---
+
+    // `hermes_cli/web_routers/models.py`: GET /api/model/options (build_model_options_payload)
+    if (method == 'GET' && path == '/api/model/options') {
+      return _json(req, 200, {
+        'provider': 'openrouter',
+        'model': 'anthropic/claude-sonnet-4',
+        'providers': [
+          {
+            'slug': 'openrouter',
+            'name': 'OpenRouter',
+            'authenticated': true,
+            'is_current': true,
+            'models': [
+              'anthropic/claude-sonnet-4',
+              'openai/gpt-5',
+            ],
+            'capabilities': {
+              'anthropic/claude-sonnet-4': {
+                'reasoning': true,
+                'can_disable_reasoning': true,
+                'reasoning_efforts': ['low', 'medium', 'high'],
+                'context_window': 200000,
+                'vision': true,
+              },
+              'openai/gpt-5': {
+                'reasoning': true,
+                'can_disable_reasoning': false,
+                'reasoning_efforts': ['low', 'medium', 'high', 'xhigh'],
+                'context_window': 400000,
+                'vision': true,
+              },
+            },
+          },
+          {
+            'slug': 'nous',
+            'name': 'Nous Research',
+            'authenticated': true,
+            'is_current': false,
+            'models': ['hermes-4-405b'],
+            'capabilities': {
+              'hermes-4-405b': {
+                'reasoning': true,
+                'context_window': 131072,
+              },
+            },
+          },
+        ],
+      });
+    }
+    // `hermes_cli/web_routers/models.py`: GET /api/model/info
+    if (method == 'GET' && path == '/api/model/info') {
+      return _json(req, 200, {
+        'provider': 'openrouter',
+        'model': 'anthropic/claude-sonnet-4',
+        'reasoning_effort': 'high',
+        'context_window': 200000,
+      });
+    }
+    // `hermes_cli/web_routers/models.py`: POST /api/model/set
+    if (method == 'POST' && path == '/api/model/set') {
+      final body = await _readJsonBody(req);
+      return _json(req, 200, {
+        'ok': true,
+        'provider': body['provider'] ?? 'openrouter',
+        'model': body['model'] ?? 'anthropic/claude-sonnet-4',
+        'scope': body['scope'] ?? 'main',
+      });
+    }
+
+    // `hermes_cli/web_routers/sessions.py`: GET /api/sessions
     if (method == 'GET' && path == '/api/sessions') {
       final archivedParam = req.uri.queryParameters['archived'];
       if (archivedParam != null &&
@@ -457,15 +527,21 @@ class MockHermesGateway {
       return _json(req, 200, {
         'sessions': [
           {
-            'session_id': 'sess-1',
+            'id': 'sess-1',
             'title': 'Remote Hermes Build',
+            'preview': 'Build and verify remote Hermes',
             'profile': 'default',
+            'source': 'gui',
             'message_count': 4,
             'pinned': true,
+            'started_at': 1744000000.0,
+            'last_active': 1744000300.5,
           },
         ],
+        'total': 1,
       });
     }
+    // `hermes_cli/web_routers/sessions.py`: GET /api/sessions/{id}/messages
     if (method == 'GET' && path == '/api/sessions/sess-1/messages') {
       messagesGetCount++;
       if (req.headers.value(HttpHeaders.ifNoneMatchHeader) == messagesEtag) {
@@ -477,12 +553,33 @@ class MockHermesGateway {
       req.response.headers.set(HttpHeaders.etagHeader, messagesEtag);
       return _json(req, 200, {
         'messages': [
-          {'id': 'm1', 'row_id': 1, 'role': 'user', 'content': 'Hello Hermes'},
-          {'id': 'm2', 'row_id': 2, 'role': 'assistant', 'content': 'Hi from remote!'},
+          {
+            'id': 1,
+            'row_id': 1,
+            'role': 'user',
+            'content': 'Hello Hermes',
+            'display_content': 'Hello Hermes',
+            'timestamp': 1744000100.25,
+          },
+          {
+            'id': 2,
+            'row_id': 2,
+            'role': 'assistant',
+            'content': 'Hi from remote!',
+            'display_content': 'Hi from remote!',
+            'display_reasoning': 'Checked gateway state.',
+            'timestamp': 1744000102.75,
+          },
         ],
+        'pagination': {
+          'has_more': false,
+          'next_cursor': null,
+          'total': 2,
+        },
       });
     }
-    if (method == 'GET' && path == '/api/profiles/sidebar') {
+    // `hermes_cli/web_routers/profiles.py`: GET /api/profiles/sessions/sidebar
+    if (method == 'GET' && path == '/api/profiles/sessions/sidebar') {
       if (req.headers.value(HttpHeaders.ifNoneMatchHeader) == sidebarEtag) {
         notModifiedCount++;
         req.response.statusCode = 304;
@@ -490,23 +587,51 @@ class MockHermesGateway {
         return;
       }
       req.response.headers.set(HttpHeaders.etagHeader, sidebarEtag);
-      return _json(req, 200, {'active': 'default', 'profiles': ['default', 'ops']});
-    }
-    if (method == 'GET' && path == '/api/memory') {
       return _json(req, 200, {
-        'memory': '# Memory\n- Likes Dart',
-        'user': '# User\n- Alice',
-        'provider': 'honcho',
+        'recents': {
+          'sessions': [
+            {
+              'id': 'sess-1',
+              'title': 'Remote Hermes Build',
+              'profile': 'default',
+              'source': 'gui',
+              'last_active': 1744000300.5,
+              'pinned': true,
+            },
+          ],
+          'total': 1,
+        },
+        'cron': {'sessions': [], 'total': 0},
+        'messaging': {'sessions': [], 'total': 0},
       });
     }
+    // `hermes_cli/web_routers/ops.py`: GET /api/memory
+    if (method == 'GET' && path == '/api/memory') {
+      return _json(req, 200, {
+        'active': 'honcho',
+        'memory': '# Memory\n- Likes Dart',
+        'user': '# User\n- Alice',
+        'providers': [
+          {'id': 'honcho', 'name': 'Honcho', 'active': true, 'configured': true},
+        ],
+        'builtin_files': {'memory': 22, 'user': 15},
+        'pending_count': 1,
+      });
+    }
+    // `hermes_cli/web_routers/memory_pending.py`: GET /api/memory/pending
     if (method == 'GET' && path == '/api/memory/pending') {
       return _json(req, 200, {
-        'pending': [
+        'write_approval': true,
+        'items': [
           {
             'id': 'pm-1',
-            'content': 'Prefers strict-casts',
+            'summary': 'Prefers strict-casts',
             'target': 'memory',
             'action': 'add',
+            'stale': false,
+            'operations': [
+              {'op': 'add', 'target': 'memory', 'content': 'Prefers strict-casts'},
+            ],
           },
         ],
       });
@@ -517,14 +642,19 @@ class MockHermesGateway {
     if (method == 'POST' && path == '/api/memory/pending/pm-1/discard') {
       return _json(req, 200, {'ok': true, 'id': 'pm-1', 'status': 'discarded'});
     }
+    // `hermes_cli/web_routers/skills.py`: GET /api/skills (returns top-level list)
     if (method == 'GET' && path == '/api/skills') {
-      return _json(req, 200, {
-        'skills': [
-          {'name': 'git-review', 'description': 'PR review skill', 'enabled': true},
-        ],
-      });
+      return _jsonAny(req, 200, [
+        {
+          'name': 'git-review',
+          'description': 'PR review skill',
+          'enabled': true,
+          'provenance': 'bundled',
+        },
+      ]);
     }
-    if (method == 'POST' && path == '/api/skills/hub/scan') {
+    // `hermes_cli/web_routers/skills.py`: GET /api/skills/hub/scan?identifier=...
+    if (method == 'GET' && path == '/api/skills/hub/scan') {
       return _json(req, 200, {
         'verdict': 'caution',
         'policy': 'ask',
@@ -534,39 +664,54 @@ class MockHermesGateway {
         'tier1': {'passed': true},
       });
     }
+    // `hermes_cli/web_routers/cron.py`: GET /api/cron/jobs (returns top-level list)
     if (method == 'GET' && path == '/api/cron/jobs') {
+      return _jsonAny(req, 200, [
+        {
+          'id': 'cron-1',
+          'name': 'Daily Digest',
+          'schedule': '0 9 * * *',
+          'prompt': 'Summarize repos',
+          'enabled': true,
+        },
+      ]);
+    }
+    // `hermes_cli/web_routers/cron.py`: GET /api/cron/jobs/{id}/runs
+    if (method == 'GET' && path == '/api/cron/jobs/cron-1/runs') {
       return _json(req, 200, {
-        'jobs': [
+        'runs': [
           {
-            'id': 'cron-1',
-            'name': 'Daily Digest',
-            'schedule': '0 9 * * *',
-            'prompt': 'Summarize repos',
-            'enabled': true,
+            'id': 'run-1',
+            'session_id': 'cron-sess-1',
+            'execution_outcome': 'succeeded',
+            'preview': 'All green',
+            'started_at': 1744000000.0,
+            'ended_at': 1744000012.0,
           },
         ],
       });
     }
-    if (method == 'GET' && path == '/api/cron/jobs/cron-1/runs') {
-      return _json(req, 200, {
-        'runs': [
-          {'id': 'run-1', 'status': 'succeeded', 'output_preview': 'All green'},
-        ],
-      });
-    }
+    // `hermes_cli/web_routers/config_env.py`: GET /api/config/schema
     if (method == 'GET' && path == '/api/config/schema') {
       return _json(req, 200, {
-        'tabs': ['general', 'models', 'security'],
-        'fields': [
-          {'key': 'model.default', 'type': 'string'},
-        ],
+        'category_order': ['general', 'models', 'security'],
+        'fields': {
+          'model.default': {
+            'type': 'string',
+            'category': 'models',
+            'description': 'Default model',
+          },
+        },
       });
     }
+    // `hermes_cli/web_routers/config_env.py`: GET /api/env (Record<string, EnvVarInfo>)
     if (method == 'GET' && path == '/api/env') {
       return _json(req, 200, {
-        'entries': [
-          {'key': 'OPENAI_API_KEY', 'is_set': true, 'redacted_value': 'sk-***'},
-        ],
+        'OPENAI_API_KEY': {
+          'is_set': true,
+          'redacted_value': 'sk-***',
+          'provider_label': 'OpenAI',
+        },
       });
     }
     if (method == 'POST' && path == '/api/env/reveal') {
@@ -576,7 +721,8 @@ class MockHermesGateway {
         'value': 'sk-revealed-secret-value',
       });
     }
-    if (method == 'GET' && path == '/api/git/review') {
+    // `hermes_cli/web_routers/git.py`: GET /api/git/review/list?path=...
+    if (method == 'GET' && (path == '/api/git/review/list' || path == '/api/git/review')) {
       return _json(req, 200, {
         'branch': 'main',
         'files': [
@@ -584,14 +730,16 @@ class MockHermesGateway {
         ],
       });
     }
-    if (method == 'GET' && path == '/api/platforms') {
+    // `hermes_cli/web_routers/messaging.py`: GET /api/messaging/platforms
+    if (method == 'GET' && path == '/api/messaging/platforms') {
       return _json(req, 200, {
         'platforms': [
-          {'id': 'telegram', 'display_name': 'Telegram', 'enabled': true, 'connected': true},
-          {'id': 'discord', 'display_name': 'Discord', 'enabled': false, 'connected': false},
+          {'id': 'telegram', 'name': 'Telegram', 'enabled': true, 'connected': true, 'state': 'connected'},
+          {'id': 'discord', 'name': 'Discord', 'enabled': false, 'connected': false, 'state': 'disconnected'},
         ],
       });
     }
+    // `hermes_cli/web_routers/mcp.py`: GET /api/mcp/servers
     if (method == 'GET' && path == '/api/mcp/servers') {
       return _json(req, 200, {
         'servers': [
@@ -1032,6 +1180,10 @@ class MockHermesGateway {
   }
 
   Future<void> _json(HttpRequest req, int status, Map<String, dynamic> body) async {
+    return _jsonAny(req, status, body);
+  }
+
+  Future<void> _jsonAny(HttpRequest req, int status, Object body) async {
     req.response.statusCode = status;
     req.response.headers.contentType = ContentType.json;
     req.response.write(jsonEncode(body));

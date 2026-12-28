@@ -142,35 +142,114 @@ class HermesFeatureExtensions
 
   @override
   Future<KernelMemorySnapshot> loadMemory() async {
-    final mem = await _client.memory.getMemory(profile: _profile);
+    final mem = await _client.memory
+        .getMemory(profile: _profile)
+        .catchError((_) => const HermesMemoryState());
     List<Map<String, dynamic>> rawProviders = mem.providers;
     if (rawProviders.isEmpty) {
       try {
         rawProviders = await _client.memory.listProviders(profile: _profile);
       } catch (_) {}
     }
+
+    // Real Hermes `GET /api/memory` returns `{active, providers, builtin_files:
+    // {memory: bytes, user: bytes}, pending_count}` rather than inline markdown.
+    // When inline markdown is absent, pull real memory entries from
+    // `GET /api/learning/graph` (where `kind == 'memory'` exposes both
+    // `memorySource == 'memory'` and `memorySource == 'profile'`/`'user'`)!
+    var memoryDoc = mem.memoryMd;
+    var userDoc = mem.userMd;
+    if (memoryDoc.isEmpty && userDoc.isEmpty) {
+      try {
+        final graph = await _client.skills.getLearningGraph(profile: _profile);
+        final rawNodes = asJsonMapList(
+          graph['nodes'] ?? graph['frames'] ?? graph['items'] ?? graph['data'],
+        );
+        final memLines = <String>[];
+        final userLines = <String>[];
+        for (final node in rawNodes) {
+          final kind = (node['kind'] ?? node['type'] ?? '').toString().toLowerCase();
+          if (kind != 'memory') continue;
+          final source =
+              (node['memorySource'] ?? node['memory_source'] ?? node['source'] ?? 'memory')
+                  .toString()
+                  .toLowerCase();
+          final body = (node['content'] ?? node['body'] ?? node['summary'] ?? node['title'] ?? '')
+              .toString()
+              .trim();
+          if (body.isEmpty) continue;
+          if (source == 'profile' || source == 'user' || source == 'user.md') {
+            userLines.add('- $body');
+          } else {
+            memLines.add('- $body');
+          }
+        }
+        if (memLines.isNotEmpty) memoryDoc = memLines.join('\n');
+        if (userLines.isNotEmpty) userDoc = userLines.join('\n');
+      } catch (_) {}
+    }
+
+    // Also probe pending writes status for `write_approval` flag if absent.
+    var writeApproval = mem.raw['write_approval'] == true ||
+        mem.raw['writeApproval'] == true ||
+        asJsonMap(mem.raw['config'])['write_approval'] == true;
+    if (!writeApproval && !mem.raw.containsKey('write_approval')) {
+      try {
+        final pendingRaw = await _client.transport.requestJson(
+          'GET',
+          '/api/memory/pending',
+          query: _profile != null && _profile!.isNotEmpty
+              ? <String, String>{'profile': _profile!}
+              : null,
+        );
+        writeApproval = pendingRaw['write_approval'] == true;
+      } catch (_) {}
+    }
+
     final providers = _mergeMemoryProviders(
       rawProviders,
       activeProvider: mem.activeProvider,
     );
     return KernelMemorySnapshot(
-      memoryDoc: mem.memoryMd,
-      userDoc: mem.userMd,
+      memoryDoc: memoryDoc,
+      userDoc: userDoc,
       activeProvider: mem.activeProvider,
       providers: providers,
-      writeApprovalEnabled: mem.raw['write_approval'] == true ||
-          mem.raw['writeApproval'] == true ||
-          asJsonMap(mem.raw['config'])['write_approval'] == true,
+      writeApprovalEnabled: writeApproval,
     );
   }
 
   @override
   Future<void> saveMemory({String? memoryDoc, String? userDoc}) async {
-    await _client.memory.updateMemory(
-      memoryMd: memoryDoc,
-      userMd: userDoc,
-      profile: _profile,
-    );
+    try {
+      await _client.memory.updateMemory(
+        memoryMd: memoryDoc,
+        userMd: userDoc,
+        profile: _profile,
+      );
+    } on HermesException catch (e) {
+      // Upstream Hermes `ops.py` exposes `GET /api/memory` without `PUT /api/memory`;
+      // fall back cleanly to writing `~/.hermes/memories/MEMORY.md` / `USER.md`
+      // via `/api/fs/write-text` if available.
+      if (e.status == 404 || e.status == 405) {
+        if (memoryDoc != null) {
+          await _client.files.writeWorkspaceFile(
+            '~/.hermes/memories/MEMORY.md',
+            memoryDoc,
+            profile: _profile,
+          );
+        }
+        if (userDoc != null) {
+          await _client.files.writeWorkspaceFile(
+            '~/.hermes/memories/USER.md',
+            userDoc,
+            profile: _profile,
+          );
+        }
+        return;
+      }
+      rethrow;
+    }
   }
 
   @override
@@ -920,22 +999,28 @@ class HermesFeatureExtensions
 
   @override
   Future<List<KernelToolsetEntry>> listToolsets() async {
-    final res = await _client.tools.listToolsets(profile: _profile);
+    final res = await _client.tools
+        .listToolsets(profile: _profile)
+        .catchError((_) => const <String, dynamic>{});
     final raw = res['toolsets'] ?? res['items'] ?? res['data'];
     final out = <KernelToolsetEntry>[];
     if (raw is List) {
       for (final item in asJsonMapList(raw)) {
         final name = (item['name'] ?? item['id'] ?? '').toString();
         if (name.isEmpty) continue;
+        // Real `hermes_cli/web_routers/tools.py` returns `label` and `configured`.
         out.add(
           KernelToolsetEntry(
             name: name,
-            displayName: asNonEmptyString(item['display_name']) ?? name,
+            displayName: asNonEmptyString(item['label']) ??
+                asNonEmptyString(item['display_name']) ??
+                name,
             description: item['description']?.toString() ?? '',
             enabled: item['enabled'] == true,
             toolsCount: asIntOrNull(item['tools_count']) ??
                 asStringList(item['tools']).length,
-            needsSetup: item['needs_setup'] == true,
+            needsSetup: item['needs_setup'] == true ||
+                item['configured'] == false,
           ),
         );
       }
@@ -945,13 +1030,14 @@ class HermesFeatureExtensions
         out.add(
           KernelToolsetEntry(
             name: entry.key.toString(),
-            displayName:
-                asNonEmptyString(m['display_name']) ?? entry.key.toString(),
+            displayName: asNonEmptyString(m['label']) ??
+                asNonEmptyString(m['display_name']) ??
+                entry.key.toString(),
             description: m['description']?.toString() ?? '',
             enabled: m['enabled'] == true,
             toolsCount: asIntOrNull(m['tools_count']) ??
                 asStringList(m['tools']).length,
-            needsSetup: m['needs_setup'] == true,
+            needsSetup: m['needs_setup'] == true || m['configured'] == false,
           ),
         );
       }
@@ -981,7 +1067,9 @@ class HermesFeatureExtensions
 
   @override
   Future<List<KernelTerminalBackendStatus>> listTerminalBackends() async {
-    final res = await _client.tools.listTerminalBackends(profile: _profile);
+    final res = await _client.tools
+        .listTerminalBackends(profile: _profile)
+        .catchError((_) => const <String, dynamic>{});
     final activeId = (res['active'] ?? res['current'] ?? '').toString();
     final raw = asJsonMapList(res['backends'] ?? res['items'] ?? res['data']);
     final byId = <String, Map<String, dynamic>>{
@@ -996,7 +1084,9 @@ class HermesFeatureExtensions
       out.add(
         KernelTerminalBackendStatus(
           id: c.id,
-          displayName: asNonEmptyString(m?['display_name']) ?? c.name,
+          displayName: asNonEmptyString(m?['label']) ??
+              asNonEmptyString(m?['display_name']) ??
+              c.name,
           status: (m?['status'] ?? 'unavailable').toString().toLowerCase(),
           active: m?['active'] == true || activeId == c.id,
           detail: (m?['detail'] ?? m?['message'] ?? '').toString(),
@@ -1009,7 +1099,9 @@ class HermesFeatureExtensions
       out.add(
         KernelTerminalBackendStatus(
           id: entry.key,
-          displayName: asNonEmptyString(m['display_name']) ?? entry.key,
+          displayName: asNonEmptyString(m['label']) ??
+              asNonEmptyString(m['display_name']) ??
+              entry.key,
           status: (m['status'] ?? 'unavailable').toString().toLowerCase(),
           active: m['active'] == true || activeId == entry.key,
           detail: (m['detail'] ?? m['message'] ?? '').toString(),
@@ -1049,19 +1141,43 @@ class HermesFeatureExtensions
     final listRes = results[2] as Map<String, dynamic>;
     final rawJobs = results[3] as List<Map<String, dynamic>>;
 
+    int bytesToMb(Object? mbVal, Object? bytesVal) {
+      final direct = asIntOrNull(mbVal);
+      if (direct != null) return direct;
+      final bytes = asIntOrNull(bytesVal);
+      return bytes != null ? (bytes ~/ (1024 * 1024)) : 0;
+    }
+
     final activeModelId = asNonEmptyString(
       status['active_model_id'] ??
           status['active_model'] ??
           listRes['active_model_id'],
     );
+    final ramTotalMb = bytesToMb(hw['ram_total_mb'], hw['ram_total_bytes']);
+    final ramAvailableMb =
+        bytesToMb(hw['ram_available_mb'], hw['ram_available_bytes']);
+    final ramUsedMb = asIntOrNull(hw['ram_used_mb']) ??
+        (hw['ram_used_bytes'] != null
+            ? bytesToMb(null, hw['ram_used_bytes'])
+            : (ramTotalMb > 0 && ramAvailableMb > 0
+                ? (ramTotalMb - ramAvailableMb).clamp(0, ramTotalMb)
+                : 0));
     final hardware = KernelLocalGpuHardware(
       gpuName: asNonEmptyString(hw['gpu_name'] ?? hw['gpu'] ?? hw['device']) ??
           '未检测到独立 GPU',
-      backend: asNonEmptyString(hw['backend'] ?? hw['accelerator']) ?? 'CPU',
-      vramTotalMb: asIntOrNull(hw['vram_total_mb'] ?? hw['vram_mb']) ?? 0,
-      vramUsedMb: asIntOrNull(hw['vram_used_mb']) ?? 0,
-      ramTotalMb: asIntOrNull(hw['ram_total_mb']) ?? 0,
-      ramUsedMb: asIntOrNull(hw['ram_used_mb']) ?? 0,
+      backend: asNonEmptyString(
+            hw['backend'] ??
+                status['runtime_backend'] ??
+                hw['accelerator'],
+          ) ??
+          'CPU',
+      vramTotalMb: bytesToMb(
+        hw['vram_total_mb'] ?? hw['vram_mb'],
+        hw['vram_total_bytes'],
+      ),
+      vramUsedMb: bytesToMb(hw['vram_used_mb'], hw['vram_used_bytes']),
+      ramTotalMb: ramTotalMb,
+      ramUsedMb: ramUsedMb,
       runtimeInstalled: status['runtime_installed'] == true ||
           status['installed'] == true ||
           hw['runtime_installed'] == true,
@@ -1079,7 +1195,7 @@ class HermesFeatureExtensions
       final id = (m['id'] ?? m['model_id'] ?? m['name'] ?? '').toString();
       return KernelLocalModelEntry(
         id: id,
-        name: (m['name'] ?? id).toString(),
+        name: (m['display_name'] ?? m['name'] ?? id).toString(),
         filename: (m['filename'] ?? m['file'] ?? '').toString(),
         quantization: (m['quantization'] ?? m['quant'] ?? '').toString(),
         sizeBytes: asIntOrNull(m['size_bytes'] ?? m['size']) ?? 0,
@@ -1160,20 +1276,33 @@ class HermesFeatureExtensions
 
   @override
   Future<KernelSystemStats> loadSystemStats() async {
-    final res = await _client.ops.getSystemStats();
+    final res = await _client.ops
+        .getSystemStats()
+        .catchError((_) => const <String, dynamic>{});
     final mem = asJsonMap(res['memory']);
     final cpu = res['cpu_percent'] ??
         asJsonMap(res['cpu'])['percent'] ??
         res['cpu'];
+    // Real `hermes_cli/web_routers/ops.py` returns `memory.used` & `memory.total`
+    // in BYTES (not MB) and `hermes_version` + `platform`/`system`.
+    int resolveMb(Object? directMb, Object? bytesVal) {
+      final direct = asIntOrNull(directMb);
+      if (direct != null) return direct;
+      final bytes = asIntOrNull(bytesVal);
+      if (bytes == null) return 0;
+      return bytes > 1000000 ? (bytes ~/ (1024 * 1024)) : bytes;
+    }
+
     return KernelSystemStats(
       cpuPercent: (asDoubleOrNull(cpu) ?? 0.0).clamp(0.0, 100.0),
-      memoryUsedMb: asIntOrNull(res['memory_used_mb'] ?? mem['used_mb']) ?? 0,
+      memoryUsedMb: resolveMb(res['memory_used_mb'] ?? mem['used_mb'], mem['used']),
       memoryTotalMb:
-          asIntOrNull(res['memory_total_mb'] ?? mem['total_mb']) ?? 0,
+          resolveMb(res['memory_total_mb'] ?? mem['total_mb'], mem['total']),
       uptimeSeconds: asIntOrNull(res['uptime_seconds'] ?? res['uptime']) ?? 0,
       hostname: asNonEmptyString(res['hostname']) ?? '',
-      osLabel: asNonEmptyString(res['os'] ?? res['platform']) ?? '',
-      version: asNonEmptyString(res['version']) ?? '',
+      osLabel: asNonEmptyString(res['os'] ?? res['platform'] ?? res['system']) ?? '',
+      version:
+          asNonEmptyString(res['hermes_version'] ?? res['version']) ?? '',
     );
   }
 
@@ -1183,11 +1312,13 @@ class HermesFeatureExtensions
     String? level,
     String? search,
   }) async {
-    final res = await _client.ops.getLogs(
-      lines: lines,
-      level: level,
-      source: search,
-    );
+    final res = await _client.ops
+        .getLogs(
+          lines: lines,
+          level: level,
+          search: search,
+        )
+        .catchError((_) => const <String, dynamic>{});
     final raw = res['entries'] ?? res['logs'] ?? res['lines'] ?? res['data'];
     final out = <KernelLogEntry>[];
     if (raw is List) {
@@ -1243,12 +1374,15 @@ class HermesFeatureExtensions
           ),
         )
         .toList(growable: false);
+    final pid = res['pid'];
+    final fallbackSummary = pid != null
+        ? '已启动后台任务（PID $pid）'
+        : (checks.isEmpty ? '诊断已完成' : '共完成 ${checks.length} 项检查');
     return KernelOpsReport(
       kind: kind,
       ok: res['ok'] != false &&
           !checks.any((c) => c.status == 'fail' || c.status == 'error' || c.status == 'critical'),
-      summary: asNonEmptyString(res['summary'] ?? res['message']) ??
-          (checks.isEmpty ? '诊断已完成' : '共完成 ${checks.length} 项检查'),
+      summary: asNonEmptyString(res['summary'] ?? res['message']) ?? fallbackSummary,
       checks: checks,
       rawText: (res['output'] ?? res['raw'] ?? '').toString(),
     );
@@ -1290,21 +1424,28 @@ class HermesFeatureExtensions
 
   @override
   Future<List<KernelCronBlueprint>> listBlueprints() async {
-    final raw = await _client.cron.listBlueprints();
+    final raw = await _client.cron
+        .listBlueprints()
+        .catchError((_) => const <Map<String, dynamic>>[]);
     return raw.map((m) {
       final id = (m['id'] ?? m['blueprint_id'] ?? m['name'] ?? '').toString();
+      final prefill = asJsonMap(m['prefill']);
       final rawFields = asJsonMapList(m['fields'] ?? m['parameters'] ?? m['schema']);
       final fields = rawFields
           .map(
-            (f) => KernelCronBlueprintField(
-              key: (f['key'] ?? f['name'] ?? '').toString(),
-              label: (f['label'] ?? f['title'] ?? f['key'] ?? '').toString(),
-              type: (f['type'] ?? 'string').toString(),
-              required: f['required'] == true,
-              defaultValue: f['default']?.toString() ?? '',
-              placeholder: f['placeholder']?.toString() ?? '',
-              options: asStringList(f['options'] ?? f['enum']),
-            ),
+            (f) {
+              final fKey = (f['key'] ?? f['name'] ?? '').toString();
+              return KernelCronBlueprintField(
+                key: fKey,
+                label: (f['label'] ?? f['title'] ?? fKey).toString(),
+                type: (f['type'] ?? 'string').toString(),
+                required: f['required'] == true,
+                defaultValue:
+                    (f['default'] ?? prefill[fKey] ?? '').toString(),
+                placeholder: f['placeholder']?.toString() ?? '',
+                options: asStringList(f['options'] ?? f['enum']),
+              );
+            },
           )
           .where((f) => f.key.isNotEmpty)
           .toList(growable: false);
@@ -1312,7 +1453,11 @@ class HermesFeatureExtensions
         id: id,
         name: (m['name'] ?? m['title'] ?? id).toString(),
         description: (m['description'] ?? '').toString(),
-        schedule: (m['schedule'] ?? m['default_schedule'] ?? '').toString(),
+        schedule: (m['schedule'] ??
+                m['default_schedule'] ??
+                prefill['schedule'] ??
+                '')
+            .toString(),
         category: (m['category'] ?? '').toString(),
         fields: fields,
       );
@@ -1332,19 +1477,32 @@ class HermesFeatureExtensions
 
   @override
   Future<List<KernelCronInboxItem>> listInbox() async {
-    final raw = await _client.cron.listInbox(profile: _profile);
+    final raw = await _client.cron
+        .listInbox(profile: _profile)
+        .catchError((_) => const <Map<String, dynamic>>[]);
     return raw.map((m) {
-      final id = (m['id'] ?? m['item_id'] ?? '').toString();
+      // Real canonical `inbox.list` returns `{session_id, job_id, job_name,
+      // delivered_at, preview, unread, running}`.
+      final id = (m['session_id'] ?? m['id'] ?? m['item_id'] ?? '').toString();
+      final isRead = m.containsKey('unread')
+          ? m['unread'] != true
+          : (m['read'] == true || m['is_read'] == true);
       return KernelCronInboxItem(
         id: id,
         jobId: (m['job_id'] ?? '').toString(),
         jobName: (m['job_name'] ?? m['source'] ?? '').toString(),
         title: (m['title'] ?? m['job_name'] ?? '定时任务产物').toString(),
         summary: (m['summary'] ?? m['preview'] ?? '').toString(),
-        content: (m['content'] ?? m['output'] ?? m['body'] ?? '').toString(),
-        createdAt: asNonEmptyString(m['created_at'] ?? m['timestamp']) ?? '',
-        read: m['read'] == true || m['is_read'] == true,
-        status: (m['status'] ?? 'completed').toString(),
+        content: (m['content'] ?? m['output'] ?? m['body'] ?? m['preview'] ?? '')
+            .toString(),
+        createdAt: asNonEmptyString(
+              m['delivered_at'] ?? m['created_at'] ?? m['timestamp'],
+            ) ??
+            '',
+        read: isRead,
+        status: m['running'] == true
+            ? 'running'
+            : (m['status'] ?? 'completed').toString(),
       );
     }).where((item) => item.id.isNotEmpty).toList(growable: false);
   }

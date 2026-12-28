@@ -5691,6 +5691,16 @@ class _RemoteHostAuthSheetBodyState extends ConsumerState<_RemoteHostAuthSheetBo
   bool _showHelp = false;
   bool _showSessionTokenInput = false;
   String? _tokenError;
+  Completer<void>? _activeAuthCancel;
+
+  void _cancelActiveAuth() {
+    final c = _activeAuthCancel;
+    _activeAuthCancel = null;
+    if (c != null && !c.isCompleted) {
+      c.complete();
+    }
+    unawaited(GrassBagNativeBridge.instance.dismissAuthWebBrowser());
+  }
 
   AgentKernelPort get _hostKernel => KernelRegistry.resolve(widget.host.kernelId);
 
@@ -5720,6 +5730,7 @@ class _RemoteHostAuthSheetBodyState extends ConsumerState<_RemoteHostAuthSheetBo
 
   @override
   void dispose() {
+    _cancelActiveAuth();
     _inputCtrl.dispose();
     _usernameCtrl.dispose();
     _passwordCtrl.dispose();
@@ -5759,8 +5770,11 @@ class _RemoteHostAuthSheetBodyState extends ConsumerState<_RemoteHostAuthSheetBo
     }
   }
 
-  Future<void> _submitDualBrowserLogin() async {
+  Future<void> _submitDualBrowserLogin({bool inAppWebView = false}) async {
     if (_submitting) return;
+    _cancelActiveAuth();
+    final cancelCompleter = Completer<void>();
+    _activeAuthCancel = cancelCompleter;
     setState(() {
       _submitting = true;
       _tokenError = null;
@@ -5772,14 +5786,45 @@ class _RemoteHostAuthSheetBodyState extends ConsumerState<_RemoteHostAuthSheetBo
             hostName: widget.host.name,
             allowBadCertificates: widget.host.allowBadCertificates,
             switchOnSuccess: true,
+            cancelSignal: cancelCompleter.future,
+            runInAppBrowser: inAppWebView
+                ? (authUri, prefix) async {
+                    if (!mounted) return null;
+                    final callbackUrl = await Navigator.of(context).push<String>(
+                      GrassBagPageRoute<String>(
+                        builder: (_) => RemoteWebLoginPage(
+                          hostName: widget.host.name,
+                          baseAddress: authUri.toString(),
+                          kernelId: widget.host.kernelId,
+                          allowBadCertificates: widget.host.allowBadCertificates,
+                          interceptRedirectPrefix: prefix,
+                          statusHint: '请在应用内完成登录授权，通过后将自动返回',
+                        ),
+                      ),
+                    );
+                    if (callbackUrl == null || callbackUrl.trim().isEmpty) {
+                      return null;
+                    }
+                    return Uri.tryParse(callbackUrl.trim());
+                  }
+                : null,
           );
       if (!mounted) return;
       if (res.connected) {
         Navigator.of(context).pop();
-      } else {
+      } else if (!res.cancelled) {
         setState(() => _tokenError = res.diagnosis.message);
       }
+    } catch (e) {
+      if (mounted) {
+        setState(
+          () => _tokenError = GrassBagController.formatReadableError(e),
+        );
+      }
     } finally {
+      if (identical(_activeAuthCancel, cancelCompleter)) {
+        _activeAuthCancel = null;
+      }
       if (mounted) setState(() => _submitting = false);
     }
   }
@@ -6033,8 +6078,32 @@ class _RemoteHostAuthSheetBodyState extends ConsumerState<_RemoteHostAuthSheetBo
             insideGlass: true,
             accentForeground: true,
             enabled: !_submitting,
-            onTap: _submitting ? null : _submitDualBrowserLogin,
+            onTap: _submitting ? null : () => _submitDualBrowserLogin(),
           ),
+          if (_supportsWebLogin && !_submitting) ...[
+            const SizedBox(height: 8),
+            GrassBagSecondaryGlassButton(
+              key: const ValueKey('auth-sheet-inapp-pkce-btn'),
+              label: '应用内浏览器登录（免系统回跳）',
+              icon: CupertinoIcons.device_phone_portrait,
+              height: 36,
+              tier: tier,
+              insideGlass: true,
+              onTap: () => _submitDualBrowserLogin(inAppWebView: true),
+            ),
+          ],
+          if (_submitting) ...[
+            const SizedBox(height: 8),
+            GrassBagSecondaryGlassButton(
+              key: const ValueKey('auth-sheet-cancel-btn'),
+              label: '取消登录',
+              icon: CupertinoIcons.xmark,
+              height: 36,
+              tier: tier,
+              insideGlass: true,
+              onTap: _cancelActiveAuth,
+            ),
+          ],
           const SizedBox(height: 8),
         ],
         Row(

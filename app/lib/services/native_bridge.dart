@@ -2187,6 +2187,11 @@ class GrassBagNativeBridge {
     return openExternalUrl(parsed.toString());
   }
 
+  /// Stream of native events emitted when the user manually dismisses an
+  /// in-app authentication browser sheet (e.g. iOS `SFSafariViewController`).
+  Stream<NativeEvent> get authBrowserDismissedEvents =>
+      events.where((e) => e.type == 'auth.browser_dismissed');
+
   /// Dismisses an active in-app authentication browser sheet (iOS `SFSafariViewController`)
   /// as soon as the RFC 8252 loopback callback completes.
   Future<bool> dismissAuthWebBrowser() async {

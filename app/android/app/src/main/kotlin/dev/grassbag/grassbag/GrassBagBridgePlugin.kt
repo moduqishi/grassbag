@@ -1660,9 +1660,13 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 val safeUrl = validateAuthBrowserUrl(call.argument<String>("url"))
                 val uri = safeUrl?.let { runCatching { it.toUri() }.getOrNull() }
                 if (uri != null) {
-                    val intent = buildAuthBrowserIntent(uri)
+                    // Launch Custom Tabs inside GrassBag's foreground task first so OEM Android
+                    // does not background-freeze our loopback callback server (127.0.0.1:<port>).
                     val ok = runCatching {
-                        activity.startActivity(intent)
+                        activity.startActivity(buildAuthBrowserIntent(uri, launchInNewTask = false))
+                        true
+                    }.recoverCatching {
+                        activity.startActivity(buildAuthBrowserIntent(uri, launchInNewTask = true))
                         true
                     }.getOrDefault(false)
                     replySafe(result) { it.success(ok) }
@@ -6879,15 +6883,24 @@ class GrassBagBridgePlugin(private val activity: Activity) :
          * Builds a Custom Tabs-capable `ACTION_VIEW` intent (zero third-party Gradle
          * dependency) so supporting Android browsers open as an in-app Custom Tab
          * while falling back cleanly to the system default browser.
+         *
+         * Keeps [launchInNewTask] `false` by default when launched from an Activity so
+         * the Custom Tab shares GrassBag's foreground task and OEM background-process
+         * restrictions do not freeze the local RFC 8252 loopback callback server.
          */
-        internal fun buildAuthBrowserIntent(uri: android.net.Uri): Intent {
+        internal fun buildAuthBrowserIntent(
+            uri: android.net.Uri,
+            launchInNewTask: Boolean = false,
+        ): Intent {
             val extras = Bundle().apply {
                 putBinder(EXTRA_CUSTOM_TABS_SESSION, null)
                 putInt(EXTRA_CUSTOM_TABS_TITLE_VISIBILITY, 1)
             }
             return Intent(Intent.ACTION_VIEW, uri).apply {
                 putExtras(extras)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (launchInNewTask) {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
             }
         }
 

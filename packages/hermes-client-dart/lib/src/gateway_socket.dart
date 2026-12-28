@@ -133,6 +133,7 @@ class HermesGatewaySocket {
   HermesGatewayReady? get lastReady => _lastReady;
   HermesHelloResult? get lastHello => _lastHello;
   String? get replayEpoch => _replayEpoch;
+  String? get skinEtag => _skinEtag;
   Map<String, int> get watermarks => Map<String, int>.unmodifiable(_watermarks);
   Map<String, String> get sessionEpochs =>
       Map<String, String>.unmodifiable(_sessionEpochs);
@@ -252,49 +253,79 @@ class HermesGatewaySocket {
 
     await _closeSocketInternal();
 
-    final connectionSpec = await _buildWsConnectionSpec();
-    final connector = wsConnector ?? connectHermesWebSocket;
-    final socket = await connector(
-      connectionSpec.uri,
-      protocols: connectionSpec.protocols,
-      headers: connectionSpec.headers,
-      transport: transport,
-      timeout: handshakeTimeout,
-    );
+    final modesToTry = <HermesWsAuthMode>[
+      authMode,
+      if (authMode == HermesWsAuthMode.subprotocolTicket &&
+          authManager.credentials.isAuthenticated)
+        HermesWsAuthMode.queryTicket,
+    ];
 
-    if (gen != _connectionGen || _manualDisconnect || _disposed) {
-      await socket.close(1000, 'superseded');
-      return null;
+    Object? lastConnectError;
+    HermesGatewayReady? ready;
+
+    for (var i = 0; i < modesToTry.length; i++) {
+      final attemptMode = modesToTry[i];
+      if (gen != _connectionGen || _manualDisconnect || _disposed) {
+        return null;
+      }
+
+      try {
+        final connectionSpec = await _buildWsConnectionSpec(attemptMode);
+        final connector = wsConnector ?? connectHermesWebSocket;
+        final socket = await connector(
+          connectionSpec.uri,
+          protocols: connectionSpec.protocols,
+          headers: connectionSpec.headers,
+          transport: transport,
+          timeout: handshakeTimeout,
+        );
+
+        if (gen != _connectionGen || _manualDisconnect || _disposed) {
+          await socket.close(1000, 'superseded');
+          return null;
+        }
+
+        _socket = socket;
+        _readyCompleter = Completer<HermesGatewayReady>();
+        _setPhase(HermesConnectionPhase.handshaking);
+
+        _socketSub = socket.messages.listen(
+          (frame) => _onRawFrame(gen, frame),
+          onError: (Object err, StackTrace st) {
+            if (gen == _connectionGen) {
+              _handleSocketClosed(gen, error: err);
+            }
+          },
+          onDone: () {
+            if (gen == _connectionGen) {
+              _handleSocketClosed(gen);
+            }
+          },
+          cancelOnError: false,
+        );
+
+        _resetLivenessWatchdog(gen);
+
+        // Wait for initial `gateway.ready` notification from Hermes Gateway.
+        ready = await _readyCompleter!.future.timeout(handshakeTimeout);
+        lastConnectError = null;
+        break;
+      } catch (e) {
+        lastConnectError = e;
+        await _closeSocketInternal(1002, 'handshake_retry');
+        final canFallbackToQuery = i + 1 < modesToTry.length &&
+            _isRetryableSubprotocolFailure(e);
+        if (!canFallbackToQuery) {
+          rethrow;
+        }
+      }
     }
 
-    _socket = socket;
-    _readyCompleter = Completer<HermesGatewayReady>();
-    _setPhase(HermesConnectionPhase.handshaking);
-
-    _socketSub = socket.messages.listen(
-      (frame) => _onRawFrame(gen, frame),
-      onError: (Object err, StackTrace st) {
-        if (gen == _connectionGen) {
-          _handleSocketClosed(gen, error: err);
-        }
-      },
-      onDone: () {
-        if (gen == _connectionGen) {
-          _handleSocketClosed(gen);
-        }
-      },
-      cancelOnError: false,
-    );
-
-    _resetLivenessWatchdog(gen);
-
-    // Wait for initial `gateway.ready` notification from Hermes Gateway.
-    final HermesGatewayReady ready;
-    try {
-      ready = await _readyCompleter!.future.timeout(handshakeTimeout);
-    } catch (e) {
-      await _closeSocketInternal(1002, 'handshake_timeout');
-      rethrow;
+    if (ready == null) {
+      if (lastConnectError != null) {
+        Error.throwWithStackTrace(lastConnectError, StackTrace.current);
+      }
+      return null;
     }
 
     if (gen != _connectionGen || _manualDisconnect || _disposed) {
@@ -307,10 +338,26 @@ class HermesGatewaySocket {
     }
 
     HermesHelloResult? helloResult;
-    if (ready.resumedHandshake) {
-      helloResult = await _performFoldedClientHello(ready);
-    } else {
-      await _performLegacyHandshake();
+    try {
+      if (ready.resumedHandshake) {
+        try {
+          helloResult = await _performFoldedClientHello(ready);
+        } on HermesException catch (e) {
+          // Match official `json-rpc-channel.ts`: if `client.hello` is refused
+          // (-32601 / 4000 / 4001) or times out, fall back on the SAME socket
+          // to legacy `client.capabilities` + `session.events.since`.
+          if (e.code == 'hermes/ws_disconnected' ||
+              e.code == 'hermes/ws_not_connected') {
+            rethrow;
+          }
+          await _performLegacyHandshake();
+        }
+      } else {
+        await _performLegacyHandshake();
+      }
+    } catch (_) {
+      await _closeSocketInternal(1002, 'handshake_failed');
+      rethrow;
     }
 
     if (gen != _connectionGen || _manualDisconnect || _disposed) {
@@ -327,20 +374,27 @@ class HermesGatewaySocket {
     return helloResult;
   }
 
+  static bool _isRetryableSubprotocolFailure(Object error) {
+    if (error is! HermesException) return false;
+    return error.code == 'hermes/ws_upgrade_failed' ||
+        error.code == 'hermes/ws_closed_before_ready';
+  }
+
   Future<({Uri uri, List<String>? protocols, Map<String, dynamic>? headers})>
-      _buildWsConnectionSpec() async {
+      _buildWsConnectionSpec([HermesWsAuthMode? modeOverride]) async {
+    final effectiveMode = modeOverride ?? authMode;
     final creds = authManager.credentials;
     final query = <String, String>{};
     List<String>? protocols;
     Map<String, dynamic>? headers;
 
-    if (authMode == HermesWsAuthMode.none || !creds.isAuthenticated) {
+    if (effectiveMode == HermesWsAuthMode.none || !creds.isAuthenticated) {
       protocols = const <String>['hermes-gateway-v1'];
-    } else if (authMode == HermesWsAuthMode.queryToken && creds.hasBearer) {
+    } else if (effectiveMode == HermesWsAuthMode.queryToken && creds.hasBearer) {
       query['token'] = creds.accessToken!;
       protocols = const <String>['hermes-gateway-v1'];
-    } else if (authMode == HermesWsAuthMode.subprotocolTicket ||
-        authMode == HermesWsAuthMode.queryTicket) {
+    } else if (effectiveMode == HermesWsAuthMode.subprotocolTicket ||
+        effectiveMode == HermesWsAuthMode.queryTicket) {
       // ALWAYS mint a brand-new single-use ticket (30s TTL) on every connect/reconnect!
       String? ticket;
       try {
@@ -349,7 +403,7 @@ class HermesGatewaySocket {
       } on HermesException catch (e) {
         if (creds.kind == HermesAuthKind.legacyCookie && creds.hasCookie) {
           headers = <String, dynamic>{'Cookie': creds.cookieHeader!};
-        } else if (e.isNotFound && creds.hasBearer) {
+        } else if ((e.isNotFound || e.status == 501) && creds.hasBearer) {
           // Very old gateway without /api/auth/ws-ticket: fallback to query token.
           query['token'] = creds.accessToken!;
         } else {
@@ -358,7 +412,7 @@ class HermesGatewaySocket {
       }
 
       if (ticket != null && ticket.isNotEmpty) {
-        if (authMode == HermesWsAuthMode.subprotocolTicket) {
+        if (effectiveMode == HermesWsAuthMode.subprotocolTicket) {
           protocols = <String>[
             'hermes-gateway-v1',
             'hermes-gateway-ticket.$ticket',
@@ -393,22 +447,50 @@ class HermesGatewaySocket {
     }
   }
 
-  Map<String, dynamic> _buildCapabilitiesPayload() => <String, dynamic>{
-        'server_requests': true,
-        'desktop_local': false,
+  /// Strict `ClientCapabilitiesParams` payload matching `tui_gateway/contracts/liveness.py`.
+  /// Uses ONLY valid `CanonicalClientIdentity` fields (`name`, `version`, `kind`)
+  /// — never unknown keys like `platform` which strict Pydantic refuses with 4000.
+  Map<String, dynamic> _buildCapabilitiesPayload({bool includeClient = true}) {
+    final cleanVersion = clientVersion.trim().replaceAll(RegExp(r'\s+'), '');
+    return <String, dynamic>{
+      'server_requests': true,
+      'desktop_local': false,
+      if (includeClient)
         'client': <String, dynamic>{
-          'name': clientName,
-          'version': clientVersion,
-          'platform': clientPlatform,
+          'name': _sanitizeClientName(clientName),
+          if (cleanVersion.isNotEmpty)
+            'version': cleanVersion.length > 64
+                ? cleanVersion.substring(0, 64)
+                : cleanVersion,
+          'kind': _resolveClientKind(clientPlatform),
         },
-      };
+    };
+  }
+
+  static String _sanitizeClientName(String raw) {
+    final lower = raw.trim().toLowerCase().replaceAll(RegExp(r'[^a-z0-9._-]'), '-');
+    if (lower.isEmpty || !RegExp(r'^[a-z0-9]').hasMatch(lower)) {
+      return 'grassbag';
+    }
+    return lower.length > 64 ? lower.substring(0, 64) : lower;
+  }
+
+  static String _resolveClientKind(String platform) {
+    final p = platform.trim().toLowerCase();
+    if (p == 'ios' || p == 'android' || p == 'mobile') return 'mobile';
+    if (p == 'web' || p == 'webapp') return 'webapp';
+    if (p == 'tui') return 'tui';
+    return 'desktop';
+  }
 
   Future<HermesHelloResult> _performFoldedClientHello(
     HermesGatewayReady ready,
   ) async {
+    // Strictly matches `ClientHelloParams` in `tui_gateway/contracts/canonical_hello.py`:
+    // - NEVER sends `skin_etag` (result-only field; sending it fails Pydantic extra=forbid!)
+    // - Only sends `replay_budget_bytes` when `ready.replayPaging == true`.
     final params = <String, dynamic>{
       'capabilities': _buildCapabilitiesPayload(),
-      if (_skinEtag != null) 'skin_etag': _skinEtag,
       if (_replayEpoch != null) 'replay_epoch': _replayEpoch,
       if (_watermarks.isNotEmpty)
         'watermarks': Map<String, int>.from(_watermarks),
@@ -416,10 +498,14 @@ class HermesGatewaySocket {
         'session_epochs': Map<String, String>.from(_sessionEpochs),
       if (_sessionProfiles.isNotEmpty)
         'session_profiles': Map<String, String>.from(_sessionProfiles),
-      'replay_budget_bytes': replayBudgetBytes,
+      if (ready.replayPaging) 'replay_budget_bytes': replayBudgetBytes,
     };
 
-    final raw = await _sendRpcInternal('client.hello', params);
+    final raw = await _sendRpcInternal(
+      'client.hello',
+      params,
+      timeoutOverride: handshakeTimeout,
+    );
     final result = HermesHelloResult.fromJson(asJsonMap(raw));
     if (result.skinEtag != null) {
       _skinEtag = result.skinEtag;
@@ -454,7 +540,21 @@ class HermesGatewaySocket {
   }
 
   Future<void> _performLegacyHandshake() async {
-    await _sendRpcInternal('client.capabilities', _buildCapabilitiesPayload());
+    try {
+      await _sendRpcInternal(
+        'client.capabilities',
+        _buildCapabilitiesPayload(includeClient: false),
+        timeoutOverride: handshakeTimeout,
+      );
+    } on HermesException catch (e) {
+      // Older servers without `client.capabilities` return -32601; ignore cleanly.
+      if (e.rpcCode != -32601) {
+        if (e.code == 'hermes/ws_disconnected' ||
+            e.code == 'hermes/ws_not_connected') {
+          rethrow;
+        }
+      }
+    }
     for (final entry in List<MapEntry<String, int>>.from(_watermarks.entries)) {
       final sid = entry.key;
       final sinceSeq = entry.value;
@@ -463,9 +563,10 @@ class HermesGatewaySocket {
           'session.events.since',
           <String, dynamic>{
             'session_id': sid,
-            'since_seq': sinceSeq,
-            if (_sessionEpochs[sid] != null) 'epoch': _sessionEpochs[sid],
+            'last_sequence': sinceSeq,
+            if (_sessionEpochs[sid] != null) 'replay_epoch': _sessionEpochs[sid],
           },
+          timeoutOverride: handshakeTimeout,
         ));
         final chunk = HermesSessionReplayChunk.fromJson({
           'session_id': sid,
@@ -538,26 +639,59 @@ class HermesGatewaySocket {
 
     if (hasMethod && !hasId) {
       // Server -> Client JSON-RPC 2.0 Notification!
-      final method = msg['method'] as String;
-      final params = asJsonMap(msg['params']);
+      // Official `NousResearch/hermes-agent` (`tui_gateway/ws.py`) wraps ALL events in:
+      //   {"jsonrpc": "2.0", "method": "event", "params": {"type": "<event>", "payload": {...}, ...}}
+      // Also support flat notifications `{"method": "<event>", "params": {...}}` for legacy compatibility.
+      final rawMethod = msg['method'] as String;
+      final rawParams = asJsonMap(msg['params']);
+      late final String effectiveMethod;
+      late final Map<String, dynamic> effectiveParams;
 
-      if (method == HermesNotificationMethods.gatewayReady) {
-        final ready = HermesGatewayReady.fromJson(params);
+      if (rawMethod == 'event') {
+        final eventType = asNonEmptyString(rawParams['type']);
+        if (eventType == null) return;
+        effectiveMethod = eventType;
+        final payloadMap = rawParams['payload'] is Map
+            ? asJsonMap(rawParams['payload'])
+            : const <String, dynamic>{};
+        effectiveParams = <String, dynamic>{
+          ...payloadMap,
+          if (rawParams['session_id'] != null)
+            'session_id': rawParams['session_id'],
+          if (rawParams['seq'] != null) 'seq': rawParams['seq'],
+          if (rawParams['replay_epoch'] != null)
+            'replay_epoch': rawParams['replay_epoch'],
+          if (rawParams['epoch'] != null) 'epoch': rawParams['epoch'],
+          if (rawParams['authority_epoch'] != null)
+            'authority_epoch': rawParams['authority_epoch'],
+          if (rawParams['execution_generation'] != null)
+            'execution_generation': rawParams['execution_generation'],
+          if (rawParams['admission_id'] != null)
+            'admission_id': rawParams['admission_id'],
+        };
+      } else {
+        effectiveMethod = rawMethod;
+        effectiveParams = rawParams;
+      }
+
+      if (effectiveMethod == HermesNotificationMethods.gatewayReady) {
+        final ready = HermesGatewayReady.fromJson(effectiveParams);
         if (_readyCompleter != null && !_readyCompleter!.isCompleted) {
           _readyCompleter!.complete(ready);
         }
-      } else if (method == HermesNotificationMethods.gatewayPing) {
+      } else if (effectiveMethod == HermesNotificationMethods.gatewayPing) {
         // Echo lightweight pong notification if server sends ping as notification.
         _sendRawJson(<String, dynamic>{
           'jsonrpc': '2.0',
           'method': 'client.pong',
           'params': <String, dynamic>{
-            if (params['ts'] != null) 'ts': params['ts'],
+            if (effectiveParams['ts'] != null) 'ts': effectiveParams['ts'],
           },
         });
       }
 
-      final event = HermesGatewayEvent.fromNotification(method, params);
+      final event =
+          HermesGatewayEvent.fromNotification(effectiveMethod, effectiveParams);
       _processNotificationEvent(event);
       return;
     }
@@ -948,7 +1082,16 @@ class HermesGatewaySocket {
   // Control Lane Convenience Methods (High-Priority Real-Time RPCs)
   // ---------------------------------------------------------------------------
 
-  Future<Map<String, dynamic>> ping() => requestMap('ping');
+  Future<Map<String, dynamic>> ping() async {
+    if (_lastReady?.heartbeat == true) {
+      try {
+        return await requestMap('gateway.ping');
+      } on HermesException catch (e) {
+        if (e.rpcCode != -32601) rethrow;
+      }
+    }
+    return requestMap('ping');
+  }
 
   Future<Map<String, dynamic>> interruptSession(String sessionId) =>
       requestMap('session.interrupt', <String, dynamic>{'session_id': sessionId});
@@ -979,19 +1122,21 @@ class HermesGatewaySocket {
     String sessionId, {
     String? promptId,
   }) =>
-      requestMap('session.prompt.cancel', <String, dynamic>{
+      requestMap('prompt.cancel', <String, dynamic>{
         'session_id': sessionId,
-        if (promptId != null) 'prompt_id': promptId,
+        if (promptId != null && promptId.isNotEmpty) 'admission_id': promptId,
       });
 
   Future<Map<String, dynamic>> replaceQueuedPrompt(
     String sessionId,
     String promptId,
-    String text,
-  ) =>
-      requestMap('session.prompt.replace', <String, dynamic>{
+    String text, {
+    String? submissionId,
+  }) =>
+      requestMap('prompt.replace_queued', <String, dynamic>{
         'session_id': sessionId,
-        'prompt_id': promptId,
+        'admission_id': promptId,
+        'submission_id': submissionId ?? promptId,
         'text': text,
       });
 
@@ -999,9 +1144,9 @@ class HermesGatewaySocket {
     String sessionId,
     String promptId,
   ) =>
-      requestMap('session.prompt.steer', <String, dynamic>{
+      requestMap('prompt.steer_queued', <String, dynamic>{
         'session_id': sessionId,
-        'prompt_id': promptId,
+        'admission_id': promptId,
       });
 
   Future<Map<String, dynamic>> approvalReceived(

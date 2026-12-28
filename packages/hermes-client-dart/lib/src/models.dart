@@ -614,11 +614,22 @@ class HermesCloudAgent {
 
   factory HermesCloudAgent.fromJson(Map<String, dynamic> json) {
     final id = (json['agentId'] ?? json['agent_id'] ?? json['id'] ?? '').toString();
+    final url = (json['dashboardUrl'] ??
+            json['dashboard_url'] ??
+            json['url'] ??
+            json['gateway_url'] ??
+            '')
+        .toString();
+    final status = (json['dashboardGatewayState'] ??
+            json['dashboard_gateway_state'] ??
+            json['status'] ??
+            'unknown')
+        .toString();
     return HermesCloudAgent(
       agentId: id,
       name: (json['name'] ?? json['display_name'] ?? id).toString(),
-      url: (json['url'] ?? json['gateway_url'] ?? '').toString(),
-      status: json['status']?.toString() ?? 'unknown',
+      url: url,
+      status: status,
       raw: Map<String, dynamic>.unmodifiable(json),
     );
   }
@@ -647,7 +658,8 @@ class HermesWsTicket {
     return HermesWsTicket(
       ticket: (json['ticket'] ?? json['ws_ticket'] ?? '').toString(),
       socket: socket ?? asNonEmptyString(json['socket']),
-      expiresInSeconds: asIntOrNull(json['expires_in']),
+      expiresInSeconds:
+          asIntOrNull(json['ttl_seconds'] ?? json['expires_in']),
       raw: Map<String, dynamic>.unmodifiable(json),
     );
   }
@@ -719,16 +731,36 @@ class HermesSessionReplayChunk {
     final rawEvents = asJsonMapList(json['events']);
     final events = <HermesGatewayEvent>[];
     for (final ev in rawEvents) {
-      final method = ev['method']?.toString() ?? ev['type']?.toString() ?? '';
-      final params = ev['params'] is Map ? asJsonMap(ev['params']) : ev;
+      final method = ev['type']?.toString() ?? ev['method']?.toString() ?? '';
+      Map<String, dynamic> params;
+      if (ev['payload'] is Map) {
+        final payload = asJsonMap(ev['payload']);
+        params = <String, dynamic>{
+          ...payload,
+          if (ev['session_id'] != null) 'session_id': ev['session_id'],
+          if (ev['seq'] != null) 'seq': ev['seq'],
+          if (ev['replay_epoch'] != null) 'replay_epoch': ev['replay_epoch'],
+          if (ev['epoch'] != null) 'epoch': ev['epoch'],
+          if (ev['authority_epoch'] != null)
+            'authority_epoch': ev['authority_epoch'],
+          if (ev['execution_generation'] != null)
+            'execution_generation': ev['execution_generation'],
+          if (ev['admission_id'] != null) 'admission_id': ev['admission_id'],
+        };
+      } else if (ev['params'] is Map) {
+        params = asJsonMap(ev['params']);
+      } else {
+        params = ev;
+      }
       if (method.isNotEmpty) {
         events.add(HermesGatewayEvent.fromNotification(method, params));
       }
     }
     return HermesSessionReplayChunk(
       sessionId: sessionId,
-      truncated: json['truncated'] == true,
-      epoch: asNonEmptyString(json['epoch']),
+      truncated:
+          json['truncated'] == true || json['snapshot_required'] == true,
+      epoch: asNonEmptyString(json['replay_epoch'] ?? json['epoch']),
       events: List<HermesGatewayEvent>.unmodifiable(events),
       raw: Map<String, dynamic>.unmodifiable(json),
     );
@@ -896,6 +928,7 @@ abstract final class HermesNotificationMethods {
   static const String messageDelta = 'message.delta';
   static const String messageInterim = 'message.interim';
   static const String messageComplete = 'message.complete';
+  static const String reasoningStarted = 'reasoning.started';
   static const String reasoningDelta = 'reasoning.delta';
   static const String reasoningAvailable = 'reasoning.available';
   static const String thinkingDelta = 'thinking.delta';
@@ -1000,6 +1033,7 @@ abstract final class HermesNotificationMethods {
     messageDelta,
     messageInterim,
     messageComplete,
+    reasoningStarted,
     reasoningDelta,
     reasoningAvailable,
     thinkingDelta,
@@ -1168,7 +1202,7 @@ class HermesGatewayEvent {
       params: Map<String, dynamic>.unmodifiable(params),
       sessionId: asNonEmptyString(params['session_id']),
       seq: asIntOrNull(params['seq']),
-      epoch: asNonEmptyString(params['epoch']),
+      epoch: asNonEmptyString(params['replay_epoch'] ?? params['epoch']),
     );
   }
 
@@ -1228,10 +1262,15 @@ class HermesSession {
 
   factory HermesSession.fromJson(Map<String, dynamic> json) {
     final id = (json['session_id'] ?? json['id'] ?? '').toString();
+    final rawCreated = json['created_at'] ?? json['started_at'];
+    final rawUpdated =
+        json['updated_at'] ?? json['last_active'] ?? json['last_active_at'];
     return HermesSession(
       id: id,
       storedSessionId: asNonEmptyString(json['stored_session_id']),
-      lineageRootId: asNonEmptyString(json['lineage_root_id']),
+      lineageRootId: asNonEmptyString(
+        json['lineage_root_id'] ?? json['_lineage_root_id'],
+      ),
       title: json['title']?.toString() ?? '',
       profile: json['profile']?.toString() ?? 'default',
       source: json['source']?.toString() ?? '',
@@ -1242,12 +1281,15 @@ class HermesSession {
       hidden: json['hidden'] == true,
       pinned: json['pinned'] == true,
       unread: json['unread'] == true,
-      running: json['running'] == true || json['status'] == 'running',
+      running: json['running'] == true ||
+          json['is_active'] == true ||
+          json['status'] == 'running',
       messageCount: asIntOrNull(json['message_count']) ?? 0,
       revision: asIntOrNull(json['revision']),
-      generation: asIntOrNull(json['generation']),
-      createdAt: json['created_at']?.toString(),
-      updatedAt: json['updated_at']?.toString(),
+      generation:
+          asIntOrNull(json['generation'] ?? json['execution_generation']),
+      createdAt: rawCreated?.toString(),
+      updatedAt: rawUpdated?.toString(),
       raw: Map<String, dynamic>.unmodifiable(json),
     );
   }
@@ -1304,7 +1346,7 @@ class HermesMessage {
       toolCallId: asNonEmptyString(json['tool_call_id']),
       toolName: asNonEmptyString(json['tool_name'] ?? json['name']),
       truncated: json['truncated'] == true,
-      createdAt: json['created_at']?.toString(),
+      createdAt: (json['created_at'] ?? json['timestamp'])?.toString(),
       raw: Map<String, dynamic>.unmodifiable(json),
     );
   }

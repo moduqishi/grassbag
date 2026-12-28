@@ -28044,7 +28044,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         );
       }
 
-      var probe = await stagingClient.probeHost(includeBootstrap: true);
+      var probe = await stagingClient
+          .probeHost(includeBootstrap: true)
+          .timeout(const Duration(seconds: 22));
       if (probe is HostProbeNeedsAuth &&
           !probe.isPairingCodeExpired &&
           !exchangedTokenThisAttempt &&
@@ -28068,7 +28070,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             cancelled: true,
           );
         }
-        probe = await stagingClient.probeHost(includeBootstrap: true);
+        probe = await stagingClient
+            .probeHost(includeBootstrap: true)
+            .timeout(const Duration(seconds: 22));
       }
       final liveCookie = stagingClient.cookieHeader?.trim();
       if (liveCookie != null && liveCookie.isNotEmpty) {
@@ -33474,6 +33478,19 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         password: password,
         allowBadCertificates: allowBadCertificates,
       );
+      if (!mounted || isCancelled?.call() == true) {
+        return RemoteConnectOutcome(
+          diagnosis: RemoteHostDiagnosis(
+            kind: RemoteDiagnosisKind.unreachable,
+            title: '已取消连接',
+            message: '已取消本次登录。',
+            normalizedAddress: resolved.parsed.address,
+            hostName: hostName ?? resolved.parsed.suggestedName,
+          ),
+          connected: false,
+          cancelled: true,
+        );
+      }
       return connectRemoteInput(
         resolved.parsed.address,
         name: hostName ?? resolved.parsed.suggestedName,
@@ -33508,7 +33525,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   /// Authenticates a remote kernel host via native browser OAuth/OIDC PKCE
-  /// loopback flow and atomically connects & persists secrets to Vault.
+  /// loopback flow (or optional in-app WebView redirect interceptor) and
+  /// atomically connects & persists secrets to Vault.
   Future<RemoteConnectOutcome> loginRemoteHostWithBrowser({
     required String rawInput,
     required String kernelId,
@@ -33518,6 +33536,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     bool allowInsecurePublicHttp = false,
     bool switchOnSuccess = true,
     Future<bool> Function(Uri authUrl)? launchExternalBrowserOverride,
+    Future<Uri?> Function(Uri authorizeUri, String redirectPrefix)?
+        runInAppBrowser,
+    Future<void>? cancelSignal,
     void Function(PairingStage stage, {String? computerName})? onStageChanged,
     bool Function()? isCancelled,
   }) async {
@@ -33573,25 +33594,64 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       PairingStage.authorizing,
       computerName: hostName ?? resolved.parsed.suggestedName ?? resolved.parsed.address,
     );
+    final native = GrassBagNativeBridge.instance;
+    final mergedCancel = Completer<void>();
+    Timer? dismissGraceTimer;
+    StreamSubscription<NativeEvent>? dismissSub;
+    if (cancelSignal != null) {
+      unawaited(
+        cancelSignal.then((_) {
+          if (!mergedCancel.isCompleted) mergedCancel.complete();
+        }, onError: (_) {
+          if (!mergedCancel.isCompleted) mergedCancel.complete();
+        }),
+      );
+    }
+    if (runInAppBrowser == null && native.isIosNative) {
+      dismissSub = native.authBrowserDismissedEvents.listen((_) {
+        dismissGraceTimer?.cancel();
+        dismissGraceTimer = Timer(const Duration(milliseconds: 350), () {
+          if (!mergedCancel.isCompleted) mergedCancel.complete();
+        });
+      });
+    }
     try {
-      final native = GrassBagNativeBridge.instance;
       final launcher = launchExternalBrowserOverride ??
           (Uri authUrl) => native.openAuthWebBrowser(authUrl.toString());
+      final mobileReturnUri =
+          (native.isAndroidNative || native.isIosNative) ? 'grassbag://auth/done' : null;
       final creds = await authFlow.loginWithBrowser(
         baseUri: resolved.uri,
         provider: providerId,
         allowBadCertificates: allowBadCertificates,
+        runInAppBrowser: runInAppBrowser,
+        cancelSignal: mergedCancel.future,
+        returnAppUri: mobileReturnUri,
         openBrowser: (Uri authUrl) async {
           final ok = await launcher(authUrl);
           if (!ok) {
-            throw StateError('无法打开系统浏览器进行认证，请检查系统浏览器设置或改用反代网页登录。');
+            throw StateError('无法打开系统浏览器进行认证，请检查系统浏览器设置或改用应用内浏览器登录。');
           }
         },
         onBrowserCallbackReceived: () async {
+          dismissGraceTimer?.cancel();
           await native.dismissAuthWebBrowser();
           await native.activateAppWindow();
         },
       );
+      if (!mounted || isCancelled?.call() == true || mergedCancel.isCompleted) {
+        return RemoteConnectOutcome(
+          diagnosis: RemoteHostDiagnosis(
+            kind: RemoteDiagnosisKind.unreachable,
+            title: '已取消连接',
+            message: '已取消本次浏览器登录。',
+            normalizedAddress: resolved.parsed.address,
+            hostName: hostName ?? resolved.parsed.suggestedName,
+          ),
+          connected: false,
+          cancelled: true,
+        );
+      }
       return connectRemoteInput(
         resolved.parsed.address,
         name: hostName ?? resolved.parsed.suggestedName,
@@ -33611,7 +33671,24 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         isCancelled: isCancelled,
       );
     } catch (e) {
-      await GrassBagNativeBridge.instance.dismissAuthWebBrowser();
+      await native.dismissAuthWebBrowser();
+      final wasCancelled = !mounted ||
+          isCancelled?.call() == true ||
+          mergedCancel.isCompleted ||
+          e.toString().contains('login_cancelled');
+      if (wasCancelled) {
+        return RemoteConnectOutcome(
+          diagnosis: RemoteHostDiagnosis(
+            kind: RemoteDiagnosisKind.unreachable,
+            title: '已取消登录',
+            message: '已取消浏览器登录。',
+            normalizedAddress: resolved.parsed.address,
+            hostName: hostName ?? resolved.parsed.suggestedName,
+          ),
+          connected: false,
+          cancelled: true,
+        );
+      }
       final msg = formatReadableError(e);
       final diag = RemoteHostDiagnosis(
         kind: RemoteDiagnosisKind.needsAuth,
@@ -33623,6 +33700,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       );
       onStageChanged?.call(PairingStage.failed);
       return RemoteConnectOutcome(diagnosis: diag, connected: false);
+    } finally {
+      dismissGraceTimer?.cancel();
+      await dismissSub?.cancel();
     }
   }
 
@@ -33687,6 +33767,19 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         sessionToken: sessionToken.trim(),
         allowBadCertificates: allowBadCertificates,
       );
+      if (!mounted || isCancelled?.call() == true) {
+        return RemoteConnectOutcome(
+          diagnosis: RemoteHostDiagnosis(
+            kind: RemoteDiagnosisKind.unreachable,
+            title: '已取消连接',
+            message: '已取消本次令牌校验。',
+            normalizedAddress: resolved.parsed.address,
+            hostName: hostName ?? resolved.parsed.suggestedName,
+          ),
+          connected: false,
+          cancelled: true,
+        );
+      }
       return connectRemoteInput(
         resolved.parsed.address,
         name: hostName ?? resolved.parsed.suggestedName,
@@ -33726,6 +33819,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     required String portalBaseUrl,
     bool allowBadCertificates = false,
     Future<bool> Function(Uri authUrl)? launchExternalBrowserOverride,
+    Future<Uri?> Function(Uri authorizeUri, String redirectPrefix)?
+        runInAppBrowser,
+    Future<void>? cancelSignal,
+    String? existingPortalAccessToken,
+    String? existingPortalRefreshToken,
   }) async {
     final kernel = KernelRegistry.resolve(kernelId);
     final authFlow = kernel.authFlowPort;
@@ -33737,11 +33835,38 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       throw ArgumentError('云端门户地址无效：$portalBaseUrl');
     }
     final native = GrassBagNativeBridge.instance;
+    final mergedCancel = Completer<void>();
+    Timer? dismissGraceTimer;
+    StreamSubscription<NativeEvent>? dismissSub;
+    if (cancelSignal != null) {
+      unawaited(
+        cancelSignal.then((_) {
+          if (!mergedCancel.isCompleted) mergedCancel.complete();
+        }, onError: (_) {
+          if (!mergedCancel.isCompleted) mergedCancel.complete();
+        }),
+      );
+    }
+    if (runInAppBrowser == null && native.isIosNative) {
+      dismissSub = native.authBrowserDismissedEvents.listen((_) {
+        dismissGraceTimer?.cancel();
+        dismissGraceTimer = Timer(const Duration(milliseconds: 350), () {
+          if (!mergedCancel.isCompleted) mergedCancel.complete();
+        });
+      });
+    }
     final launcher = launchExternalBrowserOverride ??
         (Uri authUrl) => native.openAuthWebBrowser(authUrl.toString());
+    final mobileReturnUri =
+        (native.isAndroidNative || native.isIosNative) ? 'grassbag://auth/done' : null;
     try {
       return await authFlow.discoverCloudInstances(
         portalBaseUri: parsed,
+        runInAppBrowser: runInAppBrowser,
+        cancelSignal: mergedCancel.future,
+        returnAppUri: mobileReturnUri,
+        existingPortalAccessToken: existingPortalAccessToken,
+        existingPortalRefreshToken: existingPortalRefreshToken,
         openBrowser: (Uri authUrl) async {
           final ok = await launcher(authUrl);
           if (!ok) {
@@ -33749,6 +33874,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           }
         },
         onBrowserCallbackReceived: () async {
+          dismissGraceTimer?.cancel();
           await native.dismissAuthWebBrowser();
           await native.activateAppWindow();
         },
@@ -33756,6 +33882,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     } catch (_) {
       await native.dismissAuthWebBrowser();
       rethrow;
+    } finally {
+      dismissGraceTimer?.cancel();
+      await dismissSub?.cancel();
     }
   }
 

@@ -859,14 +859,19 @@ abstract interface class KernelAuthFlowPort {
     bool allowBadCertificates = false,
   });
 
-  /// Authenticates against [baseUri] using RFC 8252 browser PKCE loopback flow.
+  /// Authenticates against [baseUri] using RFC 8252 browser PKCE loopback flow
+  /// (or an optional in-app WebView PKCE redirect interceptor on mobile).
   Future<KernelAuthCredentialsResult> loginWithBrowser({
     required Uri baseUri,
     required Future<void> Function(Uri authorizeUri) openBrowser,
     Future<void> Function()? onBrowserCallbackReceived,
+    Future<Uri?> Function(Uri authorizeUri, String redirectPrefix)?
+        runInAppBrowser,
     String? provider,
     bool allowBadCertificates = false,
-    Duration timeout = const Duration(minutes: 3),
+    Duration timeout = const Duration(minutes: 5),
+    Future<void>? cancelSignal,
+    String? returnAppUri,
   });
 
   /// Authenticates against [baseUri] using a static deployment session token.
@@ -880,8 +885,14 @@ abstract interface class KernelAuthFlowPort {
   Future<KernelCloudDiscoveryResult> discoverCloudInstances({
     required Future<void> Function(Uri authorizeUri) openBrowser,
     Future<void> Function()? onBrowserCallbackReceived,
+    Future<Uri?> Function(Uri authorizeUri, String redirectPrefix)?
+        runInAppBrowser,
     Uri? portalBaseUri,
-    Duration timeout = const Duration(minutes: 3),
+    Duration timeout = const Duration(minutes: 5),
+    Future<void>? cancelSignal,
+    String? returnAppUri,
+    String? existingPortalAccessToken,
+    String? existingPortalRefreshToken,
   });
 
   /// Exchanges a cloud portal access token for instance-scoped credentials.

@@ -1,0 +1,14 @@
+name: hermes_client
+description: Pure Dart cross-platform client SDK for remote NousResearch/hermes-agent Gateway Webapp Listener (REST + bidirectional JSON-RPC 2.0 WebSocket + RFC 8252/8693 auth + specialized media/PTY/display streams).
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.6.0
+
+dependencies:
+  meta: ^1.16.0
+
+dev_dependencies:
+  lints: ^5.1.1
+  test: ^1.25.15

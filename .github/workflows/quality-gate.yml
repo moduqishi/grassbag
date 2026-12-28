@@ -73,7 +73,7 @@ jobs:
         run: python3 -B -m unittest discover -s tools/ios-runtime-qa -p 'test_*.py'
 
   dart_client:
-    name: Dart Client (gbridge-client-dart)
+    name: Dart Clients (gbridge + hermes)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -91,6 +91,13 @@ jobs:
 
       - name: Analyze & test packages/gbridge-client-dart
         working-directory: packages/gbridge-client-dart
+        run: |
+          dart pub get
+          dart analyze
+          dart test
+
+      - name: Analyze & test packages/hermes-client-dart
+        working-directory: packages/hermes-client-dart
         run: |
           dart pub get
           dart analyze

@@ -522,6 +522,7 @@ class ScheduleTaskRecord {
     this.status = 'active', // active | paused | ended
     this.nextRunAt = '',
     this.executionActive = false,
+    this.deliveryTarget = '',
   });
 
   static String _formatLocalIso(String raw) {
@@ -651,6 +652,8 @@ class ScheduleTaskRecord {
       status: normStatus,
       nextRunAt: nextRunAt,
       executionActive: m['executionActive'] == true,
+      deliveryTarget:
+          (m['deliveryTarget'] ?? m['deliver'] ?? '').toString().trim(),
     );
   }
 
@@ -668,6 +671,7 @@ class ScheduleTaskRecord {
   final String status;
   final String nextRunAt;
   final bool executionActive;
+  final String deliveryTarget;
 
   bool get isEnded => status == 'ended';
 
@@ -685,6 +689,7 @@ class ScheduleTaskRecord {
     String? status,
     String? nextRunAt,
     bool? executionActive,
+    String? deliveryTarget,
   }) =>
       ScheduleTaskRecord(
         id: id,
@@ -701,6 +706,7 @@ class ScheduleTaskRecord {
         status: status ?? this.status,
         nextRunAt: nextRunAt ?? this.nextRunAt,
         executionActive: executionActive ?? this.executionActive,
+        deliveryTarget: deliveryTarget ?? this.deliveryTarget,
       );
 
   Map<String, dynamic> toJson() => {
@@ -718,6 +724,7 @@ class ScheduleTaskRecord {
         'status': status,
         'nextRunAt': nextRunAt,
         'executionActive': executionActive,
+        if (deliveryTarget.isNotEmpty) 'deliveryTarget': deliveryTarget,
       };
 
   @override
@@ -737,6 +744,7 @@ class ScheduleTaskRecord {
         other.status == status &&
         other.nextRunAt == nextRunAt &&
         other.executionActive == executionActive &&
+        other.deliveryTarget == deliveryTarget &&
         listEquals(other.history, history);
   }
 
@@ -755,6 +763,7 @@ class ScheduleTaskRecord {
         status,
         nextRunAt,
         executionActive,
+        deliveryTarget,
         Object.hashAll(history),
       );
 }

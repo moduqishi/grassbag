@@ -11,11 +11,14 @@ import '../../ui_adapter/ui_adapter.dart';
 import '../common/grassbag_sheets.dart';
 import '../common/pending_inbox_sheet.dart';
 import 'jobs_page.dart';
+import 'memory_center_page.dart';
 import 'mini_apps_page.dart';
 import 'plugins_center_page.dart';
 import 'presets_manager_page.dart';
+import 'profiles_and_env_page.dart';
 import 'schedules_page.dart';
 import 'sdui_extensions_page.dart';
+import 'skills_center_page.dart';
 import 'subagents_page.dart';
 
 class _FeatureTileSpec {
@@ -96,6 +99,9 @@ class AllFeaturesPage extends ConsumerWidget {
           sduiCount: s.sduiSurfaces.length,
           workspaceDiffsCount: s.workspaceDiffs.length,
           pendingInboxCount: s.pendingInboxCount,
+          pendingMemoryCount: s.pendingMemoryCount,
+          cronInboxUnreadCount: s.cronInboxUnreadCount,
+          kernelCaps: s.kernel.capabilities,
           liveCapabilities: s.liveCapabilities,
           connectionPhase: s.connectionPhase,
           activeHost: s.activeHost,
@@ -156,7 +162,75 @@ class AllFeaturesPage extends ConsumerWidget {
       }
     }
 
+    final kCaps = state.kernel.capabilities;
+    final showMemoryCenter = kCaps.memoryManagement;
+    final showSkillsCenter = kCaps.skillsManagement;
+    final showProfilesAndCompute = kCaps.runtimeProfiles ||
+        kCaps.envSecretsManagement ||
+        kCaps.globalUsageInsights;
+    final showAdvancedHubsSection =
+        showMemoryCenter || showSkillsCenter || showProfilesAndCompute;
+
     final sections = <_FeatureSectionSpec>[
+      if (showAdvancedHubsSection)
+        _FeatureSectionSpec(
+          title: '智能能力中心',
+          tiles: [
+            if (showMemoryCenter)
+              _FeatureTileSpec(
+                icon: CupertinoIcons.book_fill,
+                symbol: 'brain.head.profile',
+                color: t.isDark
+                    ? const Color(0xFF60A5FA)
+                    : const Color(0xFF2563EB),
+                title: '记忆中心',
+                subtitle: '核心记忆与待审',
+                badgeText: state.pendingMemoryCount > 0
+                    ? '${state.pendingMemoryCount} 待审'
+                    : null,
+                badgeColor: t.warn,
+                badgeBg: t.warnSoft,
+                onTap: () => pushOrCall(
+                  null,
+                  (_) => const MemoryCenterPage(),
+                ),
+              ),
+            if (showSkillsCenter)
+              _FeatureTileSpec(
+                icon: CupertinoIcons.wand_stars,
+                symbol: 'wand.and.stars',
+                color: t.isDark
+                    ? const Color(0xFF34D399)
+                    : const Color(0xFF059669),
+                title: '技能中心',
+                subtitle: '技能、市场与图谱',
+                onTap: () => pushOrCall(
+                  null,
+                  (_) => const SkillsCenterPage(),
+                ),
+              ),
+            if (showProfilesAndCompute)
+              _FeatureTileSpec(
+                icon: CupertinoIcons.person_2_square_stack_fill,
+                symbol: 'cpu.fill',
+                color: t.isDark
+                    ? const Color(0xFFA78BFA)
+                    : const Color(0xFF7C3AED),
+                title: '多实例与算力',
+                subtitle: '实例、密钥与算力',
+                badgeText: state.activeHost.activeProfile != null &&
+                        state.activeHost.activeProfile!.trim().isNotEmpty
+                    ? state.activeHost.activeProfile!.trim()
+                    : null,
+                badgeColor: t.primary,
+                badgeBg: t.primarySoft,
+                onTap: () => pushOrCall(
+                  null,
+                  (_) => const ProfilesAndEnvPage(),
+                ),
+              ),
+          ],
+        ),
       _FeatureSectionSpec(
         title: '工作台与会话',
         tiles: [
@@ -287,9 +361,11 @@ class AllFeaturesPage extends ConsumerWidget {
             subtitle: scheduleSupported ? '按计划自动执行' : '主机未启用定时任务',
             badgeText: !scheduleSupported
                 ? '不可用'
-                : (state.activeScheduleCount > 0
-                    ? '${state.activeScheduleCount} 启用'
-                    : null),
+                : (state.cronInboxUnreadCount > 0
+                    ? '${state.cronInboxUnreadCount} 未读'
+                    : (state.activeScheduleCount > 0
+                        ? '${state.activeScheduleCount} 启用'
+                        : null)),
             badgeColor: !scheduleSupported ? t.text3 : t.warn,
             badgeBg: !scheduleSupported ? t.fill1 : t.warnSoft,
             onTap: scheduleSupported

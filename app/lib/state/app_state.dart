@@ -1465,6 +1465,7 @@ class GrassBagAppState {
     this.schedules = const [],
     this.pendingMemoryCount = 0,
     this.cronInboxUnreadCount = 0,
+    this.pendingPairingCount = 0,
     this.marketPlugins = const [],
     this.dynamicCordis = const [],
     this.autoUpdatePlugins = true,
@@ -1696,6 +1697,7 @@ class GrassBagAppState {
   final List<ScheduleTaskRecord> schedules;
   final int pendingMemoryCount;
   final int cronInboxUnreadCount;
+  final int pendingPairingCount;
   final List<PluginMarketEntry> marketPlugins;
   final List<DynamicCordisEntry> dynamicCordis;
   final bool autoUpdatePlugins;
@@ -2619,6 +2621,7 @@ class GrassBagAppState {
     List<ScheduleTaskRecord>? schedules,
     int? pendingMemoryCount,
     int? cronInboxUnreadCount,
+    int? pendingPairingCount,
     List<PluginMarketEntry>? marketPlugins,
     List<DynamicCordisEntry>? dynamicCordis,
     bool? autoUpdatePlugins,
@@ -2904,6 +2907,7 @@ class GrassBagAppState {
       schedules: schedules ?? this.schedules,
       pendingMemoryCount: pendingMemoryCount ?? this.pendingMemoryCount,
       cronInboxUnreadCount: cronInboxUnreadCount ?? this.cronInboxUnreadCount,
+      pendingPairingCount: pendingPairingCount ?? this.pendingPairingCount,
       marketPlugins: marketPlugins ?? this.marketPlugins,
       dynamicCordis: dynamicCordis ?? this.dynamicCordis,
       engineSchema: engineSchema ?? this.engineSchema,
@@ -6592,6 +6596,27 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           ? _featureExtensions?.cronExtensionsPort
           : null;
 
+  KernelGatewayPort? get gatewayPort =>
+      (state.kernel.capabilities.messagingGateway ||
+              state.kernel.capabilities.groupChats)
+          ? _featureExtensions?.gatewayPort
+          : null;
+
+  KernelVoiceLivePort? get voiceLivePort =>
+      state.kernel.capabilities.voiceRealtime
+          ? _featureExtensions?.voiceLivePort
+          : null;
+
+  KernelRemoteScreenPort? get remoteScreenPort =>
+      state.kernel.capabilities.botScreen
+          ? _featureExtensions?.remoteScreenPort
+          : null;
+
+  KernelGitReviewPort? get gitReviewPort =>
+      state.kernel.capabilities.gitReviewWorkbench
+          ? _featureExtensions?.gitReviewPort
+          : null;
+
   /// Updates the cached pending memory review count shown on feature badges.
   void setPendingMemoryCount(int count) {
     final safe = count < 0 ? 0 : count;
@@ -6606,11 +6631,20 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     state = state.copyWith(cronInboxUnreadCount: safe);
   }
 
-  /// Quietly refreshes capability-gated hub badge counts (pending memory writes
-  /// and unread scheduled task inbox items) when the active kernel exposes them.
+  /// Updates the cached pending gateway pairing approval count shown on badges.
+  void setPendingPairingCount(int count) {
+    final safe = count < 0 ? 0 : count;
+    if (!mounted || state.pendingPairingCount == safe) return;
+    state = state.copyWith(pendingPairingCount: safe);
+  }
+
+  /// Quietly refreshes capability-gated hub badge counts (pending memory writes,
+  /// unread scheduled task inbox items, and pending gateway pairings) when the
+  /// active kernel exposes them.
   Future<void> refreshFeatureHubBadges() async {
     final memPort = memoryPort;
     final cronExt = cronExtensionsPort;
+    final gwPort = gatewayPort;
     if (memPort != null) {
       try {
         final pending = await memPort.listPendingWrites();
@@ -6626,6 +6660,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       } catch (_) {}
     } else if (state.cronInboxUnreadCount != 0) {
       setCronInboxUnreadCount(0);
+    }
+    if (gwPort != null && state.kernel.capabilities.messagingGateway) {
+      try {
+        final pairings = await gwPort.loadPairings();
+        setPendingPairingCount(pairings.pending.length);
+      } catch (_) {}
+    } else if (state.pendingPairingCount != 0) {
+      setPendingPairingCount(0);
     }
   }
 

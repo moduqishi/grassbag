@@ -20,12 +20,16 @@ import '../../ui_adapter/ui_adapter.dart';
 import '../common/grassbag_page_transitions.dart';
 import '../common/grassbag_sheets.dart';
 import '../common/remote_host_connect_card.dart';
+import '../features/gateway_center_page.dart';
+import '../features/git_review_page.dart';
 import '../features/host_capability_details.dart';
 import '../features/memory_center_page.dart';
 import '../features/profiles_and_env_page.dart';
+import '../features/remote_screen_page.dart';
 import '../features/schedules_page.dart';
 import '../features/sdui_extensions_page.dart';
 import '../features/skills_center_page.dart';
+import '../features/voice_live_sheet.dart';
 import '../web/deepseek_signin_page.dart';
 import '../web/official_web_page.dart';
 import '../web/remote_web_login_page.dart';
@@ -1194,6 +1198,70 @@ class _SettingsNavList extends ConsumerWidget {
           onTap: () => Navigator.of(context).push(
             GrassBagAdaptivePageRoute<void>(
               builder: (_) => const SchedulesPage(),
+            ),
+          ),
+        ),
+      if (kCaps.messagingGateway || kCaps.groupChats)
+        (
+          id: 'gateway-center',
+          icon: CupertinoIcons.antenna_radiowaves_left_right,
+          color: t.isDark ? const Color(0xFF38BDF8) : const Color(0xFF0284C7),
+          title: '多渠道网关与群聊',
+          summary: state.pendingPairingCount > 0
+              ? '${state.pendingPairingCount} 条配对待审'
+              : '21 平台、配对与常驻群聊',
+          aliases: '网关 群聊 消息平台 配对 webhook webhooks telegram whatsapp discord slack 常驻群聊',
+          warn: state.pendingPairingCount > 0,
+          onTap: () => Navigator.of(context).push(
+            GrassBagAdaptivePageRoute<void>(
+              builder: (_) => const GatewayCenterPage(),
+            ),
+          ),
+        ),
+      if (kCaps.voiceRealtime)
+        (
+          id: 'voice-realtime',
+          icon: CupertinoIcons.waveform_circle_fill,
+          color: t.isDark ? const Color(0xFFF472B6) : const Color(0xFFDB2777),
+          title: '实时语音对话',
+          summary: '4 引擎声控、流式转写与唤醒词',
+          aliases: '实时语音 语音 声控 唤醒词 wake word gpt-live gemini-live grok-voice elevenlabs stt tts',
+          warn: false,
+          onTap: () => Navigator.of(context).push(
+            GrassBagAdaptivePageRoute<void>(
+              builder: (_) => const VoiceLivePage(),
+            ),
+          ),
+        ),
+      if (kCaps.botScreen)
+        (
+          id: 'remote-screen',
+          icon: CupertinoIcons.desktopcomputer,
+          color: t.isDark ? const Color(0xFFFBBF24) : const Color(0xFFD97706),
+          title: '远程虚拟屏幕',
+          summary: '画面观察、人工接管与交还控制权',
+          aliases: '远程屏幕 虚拟屏幕 接管 桌面 观察 display screen takeover',
+          warn: false,
+          onTap: () => Navigator.of(context).push(
+            GrassBagAdaptivePageRoute<void>(
+              builder: (_) => const RemoteScreenPage(),
+            ),
+          ),
+        ),
+      if (kCaps.gitReviewWorkbench)
+        (
+          id: 'git-review-workbench',
+          icon: CupertinoIcons.arrow_merge,
+          color: t.isDark ? const Color(0xFF4ADE80) : const Color(0xFF16A34A),
+          title: 'Git 审阅与 PR 工作台',
+          summary: '红绿 Diff、暂存、提交与 Pull Request',
+          aliases: 'git diff pr pull request worktree 分支 暂存 提交 推送 审阅',
+          warn: false,
+          onTap: () => Navigator.of(context).push(
+            GrassBagAdaptivePageRoute<void>(
+              builder: (_) => GitReviewPage(
+                initialCwd: state.activeWorkspaceItem?.path,
+              ),
             ),
           ),
         ),

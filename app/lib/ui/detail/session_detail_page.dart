@@ -21,6 +21,7 @@ import '../common/file_preview_sheet.dart';
 import '../common/grassbag_sheets.dart';
 import '../common/live_port_preview_sheet.dart';
 import '../common/preview_highlight_utils.dart';
+import '../features/git_review_page.dart';
 import '../features/jobs_page.dart';
 import '../features/subagents_page.dart';
 import '../terminal/terminal_page.dart';
@@ -5213,6 +5214,42 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
               ),
           ],
           const Spacer(),
+          if (state.kernel.capabilities.gitReviewWorkbench) ...[
+            GrassBagSpringTap(
+              pressedScale: 0.95,
+              haptic: true,
+              onTap: () => Navigator.of(context).push(
+                GrassBagPageRoute<void>(
+                  builder: (_) => GitReviewPage(
+                    initialCwd: state.activeWorkspaceItem?.path,
+                  ),
+                ),
+              ),
+              child: GrassBagFresnelGlassSurface(
+                isPill: true,
+                innerWell: true,
+                interactive: true,
+                tintColor: t.okSoft,
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(CupertinoIcons.arrow_merge, size: 12.5, color: t.ok),
+                    const SizedBox(width: 4),
+                    Text(
+                      'Git 审阅与 PR',
+                      style: TextStyle(
+                        fontSize: 11.8,
+                        fontWeight: FontWeight.w600,
+                        color: t.ok,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(width: 6),
+          ],
           GrassBagSpringTap(
             pressedScale: 0.95,
             haptic: true,

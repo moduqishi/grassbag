@@ -1276,6 +1276,19 @@ class HermesKernelClient
   KernelCronExtensionsPort get cronExtensionsPort =>
       _featureExtensions.cronExtensionsPort;
 
+  @override
+  KernelGatewayPort get gatewayPort => _featureExtensions.gatewayPort;
+
+  @override
+  KernelVoiceLivePort get voiceLivePort => _featureExtensions.voiceLivePort;
+
+  @override
+  KernelRemoteScreenPort get remoteScreenPort =>
+      _featureExtensions.remoteScreenPort;
+
+  @override
+  KernelGitReviewPort get gitReviewPort => _featureExtensions.gitReviewPort;
+
   String? _activeProfile;
   void Function(String cookieHeader)? _onCookieUpdated;
   void Function(KernelAuthCredentialsResult credentials)?

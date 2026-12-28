@@ -1124,6 +1124,261 @@ abstract interface class KernelCronExtensionsPort {
   Future<void> markInboxRead(String itemId);
 }
 
+/// Optional neutral port for multi-channel messaging gateways (21 platforms),
+/// device/user pairing approvals, webhooks, and persistent multi-agent group chats.
+abstract interface class KernelGatewayPort {
+  Future<List<KernelMessagingPlatform>> listPlatforms();
+
+  Future<String> getPlatformsSignature();
+
+  Future<void> savePlatformConfig(
+    String platformId,
+    Map<String, dynamic> config,
+  );
+
+  Future<KernelPlatformTestResult> testPlatform(String platformId);
+
+  Future<KernelPlatformOnboardingSession> startPlatformOnboarding(
+    String platformId, {
+    Map<String, dynamic>? params,
+  });
+
+  Future<KernelPlatformOnboardingSession> pollPlatformOnboarding(
+    String onboardingId,
+  );
+
+  Future<KernelPlatformOnboardingSession> applyPlatformOnboarding(
+    String onboardingId, {
+    Map<String, dynamic>? params,
+  });
+
+  Future<void> cancelPlatformOnboarding(String onboardingId);
+
+  Future<KernelPairingSnapshot> loadPairings();
+
+  Future<void> approvePairing(String codeOrId);
+
+  Future<void> revokePairing(String codeOrId);
+
+  Future<void> clearPendingPairings();
+
+  Future<({bool globalEnabled, List<KernelWebhookEntry> webhooks})>
+      listWebhooks();
+
+  Future<void> setWebhooksGlobalEnabled(bool enabled);
+
+  Future<void> setWebhookEnabled(String name, {required bool enabled});
+
+  Future<List<KernelGroupChatSummary>> listGroupChats({bool includeAll = true});
+
+  Future<KernelGroupChatSummary> createGroupChat({
+    required String name,
+    required List<String> members,
+    String? goal,
+    String? notes,
+  });
+
+  Future<KernelGroupChatState> loadGroupState(String roomId);
+
+  Future<({List<KernelGroupMessage> messages, int lastSeq})> loadGroupLog(
+    String roomId, {
+    int? sinceSeq,
+    int? limit,
+  });
+
+  Future<void> sendGroupMessage(String roomId, String text);
+
+  Future<void> approveGroupAction(
+    String roomId,
+    String approvalId, {
+    required String choice,
+    String? reason,
+  });
+
+  Future<void> stopGroupChat(String roomId);
+
+  Future<void> continueGroupChat(String roomId);
+
+  Future<void> retryGroupChat(String roomId);
+
+  Future<void> discardGroupChat(String roomId);
+
+  Future<void> renameGroupChat(String roomId, String name);
+
+  Future<void> disbandGroupChat(String roomId);
+
+  Future<void> updateGroupContext(
+    String roomId, {
+    String? goal,
+    String? notes,
+  });
+
+  Future<void> updateGroupMembers(String roomId, List<String> members);
+}
+
+/// Optional neutral port for server-held real-time voice engines, streaming
+/// STT/TTS channels with barge-in cancellation, and wake-word control.
+abstract interface class KernelVoiceLivePort {
+  Future<KernelVoiceConfig> loadVoiceConfig();
+
+  Future<KernelVoiceLiveStatus> loadVoiceLiveStatus();
+
+  Future<List<KernelVoiceModelOption>> listRealtimeModels(String engineId);
+
+  Future<List<KernelVoiceOption>> listVoices(String engineId);
+
+  Future<KernelVoiceLiveSession> startVoiceLiveSession({
+    required String engineId,
+    String? model,
+    String? voice,
+    String? sdpOffer,
+    Map<String, dynamic>? options,
+  });
+
+  Future<void> releaseVoiceLiveSession(String sessionId);
+
+  Future<KernelTranscribeStreamHandle> openTranscribeStream({
+    int sampleRate = 16000,
+    int channels = 1,
+    String? language,
+  });
+
+  Future<KernelSpeakStreamHandle> openSpeakStream();
+
+  Future<KernelWakeWordStatus> loadWakeStatus();
+
+  Future<KernelWakeWordStatus> startWake({String? phrase});
+
+  Future<KernelWakeWordStatus> stopWake();
+
+  Future<KernelWakeWordStatus> pauseWake();
+
+  Future<KernelWakeWordStatus> resumeWake();
+}
+
+/// Optional neutral port for remote virtual desktop observation, thumbnail
+/// preview, and operator takeover/hand-back control leases.
+abstract interface class KernelRemoteScreenPort {
+  Future<KernelRemoteScreenStatus> loadStatus();
+
+  Future<KernelRemoteScreenStatus> startScreen();
+
+  Future<KernelRemoteScreenStatus> stopScreen();
+
+  Future<String> installScreen();
+
+  Future<KernelRemoteScreenObserveTicket> observeScreen({String? sessionId});
+
+  Future<KernelRemoteScreenThumbnail> fetchThumbnail({
+    int? maxWidth,
+    int? quality,
+  });
+
+  Future<KernelRemoteScreenLease> acquireControlLease({
+    String? viewerId,
+    int? ttlSeconds,
+  });
+
+  Future<KernelRemoteScreenLease> releaseControlLease({String? viewerId});
+
+  Future<KernelDisplayStreamHandle> openDisplayStream({String? sessionId});
+}
+
+/// Optional neutral port for pocket Git review, staging, diff inspection,
+/// branch/worktree switching, committing, pushing, pull requests, and issue previews.
+abstract interface class KernelGitReviewPort {
+  Future<KernelGitStatus> loadStatus({required String cwd});
+
+  Future<List<KernelGitBranch>> listBranches({required String cwd});
+
+  Future<List<String>> listBaseBranches({required String cwd});
+
+  Future<void> switchBranch({
+    required String cwd,
+    required String branch,
+    bool create = false,
+  });
+
+  Future<List<KernelGitWorktree>> listWorktrees({required String cwd});
+
+  Future<void> addWorktree({
+    required String cwd,
+    required String path,
+    String? branch,
+  });
+
+  Future<void> removeWorktree({
+    required String cwd,
+    required String path,
+    bool force = false,
+  });
+
+  Future<List<KernelGitReviewFile>> listReviewFiles({
+    required String cwd,
+    String? base,
+  });
+
+  Future<KernelGitFileDiff> loadFileDiff({
+    required String cwd,
+    required String path,
+    bool staged = false,
+    String? base,
+  });
+
+  Future<Map<String, dynamic>> loadCommitContext({required String cwd});
+
+  Future<KernelGitShipInfo> loadShipInfo({
+    required String cwd,
+    String? base,
+  });
+
+  Future<void> stageFiles({
+    required String cwd,
+    required List<String> paths,
+  });
+
+  Future<void> unstageFiles({
+    required String cwd,
+    required List<String> paths,
+  });
+
+  Future<void> revertFiles({
+    required String cwd,
+    required List<String> paths,
+  });
+
+  Future<String> commit({
+    required String cwd,
+    required String message,
+  });
+
+  Future<String> push({
+    required String cwd,
+    String? remote,
+    String? branch,
+    bool setUpstream = false,
+  });
+
+  Future<KernelGitHubAuthStatus> loadGitHubAuth({required String cwd});
+
+  Future<KernelGitPullRequest?> loadGitHubPr({
+    required String cwd,
+    String? branch,
+  });
+
+  Future<List<KernelGitPullRequest>> listPullRequests({required String cwd});
+
+  Future<KernelGitPullRequest> createPullRequest({
+    required String cwd,
+    required String title,
+    required String body,
+    String? baseBranch,
+    bool draft = false,
+  });
+
+  Future<KernelLinearIssuePreview?> loadLinearIssue(String issueId);
+}
+
 /// Optional interface implemented by live [AgentKernelClient]s that expose
 /// neutral advanced feature hub ports. Kernels that do not support these hubs
 /// simply do not implement this interface (returning `null` from state accessors).
@@ -1133,6 +1388,10 @@ abstract interface class KernelFeatureExtensionsProvider {
   KernelProfilesPort? get profilesPort;
   KernelSystemOpsPort? get systemOpsPort;
   KernelCronExtensionsPort? get cronExtensionsPort;
+  KernelGatewayPort? get gatewayPort;
+  KernelVoiceLivePort? get voiceLivePort;
+  KernelRemoteScreenPort? get remoteScreenPort;
+  KernelGitReviewPort? get gitReviewPort;
 }
 
 /// Top-level Agent Kernel adapter contract.

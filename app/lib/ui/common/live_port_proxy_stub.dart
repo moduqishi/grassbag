@@ -7,7 +7,7 @@ abstract class LivePortLoopbackProxy {
 }
 
 Future<LivePortLoopbackProxy?> startLivePortLoopbackProxy({
-  required GbridgeClient client,
+  required AgentKernelClient client,
   required int targetPort,
   required String inspectorScript,
 }) async {

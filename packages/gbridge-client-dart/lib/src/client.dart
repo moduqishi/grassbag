@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'agent_kernel_client.dart';
 import 'bootstrap.dart';
 import 'continued_question.dart';
 import 'models.dart';
@@ -11,17 +12,15 @@ import 'vanilla_adapter.dart';
 import 'vanilla_mux.dart';
 import 'vanilla_normalizer.dart';
 
-/// Confirmed against one bridge lifetime and one leased session only.
-typedef TemporaryModelChoice = ({
-  String bootId, String provider, String model, String effortId,
-});
+export 'agent_kernel_client.dart'
+    show AgentKernelClient, AgentKernelStream, TemporaryModelChoice;
 
 /// High-level typed client supporting BOTH:
 /// 1) GrassBag's enhanced `/gbridge/v1` HTTP + WebSocket API (`dsh-gbridge` installed)
 /// 2) Zero-plugin Direct Native Stock DSH (`POST /api/*` + `WS /api/remote.mux`) via
 ///    [enableVanillaDirectMode], so any remote machine running vanilla `dsh web`
 ///    works out of the box with full streaming chat, models, settings, workspaces & terminal!
-class GbridgeClient {
+class GbridgeClient implements AgentKernelClient {
   GbridgeClient(
     this.endpoint, {
     Duration? timeout,
@@ -51,6 +50,7 @@ class GbridgeClient {
 
   static const String prefix = '/gbridge/v1';
 
+  @override
   final HostEndpoint endpoint;
   final bool _autoReconnect;
   final math.Random? _reconnectRandom;
@@ -62,13 +62,43 @@ class GbridgeClient {
   StreamSubscription<WelcomeInfo>? _vanillaWelcomesSub;
 
   GbridgeHttpTransport get transport => _transport;
+  @override
   GbridgeStreamClient get stream => _stream;
   RemoteBootstrapClient get bootstrap => _bootstrap;
 
   /// Whether this client is currently operating in zero-plugin direct stock DSH mode.
+  @override
   bool get isVanillaDirect => _vanilla != null;
 
+  @override
+  String? get cookieHeader => _transport.cookieHeader;
+
+  @override
+  void setCookieHeader(String? cookie) => _transport.setCookieHeader(cookie);
+
+  @override
+  void setOnCookieUpdated(void Function(String cookieHeader)? callback) =>
+      _transport.setOnCookieUpdated(callback);
+
+  @override
+  void clearPairCode() => _transport.clearPairCode();
+
+  @override
+  void evictAuthCookies() => _transport.evictDshAuthCookies();
+
+  @override
+  Map<String, String> buildAuthHeaders() => _transport.buildAuthHeaders();
+
+  @override
+  Future<Uint8List> requestAuthenticatedBytes(
+    String method,
+    String path, {
+    Map<String, String>? query,
+  }) =>
+      _transport.requestBytes(method, path, query: query);
+
   /// Reset pooled HTTP keep-alive sockets (e.g. after Wi-Fi <-> cellular network transitions).
+  @override
   void resetConnectionPool() {
     _transport.resetConnectionPool();
     _vanilla?.invalidateAllCaches(clearUnsupported: true);
@@ -189,6 +219,79 @@ class GbridgeClient {
       },
     );
     return WebTicket.fromJson(json);
+  }
+
+  @override
+  Future<SessionSummary> createFallbackSession({
+    String? workspaceId,
+    String? title,
+    bool ephemeral = false,
+  }) =>
+      _bootstrap.createVanillaSession(
+        workspaceId: workspaceId,
+        title: title,
+        ephemeral: ephemeral,
+      );
+
+  @override
+  Future<Map<String, dynamic>> sendFallbackPrompt(String sessionId, String text) =>
+      _bootstrap.sendVanillaPrompt(sessionId, text);
+
+  @override
+  Future<Map<String, dynamic>> cancelFallbackSession(String sessionId) =>
+      _bootstrap.cancelVanillaSession(sessionId);
+
+  @override
+  Future<Map<String, dynamic>> deleteFallbackSession(
+    String sessionId, {
+    bool ephemeral = false,
+  }) =>
+      _bootstrap.deleteVanillaSession(sessionId, ephemeral: ephemeral);
+
+  @override
+  Future<HelperInstallResult> installHelperBundle({
+    String packageSpec = kOfficialGbridgeAcceleratedUrl,
+    String? registryUrl,
+    String? expectedSha256,
+    String? officialReleaseTag,
+    Future<Uint8List> Function(Uri uri)? fetchRemoteBytes,
+    Duration pollTimeout = const Duration(seconds: 35),
+    Duration pollInterval = const Duration(milliseconds: 900),
+    void Function(String stage)? onProgress,
+  }) {
+    final fetcher = fetchRemoteBytes ??
+        (Uri remoteUri) async {
+          final origin = Uri(
+            scheme: remoteUri.scheme,
+            host: remoteUri.host,
+            port: remoteUri.hasPort ? remoteUri.port : null,
+          );
+          final t = GbridgeHttpTransport(
+            HostEndpoint.http(baseUri: origin),
+            timeout: const Duration(seconds: 25),
+          );
+          try {
+            return await t.requestBytes(
+              'GET',
+              remoteUri.path,
+              query: remoteUri.queryParameters.isEmpty
+                  ? null
+                  : remoteUri.queryParameters,
+            );
+          } finally {
+            t.close();
+          }
+        };
+    return _bootstrap.installHelperBundleDetailed(
+      packageSpec: packageSpec,
+      registryUrl: registryUrl,
+      expectedSha256: expectedSha256,
+      officialReleaseTag: officialReleaseTag,
+      fetchRemoteBytes: fetcher,
+      pollTimeout: pollTimeout,
+      pollInterval: pollInterval,
+      onProgress: onProgress,
+    );
   }
 
   // ---------------------------------------------------------------------------

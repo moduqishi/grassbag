@@ -20,7 +20,7 @@ class _PausedHandoffController extends GrassBagController {
   final catalogResult = Completer<bool>();
 
   @override
-  Future<bool> syncMiniAppCatalogNow({GbridgeClient? clientOverride}) {
+  Future<bool> syncMiniAppCatalogNow({AgentKernelClient? clientOverride}) {
     catalogStarted.complete();
     return catalogResult.future;
   }

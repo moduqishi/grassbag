@@ -15,7 +15,7 @@ import '../common/feature_state_widgets.dart';
 
 /// Signature for executing a cancellable workspace full-text search request.
 ///
-/// Defaults to calling [GbridgeClient.searchWorkspaceFiles] on the active live
+/// Defaults to calling [AgentKernelClient.searchWorkspaceFiles] on the active live
 /// client, and can be overridden in widget/unit tests for deterministic control.
 typedef WorkspaceSearchExecutor = Future<WorkspaceSearchResult> Function({
   required String workspaceId,

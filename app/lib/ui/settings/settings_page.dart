@@ -873,7 +873,7 @@ class _SettingsNavList extends ConsumerWidget {
             return total > 0 ? '$total 个服务' : '未配置';
           }(),
         SettingsSection.plugins => () {
-            final installed = state.plugins.where((p) => !p.isHiddenCore && p.installed);
+            final installed = state.plugins.where((p) => !p.isHiddenCoreFor(state.kernel) && p.installed);
             if (installed.isEmpty) return '插件市场';
             final enabledCount = installed.where((p) => p.enabled).length;
             return '已启用 $enabledCount 个';

@@ -291,7 +291,7 @@ class _TerminalSessionStore {
 
 void _closeTabBackendAndOwnedSession(
   _LocalTermTab tab, {
-  GbridgeClient? fallbackClient,
+  AgentKernelClient? fallbackClient,
   bool closeRemotePty = true,
 }) {
   if (tab.isTemporaryScope || tab.ownedEphemeralSessionId != null) {
@@ -396,7 +396,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
   final ScrollController _extraKeysRow2ScrollCtrl = ScrollController();
   late final _TerminalSessionStore _sessionStore;
   bool _forceClosedAllOnExit = false;
-  GbridgeClient? _attachedClient;
+  AgentKernelClient? _attachedClient;
   String _boundHostId = '';
   StreamSubscription<NativeEvent>? _nativeSub;
   StreamSubscription<StreamFrame>? _wsSub;
@@ -767,7 +767,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     }
   }
 
-  Future<void> _refreshAvailableShells(GbridgeClient client, String hostId) async {
+  Future<void> _refreshAvailableShells(AgentKernelClient client, String hostId) async {
     if (_shellsFetchedForHostId == hostId && _availableShells.isNotEmpty) return;
     _shellsFetchedForHostId = hostId;
     try {
@@ -1011,7 +1011,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     _ptyBuffers.clear();
   }
 
-  void _ensureWsSubscription(GbridgeClient client) {
+  void _ensureWsSubscription(AgentKernelClient client) {
     if (identical(_attachedClient, client) && _wsSub != null) return;
     unawaited(_wsSub?.cancel());
     unawaited(_welcomeSub?.cancel());
@@ -1527,7 +1527,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
 
   void _attachExistingRemotePty(
     _LocalTermTab tab,
-    GbridgeClient client, {
+    AgentKernelClient client, {
     required String terminalId,
     String? sessionId,
   }) {
@@ -1599,7 +1599,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     }
   }
 
-  void _onWsFrame(GbridgeClient sourceClient, StreamFrame frame) {
+  void _onWsFrame(AgentKernelClient sourceClient, StreamFrame frame) {
     if (!mounted) return;
     final ch = frame.channel ?? '';
     if (!ch.startsWith('terminal:')) return;
@@ -1724,7 +1724,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
   }
 
   void _closeIfLeakedRemotePty(
-    GbridgeClient client,
+    AgentKernelClient client,
     Map<String, dynamic>? res,
     String? fallbackSid,
   ) {
@@ -1743,7 +1743,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     }
   }
 
-  Future<void> _attachRemotePty(_LocalTermTab tab, GbridgeClient client) async {
+  Future<void> _attachRemotePty(_LocalTermTab tab, AgentKernelClient client) async {
     tab.backend = _TermBackend.remoteWs;
     tab.ownerClient = client;
     if (mounted) {
@@ -2188,7 +2188,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     required String title,
     required String cwd,
     required _TermBackend backend,
-    GbridgeClient? ownerClient,
+    AgentKernelClient? ownerClient,
     String? requestedShell,
     List<String> bootLines = const [],
   }) {
@@ -4909,7 +4909,7 @@ class _LocalTermTab {
   ScrollController scrollController = ScrollController();
   FocusNode focusNode = FocusNode();
   _TermBackend backend;
-  GbridgeClient? ownerClient;
+  AgentKernelClient? ownerClient;
   bool isLocalPty = false;
   bool localModeLocked = false;
   bool closed = false;

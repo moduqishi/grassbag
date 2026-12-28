@@ -45,7 +45,7 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
   void initState() {
     super.initState();
     final initState = ref.read(appProvider);
-    if (initState.plugins.where((p) => !p.isHiddenCore).isEmpty &&
+    if (initState.plugins.where((p) => !p.isHiddenCoreFor(initState.kernel)).isEmpty &&
         initState.connectionPhase == ConnectionPhase.connected) {
       _initialLoading = true;
     }
@@ -233,7 +233,7 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
     final botPad = metrics.bottomSafeInset;
     final isWide = MediaQuery.sizeOf(context).width >= 760;
 
-    final visiblePlugins = state.plugins.where((p) => !p.isHiddenCore).toList(growable: false);
+    final visiblePlugins = state.plugins.where((p) => !p.isHiddenCoreFor(state.kernel)).toList(growable: false);
     final installedCount = visiblePlugins.where((p) => p.installed).length;
     final enabledCount = visiblePlugins.where((p) => p.installed && p.enabled).length;
     final uiPluginCount = visiblePlugins.where((p) => p.installed && p.enabled && p.hasInteractiveUi).length;

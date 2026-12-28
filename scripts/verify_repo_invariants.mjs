@@ -1361,23 +1361,25 @@ export const FORBIDDEN_KERNEL_PROTOCOL_LITERALS = [
   'customProviders',
   'THINKING_LEVELS',
   '~/.dsh/',
+  // Hermes Gateway private protocol literals (must stay isolated inside app/lib/kernel/hermes/**)
+  '/auth/native/authorize',
+  '/auth/password-login',
+  'hermes_session_pkce',
+  'hermes-gateway-v1',
+  'X-Hermes-Login-Id',
+  'X-Hermes-Background',
+  '~/.hermes/',
+  'HERMES_DASHBOARD_SESSION_TOKEN',
 ];
 
 /**
- * 极少数允许直接引用 `kernel/dsh/` 的过渡入口白名单（三期清理前不得扩增）。
+ * 极少数允许直接引用 `kernel/dsh/` 的过渡入口白名单（持续收紧，严禁扩增；
+ * 仅限 DSH 历史兼容导出壳，任何文件均禁止直接导入 `kernel/hermes/*` 或其他具体内核实现）。
  */
 export const LEGACY_KERNEL_DSH_IMPORT_ALLOWLIST = new Map([
   [
     'app/lib/state/dsh_catalog.dart',
     '兼容 re-export 壳（保持旧 `import dsh_catalog.dart` 零破坏，待三期退场）',
-  ],
-  [
-    'app/lib/state/app_state.dart',
-    '应用组合根（Composition Root），绑定默认内核实现 `kDefaultAgentKernel = DshKernelAdapter.instance`',
-  ],
-  [
-    'app/lib/ui/sdui/schemastery_form.dart',
-    '一期过渡兼容导出（服务 `part schema_surface.dart` 及既有测试兼容符号，待三期退场）',
   ],
 ]);
 
@@ -1576,32 +1578,53 @@ export function checkKernelBoundary(rootDir = ROOT_DIR) {
 
   targetFiles.sort((a, b) => a.file.localeCompare(b.file));
 
-  const dshImportRe = /\b(?:import|export)\s+(['"])((?:[^'"]*\/)?kernel\/dsh\/[^'"]*)\1/g;
-  const contractDshImportRe = /\b(?:import|export)\s+(['"])((?:[^'"]*\/)?dsh\/[^'"]*)\1/g;
+  const dartDirectiveRe = /\b(?:import|export)\s+(['"])([^'"]+)\1/g;
+
+  const detectForbiddenConcreteKernelDir = (importPath, { isContract }) => {
+    const clean = importPath.replace(/^\.\//, '');
+    const nestedKernelMatch = clean.match(/(?:^|\/)kernel\/([a-z0-9_-]+)\//i);
+    if (nestedKernelMatch) {
+      return nestedKernelMatch[1].toLowerCase();
+    }
+    if (
+      isContract &&
+      !importPath.startsWith('package:') &&
+      !importPath.startsWith('dart:') &&
+      !importPath.startsWith('../')
+    ) {
+      const localSubdirMatch = clean.match(/^([a-z0-9_-]+)\//i);
+      if (localSubdirMatch) {
+        return localSubdirMatch[1].toLowerCase();
+      }
+    }
+    return null;
+  };
 
   for (const { absFile, file, isContract } of targetFiles) {
     const raw = fs.readFileSync(absFile, 'utf8');
     const codeOnly = maskDartCommentsPreservingLines(raw);
 
-    // 5a. 禁止绕过连接层直接导入具体 DSH 适配器
-    if (!LEGACY_KERNEL_DSH_IMPORT_ALLOWLIST.has(file)) {
-      const re = isContract ? contractDshImportRe : dshImportRe;
-      re.lastIndex = 0;
-      let match;
-      while ((match = re.exec(codeOnly)) !== null) {
-        const importPath = match[2];
-        const line = lineNumberAtOffset(codeOnly, match.index);
-        violations.push({
-          rule: 'kernel-boundary',
-          file,
-          line,
-          message: `禁止绕过内核连接层直接导入/导出具体 DSH 适配器 "${importPath}"`,
-          fix: '请改为依赖 `app/lib/kernel/agent_kernel_port.dart` 或 `app/lib/kernel/kernel_models.dart`，通过 `state.kernel` / `AgentKernelPort` 注入内核能力。',
-        });
+    // 5a. 双向内核边界守卫：禁止绕过连接层直接导入/导出任何具体内核实现目录（如 kernel/dsh/*、kernel/hermes/*）
+    dartDirectiveRe.lastIndex = 0;
+    let match;
+    while ((match = dartDirectiveRe.exec(codeOnly)) !== null) {
+      const importPath = match[2];
+      const concreteKernelDir = detectForbiddenConcreteKernelDir(importPath, { isContract });
+      if (!concreteKernelDir) continue;
+      if (concreteKernelDir === 'dsh' && LEGACY_KERNEL_DSH_IMPORT_ALLOWLIST.has(file)) {
+        continue;
       }
+      const line = lineNumberAtOffset(codeOnly, match.index);
+      violations.push({
+        rule: 'kernel-boundary',
+        file,
+        line,
+        message: `禁止绕过内核连接层直接导入/导出具体内核适配器 (${concreteKernelDir}) "${importPath}"`,
+        fix: '请改为依赖 `app/lib/kernel/agent_kernel_port.dart`、`app/lib/kernel/kernel_models.dart` 或 `app/lib/kernel/kernel_registry.dart`，通过 `state.kernel` / `KernelRegistry` 注入内核能力。',
+      });
     }
 
-    // 5b. 禁止在已解耦模块与任何新文件中引入 DSH/Cordis 私有字面量
+    // 5b. 双向私有协议字面量守卫：禁止在连接层之外硬编码 DSH/Cordis 或 Hermes 私有协议字面量
     const legacyLiteralEntry = LEGACY_KERNEL_LITERAL_ALLOWLIST.get(file);
     for (const literal of FORBIDDEN_KERNEL_PROTOCOL_LITERALS) {
       if (legacyLiteralEntry && legacyLiteralEntry.literals.has(literal)) {
@@ -1614,8 +1637,8 @@ export function checkKernelBoundary(rootDir = ROOT_DIR) {
           rule: 'kernel-boundary',
           file,
           line,
-          message: `禁止在连接层之外硬编码 DSH/Cordis 私有协议字面量 "${literal}"`,
-          fix: '将内核私有包名、命名空间、Cookie 前缀或路径规则收口到 `app/lib/kernel/dsh/*.dart`，并通过 `AgentKernelPort` / `KernelRuntimeDescriptor` 访问。',
+          message: `禁止在连接层之外硬编码内核私有协议字面量 "${literal}"`,
+          fix: '将内核私有包名、路由、命名空间、Header、Cookie 前缀或路径规则收口到 `app/lib/kernel/<impl>/*.dart`，并通过 `AgentKernelPort` / `KernelRuntimeDescriptor` 访问。',
         });
       }
     }

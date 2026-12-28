@@ -1,6 +1,7 @@
 library gbridge_client;
 
 export 'src/address_parser.dart';
+export 'src/agent_kernel_client.dart';
 export 'src/bootstrap.dart';
 export 'src/client.dart';
 export 'src/models.dart';

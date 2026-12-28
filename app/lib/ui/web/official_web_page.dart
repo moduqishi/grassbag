@@ -427,6 +427,7 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
     if (widget.sessionCookiePolicy.shouldPersistCookies(
       cookieHeader: cookies,
       hasSavedCookie: activeHost.hasSavedCookie,
+      authPolicy: ref.read(appProvider).kernel.authPolicy,
     )) {
       await ref
           .read(appProvider.notifier)

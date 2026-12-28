@@ -1,3 +1,6 @@
+import 'package:gbridge_client/gbridge_client.dart'
+    show AgentKernelClient, GbridgeClient, HostProbeNeedsAuth;
+
 import '../agent_kernel_port.dart';
 import '../kernel_models.dart';
 import 'dsh_auth_policy.dart';
@@ -17,7 +20,8 @@ class DshKernelAdapter
     implements
         AgentKernelPort,
         MiniAppBridgePolicyProvider,
-        KernelLocalBaseDirProvider {
+        KernelLocalBaseDirProvider,
+        KernelClientFactory {
   const DshKernelAdapter({
     KernelRuntimeDescriptor descriptor = kDshRuntimeDescriptor,
     KernelCapabilities capabilities = kDshRuntimeCapabilities,
@@ -79,6 +83,101 @@ class DshKernelAdapter
   @override
   String? resolveLocalBaseDir({Map<String, String>? environment}) =>
       DshRuntimeDescriptor.resolveLocalBaseDir(environment: environment);
+
+  @override
+  AgentKernelClient createClient(KernelClientConfig config) {
+    return GbridgeClient(
+      config.endpoint,
+      timeout: config.timeout,
+      allowBadCertificates: config.allowBadCertificates,
+      clientId: config.clientId,
+      coalesceMs: config.coalesceMs,
+      autoReconnect: config.autoReconnect,
+      onCookieUpdated: config.onCookieUpdated,
+      reconnectRandom: config.reconnectRandom,
+    );
+  }
+
+  @override
+  Future<KernelHostDiagnosis> diagnoseHost(
+    KernelHostDiagnosisRequest request,
+  ) async {
+    final effectiveToken = request.endpoint.token?.trim();
+    String? mintedCookie = request.endpoint.cookie?.trim();
+    if (mintedCookie != null && mintedCookie.isEmpty) {
+      mintedCookie = null;
+    }
+    final sw = Stopwatch()..start();
+    AgentKernelClient? client;
+    try {
+      client = createClient(
+        KernelClientConfig(
+          endpoint: request.endpoint,
+          timeout: request.timeout,
+          allowBadCertificates: request.allowBadCertificates,
+          autoReconnect: false,
+          onCookieUpdated: (c) {
+            final clean = c.trim();
+            if (clean.isNotEmpty) mintedCookie = clean;
+          },
+          authMode: request.authMode,
+          authUsername: request.authUsername,
+          refreshToken: request.refreshToken,
+          loginId: request.loginId,
+          authMeta: request.authMeta,
+          activeProfile: request.activeProfile,
+        ),
+      );
+      var exchangedTokenThisAttempt = false;
+      if ((mintedCookie == null || mintedCookie!.isEmpty) &&
+          effectiveToken != null &&
+          effectiveToken.isNotEmpty) {
+        exchangedTokenThisAttempt = true;
+        try {
+          await client.exchangeAuthToken(effectiveToken);
+        } catch (_) {}
+      }
+      var probe = await client.probeHost(
+        includeBootstrap: request.includeBootstrap,
+      );
+      // If a stale DSH cookie failed auth while we have a fresh token, evict
+      // only DSH auth cookies (preserving reverse-proxy SSO cookies) and retry
+      // token exchange once.
+      if (probe is HostProbeNeedsAuth &&
+          !probe.isPairingCodeExpired &&
+          !exchangedTokenThisAttempt &&
+          effectiveToken != null &&
+          effectiveToken.isNotEmpty) {
+        client.evictAuthCookies();
+        mintedCookie = client.cookieHeader;
+        try {
+          await client.exchangeAuthToken(effectiveToken);
+        } catch (_) {}
+        probe = await client.probeHost(
+          includeBootstrap: request.includeBootstrap,
+        );
+      }
+      final liveCookie = client.cookieHeader?.trim();
+      if (liveCookie != null && liveCookie.isNotEmpty) {
+        mintedCookie = liveCookie;
+      }
+      sw.stop();
+      return KernelHostDiagnosis(
+        probe: probe,
+        latencyMs: sw.elapsedMilliseconds.clamp(1, 99999),
+        capturedCookie: mintedCookie,
+      );
+    } catch (e) {
+      sw.stop();
+      return KernelHostDiagnosis(
+        latencyMs: sw.elapsedMilliseconds.clamp(1, 99999),
+        capturedCookie: mintedCookie,
+        error: e,
+      );
+    } finally {
+      await client?.dispose();
+    }
+  }
 
   @override
   InteractionKind classifyInteractionKind(String wireKind) {

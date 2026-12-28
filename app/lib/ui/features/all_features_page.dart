@@ -86,7 +86,7 @@ class AllFeaturesPage extends ConsumerWidget {
           glassTier: s.glassTier,
           hostsCount: s.hosts.length,
           pluginsCount: s.plugins.length,
-          installedPluginsCount: s.plugins.where((p) => !p.isHiddenCore && p.installed).length,
+          installedPluginsCount: s.plugins.where((p) => !p.isHiddenCoreFor(s.kernel) && p.installed).length,
           presetsCount: s.presets.length,
           subagentsCount: s.subagents.length,
           schedulesCount: s.schedules.length,
@@ -258,8 +258,8 @@ class AllFeaturesPage extends ConsumerWidget {
             subtitle: pluginsSupported ? '安装和管理插件' : '主机未开放插件管理',
             badgeText: !pluginsSupported
                 ? '不可用'
-                : (state.plugins.where((p) => !p.isHiddenCore && p.installed).isNotEmpty
-                    ? '${state.plugins.where((p) => !p.isHiddenCore && p.installed).length} 已装'
+                : (state.plugins.where((p) => !p.isHiddenCoreFor(state.kernel) && p.installed).isNotEmpty
+                    ? '${state.plugins.where((p) => !p.isHiddenCoreFor(state.kernel) && p.installed).length} 已装'
                     : null),
             badgeColor: !pluginsSupported ? t.text3 : t.ok,
             badgeBg: !pluginsSupported ? t.fill1 : t.okSoft,

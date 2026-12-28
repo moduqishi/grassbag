@@ -1,3 +1,9 @@
+import 'dart:math' as math;
+
+import 'package:flutter/foundation.dart' show immutable;
+import 'package:gbridge_client/gbridge_client.dart'
+    show AgentKernelClient, HostEndpoint, HostProbeResult;
+
 import 'kernel_models.dart';
 
 /// Kernel-agnostic authentication and sensitive-cookie redaction contract.
@@ -714,6 +720,110 @@ abstract interface class KernelLocalBaseDirProvider {
   String? resolveLocalBaseDir({Map<String, String>? environment});
 }
 
+/// Kernel-agnostic client construction parameters passed to
+/// [KernelClientFactory.createClient].
+@immutable
+class KernelClientConfig {
+  const KernelClientConfig({
+    required this.endpoint,
+    this.timeout,
+    this.allowBadCertificates = false,
+    this.clientId = 'grassbag-flutter',
+    this.coalesceMs = 16,
+    this.autoReconnect = true,
+    this.onCookieUpdated,
+    this.reconnectRandom,
+    this.authMode = 'auto',
+    this.authUsername,
+    this.refreshToken,
+    this.loginId,
+    this.authMeta,
+    this.activeProfile,
+  });
+
+  final HostEndpoint endpoint;
+  final Duration? timeout;
+  final bool allowBadCertificates;
+  final String clientId;
+  final int coalesceMs;
+  final bool autoReconnect;
+  final void Function(String cookieHeader)? onCookieUpdated;
+  final math.Random? reconnectRandom;
+
+  /// Optional neutral authentication & profile hints consumed by multi-kernel
+  /// adapters (ignored by kernels that rely solely on [HostEndpoint]).
+  final String authMode;
+  final String? authUsername;
+  final String? refreshToken;
+  final String? loginId;
+  final String? authMeta;
+  final String? activeProfile;
+}
+
+/// Kernel-agnostic host probe / diagnosis input passed to
+/// [KernelClientFactory.diagnoseHost].
+@immutable
+class KernelHostDiagnosisRequest {
+  const KernelHostDiagnosisRequest({
+    required this.endpoint,
+    this.timeout = const Duration(seconds: 10),
+    this.allowBadCertificates = false,
+    this.includeBootstrap = false,
+    this.authMode = 'auto',
+    this.authUsername,
+    this.refreshToken,
+    this.loginId,
+    this.authMeta,
+    this.activeProfile,
+  });
+
+  final HostEndpoint endpoint;
+  final Duration timeout;
+  final bool allowBadCertificates;
+  final bool includeBootstrap;
+  final String authMode;
+  final String? authUsername;
+  final String? refreshToken;
+  final String? loginId;
+  final String? authMeta;
+  final String? activeProfile;
+}
+
+/// Kernel-agnostic host probe / diagnosis outcome returned by
+/// [KernelClientFactory.diagnoseHost].
+@immutable
+class KernelHostDiagnosis {
+  const KernelHostDiagnosis({
+    this.probe,
+    required this.latencyMs,
+    this.capturedCookie,
+    this.error,
+  });
+
+  final HostProbeResult? probe;
+  final int latencyMs;
+  final String? capturedCookie;
+  final Object? error;
+
+  bool get hasProbe => probe != null && error == null;
+}
+
+/// Optional opt-in capability interface implemented by [AgentKernelPort]
+/// adapters that instantiate [AgentKernelClient]s and execute host probes.
+///
+/// Exposed alongside [AgentKernelPortHelpers.createClient] and
+/// [AgentKernelPortHelpers.diagnoseHost] so existing custom [AgentKernelPort]
+/// test doubles remain source-compatible while concrete adapters encapsulate
+/// transport client construction cleanly inside `app/lib/kernel/<impl>/`.
+abstract interface class KernelClientFactory {
+  /// Instantiates a live [AgentKernelClient] configured for [config].
+  AgentKernelClient createClient(KernelClientConfig config);
+
+  /// Probes a host endpoint using this kernel's authentication/discovery flow
+  /// and disposes any temporary probe client cleanly before returning.
+  Future<KernelHostDiagnosis> diagnoseHost(KernelHostDiagnosisRequest request);
+}
+
 /// Top-level Agent Kernel adapter contract.
 ///
 /// All App UI, general state, and shared services MUST program against
@@ -927,5 +1037,30 @@ extension AgentKernelPortHelpers on AgentKernelPort {
       return self.resolveLocalBaseDir(environment: environment);
     }
     return null;
+  }
+
+  /// Returns true when this kernel adapter provides a [KernelClientFactory].
+  bool get supportsClientFactory => this is KernelClientFactory;
+
+  /// Instantiates a live [AgentKernelClient] via this kernel's client factory.
+  AgentKernelClient createClient(KernelClientConfig config) {
+    final Object self = this;
+    if (self is KernelClientFactory) {
+      return self.createClient(config);
+    }
+    throw UnsupportedError(
+      'AgentKernelPort "${descriptor.kernelId}" does not implement KernelClientFactory.',
+    );
+  }
+
+  /// Executes a one-shot host diagnosis probe via this kernel's client factory.
+  Future<KernelHostDiagnosis> diagnoseHost(KernelHostDiagnosisRequest request) {
+    final Object self = this;
+    if (self is KernelClientFactory) {
+      return self.diagnoseHost(request);
+    }
+    throw UnsupportedError(
+      'AgentKernelPort "${descriptor.kernelId}" does not implement KernelClientFactory.',
+    );
   }
 }

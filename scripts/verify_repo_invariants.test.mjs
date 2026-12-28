@@ -1145,3 +1145,194 @@ test('checkKernelBoundary covers ui_adapter, data, theme, main.dart and any new 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('checkKernelBoundary enforces bidirectional guard against kernel/hermes/* imports and Hermes private literals (Item #357 M2)', () => {
+  assert.equal(LEGACY_KERNEL_DSH_IMPORT_ALLOWLIST.has('app/lib/state/app_state.dart'), false);
+  assert.equal(LEGACY_KERNEL_DSH_IMPORT_ALLOWLIST.has('app/lib/ui/sdui/schemastery_form.dart'), false);
+  assert.equal(LEGACY_KERNEL_LITERAL_ALLOWLIST.size, 0);
+
+  const dir = createValidRepoFixture();
+  try {
+    // Concrete Hermes adapter inside app/lib/kernel/hermes/** IS allowed to reference Hermes literals
+    writeFixtureFile(
+      dir,
+      'app/lib/kernel/hermes/hermes_kernel_adapter.dart',
+      [
+        "const authPath = '/auth/native/authorize';",
+        "const pwPath = '/auth/password-login';",
+        "const pkce = 'hermes_session_pkce';",
+        "const proto = 'hermes-gateway-v1';",
+        "const loginHeader = 'X-Hermes-Login-Id';",
+        "const bgHeader = 'X-Hermes-Background';",
+        "const cfg = '~/.hermes/config.yaml';",
+        "const envKey = 'HERMES_DASHBOARD_SESSION_TOKEN';",
+        'class HermesKernelAdapter {}',
+        '',
+      ].join('\n'),
+    );
+    // kernel_registry.dart inside app/lib/kernel/ IS allowed to wire concrete adapters
+    writeFixtureFile(
+      dir,
+      'app/lib/kernel/kernel_registry.dart',
+      [
+        "import 'dsh/dsh_kernel_adapter.dart';",
+        "import 'hermes/hermes_kernel_adapter.dart';",
+        'class KernelRegistry {}',
+        '',
+      ].join('\n'),
+    );
+    // State / UI importing kernel/kernel_registry.dart IS allowed
+    writeFixtureFile(
+      dir,
+      'app/lib/state/clean_registry_consumer.dart',
+      [
+        "import '../kernel/agent_kernel_port.dart';",
+        "import '../kernel/kernel_models.dart';",
+        "import '../kernel/kernel_registry.dart';",
+        'class CleanConsumer {}',
+        '',
+      ].join('\n'),
+    );
+
+    assert.deepEqual(checkKernelBoundary(dir), []);
+
+    // Now inject forbidden concrete kernel imports & Hermes protocol literals outside app/lib/kernel/**
+    writeFixtureFile(
+      dir,
+      'app/lib/state/app_state.dart',
+      [
+        "import '../kernel/dsh/dsh_kernel_adapter.dart';",
+        "import '../kernel/hermes/hermes_kernel_adapter.dart';",
+        'class BadAppState {}',
+        '',
+      ].join('\n'),
+    );
+    writeFixtureFile(
+      dir,
+      'app/lib/ui/common/bad_hermes_login.dart',
+      [
+        "import 'package:grassbag/kernel/hermes/hermes_auth.dart';",
+        "import '../../kernel/future_engine/adapter.dart';",
+        "const a = '/auth/native/authorize';",
+        "const b = '/auth/password-login';",
+        "const c = 'hermes_session_pkce';",
+        "const d = 'hermes-gateway-v1';",
+        "const e = 'X-Hermes-Login-Id';",
+        "const f = 'X-Hermes-Background';",
+        "const g = '~/.hermes/config.yaml';",
+        "const h = 'HERMES_DASHBOARD_SESSION_TOKEN';",
+        '',
+      ].join('\n'),
+    );
+    // Contract file must also reject hermes/* imports & Hermes literals while allowing package: imports
+    writeFixtureFile(
+      dir,
+      'app/lib/kernel/agent_kernel_port.dart',
+      [
+        "import 'package:gbridge_client/gbridge_client.dart';",
+        "import 'hermes/hermes_kernel_adapter.dart';",
+        "const leaked = 'hermes-gateway-v1';",
+        '',
+      ].join('\n'),
+    );
+    // Even legacy DSH allowlisted file MUST NOT import kernel/hermes/*
+    writeFixtureFile(
+      dir,
+      'app/lib/state/dsh_catalog.dart',
+      [
+        "export '../kernel/dsh/dsh_catalog.dart';",
+        "import '../kernel/hermes/hermes_kernel_adapter.dart';",
+        '',
+      ].join('\n'),
+    );
+
+    const violations = checkKernelBoundary(dir);
+
+    assert.ok(
+      violations.some(
+        (v) =>
+          v.file === 'app/lib/state/app_state.dart' &&
+          v.line === 1 &&
+          /dsh_kernel_adapter\.dart/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) =>
+          v.file === 'app/lib/state/app_state.dart' &&
+          v.line === 2 &&
+          /hermes_kernel_adapter\.dart/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) =>
+          v.file === 'app/lib/ui/common/bad_hermes_login.dart' &&
+          v.line === 1 &&
+          /hermes_auth\.dart/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) =>
+          v.file === 'app/lib/ui/common/bad_hermes_login.dart' &&
+          v.line === 2 &&
+          /future_engine\/adapter\.dart/.test(v.message),
+      ),
+    );
+    for (const [idx, lit] of [
+      '/auth/native/authorize',
+      '/auth/password-login',
+      'hermes_session_pkce',
+      'hermes-gateway-v1',
+      'X-Hermes-Login-Id',
+      'X-Hermes-Background',
+      '~/.hermes/',
+      'HERMES_DASHBOARD_SESSION_TOKEN',
+    ].entries()) {
+      assert.ok(
+        violations.some(
+          (v) =>
+            v.file === 'app/lib/ui/common/bad_hermes_login.dart' &&
+            v.line === idx + 3 &&
+            v.message.includes(lit),
+        ),
+        `Expected violation for Hermes literal "${lit}" at line ${idx + 3}`,
+      );
+    }
+    assert.ok(
+      violations.some(
+        (v) =>
+          v.file === 'app/lib/kernel/agent_kernel_port.dart' &&
+          v.line === 2 &&
+          /hermes_kernel_adapter\.dart/.test(v.message),
+      ),
+    );
+    assert.ok(
+      !violations.some(
+        (v) =>
+          v.file === 'app/lib/kernel/agent_kernel_port.dart' &&
+          v.line === 1,
+      ),
+      'Contract file importing package:gbridge_client must NOT be flagged',
+    );
+    assert.ok(
+      violations.some(
+        (v) =>
+          v.file === 'app/lib/kernel/agent_kernel_port.dart' &&
+          v.line === 3 &&
+          /hermes-gateway-v1/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) =>
+          v.file === 'app/lib/state/dsh_catalog.dart' &&
+          v.line === 2 &&
+          /hermes_kernel_adapter\.dart/.test(v.message),
+      ),
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

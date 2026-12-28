@@ -237,12 +237,12 @@ class WebSessionCookiePolicy {
   final KernelAuthPolicy? _authPolicy;
 
   /// Returns `true` when [cookieHeader] matches a recognized session cookie.
-  bool hasAuthCookie(String cookieHeader) {
+  bool hasAuthCookie(String cookieHeader, {KernelAuthPolicy? authPolicy}) {
     final trimmed = cookieHeader.trim();
     if (trimmed.isEmpty) return false;
     final matcher = _isSessionCookie;
     if (matcher != null) return matcher(trimmed);
-    final policy = _authPolicy ?? kDefaultAgentKernel.authPolicy;
+    final policy = _authPolicy ?? authPolicy ?? kDefaultAgentKernel.authPolicy;
     return policy.hasSessionCookie(trimmed);
   }
 
@@ -251,9 +251,10 @@ class WebSessionCookiePolicy {
   bool shouldPersistCookies({
     required String cookieHeader,
     required bool hasSavedCookie,
+    KernelAuthPolicy? authPolicy,
   }) {
     final trimmed = cookieHeader.trim();
     if (trimmed.isEmpty) return false;
-    return hasAuthCookie(trimmed) || !hasSavedCookie;
+    return hasAuthCookie(trimmed, authPolicy: authPolicy) || !hasSavedCookie;
   }
 }

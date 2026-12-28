@@ -10,16 +10,20 @@ import '../../theme/grassbag_theme.dart';
 import '../../ui_adapter/ui_adapter.dart';
 import '../common/grassbag_sheets.dart';
 import '../common/pending_inbox_sheet.dart';
+import 'gateway_center_page.dart';
+import 'git_review_page.dart';
 import 'jobs_page.dart';
 import 'memory_center_page.dart';
 import 'mini_apps_page.dart';
 import 'plugins_center_page.dart';
 import 'presets_manager_page.dart';
 import 'profiles_and_env_page.dart';
+import 'remote_screen_page.dart';
 import 'schedules_page.dart';
 import 'sdui_extensions_page.dart';
 import 'skills_center_page.dart';
 import 'subagents_page.dart';
+import 'voice_live_sheet.dart';
 
 class _FeatureTileSpec {
   const _FeatureTileSpec({
@@ -101,6 +105,7 @@ class AllFeaturesPage extends ConsumerWidget {
           pendingInboxCount: s.pendingInboxCount,
           pendingMemoryCount: s.pendingMemoryCount,
           cronInboxUnreadCount: s.cronInboxUnreadCount,
+          pendingPairingCount: s.pendingPairingCount,
           kernelCaps: s.kernel.capabilities,
           liveCapabilities: s.liveCapabilities,
           connectionPhase: s.connectionPhase,
@@ -168,8 +173,17 @@ class AllFeaturesPage extends ConsumerWidget {
     final showProfilesAndCompute = kCaps.runtimeProfiles ||
         kCaps.envSecretsManagement ||
         kCaps.globalUsageInsights;
-    final showAdvancedHubsSection =
-        showMemoryCenter || showSkillsCenter || showProfilesAndCompute;
+    final showGatewayCenter = kCaps.messagingGateway || kCaps.groupChats;
+    final showVoiceRealtime = kCaps.voiceRealtime;
+    final showRemoteScreen = kCaps.botScreen;
+    final showGitReview = kCaps.gitReviewWorkbench;
+    final showAdvancedHubsSection = showMemoryCenter ||
+        showSkillsCenter ||
+        showProfilesAndCompute ||
+        showGatewayCenter ||
+        showVoiceRealtime ||
+        showRemoteScreen ||
+        showGitReview;
 
     final sections = <_FeatureSectionSpec>[
       if (showAdvancedHubsSection)
@@ -227,6 +241,69 @@ class AllFeaturesPage extends ConsumerWidget {
                 onTap: () => pushOrCall(
                   null,
                   (_) => const ProfilesAndEnvPage(),
+                ),
+              ),
+            if (showGatewayCenter)
+              _FeatureTileSpec(
+                icon: CupertinoIcons.antenna_radiowaves_left_right,
+                symbol: 'antenna.radiowaves.left.and.right',
+                color: t.isDark
+                    ? const Color(0xFF38BDF8)
+                    : const Color(0xFF0284C7),
+                title: '多渠道网关与群聊',
+                subtitle: '21 平台、配对与群聊',
+                badgeText: state.pendingPairingCount > 0
+                    ? '${state.pendingPairingCount} 配对'
+                    : null,
+                badgeColor: t.warn,
+                badgeBg: t.warnSoft,
+                onTap: () => pushOrCall(
+                  null,
+                  (_) => const GatewayCenterPage(),
+                ),
+              ),
+            if (showVoiceRealtime)
+              _FeatureTileSpec(
+                icon: CupertinoIcons.waveform_circle_fill,
+                symbol: 'waveform.circle.fill',
+                color: t.isDark
+                    ? const Color(0xFFF472B6)
+                    : const Color(0xFFDB2777),
+                title: '实时语音对话',
+                subtitle: '4 引擎声控与唤醒词',
+                onTap: () => pushOrCall(
+                  null,
+                  (_) => const VoiceLivePage(),
+                ),
+              ),
+            if (showRemoteScreen)
+              _FeatureTileSpec(
+                icon: CupertinoIcons.desktopcomputer,
+                symbol: 'macwindow',
+                color: t.isDark
+                    ? const Color(0xFFFBBF24)
+                    : const Color(0xFFD97706),
+                title: '远程虚拟屏幕',
+                subtitle: '桌面观察与人工接管',
+                onTap: () => pushOrCall(
+                  null,
+                  (_) => const RemoteScreenPage(),
+                ),
+              ),
+            if (showGitReview)
+              _FeatureTileSpec(
+                icon: CupertinoIcons.arrow_merge,
+                symbol: 'arrow.triangle.pull',
+                color: t.isDark
+                    ? const Color(0xFF4ADE80)
+                    : const Color(0xFF16A34A),
+                title: 'Git 审阅与 PR',
+                subtitle: 'Diff、暂存与提交发布',
+                onTap: () => pushOrCall(
+                  null,
+                  (_) => GitReviewPage(
+                    initialCwd: state.activeWorkspaceItem?.path,
+                  ),
                 ),
               ),
           ],

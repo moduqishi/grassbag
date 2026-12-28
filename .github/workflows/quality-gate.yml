@@ -149,7 +149,7 @@ jobs:
         working-directory: app
         run: |
           flutter pub get
-          # 覆盖 R5 既有 16 项 + R6/R7 增补 11 项 + R8 补齐 8 项 + 主页启动偏好 1 项 + 可插拔多内核注册表 1 项 + Hermes 适配器与双模登录 1 项 + 高级能力原生面板 1 项（共 39 项纯离线、零 Golden、零外网依赖核心回归单测套件）
+          # 覆盖 R5 既有 16 项 + R6/R7 增补 11 项 + R8 补齐 8 项 + 主页启动偏好 1 项 + 可插拔多内核注册表 1 项 + Hermes 适配器与双模登录 1 项 + 高级能力原生面板 1 项 + 多渠道网关/语音/虚拟屏幕/Git 审阅面板 1 项（共 40 项纯离线、零 Golden、零外网依赖核心回归单测套件）
           flutter test \
             test/kernel_adapter_decoupling_test.dart \
             test/dsh_provider_diff_patch_test.dart \
@@ -189,7 +189,8 @@ jobs:
             test/home_startup_preferences_test.dart \
             test/pluggable_kernel_registry_test.dart \
             test/hermes_kernel_adapter_test.dart \
-            test/kernel_feature_hubs_test.dart
+            test/kernel_feature_hubs_test.dart \
+            test/kernel_ecosystem_panels_test.dart
 
   android_unit_tests:
     name: Android Native Unit Tests (JVM)

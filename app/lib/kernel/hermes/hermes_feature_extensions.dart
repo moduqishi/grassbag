@@ -1,6 +1,7 @@
 import 'package:hermes_client/hermes_client.dart';
 
 import '../agent_kernel_port.dart';
+import 'hermes_ecosystem_extensions.dart';
 
 /// Concrete implementation of GrassBag's neutral advanced feature ports
 /// ([KernelMemoryPort], [KernelSkillsPort], [KernelProfilesPort],
@@ -25,6 +26,10 @@ class HermesFeatureExtensions
   final HermesClient _client;
   final String? Function() _getProfile;
   final void Function(String? profile) _setProfile;
+  late final HermesEcosystemExtensions _ecosystem = HermesEcosystemExtensions(
+    client: _client,
+    activeProfileGetter: _getProfile,
+  );
 
   String? get _profile => _getProfile();
 
@@ -42,6 +47,18 @@ class HermesFeatureExtensions
 
   @override
   KernelCronExtensionsPort get cronExtensionsPort => this;
+
+  @override
+  KernelGatewayPort get gatewayPort => _ecosystem;
+
+  @override
+  KernelVoiceLivePort get voiceLivePort => _ecosystem;
+
+  @override
+  KernelRemoteScreenPort get remoteScreenPort => _ecosystem.remoteScreenPort;
+
+  @override
+  KernelGitReviewPort get gitReviewPort => _ecosystem.gitReviewPort;
 
   // ---------------------------------------------------------------------------
   // Canonical Catalog Fallbacks (enriched by live backend responses)

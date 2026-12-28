@@ -5435,6 +5435,15 @@ void showHostQuickSheet(
                                     ? t.primary
                                     : (hasErr ? t.err : t.text3))),
                         title: h.name,
+                        titleBadge: (!h.isLocal && h.kernelId != kDefaultKernelId)
+                            ? GrassBagKernelBadge(
+                                key: ValueKey('host-switcher-kernel-badge-${h.id}'),
+                                label: KernelRegistry.resolve(h.kernelId)
+                                    .descriptor
+                                    .effectiveShortName,
+                                compact: true,
+                              )
+                            : null,
                         badge: effectiveBadge,
                         subtitle: h.isLocal
                             ? fullState.hostStatusLabel(h)
@@ -5641,17 +5650,24 @@ void showQuickRemoteConnectSheet(
       onOpenHostSettings: onOpenHostSettings,
     );
 
-/// Guided one-time authorization sheet for remote DSH hosts (missing token / expired cookie).
-/// Replaces red error dialogs with a calm, 1-tap paste / token / WebView-login workflow.
+/// Guided authorization sheet for remote Agent kernel hosts (supports both
+/// dual-mode password/browser PKCE kernels and token/cookie/WebView kernels).
 void showRemoteHostAuthSheet(
   BuildContext context,
   WidgetRef ref,
   ManagedHost host,
 ) {
+  final hostKernel = KernelRegistry.resolve(host.kernelId);
+  final supportsDualLogin =
+      hostKernel.capabilities.passwordAuth || hostKernel.capabilities.browserPkceAuth;
   showGrassBagSheet<void>(
     context,
-    title: '授权连接「${host.name}」',
-    subtitle: '验证一次后 30 天内免填',
+    title: supportsDualLogin
+        ? '登录「${host.name}」'
+        : '授权连接「${host.name}」',
+    subtitle: supportsDualLogin
+        ? '${hostKernel.descriptor.effectiveShortName} 远程凭证加密保存在系统保险库'
+        : '验证一次后 30 天内免填',
     icon: CupertinoIcons.lock_shield_fill,
     bodyBuilder: (sheetCtx) => _RemoteHostAuthSheetBody(host: host),
   );
@@ -5667,10 +5683,19 @@ class _RemoteHostAuthSheetBody extends ConsumerStatefulWidget {
 
 class _RemoteHostAuthSheetBodyState extends ConsumerState<_RemoteHostAuthSheetBody> {
   final TextEditingController _inputCtrl = TextEditingController();
+  final TextEditingController _usernameCtrl = TextEditingController();
+  final TextEditingController _passwordCtrl = TextEditingController();
   bool _submitting = false;
   bool _obscureToken = true;
+  bool _obscurePassword = true;
   bool _showHelp = false;
+  bool _showSessionTokenInput = false;
   String? _tokenError;
+
+  AgentKernelPort get _hostKernel => KernelRegistry.resolve(widget.host.kernelId);
+
+  bool get _supportsDualLogin =>
+      _hostKernel.capabilities.passwordAuth || _hostKernel.capabilities.browserPkceAuth;
 
   bool get _supportsWebLogin =>
       !kIsWeb &&
@@ -5685,9 +5710,109 @@ class _RemoteHostAuthSheetBodyState extends ConsumerState<_RemoteHostAuthSheetBo
           defaultTargetPlatform == TargetPlatform.iOS);
 
   @override
+  void initState() {
+    super.initState();
+    final savedUser = widget.host.authUsername?.trim();
+    if (savedUser != null && savedUser.isNotEmpty) {
+      _usernameCtrl.text = savedUser;
+    }
+  }
+
+  @override
   void dispose() {
     _inputCtrl.dispose();
+    _usernameCtrl.dispose();
+    _passwordCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _submitDualPasswordLogin() async {
+    if (_submitting) return;
+    final user = _usernameCtrl.text.trim();
+    final pwd = _passwordCtrl.text;
+    if (user.isEmpty || pwd.isEmpty) {
+      setState(() => _tokenError = '请输入账号和密码后再登录');
+      return;
+    }
+    setState(() {
+      _submitting = true;
+      _tokenError = null;
+    });
+    try {
+      final res = await ref.read(appProvider.notifier).loginRemoteHostWithPassword(
+            rawInput: widget.host.address,
+            kernelId: widget.host.kernelId,
+            username: user,
+            password: pwd,
+            hostName: widget.host.name,
+            allowBadCertificates: widget.host.allowBadCertificates,
+            switchOnSuccess: true,
+          );
+      if (!mounted) return;
+      if (res.connected) {
+        Navigator.of(context).pop();
+      } else {
+        setState(() => _tokenError = res.diagnosis.message);
+      }
+    } finally {
+      if (mounted) setState(() => _submitting = false);
+    }
+  }
+
+  Future<void> _submitDualBrowserLogin() async {
+    if (_submitting) return;
+    setState(() {
+      _submitting = true;
+      _tokenError = null;
+    });
+    try {
+      final res = await ref.read(appProvider.notifier).loginRemoteHostWithBrowser(
+            rawInput: widget.host.address,
+            kernelId: widget.host.kernelId,
+            hostName: widget.host.name,
+            allowBadCertificates: widget.host.allowBadCertificates,
+            switchOnSuccess: true,
+          );
+      if (!mounted) return;
+      if (res.connected) {
+        Navigator.of(context).pop();
+      } else {
+        setState(() => _tokenError = res.diagnosis.message);
+      }
+    } finally {
+      if (mounted) setState(() => _submitting = false);
+    }
+  }
+
+  Future<void> _submitDualSessionToken() async {
+    if (_submitting) return;
+    final tok = _inputCtrl.text.trim();
+    if (tok.isEmpty) {
+      setState(() => _tokenError = '请输入部署 Session Token');
+      return;
+    }
+    setState(() {
+      _submitting = true;
+      _tokenError = null;
+    });
+    try {
+      final res = await ref.read(appProvider.notifier).loginRemoteHostWithSessionToken(
+            rawInput: widget.host.address,
+            kernelId: widget.host.kernelId,
+            sessionToken: tok,
+            hostName: widget.host.name,
+            allowBadCertificates: widget.host.allowBadCertificates,
+            switchOnSuccess: true,
+          );
+      if (!mounted) return;
+      if (res.connected) {
+        Navigator.of(context).pop();
+      } else {
+        setState(() => _tokenError = res.diagnosis.message);
+      }
+    } finally {
+      if (mounted) setState(() => _submitting = false);
+    }
   }
 
   static bool _looksLikePlainUrl(String value) {
@@ -5806,6 +5931,7 @@ class _RemoteHostAuthSheetBodyState extends ConsumerState<_RemoteHostAuthSheetBo
         builder: (_) => RemoteWebLoginPage(
           hostName: widget.host.name,
           baseAddress: widget.host.address,
+          kernelId: widget.host.kernelId,
           allowBadCertificates: widget.host.allowBadCertificates,
         ),
       ),
@@ -5815,6 +5941,179 @@ class _RemoteHostAuthSheetBodyState extends ConsumerState<_RemoteHostAuthSheetBo
     }
   }
 
+  Widget _buildDualLoginBody(
+    BuildContext context,
+    GrassBagTokens t,
+    GrassBagGlassTier tier,
+  ) {
+    final kernel = _hostKernel;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        GrassBagStatusBanner(
+          tone: GrassBagBannerTone.info,
+          icon: CupertinoIcons.lock_shield_fill,
+          title: '重新登录 ${kernel.descriptor.effectiveShortName}',
+          message: '支持原生账号密码直连或浏览器 OAuth / OIDC 登录，令牌将加密存入系统保险库。',
+          padding: const EdgeInsets.all(12),
+          borderRadius: 16,
+        ),
+        const SizedBox(height: 12),
+        if (kernel.capabilities.passwordAuth) ...[
+          AutofillGroup(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                GrassBagTextField(
+                  key: const ValueKey('auth-sheet-username-input'),
+                  controller: _usernameCtrl,
+                  placeholder: '用户名',
+                  insideGlass: true,
+                  autofillHints: const [AutofillHints.username],
+                  textInputAction: TextInputAction.next,
+                  fontSize: 13.5,
+                  padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 11),
+                  onChanged: (_) {
+                    if (_tokenError != null) setState(() => _tokenError = null);
+                  },
+                ),
+                const SizedBox(height: 8),
+                GrassBagTextField(
+                  key: const ValueKey('auth-sheet-password-input'),
+                  controller: _passwordCtrl,
+                  placeholder: '密码',
+                  insideGlass: true,
+                  obscureText: _obscurePassword,
+                  autofillHints: const [AutofillHints.password],
+                  textInputAction: TextInputAction.done,
+                  fontSize: 13.5,
+                  padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 11),
+                  suffix: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () => setState(() => _obscurePassword = !_obscurePassword),
+                    child: SizedBox(
+                      width: 34,
+                      height: 34,
+                      child: Center(
+                        child: Icon(
+                          _obscurePassword ? CupertinoIcons.eye : CupertinoIcons.eye_slash,
+                          size: 15.5,
+                          color: t.text3,
+                        ),
+                      ),
+                    ),
+                  ),
+                  onChanged: (_) {
+                    if (_tokenError != null) setState(() => _tokenError = null);
+                  },
+                  onSubmitted: (_) => _submitDualPasswordLogin(),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+          GrassBagPrimaryGlassButton(
+            key: const ValueKey('auth-sheet-password-submit-btn'),
+            label: _submitting ? '正在登录…' : '账号密码登录',
+            icon: CupertinoIcons.person_crop_circle_badge_checkmark,
+            tier: tier,
+            insideGlass: true,
+            enabled: !_submitting,
+            onTap: _submitting ? null : _submitDualPasswordLogin,
+          ),
+          const SizedBox(height: 8),
+        ],
+        if (kernel.capabilities.browserPkceAuth) ...[
+          GrassBagSecondaryGlassButton(
+            key: const ValueKey('auth-sheet-browser-login-btn'),
+            label: _submitting ? '等待浏览器授权…' : '浏览器登录（OAuth / OIDC）',
+            icon: CupertinoIcons.globe,
+            tier: tier,
+            insideGlass: true,
+            accentForeground: true,
+            enabled: !_submitting,
+            onTap: _submitting ? null : _submitDualBrowserLogin,
+          ),
+          const SizedBox(height: 8),
+        ],
+        Row(
+          children: [
+            if (_supportsWebLogin)
+              Expanded(
+                child: GrassBagSecondaryGlassButton(
+                  key: const ValueKey('auth-sheet-proxy-webview-btn'),
+                  label: '反代网页登录',
+                  icon: CupertinoIcons.shield_lefthalf_fill,
+                  height: 36,
+                  tier: tier,
+                  insideGlass: true,
+                  enabled: !_submitting,
+                  onTap: _submitting ? null : _openWebLogin,
+                ),
+              ),
+            if (_supportsWebLogin) const SizedBox(width: 8),
+            Expanded(
+              child: GrassBagSecondaryGlassButton(
+                key: const ValueKey('auth-sheet-toggle-token-btn'),
+                label: _showSessionTokenInput ? '收起令牌登录' : 'Session Token',
+                icon: CupertinoIcons.lock_fill,
+                height: 36,
+                tier: tier,
+                insideGlass: true,
+                enabled: !_submitting,
+                onTap: () => setState(() => _showSessionTokenInput = !_showSessionTokenInput),
+              ),
+            ),
+          ],
+        ),
+        if (_showSessionTokenInput) ...[
+          const SizedBox(height: 10),
+          GrassBagTextField(
+            key: const ValueKey('auth-sheet-session-token-input'),
+            controller: _inputCtrl,
+            placeholder: '粘贴部署 Session Token',
+            insideGlass: true,
+            monospace: true,
+            obscureText: _obscureToken,
+            fontSize: 13,
+            padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
+            onSubmitted: (_) => _submitDualSessionToken(),
+            suffix: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => setState(() => _obscureToken = !_obscureToken),
+              child: SizedBox(
+                width: 34,
+                height: 34,
+                child: Center(
+                  child: Icon(
+                    _obscureToken ? CupertinoIcons.eye : CupertinoIcons.eye_slash,
+                    size: 15,
+                    color: t.text3,
+                  ),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          GrassBagSecondaryGlassButton(
+            label: _submitting ? '正在验证…' : '使用 Session Token 登录',
+            icon: CupertinoIcons.checkmark_shield_fill,
+            height: 38,
+            tier: tier,
+            insideGlass: true,
+            enabled: !_submitting,
+            onTap: _submitting ? null : _submitDualSessionToken,
+          ),
+        ],
+        if (_tokenError != null) ...[
+          const SizedBox(height: 8),
+          Text(_tokenError!, style: TextStyle(fontSize: 12, color: t.err, height: 1.4)),
+        ],
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final tier = ref.watch(appProvider.select((s) => s.glassTier));
@@ -5822,6 +6121,9 @@ class _RemoteHostAuthSheetBodyState extends ConsumerState<_RemoteHostAuthSheetBo
       appProvider.select((s) => s.kernel.lanTokenPathHint),
     );
     final t = GrassBagTokens.of(context);
+    if (_supportsDualLogin) {
+      return _buildDualLoginBody(context, t, tier);
+    }
     final isHtmlProxy = widget.host.isHtmlProxyAuth;
 
     return Column(
@@ -7893,6 +8195,7 @@ class _SheetOptionRow extends StatelessWidget {
     required this.selected,
     required this.onTap,
     this.badge,
+    this.titleBadge,
     this.warnTone = false,
     this.monoSubtitle = false,
     this.trailingExtra,
@@ -7906,6 +8209,7 @@ class _SheetOptionRow extends StatelessWidget {
   final bool selected;
   final VoidCallback onTap;
   final String? badge;
+  final Widget? titleBadge;
   final bool warnTone;
   final bool monoSubtitle;
   final Widget? trailingExtra;
@@ -7967,6 +8271,10 @@ class _SheetOptionRow extends StatelessWidget {
                           ),
                         ),
                       ),
+                      if (titleBadge != null) ...[
+                        const SizedBox(width: 6),
+                        titleBadge!,
+                      ],
                       if (badge != null) ...[
                         const SizedBox(width: 7),
                         GrassBagFresnelGlassSurface(

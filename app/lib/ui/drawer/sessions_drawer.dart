@@ -3069,12 +3069,33 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              Text(
-                                title,
-                                key: const ValueKey('drawer-host-name'),
-                                maxLines: compact ? 1 : 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(fontSize: 13.8, fontWeight: FontWeight.w600, color: t.text),
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Flexible(
+                                    child: Text(
+                                      title,
+                                      key: const ValueKey('drawer-host-name'),
+                                      maxLines: compact ? 1 : 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 13.8,
+                                        fontWeight: FontWeight.w600,
+                                        color: t.text,
+                                      ),
+                                    ),
+                                  ),
+                                  if (!host.isLocal && host.kernelId != kDefaultKernelId) ...[
+                                    const SizedBox(width: 5),
+                                    GrassBagKernelBadge(
+                                      key: ValueKey('drawer-host-kernel-badge-${host.kernelId}'),
+                                      label: KernelRegistry.resolve(host.kernelId)
+                                          .descriptor
+                                          .effectiveShortName,
+                                      compact: true,
+                                    ),
+                                  ],
+                                ],
                               ),
                               const SizedBox(height: 1),
                               Text(

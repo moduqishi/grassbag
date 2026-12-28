@@ -6413,6 +6413,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         allowBadCertificates: host.allowBadCertificates,
         autoReconnect: autoReconnect,
         onCookieUpdated: onCookieUpdated,
+        onAuthCredentialsRotated: (creds) {
+          unawaited(_handleHostAuthCredentialsRotated(host.id, creds));
+        },
         authMode: host.authMode,
         authUsername: host.authUsername,
         refreshToken: host.refreshToken,
@@ -6492,6 +6495,53 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         for (final h in state.hosts) h.id == hostId ? next : h,
       ],
     );
+  }
+
+  /// Handles background token/credential rotation emitted by an active kernel
+  /// client (e.g. singleflight OAuth refresh-token rotation) by writing all
+  /// rotated secrets strictly into the encrypted Native Vault and refreshing
+  /// non-secret host metadata (`authMode`, `authUsername`, `activeProfile`).
+  Future<void> _handleHostAuthCredentialsRotated(
+    String hostId,
+    KernelAuthCredentialsResult creds,
+  ) async {
+    await persistHostAuthSecrets(
+      hostId,
+      token: creds.accessToken,
+      sessionCookie: creds.cookieHeader,
+      refreshToken: creds.refreshToken,
+      loginId: creds.loginId,
+      authMeta: creds.authMetaJson,
+    );
+    if (!mounted) return;
+    final idx = state.hosts.indexWhere((h) => h.id == hostId);
+    if (idx < 0) return;
+    final current = state.hosts[idx];
+    final nextAuthMode = creds.authMode.trim().isNotEmpty
+        ? ManagedHost.normalizeAuthMode(creds.authMode)
+        : current.authMode;
+    final nextUsername = (creds.username != null && creds.username!.trim().isNotEmpty)
+        ? creds.username!.trim()
+        : current.authUsername;
+    final nextProfile = (creds.activeProfile != null && creds.activeProfile!.trim().isNotEmpty)
+        ? creds.activeProfile!.trim()
+        : current.activeProfile;
+    if (nextAuthMode == current.authMode &&
+        nextUsername == current.authUsername &&
+        nextProfile == current.activeProfile) {
+      return;
+    }
+    final updated = current.copyWith(
+      authMode: nextAuthMode,
+      authUsername: nextUsername,
+      activeProfile: nextProfile,
+    );
+    state = state.copyWith(
+      hosts: [
+        for (final h in state.hosts) h.id == hostId ? updated : h,
+      ],
+    );
+    _persistHosts();
   }
 
   AgentKernelClient? get liveClient => _liveClient;
@@ -27368,12 +27418,26 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     bool allowBadCertificates = false,
     bool allowInsecurePublicHttp = false,
   }) async {
-    final parsed = parseRemoteHostInput(rawInput, explicitToken: token);
+    final resolvedKernel = (kernelId == null || kernelId.trim().isEmpty)
+        ? state.kernel
+        : KernelRegistry.resolve(kernelId);
+    final targetKernel = resolvedKernel.supportsClientFactory
+        ? resolvedKernel
+        : KernelRegistry.defaultKernel;
+    final parsed = parseRemoteHostInput(
+      rawInput,
+      explicitToken: token,
+      defaultDshPort: resolvedKernel.descriptor.defaultPort,
+    );
     if (parsed == null) {
+      final isDualAuthKernel =
+          resolvedKernel.capabilities.passwordAuth || resolvedKernel.capabilities.browserPkceAuth;
       return RemoteHostDiagnosis(
         kind: RemoteDiagnosisKind.invalidAddress,
         title: '链接或地址格式无效',
-        message: '请粘贴电脑上的配对链接、`$_kernelCliWeb` 启动链接，或输入 `IP:端口`。',
+        message: isDualAuthKernel
+            ? '请输入有效的远程主机地址（如 ${resolvedKernel.formatHostAddressPlaceholder()}）。'
+            : '请粘贴电脑上的配对链接、`${resolvedKernel.descriptor.cliWebCommand}` 启动链接，或输入 `IP:端口`。',
       );
     }
 
@@ -27409,10 +27473,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         hostName: parsed.suggestedName,
       );
     }
-    final resolvedKernel = KernelRegistry.resolve(kernelId);
-    final targetKernel = resolvedKernel.supportsClientFactory
-        ? resolvedKernel
-        : KernelRegistry.defaultKernel;
     final diagResult = await targetKernel.diagnoseHost(
       KernelHostDiagnosisRequest(
         endpoint: HostEndpoint.http(
@@ -27441,6 +27501,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         uri: uri,
         effectiveToken: effectiveToken,
         effectivePairCode: effectivePairCode,
+        kernel: targetKernel,
       );
     }
     return _diagnosisFromProbe(
@@ -27451,6 +27512,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       effectivePairCode: effectivePairCode,
       mintedCookie: mintedCookie,
       latencyMs: diagResult.latencyMs,
+      kernel: targetKernel,
     );
   }
 
@@ -27462,16 +27524,23 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     required String? effectivePairCode,
     required String? mintedCookie,
     required int latencyMs,
+    AgentKernelPort? kernel,
   }) {
+    final targetKernel = kernel ?? state.kernel;
+    final targetKernelName = targetKernel.descriptor.effectiveShortName;
+    final targetDefaultPort = targetKernel.descriptor.defaultPort;
     final isLoopback = isLoopbackHost(uri.host);
     if (probe is HostProbeFull) {
       final hostName = probe.capabilities.host.name.trim().isNotEmpty
           ? probe.capabilities.host.name.trim()
           : parsed.suggestedName;
+      final bridgeNote = probe.capabilities.bridgeVersion.trim().isNotEmpty
+          ? ' · ${targetKernel.descriptor.supportsLocalContainer ? '增强连接助手' : '远程网关'} v${probe.capabilities.bridgeVersion}'
+          : '';
       return RemoteHostDiagnosis(
         kind: RemoteDiagnosisKind.readyGbridge,
         title: '已连接到「${hostName ?? parsed.address}」',
-        message: '$_kernelName ${probe.capabilities.dshVersion} · 增强连接助手 v${probe.capabilities.bridgeVersion}（${latencyMs}ms）',
+        message: '$targetKernelName ${probe.capabilities.dshVersion}$bridgeNote（${latencyMs}ms）',
         normalizedAddress: parsed.address,
         extractedToken: effectiveToken,
         extractedPairCode: effectivePairCode,
@@ -27487,7 +27556,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return RemoteHostDiagnosis(
         kind: RemoteDiagnosisKind.readyDirect,
         title: '已连接到「${parsed.suggestedName ?? parsed.address}」',
-        message: '原版 $_kernelName ${probe.dshVersion}（${latencyMs}ms）· 免插件直连',
+        message: '原版 $targetKernelName ${probe.dshVersion}（${latencyMs}ms）· 免插件直连',
         normalizedAddress: parsed.address,
         extractedToken: effectiveToken,
         extractedPairCode: effectivePairCode,
@@ -27500,7 +27569,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       );
     }
     if (probe is HostProbeNeedsAuth) {
-      final verLabel = probe.dshVersion != null ? '$_kernelName ${probe.dshVersion}' : '电脑端服务';
+      final verLabel =
+          probe.dshVersion != null ? '$targetKernelName ${probe.dshVersion}' : '$targetKernelName 远程服务';
       if (probe.isPairingCodeExpired) {
         return RemoteHostDiagnosis(
           kind: RemoteDiagnosisKind.pairingCodeExpired,
@@ -27535,14 +27605,20 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
       final hasPairCode = effectivePairCode != null && effectivePairCode.isNotEmpty;
       final hadCredentials = (effectiveToken != null && effectiveToken.isNotEmpty) || hasPairCode;
+      final supportsDualLogin =
+          targetKernel.capabilities.passwordAuth || targetKernel.capabilities.browserPkceAuth;
       return RemoteHostDiagnosis(
         kind: hasPairCode
             ? RemoteDiagnosisKind.pairingCodeExpired
             : RemoteDiagnosisKind.needsAuth,
-        title: hadCredentials ? '配对码或令牌已失效' : '已找到 $verLabel，需要授权',
-        message: hadCredentials
-            ? '电脑可以连通，但当前链接里的配对码或令牌未被接受。请从电脑端重新扫码，或粘贴最新的连接链接。'
-            : '电脑端服务在线（${latencyMs}ms）。请扫描电脑上的二维码，或粘贴包含授权信息的完整启动链接。',
+        title: hadCredentials ? '认证凭证已失效' : '已找到 $verLabel，需要登录授权',
+        message: supportsDualLogin
+            ? (hadCredentials
+                ? '目标服务器在线，但当前凭证未被接受。请使用账号密码或浏览器重新登录。'
+                : '$verLabel 在线（${latencyMs}ms）。请使用账号密码或浏览器登录以建立实时连接。')
+            : (hadCredentials
+                ? '电脑可以连通，但当前链接里的配对码或令牌未被接受。请从电脑端重新扫码，或粘贴最新的连接链接。'
+                : '电脑端服务在线（${latencyMs}ms）。请扫描电脑上的二维码，或粘贴包含授权信息的完整启动链接。'),
         normalizedAddress: parsed.address,
         extractedToken: effectiveToken,
         extractedPairCode: effectivePairCode,
@@ -27556,16 +27632,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     if (probe is HostProbeUntrustedHost) {
       final isIp = RegExp(r'^(\d{1,3}\.){3}\d{1,3}$').hasMatch(uri.host);
-      final portFlag = uri.hasPort && uri.port != 3080 ? ' --port ${uri.port}' : '';
-      final cmd = isLoopback
+      final portFlag = uri.hasPort && uri.port != targetDefaultPort ? ' --port ${uri.port}' : '';
+      final cmd = (isLoopback || !targetKernel.descriptor.supportsLocalContainer)
           ? null
           : (isIp
-              ? '$_kernelCliWeb --host ${uri.host}$portFlag'
-              : '$_kernelCliWeb --trusted-host ${probe.hostAuthority}$portFlag');
+              ? '${targetKernel.descriptor.cliWebCommand} --host ${uri.host}$portFlag'
+              : '${targetKernel.descriptor.cliWebCommand} --trusted-host ${probe.hostAuthority}$portFlag');
       return RemoteHostDiagnosis(
         kind: RemoteDiagnosisKind.untrustedHost,
-        title: '电脑端拒绝了当前访问地址 (HTTP 403)',
-        message: '原版 $_kernelName 未放行访问主机名 `${probe.hostAuthority}`。请在电脑上用局域网 IP 启动 `$_kernelCliWeb` 后重试。',
+        title: '远程主机拒绝了当前访问地址 (HTTP 403)',
+        message: '$targetKernelName 未放行访问主机名 `${probe.hostAuthority}`。请检查主机受信任域名或反向代理配置后重试。',
         normalizedAddress: parsed.address,
         extractedToken: effectiveToken,
         extractedPairCode: effectivePairCode,
@@ -27580,8 +27656,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     return RemoteHostDiagnosis(
       kind: RemoteDiagnosisKind.readyDirect,
-      title: '检测到电脑端 $_kernelName 服务',
-      message: '已探测到目标电脑（${latencyMs}ms），可继续建立会话连接。',
+      title: '检测到远程 $targetKernelName 服务',
+      message: '已探测到目标主机（${latencyMs}ms），可继续建立会话连接。',
       normalizedAddress: parsed.address,
       extractedToken: effectiveToken,
       extractedPairCode: effectivePairCode,
@@ -27598,19 +27674,24 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     required Uri uri,
     required String? effectiveToken,
     required String? effectivePairCode,
+    AgentKernelPort? kernel,
   }) {
+    final targetKernel = kernel ?? state.kernel;
+    final targetDefaultPort = targetKernel.descriptor.defaultPort;
     final isLoopback = isLoopbackHost(uri.host);
     final classified = _classifyConnectionError(
       err,
       address: parsed.address,
-      kernelDescriptor: _kernelDesc,
+      kernelDescriptor: targetKernel.descriptor,
     );
     final isIp = RegExp(r'^(\d{1,3}\.){3}\d{1,3}$').hasMatch(uri.host);
-    final portFlag = uri.hasPort && uri.port != 3080 ? ' --port ${uri.port}' : '';
-    final cmd = (!isLoopback && classified.code == 'untrusted_host')
+    final portFlag = uri.hasPort && uri.port != targetDefaultPort ? ' --port ${uri.port}' : '';
+    final cmd = (!isLoopback &&
+            classified.code == 'untrusted_host' &&
+            targetKernel.descriptor.supportsLocalContainer)
         ? (isIp
-            ? '$_kernelCliWeb --host ${uri.host}$portFlag'
-            : '$_kernelCliWeb --host <局域网IP>$portFlag')
+            ? '${targetKernel.descriptor.cliWebCommand} --host ${uri.host}$portFlag'
+            : '${targetKernel.descriptor.cliWebCommand} --host <局域网IP>$portFlag')
         : null;
     final kind = switch (classified.code) {
       'tls_cert' => RemoteDiagnosisKind.selfSignedTls,
@@ -27675,12 +27756,21 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }) async {
     bool cancelled() => !mounted || (isCancelled?.call() == true);
 
-    final parsed = parseRemoteHostInput(rawInput, explicitToken: token);
+    final resolvedKernelId = KernelRegistry.normalizeKernelId(kernelId);
+    final resolvedKernel = KernelRegistry.resolve(resolvedKernelId);
+    final targetKernel = resolvedKernel.supportsClientFactory
+        ? resolvedKernel
+        : KernelRegistry.defaultKernel;
+    final parsed = parseRemoteHostInput(
+      rawInput,
+      explicitToken: token,
+      defaultDshPort: targetKernel.descriptor.defaultPort,
+    );
     if (parsed == null) {
       final diag = RemoteHostDiagnosis(
         kind: RemoteDiagnosisKind.invalidAddress,
         title: '链接或地址格式无效',
-        message: '请粘贴电脑上的配对链接、`$_kernelCliWeb` 启动链接，或输入 `IP:端口`。',
+        message: '请输入有效的远程主机地址（如 ${targetKernel.formatHostAddressPlaceholder()}）。',
       );
       onStageChanged?.call(PairingStage.failed);
       return RemoteConnectOutcome(diagnosis: diag, connected: false);
@@ -27741,16 +27831,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return RemoteConnectOutcome(diagnosis: diag, connected: false);
     }
 
-    final resolvedKernelId = KernelRegistry.normalizeKernelId(kernelId);
-    final resolvedKernel = KernelRegistry.resolve(resolvedKernelId);
-    final targetKernel = resolvedKernel.supportsClientFactory
-        ? resolvedKernel
-        : KernelRegistry.defaultKernel;
     final sw = Stopwatch()..start();
     AgentKernelClient? stagingClient;
     var handedOff = false;
     var passedPreflight = false;
     String resolvedName = initialName;
+    String? boundHostId;
+    KernelAuthCredentialsResult? pendingRotatedCreds;
 
     try {
       stagingClient = targetKernel.createClient(
@@ -27767,6 +27854,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           onCookieUpdated: (c) {
             final clean = c.trim();
             if (clean.isNotEmpty) mintedCookie = clean;
+          },
+          onAuthCredentialsRotated: (creds) {
+            pendingRotatedCreds = creds;
+            final hid = boundHostId;
+            if (hid != null) {
+              unawaited(_handleHostAuthCredentialsRotated(hid, creds));
+            }
           },
           authMode: authMode,
           authUsername: authUsername,
@@ -27842,6 +27936,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         effectivePairCode: effectivePairCode,
         mintedCookie: mintedCookie,
         latencyMs: ms,
+        kernel: targetKernel,
       );
       if (probeDiag.hostName != null && probeDiag.hostName!.trim().isNotEmpty) {
         resolvedName = (name != null && name.trim().isNotEmpty)
@@ -27951,6 +28046,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (saved == null) {
         onStageChanged?.call(PairingStage.failed, computerName: resolvedName);
         return RemoteConnectOutcome(diagnosis: probeDiag, connected: false);
+      }
+      boundHostId = saved.id;
+      if (pendingRotatedCreds != null) {
+        await _handleHostAuthCredentialsRotated(saved.id, pendingRotatedCreds!);
       }
       stagingClient.clearPairCode();
       stagingClient.setOnCookieUpdated((c) => _persistHostCookie(saved.id, c));
@@ -32712,6 +32811,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     bool silent = false,
   }) {
     final normalizedKernelId = KernelRegistry.normalizeKernelId(kernelId);
+    final targetKernel = KernelRegistry.resolve(normalizedKernelId);
     final normalizedAuthMode = ManagedHost.normalizeAuthMode(authMode);
     final cleanAuthUsername =
         (authUsername != null && authUsername.trim().isNotEmpty) ? authUsername.trim() : null;
@@ -32723,7 +32823,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         (loginId != null && loginId.trim().isNotEmpty) ? loginId.trim() : null;
     final cleanAuthMeta =
         (authMeta != null && authMeta.trim().isNotEmpty) ? authMeta.trim() : null;
-    final parsed = parseRemoteHostInput(address, explicitToken: token);
+    final parsed = parseRemoteHostInput(
+      address,
+      explicitToken: token,
+      defaultDshPort: targetKernel.descriptor.defaultPort,
+    );
     if (parsed == null) {
       if (!silent) {
         showToast('请输入有效地址，或直接粘贴 `$_kernelCliWeb: http://...` 链接', tone: ToastTone.warn);
@@ -32838,7 +32942,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         created.isInsecurePublicHttp
             ? '已添加公网明文 HTTP 主机，建议升级为 HTTPS 以保护会话凭证'
             : (parsed.wasAutoPorted
-                ? '已自动补全 :3080 端口，正在免插件探测连接…'
+                ? '已自动补全 :${targetKernel.descriptor.defaultPort} 端口，正在探测连接…'
                 : '已添加远程主机，正在探测连接…'),
         tone: created.isInsecurePublicHttp ? ToastTone.warn : ToastTone.ok,
       );
@@ -32861,7 +32965,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     var nextAddr = target.address;
     String? extractedToken;
     if (address != null && address.trim().isNotEmpty) {
-      final parsed = parseRemoteHostInput(address);
+      final parsed = parseRemoteHostInput(
+        address,
+        defaultDshPort: KernelRegistry.resolve(target.kernelId).descriptor.defaultPort,
+      );
       if (parsed == null) {
         showToast('主机地址格式无效', tone: ToastTone.warn);
         return;
@@ -33081,6 +33188,545 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       unawaited(_probeHostOnly(updated));
     }
     showToast('已清除「${target.name}」的缓存登录凭证（含网页 Cookie）', tone: ToastTone.info);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Pluggable Remote Kernel Discovery, Dual-Mode Login & Single-Device Logout
+  // ---------------------------------------------------------------------------
+
+  ({Uri uri, ParsedRemoteHostInput parsed})? _resolveRemoteAuthTarget(
+    String rawInput, {
+    required AgentKernelPort kernel,
+  }) {
+    final parsed = parseRemoteHostInput(
+      rawInput,
+      defaultDshPort: kernel.descriptor.defaultPort,
+    );
+    if (parsed == null) return null;
+    final uri = Uri.tryParse(parsed.address);
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) return null;
+    return (uri: uri, parsed: parsed);
+  }
+
+  /// Runs unauthenticated discovery + reverse-proxy / TLS diagnostics for a
+  /// remote kernel host that implements [KernelAuthFlowPort].
+  Future<KernelRemoteDiscovery> discoverRemoteKernelHost(
+    String rawInput, {
+    required String kernelId,
+    bool allowBadCertificates = false,
+    bool probeReverseProxyHints = true,
+  }) async {
+    final kernel = KernelRegistry.resolve(kernelId);
+    final authFlow = kernel.authFlowPort;
+    final resolved = _resolveRemoteAuthTarget(rawInput, kernel: kernel);
+    if (resolved == null) {
+      return KernelRemoteDiscovery(
+        reachable: false,
+        diagnostics: <KernelDiscoveryDiagnostic>[
+          KernelDiscoveryDiagnostic(
+            code: 'invalid_address',
+            severity: KernelDiagnosticSeverity.error,
+            title: '服务器地址格式无效',
+            message: '请输入如 ${kernel.formatHostAddressPlaceholder()}',
+          ),
+        ],
+      );
+    }
+    if (authFlow == null) {
+      return KernelRemoteDiscovery(
+        reachable: false,
+        diagnostics: <KernelDiscoveryDiagnostic>[
+          KernelDiscoveryDiagnostic(
+            code: 'unsupported_discovery',
+            severity: KernelDiagnosticSeverity.info,
+            title: '无需独立认证探测',
+            message: '${kernel.descriptor.effectiveShortName} 请直接连接或粘贴配对链接。',
+          ),
+        ],
+      );
+    }
+    return authFlow.discoverRemoteHost(
+      resolved.uri,
+      allowBadCertificates: allowBadCertificates,
+      probeReverseProxyHints: probeReverseProxyHints,
+    );
+  }
+
+  /// Authenticates a remote kernel host with username + password via its
+  /// [KernelAuthFlowPort] and atomically connects & persists secrets to Vault.
+  Future<RemoteConnectOutcome> loginRemoteHostWithPassword({
+    required String rawInput,
+    required String kernelId,
+    required String username,
+    required String password,
+    String? hostName,
+    bool allowBadCertificates = false,
+    bool allowInsecurePublicHttp = false,
+    bool switchOnSuccess = true,
+    void Function(PairingStage stage, {String? computerName})? onStageChanged,
+    bool Function()? isCancelled,
+  }) async {
+    final normalizedKernelId = KernelRegistry.normalizeKernelId(kernelId);
+    final kernel = KernelRegistry.resolve(normalizedKernelId);
+    final authFlow = kernel.authFlowPort;
+    final resolved = _resolveRemoteAuthTarget(rawInput, kernel: kernel);
+    if (resolved == null) {
+      final diag = RemoteHostDiagnosis(
+        kind: RemoteDiagnosisKind.invalidAddress,
+        title: '服务器地址格式无效',
+        message: '请输入有效的服务器地址（如 ${kernel.formatHostAddressPlaceholder()}）。',
+      );
+      onStageChanged?.call(PairingStage.failed);
+      return RemoteConnectOutcome(diagnosis: diag, connected: false);
+    }
+    await _refreshDeviceLocalIps();
+    final selfGuidance = selfDeviceGuidanceForUri(resolved.uri);
+    if (selfGuidance != null) {
+      final diag = RemoteHostDiagnosis(
+        kind: RemoteDiagnosisKind.selfDevice,
+        title: '这个地址指向当前设备自己',
+        message: selfGuidance,
+        normalizedAddress: resolved.parsed.address,
+        hostName: hostName ?? resolved.parsed.suggestedName,
+        isLoopbackTarget: isLoopbackHost(resolved.uri.host),
+      );
+      onStageChanged?.call(PairingStage.failed);
+      return RemoteConnectOutcome(diagnosis: diag, connected: false);
+    }
+    if (!allowInsecurePublicHttp && isPublicCleartextHttpUri(resolved.uri)) {
+      final diag = RemoteHostDiagnosis(
+        kind: RemoteDiagnosisKind.insecurePublicHttp,
+        title: '公网明文 HTTP 风险拦截',
+        message: '公网地址 ${resolved.uri.host} 使用明文 http://，已阻止发送账号密码。请改用 https://，或明确确认风险后继续。',
+        normalizedAddress: resolved.parsed.address,
+        hostName: hostName ?? resolved.parsed.suggestedName,
+      );
+      onStageChanged?.call(PairingStage.failed);
+      return RemoteConnectOutcome(diagnosis: diag, connected: false);
+    }
+    if (authFlow == null) {
+      final diag = RemoteHostDiagnosis(
+        kind: RemoteDiagnosisKind.needsAuth,
+        title: '当前内核不支持账号密码登录',
+        message: '${kernel.descriptor.effectiveShortName} 未注册账号密码登录流程。',
+        normalizedAddress: resolved.parsed.address,
+      );
+      onStageChanged?.call(PairingStage.failed);
+      return RemoteConnectOutcome(diagnosis: diag, connected: false);
+    }
+    onStageChanged?.call(
+      PairingStage.authorizing,
+      computerName: hostName ?? resolved.parsed.suggestedName ?? resolved.parsed.address,
+    );
+    try {
+      final creds = await authFlow.loginWithPassword(
+        baseUri: resolved.uri,
+        username: username.trim(),
+        password: password,
+        allowBadCertificates: allowBadCertificates,
+      );
+      return connectRemoteInput(
+        resolved.parsed.address,
+        name: hostName ?? resolved.parsed.suggestedName,
+        token: creds.accessToken,
+        cookie: creds.cookieHeader,
+        kernelId: normalizedKernelId,
+        authMode: creds.authMode,
+        authUsername: creds.username ?? username.trim(),
+        activeProfile: creds.activeProfile,
+        refreshToken: creds.refreshToken,
+        loginId: creds.loginId,
+        authMeta: creds.authMetaJson,
+        allowBadCertificates: allowBadCertificates,
+        allowInsecurePublicHttp: allowInsecurePublicHttp,
+        switchOnSuccess: switchOnSuccess,
+        onStageChanged: onStageChanged,
+        isCancelled: isCancelled,
+      );
+    } catch (e) {
+      final msg = formatReadableError(e);
+      final diag = RemoteHostDiagnosis(
+        kind: RemoteDiagnosisKind.needsAuth,
+        title: '账号密码登录失败',
+        message: msg,
+        technicalDetail: e.toString(),
+        normalizedAddress: resolved.parsed.address,
+        hostName: hostName ?? resolved.parsed.suggestedName,
+      );
+      onStageChanged?.call(PairingStage.failed);
+      return RemoteConnectOutcome(diagnosis: diag, connected: false);
+    }
+  }
+
+  /// Authenticates a remote kernel host via native browser OAuth/OIDC PKCE
+  /// loopback flow and atomically connects & persists secrets to Vault.
+  Future<RemoteConnectOutcome> loginRemoteHostWithBrowser({
+    required String rawInput,
+    required String kernelId,
+    String? providerId,
+    String? hostName,
+    bool allowBadCertificates = false,
+    bool allowInsecurePublicHttp = false,
+    bool switchOnSuccess = true,
+    Future<bool> Function(Uri authUrl)? launchExternalBrowserOverride,
+    void Function(PairingStage stage, {String? computerName})? onStageChanged,
+    bool Function()? isCancelled,
+  }) async {
+    final normalizedKernelId = KernelRegistry.normalizeKernelId(kernelId);
+    final kernel = KernelRegistry.resolve(normalizedKernelId);
+    final authFlow = kernel.authFlowPort;
+    final resolved = _resolveRemoteAuthTarget(rawInput, kernel: kernel);
+    if (resolved == null) {
+      final diag = RemoteHostDiagnosis(
+        kind: RemoteDiagnosisKind.invalidAddress,
+        title: '服务器地址格式无效',
+        message: '请输入有效的服务器地址（如 ${kernel.formatHostAddressPlaceholder()}）。',
+      );
+      onStageChanged?.call(PairingStage.failed);
+      return RemoteConnectOutcome(diagnosis: diag, connected: false);
+    }
+    await _refreshDeviceLocalIps();
+    final selfGuidance = selfDeviceGuidanceForUri(resolved.uri);
+    if (selfGuidance != null) {
+      final diag = RemoteHostDiagnosis(
+        kind: RemoteDiagnosisKind.selfDevice,
+        title: '这个地址指向当前设备自己',
+        message: selfGuidance,
+        normalizedAddress: resolved.parsed.address,
+        hostName: hostName ?? resolved.parsed.suggestedName,
+        isLoopbackTarget: isLoopbackHost(resolved.uri.host),
+      );
+      onStageChanged?.call(PairingStage.failed);
+      return RemoteConnectOutcome(diagnosis: diag, connected: false);
+    }
+    if (!allowInsecurePublicHttp && isPublicCleartextHttpUri(resolved.uri)) {
+      final diag = RemoteHostDiagnosis(
+        kind: RemoteDiagnosisKind.insecurePublicHttp,
+        title: '公网明文 HTTP 风险拦截',
+        message: '公网地址 ${resolved.uri.host} 使用明文 http://，已阻止发起浏览器登录。请改用 https://，或明确确认风险后继续。',
+        normalizedAddress: resolved.parsed.address,
+        hostName: hostName ?? resolved.parsed.suggestedName,
+      );
+      onStageChanged?.call(PairingStage.failed);
+      return RemoteConnectOutcome(diagnosis: diag, connected: false);
+    }
+    if (authFlow == null) {
+      final diag = RemoteHostDiagnosis(
+        kind: RemoteDiagnosisKind.needsAuth,
+        title: '当前内核不支持浏览器登录',
+        message: '${kernel.descriptor.effectiveShortName} 未注册浏览器 PKCE 登录流程。',
+        normalizedAddress: resolved.parsed.address,
+      );
+      onStageChanged?.call(PairingStage.failed);
+      return RemoteConnectOutcome(diagnosis: diag, connected: false);
+    }
+    onStageChanged?.call(
+      PairingStage.authorizing,
+      computerName: hostName ?? resolved.parsed.suggestedName ?? resolved.parsed.address,
+    );
+    try {
+      final native = GrassBagNativeBridge.instance;
+      final launcher = launchExternalBrowserOverride ??
+          (Uri authUrl) => native.openAuthWebBrowser(authUrl.toString());
+      final creds = await authFlow.loginWithBrowser(
+        baseUri: resolved.uri,
+        provider: providerId,
+        allowBadCertificates: allowBadCertificates,
+        openBrowser: (Uri authUrl) async {
+          final ok = await launcher(authUrl);
+          if (!ok) {
+            throw StateError('无法打开系统浏览器进行认证，请检查系统浏览器设置或改用反代网页登录。');
+          }
+        },
+        onBrowserCallbackReceived: () async {
+          await native.dismissAuthWebBrowser();
+          await native.activateAppWindow();
+        },
+      );
+      return connectRemoteInput(
+        resolved.parsed.address,
+        name: hostName ?? resolved.parsed.suggestedName,
+        token: creds.accessToken,
+        cookie: creds.cookieHeader,
+        kernelId: normalizedKernelId,
+        authMode: creds.authMode,
+        authUsername: creds.username,
+        activeProfile: creds.activeProfile,
+        refreshToken: creds.refreshToken,
+        loginId: creds.loginId,
+        authMeta: creds.authMetaJson,
+        allowBadCertificates: allowBadCertificates,
+        allowInsecurePublicHttp: allowInsecurePublicHttp,
+        switchOnSuccess: switchOnSuccess,
+        onStageChanged: onStageChanged,
+        isCancelled: isCancelled,
+      );
+    } catch (e) {
+      await GrassBagNativeBridge.instance.dismissAuthWebBrowser();
+      final msg = formatReadableError(e);
+      final diag = RemoteHostDiagnosis(
+        kind: RemoteDiagnosisKind.needsAuth,
+        title: '浏览器登录未完成',
+        message: msg,
+        technicalDetail: e.toString(),
+        normalizedAddress: resolved.parsed.address,
+        hostName: hostName ?? resolved.parsed.suggestedName,
+      );
+      onStageChanged?.call(PairingStage.failed);
+      return RemoteConnectOutcome(diagnosis: diag, connected: false);
+    }
+  }
+
+  /// Authenticates a remote kernel host with a static deployment session token
+  /// and atomically connects & persists the token strictly in Vault.
+  Future<RemoteConnectOutcome> loginRemoteHostWithSessionToken({
+    required String rawInput,
+    required String kernelId,
+    required String sessionToken,
+    String? hostName,
+    bool allowBadCertificates = false,
+    bool allowInsecurePublicHttp = false,
+    bool switchOnSuccess = true,
+    void Function(PairingStage stage, {String? computerName})? onStageChanged,
+    bool Function()? isCancelled,
+  }) async {
+    final normalizedKernelId = KernelRegistry.normalizeKernelId(kernelId);
+    final kernel = KernelRegistry.resolve(normalizedKernelId);
+    final authFlow = kernel.authFlowPort;
+    final resolved = _resolveRemoteAuthTarget(rawInput, kernel: kernel);
+    if (resolved == null) {
+      final diag = RemoteHostDiagnosis(
+        kind: RemoteDiagnosisKind.invalidAddress,
+        title: '服务器地址格式无效',
+        message: '请输入有效的服务器地址（如 ${kernel.formatHostAddressPlaceholder()}）。',
+      );
+      onStageChanged?.call(PairingStage.failed);
+      return RemoteConnectOutcome(diagnosis: diag, connected: false);
+    }
+    if (!allowInsecurePublicHttp && isPublicCleartextHttpUri(resolved.uri)) {
+      final diag = RemoteHostDiagnosis(
+        kind: RemoteDiagnosisKind.insecurePublicHttp,
+        title: '公网明文 HTTP 风险拦截',
+        message: '公网地址 ${resolved.uri.host} 使用明文 http://，已阻止发送访问令牌。请改用 https://，或确认风险后继续。',
+        normalizedAddress: resolved.parsed.address,
+        hostName: hostName ?? resolved.parsed.suggestedName,
+      );
+      onStageChanged?.call(PairingStage.failed);
+      return RemoteConnectOutcome(diagnosis: diag, connected: false);
+    }
+    if (authFlow == null) {
+      return connectRemoteInput(
+        resolved.parsed.address,
+        name: hostName ?? resolved.parsed.suggestedName,
+        token: sessionToken.trim(),
+        kernelId: normalizedKernelId,
+        authMode: 'token',
+        allowBadCertificates: allowBadCertificates,
+        allowInsecurePublicHttp: allowInsecurePublicHttp,
+        switchOnSuccess: switchOnSuccess,
+        onStageChanged: onStageChanged,
+        isCancelled: isCancelled,
+      );
+    }
+    onStageChanged?.call(
+      PairingStage.authorizing,
+      computerName: hostName ?? resolved.parsed.suggestedName ?? resolved.parsed.address,
+    );
+    try {
+      final creds = await authFlow.authenticateWithSessionToken(
+        baseUri: resolved.uri,
+        sessionToken: sessionToken.trim(),
+        allowBadCertificates: allowBadCertificates,
+      );
+      return connectRemoteInput(
+        resolved.parsed.address,
+        name: hostName ?? resolved.parsed.suggestedName,
+        token: creds.accessToken,
+        cookie: creds.cookieHeader,
+        kernelId: normalizedKernelId,
+        authMode: creds.authMode,
+        authUsername: creds.username,
+        activeProfile: creds.activeProfile,
+        refreshToken: creds.refreshToken,
+        loginId: creds.loginId,
+        authMeta: creds.authMetaJson,
+        allowBadCertificates: allowBadCertificates,
+        allowInsecurePublicHttp: allowInsecurePublicHttp,
+        switchOnSuccess: switchOnSuccess,
+        onStageChanged: onStageChanged,
+        isCancelled: isCancelled,
+      );
+    } catch (e) {
+      final msg = formatReadableError(e);
+      final diag = RemoteHostDiagnosis(
+        kind: RemoteDiagnosisKind.needsAuth,
+        title: '令牌校验失败',
+        message: msg,
+        technicalDetail: e.toString(),
+        normalizedAddress: resolved.parsed.address,
+        hostName: hostName ?? resolved.parsed.suggestedName,
+      );
+      onStageChanged?.call(PairingStage.failed);
+      return RemoteConnectOutcome(diagnosis: diag, connected: false);
+    }
+  }
+
+  /// Discovers cloud-managed instances via the kernel's cloud portal OAuth flow.
+  Future<KernelCloudDiscoveryResult> discoverCloudKernelInstances({
+    required String kernelId,
+    required String portalBaseUrl,
+    bool allowBadCertificates = false,
+    Future<bool> Function(Uri authUrl)? launchExternalBrowserOverride,
+  }) async {
+    final kernel = KernelRegistry.resolve(kernelId);
+    final authFlow = kernel.authFlowPort;
+    if (authFlow == null || !kernel.capabilities.portalCloudAuth) {
+      throw StateError('${kernel.descriptor.effectiveShortName} 不支持云端实例发现');
+    }
+    final parsed = Uri.tryParse(portalBaseUrl.trim());
+    if (parsed == null || (parsed.scheme != 'http' && parsed.scheme != 'https')) {
+      throw ArgumentError('云端门户地址无效：$portalBaseUrl');
+    }
+    final native = GrassBagNativeBridge.instance;
+    final launcher = launchExternalBrowserOverride ??
+        (Uri authUrl) => native.openAuthWebBrowser(authUrl.toString());
+    try {
+      return await authFlow.discoverCloudInstances(
+        portalBaseUri: parsed,
+        openBrowser: (Uri authUrl) async {
+          final ok = await launcher(authUrl);
+          if (!ok) {
+            throw StateError('无法打开系统浏览器完成云端门户登录。');
+          }
+        },
+        onBrowserCallbackReceived: () async {
+          await native.dismissAuthWebBrowser();
+          await native.activateAppWindow();
+        },
+      );
+    } catch (_) {
+      await native.dismissAuthWebBrowser();
+      rethrow;
+    }
+  }
+
+  /// Exchanges a cloud portal token for an instance-scoped credential and connects.
+  Future<RemoteConnectOutcome> connectCloudKernelInstance({
+    required String kernelId,
+    required String portalBaseUrl,
+    required String portalAccessToken,
+    required KernelCloudInstance instance,
+    bool allowBadCertificates = false,
+    bool switchOnSuccess = true,
+    void Function(PairingStage stage, {String? computerName})? onStageChanged,
+    bool Function()? isCancelled,
+  }) async {
+    final normalizedKernelId = KernelRegistry.normalizeKernelId(kernelId);
+    final kernel = KernelRegistry.resolve(normalizedKernelId);
+    final authFlow = kernel.authFlowPort;
+    if (authFlow == null) {
+      final diag = RemoteHostDiagnosis(
+        kind: RemoteDiagnosisKind.needsAuth,
+        title: '不支持云端实例换票',
+        message: '${kernel.descriptor.effectiveShortName} 未实现云端实例连接。',
+      );
+      onStageChanged?.call(PairingStage.failed);
+      return RemoteConnectOutcome(diagnosis: diag, connected: false);
+    }
+    final portalUri = Uri.parse(portalBaseUrl.trim());
+    onStageChanged?.call(PairingStage.authorizing, computerName: instance.name);
+    try {
+      final creds = await authFlow.exchangeCloudInstanceCredentials(
+        portalBaseUri: portalUri,
+        portalAccessToken: portalAccessToken,
+        instanceId: instance.id,
+      );
+      return connectRemoteInput(
+        instance.url,
+        name: instance.name,
+        token: creds.accessToken,
+        cookie: creds.cookieHeader,
+        kernelId: normalizedKernelId,
+        authMode: creds.authMode,
+        authUsername: creds.username,
+        activeProfile: creds.activeProfile,
+        refreshToken: creds.refreshToken,
+        loginId: creds.loginId,
+        authMeta: creds.authMetaJson,
+        allowBadCertificates: allowBadCertificates,
+        allowInsecurePublicHttp: false,
+        switchOnSuccess: switchOnSuccess,
+        onStageChanged: onStageChanged,
+        isCancelled: isCancelled,
+      );
+    } catch (e) {
+      final diag = RemoteHostDiagnosis(
+        kind: RemoteDiagnosisKind.needsAuth,
+        title: '连接云端实例失败',
+        message: formatReadableError(e),
+        technicalDetail: e.toString(),
+        normalizedAddress: instance.url,
+        hostName: instance.name,
+      );
+      onStageChanged?.call(PairingStage.failed);
+      return RemoteConnectOutcome(diagnosis: diag, connected: false);
+    }
+  }
+
+  /// Signs out this single device from a remote kernel host (revoking its
+  /// device-scoped `loginId` / refresh token remotely when supported) and
+  /// wipes all 5 vaulted secrets for that host locally.
+  Future<void> logoutRemoteKernelHost(String hostId) async {
+    final target = state.hosts.where((h) => h.id == hostId).firstOrNull;
+    if (target == null || target.isLocal) return;
+    final kernel = resolveKernelForHost(target);
+    final authFlow = kernel.authFlowPort;
+    final baseUri = Uri.tryParse(target.address);
+    if (authFlow != null && baseUri != null && baseUri.hasScheme) {
+      try {
+        await authFlow.logoutRemoteHost(
+          baseUri: baseUri,
+          accessToken: target.token,
+          loginId: target.loginId,
+          cookieHeader: target.sessionCookie,
+          authMode: target.authMode,
+          allowBadCertificates: target.allowBadCertificates,
+        );
+      } catch (_) {
+        // Best-effort remote revocation; always clear local Vault secrets!
+      }
+    }
+    await persistHostAuthSecrets(
+      hostId,
+      clearToken: true,
+      clearSessionCookie: true,
+      clearRefreshToken: true,
+      clearLoginId: true,
+      clearAuthMeta: true,
+    );
+    if (!mounted) return;
+    final wasActive = state.activeHostId == hostId;
+    if (wasActive) {
+      await _disconnectLiveClients();
+    }
+    if (!mounted) return;
+    final updated = state.hosts
+        .firstWhere((h) => h.id == hostId, orElse: () => target)
+        .copyWith(
+          online: false,
+          bridged: false,
+          directMode: false,
+          lastError: '已安全退出登录，请重新认证',
+          lastErrorCode: 'needs_auth',
+        );
+    state = state.copyWith(
+      hosts: [
+        for (final h in state.hosts) h.id == hostId ? updated : h,
+      ],
+      connectionPhase: wasActive ? ConnectionPhase.needsAuth : state.connectionPhase,
+    );
+    _persistHosts();
+    showToast('已从「${target.name}」安全退出当前设备登录', tone: ToastTone.info);
   }
 
   Future<void> setHostAllowBadCertificates(String hostId, bool allow) async {

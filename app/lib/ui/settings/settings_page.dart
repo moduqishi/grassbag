@@ -3181,6 +3181,16 @@ class _SettingsDetailBody extends ConsumerWidget {
                               style: TextStyle(fontWeight: FontWeight.w600, color: t.text),
                             ),
                           ),
+                          if (remote.kernelId != kDefaultKernelId) ...[
+                            const SizedBox(width: 5),
+                            GrassBagKernelBadge(
+                              key: ValueKey('settings-host-kernel-badge-${remote.id}'),
+                              label: KernelRegistry.resolve(remote.kernelId)
+                                  .descriptor
+                                  .effectiveShortName,
+                              compact: true,
+                            ),
+                          ],
                           const SizedBox(width: 6),
                           _SmallPill(
                             label: state.hostStatusBadge(remote),
@@ -5475,7 +5485,25 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
       );
     }
 
-    // Remote Host Detail: Zero-Plugin Direct Mode + In-App WebView Login + 30-Day Cookie + Optional Helper!
+    // Remote Host Detail: supports both pure-remote kernels (dual-login + single-device logout)
+    // and DSH remote hosts (Zero-Plugin Direct Mode + In-App WebView Login + Optional Helper).
+    final hostKernel = host.kernelId == kDefaultKernelId
+        ? kernel
+        : KernelRegistry.resolve(host.kernelId);
+    final isPureRemoteKernel = !hostKernel.descriptor.supportsLocalContainer &&
+        (hostKernel.capabilities.passwordAuth || hostKernel.capabilities.browserPkceAuth);
+    final hostKernelShortName = hostKernel.descriptor.effectiveShortName;
+    final authModeDisplayLabel = switch (host.authMode) {
+      'password' => '账号密码登录',
+      'browser' => '浏览器 OAuth / OIDC',
+      'portal' => '云端实例自动换票',
+      'token' => 'Deployment Session Token',
+      'cookie' => '反代网页 Cookie',
+      'none' => '免认证直连',
+      _ => host.hasSavedCookie
+          ? '网页登录凭证'
+          : ((host.token ?? '').trim().isNotEmpty ? '访问令牌' : '待认证'),
+    };
     final errCode = host.displayErrorCode;
     final isAuthError = errCode == 'needs_auth' || errCode == 'html_proxy';
     final isUntrustedHost = errCode == 'untrusted_host';
@@ -5490,7 +5518,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
     final hostLiteral = parsedUri?.host ?? host.address;
     final portFlag = (parsedUri != null &&
             parsedUri.hasPort &&
-            parsedUri.port != kernel.descriptor.defaultPort)
+            parsedUri.port != hostKernel.descriptor.defaultPort)
         ? ' --port ${parsedUri.port}'
         : '';
     final isIpv6Host = hostLiteral.contains(':') && !hostLiteral.startsWith('[');
@@ -5498,15 +5526,15 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
     final isIpHost = RegExp(r'^(\d{1,3}\.){3}\d{1,3}$').hasMatch(hostLiteral) || isIpv6Host;
     final suggestedStartCmd = isUntrustedHost
         ? (isIpHost
-            ? '${kernel.cliWebCommand} --host $hostLiteral$portFlag --no-open'
-            : '${kernel.cliWebCommand} --trusted-host ${parsedUri?.hasPort == true ? '$formattedHost:${parsedUri!.port}' : formattedHost}$portFlag --no-open')
-        : '${kernel.cliWebCommand} --host ${isIpHost ? hostLiteral : '<局域网IP>'}$portFlag --no-open';
+            ? '${hostKernel.cliWebCommand} --host $hostLiteral$portFlag --no-open'
+            : '${hostKernel.cliWebCommand} --trusted-host ${parsedUri?.hasPort == true ? '$formattedHost:${parsedUri!.port}' : formattedHost}$portFlag --no-open')
+        : '${hostKernel.cliWebCommand} --host ${isIpHost ? hostLiteral : '<局域网IP>'}$portFlag --no-open';
 
     void openTokenEditorSheet() {
       showGrassBagSheet<void>(
         context,
         title: '配置访问令牌 / 粘贴启动链接',
-        subtitle: '支持粘贴完整 ${kernel.cliWebCommand}: http://.../?token=... 或纯 Token（留空可清空）',
+        subtitle: '支持粘贴完整 ${hostKernel.cliWebCommand}: http://.../?token=... 或纯 Token（留空可清空）',
         bodyBuilder: (_) => _HostTokenSheetBody(host: host),
       );
     }
@@ -5517,6 +5545,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
           builder: (_) => RemoteWebLoginPage(
             hostName: host.name,
             baseAddress: host.address,
+            kernelId: host.kernelId,
             allowBadCertificates: host.allowBadCertificates,
           ),
         ),
@@ -5529,7 +5558,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
     void openOptionalHelperSheet() {
       showGrassBagSheet<void>(
         context,
-        title: kernel.formatOptionalHelperTitle(),
+        title: hostKernel.formatOptionalHelperTitle(),
         subtitle: '当前免插件直连已可完整使用；安装助手可额外启用断线增量续传与 SDUI 扩展',
         bodyBuilder: (_) => _InstallHelperSheetBody(host: host),
       );
@@ -5561,7 +5590,30 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(host.name, style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w600, color: t.text)),
+                        Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                host.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 15.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: t.text,
+                                ),
+                              ),
+                            ),
+                            if (host.kernelId != kDefaultKernelId) ...[
+                              const SizedBox(width: 6),
+                              GrassBagKernelBadge(
+                                key: ValueKey('host-detail-kernel-badge-${host.id}'),
+                                label: hostKernelShortName,
+                                compact: true,
+                              ),
+                            ],
+                          ],
+                        ),
                         Tooltip(
                           message: '点击复制主机地址',
                           child: GrassBagSpringTap(
@@ -5585,9 +5637,9 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                   const SizedBox(width: 8),
                   _SmallPill(
                     label: host.isConnectedUsable
-                        ? '${host.bridged ? '增强' : '直连'} · ${host.latency}'
+                        ? '${isPureRemoteKernel ? '远程网关' : (host.bridged ? '增强' : '直连')} · ${host.latency}'
                         : (isAuthError
-                            ? '待授权'
+                            ? '待登录'
                             : (isUntrustedHost ? '地址未在白名单' : (isTlsError ? '证书异常' : '未连接'))),
                     bg: host.isConnectedUsable
                         ? t.okSoft
@@ -5617,7 +5669,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                           color: isAuthError ? t.primary : (isTlsError ? t.warn : t.err),
                         ),
                       ),
-                      if (isUntrustedHost || errCode == 'unreachable') ...[
+                      if (!isPureRemoteKernel && (isUntrustedHost || errCode == 'unreachable')) ...[
                         const SizedBox(height: 8),
                         Tooltip(
                           message: '点击复制远程启动命令',
@@ -5703,7 +5755,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                     ] else ...[
                       Expanded(
                         child: GrassBagPrimaryGlassButton(
-                          label: '粘贴链接 / Token 并授权',
+                          label: isPureRemoteKernel ? '账号密码 / 浏览器登录' : '粘贴链接 / Token 并授权',
                           icon: CupertinoIcons.lock_open_fill,
                           tier: tier,
                           insideGlass: true,
@@ -5714,7 +5766,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                         const SizedBox(width: 8),
                         Expanded(
                           child: GrassBagSecondaryGlassButton(
-                            label: '网页登录',
+                            label: isPureRemoteKernel ? '反代网页登录' : '网页登录',
                             icon: CupertinoIcons.globe,
                             tier: tier,
                             insideGlass: true,
@@ -5788,131 +5840,209 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
         const SizedBox(height: 16),
         Padding(
           padding: const EdgeInsets.only(left: 6, bottom: 6),
-          child: Text('连接模式与能力', style: TextStyle(fontSize: 12, color: t.text3)),
+          child: Text(
+            isPureRemoteKernel ? '内核与认证状态' : '连接模式与能力',
+            style: TextStyle(fontSize: 12, color: t.text3),
+          ),
         ),
-        GrassBagCard(
-          borderRadius: 24,
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  GrassBagSquircleIcon(
-                    icon: isBridgedReady
-                        ? CupertinoIcons.bolt_circle_fill
-                        : (isDirectReady
-                            ? CupertinoIcons.checkmark_seal_fill
-                            : CupertinoIcons.lock_shield_fill),
-                    color: isBridgedReady ? t.primary : (isDirectReady ? t.ok : t.warn),
-                    size: 36,
-                    iconSize: 17,
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          isBridgedReady
-                              ? '增强模式 · 已装连接助手'
-                              : (isDirectReady
-                                  ? '原生直连 · 免插件可用'
-                                  : (isAuthError ? '等待一次鉴权' : '免插件直连通道')),
-                          style: TextStyle(fontWeight: FontWeight.w600, color: t.text),
-                        ),
-                        Text(
-                          isBridgedReady
-                              ? (host.helperVersion?.isNotEmpty == true
-                                  ? '助手 v${host.helperVersion} · $kernelShortName ${host.dshVersion}'
-                                  : '已连接助手 · $kernelShortName ${host.dshVersion}')
-                              : (isDirectReady
-                                  ? '直连原版 $kernelShortName ${host.dshVersion} · 无需在远程安装插件'
-                                  : '兼容原版 ${kernel.cliWebCommand}（无需安装任何插件）'),
-                          style: TextStyle(fontSize: 12, color: t.text3),
-                        ),
-                      ],
+        if (isPureRemoteKernel)
+          GrassBagCard(
+            key: ValueKey('host-detail-remote-kernel-card-${host.id}'),
+            borderRadius: 24,
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    GrassBagSquircleIcon(
+                      icon: host.isConnectedUsable
+                          ? CupertinoIcons.checkmark_shield_fill
+                          : CupertinoIcons.lock_shield_fill,
+                      color: host.isConnectedUsable ? t.ok : t.primary,
+                      size: 36,
+                      iconSize: 17,
                     ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 10),
-              Text(
-                isBridgedReady
-                    ? '已安装连接助手，支持断线续传、终端、文件对比与扩展面板。'
-                    : (isDirectReady
-                        ? '已通过原生协议直连，支持对话、模型配置、文件与终端。'
-                        : '免插件直连原版 ${kernel.cliWebCommand}；需要断线续传或扩展面板时可安装助手。'),
-                style: TextStyle(fontSize: 12.5, height: 1.5, color: t.text2),
-              ),
-              const SizedBox(height: 14),
-              if (isBridgedReady)
-                host.helperUpdateAvailable
-                    ? Row(
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Expanded(
-                            child: GrassBagSecondaryGlassButton(
-                              label: '检查连通性',
-                              tier: tier,
-                              insideGlass: true,
-                              onTap: () => ctrl.probeAndRefreshHost(host.id),
-                            ),
+                          Text(
+                            '${hostKernel.descriptor.displayName}'
+                            '${host.dshVersion.trim().isNotEmpty && host.dshVersion != 'unknown' ? ' v${host.dshVersion.trim()}' : ''}',
+                            style: TextStyle(fontWeight: FontWeight.w600, color: t.text),
                           ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: GrassBagPrimaryGlassButton(
-                              label: host.installing
-                                  ? '升级中…'
-                                  : '升级助手 (v${host.helperLatestVersion ?? kBundledGbridgeVersion})',
-                              tier: tier,
-                              insideGlass: true,
-                              enabled: !host.installing,
-                              onTap: host.installing
-                                  ? null
-                                  : () => ctrl.installHelperOnHost(host.id, forceUpgrade: true),
-                            ),
+                          Text(
+                            '认证方式：$authModeDisplayLabel'
+                            '${(host.authUsername ?? '').trim().isNotEmpty ? ' · ${host.authUsername!.trim()}' : ''}',
+                            style: TextStyle(fontSize: 12, color: t.text3),
                           ),
                         ],
-                      )
-                    : GrassBagSecondaryGlassButton(
-                        label: '检查连通性与助手状态',
-                        tier: tier,
-                        insideGlass: true,
-                        onTap: () => ctrl.probeAndRefreshHost(host.id),
-                      )
-              else if (isDirectReady)
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  '纯远程连接模式 · Profile：${(host.activeProfile ?? '').trim().isNotEmpty ? host.activeProfile!.trim() : 'default'}'
+                  '${(host.loginId ?? '').trim().isNotEmpty ? ' · 设备会话已独立绑定' : ''}',
+                  style: TextStyle(fontSize: 12.5, height: 1.45, color: t.text2),
+                ),
+                const SizedBox(height: 14),
                 Row(
                   children: [
                     Expanded(
-                      child: GrassBagSecondaryGlassButton(
-                        label: '检查连通性',
+                      child: GrassBagPrimaryGlassButton(
+                        key: ValueKey('host-detail-relogin-btn-${host.id}'),
+                        label: '重新登录',
+                        icon: CupertinoIcons.person_crop_circle_badge_checkmark,
+                        height: 38,
                         tier: tier,
                         insideGlass: true,
-                        onTap: () => ctrl.probeAndRefreshHost(host.id),
+                        onTap: () => showRemoteHostAuthSheet(context, ref, host),
                       ),
                     ),
                     const SizedBox(width: 8),
                     Expanded(
                       child: GrassBagSecondaryGlassButton(
-                        label: host.installing ? '安装中…' : '可选：安装助手',
+                        label: '检查连通性',
+                        icon: CupertinoIcons.arrow_2_circlepath,
+                        height: 38,
                         tier: tier,
                         insideGlass: true,
-                        enabled: !host.installing,
-                        onTap: host.installing ? null : openOptionalHelperSheet,
+                        onTap: () => ctrl.probeAndRefreshHost(host.id),
                       ),
                     ),
                   ],
-                )
-              else
-                GrassBagSecondaryGlassButton(
-                  label: '立即探测并连接',
-                  tier: tier,
-                  insideGlass: true,
-                  onTap: () => ctrl.probeAndRefreshHost(host.id),
                 ),
-            ],
+              ],
+            ),
+          )
+        else
+          GrassBagCard(
+            borderRadius: 24,
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    GrassBagSquircleIcon(
+                      icon: isBridgedReady
+                          ? CupertinoIcons.bolt_circle_fill
+                          : (isDirectReady
+                              ? CupertinoIcons.checkmark_seal_fill
+                              : CupertinoIcons.lock_shield_fill),
+                      color: isBridgedReady ? t.primary : (isDirectReady ? t.ok : t.warn),
+                      size: 36,
+                      iconSize: 17,
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            isBridgedReady
+                                ? '增强模式 · 已装连接助手'
+                                : (isDirectReady
+                                    ? '原生直连 · 免插件可用'
+                                    : (isAuthError ? '等待一次鉴权' : '免插件直连通道')),
+                            style: TextStyle(fontWeight: FontWeight.w600, color: t.text),
+                          ),
+                          Text(
+                            isBridgedReady
+                                ? (host.helperVersion?.isNotEmpty == true
+                                    ? '助手 v${host.helperVersion} · $hostKernelShortName ${host.dshVersion}'
+                                    : '已连接助手 · $hostKernelShortName ${host.dshVersion}')
+                                : (isDirectReady
+                                    ? '直连原版 $hostKernelShortName ${host.dshVersion} · 无需在远程安装插件'
+                                    : '兼容原版 ${hostKernel.cliWebCommand}（无需安装任何插件）'),
+                            style: TextStyle(fontSize: 12, color: t.text3),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  isBridgedReady
+                      ? '已安装连接助手，支持断线续传、终端、文件对比与扩展面板。'
+                      : (isDirectReady
+                          ? '已通过原生协议直连，支持对话、模型配置、文件与终端。'
+                          : '免插件直连原版 ${hostKernel.cliWebCommand}；需要断线续传或扩展面板时可安装助手。'),
+                  style: TextStyle(fontSize: 12.5, height: 1.5, color: t.text2),
+                ),
+                const SizedBox(height: 14),
+                if (isBridgedReady)
+                  host.helperUpdateAvailable
+                      ? Row(
+                          children: [
+                            Expanded(
+                              child: GrassBagSecondaryGlassButton(
+                                label: '检查连通性',
+                                tier: tier,
+                                insideGlass: true,
+                                onTap: () => ctrl.probeAndRefreshHost(host.id),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: GrassBagPrimaryGlassButton(
+                                label: host.installing
+                                    ? '升级中…'
+                                    : '升级助手 (v${host.helperLatestVersion ?? kBundledGbridgeVersion})',
+                                tier: tier,
+                                insideGlass: true,
+                                enabled: !host.installing,
+                                onTap: host.installing
+                                    ? null
+                                    : () => ctrl.installHelperOnHost(host.id, forceUpgrade: true),
+                              ),
+                            ),
+                          ],
+                        )
+                      : GrassBagSecondaryGlassButton(
+                          label: '检查连通性与助手状态',
+                          tier: tier,
+                          insideGlass: true,
+                          onTap: () => ctrl.probeAndRefreshHost(host.id),
+                        )
+                else if (isDirectReady)
+                  Row(
+                    children: [
+                      Expanded(
+                        child: GrassBagSecondaryGlassButton(
+                          label: '检查连通性',
+                          tier: tier,
+                          insideGlass: true,
+                          onTap: () => ctrl.probeAndRefreshHost(host.id),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: GrassBagSecondaryGlassButton(
+                          label: host.installing ? '安装中…' : '可选：安装助手',
+                          tier: tier,
+                          insideGlass: true,
+                          enabled: !host.installing,
+                          onTap: host.installing ? null : openOptionalHelperSheet,
+                        ),
+                      ),
+                    ],
+                  )
+                else
+                  GrassBagSecondaryGlassButton(
+                    label: '立即探测并连接',
+                    tier: tier,
+                    insideGlass: true,
+                    onTap: () => ctrl.probeAndRefreshHost(host.id),
+                  ),
+              ],
+            ),
           ),
-        ),
         const SizedBox(height: 14),
         GrassBagGroupedSection(
           children: [
@@ -5955,17 +6085,47 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                 );
               },
             ),
-            GrassBagListTile(
-              title: const Text('访问令牌 Token'),
-              subtitle: Text(
-                (host.token != null && host.token!.isNotEmpty)
-                    ? '已配置'
-                    : (host.hasSavedCookie ? '使用网页登录凭证' : '未配置'),
+            if (isPureRemoteKernel)
+              GrassBagListTile(
+                title: const Text('重新登录 / 切换认证方式'),
+                subtitle: Text('当前：$authModeDisplayLabel'),
+                showChevron: true,
+                onTap: () => showRemoteHostAuthSheet(context, ref, host),
+              )
+            else
+              GrassBagListTile(
+                title: const Text('访问令牌 Token'),
+                subtitle: Text(
+                  (host.token != null && host.token!.isNotEmpty)
+                      ? '已配置'
+                      : (host.hasSavedCookie ? '使用网页登录凭证' : '未配置'),
+                ),
+                showChevron: true,
+                onTap: openTokenEditorSheet,
               ),
-              showChevron: true,
-              onTap: openTokenEditorSheet,
-            ),
-            if (host.hasSavedCookie)
+            if (isPureRemoteKernel &&
+                ((host.token ?? '').trim().isNotEmpty ||
+                    (host.refreshToken ?? '').trim().isNotEmpty ||
+                    host.hasSavedCookie))
+              GrassBagListTile(
+                key: ValueKey('host-detail-logout-tile-${host.id}'),
+                title: Text(
+                  '单设备安全退出登录',
+                  style: TextStyle(color: t.err, fontWeight: FontWeight.w500),
+                ),
+                subtitle: const Text('仅撤销当前设备会话并清除本地保险库凭证'),
+                onTap: () async {
+                  final ok = await showGrassBagConfirmDialog(
+                    context,
+                    title: '退出「${host.name}」的当前设备登录？',
+                    message: '将仅注销本机登录会话并清理加密保险库中的令牌，不影响其他已登录设备。',
+                    confirmLabel: '安全退出',
+                    isDestructive: true,
+                  );
+                  if (ok) await ctrl.logoutRemoteKernelHost(host.id);
+                },
+              )
+            else if (!isPureRemoteKernel && host.hasSavedCookie)
               GrassBagListTile(
                 title: const Text('清除登录凭证'),
                 subtitle: const Text('下次连接需重新授权'),

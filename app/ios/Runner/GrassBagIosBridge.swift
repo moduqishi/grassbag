@@ -13,6 +13,7 @@ import Network
 import PDFKit
 import Photos
 import PhotosUI
+import SafariServices
 import Security
 import Speech
 import UIKit
@@ -2713,6 +2714,7 @@ final class GrassBagIosBridge: NSObject,
   private var pendingNotificationPayload: [String: String]?
   private var pendingScriptingImports: [[String: Any]] = []
   private var pendingPickerResult: FlutterResult?
+  private weak var activeAuthSafariVc: SFSafariViewController?
   private weak var activeMenuAnchor: IosAnchorMenuButton?
   private var pendingContextMenuResolve: ((String?) -> Void)?
   private var activeMenuToken: UUID?
@@ -3027,6 +3029,49 @@ final class GrassBagIosBridge: NSObject,
         }
       case .rejected(let reason):
         result(FlutterError(code: "URL_SCHEME_BLOCKED", message: reason, details: nil))
+      }
+    case "auth.openWebBrowser":
+      switch gbValidateExternalOpenUrl(args["url"] as? String) {
+      case .allowed(let url):
+        let scheme = (url.scheme ?? "").lowercased()
+        guard scheme == "http" || scheme == "https" else {
+          result(FlutterError(code: "URL_SCHEME_BLOCKED", message: "Only http/https auth URLs are allowed", details: nil))
+          return
+        }
+        DispatchQueue.main.async { [weak self] in
+          guard let self = self, let presenter = gbTopViewController() else {
+            result(false)
+            return
+          }
+          let config = SFSafariViewController.Configuration()
+          config.entersReaderIfAvailable = false
+          config.barCollapsingEnabled = false
+          let safari = SFSafariViewController(url: url, configuration: config)
+          safari.dismissButtonStyle = .cancel
+          safari.modalPresentationStyle = .pageSheet
+          self.activeAuthSafariVc = safari
+          presenter.present(safari, animated: true) {
+            result(true)
+          }
+        }
+      case .rejected(let reason):
+        result(FlutterError(code: "URL_SCHEME_BLOCKED", message: reason, details: nil))
+      }
+    case "auth.dismissWebBrowser":
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self else {
+          result(false)
+          return
+        }
+        if let safari = self.activeAuthSafariVc, !safari.isBeingDismissed {
+          self.activeAuthSafariVc = nil
+          safari.dismiss(animated: true) {
+            result(true)
+          }
+        } else {
+          self.activeAuthSafariVc = nil
+          result(false)
+        }
       }
     case "device.shareText":
       let text = (args["text"] as? String) ?? ""

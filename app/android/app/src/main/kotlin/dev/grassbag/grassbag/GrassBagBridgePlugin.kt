@@ -1656,6 +1656,20 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     replySafe(result) { it.success(false) }
                 }
             }
+            "auth.openWebBrowser" -> {
+                val safeUrl = validateAuthBrowserUrl(call.argument<String>("url"))
+                val uri = safeUrl?.let { runCatching { it.toUri() }.getOrNull() }
+                if (uri != null) {
+                    val intent = buildAuthBrowserIntent(uri)
+                    val ok = runCatching {
+                        activity.startActivity(intent)
+                        true
+                    }.getOrDefault(false)
+                    replySafe(result) { it.success(ok) }
+                } else {
+                    replySafe(result) { it.success(false) }
+                }
+            }
             "device.shareText" -> {
                 val text = call.argument<String>("text") ?: ""
                 val temporary = call.argument<Boolean>("temporary") == true
@@ -6848,6 +6862,34 @@ class GrassBagBridgePlugin(private val activity: Activity) :
 
         internal fun normalizeUpgradeAbVersion(raw: String?): String? =
             raw?.trim()?.takeIf { it.isNotEmpty() }
+
+        /**
+         * Validates an auth browser URL for `auth.openWebBrowser`, strictly allowing
+         * only `http://` and `https://` URLs with non-empty hosts (rejecting `javascript:`,
+         * `file:`, `data:`, `content:`, `intent:`, control chars, and whitespace).
+         */
+        internal fun validateAuthBrowserUrl(raw: String?): String? =
+            validateExternalOpenUrl(raw)
+
+        internal const val EXTRA_CUSTOM_TABS_SESSION = "android.support.customtabs.extra.SESSION"
+        internal const val EXTRA_CUSTOM_TABS_TITLE_VISIBILITY =
+            "android.support.customtabs.extra.TITLE_VISIBILITY"
+
+        /**
+         * Builds a Custom Tabs-capable `ACTION_VIEW` intent (zero third-party Gradle
+         * dependency) so supporting Android browsers open as an in-app Custom Tab
+         * while falling back cleanly to the system default browser.
+         */
+        internal fun buildAuthBrowserIntent(uri: android.net.Uri): Intent {
+            val extras = Bundle().apply {
+                putBinder(EXTRA_CUSTOM_TABS_SESSION, null)
+                putInt(EXTRA_CUSTOM_TABS_TITLE_VISIBILITY, 1)
+            }
+            return Intent(Intent.ACTION_VIEW, uri).apply {
+                putExtras(extras)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
 
         /**
          * Validates an external URL for `device.openUrl`, aligned with Apple's

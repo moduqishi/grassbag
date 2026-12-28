@@ -220,7 +220,12 @@ String describeCronZh(String cron) {
 }
 
 class SchedulesPage extends ConsumerStatefulWidget {
-  const SchedulesPage({super.key});
+  const SchedulesPage({
+    super.key,
+    this.cronExtensionsPortOverride,
+  });
+
+  final KernelCronExtensionsPort? cronExtensionsPortOverride;
 
   @override
   ConsumerState<SchedulesPage> createState() => _SchedulesPageState();
@@ -234,6 +239,57 @@ class _SchedulesPageState extends ConsumerState<SchedulesPage> {
   final Set<String> _loadingHistoryIds = {};
   bool _initialLoading = false;
 
+  // Capability-gated Cron extensions (delivery targets, blueprints, inbox)
+  List<KernelCronDeliveryTarget> _deliveryTargets =
+      const <KernelCronDeliveryTarget>[];
+  List<KernelCronBlueprint> _blueprints = const <KernelCronBlueprint>[];
+  List<KernelCronInboxItem> _inboxItems = const <KernelCronInboxItem>[];
+  bool _loadingExtensions = false;
+
+  KernelCronExtensionsPort? _resolveCronExtPort() =>
+      widget.cronExtensionsPortOverride ??
+      ref.read(appProvider.notifier).cronExtensionsPort;
+
+  Future<void> _loadCronExtensions() async {
+    final ext = _resolveCronExtPort();
+    if (ext == null) {
+      if (mounted &&
+          (_deliveryTargets.isNotEmpty ||
+              _blueprints.isNotEmpty ||
+              _inboxItems.isNotEmpty)) {
+        setState(() {
+          _deliveryTargets = const <KernelCronDeliveryTarget>[];
+          _blueprints = const <KernelCronBlueprint>[];
+          _inboxItems = const <KernelCronInboxItem>[];
+        });
+      }
+      return;
+    }
+    if (mounted) setState(() => _loadingExtensions = true);
+    try {
+      final results = await Future.wait<Object?>(<Future<Object?>>[
+        ext
+            .listDeliveryTargets()
+            .catchError((_) => const <KernelCronDeliveryTarget>[]),
+        ext.listBlueprints().catchError((_) => const <KernelCronBlueprint>[]),
+        ext.listInbox().catchError((_) => const <KernelCronInboxItem>[]),
+      ]);
+      if (!mounted) return;
+      final inbox = results[2] as List<KernelCronInboxItem>;
+      setState(() {
+        _deliveryTargets = results[0] as List<KernelCronDeliveryTarget>;
+        _blueprints = results[1] as List<KernelCronBlueprint>;
+        _inboxItems = inbox;
+        _loadingExtensions = false;
+      });
+      ref
+          .read(appProvider.notifier)
+          .setCronInboxUnreadCount(inbox.where((i) => !i.read).length);
+    } catch (_) {
+      if (mounted) setState(() => _loadingExtensions = false);
+    }
+  }
+
   @override
   void initState() {
     super.initState();
@@ -244,7 +300,10 @@ class _SchedulesPageState extends ConsumerState<SchedulesPage> {
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
       try {
-        await ref.read(appProvider.notifier).refreshSchedules(silent: true);
+        await Future.wait<void>(<Future<void>>[
+          ref.read(appProvider.notifier).refreshSchedules(silent: true),
+          _loadCronExtensions(),
+        ]);
       } finally {
         if (mounted && _initialLoading) setState(() => _initialLoading = false);
       }
@@ -252,7 +311,8 @@ class _SchedulesPageState extends ConsumerState<SchedulesPage> {
   }
 
   void _openCreateSheet(BuildContext context, {ScheduleTaskRecord? existing}) {
-    if (!ref.read(appProvider).isDshConnected) {
+    if (!ref.read(appProvider).isDshConnected &&
+        widget.cronExtensionsPortOverride == null) {
       ref.read(appProvider.notifier).showToast(
             '当前未连接主机，请先恢复连接后再管理定时任务',
             tone: ToastTone.warn,
@@ -275,8 +335,398 @@ class _SchedulesPageState extends ConsumerState<SchedulesPage> {
       },
       bodyBuilder: (sheetCtx) => _CreateScheduleSheetBody(
         existing: existing,
+        deliveryTargets: _deliveryTargets,
         onDirtyChanged: (dirty) => isDirty = dirty,
       ),
+    );
+  }
+
+  void _openBlueprintsSheet(BuildContext context) {
+    final ext = _resolveCronExtPort();
+    if (ext == null) return;
+    showGrassBagSheet<void>(
+      context,
+      title: '从蓝图模板创建',
+      bodyBuilder: (sheetCtx) {
+        final t = GrassBagTokens.of(sheetCtx);
+        final tier = ref.read(appProvider).glassTier;
+        KernelCronBlueprint? selected;
+        final fieldCtrls = <String, TextEditingController>{};
+        var submitting = false;
+        String? err;
+
+        void selectBp(KernelCronBlueprint bp, StateSetter setSheetState) {
+          for (final c in fieldCtrls.values) {
+            c.dispose();
+          }
+          fieldCtrls.clear();
+          for (final f in bp.fields) {
+            fieldCtrls[f.key] = TextEditingController(text: f.defaultValue);
+          }
+          setSheetState(() {
+            selected = bp;
+            err = null;
+          });
+        }
+
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            if (_blueprints.isEmpty) {
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 20),
+                child: Text(
+                  '当前主机暂未提供定时任务蓝图模板。',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 13, color: t.text3),
+                ),
+              );
+            }
+            if (selected == null) {
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    '选择一个自动化蓝图并按需填写参数，一键实例化定时任务：',
+                    style: TextStyle(fontSize: 12.5, color: t.text2),
+                  ),
+                  const SizedBox(height: 12),
+                  for (final bp in _blueprints) ...[
+                    GrassBagSpringTap(
+                      onTap: () => selectBp(bp, setSheetState),
+                      borderRadius: 16,
+                      child: GrassBagFresnelGlassSurface(
+                        key: ValueKey('cron-blueprint-${bp.id}'),
+                        borderRadius: 16,
+                        innerWell: true,
+                        padding: const EdgeInsets.all(12),
+                        child: Row(
+                          children: [
+                            GrassBagSquircleIcon(
+                              icon: CupertinoIcons.doc_on_doc_fill,
+                              color: t.primary,
+                              size: 34,
+                              iconSize: 16,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    bp.name,
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w600,
+                                      color: t.text,
+                                    ),
+                                  ),
+                                  if (bp.description.isNotEmpty) ...[
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      bp.description,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: t.text2,
+                                      ),
+                                    ),
+                                  ],
+                                  if (bp.schedule.isNotEmpty) ...[
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      '默认周期：${bp.schedule}',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontFamily: 'monospace',
+                                        color: t.text3,
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                            Icon(
+                              CupertinoIcons.chevron_right,
+                              size: 14,
+                              color: t.text3,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                ],
+              );
+            }
+
+            final bp = selected!;
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    GrassBagSecondaryGlassButton(
+                      label: '返回列表',
+                      icon: CupertinoIcons.chevron_back,
+                      height: 28,
+                      padding: const EdgeInsets.symmetric(horizontal: 9),
+                      tier: tier,
+                      insideGlass: true,
+                      onTap: () => setSheetState(() {
+                        selected = null;
+                        err = null;
+                      }),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        bp.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w600,
+                          color: t.text,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                if (bp.description.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    bp.description,
+                    style: TextStyle(fontSize: 12, color: t.text2),
+                  ),
+                ],
+                const SizedBox(height: 12),
+                for (final f in bp.fields) ...[
+                  Text(
+                    '${f.label}${f.required ? ' *' : ''}',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: t.text2,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  GrassBagTextField(
+                    controller: fieldCtrls[f.key]!,
+                    insideGlass: true,
+                    maxLines: f.type == 'text' ? 3 : 1,
+                    placeholder:
+                        f.placeholder.isNotEmpty ? f.placeholder : f.key,
+                    fontSize: 13.5,
+                  ),
+                  const SizedBox(height: 10),
+                ],
+                if (err != null) ...[
+                  Text(err!, style: TextStyle(fontSize: 12, color: t.err)),
+                  const SizedBox(height: 8),
+                ],
+                GrassBagPrimaryGlassButton(
+                  label: submitting ? '正在创建…' : '实例化定时任务',
+                  icon: CupertinoIcons.sparkles,
+                  tier: tier,
+                  insideGlass: true,
+                  enabled: !submitting,
+                  onTap: () async {
+                    for (final f in bp.fields) {
+                      if (f.required &&
+                          (fieldCtrls[f.key]?.text.trim().isEmpty ?? true)) {
+                        setSheetState(() => err = '请填写必填项：${f.label}');
+                        return;
+                      }
+                    }
+                    setSheetState(() {
+                      submitting = true;
+                      err = null;
+                    });
+                    final overrides = <String, dynamic>{
+                      for (final e in fieldCtrls.entries)
+                        if (e.value.text.trim().isNotEmpty)
+                          e.key: e.value.text.trim(),
+                    };
+                    try {
+                      await ext.instantiateBlueprint(
+                        bp.id,
+                        overrides: overrides,
+                      );
+                      if (!ctx.mounted) return;
+                      Navigator.of(ctx).pop();
+                      if (mounted) {
+                        ref
+                            .read(appProvider.notifier)
+                            .showToast('已从蓝图「${bp.name}」创建任务', tone: ToastTone.ok);
+                        unawaited(
+                          ref
+                              .read(appProvider.notifier)
+                              .refreshSchedules(silent: true),
+                        );
+                      }
+                    } catch (e) {
+                      if (!ctx.mounted) return;
+                      setSheetState(() {
+                        submitting = false;
+                        err = '实例化失败：$e';
+                      });
+                    }
+                  },
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  void _openInboxSheet(BuildContext context) {
+    final ext = _resolveCronExtPort();
+    if (ext == null) return;
+    showGrassBagSheet<void>(
+      context,
+      title: '任务收件箱（Inbox）',
+      bodyBuilder: (sheetCtx) {
+        final t = GrassBagTokens.of(sheetCtx);
+        final tier = ref.read(appProvider).glassTier;
+        var items = List<KernelCronInboxItem>.of(_inboxItems);
+        final busyIds = <String>{};
+
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            if (items.isEmpty) {
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 24),
+                child: Text(
+                  '暂无定时任务产物（当任务投递目标设为 inbox 时，输出将汇集于此）。',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 13, color: t.text3),
+                ),
+              );
+            }
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (final item in items) ...[
+                  GrassBagFresnelGlassSurface(
+                    key: ValueKey('cron-inbox-${item.id}'),
+                    borderRadius: 15,
+                    innerWell: true,
+                    tintColor: item.read
+                        ? null
+                        : t.primary.withValues(alpha: t.isDark ? 0.14 : 0.08),
+                    padding: const EdgeInsets.all(12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Row(
+                          children: [
+                            if (!item.read) ...[
+                              GrassBagStatusDot(size: 7, color: t.primary),
+                              const SizedBox(width: 6),
+                            ],
+                            Expanded(
+                              child: Text(
+                                item.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w600,
+                                  color: t.text,
+                                ),
+                              ),
+                            ),
+                            GrassBagFeatureStatusPill(
+                              label: item.read ? '已读' : '未读',
+                              tone: item.read
+                                  ? GrassBagFeatureStatusTone.neutral
+                                  : GrassBagFeatureStatusTone.primary,
+                              compact: true,
+                            ),
+                          ],
+                        ),
+                        if (item.createdAt.isNotEmpty) ...[
+                          const SizedBox(height: 3),
+                          Text(
+                            '${item.jobName.isNotEmpty ? '${item.jobName} · ' : ''}${item.createdAt}',
+                            style: TextStyle(fontSize: 11, color: t.text3),
+                          ),
+                        ],
+                        const SizedBox(height: 7),
+                        Text(
+                          item.content.isNotEmpty ? item.content : item.summary,
+                          maxLines: 6,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            height: 1.42,
+                            color: t.text2,
+                          ),
+                        ),
+                        if (!item.read) ...[
+                          const SizedBox(height: 9),
+                          Align(
+                            alignment: Alignment.centerRight,
+                            child: GrassBagSecondaryGlassButton(
+                              label: busyIds.contains(item.id)
+                                  ? '标记中…'
+                                  : '标记已读',
+                              icon: CupertinoIcons.checkmark_alt,
+                              height: 29,
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 10),
+                              tier: tier,
+                              insideGlass: true,
+                              accentForeground: true,
+                              enabled: !busyIds.contains(item.id),
+                              onTap: () async {
+                                setSheetState(() => busyIds.add(item.id));
+                                try {
+                                  await ext.markInboxRead(item.id);
+                                  if (!ctx.mounted) return;
+                                  items = items
+                                      .map((e) => e.id == item.id
+                                          ? e.copyWith(read: true)
+                                          : e)
+                                      .toList(growable: false);
+                                  setSheetState(() => busyIds.remove(item.id));
+                                  if (mounted) {
+                                    setState(() => _inboxItems = items);
+                                    ref
+                                        .read(appProvider.notifier)
+                                        .setCronInboxUnreadCount(
+                                          items.where((e) => !e.read).length,
+                                        );
+                                  }
+                                } catch (e) {
+                                  if (!ctx.mounted) return;
+                                  setSheetState(() => busyIds.remove(item.id));
+                                  ref.read(appProvider.notifier).showToast(
+                                        '标记已读失败：$e',
+                                        tone: ToastTone.error,
+                                      );
+                                }
+                              },
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 9),
+                ],
+              ],
+            );
+          },
+        );
+      },
     );
   }
 
@@ -290,11 +740,13 @@ class _SchedulesPageState extends ConsumerState<SchedulesPage> {
           _loadingHistoryIds.clear();
         });
         unawaited(ref.read(appProvider.notifier).refreshSchedules(silent: true));
+        unawaited(_loadCronExtensions());
       }
     });
     ref.listen<ConnectionPhase>(appProvider.select((s) => s.connectionPhase), (prev, next) {
       if (prev != ConnectionPhase.connected && next == ConnectionPhase.connected && mounted) {
         unawaited(ref.read(appProvider.notifier).refreshSchedules(silent: true));
+        unawaited(_loadCronExtensions());
       }
     });
     ref.watch(
@@ -398,6 +850,61 @@ class _SchedulesPageState extends ConsumerState<SchedulesPage> {
                                         });
                                       },
                                     ),
+                                    if (_resolveCronExtPort() != null &&
+                                        (_blueprints.isNotEmpty ||
+                                            _inboxItems.isNotEmpty ||
+                                            _deliveryTargets.isNotEmpty ||
+                                            _loadingExtensions)) ...[
+                                      const SizedBox(height: 10),
+                                      Wrap(
+                                        spacing: 8,
+                                        runSpacing: 8,
+                                        children: [
+                                          GrassBagSecondaryGlassButton(
+                                            key: const ValueKey(
+                                              'schedules-blueprints-btn',
+                                            ),
+                                            label: _blueprints.isNotEmpty
+                                                ? '从蓝图模板创建 (${_blueprints.length})'
+                                                : '从蓝图模板创建',
+                                            icon: CupertinoIcons.doc_on_doc_fill,
+                                            height: 33,
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 12,
+                                            ),
+                                            tier: state.glassTier,
+                                            insideGlass: true,
+                                            accentForeground: true,
+                                            onTap: () =>
+                                                _openBlueprintsSheet(context),
+                                          ),
+                                          GrassBagSecondaryGlassButton(
+                                            key: const ValueKey(
+                                              'schedules-inbox-btn',
+                                            ),
+                                            label: () {
+                                              final unread = _inboxItems
+                                                  .where((i) => !i.read)
+                                                  .length;
+                                              return unread > 0
+                                                  ? '任务收件箱 ($unread 未读)'
+                                                  : '任务收件箱 (${_inboxItems.length})';
+                                            }(),
+                                            icon: CupertinoIcons.tray_fill,
+                                            height: 33,
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 12,
+                                            ),
+                                            tier: state.glassTier,
+                                            insideGlass: true,
+                                            accentForeground: _inboxItems
+                                                .any((i) => !i.read),
+                                            onTap: () =>
+                                                _openInboxSheet(context),
+                                          ),
+                                        ],
+                                      ),
+                                    ],
                                     if (endedCount > 0) ...[
                                       const SizedBox(height: 10),
                                       Align(
@@ -687,6 +1194,13 @@ class _ScheduleCard extends StatelessWidget {
                               ),
                             ),
                           ),
+                        if (item.deliveryTarget.trim().isNotEmpty)
+                          GrassBagFeatureStatusPill(
+                            label: '投递：${item.deliveryTarget.trim()}',
+                            tone: GrassBagFeatureStatusTone.primary,
+                            icon: CupertinoIcons.paperplane_fill,
+                            compact: true,
+                          ),
                       ],
                     ),
                   ],
@@ -973,8 +1487,13 @@ class _CollapsibleSchedulePromptBoxState extends State<_CollapsibleSchedulePromp
 }
 
 class _CreateScheduleSheetBody extends ConsumerStatefulWidget {
-  const _CreateScheduleSheetBody({this.existing, this.onDirtyChanged});
+  const _CreateScheduleSheetBody({
+    this.existing,
+    this.deliveryTargets = const <KernelCronDeliveryTarget>[],
+    this.onDirtyChanged,
+  });
   final ScheduleTaskRecord? existing;
+  final List<KernelCronDeliveryTarget> deliveryTargets;
   final ValueChanged<bool>? onDirtyChanged;
 
   @override
@@ -1045,10 +1564,12 @@ class _CreateScheduleSheetBodyState extends ConsumerState<_CreateScheduleSheetBo
   bool _keepExistingNonCronTiming = false;
   bool _submitting = false;
   String? _err;
+  String _selectedDeliveryTarget = '';
 
   late final String _initialName;
   late final String _initialPrompt;
   late final String _initialCron;
+  late final String _initialDeliveryTarget;
 
   @override
   void initState() {
@@ -1056,6 +1577,12 @@ class _CreateScheduleSheetBodyState extends ConsumerState<_CreateScheduleSheetBo
     final ex = widget.existing;
     _initialName = ex?.name ?? '';
     _initialPrompt = ex?.prompt ?? '';
+    _initialDeliveryTarget = ex?.deliveryTarget ?? '';
+    _selectedDeliveryTarget = _initialDeliveryTarget.isNotEmpty
+        ? _initialDeliveryTarget
+        : (widget.deliveryTargets.isNotEmpty
+            ? widget.deliveryTargets.first.id
+            : '');
     _nameCtrl = TextEditingController(text: _initialName);
     _promptCtrl = TextEditingController(text: _initialPrompt);
     final isNonCronExisting = ex != null && ex.kind != 'cron' && !isValidCron5Field(ex.cronExpr);
@@ -1164,6 +1691,7 @@ class _CreateScheduleSheetBodyState extends ConsumerState<_CreateScheduleSheetBo
   void _syncDirty() {
     final dirty = _nameCtrl.text.trim() != _initialName.trim() ||
         _promptCtrl.text.trim() != _initialPrompt.trim() ||
+        _selectedDeliveryTarget != _initialDeliveryTarget ||
         (!_keepExistingNonCronTiming && _cronCtrl.text.trim() != _initialCron);
     widget.onDirtyChanged?.call(dirty);
   }
@@ -1218,12 +1746,18 @@ class _CreateScheduleSheetBodyState extends ConsumerState<_CreateScheduleSheetBo
             cronExpr: _keepExistingNonCronTiming ? null : cron,
             prompt: prompt,
             timezone: widget.existing!.timezone,
+            deliveryTarget: _selectedDeliveryTarget.isNotEmpty
+                ? _selectedDeliveryTarget
+                : null,
           )
         : await ctrl.createSchedule(
             name: name,
             cronExpr: cron,
             humanSchedule: human,
             prompt: prompt,
+            deliveryTarget: _selectedDeliveryTarget.isNotEmpty
+                ? _selectedDeliveryTarget
+                : null,
           );
     if (!mounted) return;
     if (err != null) {
@@ -1633,6 +2167,39 @@ class _CreateScheduleSheetBodyState extends ConsumerState<_CreateScheduleSheetBo
           fontSize: 14,
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
         ),
+        if (widget.deliveryTargets.isNotEmpty) ...[
+          const SizedBox(height: 14),
+          Text(
+            '投递目标频道',
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: t.text2,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 7,
+            runSpacing: 7,
+            children: [
+              for (final target in widget.deliveryTargets)
+                GrassBagFilterChip(
+                  key: ValueKey('delivery-target-${target.id}'),
+                  label: target.label,
+                  selected: _selectedDeliveryTarget == target.id,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 11,
+                    vertical: 6.5,
+                  ),
+                  fontSize: 12,
+                  onTap: () {
+                    setState(() => _selectedDeliveryTarget = target.id);
+                    _syncDirty();
+                  },
+                ),
+            ],
+          ),
+        ],
         if (_err != null) ...[
           const SizedBox(height: 8),
           Text(_err!, style: TextStyle(fontSize: 12, color: t.err)),

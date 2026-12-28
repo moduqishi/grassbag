@@ -4,7 +4,10 @@ import 'package:flutter/foundation.dart' show immutable;
 import 'package:gbridge_client/gbridge_client.dart'
     show AgentKernelClient, HostEndpoint, HostProbeResult;
 
+import 'kernel_feature_models.dart';
 import 'kernel_models.dart';
+
+export 'kernel_feature_models.dart';
 
 /// Kernel-agnostic authentication and sensitive-cookie redaction contract.
 abstract interface class KernelAuthPolicy {
@@ -898,6 +901,238 @@ abstract interface class KernelAuthFlowPort {
     String? authMode,
     bool allowBadCertificates = false,
   });
+}
+
+// =============================================================================
+// Optional Neutral Feature Extension Ports (Capability-Gated Native Hubs)
+// =============================================================================
+
+/// Optional neutral port for structured persistent memory, pending write
+/// approval queues, and external memory providers.
+abstract interface class KernelMemoryPort {
+  Future<KernelMemorySnapshot> loadMemory();
+
+  Future<void> saveMemory({String? memoryDoc, String? userDoc});
+
+  Future<void> resetMemory({String? target});
+
+  Future<List<KernelPendingMemoryItem>> listPendingWrites();
+
+  Future<void> approvePendingWrite(
+    String pendingId, {
+    String? editedContent,
+  });
+
+  Future<void> discardPendingWrite(String pendingId);
+
+  Future<List<KernelMemoryProviderInfo>> listExternalProviders();
+
+  Future<void> selectExternalProvider(String providerId);
+
+  Future<Map<String, dynamic>> loadProviderConfig(String providerId);
+
+  Future<void> saveProviderConfig(
+    String providerId,
+    Map<String, dynamic> config,
+  );
+
+  Future<String> setupProvider(
+    String providerId, {
+    Map<String, dynamic>? params,
+  });
+
+  Future<KernelOAuthLaunchResult> startProviderOAuth(String providerId);
+
+  Future<KernelOAuthLaunchResult> pollProviderOAuthStatus(String providerId);
+}
+
+/// Optional neutral port for installed skill lifecycle, marketplace hub search,
+/// quarantine security scanning, and curator/learning graph inspection.
+abstract interface class KernelSkillsPort {
+  Future<List<KernelSkillEntry>> listInstalledSkills();
+
+  Future<KernelSkillDocument> loadSkillDocument(String name);
+
+  Future<void> createSkill({
+    required String name,
+    required String content,
+    String? description,
+  });
+
+  Future<void> saveSkillDocument(
+    String name,
+    String content, {
+    String? description,
+  });
+
+  Future<void> toggleSkill(String name, {required bool enabled});
+
+  Future<void> setSkillLock(String name, {required bool locked});
+
+  Future<void> reloadSkills();
+
+  Future<List<KernelSkillHubSource>> listHubSources();
+
+  Future<List<KernelHubSkillEntry>> searchHub({
+    String query = '',
+    String? source,
+  });
+
+  Future<KernelHubSkillPreview> previewHubSkill(
+    String identifier, {
+    String? source,
+  });
+
+  Future<KernelSkillScanReport> scanHubSkill(
+    String identifier, {
+    String? source,
+  });
+
+  Future<String> installHubSkill(
+    String identifier, {
+    String? source,
+    bool force = false,
+    String? confirmationToken,
+  });
+
+  Future<String> updateHubSkill(String name);
+
+  Future<String> uninstallHubSkill(String name);
+
+  Future<KernelCuratorStatus> loadCuratorStatus();
+
+  Future<void> setCuratorPaused(bool paused);
+
+  Future<String> runCuratorNow();
+
+  Future<List<KernelLearningNode>> listLearningNodes();
+
+  Future<KernelLearningNode> loadLearningNode(String nodeId);
+
+  Future<void> updateLearningNode(
+    String nodeId, {
+    String? title,
+    String? summary,
+    String? content,
+    bool? archived,
+  });
+
+  Future<void> deleteLearningNode(String nodeId);
+}
+
+/// Optional neutral port for multi-instance runtime profiles and redacted
+/// environment secrets management.
+abstract interface class KernelProfilesPort {
+  Future<List<KernelRuntimeProfile>> listProfiles();
+
+  Future<void> switchProfile(String name);
+
+  Future<KernelRuntimeProfile> createProfile({
+    required String name,
+    String? displayName,
+    String? description,
+    String? model,
+    String? provider,
+  });
+
+  Future<String> loadProfileSoul(String name);
+
+  Future<void> saveProfileSoul(String name, String content);
+
+  Future<void> updateProfileConfig(
+    String name, {
+    String? displayName,
+    String? description,
+    String? model,
+    String? provider,
+    List<String>? disabledSkills,
+  });
+
+  Future<String> autoDescribeProfile(String name);
+
+  Future<Map<String, dynamic>> exportProfile(String name);
+
+  Future<List<KernelEnvSecretEntry>> listEnvSecrets();
+
+  Future<KernelEnvRevealResult> revealEnvSecret(String key);
+
+  Future<void> setEnvSecret(String key, String value);
+
+  Future<void> deleteEnvSecret(String key);
+}
+
+/// Optional neutral port for toolsets, execution terminal backends, local
+/// GPU/GGUF inference models, and host system operations/diagnostics.
+abstract interface class KernelSystemOpsPort {
+  Future<List<KernelToolsetEntry>> listToolsets();
+
+  Future<void> toggleToolset(String name, {required bool enabled});
+
+  Future<List<KernelTerminalBackendStatus>> listTerminalBackends();
+
+  Future<void> selectTerminalBackend(String backendId);
+
+  Future<({
+    KernelLocalGpuHardware hardware,
+    List<KernelLocalModelEntry> installed,
+    List<KernelLocalModelJob> jobs,
+  })> loadLocalComputeState();
+
+  Future<List<KernelLocalModelEntry>> searchLocalModels(String query);
+
+  Future<void> activateLocalModel(String modelId);
+
+  Future<void> ejectLocalModel();
+
+  Future<void> downloadLocalModel(KernelLocalModelEntry model);
+
+  Future<void> pauseLocalModelDownload(String jobId);
+
+  Future<void> resumeLocalModelDownload(String jobId);
+
+  Future<void> deleteLocalModel(String modelId);
+
+  Future<KernelSystemStats> loadSystemStats();
+
+  Future<List<KernelLogEntry>> loadLogs({
+    int lines = 80,
+    String? level,
+    String? search,
+  });
+
+  Future<KernelOpsReport> runDoctor();
+
+  Future<KernelOpsReport> runSecurityAudit();
+
+  Future<KernelUpdateStatus> checkSelfUpdate();
+}
+
+/// Optional neutral port for scheduled task delivery targets, automation
+/// blueprints, and scheduled task output inbox.
+abstract interface class KernelCronExtensionsPort {
+  Future<List<KernelCronDeliveryTarget>> listDeliveryTargets();
+
+  Future<List<KernelCronBlueprint>> listBlueprints();
+
+  Future<Map<String, dynamic>> instantiateBlueprint(
+    String blueprintId, {
+    Map<String, dynamic>? overrides,
+  });
+
+  Future<List<KernelCronInboxItem>> listInbox();
+
+  Future<void> markInboxRead(String itemId);
+}
+
+/// Optional interface implemented by live [AgentKernelClient]s that expose
+/// neutral advanced feature hub ports. Kernels that do not support these hubs
+/// simply do not implement this interface (returning `null` from state accessors).
+abstract interface class KernelFeatureExtensionsProvider {
+  KernelMemoryPort? get memoryPort;
+  KernelSkillsPort? get skillsPort;
+  KernelProfilesPort? get profilesPort;
+  KernelSystemOpsPort? get systemOpsPort;
+  KernelCronExtensionsPort? get cronExtensionsPort;
 }
 
 /// Top-level Agent Kernel adapter contract.

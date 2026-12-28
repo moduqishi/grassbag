@@ -1463,6 +1463,8 @@ class GrassBagAppState {
     this.subagents = const [],
     this.jobs = const [],
     this.schedules = const [],
+    this.pendingMemoryCount = 0,
+    this.cronInboxUnreadCount = 0,
     this.marketPlugins = const [],
     this.dynamicCordis = const [],
     this.autoUpdatePlugins = true,
@@ -1692,6 +1694,8 @@ class GrassBagAppState {
   final List<SubagentItem> subagents;
   final List<BackgroundJobRecord> jobs;
   final List<ScheduleTaskRecord> schedules;
+  final int pendingMemoryCount;
+  final int cronInboxUnreadCount;
   final List<PluginMarketEntry> marketPlugins;
   final List<DynamicCordisEntry> dynamicCordis;
   final bool autoUpdatePlugins;
@@ -2613,6 +2617,8 @@ class GrassBagAppState {
     List<SubagentItem>? subagents,
     List<BackgroundJobRecord>? jobs,
     List<ScheduleTaskRecord>? schedules,
+    int? pendingMemoryCount,
+    int? cronInboxUnreadCount,
     List<PluginMarketEntry>? marketPlugins,
     List<DynamicCordisEntry>? dynamicCordis,
     bool? autoUpdatePlugins,
@@ -2896,6 +2902,8 @@ class GrassBagAppState {
       subagents: subagents ?? this.subagents,
       jobs: jobs ?? this.jobs,
       schedules: schedules ?? this.schedules,
+      pendingMemoryCount: pendingMemoryCount ?? this.pendingMemoryCount,
+      cronInboxUnreadCount: cronInboxUnreadCount ?? this.cronInboxUnreadCount,
       marketPlugins: marketPlugins ?? this.marketPlugins,
       dynamicCordis: dynamicCordis ?? this.dynamicCordis,
       engineSchema: engineSchema ?? this.engineSchema,
@@ -6545,6 +6553,94 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   AgentKernelClient? get liveClient => _liveClient;
+
+  /// Optional neutral advanced feature extension ports resolved dynamically
+  /// from the currently active host's live [AgentKernelClient]. Returns `null`
+  /// for kernels that do not implement [KernelFeatureExtensionsProvider].
+  KernelFeatureExtensionsProvider? get _featureExtensions {
+    final client = _liveClient;
+    return client is KernelFeatureExtensionsProvider
+        ? client as KernelFeatureExtensionsProvider
+        : null;
+  }
+
+  KernelMemoryPort? get memoryPort =>
+      state.kernel.capabilities.memoryManagement
+          ? _featureExtensions?.memoryPort
+          : null;
+
+  KernelSkillsPort? get skillsPort =>
+      state.kernel.capabilities.skillsManagement
+          ? _featureExtensions?.skillsPort
+          : null;
+
+  KernelProfilesPort? get profilesPort =>
+      (state.kernel.capabilities.runtimeProfiles ||
+              state.kernel.capabilities.envSecretsManagement)
+          ? _featureExtensions?.profilesPort
+          : null;
+
+  KernelSystemOpsPort? get systemOpsPort =>
+      (state.kernel.capabilities.runtimeProfiles ||
+              state.kernel.capabilities.envSecretsManagement ||
+              state.kernel.capabilities.globalUsageInsights)
+          ? _featureExtensions?.systemOpsPort
+          : null;
+
+  KernelCronExtensionsPort? get cronExtensionsPort =>
+      state.kernel.capabilities.scheduledTasks
+          ? _featureExtensions?.cronExtensionsPort
+          : null;
+
+  /// Updates the cached pending memory review count shown on feature badges.
+  void setPendingMemoryCount(int count) {
+    final safe = count < 0 ? 0 : count;
+    if (!mounted || state.pendingMemoryCount == safe) return;
+    state = state.copyWith(pendingMemoryCount: safe);
+  }
+
+  /// Updates the cached unread scheduled-task inbox count shown on badges.
+  void setCronInboxUnreadCount(int count) {
+    final safe = count < 0 ? 0 : count;
+    if (!mounted || state.cronInboxUnreadCount == safe) return;
+    state = state.copyWith(cronInboxUnreadCount: safe);
+  }
+
+  /// Quietly refreshes capability-gated hub badge counts (pending memory writes
+  /// and unread scheduled task inbox items) when the active kernel exposes them.
+  Future<void> refreshFeatureHubBadges() async {
+    final memPort = memoryPort;
+    final cronExt = cronExtensionsPort;
+    if (memPort != null) {
+      try {
+        final pending = await memPort.listPendingWrites();
+        setPendingMemoryCount(pending.length);
+      } catch (_) {}
+    } else if (state.pendingMemoryCount != 0) {
+      setPendingMemoryCount(0);
+    }
+    if (cronExt != null) {
+      try {
+        final inbox = await cronExt.listInbox();
+        setCronInboxUnreadCount(inbox.where((i) => !i.read).length);
+      } catch (_) {}
+    } else if (state.cronInboxUnreadCount != 0) {
+      setCronInboxUnreadCount(0);
+    }
+  }
+
+  /// Updates the persisted active runtime profile name for the active host.
+  void setActiveHostProfile(String profileName) {
+    final clean = profileName.trim();
+    if (!mounted || clean.isEmpty) return;
+    final hostId = state.activeHostId;
+    final updated = [
+      for (final h in state.hosts)
+        h.id == hostId ? h.copyWith(activeProfile: clean) : h,
+    ];
+    state = state.copyWith(hosts: updated);
+    _persistHosts();
+  }
 
   Future<Set<String>> _refreshDeviceLocalIps() async {
     if (!GrassBagNativeBridge.instance.hasNativeChannel) return _deviceLocalIps;
@@ -18327,6 +18423,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     required String humanSchedule,
     required String prompt,
     String? timezone,
+    String? deliveryTarget,
   }) async {
     final cleanName = name.trim();
     final cleanCron = cronExpr.trim();
@@ -18343,6 +18440,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final resolvedTz = (timezone != null && timezone.trim().isNotEmpty)
         ? timezone.trim()
         : (state.liveCapabilities?.host.timeZone ?? 'Asia/Shanghai');
+    final cleanDeliver = deliveryTarget?.trim() ?? '';
     final rawCwd = state.activeWorkspaceItem?.path;
     final safeCwd = (rawCwd != null &&
             rawCwd.isNotEmpty &&
@@ -18354,8 +18452,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         'title': cleanName,
         'name': cleanName,
         'cronExpr': cleanCron,
+        'schedule': cleanCron,
         'timeZone': resolvedTz,
+        'timezone': resolvedTz,
         'prompt': cleanPrompt,
+        if (cleanDeliver.isNotEmpty) 'deliver': cleanDeliver,
+        if (cleanDeliver.isNotEmpty) 'deliveryTarget': cleanDeliver,
         if (safeCwd != null) 'cwd': safeCwd,
       });
       if (!_isStillLive(client)) return null;
@@ -18376,6 +18478,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     String? cronExpr,
     required String prompt,
     String? timezone,
+    String? deliveryTarget,
   }) async {
     final cleanName = name.trim();
     final cleanCron = cronExpr?.trim() ?? '';
@@ -18389,14 +18492,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       showToast(msg, tone: ToastTone.warn);
       return msg;
     }
+    final cleanDeliver = deliveryTarget?.trim() ?? '';
     try {
       await client.patchSchedule(id, {
         'title': cleanName,
         'name': cleanName,
         if (cleanCron.isNotEmpty) 'cronExpr': cleanCron,
+        if (cleanCron.isNotEmpty) 'schedule': cleanCron,
         'prompt': cleanPrompt,
         if (cleanCron.isNotEmpty && timezone != null && timezone.trim().isNotEmpty)
           'timeZone': timezone.trim(),
+        if (cleanDeliver.isNotEmpty) 'deliver': cleanDeliver,
+        if (cleanDeliver.isNotEmpty) 'deliveryTarget': cleanDeliver,
       });
       if (!_isStillLive(client)) return null;
       await _refreshSchedulesOnly();

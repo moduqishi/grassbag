@@ -21,7 +21,11 @@ import '../common/grassbag_page_transitions.dart';
 import '../common/grassbag_sheets.dart';
 import '../common/remote_host_connect_card.dart';
 import '../features/host_capability_details.dart';
+import '../features/memory_center_page.dart';
+import '../features/profiles_and_env_page.dart';
+import '../features/schedules_page.dart';
 import '../features/sdui_extensions_page.dart';
+import '../features/skills_center_page.dart';
 import '../web/deepseek_signin_page.dart';
 import '../web/official_web_page.dart';
 import '../web/remote_web_login_page.dart';
@@ -817,6 +821,8 @@ class _SettingsNavList extends ConsumerWidget {
           hasAppUpdate: s.hasAppUpdate,
           hasUnignoredAppUpdate: s.hasUnignoredAppUpdate,
           appUpdateVersion: s.appUpdateInfo?.versionName,
+          pendingMemoryCount: s.pendingMemoryCount,
+          cronInboxUnreadCount: s.cronInboxUnreadCount,
         ),
       ),
     );
@@ -1107,7 +1113,103 @@ class _SettingsNavList extends ConsumerWidget {
           ))
             it.$1,
     ];
-    final hasAnySearchHit = q.isEmpty || matchedSections.isNotEmpty;
+
+    // Capability-gated advanced hub shortcuts (hidden on kernels without these flags).
+    final kCaps = kernel.capabilities;
+    final hubShortcuts = <({
+      String id,
+      IconData icon,
+      Color color,
+      String title,
+      String summary,
+      String aliases,
+      bool warn,
+      VoidCallback onTap,
+    })>[
+      if (kCaps.memoryManagement)
+        (
+          id: 'memory-center',
+          icon: CupertinoIcons.book_fill,
+          color: t.isDark ? const Color(0xFF60A5FA) : const Color(0xFF2563EB),
+          title: '记忆中心',
+          summary: state.pendingMemoryCount > 0
+              ? '${state.pendingMemoryCount} 条待审'
+              : '核心记忆与外部引擎',
+          aliases: '记忆 核心记忆 待审队列 外部记忆 memory user md',
+          warn: state.pendingMemoryCount > 0,
+          onTap: () => Navigator.of(context).push(
+            GrassBagAdaptivePageRoute<void>(
+              builder: (_) => const MemoryCenterPage(),
+            ),
+          ),
+        ),
+      if (kCaps.skillsManagement)
+        (
+          id: 'skills-center',
+          icon: CupertinoIcons.wand_stars,
+          color: t.isDark ? const Color(0xFF34D399) : const Color(0xFF059669),
+          title: '技能中心',
+          summary: '已装技能、市场与图谱',
+          aliases: '技能 市场 技能市场 安全扫描 加锁 自进化 图谱 skill hub curator',
+          warn: false,
+          onTap: () => Navigator.of(context).push(
+            GrassBagAdaptivePageRoute<void>(
+              builder: (_) => const SkillsCenterPage(),
+            ),
+          ),
+        ),
+      if (kCaps.runtimeProfiles ||
+          kCaps.envSecretsManagement ||
+          kCaps.globalUsageInsights)
+        (
+          id: 'profiles-env-compute',
+          icon: CupertinoIcons.person_2_square_stack_fill,
+          color: t.isDark ? const Color(0xFFA78BFA) : const Color(0xFF7C3AED),
+          title: '多实例与密钥算力',
+          summary: state.activeHost.activeProfile?.isNotEmpty == true
+              ? '实例 ${state.activeHost.activeProfile}'
+              : 'Profile、密钥与算力',
+          aliases: '多实例 profile 密钥 环境变量 env 算力 显存 gpu gguf 运维 doctor 日志',
+          warn: false,
+          onTap: () => Navigator.of(context).push(
+            GrassBagAdaptivePageRoute<void>(
+              builder: (_) => const ProfilesAndEnvPage(),
+            ),
+          ),
+        ),
+      if (kCaps.scheduledTasks &&
+          (kCaps.memoryManagement ||
+              kCaps.skillsManagement ||
+              kCaps.runtimeProfiles))
+        (
+          id: 'schedules-blueprints-inbox',
+          icon: CupertinoIcons.clock_fill,
+          color: t.warn,
+          title: '定时任务、蓝图与收件箱',
+          summary: state.cronInboxUnreadCount > 0
+              ? '${state.cronInboxUnreadCount} 条未读'
+              : '蓝图模板与投递收件箱',
+          aliases: '定时任务 蓝图 收件箱 投递 cron blueprint inbox delivery',
+          warn: state.cronInboxUnreadCount > 0,
+          onTap: () => Navigator.of(context).push(
+            GrassBagAdaptivePageRoute<void>(
+              builder: (_) => const SchedulesPage(),
+            ),
+          ),
+        ),
+    ];
+
+    final matchedHubShortcuts = hubShortcuts.where((h) {
+      if (q.isEmpty) return true;
+      final hay = '${h.title} ${h.summary} ${h.aliases} 高级能力中心'.toLowerCase();
+      return q
+          .split(RegExp(r'\s+'))
+          .where((tok) => tok.isNotEmpty)
+          .every(hay.contains);
+    }).toList(growable: false);
+
+    final hasAnySearchHit =
+        q.isEmpty || matchedSections.isNotEmpty || matchedHubShortcuts.isNotEmpty;
     final configuredCount = state.providerCredentials.where((p) => p.configured).length;
     final accountSummary = configuredCount == 0
         ? state.accountSummaryLabel
@@ -1923,6 +2025,64 @@ class _SettingsNavList extends ConsumerWidget {
             );
           }),
         ],
+        if (matchedHubShortcuts.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 16),
+            child: GrassBagGroupedSection(
+              header: '智能能力中心',
+              dividerIndent: 58,
+              children: [
+                for (final hub in matchedHubShortcuts)
+                  GrassBagListTile(
+                    key: ValueKey('settings-hub-${hub.id}'),
+                    selected: false,
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 15,
+                      vertical: 12,
+                    ),
+                    leading: GrassBagSquircleIcon(
+                      icon: hub.icon,
+                      color: hub.color,
+                      size: 32,
+                      iconSize: 16,
+                      filled: false,
+                    ),
+                    title: Text(
+                      hub.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 132),
+                          child: Text(
+                            hub.summary,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            textAlign: TextAlign.right,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight:
+                                  hub.warn ? FontWeight.w600 : FontWeight.w400,
+                              color: hub.warn ? t.warn : t.text3,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Icon(
+                          CupertinoIcons.chevron_right,
+                          size: 13,
+                          color: t.text3.withValues(alpha: 0.7),
+                        ),
+                      ],
+                    ),
+                    onTap: hub.onTap,
+                  ),
+              ],
+            ),
+          ),
         if (!hasAnySearchHit)
           GrassBagEmptyStateCard(
             icon: CupertinoIcons.search,

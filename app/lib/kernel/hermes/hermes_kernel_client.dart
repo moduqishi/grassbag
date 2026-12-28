@@ -7,6 +7,7 @@ import 'package:hermes_client/hermes_client.dart';
 
 import '../agent_kernel_port.dart';
 import '../kernel_models.dart';
+import 'hermes_feature_extensions.dart';
 import 'hermes_provider_codec.dart';
 import 'hermes_schema_normalizer.dart';
 import 'hermes_settings_port.dart';
@@ -1202,7 +1203,8 @@ class HermesKernelStream implements AgentKernelStream {
 /// Also exposes strongly-typed Hermes domain handles (`rawClient`, `memoryApi`,
 /// `skillsApi`, `messagingApi`, `profilesApi`, `configApi`, `opsApi`, `cronApi`,
 /// `modelsApi`, `toolsApi`, `filesApi`) for Milestone 4 native panels.
-class HermesKernelClient implements AgentKernelClient {
+class HermesKernelClient
+    implements AgentKernelClient, KernelFeatureExtensionsProvider {
   HermesKernelClient(
     this.config, {
     HermesClient? clientOverride,
@@ -1251,6 +1253,28 @@ class HermesKernelClient implements AgentKernelClient {
 
   late final HermesClient _client;
   late final HermesKernelStream _stream;
+  late final HermesFeatureExtensions _featureExtensions =
+      HermesFeatureExtensions(
+    client: _client,
+    activeProfileGetter: () => _activeProfile,
+    activeProfileSetter: (profile) => activeProfile = profile,
+  );
+
+  @override
+  KernelMemoryPort get memoryPort => _featureExtensions.memoryPort;
+
+  @override
+  KernelSkillsPort get skillsPort => _featureExtensions.skillsPort;
+
+  @override
+  KernelProfilesPort get profilesPort => _featureExtensions.profilesPort;
+
+  @override
+  KernelSystemOpsPort get systemOpsPort => _featureExtensions.systemOpsPort;
+
+  @override
+  KernelCronExtensionsPort get cronExtensionsPort =>
+      _featureExtensions.cronExtensionsPort;
 
   String? _activeProfile;
   void Function(String cookieHeader)? _onCookieUpdated;

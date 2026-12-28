@@ -20,14 +20,14 @@ class _PendingServerInteraction {
   _PendingServerInteraction({
     required this.interaction,
     required this.method,
-    required this.rpcId,
-    required this.completer,
+    this.rpcId,
+    this.completer,
   });
 
   final PendingInteraction interaction;
   final String method;
-  final Object rpcId;
-  final Completer<Map<String, dynamic>> completer;
+  final Object? rpcId;
+  final Completer<Map<String, dynamic>>? completer;
 }
 
 /// Real-time [AgentKernelStream] bridging [HermesGatewaySocket] (bidirectional
@@ -40,6 +40,7 @@ class HermesKernelStream implements AgentKernelStream {
     required this.onPendingInteractionsChanged,
     required this.onToolOutputCached,
     this.defaultProfile,
+    this.profileForSession,
   }) : _client = client {
     _bindGatewayStreams();
   }
@@ -49,6 +50,7 @@ class HermesKernelStream implements AgentKernelStream {
   final void Function(String sessionId, String callId, String output)
       onToolOutputCached;
   final String? defaultProfile;
+  final String? Function(String sessionId)? profileForSession;
 
   final StreamController<StreamFrame> _framesController =
       StreamController<StreamFrame>.broadcast();
@@ -58,6 +60,9 @@ class HermesKernelStream implements AgentKernelStream {
       StreamController<WelcomeInfo>.broadcast();
 
   final Set<String> _subscribedChannels = <String>{};
+  final Set<String> _streamedTextSessions = <String>{};
+  final Set<String> _streamedReasoningSessions = <String>{};
+  final Map<String, String> _activeTurnIdBySession = <String, String>{};
   final Map<String, _PendingServerInteraction> _pendingById =
       <String, _PendingServerInteraction>{};
   final Map<String, HermesHostTerminalSocket> _terminals =
@@ -402,6 +407,47 @@ class HermesKernelStream implements AgentKernelStream {
     );
   }
 
+  void _registerCanonicalPromptNotification({
+    required String id,
+    required String kind,
+    required String event,
+    required String? sessionId,
+    required Map<String, dynamic> payload,
+  }) {
+    final interaction = PendingInteraction(
+      id: id,
+      kind: kind,
+      event: event,
+      sessionId: sessionId,
+      payload: Map<String, dynamic>.unmodifiable(payload),
+      createdAt: DateTime.now().millisecondsSinceEpoch,
+    );
+    _pendingById[id] = _PendingServerInteraction(
+      interaction: interaction,
+      method: event,
+    );
+    onPendingInteractionsChanged();
+
+    _emitFrame(
+      StreamFrame(
+        op: 'event',
+        seq: ++_lastSeq,
+        channel: 'host',
+        type: 'interaction.requested',
+        ts: interaction.createdAt,
+        data: <String, dynamic>{
+          'id': interaction.id,
+          'kind': interaction.kind,
+          'event': interaction.event,
+          if (interaction.sessionId != null)
+            'sessionId': interaction.sessionId,
+          'payload': interaction.payload,
+          'createdAt': interaction.createdAt,
+        },
+      ),
+    );
+  }
+
   Future<Map<String, dynamic>> _registerPendingInteraction({
     required String id,
     required String kind,
@@ -476,8 +522,8 @@ class HermesKernelStream implements AgentKernelStream {
         if (outcome?['all'] == true) 'all': true,
         if (outcome?['include'] is List) 'include': outcome!['include'],
       };
-      if (pending != null && !pending.completer.isCompleted) {
-        pending.completer.complete(rpcResult);
+      if (pending?.completer != null && !pending!.completer!.isCompleted) {
+        pending.completer!.complete(rpcResult);
       } else {
         await _client.gateway.respondApproval(
           interactionId,
@@ -492,8 +538,8 @@ class HermesKernelStream implements AgentKernelStream {
         'answers': ansPayload,
         'outcome': (outcome?['outcome'] ?? 'submitted').toString(),
       };
-      if (pending != null && !pending.completer.isCompleted) {
-        pending.completer.complete(rpcResult);
+      if (pending?.completer != null && !pending!.completer!.isCompleted) {
+        pending.completer!.complete(rpcResult);
       } else {
         await _client.gateway.respondClarify(
           interactionId,
@@ -505,8 +551,8 @@ class HermesKernelStream implements AgentKernelStream {
       // sudo / secret / vault.code / vault.save_login / vault.unlock_prompt
       final extracted = _extractSecureAnswerValue(answers, outcome);
       rpcResult = <String, dynamic>{'value': extracted};
-      if (pending != null && !pending.completer.isCompleted) {
-        pending.completer.complete(rpcResult);
+      if (pending?.completer != null && !pending!.completer!.isCompleted) {
+        pending.completer!.complete(rpcResult);
       } else {
         try {
           await _client.gateway.requestMap('request.answer', <String, dynamic>{
@@ -590,19 +636,22 @@ class HermesKernelStream implements AgentKernelStream {
       // 1. Streaming replies & chain-of-thought reasoning
       case HermesNotificationMethods.messageStart:
         final turnId = (p['turn_id'] ?? p['turnId'] ?? 'turn-$seq').toString();
+        if (sid != null && sid.isNotEmpty) {
+          _streamedTextSessions.remove(sid);
+          _streamedReasoningSessions.remove(sid);
+          _activeTurnIdBySession[sid] = turnId;
+        }
+        // Emit neutral `turn.start` directly (avoids `turn/start` chunk's
+        // `'turn-'` prefix mangling that would mismatch `turn.completed`!).
         _emitFrame(
           StreamFrame(
-            op: 'delta',
+            op: 'event',
             seq: seq,
             channel: sessionChannel,
-            type: 'turn.delta',
+            type: 'turn.start',
             ts: ts,
             data: <String, dynamic>{
               'turnId': turnId,
-              'chunk': <String, dynamic>{
-                'type': 'turn/start',
-                'turn': turnId,
-              },
             },
           ),
         );
@@ -610,9 +659,22 @@ class HermesKernelStream implements AgentKernelStream {
 
       case HermesNotificationMethods.messageDelta:
       case HermesNotificationMethods.messageInterim:
+        // Real Hermes emits `message.interim` with `already_streamed: true` when
+        // the same text was already pushed via `message.delta`; skip duplicates.
+        if (ev.method == HermesNotificationMethods.messageInterim &&
+            p['already_streamed'] == true) {
+          return;
+        }
         final rawText = p['text'];
-        final deltaText = rawText == null ? '\n\n' : rawText.toString();
-        final turnId = (p['turn_id'] ?? p['turnId'])?.toString();
+        final deltaText = rawText == null
+            ? (ev.method == HermesNotificationMethods.messageInterim ? '\n\n' : '')
+            : rawText.toString();
+        if (deltaText.isEmpty) return;
+        if (sid != null && sid.isNotEmpty) {
+          _streamedTextSessions.add(sid);
+        }
+        final turnId = (p['turn_id'] ?? p['turnId'])?.toString() ??
+            (sid != null ? _activeTurnIdBySession[sid] : null);
         _emitFrame(
           StreamFrame(
             op: 'delta',
@@ -637,7 +699,11 @@ class HermesKernelStream implements AgentKernelStream {
       case HermesNotificationMethods.thinkingDelta:
         final text = (p['text'] ?? p['reasoning'] ?? p['delta'] ?? '').toString();
         if (text.isEmpty) return;
-        final turnId = (p['turn_id'] ?? p['turnId'])?.toString();
+        if (sid != null && sid.isNotEmpty) {
+          _streamedReasoningSessions.add(sid);
+        }
+        final turnId = (p['turn_id'] ?? p['turnId'])?.toString() ??
+            (sid != null ? _activeTurnIdBySession[sid] : null);
         _emitFrame(
           StreamFrame(
             op: 'delta',
@@ -658,13 +724,62 @@ class HermesKernelStream implements AgentKernelStream {
         return;
 
       case HermesNotificationMethods.messageComplete:
-        final turnId = (p['turn_id'] ?? p['turnId'])?.toString();
+        final turnId = (p['turn_id'] ?? p['turnId'])?.toString() ??
+            (sid != null ? _activeTurnIdBySession[sid] : null);
+        // Real Hermes may deliver non-streamed reasoning/text only in `message.complete`.
+        final finalReasoning =
+            (p['reasoning'] ?? p['reasoning_content'] ?? '').toString();
+        if (finalReasoning.isNotEmpty &&
+            (sid == null || !_streamedReasoningSessions.contains(sid))) {
+          _emitFrame(
+            StreamFrame(
+              op: 'delta',
+              seq: seq,
+              channel: sessionChannel,
+              type: 'turn.delta',
+              ts: ts,
+              data: <String, dynamic>{
+                if (turnId != null && turnId.isNotEmpty) 'turnId': turnId,
+                'chunk': <String, dynamic>{
+                  'type': 'reasoning-delta',
+                  'text': finalReasoning,
+                },
+              },
+            ),
+          );
+        }
+        final finalText = (p['text'] ?? '').toString();
+        if (finalText.isNotEmpty &&
+            (sid == null || !_streamedTextSessions.contains(sid))) {
+          _emitFrame(
+            StreamFrame(
+              op: 'delta',
+              seq: seq,
+              channel: sessionChannel,
+              type: 'turn.delta',
+              ts: ts,
+              data: <String, dynamic>{
+                if (turnId != null && turnId.isNotEmpty) 'turnId': turnId,
+                'chunk': <String, dynamic>{
+                  'type': 'text-delta',
+                  'text': finalText,
+                },
+              },
+            ),
+          );
+        }
+        if (sid != null && sid.isNotEmpty) {
+          _streamedTextSessions.remove(sid);
+          _streamedReasoningSessions.remove(sid);
+          _activeTurnIdBySession.remove(sid);
+        }
         final rawUsage = p['usage'];
         Map<String, dynamic>? mappedUsage;
         if (rawUsage is Map) {
           mappedUsage = _normalizeUsageMap(Map<String, dynamic>.from(rawUsage));
         }
-        final status = (p['status'] ?? 'completed').toString();
+        final rawStatus = (p['status'] ?? 'completed').toString().toLowerCase();
+        final status = rawStatus == 'complete' ? 'completed' : rawStatus;
         final err = p['error'] ?? p['failure_reason'];
         _emitFrame(
           StreamFrame(
@@ -691,7 +806,8 @@ class HermesKernelStream implements AgentKernelStream {
         final callId = (p['tool_id'] ?? p['call_id'] ?? p['id'] ?? 'tool-$seq')
             .toString();
         final name = (p['name'] ?? p['tool_name'] ?? 'tool').toString();
-        final turnId = (p['turn_id'] ?? p['turnId'])?.toString();
+        final turnId = (p['turn_id'] ?? p['turnId'])?.toString() ??
+            (sid != null ? _activeTurnIdBySession[sid] : null);
         _emitFrame(
           StreamFrame(
             op: 'delta',
@@ -720,6 +836,8 @@ class HermesKernelStream implements AgentKernelStream {
             ? (pct != null ? '[$pct%] $msg\n' : '$msg\n')
             : (pct != null ? '进度 $pct%\n' : '');
         if (output.isEmpty) return;
+        final turnId = (p['turn_id'] ?? p['turnId'])?.toString() ??
+            (sid != null ? _activeTurnIdBySession[sid] : null);
         _emitFrame(
           StreamFrame(
             op: 'delta',
@@ -728,6 +846,7 @@ class HermesKernelStream implements AgentKernelStream {
             type: 'turn.delta',
             ts: ts,
             data: <String, dynamic>{
+              if (turnId != null && turnId.isNotEmpty) 'turnId': turnId,
               'chunk': <String, dynamic>{
                 'type': 'tool_output',
                 'callId': callId,
@@ -742,43 +861,45 @@ class HermesKernelStream implements AgentKernelStream {
       case HermesNotificationMethods.toolComplete:
         final callId = (p['tool_id'] ?? p['call_id'] ?? p['id'] ?? 'tool-$seq')
             .toString();
-        final name = (p['name'] ?? 'tool').toString();
-        final resultText =
-            (p['result_text'] ?? p['summary'] ?? p['result'] ?? '').toString();
+        final name = (p['name'] ?? p['tool_name'] ?? 'tool').toString();
+        final rawResult = p['result_text'] ?? p['summary'] ?? p['result'];
+        final resultText = rawResult == null
+            ? ''
+            : (rawResult is Map || rawResult is List)
+                ? const JsonEncoder.withIndent('  ').convert(rawResult)
+                : rawResult.toString();
         if (sid != null && resultText.isNotEmpty) {
           onToolOutputCached(sid, callId, resultText);
         }
         final durationMs = p['duration_s'] is num
             ? ((p['duration_s'] as num) * 1000).round()
             : (p['duration_ms'] as num?)?.toInt();
-        final hasErr = p['error'] != null || p['status'] == 'error';
-        final turnId = (p['turn_id'] ?? p['turnId'] ?? 'turn-$seq').toString();
+        final hasErr = p['error'] != null ||
+            p['status'] == 'error' ||
+            p['success'] == false;
+        final turnId = (p['turn_id'] ?? p['turnId'])?.toString() ??
+            (sid != null ? _activeTurnIdBySession[sid] : null);
+        // Emit neutral `tool.result` directly so `TurnStreamReducer` updates the
+        // live streaming turn's tool step without creating a duplicate turn.
         _emitFrame(
           StreamFrame(
             op: 'event',
             seq: seq,
             channel: sessionChannel,
-            type: 'session.event',
+            type: 'tool.result',
             ts: ts,
             data: <String, dynamic>{
-              'normalizedTurn': <String, dynamic>{
-                'turnId': turnId,
-                'status': 'streaming',
-                'steps': <Map<String, dynamic>>[
-                  <String, dynamic>{
-                    'kind': 'tool',
-                    'callId': callId,
-                    'name': name,
-                    'title': name,
-                    'status': hasErr ? 'error' : 'ok',
-                    'summary': resultText.length > 260
-                        ? '${resultText.substring(0, 259)}…'
-                        : resultText,
-                    'hasFullOutput': resultText.isNotEmpty,
-                    if (durationMs != null) 'durationMs': durationMs,
-                  },
-                ],
-              },
+              if (turnId != null && turnId.isNotEmpty) 'turnId': turnId,
+              'callId': callId,
+              'name': name,
+              'title': name,
+              'status': hasErr ? 'error' : 'ok',
+              'isError': hasErr,
+              'summary': resultText.length > 260
+                  ? '${resultText.substring(0, 259)}…'
+                  : resultText,
+              'hasFullOutput': resultText.isNotEmpty,
+              if (durationMs != null) 'durationMs': durationMs,
             },
           ),
         );
@@ -835,6 +956,7 @@ class HermesKernelStream implements AgentKernelStream {
         return;
 
       // 4. Session info / usage / title / control / status
+      case HermesNotificationMethods.sessionUpdated:
       case HermesNotificationMethods.sessionInfo:
       case HermesNotificationMethods.sessionUsage:
       case HermesNotificationMethods.sessionTitle:
@@ -896,14 +1018,102 @@ class HermesKernelStream implements AgentKernelStream {
         );
         return;
 
-      // 5. Cancellation of reverse requests
+      // 5. Canonical session-authority prompt notifications & cancellations
+      case HermesNotificationMethods.approvalRequest:
+        final reqId =
+            (p['prompt_id'] ?? p['request_id'] ?? p['id'] ?? 'approval-$seq')
+                .toString();
+        unawaited(
+          _client.gateway
+              .approvalReceived(reqId, sessionId: sid)
+              .catchError((_) => const <String, dynamic>{}),
+        );
+        final rawChoices = p['choices'];
+        final choices = rawChoices is List
+            ? rawChoices.map((e) => e.toString()).toList(growable: false)
+            : <String>[
+                'once',
+                if (p['allow_session'] != false) 'session',
+                if (p['allow_permanent'] == true) 'always',
+                'deny',
+              ];
+        _registerCanonicalPromptNotification(
+          id: reqId,
+          kind: 'approval',
+          event: HermesServerRequestMethods.approval,
+          sessionId: sid,
+          payload: <String, dynamic>{
+            'requestId': reqId,
+            'promptId': reqId,
+            if (sid != null) 'sessionId': sid,
+            'command': (p['command'] ?? p['description'] ?? '').toString(),
+            'description': (p['description'] ?? p['why'] ?? '').toString(),
+            'toolName': (p['tool_name'] ?? p['kind'] ?? 'terminal').toString(),
+            'kind': (p['kind'] ?? 'approval').toString(),
+            if (p['path'] != null) 'path': p['path'].toString(),
+            if (p['risk'] != null) 'risk': p['risk'].toString(),
+            if (p['why'] != null) 'why': p['why'].toString(),
+            if (p['file_diff'] != null) 'fileDiff': p['file_diff'],
+            'allowPermanent': p['allow_permanent'] == true,
+            'allowSession': p['allow_session'] != false,
+            'choices': choices,
+            'hermesMethod': HermesNotificationMethods.approvalRequest,
+          },
+        );
+        return;
+
+      case HermesNotificationMethods.clarifyRequest:
+        final reqId =
+            (p['prompt_id'] ?? p['request_id'] ?? p['id'] ?? 'clarify-$seq')
+                .toString();
+        final rawQuestions = p['questions'];
+        final questions = <Map<String, dynamic>>[];
+        if (rawQuestions is List) {
+          for (var i = 0; i < rawQuestions.length; i++) {
+            final item = rawQuestions[i];
+            if (item is! Map) continue;
+            final q = Map<String, dynamic>.from(item);
+            final options = q['options'] ?? q['choices'];
+            questions.add(<String, dynamic>{
+              'id': (q['id'] ?? q['question_id'] ?? 'q_$i').toString(),
+              'question':
+                  (q['question'] ?? q['prompt'] ?? q['text'] ?? '').toString(),
+              'header': (q['header'] ?? q['title'] ?? '').toString(),
+              'multiSelect': q['multi_select'] == true ||
+                  q['multiSelect'] == true ||
+                  q['type'] == 'multi_select',
+              'allowFreeText':
+                  q['allow_free_text'] != false && q['free_text'] != false,
+              if (options is List) 'options': options,
+            });
+          }
+        }
+        _registerCanonicalPromptNotification(
+          id: reqId,
+          kind: 'user_questions',
+          event: HermesServerRequestMethods.clarify,
+          sessionId: sid,
+          payload: <String, dynamic>{
+            'requestId': reqId,
+            'promptId': reqId,
+            if (sid != null) 'sessionId': sid,
+            'questions': questions,
+            if (p['execution_generation'] != null)
+              'executionGeneration': p['execution_generation'],
+            'hermesMethod': HermesNotificationMethods.clarifyRequest,
+          },
+        );
+        return;
+
+      case HermesNotificationMethods.approvalSettled:
+      case HermesNotificationMethods.clarifySettled:
       case HermesNotificationMethods.requestCancel:
       case HermesNotificationMethods.approvalCancelled:
-        final reqId = (p['request_id'] ?? p['id'])?.toString();
+        final reqId = (p['prompt_id'] ?? p['request_id'] ?? p['id'])?.toString();
         if (reqId != null && reqId.isNotEmpty) {
           final removed = _pendingById.remove(reqId);
-          if (removed != null && !removed.completer.isCompleted) {
-            removed.completer.complete(const <String, dynamic>{
+          if (removed?.completer != null && !removed!.completer!.isCompleted) {
+            removed.completer!.complete(const <String, dynamic>{
               'outcome': 'cancelled',
               'choice': 'deny',
             });
@@ -919,7 +1129,7 @@ class HermesKernelStream implements AgentKernelStream {
               data: <String, dynamic>{
                 'id': reqId,
                 if (sid != null) 'sessionId': sid,
-                'reason': 'cancelled',
+                'reason': (p['reason'] ?? p['choice'] ?? 'settled').toString(),
               },
             ),
           );
@@ -1103,7 +1313,21 @@ class HermesKernelStream implements AgentKernelStream {
     if ((added || force) && channel.startsWith('session:')) {
       final sid = channel.substring('session:'.length).trim();
       if (sid.isNotEmpty) {
-        _client.gateway.trackSession(sid, profile: defaultProfile);
+        final sessionProfile = profileForSession?.call(sid) ?? defaultProfile;
+        _client.gateway.trackSession(sid, profile: sessionProfile);
+        // Real Hermes requires `session.resume` to attach a WS client to an
+        // existing session's live event stream and capture execution_generation.
+        if (_client.gateway.isConnected) {
+          unawaited(
+            _client.sessions
+                .resumeSessionRpc(
+                  sid,
+                  profile: sessionProfile,
+                  omitMessages: true,
+                )
+                .catchError((_) => const <String, dynamic>{}),
+          );
+        }
       }
     }
   }
@@ -1182,8 +1406,8 @@ class HermesKernelStream implements AgentKernelStream {
     if (_disposed) return;
     _disposed = true;
     for (final p in _pendingById.values) {
-      if (!p.completer.isCompleted) {
-        p.completer.complete(const <String, dynamic>{
+      if (p.completer != null && !p.completer!.isCompleted) {
+        p.completer!.complete(const <String, dynamic>{
           'outcome': 'cancelled',
           'choice': 'deny',
         });
@@ -1248,6 +1472,7 @@ class HermesKernelClient
     _stream = HermesKernelStream(
       client: _client,
       defaultProfile: _activeProfile,
+      profileForSession: _profileForSession,
       onPendingInteractionsChanged: () {},
       onToolOutputCached: (sid, callId, output) {
         _toolOutputCache['$sid::$callId'] = output;
@@ -1305,9 +1530,21 @@ class HermesKernelClient
 
   final Map<String, String> _toolOutputCache = <String, String>{};
   final Map<String, String> _workspaceCwdById = <String, String>{};
+  final Map<String, String> _sessionProfileById = <String, String>{};
   Capabilities? _cachedCapabilities;
   HermesDiscoveryResult? _lastDiscovery;
   int _terminalSeq = 0;
+
+  static const List<String> _backgroundSessionSources = <String>[
+    'cron',
+    'subagent',
+    'tool',
+    'oneshot',
+    'kanban',
+  ];
+
+  String? _profileForSession(String sessionId) =>
+      _sessionProfileById[sessionId] ?? _activeProfile;
 
   // Strongly-typed extension handles for Milestone 4 panels
   HermesClient get rawClient => _client;
@@ -1775,37 +2012,142 @@ class HermesKernelClient
     bool includeArchived = false,
   }) async {
     return _wrapErrors(() async {
-      // Try Hermes packed sidebar first when no specific filters are passed,
-      // falling back cleanly to `GET /api/sessions` (with ETag/304 cache).
-      if (workspaceId == null && !includeArchived) {
-        try {
-          final sidebar = await _client.transport.requestCachedJson(
-            '/api/profiles/sessions/sidebar',
-          );
-          final rawRecents =
-              sidebar.data['recents'] ?? sidebar.data['sessions'];
-          // Real `hermes_cli/web_routers/profiles.py` returns
-          // `{"recents": {"sessions": [...]}, "cron": {"sessions": [...]}, ...}`.
-          final Object? sessionRows = rawRecents is Map
-              ? (rawRecents['sessions'] ?? rawRecents['items'])
-              : rawRecents;
-          if (sessionRows is List && sessionRows.isNotEmpty) {
-            return asJsonMapList(sessionRows)
-                .map(HermesSession.fromJson)
-                .map(_mapSessionSummary)
-                .toList(growable: false);
+      final byId = <String, HermesSession>{};
+      final cronFallback = <HermesSession>[];
+
+      void absorbSessions(
+        List<HermesSession> rows, {
+        bool isCronBucket = false,
+      }) {
+        for (final s in rows) {
+          if (s.id.isEmpty || s.hidden || s.isInternalChild) continue;
+          if (s.profile.trim().isNotEmpty) {
+            _sessionProfileById[s.id] = s.profile.trim();
           }
-        } on HermesException catch (e) {
-          if (e.isUnauthorized || e.isForbidden) rethrow;
+          if (isCronBucket) {
+            cronFallback.add(s);
+          } else {
+            byId.putIfAbsent(s.id, () => s);
+          }
         }
       }
 
-      final cached = await _client.sessions.listSessions(
-        profile: _activeProfile,
-        projectId: workspaceId,
-        archived: includeArchived ? null : false,
+      List<HermesSession> parseSlice(Object? rawSlice) {
+        final Object? rows = rawSlice is Map
+            ? (rawSlice['sessions'] ?? rawSlice['items'])
+            : rawSlice;
+        if (rows is! List) return const <HermesSession>[];
+        return asJsonMapList(rows)
+            .map(HermesSession.fromJson)
+            .where((s) => s.id.isNotEmpty)
+            .toList(growable: false);
+      }
+
+      // 1. Primary path (matches official Hermes Desktop & Mobile):
+      //    `GET /api/profiles/sessions/sidebar?recents_profile=all&recents_limit=100&recents_exclude=cron,subagent,tool,oneshot,kanban`
+      //    This returns ALL user chats across all profiles (`recents` + `messaging`)
+      //    without letting automated cron/background runs drown out real chats.
+      var sidebarOk = false;
+      try {
+        final sidebarResp = await _client.profiles.getSidebar(
+          recentsProfile: 'all',
+          recentsLimit: 100,
+          recentsExclude: _backgroundSessionSources,
+          cronLimit: 15,
+          messagingLimit: 50,
+          messagingExclude: const <String>['cron', 'subagent', 'tool', 'oneshot'],
+        );
+        final sidebar = sidebarResp.data;
+        sidebarOk = true;
+        absorbSessions(parseSlice(sidebar['recents']));
+        absorbSessions(parseSlice(sidebar['messaging']));
+        // Older/flat response compatibility
+        if (byId.isEmpty && sidebar['sessions'] is List) {
+          absorbSessions(parseSlice(sidebar['sessions']));
+        }
+        absorbSessions(parseSlice(sidebar['cron']), isCronBucket: true);
+      } on HermesException catch (e) {
+        if (e.isUnauthorized || e.isForbidden) rethrow;
+      }
+
+      // 2. When includeArchived is true (GrassBag default), also fetch archived
+      //    user chats across all profiles via `GET /api/profiles/sessions`.
+      if (includeArchived && sidebarOk) {
+        try {
+          final archivedRows = await _client.sessions.listProfileSessions(
+            profile: 'all',
+            order: 'recent',
+            archivedMode: 'only',
+            excludeSources: _backgroundSessionSources,
+            limit: 100,
+          );
+          absorbSessions(archivedRows.data);
+        } on HermesException catch (e) {
+          if (e.isUnauthorized || e.isForbidden) rethrow;
+        } catch (_) {}
+      }
+
+      // 3. Fallback when sidebar failed or returned zero user chats:
+      //    try cross-profile `/api/profiles/sessions`, then profile-scoped `/api/sessions`.
+      if (byId.isEmpty) {
+        try {
+          final allProfileRows = await _client.sessions.listProfileSessions(
+            profile: 'all',
+            order: 'recent',
+            archivedMode: includeArchived ? 'include' : 'exclude',
+            excludeSources: _backgroundSessionSources,
+            limit: 200,
+          );
+          absorbSessions(allProfileRows.data);
+        } on HermesException catch (e) {
+          if (e.isUnauthorized || e.isForbidden) rethrow;
+        } catch (_) {}
+      }
+
+      if (byId.isEmpty) {
+        try {
+          final cached = await _client.sessions.listSessions(
+            profile: _activeProfile,
+            projectId: workspaceId,
+            order: 'recent',
+            archivedMode: includeArchived ? 'include' : 'exclude',
+            excludeSources: _backgroundSessionSources,
+            limit: 200,
+          );
+          absorbSessions(cached.data);
+        } on HermesException catch (e) {
+          if (e.isUnauthorized || e.isForbidden) rethrow;
+          if (!sidebarOk) rethrow;
+        }
+      }
+
+      // 4. Only surface cron runs in the main list if the host truly has ZERO
+      //    normal/messaging user sessions so a brand-new host isn't blank.
+      if (byId.isEmpty && cronFallback.isNotEmpty) {
+        for (final s in cronFallback) {
+          byId.putIfAbsent(s.id, () => s);
+        }
+      }
+
+      Iterable<HermesSession> filtered = byId.values;
+      if (!includeArchived) {
+        filtered = filtered.where((s) => !s.archived);
+      }
+      if (workspaceId != null && workspaceId.trim().isNotEmpty) {
+        final targetWs = workspaceId.trim();
+        final wsCwd = _workspaceCwdById[targetWs];
+        filtered = filtered.where(
+          (s) =>
+              s.projectId == targetWs ||
+              (wsCwd != null && wsCwd.isNotEmpty && s.cwd == wsCwd),
+        );
+      }
+
+      final summaries = filtered.map(_mapSessionSummary).toList(growable: false);
+      summaries.sort(
+        (a, b) => (b.updatedAt ?? 0).compareTo(a.updatedAt ?? 0),
       );
-      return cached.data.map(_mapSessionSummary).toList(growable: false);
+      return summaries;
     });
   }
 
@@ -1870,7 +2212,17 @@ class HermesKernelClient
                 '')
             .toString();
         if (sid.isNotEmpty) {
-          _client.gateway.trackSession(sid, profile: _activeProfile);
+          final gen = asIntOrNull(res['execution_generation']);
+          final rev = asIntOrNull(res['revision']);
+          if (_activeProfile != null && _activeProfile!.isNotEmpty) {
+            _sessionProfileById[sid] = _activeProfile!;
+          }
+          _client.gateway.trackSession(
+            sid,
+            profile: _activeProfile,
+            executionGeneration: gen,
+            revision: rev,
+          );
           return SessionSummary(
             id: sid,
             title: title?.trim().isNotEmpty == true ? title!.trim() : '新对话',
@@ -1930,7 +2282,7 @@ class HermesKernelClient
           title: title,
           archived: archived,
           pinned: pinned,
-          profile: _activeProfile,
+          profile: _profileForSession(sessionId),
         ),
       );
 
@@ -1941,10 +2293,12 @@ class HermesKernelClient
     String? ephemeralLease,
   }) =>
       _wrapErrors(() async {
+        final sessionProfile = _profileForSession(sessionId);
         _client.gateway.untrackSession(sessionId);
+        _sessionProfileById.remove(sessionId);
         return _client.sessions.deleteSession(
           sessionId,
-          profile: _activeProfile,
+          profile: sessionProfile,
         );
       });
 
@@ -1964,38 +2318,54 @@ class HermesKernelClient
     Set<String> checkRequestIds = const <String>{},
   }) async {
     return _wrapErrors(() async {
-      // Resolve compacted lineage descendant when available.
-      var effectiveSessionId = sessionId;
-      try {
-        final desc = await _client.transport.requestJson(
-          'GET',
-          '/api/sessions/${Uri.encodeComponent(sessionId)}/latest-descendant',
+      // CRITICAL: Always resolve the session's owning profile so cross-profile
+      // sessions never 404, and ALWAYS return `sessionId` verbatim (replacing
+      // it with a descendant ID causes AppState's session-mismatch guard to
+      // reject the load and render a blank chat screen!). Real Hermes
+      // `GET /api/sessions/{id}/messages` already includes compression lineage
+      // server-side via `include_lineage=True`.
+      final sessionProfile = _profileForSession(sessionId);
+      final beforeCursor = before != null ? int.tryParse(before) : null;
+
+      final page = await _client.sessions.getMessagesPage(
+        sessionId,
+        profile: sessionProfile,
+        limit: limit * 4,
+        beforeCursor: beforeCursor,
+        order: 'latest',
+        includeCompacted: true,
+      );
+
+      // Best-effort attach live WS stream & execution_generation on initial open.
+      if (beforeCursor == null && _client.gateway.isConnected) {
+        unawaited(
+          _client.sessions
+              .resumeSessionRpc(
+                sessionId,
+                profile: sessionProfile,
+                omitMessages: true,
+              )
+              .catchError((_) => const <String, dynamic>{}),
         );
-        final latestId = (desc['session_id'] ?? desc['descendant_id'] ?? '')
-            .toString()
-            .trim();
-        if (latestId.isNotEmpty) {
-          effectiveSessionId = latestId;
-        }
-      } on HermesException catch (e) {
-        if (!e.isNotFound) rethrow;
       }
 
-      final cached = await _client.sessions.getMessages(
-        effectiveSessionId,
-        profile: _activeProfile,
-        limit: limit * 4,
+      final turns = _foldHermesMessagesToTurns(
+        page.messages,
+        sessionId: sessionId,
+        onToolOutputCached: (callId, output) {
+          _toolOutputCache['$sessionId::$callId'] = output;
+        },
       );
-      final turns = _foldHermesMessagesToTurns(cached.data);
       Map<String, dynamic>? projections;
       if (withProjections) {
-        projections = await getSessionProjections(effectiveSessionId)
+        projections = await getSessionProjections(sessionId)
             .catchError((_) => const <String, dynamic>{});
       }
       return TurnsPage(
-        sessionId: effectiveSessionId,
+        sessionId: sessionId,
         turns: turns,
-        hasMore: false,
+        hasMore: page.hasMore,
+        nextCursor: page.nextCursor?.toString(),
         projections: (projections != null && projections.isNotEmpty)
             ? projections
             : null,
@@ -2019,7 +2389,7 @@ class HermesKernelClient
         () => _client.sessions.getMessageByRowId(
           sessionId,
           rowId,
-          profile: _activeProfile,
+          profile: _profileForSession(sessionId),
         ),
       );
       return <String, dynamic>{'output': msg.content, 'callId': callId};
@@ -2048,7 +2418,8 @@ class HermesKernelClient
     String? ephemeralLease,
   }) async {
     return _wrapErrors(() async {
-      _client.gateway.trackSession(sessionId, profile: _activeProfile);
+      final sessionProfile = _profileForSession(sessionId);
+      _client.gateway.trackSession(sessionId, profile: sessionProfile);
 
       // Process multimodal attachments (upload via multipart or attach_bytes).
       final attachedRefs = <Map<String, dynamic>>[];
@@ -2063,14 +2434,14 @@ class HermesKernelClient
         return _client.gateway.steerSession(
           sessionId,
           text,
-          profile: _activeProfile,
+          profile: sessionProfile,
         );
       }
       if (mode == 'redirect') {
         return _client.gateway.redirectSession(
           sessionId,
           text,
-          profile: _activeProfile,
+          profile: sessionProfile,
         );
       }
       if (mode == 'btw') {
@@ -2082,7 +2453,11 @@ class HermesKernelClient
           });
         } on HermesException catch (e) {
           if (e.rpcCode == -32601) {
-            return _client.chat.sendBtw(sessionId, text, profile: _activeProfile);
+            return _client.chat.sendBtw(
+              sessionId,
+              text,
+              profile: sessionProfile,
+            );
           }
           rethrow;
         }
@@ -2099,7 +2474,7 @@ class HermesKernelClient
         'session_id': sessionId,
         'text': text,
         if (mode == 'queue') 'queued': true,
-        if (_activeProfile != null) 'profile': _activeProfile,
+        if (sessionProfile != null) 'profile': sessionProfile,
         if (attachedRefs.isNotEmpty) 'attachments': attachedRefs,
         if (clientRequestId != null && clientRequestId.isNotEmpty)
           'submission_id': clientRequestId,
@@ -2112,7 +2487,7 @@ class HermesKernelClient
             sessionId,
             text,
             attachments: attachedRefs.isEmpty ? null : attachedRefs,
-            profile: _activeProfile,
+            profile: sessionProfile,
           );
         }
         rethrow;
@@ -2694,11 +3069,12 @@ class HermesKernelClient
   @override
   Future<Map<String, dynamic>> getSessionProjections(String sessionId) async {
     return _wrapErrors(() async {
+      final sessionProfile = _profileForSession(sessionId);
       final values = <String, dynamic>{};
       try {
         final ctx = await _client.sessions.getContextBreakdown(
           sessionId,
-          profile: _activeProfile,
+          profile: sessionProfile,
         );
         if (ctx.contextWindow > 0 || ctx.totalTokens > 0) {
           values['tokenUsage'] = <String, dynamic>{
@@ -2713,7 +3089,7 @@ class HermesKernelClient
       try {
         final subs = await _client.ops.listSubagents(
           sessionId: sessionId,
-          profile: _activeProfile,
+          profile: sessionProfile,
         );
         if (subs.isNotEmpty) {
           values['subagents'] = <Map<String, dynamic>>[
@@ -3098,14 +3474,10 @@ class HermesKernelClient
     String? sessionId,
   }) =>
       _wrapErrors(
-        () => _client.files.callGitRoute(
-          'POST',
-          'review/unstage',
-          body: <String, dynamic>{
-            'cwd': _resolveWorkspacePath(workspaceId, null),
-            'paths': paths ?? const <String>[],
-            if (all) 'all': true,
-          },
+        () => _client.files.unstageGitReviewFiles(
+          cwd: _resolveWorkspacePath(workspaceId, null),
+          paths: paths ?? const <String>[],
+          profile: _activeProfile,
         ),
       );
 
@@ -3116,13 +3488,10 @@ class HermesKernelClient
     String? sessionId,
   }) =>
       _wrapErrors(
-        () => _client.files.callGitRoute(
-          'POST',
-          'review/revert',
-          body: <String, dynamic>{
-            'cwd': _resolveWorkspacePath(workspaceId, null),
-            'paths': paths,
-          },
+        () => _client.files.revertGitReviewFiles(
+          cwd: _resolveWorkspacePath(workspaceId, null),
+          paths: paths,
+          profile: _activeProfile,
         ),
       );
 
@@ -3148,13 +3517,10 @@ class HermesKernelClient
     String? sessionId,
   }) =>
       _wrapErrors(
-        () => _client.files.callGitRoute(
-          'POST',
-          'review/push',
-          body: <String, dynamic>{
-            'cwd': _resolveWorkspacePath(workspaceId, null),
-            if (remote != null) 'remote': remote,
-          },
+        () => _client.files.pushGitReview(
+          cwd: _resolveWorkspacePath(workspaceId, null),
+          remote: remote,
+          profile: _activeProfile,
         ),
       );
 
@@ -3166,14 +3532,11 @@ class HermesKernelClient
     String? sessionId,
   }) =>
       _wrapErrors(
-        () => _client.files.callGitRoute(
-          'POST',
-          'branch/switch',
-          body: <String, dynamic>{
-            'cwd': _resolveWorkspacePath(workspaceId, null),
-            'branch': branch,
-            if (create) 'create': true,
-          },
+        () => _client.files.switchGitBranch(
+          cwd: _resolveWorkspacePath(workspaceId, null),
+          branch: branch,
+          create: create,
+          profile: _activeProfile,
         ),
       );
 
@@ -3517,30 +3880,46 @@ class HermesKernelClient
       final provider = body['provider']?.toString().trim();
       final reasoning =
           (body['reasoningEffort'] ?? body['reasoning_effort'])?.toString().trim();
-      try {
-        return await _client.transport.requestJson(
-          'POST',
-          '/api/model/set',
-          query: _activeProfile != null
-              ? <String, String>{'profile': _activeProfile!}
-              : null,
-          body: <String, dynamic>{
-            'scope': 'main',
-            'provider': provider ?? '',
-            'model': model,
-            if (reasoning != null && reasoning.isNotEmpty)
-              'reasoning_effort': reasoning,
-          },
-        );
-      } on HermesException catch (e) {
-        if (!e.isNotFound) rethrow;
-        return _client.models.setModel(
-          model: model,
-          provider: provider,
-          reasoningEffort: reasoning,
-          profile: _activeProfile,
-        );
+      final sessionProfile =
+          sessionId.isNotEmpty ? _profileForSession(sessionId) : _activeProfile;
+
+      final res = await _client.models.setModel(
+        model: model,
+        provider: provider,
+        reasoningEffort: reasoning,
+        scope: 'main',
+        confirmExpensiveModel: true,
+        profile: sessionProfile,
+      );
+
+      // Best-effort sync live WS session model & reasoning immediately so the
+      // active conversation switches without needing a reconnect.
+      if (_client.gateway.isConnected && sessionId.isNotEmpty) {
+        if (model.isNotEmpty) {
+          unawaited(
+            _client.gateway
+                .requestMap('config.set', <String, dynamic>{
+                  'session_id': sessionId,
+                  'key': 'model',
+                  'value': model,
+                  'confirm_expensive_model': true,
+                })
+                .catchError((_) => const <String, dynamic>{}),
+          );
+        }
+        if (reasoning != null && reasoning.isNotEmpty) {
+          unawaited(
+            _client.gateway
+                .requestMap('config.set', <String, dynamic>{
+                  'session_id': sessionId,
+                  'key': 'reasoning',
+                  'value': reasoning,
+                })
+                .catchError((_) => const <String, dynamic>{}),
+          );
+        }
       }
+      return res;
     });
   }
 
@@ -4304,13 +4683,68 @@ class HermesKernelClient
     return DateTime.tryParse(clean)?.millisecondsSinceEpoch;
   }
 
+  static String? _sourceBadgeLabel(String? source) {
+    final clean = (source ?? '').trim().toLowerCase();
+    if (clean.isEmpty ||
+        clean == 'cli' ||
+        clean == 'tui' ||
+        clean == 'gui' ||
+        clean == 'web' ||
+        clean == 'mobile' ||
+        clean == 'desktop' ||
+        clean == 'acp') {
+      return null;
+    }
+    return switch (clean) {
+      'cron' => '定时任务',
+      'telegram' => 'Telegram',
+      'discord' => 'Discord',
+      'slack' => 'Slack',
+      'whatsapp' => 'WhatsApp',
+      'whatsapp_cloud' => 'WhatsApp Cloud',
+      'signal' => 'Signal',
+      'matrix' => 'Matrix',
+      'teams' => 'Teams',
+      'line' => 'LINE',
+      'email' => 'Email',
+      'sms' => 'SMS',
+      'subagent' => '子代理',
+      _ => clean,
+    };
+  }
+
   static SessionSummary _mapSessionSummary(HermesSession s) {
     final updatedMs = _parseHermesTimestampMs(s.updatedAt) ??
         _parseHermesTimestampMs(s.createdAt);
+    final raw = Map<String, dynamic>.from(s.raw);
+    if (s.profile.isNotEmpty && !raw.containsKey('profile')) {
+      raw['profile'] = s.profile;
+    }
+    if (s.source.isNotEmpty && !raw.containsKey('source')) {
+      raw['source'] = s.source;
+    }
+    final title = s.displayTitle.isNotEmpty ? s.displayTitle : '新对话';
+    final profileClean = s.profile.trim();
+    final profileTag = (profileClean.isNotEmpty &&
+            profileClean.toLowerCase() != 'default')
+        ? profileClean
+        : null;
+    final sourceTag = _sourceBadgeLabel(s.source);
+    final metaParts = <String>[
+      if (profileTag != null) profileTag,
+      if (sourceTag != null) sourceTag,
+    ];
+    String? wsName;
+    if (metaParts.isNotEmpty) {
+      wsName = metaParts.join(' · ');
+    }
     return SessionSummary(
       id: s.id,
-      title: s.title.trim().isNotEmpty ? s.title.trim() : '新对话',
+      title: title,
+      workspaceId: s.projectId,
+      workspaceName: wsName,
       cwd: s.cwd,
+      agentPreset: s.profile,
       lastModelProvider: s.provider,
       lastModelId: s.model,
       updatedAt: updatedMs,
@@ -4318,7 +4752,7 @@ class HermesKernelClient
       pinned: s.pinned,
       running: s.running,
       unread: s.unread,
-      raw: s.raw,
+      raw: raw,
     );
   }
 
@@ -4327,17 +4761,33 @@ class HermesKernelClient
         'sessionId': s.id,
         'title': s.title,
         if (s.workspaceId != null) 'workspaceId': s.workspaceId,
+        if (s.workspaceName != null) 'workspaceName': s.workspaceName,
         if (s.cwd != null) 'cwd': s.cwd,
+        if (s.agentPreset != null) 'agentPreset': s.agentPreset,
+        if (s.lastModelProvider != null || s.lastModelId != null)
+          'projections': <String, dynamic>{
+            'values': <String, dynamic>{
+              'modelSelection': <String, dynamic>{
+                if (s.lastModelProvider != null)
+                  'provider': s.lastModelProvider,
+                if (s.lastModelId != null) 'model': s.lastModelId,
+              },
+            },
+          },
         if (s.updatedAt != null) 'updatedAt': s.updatedAt,
         'archived': s.archived,
         'pinned': s.pinned,
         'running': s.running,
         'unread': s.unread,
+        if (s.raw['profile'] != null) 'profile': s.raw['profile'],
+        if (s.raw['source'] != null) 'source': s.raw['source'],
       };
 
   static List<NormalizedTurn> _foldHermesMessagesToTurns(
-    List<HermesMessage> messages,
-  ) {
+    List<HermesMessage> messages, {
+    String? sessionId,
+    void Function(String callId, String output)? onToolOutputCached,
+  }) {
     final turns = <NormalizedTurn>[];
     NormalizedUserMessage? currentUser;
     String? currentTurnId;
@@ -4369,7 +4819,10 @@ class HermesKernelClient
     }
 
     for (final m in messages) {
+      if (m.displayKind == 'hidden') continue;
       final role = m.role.toLowerCase();
+      if (role == 'system') continue;
+
       if (role == 'user') {
         flushTurn();
         final createdAt = _parseHermesTimestampMs(m.createdAt);
@@ -4391,6 +4844,22 @@ class HermesKernelClient
             ),
           );
         }
+        // When an assistant message carries BOTH text AND tool_calls, treat
+        // the interim prose before tool calls as a reasoning/prose step so it
+        // renders in chronological order above the tool cards rather than
+        // colliding with the final reply.
+        final hasTools = m.toolCalls.isNotEmpty;
+        if (hasTools && m.content.trim().isNotEmpty) {
+          final interim = m.content.trim();
+          steps.add(
+            ReasoningStep(
+              id: 'prose-${m.id.isNotEmpty ? m.id : steps.length}',
+              text: interim,
+              collapsedPreview: interim.split('\n').first,
+              role: 'prose',
+            ),
+          );
+        }
         for (final tc in m.toolCalls) {
           final callId =
               (tc['id'] ?? tc['tool_call_id'] ?? 'tc-${steps.length}').toString();
@@ -4405,13 +4874,16 @@ class HermesKernelClient
             ),
           );
         }
-        if (m.content.trim().isNotEmpty) {
+        if (!hasTools && m.content.trim().isNotEmpty) {
           if (assistantBuf.isNotEmpty) assistantBuf.write('\n\n');
           assistantBuf.write(m.content);
           lastAssistantId = m.id;
         }
       } else if (role == 'tool') {
         final callId = m.toolCallId ?? m.id;
+        if (m.content.isNotEmpty && callId.isNotEmpty) {
+          onToolOutputCached?.call(callId, m.content);
+        }
         final existingIdx =
             steps.indexWhere((s) => s is ToolStep && s.callId == callId);
         final summary = m.content.length > 240

@@ -354,7 +354,8 @@ class HermesProviderCodec implements ProviderCodecPort {
 
   /// Translates Hermes `/api/model/options`, `/api/model/info`, `/api/model/auxiliary`,
   /// `/api/model/moa`, and `/api/providers/custom-endpoints` payloads into GrassBag's
-  /// unified `getModels()` catalog map (`providers`, `active`, `auxiliary`, `moa`).
+  /// unified `getModels()` catalog map (`catalog: {groups, routableProviders, default}`,
+  /// plus `providers`, `current`, `auxiliary`, `moa`, `customEndpoints`).
   Map<String, dynamic> buildModelCatalogPayload({
     required Map<String, dynamic> optionsRaw,
     Map<String, dynamic> infoRaw = const <String, dynamic>{},
@@ -364,8 +365,21 @@ class HermesProviderCodec implements ProviderCodecPort {
   }) {
     final grouped = <String, List<Map<String, dynamic>>>{};
     final displayNames = <String, String>{};
+    final routableSet = <String>{};
+    final providerMeta = <String, Map<String, dynamic>>{};
 
-    void addModel(String providerId, Map<String, dynamic> rawModel) {
+    String labelForEffort(String id) {
+      for (final level in kCanonicalReasoningLevels) {
+        if (level.$1 == id) return level.$2;
+      }
+      return id;
+    }
+
+    void addModel(
+      String providerId,
+      Map<String, dynamic> rawModel, {
+      Map<String, dynamic>? capabilityHint,
+    }) {
       final cleanProv = providerId.trim().isEmpty ? 'hermes' : providerId.trim();
       final modelId =
           (rawModel['id'] ?? rawModel['model'] ?? rawModel['name'] ?? '')
@@ -374,49 +388,112 @@ class HermesProviderCodec implements ProviderCodecPort {
       if (modelId.isEmpty) return;
       final list = grouped.putIfAbsent(cleanProv, () => <Map<String, dynamic>>[]);
       if (list.any((m) => m['id'] == modelId)) return;
-      final effortsRaw = rawModel['reasoning_efforts'] ??
-          rawModel['reasoningEfforts'] ??
-          rawModel['efforts'];
-      final supportsReasoning = rawModel['reasoning'] == true ||
-          rawModel['supports_reasoning'] == true ||
+
+      final merged = capabilityHint != null
+          ? <String, dynamic>{...capabilityHint, ...rawModel}
+          : rawModel;
+      final effortsRaw = merged['reasoning_efforts'] ??
+          merged['reasoningEfforts'] ??
+          merged['efforts'];
+      final canDisableReasoning = merged['can_disable_reasoning'] != false;
+      final supportsReasoning = merged['reasoning'] == true ||
+          merged['supports_reasoning'] == true ||
           (effortsRaw is List && effortsRaw.isNotEmpty) ||
           (effortsRaw is Map && effortsRaw.isNotEmpty);
-      final effortList = supportsReasoning
-          ? normalizeReasoningEffortMap(effortsRaw).keys.toList(growable: false)
-          : const <String>[];
+
+      List<Map<String, dynamic>> effortOptions = const <Map<String, dynamic>>[];
+      List<String> effortIds = const <String>[];
+      if (supportsReasoning) {
+        final normalized = normalizeReasoningEffortMap(effortsRaw);
+        final keys = <String>[
+          for (final k in normalized.keys)
+            if (k != 'off' || canDisableReasoning) k,
+        ];
+        effortIds = keys;
+        effortOptions = <Map<String, dynamic>>[
+          for (final k in keys)
+            <String, dynamic>{'id': k, 'name': labelForEffort(k)},
+        ];
+      }
+
+      final supportsImage = merged['vision'] == true ||
+          merged['supports_image'] == true ||
+          merged['multimodal'] == true;
+      final contextWindow = _asPositiveInt(
+        merged['context_window'] ?? merged['contextWindow'] ?? merged['context_length'],
+      );
+      final maxTokens = _asPositiveInt(
+        merged['max_tokens'] ?? merged['maxTokens'],
+      );
+
       list.add(<String, dynamic>{
         'id': modelId,
-        'name': (rawModel['display_name'] ?? rawModel['name'] ?? modelId).toString(),
+        'name': (merged['display_name'] ?? merged['name'] ?? modelId).toString(),
         'provider': cleanProv,
-        if (rawModel['context_window'] != null || rawModel['contextWindow'] != null)
-          'contextWindow':
-              rawModel['context_window'] ?? rawModel['contextWindow'],
-        if (rawModel['max_tokens'] != null || rawModel['maxTokens'] != null)
-          'maxTokens': rawModel['max_tokens'] ?? rawModel['maxTokens'],
-        'reasoning': supportsReasoning,
-        if (effortList.isNotEmpty) 'reasoningEfforts': effortList,
-        'supportsImage': rawModel['vision'] == true ||
-            rawModel['supports_image'] == true ||
-            rawModel['multimodal'] == true,
+        if (merged['description'] != null)
+          'description': merged['description'].toString(),
+        if (contextWindow != null) 'contextWindow': contextWindow,
+        if (maxTokens != null) 'maxTokens': maxTokens,
+        'inputModalities': <String>['text', if (supportsImage) 'image'],
+        'supportsImage': supportsImage,
+        if (supportsReasoning)
+          'reasoning': <String, dynamic>{
+            'supported': true,
+            'efforts': effortOptions,
+            if (effortIds.contains('medium'))
+              'defaultEffort': 'medium'
+            else if (effortIds.isNotEmpty)
+              'defaultEffort': effortIds.first,
+          },
+        if (effortIds.isNotEmpty) 'reasoningEfforts': effortIds,
       });
     }
 
-    // 1. Parse `providers` (list or map) from /api/model/options
+    // 1. Parse `providers` (real `GET /api/model/options` list or map)
     final rawProviders = optionsRaw['providers'];
     if (rawProviders is List) {
       for (final p in rawProviders) {
         if (p is! Map) continue;
-        final pid = (p['id'] ?? p['name'] ?? p['provider'] ?? '').toString().trim();
+        final pm = Map<String, dynamic>.from(p);
+        // Real `hermes_cli/inventory.py::build_model_options_payload` uses `slug` + `name`!
+        final pid = (pm['slug'] ?? pm['id'] ?? pm['provider'] ?? pm['name'] ?? '')
+            .toString()
+            .trim();
         if (pid.isEmpty) continue;
         displayNames[pid] =
-            (p['display_name'] ?? p['label'] ?? p['name'] ?? pid).toString();
-        final models = p['models'];
+            (pm['name'] ?? pm['display_name'] ?? pm['label'] ?? pid).toString();
+        final isConfigured = pm['authenticated'] == true ||
+            pm['configured'] == true ||
+            pm['is_current'] == true ||
+            pm['is_user_defined'] == true;
+        if (isConfigured) {
+          routableSet.add(pid);
+        }
+        providerMeta[pid] = pm;
+
+        final rawCaps = pm['capabilities'];
+        final capsMap = rawCaps is Map
+            ? <String, Map<String, dynamic>>{
+                for (final e in rawCaps.entries)
+                  if (e.value is Map)
+                    e.key.toString(): Map<String, dynamic>.from(e.value as Map),
+              }
+            : const <String, Map<String, dynamic>>{};
+
+        final models = pm['models'];
         if (models is List) {
           for (final m in models) {
             if (m is Map) {
-              addModel(pid, Map<String, dynamic>.from(m));
+              final mm = Map<String, dynamic>.from(m);
+              final mid = (mm['id'] ?? mm['model'] ?? mm['name'] ?? '').toString().trim();
+              addModel(pid, mm, capabilityHint: capsMap[mid]);
             } else if (m is String && m.trim().isNotEmpty) {
-              addModel(pid, <String, dynamic>{'id': m.trim()});
+              final mid = m.trim();
+              addModel(
+                pid,
+                <String, dynamic>{'id': mid},
+                capabilityHint: capsMap[mid],
+              );
             }
           }
         }
@@ -426,9 +503,14 @@ class HermesProviderCodec implements ProviderCodecPort {
         final pid = entry.key.toString().trim();
         final v = entry.value;
         if (v is Map) {
+          final vm = Map<String, dynamic>.from(v);
           displayNames[pid] =
-              (v['display_name'] ?? v['label'] ?? v['name'] ?? pid).toString();
-          final models = v['models'];
+              (vm['name'] ?? vm['display_name'] ?? vm['label'] ?? pid).toString();
+          if (vm['authenticated'] != false && vm['configured'] != false) {
+            routableSet.add(pid);
+          }
+          providerMeta[pid] = vm;
+          final models = vm['models'];
           if (models is List) {
             for (final m in models) {
               if (m is Map) {
@@ -439,6 +521,7 @@ class HermesProviderCodec implements ProviderCodecPort {
             }
           }
         } else if (v is List) {
+          routableSet.add(pid);
           for (final m in v) {
             if (m is Map) {
               addModel(pid, Map<String, dynamic>.from(m));
@@ -457,11 +540,13 @@ class HermesProviderCodec implements ProviderCodecPort {
         if (m is Map) {
           final map = Map<String, dynamic>.from(m);
           final pid = (map['provider'] ?? 'hermes').toString();
+          routableSet.add(pid);
           addModel(pid, map);
         } else if (m is String && m.trim().isNotEmpty) {
           final rawId = m.trim();
           final slash = rawId.indexOf('/');
           final pid = slash > 0 ? rawId.substring(0, slash) : 'hermes';
+          routableSet.add(pid);
           addModel(pid, <String, dynamic>{'id': rawId});
         }
       }
@@ -471,6 +556,7 @@ class HermesProviderCodec implements ProviderCodecPort {
     for (final ep in customEndpoints) {
       final pid = (ep['id'] ?? ep['name'] ?? 'custom').toString().trim();
       if (pid.isEmpty) continue;
+      routableSet.add(pid);
       displayNames[pid] =
           (ep['display_name'] ?? ep['name'] ?? pid).toString().trim();
       final epModel = ep['model']?.toString().trim();
@@ -478,6 +564,7 @@ class HermesProviderCodec implements ProviderCodecPort {
         addModel(pid, <String, dynamic>{
           'id': epModel,
           'name': ep['model_name'] ?? epModel,
+          if (ep['context_length'] != null) 'context_window': ep['context_length'],
         });
       }
       final epModels = ep['models'];
@@ -494,6 +581,7 @@ class HermesProviderCodec implements ProviderCodecPort {
 
     // 4. Fold Mixture-of-Agents (MoA) virtual entry if enabled
     if (moaRaw['enabled'] == true) {
+      routableSet.add(nsMoa);
       displayNames[nsMoa] = 'Mixture of Agents (MoA)';
       final aggregator = (moaRaw['aggregator_model'] ?? 'moa/default').toString();
       addModel(nsMoa, <String, dynamic>{
@@ -503,48 +591,75 @@ class HermesProviderCodec implements ProviderCodecPort {
       });
     }
 
-    final activeModel =
-        (infoRaw['model'] ?? infoRaw['current_model'] ?? optionsRaw['current_model'])
-            ?.toString()
-            .trim();
-    final activeProvider =
-        (infoRaw['provider'] ?? infoRaw['current_provider'] ?? optionsRaw['current_provider'])
-            ?.toString()
-            .trim();
-    final activeReasoning =
-        (infoRaw['reasoning_effort'] ?? optionsRaw['reasoning_effort'])
-            ?.toString()
-            .trim();
+    final activeModel = (infoRaw['model'] ??
+            infoRaw['current_model'] ??
+            optionsRaw['model'] ??
+            optionsRaw['current_model'])
+        ?.toString()
+        .trim();
+    final activeProvider = (infoRaw['provider'] ??
+            infoRaw['current_provider'] ??
+            optionsRaw['provider'] ??
+            optionsRaw['current_provider'])
+        ?.toString()
+        .trim();
+    final activeReasoning = (infoRaw['reasoning_effort'] ??
+            optionsRaw['reasoning_effort'])
+        ?.toString()
+        .trim();
 
     if (activeModel != null && activeModel.isNotEmpty) {
       final pid = (activeProvider != null && activeProvider.isNotEmpty)
           ? activeProvider
           : (activeModel.contains('/') ? activeModel.split('/').first : 'hermes');
+      routableSet.add(pid);
       addModel(pid, <String, dynamic>{
         'id': activeModel,
+        if (infoRaw['context_length'] != null)
+          'context_window': infoRaw['context_length'],
         'reasoning': activeReasoning != null && activeReasoning.isNotEmpty,
       });
+    }
+
+    // Ensure every group with models is routable if nothing explicitly advertised `authenticated`.
+    if (routableSet.isEmpty) {
+      routableSet.addAll(grouped.keys);
     }
 
     final catalogGroups = <Map<String, dynamic>>[
       for (final entry in grouped.entries)
         <String, dynamic>{
+          'id': entry.key,
+          'name': displayNames[entry.key] ?? entry.key,
           'provider': entry.key,
           'displayName': displayNames[entry.key] ?? entry.key,
+          'configured': routableSet.contains(entry.key),
+          'authenticated': providerMeta[entry.key]?['authenticated'] == true ||
+              routableSet.contains(entry.key),
+          if (providerMeta[entry.key]?['api_url'] != null)
+            'base_url': providerMeta[entry.key]!['api_url'],
+          if (providerMeta[entry.key]?['key_env'] != null)
+            'api_key_env': providerMeta[entry.key]!['key_env'],
           'models': entry.value,
         },
     ];
 
+    final defaultSelection = <String, dynamic>{
+      if (activeProvider != null && activeProvider.isNotEmpty)
+        'provider': activeProvider,
+      if (activeModel != null && activeModel.isNotEmpty) 'model': activeModel,
+      if (activeReasoning != null && activeReasoning.isNotEmpty)
+        'reasoningEffort': activeReasoning,
+    };
+
     return <String, dynamic>{
       'providers': catalogGroups,
-      'catalog': catalogGroups,
-      'current': <String, dynamic>{
-        if (activeProvider != null && activeProvider.isNotEmpty)
-          'provider': activeProvider,
-        if (activeModel != null && activeModel.isNotEmpty) 'model': activeModel,
-        if (activeReasoning != null && activeReasoning.isNotEmpty)
-          'reasoningEffort': activeReasoning,
+      'catalog': <String, dynamic>{
+        'groups': catalogGroups,
+        'routableProviders': routableSet.toList(growable: false),
+        'default': defaultSelection,
       },
+      'current': defaultSelection,
       if (auxiliaryRaw.isNotEmpty) 'auxiliary': auxiliaryRaw,
       if (moaRaw.isNotEmpty) 'moa': moaRaw,
       if (customEndpoints.isNotEmpty) 'customEndpoints': customEndpoints,

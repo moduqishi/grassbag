@@ -107,6 +107,8 @@ class HermesGatewaySocket {
   final Map<String, int> _watermarks = {};
   final Map<String, String> _sessionEpochs = {};
   final Map<String, String> _sessionProfiles = {};
+  final Map<String, int> _sessionGenerations = {};
+  final Map<String, int> _sessionRevisions = {};
 
   HermesConnectionPhase _phase = HermesConnectionPhase.disconnected;
   HermesRawWebSocket? _socket;
@@ -139,6 +141,9 @@ class HermesGatewaySocket {
       Map<String, String>.unmodifiable(_sessionEpochs);
   Map<String, String> get sessionProfiles =>
       Map<String, String>.unmodifiable(_sessionProfiles);
+  bool get isCanonicalSessionAuthority => _lastReady?.sessionAuthority == true;
+  int? sessionGeneration(String sessionId) => _sessionGenerations[sessionId];
+  int? sessionRevision(String sessionId) => _sessionRevisions[sessionId];
 
   Stream<HermesConnectionPhase> get phases => _phaseController.stream;
   Stream<HermesGatewayEvent> get events => _eventsController.stream;
@@ -170,12 +175,14 @@ class HermesGatewaySocket {
   // Watermark & Session Tracking
   // ---------------------------------------------------------------------------
 
-  /// Registers or updates a session's watermark & profile for single-RTT replay.
+  /// Registers or updates a session's watermark, profile & canonical authority state.
   void trackSession(
     String sessionId, {
     int? watermark,
     String? epoch,
     String? profile,
+    int? executionGeneration,
+    int? revision,
   }) {
     if (watermark != null) {
       _watermarks[sessionId] = watermark;
@@ -187,6 +194,12 @@ class HermesGatewaySocket {
     }
     if (profile != null && profile.isNotEmpty) {
       _sessionProfiles[sessionId] = profile;
+    }
+    if (executionGeneration != null) {
+      _sessionGenerations[sessionId] = executionGeneration;
+    }
+    if (revision != null) {
+      _sessionRevisions[sessionId] = revision;
     }
   }
 
@@ -747,6 +760,21 @@ class HermesGatewaySocket {
           _watermarks[sid] = event.seq!;
         }
       }
+      final gen = event.executionGeneration ??
+          asIntOrNull(event.params['execution_generation'] ?? event.params['generation']);
+      if (gen != null) {
+        final prevGen = _sessionGenerations[sid];
+        if (prevGen == null || gen >= prevGen) {
+          _sessionGenerations[sid] = gen;
+        }
+      }
+      final rev = asIntOrNull(event.params['revision']);
+      if (rev != null) {
+        final prevRev = _sessionRevisions[sid];
+        if (prevRev == null || rev >= prevRev) {
+          _sessionRevisions[sid] = rev;
+        }
+      }
     }
 
     if (!_eventsController.isClosed) {
@@ -1093,30 +1121,46 @@ class HermesGatewaySocket {
     return requestMap('ping');
   }
 
-  Future<Map<String, dynamic>> interruptSession(String sessionId) =>
-      requestMap('session.interrupt', <String, dynamic>{'session_id': sessionId});
+  Future<Map<String, dynamic>> interruptSession(
+    String sessionId, {
+    int? executionGeneration,
+  }) {
+    final gen = executionGeneration ?? _sessionGenerations[sessionId];
+    return requestMap('session.interrupt', <String, dynamic>{
+      'session_id': sessionId,
+      if (gen != null) 'execution_generation': gen,
+    });
+  }
 
   Future<Map<String, dynamic>> steerSession(
     String sessionId,
     String text, {
     String? profile,
-  }) =>
-      requestMap('session.steer', <String, dynamic>{
-        'session_id': sessionId,
-        'text': text,
-        if (profile != null) 'profile': profile,
-      });
+    int? executionGeneration,
+  }) {
+    final gen = executionGeneration ?? _sessionGenerations[sessionId];
+    return requestMap('session.steer', <String, dynamic>{
+      'session_id': sessionId,
+      'text': text,
+      if (profile != null) 'profile': profile,
+      if (gen != null) 'execution_generation': gen,
+    });
+  }
 
   Future<Map<String, dynamic>> redirectSession(
     String sessionId,
     String text, {
     String? profile,
-  }) =>
-      requestMap('session.redirect', <String, dynamic>{
-        'session_id': sessionId,
-        'text': text,
-        if (profile != null) 'profile': profile,
-      });
+    int? executionGeneration,
+  }) {
+    final gen = executionGeneration ?? _sessionGenerations[sessionId];
+    return requestMap('session.redirect', <String, dynamic>{
+      'session_id': sessionId,
+      'text': text,
+      if (profile != null) 'profile': profile,
+      if (gen != null) 'execution_generation': gen,
+    });
+  }
 
   Future<Map<String, dynamic>> cancelPrompt(
     String sessionId, {
@@ -1163,33 +1207,69 @@ class HermesGatewaySocket {
     required String decision,
     String? sessionId,
     String? note,
-  }) =>
-      requestMap('approval.respond', <String, dynamic>{
-        'request_id': requestId,
-        'decision': decision,
-        if (sessionId != null) 'session_id': sessionId,
-        if (note != null) 'note': note,
+    int? executionGeneration,
+  }) {
+    final gen = executionGeneration ??
+        (sessionId != null ? _sessionGenerations[sessionId] : null);
+    if (isCanonicalSessionAuthority && sessionId != null && gen != null) {
+      return requestMap('approval.respond', <String, dynamic>{
+        'session_id': sessionId,
+        'execution_generation': gen,
+        'prompt_id': requestId,
+        'choice': decision,
       });
+    }
+    return requestMap('approval.respond', <String, dynamic>{
+      'request_id': requestId,
+      'prompt_id': requestId,
+      'choice': decision,
+      'decision': decision,
+      if (sessionId != null) 'session_id': sessionId,
+      if (gen != null) 'execution_generation': gen,
+      if (note != null) 'note': note,
+    });
+  }
 
   Future<Map<String, dynamic>> lockClarify(
     String requestId, {
     String? sessionId,
-  }) =>
-      requestMap('clarify.lock', <String, dynamic>{
-        'request_id': requestId,
-        if (sessionId != null) 'session_id': sessionId,
-      });
+    int? executionGeneration,
+  }) {
+    final gen = executionGeneration ??
+        (sessionId != null ? _sessionGenerations[sessionId] : null);
+    return requestMap('clarify.lock', <String, dynamic>{
+      'request_id': requestId,
+      'prompt_id': requestId,
+      if (sessionId != null) 'session_id': sessionId,
+      if (gen != null) 'execution_generation': gen,
+    });
+  }
 
   Future<Map<String, dynamic>> respondClarify(
     String requestId, {
     required Object answer,
     String? sessionId,
-  }) =>
-      requestMap('clarify.respond', <String, dynamic>{
-        'request_id': requestId,
-        'answer': answer,
-        if (sessionId != null) 'session_id': sessionId,
+    int? executionGeneration,
+  }) {
+    final gen = executionGeneration ??
+        (sessionId != null ? _sessionGenerations[sessionId] : null);
+    if (isCanonicalSessionAuthority && sessionId != null && gen != null) {
+      return requestMap('clarify.respond', <String, dynamic>{
+        'session_id': sessionId,
+        'execution_generation': gen,
+        'prompt_id': requestId,
+        'answers': answer,
       });
+    }
+    return requestMap('clarify.respond', <String, dynamic>{
+      'request_id': requestId,
+      'prompt_id': requestId,
+      'answer': answer,
+      'answers': answer,
+      if (sessionId != null) 'session_id': sessionId,
+      if (gen != null) 'execution_generation': gen,
+    });
+  }
 
   Future<Map<String, dynamic>> answerServerRequestRpc(
     String requestId,

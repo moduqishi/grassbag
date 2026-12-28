@@ -21,6 +21,8 @@ class HermesEcosystemExtensions
 
   final HermesClient _client;
   final String? Function() _getProfile;
+  final Map<String, String> _pairingPlatformById = <String, String>{};
+  final Map<String, String> _onboardingPlatformById = <String, String>{};
 
   late final KernelRemoteScreenPort remoteScreenPort =
       _HermesRemoteScreenPortImpl(
@@ -315,16 +317,20 @@ class HermesEcosystemExtensions
           .where((f) => f.key.isNotEmpty)
           .toList(growable: false);
 
+      final rawState =
+          (rawMap['status'] ?? rawMap['state'] ?? rawMap['gateway_state'] ?? '')
+              .toString()
+              .trim()
+              .toLowerCase();
       final connected = live?.connected == true ||
-          rawMap['status']?.toString().toLowerCase() == 'connected' ||
-          rawMap['status']?.toString().toLowerCase() == 'online';
+          rawState == 'connected' ||
+          rawState == 'online' ||
+          rawState == 'running';
       final enabled = live?.enabled == true || connected;
       final configured =
           rawMap['configured'] == true || rawMap['is_configured'] == true || connected;
-      final rawStatus =
-          (rawMap['status'] ?? '').toString().trim().toLowerCase();
-      final status = rawStatus.isNotEmpty
-          ? rawStatus
+      final status = rawState.isNotEmpty
+          ? rawState
           : (connected
               ? 'connected'
               : (configured
@@ -460,18 +466,28 @@ class HermesEcosystemExtensions
       params: params,
       profile: _profile,
     );
-    return _parseOnboardingSession(res, fallbackPlatformId: platformId);
+    final session = _parseOnboardingSession(res, fallbackPlatformId: platformId);
+    if (session.id.isNotEmpty) {
+      _onboardingPlatformById[session.id] = platformId;
+    }
+    return session;
   }
 
   @override
   Future<KernelPlatformOnboardingSession> pollPlatformOnboarding(
     String onboardingId,
   ) async {
+    final platformId = _onboardingPlatformById[onboardingId];
     final res = await _client.messaging.getPlatformOnboarding(
       onboardingId,
+      platformId: platformId ?? 'telegram',
       profile: _profile,
     );
-    return _parseOnboardingSession(res, fallbackId: onboardingId);
+    return _parseOnboardingSession(
+      res,
+      fallbackId: onboardingId,
+      fallbackPlatformId: platformId ?? '',
+    );
   }
 
   @override
@@ -479,18 +495,26 @@ class HermesEcosystemExtensions
     String onboardingId, {
     Map<String, dynamic>? params,
   }) async {
+    final platformId = _onboardingPlatformById[onboardingId];
     final res = await _client.messaging.applyPlatformOnboarding(
       onboardingId,
+      platformId: platformId ?? 'telegram',
       params: params,
       profile: _profile,
     );
-    return _parseOnboardingSession(res, fallbackId: onboardingId);
+    return _parseOnboardingSession(
+      res,
+      fallbackId: onboardingId,
+      fallbackPlatformId: platformId ?? '',
+    );
   }
 
   @override
   Future<void> cancelPlatformOnboarding(String onboardingId) async {
+    final platformId = _onboardingPlatformById.remove(onboardingId);
     await _client.messaging.cancelPlatformOnboarding(
       onboardingId,
+      platformId: platformId ?? 'telegram',
       profile: _profile,
     );
   }
@@ -528,11 +552,16 @@ class HermesEcosystemExtensions
       String fallbackStatus,
     ) {
       final code = (m['code'] ?? m['pairing_code'] ?? m['id'] ?? '').toString();
-      final id = (m['id'] ?? code).toString();
+      final id = (m['request_id'] ?? m['user_id'] ?? m['id'] ?? code).toString();
+      final platform = (m['platform'] ?? m['channel'] ?? 'unknown').toString();
+      if (platform != 'unknown') {
+        if (code.isNotEmpty) _pairingPlatformById[code] = platform;
+        if (id.isNotEmpty) _pairingPlatformById[id] = platform;
+      }
       return KernelPairingEntry(
         id: id,
         code: code,
-        platform: (m['platform'] ?? m['channel'] ?? 'unknown').toString(),
+        platform: platform,
         userLabel: asNonEmptyString(
               m['user_name'] ?? m['username'] ?? m['sender'] ?? m['user_id'],
             ) ??
@@ -557,16 +586,29 @@ class HermesEcosystemExtensions
 
   @override
   Future<void> approvePairing(String codeOrId) async {
-    await _client.messaging.approvePairing(codeOrId, profile: _profile);
+    await _client.messaging.approvePairing(
+      codeOrId,
+      platform: _pairingPlatformById[codeOrId],
+      profile: _profile,
+    );
   }
 
   @override
   Future<void> revokePairing(String codeOrId) async {
+    final platform = _pairingPlatformById[codeOrId];
     try {
-      await _client.messaging.revokePairing(codeOrId, profile: _profile);
+      await _client.messaging.revokePairing(
+        codeOrId,
+        platform: platform,
+        profile: _profile,
+      );
     } on HermesException catch (e) {
       if (e.isNotFound) {
-        await _client.messaging.rejectPairing(codeOrId, profile: _profile);
+        await _client.messaging.rejectPairing(
+          codeOrId,
+          platform: platform,
+          profile: _profile,
+        );
         return;
       }
       rethrow;
@@ -588,7 +630,9 @@ class HermesEcosystemExtensions
           ? <String, String>{'profile': _profile!}
           : null,
     );
-    final list = asJsonMapList(json['webhooks'] ?? json['items'] ?? json['data'])
+    final list = asJsonMapList(
+      json['subscriptions'] ?? json['webhooks'] ?? json['items'] ?? json['data'],
+    )
         .map(
           (m) => KernelWebhookEntry(
             name: (m['name'] ?? m['id'] ?? '').toString(),
@@ -787,26 +831,60 @@ class HermesEcosystemExtensions
       sinceSeq: sinceSeq,
       limit: limit,
     );
-    final raw = asJsonMapList(res['messages'] ?? res['entries'] ?? res['log']);
+    final raw = asJsonMapList(
+      res['events'] ?? res['messages'] ?? res['entries'] ?? res['log'],
+    );
     var maxSeq = asIntOrNull(res['last_seq'] ?? res['seq']) ?? (sinceSeq ?? 0);
     final msgs = <KernelGroupMessage>[];
     for (final m in raw) {
       final seq = asIntOrNull(m['seq']) ?? (maxSeq + 1);
       if (seq > maxSeq) maxSeq = seq;
+      // Real `groups.log` emits canonical events with nested `actor` and `payload`.
+      final actor = m['actor'] is Map ? asJsonMap(m['actor']) : const <String, dynamic>{};
+      final payload =
+          m['payload'] is Map ? asJsonMap(m['payload']) : const <String, dynamic>{};
+      final text = (payload['text'] ??
+              payload['message'] ??
+              m['text'] ??
+              m['content'] ??
+              m['body'] ??
+              '')
+          .toString();
+      if (text.isEmpty && m['kind'] != null && !m['kind'].toString().startsWith('message')) {
+        continue;
+      }
+      final kind = (m['kind'] ?? '').toString().toLowerCase();
+      final senderKind = (m['sender_kind'] ??
+              actor['kind'] ??
+              m['role'] ??
+              (kind == 'message.user' ? 'user' : 'agent'))
+          .toString()
+          .toLowerCase();
       msgs.add(
         KernelGroupMessage(
           seq: seq,
-          senderId: (m['sender_id'] ?? m['sender'] ?? m['author'] ?? 'agent')
+          senderId: (m['sender_id'] ??
+                  actor['id'] ??
+                  actor['profile'] ??
+                  m['sender'] ??
+                  m['author'] ??
+                  'agent')
               .toString(),
-          senderName: (m['sender_name'] ?? m['sender'] ?? m['author'] ?? '智能体')
+          senderName: (m['sender_name'] ??
+                  actor['display_name'] ??
+                  actor['profile'] ??
+                  m['sender'] ??
+                  m['author'] ??
+                  '智能体')
               .toString(),
-          text: (m['text'] ?? m['content'] ?? m['body'] ?? '').toString(),
-          senderKind: (m['sender_kind'] ?? m['role'] ?? 'agent')
-              .toString()
-              .toLowerCase(),
-          hostLabel: asNonEmptyString(m['host'] ?? m['machine']) ?? '',
+          text: text,
+          senderKind: senderKind,
+          hostLabel: asNonEmptyString(
+                m['host'] ?? actor['host'] ?? m['machine'],
+              ) ??
+              '',
           timestamp: asNonEmptyString(m['timestamp'] ?? m['created_at']) ?? '',
-          mentions: asStringList(m['mentions']),
+          mentions: asStringList(payload['mentions'] ?? m['mentions']),
         ),
       );
     }
@@ -897,20 +975,41 @@ class HermesEcosystemExtensions
 
   @override
   Future<KernelVoiceConfig> loadVoiceConfig() async {
-    final res = await _client.chat.getVoiceConfig(profile: _profile);
-    final mode = (res['mode'] ?? 'relay').toString().toLowerCase();
+    final res = await _client.chat
+        .getVoiceConfig(profile: _profile)
+        .catchError((_) => const <String, dynamic>{});
+    // Real `hermes_cli/web_routers/audio.py` returns
+    // `{ok, stt: {mode, provider, ...}, tts: {mode, provider, voice, ...}}`.
+    final sttMap = res['stt'] is Map ? asJsonMap(res['stt']) : const <String, dynamic>{};
+    final ttsMap = res['tts'] is Map ? asJsonMap(res['tts']) : const <String, dynamic>{};
+    final mode = (res['mode'] ?? sttMap['mode'] ?? 'relay').toString().toLowerCase();
+    final sttProvider = asNonEmptyString(
+          res['stt_provider'] ??
+              sttMap['provider'] ??
+              (res['stt'] is String ? res['stt'] : null),
+        ) ??
+        '内置流式 STT';
+    final ttsProvider = asNonEmptyString(
+          res['tts_provider'] ??
+              ttsMap['provider'] ??
+              (res['tts'] is String ? res['tts'] : null),
+        ) ??
+        '内置流式 TTS';
     return KernelVoiceConfig(
       mode: mode,
       serverHeldKeys: res['server_held_keys'] != false,
       lanDirectAvailable: res['lan_direct_available'] == true ||
           res['client_direct_voice'] == true ||
           mode == 'direct',
-      sttProvider: asNonEmptyString(res['stt_provider'] ?? res['stt']) ?? '内置流式 STT',
-      ttsProvider: asNonEmptyString(res['tts_provider'] ?? res['tts']) ?? '内置流式 TTS',
+      sttProvider: sttProvider,
+      ttsProvider: ttsProvider,
       defaultEngine:
           asNonEmptyString(res['default_engine'] ?? res['engine']) ?? 'gpt-live',
-      defaultVoice: asNonEmptyString(res['default_voice'] ?? res['voice']) ?? '',
-      sampleRate: asIntOrNull(res['sample_rate']) ?? 16000,
+      defaultVoice: asNonEmptyString(
+            res['default_voice'] ?? res['voice'] ?? ttsMap['voice'],
+          ) ??
+          '',
+      sampleRate: asIntOrNull(res['sample_rate'] ?? sttMap['sample_rate']) ?? 16000,
     );
   }
 
@@ -1185,26 +1284,46 @@ class _HermesRemoteScreenPortImpl implements KernelRemoteScreenPort {
   final Future<void> Function() _ensureGatewayConnected;
 
   KernelRemoteScreenStatus _parseDisplayStatus(Map<String, dynamic> res) {
+    // Real canonical `display.status` returns `lease: {holder: 'agent'|'human', ...}`
+    // and `geometry: '1280x800'`, `blocker`, `supported`, `installed`, `running`.
+    final lease = res['lease'] is Map ? asJsonMap(res['lease']) : const <String, dynamic>{};
     final ownerRaw = (res['control_owner'] ??
             res['lease_owner'] ??
+            lease['holder'] ??
             (res['human_control'] == true || res['lease_active'] == true
                 ? 'human'
                 : 'agent'))
         .toString()
         .toLowerCase();
     final isHuman = ownerRaw == 'human' || ownerRaw == 'user' || ownerRaw == 'operator';
+    var width = asIntOrNull(res['width']) ?? 1280;
+    var height = asIntOrNull(res['height']) ?? 800;
+    final geom = asNonEmptyString(res['geometry']);
+    if (geom != null && geom.contains('x')) {
+      final parts = geom.toLowerCase().split('x');
+      if (parts.length == 2) {
+        width = int.tryParse(parts[0].trim()) ?? width;
+        height = int.tryParse(parts[1].trim()) ?? height;
+      }
+    }
     return KernelRemoteScreenStatus(
       installed: res['installed'] != false,
       running: res['running'] == true ||
           res['status']?.toString().toLowerCase() == 'running',
-      width: asIntOrNull(res['width']) ?? 1280,
-      height: asIntOrNull(res['height']) ?? 800,
+      width: width,
+      height: height,
       controlOwner: isHuman ? 'human' : 'agent',
-      leaseHolder: asNonEmptyString(res['lease_holder'] ?? res['viewer_id']) ?? '',
+      leaseHolder: asNonEmptyString(
+            res['lease_holder'] ?? res['viewer_id'] ?? lease['holder'],
+          ) ??
+          '',
       leaseExpiresInSeconds:
           asIntOrNull(res['lease_expires_in'] ?? res['ttl_seconds']),
       activeViewers: asIntOrNull(res['active_viewers'] ?? res['viewers']) ?? 0,
-      detail: asNonEmptyString(res['detail'] ?? res['message']) ?? '',
+      detail: asNonEmptyString(
+            res['detail'] ?? res['message'] ?? res['blocker'] ?? lease['reason'],
+          ) ??
+          '',
     );
   }
 

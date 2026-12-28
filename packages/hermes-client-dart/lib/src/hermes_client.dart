@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -80,7 +81,7 @@ class HermesClient {
     chat = HermesChatApi(this.transport, auth, gateway);
     memory = HermesMemoryApi(this.transport);
     skills = HermesSkillsApi(this.transport);
-    cron = HermesCronApi(this.transport);
+    cron = HermesCronApi(this.transport, gateway);
     profiles = HermesProfilesApi(this.transport, gateway);
     models = HermesModelsApi(this.transport);
     tools = HermesToolsApi(this.transport);
@@ -146,19 +147,76 @@ class HermesSessionsApi {
     String? profile,
     String? projectId,
     bool? archived,
+    String? archivedMode,
+    String order = 'recent',
+    String? source,
+    List<String>? excludeSources,
+    int? minMessages,
+    int? limit,
+    int? offset,
+    bool background = false,
+  }) async {
+    // Real `hermes_cli/web_routers/sessions.py`:
+    //   order: created | recent (server default is "created" — always pass "recent"!)
+    //   archived: exclude | only | include
+    //   exclude_sources: comma-separated source names
+    final effectiveArchived = archivedMode ??
+        (archived == null ? null : (archived ? 'only' : 'exclude'));
+    final res = await _transport.requestCachedJson(
+      '/api/sessions',
+      query: _profileQuery(profile, <String, String>{
+        if (order.isNotEmpty) 'order': order,
+        if (effectiveArchived != null && effectiveArchived.isNotEmpty)
+          'archived': effectiveArchived,
+        if (source != null && source.isNotEmpty) 'source': source,
+        if (excludeSources != null && excludeSources.isNotEmpty)
+          'exclude_sources': excludeSources.join(','),
+        if (minMessages != null) 'min_messages': '$minMessages',
+        if (limit != null) 'limit': '$limit',
+        if (offset != null) 'offset': '$offset',
+      }),
+      background: background,
+    );
+    final rawList = res.data['sessions'] ?? res.data['items'] ?? res.data['data'];
+    final items = asJsonMapList(rawList)
+        .map(HermesSession.fromJson)
+        .toList(growable: false);
+    return HermesCachedResponse<List<HermesSession>>(
+      data: items,
+      etag: res.etag,
+      fromCache: res.fromCache,
+    );
+  }
+
+  /// Cross-profile session listing (`GET /api/profiles/sessions`).
+  ///
+  /// Matches `hermes_cli/web_routers/profiles.py::list_profile_sessions`:
+  /// supports `profile=all` (or concrete profile name), `order=recent`,
+  /// `archived=exclude|only|include`, `exclude_sources`, `source`, `limit`, `offset`.
+  Future<HermesCachedResponse<List<HermesSession>>> listProfileSessions({
+    String profile = 'all',
+    String order = 'recent',
+    String archivedMode = 'exclude',
+    String? source,
+    List<String>? excludeSources,
+    int? minMessages,
     int? limit,
     int? offset,
     bool background = false,
   }) async {
     final res = await _transport.requestCachedJson(
-      '/api/sessions',
-      query: _profileQuery(profile, <String, String>{
-        if (projectId != null && projectId.isNotEmpty) 'project_id': projectId,
-        // Real `hermes_cli/web_routers/sessions.py` requires: exclude | only | include
-        if (archived != null) 'archived': archived ? 'only' : 'exclude',
+      '/api/profiles/sessions',
+      query: <String, String>{
+        'profile': profile,
+        if (order.isNotEmpty) 'order': order,
+        if (archivedMode.isNotEmpty) 'archived': archivedMode,
+        if (source != null && source.isNotEmpty) 'source': source,
+        if (excludeSources != null && excludeSources.isNotEmpty)
+          'exclude_sources': excludeSources.join(','),
+        if (minMessages != null) 'min_messages': '$minMessages',
         if (limit != null) 'limit': '$limit',
         if (offset != null) 'offset': '$offset',
-      }),
+      },
       background: background,
     );
     final rawList = res.data['sessions'] ?? res.data['items'] ?? res.data['data'];
@@ -183,20 +241,29 @@ class HermesSessionsApi {
     );
   }
 
-  Future<HermesCachedResponse<List<HermesMessage>>> getMessages(
+  /// Paginated message transcript (`GET /api/sessions/{session_id}/messages`).
+  ///
+  /// Matches `hermes_cli/web_routers/sessions.py::get_session_messages`:
+  /// passes `order=latest` when fetching the latest window, `include_compacted=true`
+  /// so compressed history stays readable, and `before_cursor` for upward paging.
+  Future<HermesMessagesPage> getMessagesPage(
     String sessionId, {
     String? profile,
-    bool includeToolMessages = true,
-    int? offset,
     int? limit,
+    int? offset,
+    int? beforeCursor,
+    String order = 'latest',
+    bool includeCompacted = true,
     bool background = false,
   }) async {
     final res = await _transport.requestCachedJson(
       '/api/sessions/${_encodeSegment(sessionId)}/messages',
       query: _profileQuery(profile, <String, String>{
-        'include_tool_messages': includeToolMessages ? 'true' : 'false',
-        if (offset != null) 'offset': '$offset',
         if (limit != null) 'limit': '$limit',
+        if (offset != null) 'offset': '$offset',
+        if (beforeCursor != null) 'before_cursor': '$beforeCursor',
+        if (order.isNotEmpty) 'order': order,
+        if (includeCompacted) 'include_compacted': 'true',
       }),
       background: background,
     );
@@ -204,10 +271,48 @@ class HermesSessionsApi {
     final items = asJsonMapList(rawList)
         .map(HermesMessage.fromJson)
         .toList(growable: false);
-    return HermesCachedResponse<List<HermesMessage>>(
-      data: items,
+    final pagination = asJsonMap(res.data['pagination']);
+    final hasMore = pagination['has_more'] == true || res.data['has_more'] == true;
+    final nextCursor = asIntOrNull(
+      pagination['next_cursor'] ?? res.data['next_cursor'],
+    );
+    final total = asIntOrNull(pagination['total'] ?? res.data['total']);
+    return HermesMessagesPage(
+      messages: items,
+      hasMore: hasMore,
+      nextCursor: nextCursor,
+      total: total,
       etag: res.etag,
       fromCache: res.fromCache,
+      raw: res.data,
+    );
+  }
+
+  Future<HermesCachedResponse<List<HermesMessage>>> getMessages(
+    String sessionId, {
+    String? profile,
+    bool includeToolMessages = true,
+    int? offset,
+    int? limit,
+    int? beforeCursor,
+    String order = 'latest',
+    bool includeCompacted = true,
+    bool background = false,
+  }) async {
+    final page = await getMessagesPage(
+      sessionId,
+      profile: profile,
+      limit: limit,
+      offset: offset,
+      beforeCursor: beforeCursor,
+      order: order,
+      includeCompacted: includeCompacted,
+      background: background,
+    );
+    return HermesCachedResponse<List<HermesMessage>>(
+      data: page.messages,
+      etag: page.etag,
+      fromCache: page.fromCache,
     );
   }
 
@@ -471,14 +576,50 @@ class HermesSessionsApi {
     String? cwd,
     String? title,
     String? model,
-  }) =>
-      _gateway.requestMap('session.create', <String, dynamic>{
-        if (profile != null) 'profile': profile,
-        if (projectId != null) 'project_id': projectId,
-        if (cwd != null) 'cwd': cwd,
-        if (title != null) 'title': title,
-        if (model != null) 'model': model,
-      });
+  }) async {
+    final res = await _gateway.requestMap('session.create', <String, dynamic>{
+      if (profile != null) 'profile': profile,
+      if (projectId != null) 'project_id': projectId,
+      if (cwd != null) 'cwd': cwd,
+      if (title != null) 'title': title,
+      if (model != null) 'model': model,
+    });
+    final sid = asNonEmptyString(res['session_id'] ?? res['id']);
+    if (sid != null) {
+      _gateway.trackSession(
+        sid,
+        profile: asNonEmptyString(res['profile']) ?? profile,
+        executionGeneration: asIntOrNull(res['execution_generation']),
+        revision: asIntOrNull(res['revision']),
+      );
+    }
+    return res;
+  }
+
+  /// Attaches this WS transport to an existing session (`session.resume`).
+  ///
+  /// Matches `tui_gateway/contracts/canonical_sessions.py::SessionResumeParams`.
+  /// Always pass `omitMessages: true` when transcript history is fetched over HTTP.
+  Future<Map<String, dynamic>> resumeSessionRpc(
+    String sessionId, {
+    String? profile,
+    bool omitMessages = true,
+    String? cwd,
+  }) async {
+    final res = await _gateway.requestMap('session.resume', <String, dynamic>{
+      'session_id': sessionId,
+      if (profile != null && profile.isNotEmpty) 'profile': profile,
+      if (omitMessages) 'omit_messages': true,
+      if (cwd != null && cwd.isNotEmpty) 'cwd': cwd,
+    });
+    _gateway.trackSession(
+      sessionId,
+      profile: asNonEmptyString(res['profile']) ?? profile,
+      executionGeneration: asIntOrNull(res['execution_generation']),
+      revision: asIntOrNull(res['revision']),
+    );
+    return res;
+  }
 
   Future<Map<String, dynamic>> selectSessionRpc(
     String sessionId, {
@@ -653,12 +794,9 @@ class HermesChatApi {
       });
 
   // Voice REST + Realtime Voice Live + Wake Word + Streaming WS
+  /// Reads voice config (`GET /api/audio/voice-config` in `hermes_cli/web_routers/audio.py`).
   Future<Map<String, dynamic>> getVoiceStatus({String? profile}) =>
-      _transport.requestJson(
-        'GET',
-        '/api/voice/status',
-        query: _profileQuery(profile),
-      );
+      getVoiceConfig(profile: profile);
 
   Future<Map<String, dynamic>> getVoiceConfig({String? profile}) =>
       _transport.requestJson(
@@ -709,13 +847,18 @@ class HermesChatApi {
 
   Future<Map<String, dynamic>> releaseVoiceLiveSession(
     String sessionId, {
+    String engine = 'gpt-live',
     String? profile,
   }) =>
       _transport.requestJson(
         'POST',
         '/api/audio/voice-live/release',
         query: _profileQuery(profile),
-        body: <String, dynamic>{'session_id': sessionId},
+        body: <String, dynamic>{
+          'engine': engine,
+          'release_id': sessionId,
+          'session_id': sessionId,
+        },
       );
 
   Future<Map<String, dynamic>> wakeStatusRpc() =>
@@ -735,52 +878,84 @@ class HermesChatApi {
   Future<Map<String, dynamic>> wakeResumeRpc() =>
       _gateway.requestMap('wake.resume');
 
+  /// Transcribes recorded audio via real `POST /api/audio/transcribe` (`audio.py`).
+  ///
+  /// Real Hermes expects JSON `{ "data_url": "data:<mime>;base64,...", "mime_type": "..." }`.
   Future<Map<String, dynamic>> transcribeAudio({
     required Uint8List audioBytes,
     String filename = 'audio.wav',
     String contentType = 'audio/wav',
     String? language,
     String? profile,
-  }) =>
-      _transport.uploadMultipart(
-        '/api/audio/transcribe',
-        query: _profileQuery(profile),
-        fields: <String, String>{
-          if (language != null) 'language': language,
-        },
-        files: <HermesMultipartFile>[
-          HermesMultipartFile(
-            fieldName: 'file',
-            filename: filename,
-            bytes: audioBytes,
-            contentType: contentType,
-          ),
-        ],
-      );
+  }) {
+    final cleanMime = contentType.trim().isNotEmpty ? contentType.trim() : 'audio/wav';
+    final dataUrl = 'data:$cleanMime;base64,${base64Encode(audioBytes)}';
+    return _transport.requestJson(
+      'POST',
+      '/api/audio/transcribe',
+      query: _profileQuery(profile),
+      body: <String, dynamic>{
+        'data_url': dataUrl,
+        'mime_type': cleanMime,
+      },
+    );
+  }
 
+  /// Synthesizes speech via real `POST /api/audio/speak` (`audio.py`).
+  ///
+  /// Real Hermes returns JSON `{ "ok": true, "data_url": "data:<mime>;base64,...", "mime_type": ... }`.
   Future<HermesRawHttpResponse> speakAudio(
     String text, {
     String? voice,
     String? format,
     String? profile,
-  }) =>
-      _transport.sendRaw(
-        method: 'POST',
-        path: '/api/audio/speak',
-        query: _profileQuery(profile),
-        bodyBytes: Uint8List.fromList(
-          '{"text":${_jsonString(text)}${voice != null ? ',"voice":${_jsonString(voice)}' : ''}${format != null ? ',"format":${_jsonString(format)}' : ''}}'
-              .codeUnits,
+  }) async {
+    final res = await _transport.sendRaw(
+      method: 'POST',
+      path: '/api/audio/speak',
+      query: _profileQuery(profile),
+      bodyBytes: Uint8List.fromList(
+        utf8.encode(
+          jsonEncode(<String, dynamic>{
+            'text': text,
+            if (voice != null && voice.isNotEmpty) 'voice': voice,
+            if (format != null && format.isNotEmpty) 'format': format,
+          }),
         ),
-        contentType: 'application/json',
-      );
+      ),
+      contentType: 'application/json',
+    );
+    if (res.statusCode >= 200 && res.statusCode < 300) {
+      final ct = (res.contentType ?? '').toLowerCase();
+      if (ct.contains('application/json')) {
+        try {
+          final decoded = asJsonMap(res.decodeJson());
+          final dataUrl = decoded['data_url']?.toString() ?? '';
+          final comma = dataUrl.indexOf(',');
+          if (dataUrl.startsWith('data:') && comma > 0) {
+            final header = dataUrl.substring(5, comma);
+            final semi = header.indexOf(';');
+            final mime = semi > 0 ? header.substring(0, semi) : 'audio/mpeg';
+            final audioBytes = Uint8List.fromList(
+              base64Decode(dataUrl.substring(comma + 1)),
+            );
+            return HermesRawHttpResponse(
+              statusCode: res.statusCode,
+              headers: <String, List<String>>{
+                ...res.headers,
+                'content-type': <String>[mime],
+              },
+              bytes: audioBytes,
+            );
+          }
+        } catch (_) {}
+      }
+    }
+    return res;
+  }
 
   Future<Map<String, dynamic>> getWakeConfig({String? profile}) =>
-      _transport.requestJson(
-        'GET',
-        '/api/wake/config',
-        query: _profileQuery(profile),
-      );
+      getVoiceConfig(profile: profile);
 
   Future<Map<String, dynamic>> updateWakeConfig(
     Map<String, dynamic> config, {
@@ -788,9 +963,9 @@ class HermesChatApi {
   }) =>
       _transport.requestJson(
         'PUT',
-        '/api/wake/config',
+        '/api/config',
         query: _profileQuery(profile),
-        body: config,
+        body: <String, dynamic>{'config': <String, dynamic>{'voice': config}},
       );
 
   Future<HermesTranscribeStreamSocket> openTranscribeStream({
@@ -810,8 +985,6 @@ class HermesChatApi {
       );
 }
 
-String _jsonString(String raw) =>
-    '"${raw.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('\n', '\\n')}"';
 
 // =============================================================================
 // Domain 3: Memory, Pending Memory & Memory Providers
@@ -895,12 +1068,9 @@ class HermesMemoryApi {
       );
 
   Future<List<Map<String, dynamic>>> listProviders({String? profile}) async {
-    final json = await _transport.requestJson(
-      'GET',
-      '/api/memory/providers',
-      query: _profileQuery(profile),
-    );
-    return asJsonMapList(json['providers'] ?? json['data']);
+    // Real `hermes_cli/web_routers/ops.py::get_memory_status` returns `providers` inside `GET /api/memory`.
+    final state = await getMemory(profile: profile);
+    return state.providers;
   }
 
   Future<Map<String, dynamic>> configureProvider(
@@ -908,12 +1078,7 @@ class HermesMemoryApi {
     Map<String, dynamic> settings, {
     String? profile,
   }) =>
-      _transport.requestJson(
-        'PUT',
-        '/api/memory/providers/${_encodeSegment(provider)}',
-        query: _profileQuery(profile),
-        body: settings,
-      );
+      updateProviderConfig(provider, settings, profile: profile);
 
   Future<Map<String, dynamic>> setupProvider(
     String provider, {
@@ -945,20 +1110,28 @@ class HermesMemoryApi {
       _transport.requestJson(
         'GET',
         '/api/memory/providers/${_encodeSegment(provider)}/config',
-        query: _profileQuery(profile),
+        query: _profileQuery(profile, const <String, String>{
+          'surface': 'declared',
+        }),
       );
 
   Future<Map<String, dynamic>> updateProviderConfig(
     String provider,
     Map<String, dynamic> config, {
     String? profile,
-  }) =>
-      _transport.requestJson(
-        'PUT',
-        '/api/memory/providers/${_encodeSegment(provider)}/config',
-        query: _profileQuery(profile),
-        body: config,
-      );
+  }) {
+    final body = config.containsKey('values')
+        ? config
+        : <String, dynamic>{'values': config};
+    return _transport.requestJson(
+      'PUT',
+      '/api/memory/providers/${_encodeSegment(provider)}/config',
+      query: _profileQuery(profile, const <String, String>{
+        'surface': 'declared',
+      }),
+      body: body,
+    );
+  }
 
   Future<Map<String, dynamic>> startProviderOAuth(
     String provider, {
@@ -966,7 +1139,7 @@ class HermesMemoryApi {
   }) =>
       _transport.requestJson(
         'POST',
-        '/${_encodeSegment(provider)}/oauth/start',
+        '/api/memory/providers/${_encodeSegment(provider)}/oauth/start',
         query: _profileQuery(profile),
       );
 
@@ -976,7 +1149,7 @@ class HermesMemoryApi {
   }) =>
       _transport.requestJson(
         'GET',
-        '/${_encodeSegment(provider)}/oauth/status',
+        '/api/memory/providers/${_encodeSegment(provider)}/oauth/status',
         query: _profileQuery(profile),
       );
 }
@@ -1001,11 +1174,18 @@ class HermesSkillsApi {
         .toList(growable: false);
   }
 
-  Future<Map<String, dynamic>> getSkill(String name, {String? profile}) =>
+  Future<Map<String, dynamic>> getSkill(
+    String name, {
+    String? path,
+    String? profile,
+  }) =>
       _transport.requestJson(
         'GET',
-        '/api/skills/${_encodeSegment(name)}',
-        query: _profileQuery(profile),
+        '/api/skills/content',
+        query: _profileQuery(profile, <String, String>{
+          'name': name,
+          if (path != null && path.isNotEmpty) 'path': path,
+        }),
       );
 
   Future<Map<String, dynamic>> createSkill(
@@ -1022,44 +1202,55 @@ class HermesSkillsApi {
   Future<Map<String, dynamic>> updateSkill(
     String name,
     Map<String, dynamic> payload, {
+    String? path,
     String? profile,
   }) =>
       _transport.requestJson(
         'PUT',
-        '/api/skills/${_encodeSegment(name)}',
+        '/api/skills/content',
         query: _profileQuery(profile),
-        body: payload,
+        body: <String, dynamic>{
+          'name': name,
+          if (path != null && path.isNotEmpty) 'path': path,
+          ...payload,
+        },
       );
 
   Future<Map<String, dynamic>> deleteSkill(String name, {String? profile}) =>
-      _transport.requestJson(
-        'DELETE',
-        '/api/skills/${_encodeSegment(name)}',
-        query: _profileQuery(profile),
-      );
+      deleteLearningNode(name, profile: profile);
 
   Future<Map<String, dynamic>> toggleSkill(
     String name, {
     required bool enabled,
+    String? path,
     String? profile,
   }) =>
       _transport.requestJson(
-        'POST',
-        '/api/skills/${_encodeSegment(name)}/toggle',
+        'PUT',
+        '/api/skills/toggle',
         query: _profileQuery(profile),
-        body: <String, dynamic>{'enabled': enabled},
+        body: <String, dynamic>{
+          'name': name,
+          'enabled': enabled,
+          if (path != null && path.isNotEmpty) 'path': path,
+        },
       );
 
   Future<Map<String, dynamic>> setSkillLock(
     String name, {
     required bool locked,
+    String? path,
     String? profile,
   }) =>
       _transport.requestJson(
-        'POST',
-        '/api/skills/${_encodeSegment(name)}/lock',
+        'PUT',
+        '/api/skills/lock',
         query: _profileQuery(profile),
-        body: <String, dynamic>{'locked': locked},
+        body: <String, dynamic>{
+          'name': name,
+          'locked': locked,
+          if (path != null && path.isNotEmpty) 'path': path,
+        },
       );
 
   Future<Map<String, dynamic>> reloadSkills({String? profile}) =>
@@ -1116,14 +1307,15 @@ class HermesSkillsApi {
   Future<HermesSkillScanReport> scanHubSkill(
     String identifier, {
     String? source,
+    String? profile,
   }) async {
+    // Real `hermes_cli/web_routers/skills.py::scan_skill_hub` is GET with `?identifier=`.
     final json = await _transport.requestJson(
-      'POST',
+      'GET',
       '/api/skills/hub/scan',
-      body: <String, dynamic>{
+      query: _profileQuery(profile, <String, String>{
         'identifier': identifier,
-        if (source != null) 'source': source,
-      },
+      }),
     );
     return HermesSkillScanReport.fromJson(json);
   }
@@ -1181,7 +1373,7 @@ class HermesSkillsApi {
   Future<Map<String, dynamic>> getCuratorStatus({String? profile}) =>
       _transport.requestJson(
         'GET',
-        '/api/skills/curator',
+        '/api/curator',
         query: _profileQuery(profile),
       );
 
@@ -1199,14 +1391,14 @@ class HermesSkillsApi {
   Future<Map<String, dynamic>> runCurator({String? profile}) =>
       _transport.requestJson(
         'POST',
-        '/api/skills/curator/run',
+        '/api/curator/run',
         query: _profileQuery(profile),
       );
 
   Future<Map<String, dynamic>> getLearningGraph({String? profile}) =>
       _transport.requestJson(
         'GET',
-        '/api/skills/learning-graph',
+        '/api/learning/graph',
         query: _profileQuery(profile),
       );
 
@@ -1228,8 +1420,12 @@ class HermesSkillsApi {
       _transport.requestJson(
         'PUT',
         '/api/learning/node',
-        query: _profileQuery(profile, <String, String>{'id': nodeId}),
-        body: <String, dynamic>{'id': nodeId, ...patch},
+        query: _profileQuery(profile),
+        body: <String, dynamic>{
+          'id': nodeId,
+          if (profile != null && profile.isNotEmpty) 'profile': profile,
+          ...patch,
+        },
       );
 
   Future<Map<String, dynamic>> deleteLearningNode(
@@ -1239,7 +1435,11 @@ class HermesSkillsApi {
       _transport.requestJson(
         'DELETE',
         '/api/learning/node',
-        query: _profileQuery(profile, <String, String>{'id': nodeId}),
+        query: _profileQuery(profile),
+        body: <String, dynamic>{
+          'id': nodeId,
+          if (profile != null && profile.isNotEmpty) 'profile': profile,
+        },
       );
 
   Future<Map<String, dynamic>> getActionStatus(String actionName) =>
@@ -1254,9 +1454,10 @@ class HermesSkillsApi {
 // =============================================================================
 
 class HermesCronApi {
-  HermesCronApi(this._transport);
+  HermesCronApi(this._transport, this._gateway);
 
   final HermesHttpTransport _transport;
+  final HermesGatewaySocket _gateway;
 
   Future<List<HermesCronJob>> listJobs({String? profile}) async {
     final json = await _transport.requestJson(
@@ -1299,13 +1500,18 @@ class HermesCronApi {
     String jobId,
     Map<String, dynamic> patch, {
     String? profile,
-  }) =>
-      _transport.requestJson(
-        'PATCH',
-        '/api/cron/jobs/${_encodeSegment(jobId)}',
-        query: _profileQuery(profile),
-        body: patch,
-      );
+  }) {
+    // Real `hermes_cli/web_routers/cron.py::update_cron_job` is PUT with `{updates: {...}}`.
+    final body = patch.containsKey('updates') && patch['updates'] is Map
+        ? patch
+        : <String, dynamic>{'updates': patch};
+    return _transport.requestJson(
+      'PUT',
+      '/api/cron/jobs/${_encodeSegment(jobId)}',
+      query: _profileQuery(profile),
+      body: body,
+    );
+  }
 
   Future<Map<String, dynamic>> deleteJob(String jobId, {String? profile}) =>
       _transport.requestJson(
@@ -1380,32 +1586,66 @@ class HermesCronApi {
     Map<String, dynamic>? overrides,
     String? profile,
   }) =>
+      // Real `hermes_cli/web_routers/cron.py::instantiate_blueprint`
       _transport.requestJson(
         'POST',
-        '/api/cron/blueprints/${_encodeSegment(blueprintId)}/instantiate',
+        '/api/cron/blueprints/instantiate',
         query: _profileQuery(profile),
-        body: overrides ?? const <String, dynamic>{},
+        body: <String, dynamic>{
+          'blueprint': blueprintId,
+          'values': overrides ?? const <String, dynamic>{},
+        },
       );
 
-  Future<List<Map<String, dynamic>>> listInbox({String? profile}) async {
-    final json = await _transport.requestJson(
-      'GET',
-      '/api/cron/inbox',
-      query: _profileQuery(profile),
-    );
-    return asJsonMapList(json['items'] ?? json['inbox'] ?? json['data']);
+  /// Lists delivered cron inbox sessions via real canonical WS RPC `inbox.list`
+  /// (`tui_gateway/contracts/canonical.py::InboxListParams`), falling back gracefully.
+  Future<List<Map<String, dynamic>>> listInbox({
+    String? profile,
+    int limit = 50,
+  }) async {
+    if (_gateway.isConnected) {
+      try {
+        final res = await _gateway.requestMap('inbox.list', <String, dynamic>{
+          'limit': limit,
+          if (profile != null && profile.isNotEmpty) 'profile': profile,
+        });
+        return asJsonMapList(res['items'] ?? res['inbox'] ?? res['data']);
+      } catch (_) {}
+    }
+    try {
+      final json = await _transport.requestJson(
+        'GET',
+        '/api/cron/inbox',
+        query: _profileQuery(profile),
+      );
+      return asJsonMapList(json['items'] ?? json['inbox'] ?? json['data']);
+    } on HermesException catch (e) {
+      if (e.isNotFound) return const <Map<String, dynamic>>[];
+      rethrow;
+    }
   }
 
   Future<Map<String, dynamic>> markInboxRead(
     String itemId, {
     String? profile,
-  }) =>
-      _transport.requestJson(
-        'POST',
-        '/api/cron/inbox/${_encodeSegment(itemId)}/read',
-        query: _profileQuery(profile),
-        body: <String, dynamic>{'id': itemId, 'read': true},
-      );
+    bool read = true,
+  }) async {
+    if (_gateway.isConnected) {
+      try {
+        return await _gateway.requestMap('inbox.read', <String, dynamic>{
+          'session_id': itemId,
+          'read': read,
+          if (profile != null && profile.isNotEmpty) 'profile': profile,
+        });
+      } catch (_) {}
+    }
+    return _transport.requestJson(
+      'POST',
+      '/api/cron/inbox/${_encodeSegment(itemId)}/read',
+      query: _profileQuery(profile),
+      body: <String, dynamic>{'id': itemId, 'read': read},
+    );
+  }
 }
 
 // =============================================================================
@@ -1508,17 +1748,37 @@ class HermesProfilesApi {
         },
       );
 
+  /// Real sidebar sessions endpoint (`GET /api/profiles/sessions/sidebar` in `profiles.py`).
+  ///
+  /// Returns `{ "recents": [...], "cron": [...], "messaging": [...] }` across profiles.
   Future<HermesCachedResponse<Map<String, dynamic>>> getSidebar({
+    String? recentsProfile = 'all',
+    int? recentsLimit,
+    List<String>? recentsExclude,
+    int? cronLimit,
+    int? messagingLimit,
+    List<String>? messagingExclude,
     bool background = false,
   }) =>
       _transport.requestCachedJson(
-        '/api/profiles/sidebar',
+        '/api/profiles/sessions/sidebar',
+        query: <String, String>{
+          if (recentsProfile != null && recentsProfile.isNotEmpty)
+            'recents_profile': recentsProfile,
+          if (recentsLimit != null) 'recents_limit': '$recentsLimit',
+          if (recentsExclude != null && recentsExclude.isNotEmpty)
+            'recents_exclude': recentsExclude.join(','),
+          if (cronLimit != null) 'cron_limit': '$cronLimit',
+          if (messagingLimit != null) 'messaging_limit': '$messagingLimit',
+          if (messagingExclude != null && messagingExclude.isNotEmpty)
+            'messaging_exclude': messagingExclude.join(','),
+        },
         background: background,
       );
 
   Future<Map<String, dynamic>> exportProfile(String name) =>
       _transport.requestJson(
-        'GET',
+        'POST',
         '/api/profiles/${_encodeSegment(name)}/export',
       );
 
@@ -1541,18 +1801,35 @@ class HermesModelsApi {
 
   final HermesHttpTransport _transport;
 
+  // Real routes from `hermes_cli/web_routers/models.py`:
+  //   GET  /api/model/info
+  //   GET  /api/model/options
+  //   POST /api/model/set
+  //   GET  /api/model/auxiliary
+  //   GET/PUT /api/model/moa
   Future<Map<String, dynamic>> getModelInfo({String? profile}) =>
       _transport.requestJson(
         'GET',
-        '/api/models/info',
+        '/api/model/info',
         query: _profileQuery(profile),
       );
 
-  Future<Map<String, dynamic>> listModelOptions({String? profile}) =>
+  Future<Map<String, dynamic>> listModelOptions({
+    String? profile,
+    bool refresh = false,
+    bool includeUnconfigured = false,
+    bool explicitOnly = false,
+    bool pickerUsage = false,
+  }) =>
       _transport.requestJson(
         'GET',
-        '/api/models/options',
-        query: _profileQuery(profile),
+        '/api/model/options',
+        query: _profileQuery(profile, <String, String>{
+          if (refresh) 'refresh': 'true',
+          if (includeUnconfigured) 'include_unconfigured': 'true',
+          if (explicitOnly) 'explicit_only': 'true',
+          if (pickerUsage) 'picker_usage': 'true',
+        }),
       );
 
   Future<Map<String, dynamic>> setModel({
@@ -1562,6 +1839,7 @@ class HermesModelsApi {
     String? profile,
     String scope = 'main',
     String task = '',
+    bool confirmExpensiveModel = true,
   }) =>
       _transport.requestJson(
         'POST',
@@ -1573,13 +1851,14 @@ class HermesModelsApi {
           'model': model,
           if (task.isNotEmpty) 'task': task,
           if (reasoningEffort != null) 'reasoning_effort': reasoningEffort,
+          if (confirmExpensiveModel) 'confirm_expensive_model': true,
         },
       );
 
   Future<Map<String, dynamic>> getAuxiliaryModels({String? profile}) =>
       _transport.requestJson(
         'GET',
-        '/api/models/auxiliary',
+        '/api/model/auxiliary',
         query: _profileQuery(profile),
       );
 
@@ -1588,16 +1867,19 @@ class HermesModelsApi {
     String? profile,
   }) =>
       _transport.requestJson(
-        'PUT',
-        '/api/models/auxiliary',
+        'POST',
+        '/api/model/set',
         query: _profileQuery(profile),
-        body: config,
+        body: <String, dynamic>{
+          'scope': 'auxiliary',
+          ...config,
+        },
       );
 
   Future<Map<String, dynamic>> getMoaConfig({String? profile}) =>
       _transport.requestJson(
         'GET',
-        '/api/models/moa',
+        '/api/model/moa',
         query: _profileQuery(profile),
       );
 
@@ -1607,86 +1889,148 @@ class HermesModelsApi {
   }) =>
       _transport.requestJson(
         'PUT',
-        '/api/models/moa',
+        '/api/model/moa',
         query: _profileQuery(profile),
         body: config,
       );
 
-  Future<List<Map<String, dynamic>>> listProviders() async {
-    final json = await _transport.requestJson('GET', '/api/providers');
+  Future<List<Map<String, dynamic>>> listProviders({String? profile}) async {
+    final json = await _transport.requestJson(
+      'GET',
+      '/api/providers/oauth',
+      query: _profileQuery(profile),
+    );
     return asJsonMapList(json['providers'] ?? json['data']);
   }
 
-  Future<Map<String, dynamic>> startProviderOAuth(String provider) =>
+  Future<Map<String, dynamic>> startProviderOAuth(
+    String provider, {
+    String? profile,
+  }) =>
       _transport.requestJson(
         'POST',
-        '/api/providers/${_encodeSegment(provider)}/oauth/start',
+        '/api/providers/oauth/${_encodeSegment(provider)}/start',
+        query: _profileQuery(profile),
       );
 
-  Future<Map<String, dynamic>> getProviderOAuthStatus(String provider) =>
+  Future<Map<String, dynamic>> getProviderOAuthStatus(
+    String sessionId, {
+    String? profile,
+  }) =>
       _transport.requestJson(
         'GET',
-        '/api/providers/${_encodeSegment(provider)}/oauth/status',
+        '/api/providers/oauth/poll/${_encodeSegment(sessionId)}',
+        query: _profileQuery(profile),
       );
 
-  Future<List<Map<String, dynamic>>> listCustomEndpoints() async {
-    final json =
-        await _transport.requestJson('GET', '/api/models/custom-endpoints');
+  Future<List<Map<String, dynamic>>> listCustomEndpoints({
+    String? profile,
+  }) async {
+    final json = await _transport.requestJson(
+      'GET',
+      '/api/providers/custom-endpoints',
+      query: _profileQuery(profile),
+    );
     return asJsonMapList(json['endpoints'] ?? json['data']);
   }
 
   Future<Map<String, dynamic>> saveCustomEndpoint(
-    Map<String, dynamic> endpoint,
-  ) =>
+    Map<String, dynamic> endpoint, {
+    String? profile,
+  }) =>
       _transport.requestJson(
         'POST',
-        '/api/models/custom-endpoints',
+        '/api/providers/custom-endpoints',
+        query: _profileQuery(profile),
         body: endpoint,
       );
 
-  Future<Map<String, dynamic>> deleteCustomEndpoint(String id) =>
+  Future<Map<String, dynamic>> deleteCustomEndpoint(
+    String id, {
+    String? profile,
+  }) =>
       _transport.requestJson(
         'DELETE',
-        '/api/models/custom-endpoints/${_encodeSegment(id)}',
+        '/api/providers/custom-endpoints/${_encodeSegment(id)}',
+        query: _profileQuery(profile),
       );
 
-  Future<Map<String, dynamic>> getCredentialPool() =>
-      _transport.requestJson('GET', '/api/credentials/pool');
+  Future<Map<String, dynamic>> getCredentialPool({String? profile}) =>
+      _transport.requestJson(
+        'GET',
+        '/api/credentials/pool',
+        query: _profileQuery(profile),
+      );
 
   Future<Map<String, dynamic>> addCredentialPoolEntry(
-    Map<String, dynamic> entry,
-  ) =>
-      _transport.requestJson('POST', '/api/credentials/pool', body: entry);
+    Map<String, dynamic> entry, {
+    String? profile,
+  }) =>
+      _transport.requestJson(
+        'POST',
+        '/api/credentials/pool',
+        query: _profileQuery(profile),
+        body: entry,
+      );
 
-  Future<Map<String, dynamic>> listLocalModels() =>
-      _transport.requestJson('GET', '/api/local-models');
+  Future<Map<String, dynamic>> listLocalModels({String? profile}) =>
+      _transport.requestJson(
+        'GET',
+        '/api/local-models/catalog',
+        query: _profileQuery(profile),
+      );
 
-  Future<Map<String, dynamic>> getLocalModelsStatus() =>
-      _transport.requestJson('GET', '/api/local-models/status');
+  Future<Map<String, dynamic>> getLocalModelsStatus({String? profile}) =>
+      _transport.requestJson(
+        'GET',
+        '/api/local-models/status',
+        query: _profileQuery(profile),
+      );
 
-  Future<Map<String, dynamic>> getLocalModelsHardware() =>
-      _transport.requestJson('GET', '/api/local-models/hardware');
+  Future<Map<String, dynamic>> getLocalModelsHardware({String? profile}) =>
+      _transport.requestJson(
+        'GET',
+        '/api/local-models/hardware',
+        query: _profileQuery(profile),
+      );
 
-  Future<List<Map<String, dynamic>>> listLocalModelJobs() async {
-    final json = await _transport.requestJson('GET', '/api/local-models/jobs');
+  Future<List<Map<String, dynamic>>> listLocalModelJobs({
+    String? profile,
+  }) async {
+    final json = await _transport.requestJson(
+      'GET',
+      '/api/local-models/jobs',
+      query: _profileQuery(profile),
+    );
     return asJsonMapList(json['jobs'] ?? json['data']);
   }
 
-  Future<List<Map<String, dynamic>>> searchLocalModels(String queryText) async {
+  Future<List<Map<String, dynamic>>> searchLocalModels(
+    String queryText, {
+    int limit = 20,
+    String? profile,
+  }) async {
     final json = await _transport.requestJson(
       'GET',
       '/api/local-models/search',
-      query: <String, String>{'q': queryText},
+      query: _profileQuery(profile, <String, String>{
+        'q': queryText,
+        'limit': '$limit',
+      }),
     );
-    return asJsonMapList(json['results'] ?? json['models'] ?? json['data']);
+    return asJsonMapList(
+      json['hits'] ?? json['results'] ?? json['models'] ?? json['data'],
+    );
   }
 
   Future<Map<String, dynamic>> downloadLocalModel(
-    Map<String, dynamic> payload,
-  ) =>
+    Map<String, dynamic> payload, {
+    String? profile,
+  }) =>
       _transport.requestJson(
         'POST',
         '/api/local-models/download',
+        query: _profileQuery(profile),
         body: payload,
       );
 
@@ -1694,25 +2038,39 @@ class HermesModelsApi {
       _transport.requestJson(
         'POST',
         '/api/local-models/download/pause',
-        body: <String, dynamic>{'job_id': jobId, 'id': jobId},
+        body: <String, dynamic>{'job_id': jobId},
       );
 
   Future<Map<String, dynamic>> resumeLocalModelDownload(String jobId) =>
       _transport.requestJson(
         'POST',
         '/api/local-models/download/resume',
-        body: <String, dynamic>{'job_id': jobId, 'id': jobId},
+        body: <String, dynamic>{'job_id': jobId},
       );
 
-  Future<Map<String, dynamic>> activateLocalModel(String modelId) =>
+  Future<Map<String, dynamic>> activateLocalModel(
+    String modelId, {
+    String? profile,
+  }) =>
       _transport.requestJson(
         'POST',
         '/api/local-models/activate',
-        body: <String, dynamic>{'model_id': modelId, 'id': modelId},
+        query: _profileQuery(profile),
+        body: <String, dynamic>{'model_id': modelId},
       );
 
-  Future<Map<String, dynamic>> ejectLocalModel() =>
-      _transport.requestJson('POST', '/api/local-models/eject');
+  Future<Map<String, dynamic>> ejectLocalModel({
+    String? modelId,
+    String? profile,
+  }) =>
+      _transport.requestJson(
+        'POST',
+        '/api/local-models/eject',
+        query: _profileQuery(profile),
+        body: <String, dynamic>{
+          if (modelId != null && modelId.isNotEmpty) 'model_id': modelId,
+        },
+      );
 
   Future<Map<String, dynamic>> deleteLocalModel(String modelId) =>
       _transport.requestJson(
@@ -1740,23 +2098,31 @@ class HermesToolsApi {
 
   final HermesHttpTransport _transport;
 
+  // Real routes from `hermes_cli/web_routers/tools.py`:
+  //   GET /api/tools/toolsets (returns List<Map> directly -> wrapped in {'data': [...]})
+  //   PUT /api/tools/toolsets/{name}
+  //   GET /api/tools/terminal/backends
+  //   PUT /api/tools/terminal/backend
+  //   GET /api/tools/browser/real-profile
+  //   GET /api/tools/computer-use/status
   Future<Map<String, dynamic>> listToolsets({String? profile}) =>
       _transport.requestJson(
         'GET',
-        '/api/toolsets',
+        '/api/tools/toolsets',
         query: _profileQuery(profile),
       );
 
   Future<Map<String, dynamic>> updateToolsets(
     Map<String, dynamic> payload, {
     String? profile,
-  }) =>
-      _transport.requestJson(
-        'PUT',
-        '/api/toolsets',
-        query: _profileQuery(profile),
-        body: payload,
-      );
+  }) async {
+    for (final entry in payload.entries) {
+      if (entry.value is bool) {
+        await toggleToolset(entry.key, enabled: entry.value as bool, profile: profile);
+      }
+    }
+    return const <String, dynamic>{'ok': true};
+  }
 
   Future<Map<String, dynamic>> toggleToolset(
     String name, {
@@ -1773,7 +2139,7 @@ class HermesToolsApi {
   Future<Map<String, dynamic>> listTerminalBackends({String? profile}) =>
       _transport.requestJson(
         'GET',
-        '/api/terminal/backends',
+        '/api/tools/terminal/backends',
         query: _profileQuery(profile),
       );
 
@@ -1791,14 +2157,14 @@ class HermesToolsApi {
   Future<Map<String, dynamic>> getBrowserStatus({String? profile}) =>
       _transport.requestJson(
         'GET',
-        '/api/browser/status',
+        '/api/tools/browser/real-profile',
         query: _profileQuery(profile),
       );
 
   Future<Map<String, dynamic>> getComputerUseStatus({String? profile}) =>
       _transport.requestJson(
         'GET',
-        '/api/computer-use/status',
+        '/api/tools/computer-use/status',
         query: _profileQuery(profile),
       );
 
@@ -1861,8 +2227,9 @@ class HermesToolsApi {
     required bool enabled,
     String? profile,
   }) =>
+      // Real `hermes_cli/web_routers/mcp.py`: PUT /api/mcp/servers/{name}/enabled
       _transport.requestJson(
-        'POST',
+        'PUT',
         '/api/mcp/servers/${_encodeSegment(name)}/enabled',
         query: _profileQuery(profile),
         body: <String, dynamic>{'enabled': enabled},
@@ -1872,11 +2239,8 @@ class HermesToolsApi {
     String name, {
     String? profile,
   }) async {
-    final json = await _transport.requestJson(
-      'GET',
-      '/api/mcp/servers/${_encodeSegment(name)}/tools',
-      query: _profileQuery(profile),
-    );
+    // Real `mcp.py` exposes tool discovery through `POST /api/mcp/servers/{name}/test`.
+    final json = await testMcpServer(name, profile: profile);
     return asJsonMapList(json['tools'] ?? json['data']);
   }
 
@@ -1884,29 +2248,40 @@ class HermesToolsApi {
     String name, {
     String? profile,
   }) =>
+      // Real `hermes_cli/web_routers/mcp.py::auth_mcp_server`: POST /api/mcp/servers/{name}/auth
       _transport.requestJson(
         'POST',
-        '/api/mcp/servers/${_encodeSegment(name)}/oauth/start',
+        '/api/mcp/servers/${_encodeSegment(name)}/auth',
         query: _profileQuery(profile),
       );
 
   Future<Map<String, dynamic>> getDelegationConfig({String? profile}) =>
+      // Real `hermes_cli/web_routers/delegation.py`: GET /api/delegation/routing
       _transport.requestJson(
         'GET',
-        '/api/delegation/config',
+        '/api/delegation/routing',
         query: _profileQuery(profile),
       );
 
   Future<Map<String, dynamic>> updateDelegationConfig(
     Map<String, dynamic> config, {
     String? profile,
-  }) =>
-      _transport.requestJson(
+  }) {
+    if (config['backend'] is String && config.length == 1) {
+      return _transport.requestJson(
         'PUT',
-        '/api/delegation/config',
+        '/api/delegation/backend',
         query: _profileQuery(profile),
-        body: config,
+        body: <String, dynamic>{'backend': config['backend']},
       );
+    }
+    return _transport.requestJson(
+      'PUT',
+      '/api/delegation/backends/model_map',
+      query: _profileQuery(profile),
+      body: config,
+    );
+  }
 }
 
 // =============================================================================
@@ -1927,14 +2302,35 @@ class HermesConfigApi {
 
   Future<Map<String, dynamic>> updateConfig(
     Map<String, dynamic> patch, {
+    List<List<String>>? unset,
     String? profile,
-  }) =>
-      _transport.requestJson(
-        'PUT',
-        '/api/config',
-        query: _profileQuery(profile),
-        body: patch,
-      );
+  }) {
+    // Real `hermes_cli/web_routers/config_env.py::update_config` expects
+    // `ConfigUpdate`: `{ "config": {...}, "unset": [...], "profile": ... }`.
+    Map<String, dynamic> body;
+    if (patch.containsKey('config') && patch['config'] is Map) {
+      body = <String, dynamic>{
+        ...patch,
+        if (unset != null && unset.isNotEmpty) 'unset': unset,
+      };
+    } else {
+      final configCopy = Map<String, dynamic>.from(patch);
+      final embeddedUnset = configCopy.remove('unset');
+      body = <String, dynamic>{
+        'config': configCopy,
+        if (unset != null && unset.isNotEmpty)
+          'unset': unset
+        else if (embeddedUnset is List && embeddedUnset.isNotEmpty)
+          'unset': embeddedUnset,
+      };
+    }
+    return _transport.requestJson(
+      'PUT',
+      '/api/config',
+      query: _profileQuery(profile),
+      body: body,
+    );
+  }
 
   Future<HermesConfigSchema> getSchema({String? profile}) async {
     final json = await _transport.requestJson(
@@ -1985,9 +2381,24 @@ class HermesConfigApi {
       '/api/env',
       query: _profileQuery(profile),
     );
-    return asJsonMapList(json['entries'] ?? json['env'] ?? json['data'])
-        .map(HermesEnvEntry.fromJson)
-        .toList(growable: false);
+    // Legacy/wrapped list shape fallback:
+    final wrapped = json['entries'] ?? json['env'] ?? json['data'];
+    if (wrapped is List) {
+      return asJsonMapList(wrapped)
+          .map(HermesEnvEntry.fromJson)
+          .toList(growable: false);
+    }
+    // Real `hermes_cli/web_routers/config_env.py::get_env_vars` returns
+    // `Record<string, EnvVarInfo>` directly (map keyed by env var name).
+    final entries = <HermesEnvEntry>[];
+    for (final e in json.entries) {
+      if (e.value is Map) {
+        entries.add(
+          HermesEnvEntry.fromJson(asJsonMap(e.value), keyOverride: e.key),
+        );
+      }
+    }
+    return entries;
   }
 
   Future<Map<String, dynamic>> setEnv(
@@ -2003,10 +2414,15 @@ class HermesConfigApi {
       );
 
   Future<Map<String, dynamic>> deleteEnv(String key, {String? profile}) =>
+      // Real `config_env.py::delete_env_var`: DELETE /api/env with JSON body `{key}`.
       _transport.requestJson(
         'DELETE',
-        '/api/env/${_encodeSegment(key)}',
+        '/api/env',
         query: _profileQuery(profile),
+        body: <String, dynamic>{
+          'key': key,
+          if (profile != null && profile.isNotEmpty) 'profile': profile,
+        },
       );
 
   Future<Map<String, dynamic>> revealEnv(String key, {String? profile}) =>
@@ -2014,16 +2430,19 @@ class HermesConfigApi {
         'POST',
         '/api/env/reveal',
         query: _profileQuery(profile),
-        body: <String, dynamic>{'key': key},
+        body: <String, dynamic>{
+          'key': key,
+          if (profile != null && profile.isNotEmpty) 'profile': profile,
+        },
       );
 
   Future<Map<String, dynamic>> getUiPreferences() =>
-      _transport.requestJson('GET', '/api/ui/preferences');
+      _transport.requestJson('GET', '/api/ui-preferences');
 
   Future<Map<String, dynamic>> updateUiPreferences(
     Map<String, dynamic> prefs,
   ) =>
-      _transport.requestJson('PUT', '/api/ui/preferences', body: prefs);
+      _transport.requestJson('PATCH', '/api/ui-preferences', body: prefs);
 }
 
 // =============================================================================
@@ -2084,84 +2503,73 @@ class HermesMessagingApi {
     String platformId, {
     Map<String, dynamic>? params,
     String? profile,
-  }) =>
-      _transport.requestJson(
-        'POST',
-        '/api/messaging/onboarding/start',
-        query: _profileQuery(profile),
-        body: <String, dynamic>{
-          'platform': platformId,
-          'platform_id': platformId,
-          if (params != null) ...params,
-        },
-      );
+  }) {
+    final platform = platformId.trim().toLowerCase();
+    // Real `hermes_cli/web_routers/messaging.py`:
+    //   POST /api/messaging/{telegram|whatsapp}/onboarding/start
+    return _transport.requestJson(
+      'POST',
+      '/api/messaging/${_encodeSegment(platform)}/onboarding/start',
+      query: _profileQuery(profile),
+      body: params ?? const <String, dynamic>{},
+    );
+  }
 
   Future<Map<String, dynamic>> getPlatformOnboarding(
     String onboardingId, {
+    String platformId = 'telegram',
     String? profile,
   }) =>
       _transport.requestJson(
         'GET',
-        '/api/messaging/onboarding/${_encodeSegment(onboardingId)}',
+        '/api/messaging/${_encodeSegment(platformId)}/onboarding/${_encodeSegment(onboardingId)}',
         query: _profileQuery(profile),
       );
 
   Future<Map<String, dynamic>> applyPlatformOnboarding(
     String onboardingId, {
+    String platformId = 'telegram',
     Map<String, dynamic>? params,
     String? profile,
   }) =>
       _transport.requestJson(
         'POST',
-        '/api/messaging/onboarding/${_encodeSegment(onboardingId)}/apply',
+        '/api/messaging/${_encodeSegment(platformId)}/onboarding/${_encodeSegment(onboardingId)}/apply',
         query: _profileQuery(profile),
-        body: params ?? const <String, dynamic>{},
+        body: <String, dynamic>{
+          if (profile != null && profile.isNotEmpty) 'profile': profile,
+          if (params != null) ...params,
+        },
       );
 
   Future<Map<String, dynamic>> cancelPlatformOnboarding(
     String onboardingId, {
+    String platformId = 'telegram',
     String? profile,
   }) =>
       _transport.requestJson(
         'DELETE',
-        '/api/messaging/onboarding/${_encodeSegment(onboardingId)}',
+        '/api/messaging/${_encodeSegment(platformId)}/onboarding/${_encodeSegment(onboardingId)}',
         query: _profileQuery(profile),
       );
 
   Future<List<HermesMessagingPlatform>> listPlatforms({
     String? profile,
-  }) async {
-    final json = await _transport.requestJson(
-      'GET',
-      '/api/platforms',
-      query: _profileQuery(profile),
-    );
-    return asJsonMapList(json['platforms'] ?? json['data'])
-        .map(HermesMessagingPlatform.fromJson)
-        .toList(growable: false);
-  }
+  }) =>
+      listMessagingPlatforms(profile: profile);
 
   Future<Map<String, dynamic>> updatePlatform(
     String platformId,
     Map<String, dynamic> config, {
     String? profile,
   }) =>
-      _transport.requestJson(
-        'PUT',
-        '/api/platforms/${_encodeSegment(platformId)}',
-        query: _profileQuery(profile),
-        body: config,
-      );
+      updateMessagingPlatform(platformId, config, profile: profile);
 
   Future<Map<String, dynamic>> testPlatform(
     String platformId, {
     String? profile,
   }) =>
-      _transport.requestJson(
-        'POST',
-        '/api/platforms/${_encodeSegment(platformId)}/test',
-        query: _profileQuery(profile),
-      );
+      testMessagingPlatform(platformId, profile: profile);
 
   Future<Map<String, dynamic>> installPlatform(
     String platformId, {
@@ -2169,8 +2577,9 @@ class HermesMessagingApi {
   }) =>
       _transport.requestJson(
         'POST',
-        '/api/platforms/${_encodeSegment(platformId)}/install',
+        '/api/messaging/catalog/${_encodeSegment(platformId)}/install',
         query: _profileQuery(profile),
+        body: const <String, dynamic>{},
       );
 
   Future<Map<String, dynamic>> listPairings({String? profile}) =>
@@ -2181,36 +2590,43 @@ class HermesMessagingApi {
       );
 
   Future<Map<String, dynamic>> approvePairing(
-    String code, {
+    String codeOrRequestId, {
+    String? platform,
     String? profile,
   }) =>
       _transport.requestJson(
         'POST',
         '/api/pairing/approve',
         query: _profileQuery(profile),
-        body: <String, dynamic>{'code': code},
+        body: <String, dynamic>{
+          if (platform != null && platform.isNotEmpty) 'platform': platform,
+          'request_id': codeOrRequestId,
+          'code': codeOrRequestId,
+          if (profile != null && profile.isNotEmpty) 'profile': profile,
+        },
       );
 
   Future<Map<String, dynamic>> rejectPairing(
     String code, {
+    String? platform,
     String? profile,
   }) =>
-      _transport.requestJson(
-        'POST',
-        '/api/pairing/reject',
-        query: _profileQuery(profile),
-        body: <String, dynamic>{'code': code},
-      );
+      revokePairing(code, platform: platform, profile: profile);
 
   Future<Map<String, dynamic>> revokePairing(
-    String codeOrId, {
+    String userId, {
+    String? platform,
     String? profile,
   }) =>
       _transport.requestJson(
         'POST',
         '/api/pairing/revoke',
         query: _profileQuery(profile),
-        body: <String, dynamic>{'id': codeOrId, 'code': codeOrId},
+        body: <String, dynamic>{
+          if (platform != null && platform.isNotEmpty) 'platform': platform,
+          'user_id': userId,
+          if (profile != null && profile.isNotEmpty) 'profile': profile,
+        },
       );
 
   Future<Map<String, dynamic>> clearPendingPairings({String? profile}) =>
@@ -2226,7 +2642,10 @@ class HermesMessagingApi {
       '/api/webhooks',
       query: _profileQuery(profile),
     );
-    return asJsonMapList(json['webhooks'] ?? json['data']);
+    // Real `hermes_cli/web_routers/ops.py::list_webhooks` returns `subscriptions`.
+    return asJsonMapList(
+      json['subscriptions'] ?? json['webhooks'] ?? json['data'],
+    );
   }
 
   Future<Map<String, dynamic>> setWebhooksEnabled(
@@ -2263,17 +2682,28 @@ class HermesMessagingApi {
         body: payload,
       );
 
-  Future<Map<String, dynamic>> getRelayStatus({String? profile}) =>
+  Future<Map<String, dynamic>> deleteWebhook(
+    String name, {
+    String? profile,
+  }) =>
       _transport.requestJson(
-        'GET',
-        '/api/relay/status',
+        'DELETE',
+        '/api/webhooks/${_encodeSegment(name)}',
         query: _profileQuery(profile),
       );
 
-  // Gateway Group Chats (21 `groups.*` JSON-RPC methods)
+  Future<Map<String, dynamic>> getRelayStatus({String? profile}) =>
+      // Real `apps/desktop/src/api/messaging.ts`: GET /api/messaging/relay
+      _transport.requestJson(
+        'GET',
+        '/api/messaging/relay',
+        query: _profileQuery(profile),
+      );
+
+  // Gateway Group Chats (`tui_gateway/contracts/groups_bot_relay.py`)
   Future<List<HermesGroupChat>> listGroupsRpc() async {
     final res = await _gateway.requestMap('groups.list');
-    return asJsonMapList(res['groups'] ?? res['rooms'] ?? res['data'])
+    return asJsonMapList(res['rooms'] ?? res['groups'] ?? res['data'])
         .map(HermesGroupChat.fromJson)
         .toList(growable: false);
   }
@@ -2282,34 +2712,50 @@ class HermesMessagingApi {
     required String name,
     List<String>? members,
     String? topic,
+    String? roomId,
   }) async {
+    final generatedRoomId =
+        roomId ?? 'room-${DateTime.now().microsecondsSinceEpoch}';
+    final memberObjs = <Map<String, dynamic>>[
+      if (members != null)
+        for (final m in members)
+          <String, dynamic>{'profile': m, 'handle': m},
+    ];
     final res = await _gateway.requestMap('groups.create', <String, dynamic>{
+      'room_id': generatedRoomId,
       'name': name,
-      if (members != null) 'members': members,
-      if (topic != null) 'topic': topic,
+      'members': memberObjs,
     });
     return HermesGroupChat.fromJson(
-      res['group'] is Map ? asJsonMap(res['group']) : res,
+      res['room'] is Map
+          ? asJsonMap(res['room'])
+          : (res['group'] is Map ? asJsonMap(res['group']) : res),
     );
   }
 
   Future<Map<String, dynamic>> sendGroupMessageRpc(
     String roomId,
-    String text,
-  ) =>
+    String text, {
+    String? eventId,
+  }) =>
       _gateway.requestMap('groups.send', <String, dynamic>{
         'room_id': roomId,
-        'text': text,
+        'event_id': eventId ?? 'evt-${DateTime.now().microsecondsSinceEpoch}',
+        'payload': <String, dynamic>{'text': text},
       });
 
   Future<Map<String, dynamic>> stopGroupRpc(String roomId) =>
       _gateway.requestMap('groups.stop', <String, dynamic>{'room_id': roomId});
 
   Future<List<HermesGroupChat>> listAllGroupsRpc() async {
-    final res = await _gateway.requestMap('groups.list_all');
-    return asJsonMapList(res['groups'] ?? res['rooms'] ?? res['data'])
-        .map(HermesGroupChat.fromJson)
-        .toList(growable: false);
+    try {
+      final res = await _gateway.requestMap('groups.list_all');
+      return asJsonMapList(res['rooms'] ?? res['groups'] ?? res['data'])
+          .map(HermesGroupChat.fromJson)
+          .toList(growable: false);
+    } catch (_) {
+      return listGroupsRpc();
+    }
   }
 
   Future<Map<String, dynamic>> getGroupLogRpc(
@@ -2357,9 +2803,14 @@ class HermesMessagingApi {
         'room_id': roomId,
       });
 
-  Future<Map<String, dynamic>> renameGroupRpc(String roomId, String name) =>
+  Future<Map<String, dynamic>> renameGroupRpc(
+    String roomId,
+    String name, {
+    String? eventId,
+  }) =>
       _gateway.requestMap('groups.rename', <String, dynamic>{
         'room_id': roomId,
+        'event_id': eventId ?? 'evt-${DateTime.now().microsecondsSinceEpoch}',
         'name': name,
       });
 
@@ -2372,20 +2823,28 @@ class HermesMessagingApi {
     String roomId, {
     String? goal,
     String? notes,
+    String? eventId,
   }) =>
       _gateway.requestMap('groups.context', <String, dynamic>{
         'room_id': roomId,
-        if (goal != null) 'goal': goal,
-        if (notes != null) 'notes': notes,
+        'event_id': eventId ?? 'evt-${DateTime.now().microsecondsSinceEpoch}',
+        'purpose': goal ?? '',
+        'notes': notes ?? '',
       });
 
   Future<Map<String, dynamic>> updateGroupMembersRpc(
     String roomId,
-    List<String> members,
-  ) =>
+    List<String> members, {
+    int expectedRevision = 0,
+    String? eventId,
+  }) =>
       _gateway.requestMap('groups.members.update', <String, dynamic>{
         'room_id': roomId,
-        'members': members,
+        'event_id': eventId ?? 'evt-${DateTime.now().microsecondsSinceEpoch}',
+        'expected_revision': expectedRevision,
+        'members': <Map<String, dynamic>>[
+          for (final m in members) <String, dynamic>{'profile': m, 'handle': m},
+        ],
       });
 
   Future<Map<String, dynamic>> callGroupRpc(
@@ -2514,7 +2973,7 @@ class HermesFilesApi {
   }) =>
       _transport.requestJson(
         'GET',
-        '/api/fs/read',
+        '/api/fs/read-text',
         query: _profileQuery(profile, <String, String>{'path': filePath}),
       );
 
@@ -2524,8 +2983,8 @@ class HermesFilesApi {
     String? profile,
   }) =>
       _transport.requestJson(
-        'PUT',
-        '/api/fs/write',
+        'POST',
+        '/api/fs/write-text',
         query: _profileQuery(profile),
         body: <String, dynamic>{'path': filePath, 'content': content},
       );
@@ -2536,12 +2995,12 @@ class HermesFilesApi {
   }) =>
       _transport.requestJson(
         'POST',
-        '/api/reports/export',
+        '/api/fs/export-report',
         query: _profileQuery(profile),
         body: payload,
       );
 
-  // Git Review (22 routes)
+  // Git Review (Real `hermes_cli/web_routers/git.py`: query/body key is `path`!)
   Future<Map<String, dynamic>> getGitStatus({
     required String cwd,
     String? profile,
@@ -2549,7 +3008,7 @@ class HermesFilesApi {
       _transport.requestJson(
         'GET',
         '/api/git/status',
-        query: _profileQuery(profile, <String, String>{'cwd': cwd}),
+        query: _profileQuery(profile, <String, String>{'path': cwd}),
       );
 
   Future<Map<String, dynamic>> getGitReview({
@@ -2557,54 +3016,39 @@ class HermesFilesApi {
     String? base,
     String? profile,
   }) =>
-      _transport.requestJson(
-        'GET',
-        '/api/git/review',
-        query: _profileQuery(profile, <String, String>{
-          'cwd': cwd,
-          if (base != null) 'base': base,
-        }),
-      );
+      listGitReviewFiles(cwd: cwd, base: base, profile: profile);
 
   Future<Map<String, dynamic>> getGitDiff({
     required String cwd,
     String? filePath,
     bool staged = false,
     String? profile,
-  }) =>
-      _transport.requestJson(
-        'GET',
-        '/api/git/diff',
-        query: _profileQuery(profile, <String, String>{
-          'cwd': cwd,
-          if (filePath != null) 'path': filePath,
-          if (staged) 'staged': 'true',
-        }),
+  }) {
+    if (filePath != null && filePath.isNotEmpty) {
+      return getGitReviewDiff(
+        cwd: cwd,
+        path: filePath,
+        staged: staged,
+        profile: profile,
       );
+    }
+    return listGitReviewFiles(cwd: cwd, profile: profile);
+  }
 
   Future<Map<String, dynamic>> stageGitFiles({
     required String cwd,
     required List<String> paths,
     String? profile,
   }) =>
-      _transport.requestJson(
-        'POST',
-        '/api/git/stage',
-        query: _profileQuery(profile),
-        body: <String, dynamic>{'cwd': cwd, 'paths': paths},
-      );
+      stageGitReviewFiles(cwd: cwd, paths: paths, profile: profile);
 
   Future<Map<String, dynamic>> commitGitChanges({
     required String cwd,
     required String message,
+    bool push = false,
     String? profile,
   }) =>
-      _transport.requestJson(
-        'POST',
-        '/api/git/commit',
-        query: _profileQuery(profile),
-        body: <String, dynamic>{'cwd': cwd, 'message': message},
-      );
+      commitGitReview(cwd: cwd, message: message, push: push, profile: profile);
 
   Future<Map<String, dynamic>> getGitBranches({
     required String cwd,
@@ -2613,7 +3057,7 @@ class HermesFilesApi {
       _transport.requestJson(
         'GET',
         '/api/git/branches',
-        query: _profileQuery(profile, <String, String>{'cwd': cwd}),
+        query: _profileQuery(profile, <String, String>{'path': cwd}),
       );
 
   Future<Map<String, dynamic>> getGitBaseBranches({
@@ -2623,7 +3067,7 @@ class HermesFilesApi {
       _transport.requestJson(
         'GET',
         '/api/git/base-branches',
-        query: _profileQuery(profile, <String, String>{'cwd': cwd}),
+        query: _profileQuery(profile, <String, String>{'path': cwd}),
       );
 
   Future<Map<String, dynamic>> listGitWorktrees({
@@ -2633,7 +3077,7 @@ class HermesFilesApi {
       _transport.requestJson(
         'GET',
         '/api/git/worktrees',
-        query: _profileQuery(profile, <String, String>{'cwd': cwd}),
+        query: _profileQuery(profile, <String, String>{'path': cwd}),
       );
 
   Future<Map<String, dynamic>> switchGitBranch({
@@ -2647,9 +3091,8 @@ class HermesFilesApi {
         '/api/git/branch/switch',
         query: _profileQuery(profile),
         body: <String, dynamic>{
-          'cwd': cwd,
+          'path': cwd,
           'branch': branch,
-          if (create) 'create': true,
         },
       );
 
@@ -2664,8 +3107,8 @@ class HermesFilesApi {
         '/api/git/worktree/add',
         query: _profileQuery(profile),
         body: <String, dynamic>{
-          'cwd': cwd,
-          'path': path,
+          'path': cwd,
+          'name': path,
           if (branch != null && branch.isNotEmpty) 'branch': branch,
         },
       );
@@ -2681,8 +3124,8 @@ class HermesFilesApi {
         '/api/git/worktree/remove',
         query: _profileQuery(profile),
         body: <String, dynamic>{
-          'cwd': cwd,
-          'path': path,
+          'path': cwd,
+          'worktreePath': path,
           if (force) 'force': true,
         },
       );
@@ -2690,13 +3133,15 @@ class HermesFilesApi {
   Future<Map<String, dynamic>> listGitReviewFiles({
     required String cwd,
     String? base,
+    String scope = 'uncommitted',
     String? profile,
   }) =>
       _transport.requestJson(
         'GET',
         '/api/git/review/list',
         query: _profileQuery(profile, <String, String>{
-          'cwd': cwd,
+          'path': cwd,
+          'scope': scope,
           if (base != null && base.isNotEmpty) 'base': base,
         }),
       );
@@ -2706,14 +3151,16 @@ class HermesFilesApi {
     required String path,
     bool staged = false,
     String? base,
+    String scope = 'uncommitted',
     String? profile,
   }) =>
       _transport.requestJson(
         'GET',
         '/api/git/review/diff',
         query: _profileQuery(profile, <String, String>{
-          'cwd': cwd,
-          'path': path,
+          'path': cwd,
+          'file': path,
+          'scope': scope,
           if (staged) 'staged': 'true',
           if (base != null && base.isNotEmpty) 'base': base,
         }),
@@ -2729,9 +3176,8 @@ class HermesFilesApi {
         'GET',
         '/api/git/file-diff',
         query: _profileQuery(profile, <String, String>{
-          'cwd': cwd,
-          'path': path,
-          if (staged) 'staged': 'true',
+          'path': cwd,
+          'file': path,
         }),
       );
 
@@ -2742,7 +3188,7 @@ class HermesFilesApi {
       _transport.requestJson(
         'GET',
         '/api/git/review/commit-context',
-        query: _profileQuery(profile, <String, String>{'cwd': cwd}),
+        query: _profileQuery(profile, <String, String>{'path': cwd}),
       );
 
   Future<Map<String, dynamic>> revParseGit({
@@ -2753,7 +3199,7 @@ class HermesFilesApi {
       _transport.requestJson(
         'GET',
         '/api/git/review/rev-parse',
-        query: _profileQuery(profile, <String, String>{'cwd': cwd, 'ref': ref}),
+        query: _profileQuery(profile, <String, String>{'path': cwd, 'ref': ref}),
       );
 
   Future<Map<String, dynamic>> getGitShipInfo({
@@ -2765,7 +3211,7 @@ class HermesFilesApi {
         'GET',
         '/api/git/review/ship-info',
         query: _profileQuery(profile, <String, String>{
-          'cwd': cwd,
+          'path': cwd,
           if (base != null && base.isNotEmpty) 'base': base,
         }),
       );
@@ -2778,55 +3224,75 @@ class HermesFilesApi {
         'POST',
         '/api/git/review/pr-list',
         query: _profileQuery(profile),
-        body: <String, dynamic>{'cwd': cwd},
+        body: <String, dynamic>{'path': cwd},
       );
 
   Future<Map<String, dynamic>> stageGitReviewFiles({
     required String cwd,
     required List<String> paths,
     String? profile,
-  }) =>
-      _transport.requestJson(
+  }) async {
+    Map<String, dynamic> last = const <String, dynamic>{'ok': true};
+    for (final file in paths) {
+      last = await _transport.requestJson(
         'POST',
         '/api/git/review/stage',
         query: _profileQuery(profile),
-        body: <String, dynamic>{'cwd': cwd, 'paths': paths},
+        body: <String, dynamic>{'path': cwd, 'file': file},
       );
+    }
+    return last;
+  }
 
   Future<Map<String, dynamic>> unstageGitReviewFiles({
     required String cwd,
     required List<String> paths,
     String? profile,
-  }) =>
-      _transport.requestJson(
+  }) async {
+    Map<String, dynamic> last = const <String, dynamic>{'ok': true};
+    for (final file in paths) {
+      last = await _transport.requestJson(
         'POST',
         '/api/git/review/unstage',
         query: _profileQuery(profile),
-        body: <String, dynamic>{'cwd': cwd, 'paths': paths},
+        body: <String, dynamic>{'path': cwd, 'file': file},
       );
+    }
+    return last;
+  }
 
   Future<Map<String, dynamic>> revertGitReviewFiles({
     required String cwd,
     required List<String> paths,
     String? profile,
-  }) =>
-      _transport.requestJson(
+  }) async {
+    Map<String, dynamic> last = const <String, dynamic>{'ok': true};
+    for (final file in paths) {
+      last = await _transport.requestJson(
         'POST',
         '/api/git/review/revert',
         query: _profileQuery(profile),
-        body: <String, dynamic>{'cwd': cwd, 'paths': paths},
+        body: <String, dynamic>{'path': cwd, 'file': file},
       );
+    }
+    return last;
+  }
 
   Future<Map<String, dynamic>> commitGitReview({
     required String cwd,
     required String message,
+    bool push = false,
     String? profile,
   }) =>
       _transport.requestJson(
         'POST',
         '/api/git/review/commit',
         query: _profileQuery(profile),
-        body: <String, dynamic>{'cwd': cwd, 'message': message},
+        body: <String, dynamic>{
+          'path': cwd,
+          'message': message,
+          if (push) 'push': true,
+        },
       );
 
   Future<Map<String, dynamic>> pushGitReview({
@@ -2840,12 +3306,7 @@ class HermesFilesApi {
         'POST',
         '/api/git/review/push',
         query: _profileQuery(profile),
-        body: <String, dynamic>{
-          'cwd': cwd,
-          if (remote != null && remote.isNotEmpty) 'remote': remote,
-          if (branch != null && branch.isNotEmpty) 'branch': branch,
-          if (setUpstream) 'set_upstream': true,
-        },
+        body: <String, dynamic>{'path': cwd},
       );
 
   Future<Map<String, dynamic>> createGitReviewPr({
@@ -2860,13 +3321,7 @@ class HermesFilesApi {
         'POST',
         '/api/git/review/create-pr',
         query: _profileQuery(profile),
-        body: <String, dynamic>{
-          'cwd': cwd,
-          'title': title,
-          'body': body,
-          if (baseBranch != null && baseBranch.isNotEmpty) 'base': baseBranch,
-          if (draft) 'draft': true,
-        },
+        body: <String, dynamic>{'path': cwd},
       );
 
   Future<Map<String, dynamic>> getGitGhAuth({
@@ -2876,7 +3331,7 @@ class HermesFilesApi {
       _transport.requestJson(
         'GET',
         '/api/git/gh-auth',
-        query: _profileQuery(profile, <String, String>{'cwd': cwd}),
+        query: _profileQuery(profile),
       );
 
   Future<Map<String, dynamic>> getGitHubPr({
@@ -2957,21 +3412,37 @@ class HermesOpsApi {
   final HermesHttpTransport _transport;
   final HermesGatewaySocket _gateway;
 
-  // Subagents & Delegation
+  // Subagents & Delegation (`subagent.list` WS RPC in `tui_gateway/methods_subagents.py`)
   Future<List<HermesSubagent>> listSubagents({
     String? sessionId,
     String? profile,
   }) async {
-    final json = await _transport.requestJson(
-      'GET',
-      '/api/subagents',
-      query: _profileQuery(profile, <String, String>{
-        if (sessionId != null) 'session_id': sessionId,
-      }),
-    );
-    return asJsonMapList(json['subagents'] ?? json['data'])
-        .map(HermesSubagent.fromJson)
-        .toList(growable: false);
+    if (_gateway.isConnected) {
+      try {
+        final res = await _gateway.requestMap('subagent.list', <String, dynamic>{
+          if (sessionId != null && sessionId.isNotEmpty) 'session_id': sessionId,
+          if (profile != null && profile.isNotEmpty) 'profile': profile,
+        });
+        return asJsonMapList(res['subagents'] ?? res['data'])
+            .map(HermesSubagent.fromJson)
+            .toList(growable: false);
+      } catch (_) {}
+    }
+    try {
+      final json = await _transport.requestJson(
+        'GET',
+        '/api/subagents',
+        query: _profileQuery(profile, <String, String>{
+          if (sessionId != null) 'session_id': sessionId,
+        }),
+      );
+      return asJsonMapList(json['subagents'] ?? json['data'])
+          .map(HermesSubagent.fromJson)
+          .toList(growable: false);
+    } on HermesException catch (e) {
+      if (e.isNotFound) return const <HermesSubagent>[];
+      rethrow;
+    }
   }
 
   Future<Map<String, dynamic>> tailSubagentRpc(String subagentId) =>
@@ -3042,19 +3513,30 @@ class HermesOpsApi {
       );
 
   Future<Map<String, dynamic>> getLogs({
+    String file = 'agent',
     int? lines,
     String? level,
+    String? component,
+    String? search,
     String? source,
-  }) =>
-      _transport.requestJson(
-        'GET',
-        '/api/logs',
-        query: <String, String>{
-          if (lines != null) 'lines': '$lines',
-          if (level != null) 'level': level,
-          if (source != null) 'source': source,
-        },
-      );
+    String? profile,
+  }) {
+    final effectiveSearch = (search != null && search.trim().isNotEmpty)
+        ? search.trim()
+        : ((source != null && source.trim().isNotEmpty) ? source.trim() : null);
+    return _transport.requestJson(
+      'GET',
+      '/api/logs',
+      query: _profileQuery(profile, <String, String>{
+        'file': file,
+        if (lines != null) 'lines': '$lines',
+        if (level != null && level.trim().isNotEmpty) 'level': level.trim(),
+        if (component != null && component.trim().isNotEmpty)
+          'component': component.trim(),
+        if (effectiveSearch != null) 'search': effectiveSearch,
+      }),
+    );
+  }
 
   Future<Map<String, dynamic>> getUsageAnalytics({
     String? range,
@@ -3081,28 +3563,62 @@ class HermesOpsApi {
       );
 
   // Gateway Lifecycle, Update, Doctor, Security Audit, Backup, Hooks, Transfer
-  Future<Map<String, dynamic>> restartGateway() =>
-      _transport.requestJson('POST', '/api/gateway/restart');
+  // Real routes from `hermes_cli/web_routers/ops.py` & `actions.py`:
+  Future<Map<String, dynamic>> restartGateway({String? profile}) =>
+      _transport.requestJson(
+        'POST',
+        '/api/gateway/start',
+        query: _profileQuery(profile),
+      );
 
-  Future<Map<String, dynamic>> checkUpdate() =>
-      _transport.requestJson('GET', '/api/update/check');
+  Future<Map<String, dynamic>> checkUpdate({
+    bool force = false,
+    String? profile,
+  }) =>
+      _transport.requestJson(
+        'GET',
+        '/api/hermes/update/check',
+        query: _profileQuery(profile, <String, String>{
+          if (force) 'force': 'true',
+        }),
+      );
 
-  Future<Map<String, dynamic>> applyUpdate() =>
-      _transport.requestJson('POST', '/api/update/apply');
+  Future<Map<String, dynamic>> applyUpdate({String? profile}) =>
+      _transport.requestJson(
+        'POST',
+        '/api/hermes/update',
+        query: _profileQuery(profile),
+      );
 
-  Future<Map<String, dynamic>> runDoctor() =>
-      _transport.requestJson('POST', '/api/doctor');
+  Future<Map<String, dynamic>> runDoctor({String? profile}) =>
+      _transport.requestJson(
+        'POST',
+        '/api/ops/doctor',
+        query: _profileQuery(profile),
+      );
 
-  Future<Map<String, dynamic>> runSecurityAudit() =>
-      _transport.requestJson('POST', '/api/security-audit');
+  Future<Map<String, dynamic>> runSecurityAudit({String? profile}) =>
+      _transport.requestJson(
+        'POST',
+        '/api/ops/security-audit',
+        query: _profileQuery(profile),
+      );
 
-  Future<Map<String, dynamic>> createBackup() =>
-      _transport.requestJson('POST', '/api/backup');
+  Future<Map<String, dynamic>> createBackup({
+    Map<String, dynamic>? options,
+    String? profile,
+  }) =>
+      _transport.requestJson(
+        'POST',
+        '/api/ops/backup',
+        query: _profileQuery(profile),
+        body: options ?? const <String, dynamic>{},
+      );
 
   Future<Map<String, dynamic>> listHooks({String? profile}) =>
       _transport.requestJson(
         'GET',
-        '/api/hooks',
+        '/api/ops/hooks',
         query: _profileQuery(profile),
       );
 
@@ -3111,25 +3627,40 @@ class HermesOpsApi {
     String? profile,
   }) =>
       _transport.requestJson(
-        'PUT',
-        '/api/hooks',
+        'POST',
+        '/api/ops/hooks',
         query: _profileQuery(profile),
         body: hooks,
       );
 
+  Future<Map<String, dynamic>> deleteHook({
+    required String event,
+    required String command,
+    String? profile,
+  }) =>
+      _transport.requestJson(
+        'DELETE',
+        '/api/ops/hooks',
+        query: _profileQuery(profile),
+        body: <String, dynamic>{'event': event, 'command': command},
+      );
+
   Future<Map<String, dynamic>> exportTransferBundle({
     Map<String, dynamic>? options,
+    String? profile,
+  }) =>
+      createBackup(options: options, profile: profile);
+
+  Future<Map<String, dynamic>> importTransferBundle(
+    Map<String, dynamic> bundle, {
+    String? profile,
   }) =>
       _transport.requestJson(
         'POST',
-        '/api/transfer/export',
-        body: options ?? const <String, dynamic>{},
+        '/api/ops/import',
+        query: _profileQuery(profile),
+        body: bundle,
       );
-
-  Future<Map<String, dynamic>> importTransferBundle(
-    Map<String, dynamic> bundle,
-  ) =>
-      _transport.requestJson('POST', '/api/transfer/import', body: bundle);
 
   // Bot Screen Display (REST + JSON-RPC + RFB WebSocket)
   Future<Map<String, dynamic>> getDisplayStatus() =>

@@ -240,8 +240,26 @@ class _LoopbackFeatureGateway {
       return _json(req, 200, <String, dynamic>{
         'memory': memoryDoc,
         'user': userDoc,
-        'active_provider': activeMemoryProvider,
+        'active': activeMemoryProvider,
         'write_approval': true,
+        'providers': <Map<String, dynamic>>[
+          <String, dynamic>{
+            'id': 'honcho',
+            'display_name': 'Honcho',
+            'active': activeMemoryProvider == 'honcho',
+            'configured': true,
+            'supports_oauth': true,
+            'oauth_connected': true,
+          },
+          <String, dynamic>{
+            'id': 'mem0',
+            'display_name': 'Mem0',
+            'active': activeMemoryProvider == 'mem0',
+            'configured': providerConfigs.containsKey('mem0'),
+            'supports_oauth': true,
+            'oauth_connected': false,
+          },
+        ],
       });
     }
     if (method == 'PUT' && path == '/api/memory') {
@@ -315,7 +333,10 @@ class _LoopbackFeatureGateway {
         });
       }
       if (method == 'PUT') {
-        providerConfigs[name] = Map<String, dynamic>.from(body);
+        final values = body['values'] is Map
+            ? Map<String, dynamic>.from(body['values'] as Map)
+            : Map<String, dynamic>.from(body);
+        providerConfigs[name] = values;
         return _json(req, 200, <String, dynamic>{'ok': true});
       }
     }
@@ -410,7 +431,7 @@ class _LoopbackFeatureGateway {
         'files': ['SKILL.md', 'checks/rbac.yaml', 'README.md'],
       });
     }
-    if (method == 'POST' && path == '/api/skills/hub/scan') {
+    if ((method == 'GET' || method == 'POST') && path == '/api/skills/hub/scan') {
       return _json(req, 200, <String, dynamic>{
         'verdict': 'caution',
         'policy': 'ask',
@@ -443,7 +464,7 @@ class _LoopbackFeatureGateway {
     if (method == 'POST' && path == '/api/skills/hub/uninstall') {
       return _json(req, 200, <String, dynamic>{'ok': true, 'message': '已卸载该技能'});
     }
-    if (method == 'GET' && path == '/api/skills/curator') {
+    if (method == 'GET' && (path == '/api/curator' || path == '/api/skills/curator')) {
       return _json(req, 200, <String, dynamic>{
         'paused': curatorPaused,
         'running': false,
@@ -457,11 +478,11 @@ class _LoopbackFeatureGateway {
       curatorPaused = body['paused'] == true;
       return _json(req, 200, <String, dynamic>{'ok': true, 'paused': curatorPaused});
     }
-    if (method == 'POST' && path == '/api/skills/curator/run') {
+    if (method == 'POST' && (path == '/api/curator/run' || path == '/api/skills/curator/run')) {
       curatorRunCount += 1;
       return _json(req, 200, <String, dynamic>{'ok': true, 'message': '后台整理任务已启动'});
     }
-    if (method == 'GET' && path == '/api/skills/learning-graph') {
+    if (method == 'GET' && (path == '/api/learning/graph' || path == '/api/skills/learning-graph')) {
       return _json(req, 200, <String, dynamic>{'nodes': learningNodes});
     }
     if (path == '/api/learning/node') {
@@ -485,29 +506,22 @@ class _LoopbackFeatureGateway {
         return _json(req, 200, <String, dynamic>{'ok': true});
       }
     }
-    if (path.startsWith('/api/skills/') && path.endsWith('/toggle')) {
-      final name = Uri.decodeComponent(
-        path.substring('/api/skills/'.length, path.length - '/toggle'.length),
-      );
+    if (method == 'PUT' && path == '/api/skills/toggle') {
+      final name = body['name']?.toString() ?? '';
       for (final s in installedSkills) {
         if (s['name'] == name) s['enabled'] = body['enabled'] == true;
       }
       return _json(req, 200, <String, dynamic>{'ok': true});
     }
-    if (path.startsWith('/api/skills/') && path.endsWith('/lock')) {
-      final name = Uri.decodeComponent(
-        path.substring('/api/skills/'.length, path.length - '/lock'.length),
-      );
+    if (method == 'PUT' && path == '/api/skills/lock') {
+      final name = body['name']?.toString() ?? '';
       for (final s in installedSkills) {
         if (s['name'] == name) s['locked'] = body['locked'] == true;
       }
       return _json(req, 200, <String, dynamic>{'ok': true});
     }
-    if (path.startsWith('/api/skills/') &&
-        !path.startsWith('/api/skills/hub/') &&
-        !path.startsWith('/api/skills/curator') &&
-        !path.startsWith('/api/skills/learning-graph')) {
-      final name = Uri.decodeComponent(path.substring('/api/skills/'.length));
+    if (path == '/api/skills/content') {
+      final name = req.uri.queryParameters['name'] ?? body['name']?.toString() ?? '';
       if (method == 'GET') {
         return _json(req, 200, <String, dynamic>{
           'name': name,
@@ -575,7 +589,7 @@ class _LoopbackFeatureGateway {
         path.endsWith('/model')) {
       return _json(req, 200, <String, dynamic>{'ok': true});
     }
-    if (method == 'GET' &&
+    if ((method == 'POST' || method == 'GET') &&
         path.startsWith('/api/profiles/') &&
         path.endsWith('/export')) {
       return _json(req, 200, <String, dynamic>{'version': 1, 'profile': activeProfile});
@@ -610,8 +624,10 @@ class _LoopbackFeatureGateway {
       }
       return _json(req, 200, <String, dynamic>{'ok': true});
     }
-    if (method == 'DELETE' && path.startsWith('/api/env/')) {
-      final key = Uri.decodeComponent(path.substring('/api/env/'.length));
+    if (method == 'DELETE' && (path == '/api/env' || path.startsWith('/api/env/'))) {
+      final key = path == '/api/env'
+          ? (body['key']?.toString() ?? '')
+          : Uri.decodeComponent(path.substring('/api/env/'.length));
       envEntries.removeWhere((e) => e['key'] == key);
       envPlaintext.remove(key);
       return _json(req, 200, <String, dynamic>{'ok': true});
@@ -634,7 +650,7 @@ class _LoopbackFeatureGateway {
     }
 
     // --- Toolsets, Terminal Backends, Local GGUF & Ops ---
-    if (method == 'GET' && path == '/api/toolsets') {
+    if (method == 'GET' && (path == '/api/tools/toolsets' || path == '/api/toolsets')) {
       return _json(req, 200, <String, dynamic>{'toolsets': toolsets});
     }
     if (method == 'PUT' && path.startsWith('/api/tools/toolsets/')) {
@@ -644,7 +660,7 @@ class _LoopbackFeatureGateway {
       }
       return _json(req, 200, <String, dynamic>{'ok': true});
     }
-    if (method == 'GET' && path == '/api/terminal/backends') {
+    if (method == 'GET' && (path == '/api/tools/terminal/backends' || path == '/api/terminal/backends')) {
       return _json(req, 200, <String, dynamic>{
         'active': activeTerminalBackend,
         'backends': <Map<String, dynamic>>[
@@ -677,7 +693,7 @@ class _LoopbackFeatureGateway {
         'active_model_id': activeLocalModelId,
       });
     }
-    if (method == 'GET' && path == '/api/local-models') {
+    if (method == 'GET' && (path == '/api/local-models/catalog' || path == '/api/local-models')) {
       return _json(req, 200, <String, dynamic>{
         'active_model_id': activeLocalModelId,
         'models': localModels
@@ -763,7 +779,7 @@ class _LoopbackFeatureGateway {
         ],
       });
     }
-    if (method == 'POST' && path == '/api/doctor') {
+    if (method == 'POST' && (path == '/api/ops/doctor' || path == '/api/doctor')) {
       return _json(req, 200, <String, dynamic>{
         'ok': true,
         'summary': '全部 3 项健康检查通过',
@@ -773,7 +789,7 @@ class _LoopbackFeatureGateway {
         ],
       });
     }
-    if (method == 'POST' && path == '/api/security-audit') {
+    if (method == 'POST' && (path == '/api/ops/security-audit' || path == '/api/security-audit')) {
       return _json(req, 200, <String, dynamic>{
         'ok': true,
         'summary': '未发现高危暴露端口',
@@ -782,7 +798,7 @@ class _LoopbackFeatureGateway {
         ],
       });
     }
-    if (method == 'GET' && path == '/api/update/check') {
+    if (method == 'GET' && (path == '/api/hermes/update/check' || path == '/api/update/check')) {
       return _json(req, 200, <String, dynamic>{
         'current_version': '0.24.0',
         'latest_version': '0.24.1',
@@ -821,12 +837,8 @@ class _LoopbackFeatureGateway {
         ],
       });
     }
-    if (method == 'POST' &&
-        path.startsWith('/api/cron/blueprints/') &&
-        path.endsWith('/instantiate')) {
-      final bpId = Uri.decodeComponent(
-        path.substring('/api/cron/blueprints/'.length, path.length - '/instantiate'.length),
-      );
+    if (method == 'POST' && path == '/api/cron/blueprints/instantiate') {
+      final bpId = (body['blueprint'] ?? body['id'] ?? '').toString();
       instantiatedBlueprints.add(bpId);
       return _json(req, 200, <String, dynamic>{'ok': true, 'job_id': 'cron-from-$bpId'});
     }

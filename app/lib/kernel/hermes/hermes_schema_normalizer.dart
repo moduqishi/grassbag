@@ -79,11 +79,17 @@ class HermesSchemaNormalizer implements SchemaNormalizerPort {
   @override
   Map<String, dynamic> normalizeToJsonSchema(Map<String, dynamic> rawSchema) {
     // Already a standard JSON-schema object with `properties`?
-    if (rawSchema['properties'] is Map && rawSchema['fields'] is! List) {
+    if (rawSchema['properties'] is Map &&
+        rawSchema['fields'] is! List &&
+        rawSchema['fields'] is! Map) {
       return Map<String, dynamic>.from(_deepCopy(rawSchema) as Map);
     }
 
-    final rawTabs = rawSchema['tabs'] ?? rawSchema['groups'] ?? rawSchema['sections'];
+    // Real `GET /api/config/schema` (`config_env.py`) returns `category_order` + `fields: Record<path, schema>`.
+    final rawTabs = rawSchema['category_order'] ??
+        rawSchema['tabs'] ??
+        rawSchema['groups'] ??
+        rawSchema['sections'];
     final orderedTabs = <String>[];
     if (rawTabs is List) {
       for (final item in rawTabs) {
@@ -99,9 +105,21 @@ class HermesSchemaNormalizer implements SchemaNormalizerPort {
       orderedTabs.addAll(HermesSettingsPort.canonicalConfigTabs);
     }
 
-    final fieldsList = <dynamic>[
-      if (rawSchema['fields'] is List) ...(rawSchema['fields'] as List),
-    ];
+    final fieldsList = <dynamic>[];
+    final rawFields = rawSchema['fields'];
+    if (rawFields is List) {
+      fieldsList.addAll(rawFields);
+    } else if (rawFields is Map) {
+      for (final entry in rawFields.entries) {
+        if (entry.value is Map) {
+          fieldsList.add(<String, dynamic>{
+            'path': entry.key.toString(),
+            'key': entry.key.toString(),
+            ...Map<String, dynamic>.from(entry.value as Map),
+          });
+        }
+      }
+    }
     if (rawTabs is List) {
       for (final item in rawTabs) {
         if (item is Map && item['fields'] is List) {
@@ -127,7 +145,11 @@ class HermesSchemaNormalizer implements SchemaNormalizerPort {
       final f = Map<String, dynamic>.from(item);
       final rawPath = (f['path'] ?? f['key'] ?? f['name'] ?? '').toString().trim();
       if (rawPath.isEmpty) continue;
-      final tab = (f['tab'] ?? f['group'] ?? f['section'] ?? _inferTab(rawPath))
+      final tab = (f['category'] ??
+              f['tab'] ??
+              f['group'] ??
+              f['section'] ??
+              _inferTab(rawPath))
           .toString()
           .trim();
       final targetTab = tab.isEmpty ? HermesSettingsPort.nsGeneral : tab;

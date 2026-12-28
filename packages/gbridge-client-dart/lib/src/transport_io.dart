@@ -7,6 +7,7 @@ import 'dart:typed_data';
 
 import 'package:meta/meta.dart';
 
+import 'agent_kernel_client.dart';
 import 'models.dart';
 import 'raw_ws.dart';
 import 'reconnect_backoff.dart';
@@ -2047,7 +2048,7 @@ class _RawHttpResponse {
 /// - `hello` handshake with `lastBootId` & `resumeFromSeq` replay
 /// - Automatic channel re-subscription & exponential backoff reconnect
 /// - Heartbeat `ping`/`pong` + `ack` watermarks + `term.input`/`term.resize`
-class GbridgeStreamClient {
+class GbridgeStreamClient implements AgentKernelStream {
   GbridgeStreamClient(
     this._transport, {
     this.wsPath = '/gbridge/v1/stream',

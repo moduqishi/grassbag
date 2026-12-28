@@ -216,14 +216,14 @@ bool _hasValidLoopbackCookie(HttpRequest req, String secretToken) {
 
 /// Starts an ephemeral `127.0.0.1:0` loopback HTTP adapter inside the Flutter process that
 /// transparently tunnels WebView requests (HTML, ES modules, CSS, images, API calls) over
-/// `GbridgeClient.proxyPreviewHttp` (supporting both Android Local Unix Domain Socket and
+/// `AgentKernelClient.proxyPreviewHttp` (supporting both Android Local Unix Domain Socket and
 /// Remote LAN/Tailscale hosts!) and injects the Inspect-to-Prompt + `console.error` bridge.
 ///
 /// Authenticates via an `HttpOnly; SameSite=Lax; Path=/` loopback session cookie minted on
 /// initial `/__gb_auth_<secret>` navigation (`302 Location: /`), so SPA routers see clean `/`
 /// paths and 2nd-hop ES module imports (`a.js -> b.js`) never fail Referer prefix checks!
 Future<LivePortLoopbackProxy?> startLivePortLoopbackProxy({
-  required GbridgeClient client,
+  required AgentKernelClient client,
   required int targetPort,
   required String inspectorScript,
 }) async {

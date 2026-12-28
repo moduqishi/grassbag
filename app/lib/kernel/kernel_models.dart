@@ -24,6 +24,20 @@ class KernelCapabilities {
     this.miniAppHotPreview = false,
     this.miniAppOfflineValidator = false,
     this.miniAppSkillAutoSeed = false,
+    this.memoryManagement = false,
+    this.skillsManagement = false,
+    this.messagingGateway = false,
+    this.runtimeProfiles = false,
+    this.envSecretsManagement = false,
+    this.gitReviewWorkbench = false,
+    this.hostTerminal = false,
+    this.voiceRealtime = false,
+    this.botScreen = false,
+    this.globalUsageInsights = false,
+    this.passwordAuth = false,
+    this.browserPkceAuth = false,
+    this.portalCloudAuth = false,
+    this.groupChats = false,
   });
 
   /// Minimal baseline capability profile for generic/unknown kernels.
@@ -43,7 +57,21 @@ class KernelCapabilities {
         miniAppRpcTools = false,
         miniAppHotPreview = false,
         miniAppOfflineValidator = false,
-        miniAppSkillAutoSeed = false;
+        miniAppSkillAutoSeed = false,
+        memoryManagement = false,
+        skillsManagement = false,
+        messagingGateway = false,
+        runtimeProfiles = false,
+        envSecretsManagement = false,
+        gitReviewWorkbench = false,
+        hostTerminal = false,
+        voiceRealtime = false,
+        botScreen = false,
+        globalUsageInsights = false,
+        passwordAuth = false,
+        browserPkceAuth = false,
+        portalCloudAuth = false,
+        groupChats = false;
 
   /// Full capability profile for kernels implementing the complete feature set.
   const KernelCapabilities.full()
@@ -62,7 +90,21 @@ class KernelCapabilities {
         miniAppRpcTools = true,
         miniAppHotPreview = true,
         miniAppOfflineValidator = true,
-        miniAppSkillAutoSeed = true;
+        miniAppSkillAutoSeed = true,
+        memoryManagement = true,
+        skillsManagement = true,
+        messagingGateway = true,
+        runtimeProfiles = true,
+        envSecretsManagement = true,
+        gitReviewWorkbench = true,
+        hostTerminal = true,
+        voiceRealtime = true,
+        botScreen = true,
+        globalUsageInsights = true,
+        passwordAuth = true,
+        browserPkceAuth = true,
+        portalCloudAuth = true,
+        groupChats = true;
 
   final bool workspaceSearch;
   final bool streamingFollow;
@@ -89,6 +131,48 @@ class KernelCapabilities {
   /// Whether the kernel automatically seeds `grassbag-miniapp-builder` and dynamic Mini-App skills.
   final bool miniAppSkillAutoSeed;
 
+  /// Whether the kernel exposes structured persistent memory management.
+  final bool memoryManagement;
+
+  /// Whether the kernel exposes interactive skill registry / editor management.
+  final bool skillsManagement;
+
+  /// Whether the kernel exposes a multi-channel messaging gateway control plane.
+  final bool messagingGateway;
+
+  /// Whether the kernel supports switching isolated runtime profiles.
+  final bool runtimeProfiles;
+
+  /// Whether the kernel supports generic `.env` / environment secrets management.
+  final bool envSecretsManagement;
+
+  /// Whether the kernel exposes a dedicated Git review workbench surface.
+  final bool gitReviewWorkbench;
+
+  /// Whether the kernel exposes a dedicated remote host terminal panel.
+  final bool hostTerminal;
+
+  /// Whether the kernel supports real-time duplex voice streaming.
+  final bool voiceRealtime;
+
+  /// Whether the kernel exposes a live remote bot/display screen stream.
+  final bool botScreen;
+
+  /// Whether the kernel exposes global cross-session usage and cost insights.
+  final bool globalUsageInsights;
+
+  /// Whether the kernel supports username/password authentication.
+  final bool passwordAuth;
+
+  /// Whether the kernel supports native/browser PKCE OAuth sign-in.
+  final bool browserPkceAuth;
+
+  /// Whether the kernel supports cloud portal authentication/pairing.
+  final bool portalCloudAuth;
+
+  /// Whether the kernel supports multi-participant group chat sessions.
+  final bool groupChats;
+
   KernelCapabilities copyWith({
     bool? workspaceSearch,
     bool? streamingFollow,
@@ -106,6 +190,20 @@ class KernelCapabilities {
     bool? miniAppHotPreview,
     bool? miniAppOfflineValidator,
     bool? miniAppSkillAutoSeed,
+    bool? memoryManagement,
+    bool? skillsManagement,
+    bool? messagingGateway,
+    bool? runtimeProfiles,
+    bool? envSecretsManagement,
+    bool? gitReviewWorkbench,
+    bool? hostTerminal,
+    bool? voiceRealtime,
+    bool? botScreen,
+    bool? globalUsageInsights,
+    bool? passwordAuth,
+    bool? browserPkceAuth,
+    bool? portalCloudAuth,
+    bool? groupChats,
   }) {
     return KernelCapabilities(
       workspaceSearch: workspaceSearch ?? this.workspaceSearch,
@@ -126,6 +224,20 @@ class KernelCapabilities {
       miniAppOfflineValidator:
           miniAppOfflineValidator ?? this.miniAppOfflineValidator,
       miniAppSkillAutoSeed: miniAppSkillAutoSeed ?? this.miniAppSkillAutoSeed,
+      memoryManagement: memoryManagement ?? this.memoryManagement,
+      skillsManagement: skillsManagement ?? this.skillsManagement,
+      messagingGateway: messagingGateway ?? this.messagingGateway,
+      runtimeProfiles: runtimeProfiles ?? this.runtimeProfiles,
+      envSecretsManagement: envSecretsManagement ?? this.envSecretsManagement,
+      gitReviewWorkbench: gitReviewWorkbench ?? this.gitReviewWorkbench,
+      hostTerminal: hostTerminal ?? this.hostTerminal,
+      voiceRealtime: voiceRealtime ?? this.voiceRealtime,
+      botScreen: botScreen ?? this.botScreen,
+      globalUsageInsights: globalUsageInsights ?? this.globalUsageInsights,
+      passwordAuth: passwordAuth ?? this.passwordAuth,
+      browserPkceAuth: browserPkceAuth ?? this.browserPkceAuth,
+      portalCloudAuth: portalCloudAuth ?? this.portalCloudAuth,
+      groupChats: groupChats ?? this.groupChats,
     );
   }
 
@@ -146,6 +258,20 @@ class KernelCapabilities {
         'miniAppHotPreview': miniAppHotPreview,
         'miniAppOfflineValidator': miniAppOfflineValidator,
         'miniAppSkillAutoSeed': miniAppSkillAutoSeed,
+        'memoryManagement': memoryManagement,
+        'skillsManagement': skillsManagement,
+        'messagingGateway': messagingGateway,
+        'runtimeProfiles': runtimeProfiles,
+        'envSecretsManagement': envSecretsManagement,
+        'gitReviewWorkbench': gitReviewWorkbench,
+        'hostTerminal': hostTerminal,
+        'voiceRealtime': voiceRealtime,
+        'botScreen': botScreen,
+        'globalUsageInsights': globalUsageInsights,
+        'passwordAuth': passwordAuth,
+        'browserPkceAuth': browserPkceAuth,
+        'portalCloudAuth': portalCloudAuth,
+        'groupChats': groupChats,
       };
 
   @override
@@ -168,10 +294,24 @@ class KernelCapabilities {
           miniAppRpcTools == other.miniAppRpcTools &&
           miniAppHotPreview == other.miniAppHotPreview &&
           miniAppOfflineValidator == other.miniAppOfflineValidator &&
-          miniAppSkillAutoSeed == other.miniAppSkillAutoSeed;
+          miniAppSkillAutoSeed == other.miniAppSkillAutoSeed &&
+          memoryManagement == other.memoryManagement &&
+          skillsManagement == other.skillsManagement &&
+          messagingGateway == other.messagingGateway &&
+          runtimeProfiles == other.runtimeProfiles &&
+          envSecretsManagement == other.envSecretsManagement &&
+          gitReviewWorkbench == other.gitReviewWorkbench &&
+          hostTerminal == other.hostTerminal &&
+          voiceRealtime == other.voiceRealtime &&
+          botScreen == other.botScreen &&
+          globalUsageInsights == other.globalUsageInsights &&
+          passwordAuth == other.passwordAuth &&
+          browserPkceAuth == other.browserPkceAuth &&
+          portalCloudAuth == other.portalCloudAuth &&
+          groupChats == other.groupChats;
 
   @override
-  int get hashCode => Object.hash(
+  int get hashCode => Object.hashAll([
         workspaceSearch,
         streamingFollow,
         turnQueueSteer,
@@ -188,7 +328,21 @@ class KernelCapabilities {
         miniAppHotPreview,
         miniAppOfflineValidator,
         miniAppSkillAutoSeed,
-      );
+        memoryManagement,
+        skillsManagement,
+        messagingGateway,
+        runtimeProfiles,
+        envSecretsManagement,
+        gitReviewWorkbench,
+        hostTerminal,
+        voiceRealtime,
+        botScreen,
+        globalUsageInsights,
+        passwordAuth,
+        browserPkceAuth,
+        portalCloudAuth,
+        groupChats,
+      ]);
 }
 
 /// Static identity & operational metadata for an Agent kernel runtime.

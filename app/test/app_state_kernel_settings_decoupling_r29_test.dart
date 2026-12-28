@@ -620,13 +620,16 @@ void main() {
       addTearDown(ctrl.dispose);
       await Future<void>.delayed(const Duration(milliseconds: 60));
 
-      // Bind our custom non-DSH kernel before connecting so _hydrateDomains
-      // runs with _AltKernelSettingsPort.
-      ctrl.state = ctrl.state.copyWith(kernel: const _AltKernelAdapter());
+      // Register & bind our custom non-DSH kernel so switchHost() dynamically
+      // activates _AltKernelAdapter and _hydrateDomains runs with _AltKernelSettingsPort.
+      const altAdapter = _AltKernelAdapter();
+      KernelRegistry.register(altAdapter);
+      addTearDown(KernelRegistry.resetForTest);
 
       final host = ctrl.addRemoteHost(
         'http://127.0.0.1:${server.port}',
         name: 'Alt Kernel Fixture',
+        kernelId: altAdapter.descriptor.kernelId,
         autoProbe: false,
         silent: true,
       )!;

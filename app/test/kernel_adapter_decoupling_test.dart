@@ -179,7 +179,19 @@ void main() {
       expect(adapter.descriptor.stripKernelPackagePrefix('dsh-weather'), 'weather');
       expect(adapter.descriptor.stripKernelPackagePrefix('other-weather'), 'other-weather');
       expect(adapter.descriptor.installGuide, isNotEmpty);
-      expect(adapter.capabilities, equals(const KernelCapabilities.full()));
+      expect(adapter.capabilities, equals(kDshRuntimeCapabilities));
+      expect(adapter.capabilities.workspaceSearch, isTrue);
+      expect(adapter.capabilities.streamingFollow, isTrue);
+      expect(adapter.capabilities.localContainer, isTrue);
+      expect(adapter.capabilities.memoryManagement, isFalse);
+      expect(adapter.capabilities.skillsManagement, isFalse);
+      expect(adapter.capabilities.messagingGateway, isFalse);
+      expect(adapter.capabilities.runtimeProfiles, isFalse);
+      expect(adapter.capabilities.envSecretsManagement, isFalse);
+      expect(adapter.capabilities.passwordAuth, isFalse);
+      expect(adapter.capabilities.browserPkceAuth, isFalse);
+      expect(adapter.capabilities.portalCloudAuth, isFalse);
+      expect(adapter.capabilities.groupChats, isFalse);
 
       const AgentKernelPort altPort = _MockAltKernelAdapter();
       expect(altPort.descriptor.configDirHint, '~/.alt-agent');
@@ -1880,8 +1892,15 @@ void main() {
       expect(adapter.capabilities.miniAppHotPreview, isTrue);
       expect(adapter.capabilities.miniAppOfflineValidator, isTrue);
       expect(adapter.capabilities.miniAppSkillAutoSeed, isTrue);
-      expect(adapter.capabilities, equals(full));
-      expect(kDshRuntimeCapabilities, equals(full));
+      expect(adapter.capabilities, equals(kDshRuntimeCapabilities));
+      expect(full.memoryManagement, isTrue);
+      expect(full.skillsManagement, isTrue);
+      expect(full.messagingGateway, isTrue);
+      expect(full.groupChats, isTrue);
+      expect(kDshRuntimeCapabilities.memoryManagement, isFalse);
+      expect(kDshRuntimeCapabilities.skillsManagement, isFalse);
+      expect(kDshRuntimeCapabilities.messagingGateway, isFalse);
+      expect(kDshRuntimeCapabilities.groupChats, isFalse);
 
       final map = full.toMap();
       expect(map['miniAppRpcTools'], isTrue);

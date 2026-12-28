@@ -12,8 +12,8 @@ import 'package:xterm/xterm.dart';
 
 import '../data/grassbag_storage.dart';
 import '../kernel/agent_kernel_port.dart';
-import '../kernel/dsh/dsh_kernel_adapter.dart';
 import '../kernel/kernel_models.dart';
+import '../kernel/kernel_registry.dart';
 import '../services/app_update_service.dart';
 import '../services/dsh_registry_update.dart';
 import '../services/models_dev_service.dart';
@@ -42,6 +42,7 @@ import 'queue_receipts.dart';
 export 'package:gbridge_client/gbridge_client.dart' show ConnectionPhase;
 export '../kernel/agent_kernel_port.dart';
 export '../kernel/kernel_models.dart';
+export '../kernel/kernel_registry.dart';
 export '../services/app_update_service.dart'
     show
         AppReleaseCheckResult,
@@ -54,13 +55,6 @@ export 'chat_outbox.dart' show PendingOutboxItem;
 export 'domain_models.dart';
 export 'dsh_catalog.dart';
 export 'queue_receipts.dart' show QueueReceipt;
-
-/// Default active [AgentKernelPort] adapter binding for the App.
-///
-/// UI views, shared services, and state logic program strictly against the
-/// [AgentKernelPort] contract (via `state.kernel` or [kDefaultAgentKernel])
-/// without hardcoding concrete kernel protocol details.
-const AgentKernelPort kDefaultAgentKernel = DshKernelAdapter.instance;
 
 enum ToastTone { ok, warn, error, info }
 
@@ -400,6 +394,10 @@ class ManagedHost {
     required this.latency,
     required this.online,
     required this.bridged,
+    String kernelId = defaultKernelId,
+    this.authMode = defaultAuthMode,
+    this.authUsername,
+    this.activeProfile,
     this.directMode = false,
     this.allowBadCertificates = false,
     this.installing = false,
@@ -418,12 +416,50 @@ class ManagedHost {
     this.updatingContainer = false,
     this.token,
     this.sessionCookie,
+    this.refreshToken,
+    this.loginId,
+    this.authMeta,
     this.lastError,
     this.lastErrorCode,
-  })  : dshLatest = dshLatest ?? dshVersion,
+  })  : assert(
+          !isLocal || (kernelId != 'hermes' && kernelId != 'Hermes' && kernelId != 'HERMES'),
+          'ManagedHost invariant violation: isLocal=true is forbidden for kernelId="hermes".',
+        ),
+        kernelId = (isLocal && (kernelId == 'hermes' || kernelId == 'Hermes' || kernelId == 'HERMES'))
+            ? defaultKernelId
+            : kernelId,
+        dshLatest = dshLatest ?? dshVersion,
         containerLatest = containerLatest ?? containerVersion;
 
+  static const String defaultKernelId = kDefaultKernelId;
+  static const String defaultAuthMode = 'auto';
+  static const Set<String> validAuthModes = <String>{
+    'auto',
+    'token',
+    'cookie',
+    'password',
+    'browser',
+    'portal',
+    'none',
+  };
+
   static int _fallbackRemoteIdSeq = 0;
+
+  static String normalizeAuthMode(String? raw) {
+    final normalized = raw?.trim().toLowerCase() ?? '';
+    return validAuthModes.contains(normalized) ? normalized : defaultAuthMode;
+  }
+
+  /// Normalizes [raw] kernel identifier and enforces the local-container
+  /// invariant (`isLocal == true` may NEVER bind to `'hermes'` or any kernel
+  /// whose descriptor disallows local container execution).
+  static String sanitizeKernelId(String? raw, {required bool isLocal}) {
+    final normalized = KernelRegistry.normalizeKernelId(raw);
+    if (isLocal && !KernelRegistry.isLocalKernelAllowed(normalized)) {
+      return defaultKernelId;
+    }
+    return normalized;
+  }
 
   /// Returns a valid semver/numeric DSH version string, or null for bogus placeholders
   /// such as `'desktop'`, `'unknown'`, `'web'`, `'gbridge'`, `'lan-bridge'`, `'检测中'`, `'未启动'`.
@@ -489,9 +525,24 @@ class ManagedHost {
     final resolvedId = rawId.isNotEmpty
         ? rawId
         : (isLocal ? 'local' : 'rem-imported-${++_fallbackRemoteIdSeq}');
+    final resolvedKernelId = sanitizeKernelId(
+      m['kernelId']?.toString(),
+      isLocal: isLocal,
+    );
+    final resolvedAuthMode = normalizeAuthMode(m['authMode']?.toString());
+    final rawAuthUsername = m['authUsername']?.toString().trim();
+    final rawActiveProfile = m['activeProfile']?.toString().trim();
     return ManagedHost(
       id: resolvedId,
       isLocal: isLocal,
+      kernelId: resolvedKernelId,
+      authMode: resolvedAuthMode,
+      authUsername: (rawAuthUsername != null && rawAuthUsername.isNotEmpty)
+          ? rawAuthUsername
+          : null,
+      activeProfile: (rawActiveProfile != null && rawActiveProfile.isNotEmpty)
+          ? rawActiveProfile
+          : null,
       name: m['name']?.toString() ?? '远程主机',
       address: m['address']?.toString() ?? '',
       // Always start offline until freshly probed/connected so stale green dots never mislead.
@@ -514,6 +565,19 @@ class ManagedHost {
 
   final String id;
   final bool isLocal;
+
+  /// Bound kernel adapter ID (defaults to `'dsh'`; `'hermes'` is strictly remote-only).
+  final String kernelId;
+
+  /// Configured authentication mode (`auto` | `token` | `cookie` | `password` | `browser` | `portal` | `none`).
+  final String authMode;
+
+  /// Non-sensitive display username only (passwords are NEVER persisted to plaintext prefs).
+  final String? authUsername;
+
+  /// Optional active runtime profile name for multi-profile remote kernels.
+  final String? activeProfile;
+
   final String name;
   final String address;
   final String latency;
@@ -541,12 +605,28 @@ class ManagedHost {
   final bool updatingContainer;
   final String? token;
 
-  /// Encrypted-vault-backed 30-day DSH / reverse-proxy session cookie (never stored in plaintext JSON).
+  /// Encrypted-vault-backed session cookie (never stored in plaintext JSON).
   final String? sessionCookie;
+
+  /// Encrypted-vault-backed refresh token (`host_refresh_<hostId>`, never stored in plaintext JSON).
+  final String? refreshToken;
+
+  /// Encrypted-vault-backed login/session identifier (`host_login_id_<hostId>`, never stored in plaintext JSON).
+  final String? loginId;
+
+  /// Encrypted-vault-backed opaque auth metadata (`host_auth_meta_<hostId>`, never stored in plaintext JSON).
+  final String? authMeta;
+
   final String? lastError;
 
   /// Structured error classifier: `needs_auth` | `html_proxy` | `untrusted_host` | `tls_cert` | `unreachable`.
   final String? lastErrorCode;
+
+  /// Kernel-neutral core runtime version alias (maps to [dshVersion] for backward compatibility).
+  String get coreVersion => dshVersion;
+
+  /// Kernel-neutral latest core runtime version alias.
+  String get coreLatestVersion => dshLatest;
 
   bool get hasSavedCookie => sessionCookie != null && sessionCookie!.isNotEmpty;
   bool get isConnectedUsable => online && (bridged || directMode);
@@ -630,6 +710,12 @@ class ManagedHost {
   Map<String, dynamic> toJson() => {
         'id': id,
         'isLocal': isLocal,
+        'kernelId': kernelId,
+        'authMode': authMode,
+        if (authUsername != null && authUsername!.trim().isNotEmpty)
+          'authUsername': authUsername!.trim(),
+        if (activeProfile != null && activeProfile!.trim().isNotEmpty)
+          'activeProfile': activeProfile!.trim(),
         'name': name,
         'address': address,
         'allowBadCertificates': allowBadCertificates,
@@ -645,6 +731,12 @@ class ManagedHost {
       };
 
   ManagedHost copyWith({
+    String? kernelId,
+    String? authMode,
+    String? authUsername,
+    bool clearAuthUsername = false,
+    String? activeProfile,
+    bool clearActiveProfile = false,
     String? name,
     String? address,
     String? latency,
@@ -669,13 +761,36 @@ class ManagedHost {
     bool clearToken = false,
     String? sessionCookie,
     bool clearSessionCookie = false,
+    String? refreshToken,
+    bool clearRefreshToken = false,
+    String? loginId,
+    bool clearLoginId = false,
+    String? authMeta,
+    bool clearAuthMeta = false,
     String? lastError,
     String? lastErrorCode,
     bool clearLastError = false,
   }) {
+    final resolvedKernelId = kernelId != null
+        ? (() {
+            final normalized = KernelRegistry.normalizeKernelId(kernelId);
+            if (isLocal && !KernelRegistry.isLocalKernelAllowed(normalized)) {
+              throw ArgumentError.value(
+                kernelId,
+                'kernelId',
+                'Local container mode is forbidden for kernel "$normalized".',
+              );
+            }
+            return normalized;
+          })()
+        : this.kernelId;
     return ManagedHost(
       id: id,
       isLocal: isLocal,
+      kernelId: resolvedKernelId,
+      authMode: authMode != null ? normalizeAuthMode(authMode) : this.authMode,
+      authUsername: clearAuthUsername ? null : (authUsername ?? this.authUsername),
+      activeProfile: clearActiveProfile ? null : (activeProfile ?? this.activeProfile),
       name: name ?? this.name,
       address: address ?? this.address,
       latency: latency ?? this.latency,
@@ -699,6 +814,9 @@ class ManagedHost {
       updatingContainer: updatingContainer ?? this.updatingContainer,
       token: clearToken ? null : (token ?? this.token),
       sessionCookie: clearSessionCookie ? null : (sessionCookie ?? this.sessionCookie),
+      refreshToken: clearRefreshToken ? null : (refreshToken ?? this.refreshToken),
+      loginId: clearLoginId ? null : (loginId ?? this.loginId),
+      authMeta: clearAuthMeta ? null : (authMeta ?? this.authMeta),
       lastError: clearLastError ? null : (lastError ?? this.lastError),
       lastErrorCode: clearLastError ? null : (lastErrorCode ?? this.lastErrorCode),
     );
@@ -710,6 +828,10 @@ class ManagedHost {
     return other is ManagedHost &&
         other.id == id &&
         other.isLocal == isLocal &&
+        other.kernelId == kernelId &&
+        other.authMode == authMode &&
+        other.authUsername == authUsername &&
+        other.activeProfile == activeProfile &&
         other.name == name &&
         other.address == address &&
         other.latency == latency &&
@@ -733,6 +855,9 @@ class ManagedHost {
         other.updatingContainer == updatingContainer &&
         other.token == token &&
         other.sessionCookie == sessionCookie &&
+        other.refreshToken == refreshToken &&
+        other.loginId == loginId &&
+        other.authMeta == authMeta &&
         other.lastError == lastError &&
         other.lastErrorCode == lastErrorCode;
   }
@@ -741,6 +866,10 @@ class ManagedHost {
   int get hashCode => Object.hashAll([
         id,
         isLocal,
+        kernelId,
+        authMode,
+        authUsername,
+        activeProfile,
         name,
         address,
         latency,
@@ -764,6 +893,9 @@ class ManagedHost {
         updatingContainer,
         token,
         sessionCookie,
+        refreshToken,
+        loginId,
+        authMeta,
         lastError,
         lastErrorCode,
       ]);
@@ -946,6 +1078,8 @@ class PluginItem {
   final bool updateAvailable;
 
   bool get isHiddenCore => kHiddenCorePluginBundles.contains(id);
+  bool isHiddenCoreFor(AgentKernelPort kernel) =>
+      kernel.bundlePolicy.isHiddenCoreBundle(id);
   bool get isManagementRequired => readOnlyReason == 'management-required';
   bool get canToggle => !isManagementRequired && installed;
   bool get isOnDemandAvailable => !installed && availability == 'missing' && (installSpec ?? '').isNotEmpty;
@@ -3260,8 +3394,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   final Map<String, ({bool jumpToBottom, bool authoritative, bool includeWorkbench})>
       _pendingResyncFlags = {};
   final Map<String, int> _sessionStreamSeq = <String, int>{};
-  GbridgeClient? _coalescedClient;
-  GbridgeClient? _jobOutputClient;
+  AgentKernelClient? _coalescedClient;
+  AgentKernelClient? _jobOutputClient;
   SessionTelemetry? _pendingStreamTelemetry;
   double? _pendingCtxUsedK;
   int? _pendingCtxMaxK;
@@ -3361,8 +3495,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   String? _boundLocalSocketPath;
   bool _boundLocalIsUnix = false;
   String? _activeSignInAttemptId;
-  GbridgeClient? _liveClient;
-  GbridgeClient? _bootstrapClient;
+  AgentKernelClient? _liveClient;
+  AgentKernelClient? _bootstrapClient;
   StreamSubscription<StreamFrame>? _streamSub;
   StreamSubscription<WelcomeInfo>? _welcomeSub;
   StreamSubscription<ConnectionPhase>? _phaseSub;
@@ -3448,8 +3582,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   final _outbox = ChatOutbox();
   int _outboxSaveEpoch = 0;
   final Set<String> _ephemeralSessionIds = <String>{};
-  final Map<String, GbridgeClient> _ephemeralClientBySessionId = <String, GbridgeClient>{};
-  final Map<String, GbridgeClient> _ephemeralBootstrapBySessionId = <String, GbridgeClient>{};
+  final Map<String, AgentKernelClient> _ephemeralClientBySessionId = <String, AgentKernelClient>{};
+  final Map<String, AgentKernelClient> _ephemeralBootstrapBySessionId = <String, AgentKernelClient>{};
   final Map<String, String> _ephemeralDraftByHost = <String, String>{};
   // Random continuity grants are scoped to the original client/session and
   // never enter app state, history, the outbox or startup snapshots.
@@ -3522,7 +3656,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             lower.contains('grassbag-ephemeral'));
   }
 
-  void _trackTemporaryOwner(SessionSummary session, GbridgeClient client) {
+  void _trackTemporaryOwner(SessionSummary session, AgentKernelClient client) {
     _ephemeralClientBySessionId[session.id] = client;
     _ephemeralLeases.remove(session.id);
     final lease = session.raw['ephemeralLease'];
@@ -3535,7 +3669,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   // local DSH process still owns the session, workdir and in-flight prompt.
   // Reconcile by opaque grant, never a prompt substring or a host name.
   Future<bool> _checkTemporaryContinuity(
-    GbridgeClient client,
+    AgentKernelClient client,
     String sid, {
     String? requestId,
   }) async {
@@ -3564,7 +3698,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return false;
   }
 
-  Future<void> _reconcileTemporaryReload(GbridgeClient client, String sid) async {
+  Future<void> _reconcileTemporaryReload(AgentKernelClient client, String sid) async {
     final check = ++_temporaryCheckGeneration;
     final lifetime = _temporaryLifetime;
     final sameOwner = await _checkTemporaryContinuity(client, sid);
@@ -3624,7 +3758,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   /// `isTemporaryChat: true` so the next send transparently creates a fresh ephemeral session.
   void _resetExpiredEphemeralSessionLocally(
     String deadSessionId, {
-    GbridgeClient? clientOverride,
+    AgentKernelClient? clientOverride,
     bool clearTurns = true,
     bool recoverInterrupted = false,
     bool deleteRemote = true,
@@ -3681,8 +3815,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   Future<bool> _destroyEphemeralSessionOnServer(
     String sessionId, {
-    GbridgeClient? clientOverride,
-    GbridgeClient? bootstrapOverride,
+    AgentKernelClient? clientOverride,
+    AgentKernelClient? bootstrapOverride,
   }) async {
     if (sessionId.isEmpty || sessionId.startsWith('pending-session-')) return false;
     // Only use the original owner: the current connection may already be a
@@ -3723,7 +3857,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     if (bootstrap != null) {
       try {
-        await bootstrap.bootstrap.deleteVanillaSession(sessionId, ephemeral: true);
+        await bootstrap.deleteFallbackSession(sessionId, ephemeral: true);
       } catch (_) {}
       // Bootstrap deletion does not report sandbox cleanup.
     }
@@ -3742,8 +3876,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   _TemporaryCleanupReceipts _purgeEphemeralMemoryAndServer({
     String? sessionId,
     String? hostId,
-    GbridgeClient? clientOverride,
-    GbridgeClient? bootstrapOverride,
+    AgentKernelClient? clientOverride,
+    AgentKernelClient? bootstrapOverride,
     bool deleteRemote = true,
   }) {
     final effHostId = hostId ?? state.activeHostId;
@@ -3813,8 +3947,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   void _purgeAllEphemeralSessions({
-    GbridgeClient? clientOverride,
-    GbridgeClient? bootstrapOverride,
+    AgentKernelClient? clientOverride,
+    AgentKernelClient? bootstrapOverride,
     String? hostId,
   }) {
     final allSids = <String>{
@@ -6168,7 +6302,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   void _scheduleSessionStreamResubscribe(
-    GbridgeClient client,
+    AgentKernelClient client,
     String sessionId, {
     required String reason,
   }) {
@@ -6191,7 +6325,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     });
   }
 
-  void _scheduleJobStreamResubscribe(GbridgeClient client, String jobId) {
+  void _scheduleJobStreamResubscribe(AgentKernelClient client, String jobId) {
     if (jobId.isEmpty) return;
     const maxRetries = 4;
     final attempt = (_jobStreamRetryCount[jobId] ?? 0) + 1;
@@ -6234,7 +6368,133 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   bool get userStoppedLocalEngine => _userStoppedLocalEngine;
 
   /// Live `/gbridge/v1` client when connected to a bridged or zero-plugin direct host.
-  GbridgeClient? get liveClient => _liveClient;
+  static String hostTokenVaultKey(String hostId) => 'host_token_$hostId';
+  static String hostCookieVaultKey(String hostId) => 'host_cookie_$hostId';
+  static String hostRefreshVaultKey(String hostId) => 'host_refresh_$hostId';
+  static String hostLoginIdVaultKey(String hostId) => 'host_login_id_$hostId';
+  static String hostAuthMetaVaultKey(String hostId) => 'host_auth_meta_$hostId';
+
+  static List<String> vaultKeysForHost(String hostId) => <String>[
+        hostTokenVaultKey(hostId),
+        hostCookieVaultKey(hostId),
+        hostRefreshVaultKey(hostId),
+        hostLoginIdVaultKey(hostId),
+        hostAuthMetaVaultKey(hostId),
+      ];
+
+  /// Enforces the local-container kernel invariant at controller entry points.
+  static bool canUseKernelForHost({
+    required bool isLocal,
+    required String kernelId,
+  }) =>
+      !isLocal || KernelRegistry.isLocalKernelAllowed(kernelId);
+
+  static AgentKernelPort resolveKernelForHost(ManagedHost host) {
+    final safeKernelId = ManagedHost.sanitizeKernelId(
+      host.kernelId,
+      isLocal: host.isLocal,
+    );
+    return KernelRegistry.resolve(safeKernelId);
+  }
+
+  AgentKernelClient _createClientForHost(
+    ManagedHost host,
+    HostEndpoint endpoint, {
+    Duration? timeout,
+    bool autoReconnect = true,
+    void Function(String cookieHeader)? onCookieUpdated,
+  }) {
+    final kernel = resolveKernelForHost(host);
+    final factory = kernel.supportsClientFactory ? kernel : KernelRegistry.defaultKernel;
+    return factory.createClient(
+      KernelClientConfig(
+        endpoint: endpoint,
+        timeout: timeout,
+        allowBadCertificates: host.allowBadCertificates,
+        autoReconnect: autoReconnect,
+        onCookieUpdated: onCookieUpdated,
+        authMode: host.authMode,
+        authUsername: host.authUsername,
+        refreshToken: host.refreshToken,
+        loginId: host.loginId,
+        authMeta: host.authMeta,
+        activeProfile: host.activeProfile,
+      ),
+    );
+  }
+
+  void _deleteHostVaultSecrets(String hostId) {
+    final native = GrassBagNativeBridge.instance;
+    for (final key in vaultKeysForHost(hostId)) {
+      unawaited(native.deleteSecret(key));
+    }
+  }
+
+  /// Persists or clears sensitive per-host credentials strictly in the native
+  /// encrypted Vault (never plaintext SharedPreferences) and mirrors them on
+  /// the in-memory [ManagedHost] entry.
+  Future<void> persistHostAuthSecrets(
+    String hostId, {
+    String? token,
+    bool clearToken = false,
+    String? sessionCookie,
+    bool clearSessionCookie = false,
+    String? refreshToken,
+    bool clearRefreshToken = false,
+    String? loginId,
+    bool clearLoginId = false,
+    String? authMeta,
+    bool clearAuthMeta = false,
+  }) async {
+    final native = GrassBagNativeBridge.instance;
+    Future<void> syncKey(String key, String? value, bool clear) async {
+      if (clear) {
+        await native.deleteSecret(key);
+        return;
+      }
+      if (value == null) return;
+      final trimmed = value.trim();
+      if (trimmed.isEmpty) {
+        await native.deleteSecret(key);
+      } else {
+        await native.putSecret(key, trimmed);
+      }
+    }
+
+    await Future.wait<void>([
+      syncKey(hostTokenVaultKey(hostId), token, clearToken),
+      syncKey(hostCookieVaultKey(hostId), sessionCookie, clearSessionCookie),
+      syncKey(hostRefreshVaultKey(hostId), refreshToken, clearRefreshToken),
+      syncKey(hostLoginIdVaultKey(hostId), loginId, clearLoginId),
+      syncKey(hostAuthMetaVaultKey(hostId), authMeta, clearAuthMeta),
+    ]);
+    if (!mounted) return;
+    final idx = state.hosts.indexWhere((h) => h.id == hostId);
+    if (idx < 0) return;
+    final current = state.hosts[idx];
+    final next = current.copyWith(
+      token: token?.trim(),
+      clearToken: clearToken || (token != null && token.trim().isEmpty),
+      sessionCookie: sessionCookie?.trim(),
+      clearSessionCookie:
+          clearSessionCookie || (sessionCookie != null && sessionCookie.trim().isEmpty),
+      refreshToken: refreshToken?.trim(),
+      clearRefreshToken:
+          clearRefreshToken || (refreshToken != null && refreshToken.trim().isEmpty),
+      loginId: loginId?.trim(),
+      clearLoginId: clearLoginId || (loginId != null && loginId.trim().isEmpty),
+      authMeta: authMeta?.trim(),
+      clearAuthMeta: clearAuthMeta || (authMeta != null && authMeta.trim().isEmpty),
+    );
+    if (next == current) return;
+    state = state.copyWith(
+      hosts: [
+        for (final h in state.hosts) h.id == hostId ? next : h,
+      ],
+    );
+  }
+
+  AgentKernelClient? get liveClient => _liveClient;
 
   Future<Set<String>> _refreshDeviceLocalIps() async {
     if (!GrassBagNativeBridge.instance.hasNativeChannel) return _deviceLocalIps;
@@ -6284,7 +6544,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   /// True only while the given [client] is still the currently bound live host client.
-  bool _isStillLive(GbridgeClient client, {int? gen}) =>
+  bool _isStillLive(AgentKernelClient client, {int? gen}) =>
       mounted && identical(_liveClient, client) && (gen == null || gen == _hostConnectGen);
 
   static const _maxDraftsPerHost = 30;
@@ -6795,7 +7055,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       id: 'local',
       isLocal: true,
       name: kIsWeb
-          ? kDefaultAgentKernel.formatLocalHostTitle()
+          ? KernelRegistry.resolve(ManagedHost.defaultKernelId).formatLocalHostTitle()
           : (isMacNative ? '本机 Mac' : '本机'),
       address: defaultWebHostUrl,
       latency: '本地',
@@ -6817,6 +7077,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       (h) => h.id == initialActiveHostId,
       orElse: () => initialHosts.first,
     );
+    final initialKernel = resolveKernelForHost(initialActiveHost);
     final preSnapRaw = preloadedInitialStartupSnapshot?[initialActiveHostId];
     final preSnap = preSnapRaw is Map
         ? (() {
@@ -6872,6 +7133,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final initialTeamMode = preSnap?.teamMode ?? false;
 
     return GrassBagAppState(
+      kernel: initialKernel,
       isDark: initialDark,
       accent: initialAccent,
       glassTier: initialTier,
@@ -7958,7 +8220,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> _hydrateInactiveHostSecretsAsync(List<String> hostIds) async {
     if (hostIds.isEmpty) return;
     final keys = <String>[
-      for (final id in hostIds) ...['host_token_$id', 'host_cookie_$id'],
+      for (final id in hostIds) ...vaultKeysForHost(id),
     ];
     final batch = await GrassBagNativeBridge.instance.getSecretsBatch(keys);
     if (!mounted || batch.isEmpty) return;
@@ -7969,13 +8231,31 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         nextHosts.add(h);
         continue;
       }
-      final tok = batch['host_token_${h.id}'];
-      final ck = batch['host_cookie_${h.id}'];
+      final tok = batch[hostTokenVaultKey(h.id)];
+      final ck = batch[hostCookieVaultKey(h.id)];
+      final refTok = batch[hostRefreshVaultKey(h.id)];
+      final loginId = batch[hostLoginIdVaultKey(h.id)];
+      final authMeta = batch[hostAuthMetaVaultKey(h.id)];
       final nextTok = (h.token != null && h.token!.isNotEmpty) ? h.token : tok;
       final nextCk = (h.sessionCookie != null && h.sessionCookie!.isNotEmpty) ? h.sessionCookie : ck;
-      if (nextTok != h.token || nextCk != h.sessionCookie) {
+      final nextRef = (h.refreshToken != null && h.refreshToken!.isNotEmpty) ? h.refreshToken : refTok;
+      final nextLoginId = (h.loginId != null && h.loginId!.isNotEmpty) ? h.loginId : loginId;
+      final nextAuthMeta = (h.authMeta != null && h.authMeta!.isNotEmpty) ? h.authMeta : authMeta;
+      if (nextTok != h.token ||
+          nextCk != h.sessionCookie ||
+          nextRef != h.refreshToken ||
+          nextLoginId != h.loginId ||
+          nextAuthMeta != h.authMeta) {
         changed = true;
-        nextHosts.add(h.copyWith(token: nextTok, sessionCookie: nextCk));
+        nextHosts.add(
+          h.copyWith(
+            token: nextTok,
+            sessionCookie: nextCk,
+            refreshToken: nextRef,
+            loginId: nextLoginId,
+            authMeta: nextAuthMeta,
+          ),
+        );
       } else {
         nextHosts.add(h);
       }
@@ -8066,10 +8346,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         ? state.activeHostId
         : null;
     final earlyActiveSecretsFuture = preloadedRemoteActiveId != null
-        ? native.getSecretsBatch([
-            'host_token_$preloadedRemoteActiveId',
-            'host_cookie_$preloadedRemoteActiveId',
-          ])
+        ? native.getSecretsBatch(vaultKeysForHost(preloadedRemoteActiveId))
         : null;
 
     final storage = GrassBagStorage.instance;
@@ -8210,10 +8487,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           );
         } else {
           activeSecrets = await _awaitStartupIoBounded<Map<String, String?>>(
-            () => native.getSecretsBatch([
-              'host_token_${activeSecretCandidate.id}',
-              'host_cookie_${activeSecretCandidate.id}',
-            ]),
+            () => native.getSecretsBatch(vaultKeysForHost(activeSecretCandidate.id)),
             fallback: const <String, String?>{},
             timeout: ioTimeout,
           );
@@ -8223,10 +8497,21 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final parsed = <ManagedHost>[];
       for (final h in candidates) {
         if (activeSecretCandidate != null && h.id == activeSecretCandidate.id) {
-          final tok = activeSecrets['host_token_${h.id}'];
-          final ck = activeSecrets['host_cookie_${h.id}'];
+          final tok = activeSecrets[hostTokenVaultKey(h.id)];
+          final ck = activeSecrets[hostCookieVaultKey(h.id)];
+          final refTok = activeSecrets[hostRefreshVaultKey(h.id)];
+          final loginId = activeSecrets[hostLoginIdVaultKey(h.id)];
+          final authMeta = activeSecrets[hostAuthMetaVaultKey(h.id)];
           parsed.add(
-            (tok != null || ck != null) ? h.copyWith(token: tok, sessionCookie: ck) : h,
+            (tok != null || ck != null || refTok != null || loginId != null || authMeta != null)
+                ? h.copyWith(
+                    token: tok,
+                    sessionCookie: ck,
+                    refreshToken: refTok,
+                    loginId: loginId,
+                    authMeta: authMeta,
+                  )
+                : h,
           );
           continue;
         }
@@ -8303,6 +8588,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                       sessionCookie: (cur.sessionCookie != null && cur.sessionCookie!.isNotEmpty)
                           ? cur.sessionCookie
                           : r.sessionCookie,
+                      refreshToken: (cur.refreshToken != null && cur.refreshToken!.isNotEmpty)
+                          ? cur.refreshToken
+                          : r.refreshToken,
+                      loginId: (cur.loginId != null && cur.loginId!.isNotEmpty)
+                          ? cur.loginId
+                          : r.loginId,
+                      authMeta: (cur.authMeta != null && cur.authMeta!.isNotEmpty)
+                          ? cur.authMeta
+                          : r.authMeta,
                       lastError: liveOnline ? null : (cur.lastError ?? r.lastError),
                       lastErrorCode: liveOnline ? null : (cur.lastErrorCode ?? r.lastErrorCode),
                       clearLastError: liveOnline,
@@ -8332,7 +8626,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final nextStartupDisplay = _userEditedHomeStartupDisplay
           ? nextState.homeStartupDisplay
           : hydratedStartupDisplay;
-      final nextActiveIsRemote = mergedHosts.any((h) => h.id == nextActiveHostId && !h.isLocal);
+      final nextActiveHost = mergedHosts.firstWhere(
+        (h) => h.id == nextActiveHostId,
+        orElse: () => mergedHosts.first,
+      );
+      final nextActiveIsRemote = !nextActiveHost.isLocal;
+      final nextActiveKernel = resolveKernelForHost(nextActiveHost);
       final markRemoteConnecting = !userSwitchedDuringHydrate &&
           nextActiveIsRemote &&
           _liveClient == null &&
@@ -8341,6 +8640,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         _hasExplicitThemePref = true;
       }
       nextState = nextState.copyWith(
+        kernel: nextActiveKernel,
         isDark: prefs?['isDark'] is bool ? prefs!['isDark'] as bool : nextState.isDark,
         accent: accentName != null
             ? GrassBagAccent.values.firstWhere(
@@ -9539,7 +9839,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             }
           }
 
-          GbridgeClient? client;
+          AgentKernelClient? client;
           try {
             if (!mounted ||
                 targetGen != _hostConnectGen ||
@@ -9548,7 +9848,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               return;
             }
             _detachLiveClientsSync(preserveLocalConnectLock: true);
-            client = GbridgeClient(
+            client = _createClientForHost(
+              state.activeHost,
               HostEndpoint.http(baseUri: Uri.parse(httpUrl), token: token),
               timeout: const Duration(seconds: 8),
             );
@@ -10088,7 +10389,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
   }
 
-  void _scheduleMiniAppCatalogSync({GbridgeClient? clientOverride}) {
+  void _scheduleMiniAppCatalogSync({AgentKernelClient? clientOverride}) {
     final target = clientOverride ?? _liveClient;
     if (!state.kernel.capabilities.miniAppRpcTools ||
         target == null ||
@@ -10111,7 +10412,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     });
   }
 
-  Future<MiniAppToolAccess> checkMiniAppTools({GbridgeClient? clientOverride}) async {
+  Future<MiniAppToolAccess> checkMiniAppTools({AgentKernelClient? clientOverride}) async {
     final kernel = state.kernel;
     final bridgePolicy = kernel.miniAppBridgePolicy;
     if (!kernel.capabilities.miniAppRpcTools) {
@@ -10158,7 +10459,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
   }
 
-  Future<bool> syncMiniAppCatalogNow({GbridgeClient? clientOverride}) async =>
+  Future<bool> syncMiniAppCatalogNow({AgentKernelClient? clientOverride}) async =>
       (await checkMiniAppTools(clientOverride: clientOverride)).canInvoke;
 
   /// Checks a single Studio handoff against its original connection/scope and
@@ -10415,7 +10716,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   final _recentMiniAppCalls = <String>{};
 
   Future<void> _handleIncomingMiniAppRpc(
-    GbridgeClient client, {
+    AgentKernelClient client, {
     required String callId,
     required String op,
     required bool compatible,
@@ -11384,7 +11685,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return null;
   }
 
-  Future<void> _readOrdinaryPermission(GbridgeClient client, String previous) async {
+  Future<void> _readOrdinaryPermission(AgentKernelClient client, String previous) async {
     final gen = _permissionSelectionGen;
     try {
       final catalog = (await client.getPermissionsCatalog())['catalog'];
@@ -13161,7 +13462,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   /// Lightweight deferred session metadata sync (goals, slash commands, jobs ONLY — skips
   /// duplicate `getSessionTurns`, `listSkills`, `listMessageFeedback`, AND skips spawning
   /// `git status` / `fileTree` scans until the user actually opens Workbench!).
-  Future<void> _syncSessionWorkbenchOnly(GbridgeClient client, String sessionId) async {
+  Future<void> _syncSessionWorkbenchOnly(AgentKernelClient client, String sessionId) async {
     if (!mounted || !identical(_liveClient, client) || state.activeSessionId != sessionId) return;
     try {
       final results = await Future.wait<Map<String, dynamic>>([
@@ -13210,7 +13511,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     } catch (_) {}
   }
 
-  Future<void> _syncSessionSkillsAndFeedback(GbridgeClient client, String sessionId) async {
+  Future<void> _syncSessionSkillsAndFeedback(AgentKernelClient client, String sessionId) async {
     try {
       final results = await Future.wait([
         client.listSkills(sessionId: sessionId).catchError((_) => const <String, dynamic>{}),
@@ -14615,7 +14916,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   Future<bool> _forkActiveSessionInner(
     ChatSessionItem cur,
-    GbridgeClient client, {
+    AgentKernelClient client, {
     String? turnId,
     bool syncAfter = true,
     int? branchTurnIndexOverride,
@@ -15817,7 +16118,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             s.contains('connection refused'));
   }
 
-  void _reportPresetOpError(GbridgeClient client, String summary, Object error) {
+  void _reportPresetOpError(AgentKernelClient client, String summary, Object error) {
     if (!_isStillLive(client)) return;
     if (_isLocalBridgeSocketGone(error)) {
       showToast('本机 $_kernelName 引擎正在重连，请稍候 1~2 秒后重试', tone: ToastTone.warn);
@@ -16427,7 +16728,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
   }
 
-  Future<void> _setScopedSessionPermission(GbridgeClient client, String sid, String preset) async {
+  Future<void> _setScopedSessionPermission(AgentKernelClient client, String sid, String preset) async {
     final receipt = await client.setSessionPermission(sid, preset);
     if ((receipt['sessionId'] != null && receipt['sessionId'] != sid) ||
         (receipt['preset'] != null && receipt['preset'] != preset) ||
@@ -16442,7 +16743,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   Future<bool> _writePermissionDefault(
-    GbridgeClient client,
+    AgentKernelClient client,
     String requested,
     bool Function() stillOwnsChoice,
   ) {
@@ -16531,7 +16832,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     });
   }
 
-  Future<void> _setScopedPlanMode(GbridgeClient client, String sid, bool enabled, {required bool ephemeral}) async {
+  Future<void> _setScopedPlanMode(AgentKernelClient client, String sid, bool enabled, {required bool ephemeral}) async {
     // Official DSH parses /plan [off|message]. In particular "/plan on"
     // sends the literal user message "on", so never emit it to the host.
     final reply = await client.executeSlashCommand(sid,
@@ -16762,7 +17063,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   bool _isSameWorkspaceGitScope(
-    GbridgeClient client, {
+    AgentKernelClient client, {
     required String hostId,
     required String activeWorkspace,
     required ({String scopeId, String? sessionId}) scope,
@@ -17260,7 +17561,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   Future<int?> _fetchFreshNamespaceRevision(
-    GbridgeClient client,
+    AgentKernelClient client,
     String ns, {
     bool forceFresh = true,
   }) async {
@@ -17305,7 +17606,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   Future<void> _persistDefaultModelQuietly(
-    GbridgeClient client, {
+    AgentKernelClient client, {
     required String provider,
     required String modelId,
     required String effortId,
@@ -17730,7 +18031,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   Future<void> _createConfirmedGoal(
-    GbridgeClient client,
+    AgentKernelClient client,
     String sessionId, {
     required String title,
     required String criteria,
@@ -18094,7 +18395,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
   }
 
-  Future<({bool ok, Object? error})> _refreshSchedulesOnly({GbridgeClient? clientOverride}) async {
+  Future<({bool ok, Object? error})> _refreshSchedulesOnly({AgentKernelClient? clientOverride}) async {
     final client = clientOverride ?? _liveClient;
     if (client == null) return (ok: false, error: null);
     try {
@@ -19548,7 +19849,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     bool silent = false,
     bool skipHydrate = false,
     bool suppressErrorToast = false,
-    GbridgeClient? clientOverride,
+    AgentKernelClient? clientOverride,
     bool Function()? shouldProceed,
   }) async {
     final client = clientOverride ?? _liveClient;
@@ -19713,7 +20014,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     bool silent = false,
     bool skipHydrate = false,
     bool suppressErrorToast = false,
-    GbridgeClient? clientOverride,
+    AgentKernelClient? clientOverride,
   }) async {
     final client = clientOverride ?? _liveClient;
     if (client == null || !identical(_liveClient, client)) {
@@ -19737,7 +20038,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   Future<String?> _patchDshNamespaceLocked(
-    GbridgeClient client,
+    AgentKernelClient client,
     String ns,
     Map<String, dynamic> patch, {
     bool replace = false,
@@ -21412,8 +21713,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 draftSaves.forgetHost(prevEntry.key);
                 if (_hostContexts.remove(prevEntry.key) != null) contextsDirty = true;
                 _sessionAttachmentsMemory.removeWhere((k, _) => k.startsWith('${prevEntry.key}::'));
-                unawaited(GrassBagNativeBridge.instance.deleteSecret('host_token_${prevEntry.key}'));
-                unawaited(GrassBagNativeBridge.instance.deleteSecret('host_cookie_${prevEntry.key}'));
+                _deleteHostVaultSecrets(prevEntry.key);
               }
             }
             mergedHosts = imported;
@@ -21431,8 +21731,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               draftSaves.forgetHost(h.id);
               if (_hostContexts.remove(h.id) != null) contextsDirty = true;
               if (!h.isLocal) {
-                unawaited(GrassBagNativeBridge.instance.deleteSecret('host_token_${h.id}'));
-                unawaited(GrassBagNativeBridge.instance.deleteSecret('host_cookie_${h.id}'));
+                _deleteHostVaultSecrets(h.id);
               }
             }
           }
@@ -21867,7 +22166,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   // A failed transport is not evidence that DSH declined the request.
   // Check only that original request on the original host. No POST retry;
   // a missing/expired receipt on a legacy host remains unconfirmed.
-  Future<void> _probeQueueReceipt(GbridgeClient client, QueueReceipt receipt) async {
+  Future<void> _probeQueueReceipt(AgentKernelClient client, QueueReceipt receipt) async {
     final key = receipt.key;
     final inboxGen = inboxGeneration(key.host, key.session);
     bool current() => _isStillLive(client) && state.activeHostId == key.host &&
@@ -22788,7 +23087,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   Future<List<Map<String, dynamic>>?> _prepareAttachmentsForUpload(
-    GbridgeClient client,
+    AgentKernelClient client,
     String sessionId,
     List<ComposerAttachment> attached, {
     required int gen,
@@ -24003,7 +24302,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         } else if (sendBootstrap != null) {
           final prevTempId = sessionId;
           try {
-            final created = await sendBootstrap.bootstrap.createVanillaSession(
+            final created = await sendBootstrap.createFallbackSession(
               title: isEphemeralSend ? null : newTitle,
               ephemeral: isEphemeralSend,
             );
@@ -24471,7 +24770,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               status: 'sending',
             );
           }
-          final result = await sendBootstrap.bootstrap.sendVanillaPrompt(sessionId, trimmed);
+          final result = await sendBootstrap.sendFallbackPrompt(sessionId, trimmed);
           if (!isEphemeralSend) _requireOrdinaryPromptAcceptance(result);
           _clearOutboxEntry(turnId);
           if (mounted &&
@@ -24843,7 +25142,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             ephemeralLease: lease,
           ).timeout(const Duration(seconds: 3));
         } else if (boot != null) {
-          final result = await boot.bootstrap.cancelVanillaSession(sid).timeout(const Duration(seconds: 3));
+          final result = await boot.cancelFallbackSession(sid).timeout(const Duration(seconds: 3));
           reply = {'result': result};
         }
       } catch (_) {
@@ -25009,7 +25308,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   // A response belongs to the immutable request the user saw, not whichever
   // card happens to own the composer after a slide, refresh, or host switch.
-  final _responsesInFlight = <(GbridgeClient, String), String>{};
+  final _responsesInFlight = <(AgentKernelClient, String), String>{};
   final _interactionReceipts = <String, ({String? scope, int at})>{};
   final _retiredInteractionScopes = <String>{};
 
@@ -26644,6 +26943,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                     : 'workspace-write'));
 
     state = state.copyWith(
+      kernel: resolveKernelForHost(effectiveTarget),
       activeHostId: hostId,
       hosts: effectiveTarget == target
           ? state.hosts
@@ -26821,7 +27121,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   /// workspaces + models + fast local account), falling back seamlessly to `/capabilities` on
   /// older bridge versions that do not expose `/bootstrap`.
   Future<({Capabilities caps, Map<String, dynamic>? bootstrap})> _fetchBootstrapOrCapabilities(
-    GbridgeClient client,
+    AgentKernelClient client,
   ) async {
     try {
       final boot = await client.getBootstrap(includeArchived: true);
@@ -26848,7 +27148,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     int? gen,
     int? attemptSeq,
   }) async {
-    GbridgeClient? client;
+    AgentKernelClient? client;
     try {
       if (!mounted ||
           (gen != null && gen != _hostConnectGen) ||
@@ -26857,7 +27157,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         return false;
       }
       _detachLiveClientsSync(preserveLocalConnectLock: true);
-      client = GbridgeClient(
+      client = _createClientForHost(
+        state.activeHost,
         HostEndpoint.unix(socketPath: socketPath, token: token),
         timeout: const Duration(seconds: 8),
       );
@@ -27057,6 +27358,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     String? token,
     String? pairCode,
     String? cookie,
+    String? kernelId,
+    String authMode = ManagedHost.defaultAuthMode,
+    String? authUsername,
+    String? refreshToken,
+    String? loginId,
+    String? authMeta,
+    String? activeProfile,
     bool allowBadCertificates = false,
     bool allowInsecurePublicHttp = false,
   }) async {
@@ -27101,11 +27409,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         hostName: parsed.suggestedName,
       );
     }
-    final sw = Stopwatch()..start();
-    GbridgeClient? client;
-    try {
-      client = GbridgeClient(
-        HostEndpoint.http(
+    final resolvedKernel = KernelRegistry.resolve(kernelId);
+    final targetKernel = resolvedKernel.supportsClientFactory
+        ? resolvedKernel
+        : KernelRegistry.defaultKernel;
+    final diagResult = await targetKernel.diagnoseHost(
+      KernelHostDiagnosisRequest(
+        endpoint: HostEndpoint.http(
           baseUri: uri,
           token: effectiveToken,
           cookie: mintedCookie,
@@ -27113,63 +27423,35 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         ),
         timeout: const Duration(seconds: 10),
         allowBadCertificates: allowBadCertificates,
-        autoReconnect: false,
-        onCookieUpdated: (c) {
-          final clean = c.trim();
-          if (clean.isNotEmpty) mintedCookie = clean;
-        },
-      );
-      var exchangedTokenThisAttempt = false;
-      if ((mintedCookie == null || mintedCookie!.isEmpty) &&
-          effectiveToken != null &&
-          effectiveToken.isNotEmpty) {
-        exchangedTokenThisAttempt = true;
-        try {
-          await client.exchangeAuthToken(effectiveToken);
-        } catch (_) {}
-      }
-      var probe = await client.probeHost();
-      // If a stale DSH cookie failed auth while we have a fresh token, evict only DSH auth cookies
-      // (preserving reverse-proxy SSO cookies) and retry token exchange once!
-      if (probe is HostProbeNeedsAuth &&
-          !probe.isPairingCodeExpired &&
-          !exchangedTokenThisAttempt &&
-          effectiveToken != null &&
-          effectiveToken.isNotEmpty) {
-        client.transport.evictDshAuthCookies();
-        mintedCookie = client.transport.cookieHeader;
-        try {
-          await client.exchangeAuthToken(effectiveToken);
-        } catch (_) {}
-        probe = await client.probeHost();
-      }
-      final liveCookie = client.transport.cookieHeader?.trim();
-      if (liveCookie != null && liveCookie.isNotEmpty) {
-        mintedCookie = liveCookie;
-      }
-      sw.stop();
-      final ms = sw.elapsedMilliseconds.clamp(1, 99999);
-      return _diagnosisFromProbe(
-        probe,
-        parsed: parsed,
-        uri: uri,
-        effectiveToken: effectiveToken,
-        effectivePairCode: effectivePairCode,
-        mintedCookie: mintedCookie,
-        latencyMs: ms,
-      );
-    } catch (e) {
-      sw.stop();
-      return _diagnosisFromError(
-        e,
-        parsed: parsed,
-        uri: uri,
-        effectiveToken: effectiveToken,
-        effectivePairCode: effectivePairCode,
-      );
-    } finally {
-      await client?.dispose();
+        authMode: authMode,
+        authUsername: authUsername,
+        refreshToken: refreshToken,
+        loginId: loginId,
+        authMeta: authMeta,
+        activeProfile: activeProfile,
+      ),
+    );
+    if (diagResult.capturedCookie != null && diagResult.capturedCookie!.isNotEmpty) {
+      mintedCookie = diagResult.capturedCookie;
     }
+    if (diagResult.error != null || diagResult.probe == null) {
+      return _diagnosisFromError(
+        diagResult.error ?? StateError('Host probe returned no result'),
+        parsed: parsed,
+        uri: uri,
+        effectiveToken: effectiveToken,
+        effectivePairCode: effectivePairCode,
+      );
+    }
+    return _diagnosisFromProbe(
+      diagResult.probe!,
+      parsed: parsed,
+      uri: uri,
+      effectiveToken: effectiveToken,
+      effectivePairCode: effectivePairCode,
+      mintedCookie: mintedCookie,
+      latencyMs: diagResult.latencyMs,
+    );
   }
 
   RemoteHostDiagnosis _diagnosisFromProbe(
@@ -27364,7 +27646,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   /// Atomic staged pairing & connection orchestrator:
   /// 1. Parses input and validates self-device / cleartext-HTTP guards WITHOUT touching the user's
   ///    current host, active session, or composer drafts.
-  /// 2. Creates an isolated staging [GbridgeClient], exchanges token / pairCode once (preserving
+  /// 2. Creates an isolated staging [AgentKernelClient], exchanges token / pairCode once (preserving
   ///    any freshly minted 30-day session cookie), and probes host capabilities (`authorizing`).
   /// 3. Verifies BOTH real-time WebSocket handshake (`stream.connect()`) AND sessions API
   ///    (`listSessions()`) on the staging client (`openingSession`) BEFORE ever saving or
@@ -27377,6 +27659,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     String? token,
     String? pairCode,
     String? cookie,
+    String kernelId = ManagedHost.defaultKernelId,
+    String authMode = ManagedHost.defaultAuthMode,
+    String? authUsername,
+    String? activeProfile,
+    String? refreshToken,
+    String? loginId,
+    String? authMeta,
     bool allowBadCertificates = false,
     bool allowInsecurePublicHttp = false,
     bool saveIfNeedsAuth = false,
@@ -27452,27 +27741,40 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return RemoteConnectOutcome(diagnosis: diag, connected: false);
     }
 
+    final resolvedKernelId = KernelRegistry.normalizeKernelId(kernelId);
+    final resolvedKernel = KernelRegistry.resolve(resolvedKernelId);
+    final targetKernel = resolvedKernel.supportsClientFactory
+        ? resolvedKernel
+        : KernelRegistry.defaultKernel;
     final sw = Stopwatch()..start();
-    GbridgeClient? stagingClient;
+    AgentKernelClient? stagingClient;
     var handedOff = false;
     var passedPreflight = false;
     String resolvedName = initialName;
 
     try {
-      stagingClient = GbridgeClient(
-        HostEndpoint.http(
-          baseUri: uri,
-          token: effectiveToken,
-          cookie: mintedCookie,
-          pairCode: effectivePairCode,
+      stagingClient = targetKernel.createClient(
+        KernelClientConfig(
+          endpoint: HostEndpoint.http(
+            baseUri: uri,
+            token: effectiveToken,
+            cookie: mintedCookie,
+            pairCode: effectivePairCode,
+          ),
+          timeout: const Duration(seconds: 12),
+          allowBadCertificates: allowBadCertificates,
+          autoReconnect: true,
+          onCookieUpdated: (c) {
+            final clean = c.trim();
+            if (clean.isNotEmpty) mintedCookie = clean;
+          },
+          authMode: authMode,
+          authUsername: authUsername,
+          refreshToken: refreshToken,
+          loginId: loginId,
+          authMeta: authMeta,
+          activeProfile: activeProfile,
         ),
-        timeout: const Duration(seconds: 12),
-        allowBadCertificates: allowBadCertificates,
-        autoReconnect: true,
-        onCookieUpdated: (c) {
-          final clean = c.trim();
-          if (clean.isNotEmpty) mintedCookie = clean;
-        },
       );
 
       onStageChanged?.call(PairingStage.authorizing, computerName: resolvedName);
@@ -27505,8 +27807,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           !exchangedTokenThisAttempt &&
           effectiveToken != null &&
           effectiveToken.isNotEmpty) {
-        stagingClient.transport.evictDshAuthCookies();
-        mintedCookie = stagingClient.transport.cookieHeader;
+        stagingClient.evictAuthCookies();
+        mintedCookie = stagingClient.cookieHeader;
         try {
           await stagingClient.exchangeAuthToken(effectiveToken);
         } catch (_) {}
@@ -27525,7 +27827,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         }
         probe = await stagingClient.probeHost(includeBootstrap: true);
       }
-      final liveCookie = stagingClient.transport.cookieHeader?.trim();
+      final liveCookie = stagingClient.cookieHeader?.trim();
       if (liveCookie != null && liveCookie.isNotEmpty) {
         mintedCookie = liveCookie;
       }
@@ -27554,6 +27856,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             name: resolvedName,
             token: probeDiag.extractedToken ?? token,
             cookie: probeDiag.capturedCookie ?? cookie,
+            kernelId: resolvedKernelId,
+            authMode: authMode,
+            authUsername: authUsername,
+            activeProfile: activeProfile,
+            refreshToken: refreshToken,
+            loginId: loginId,
+            authMeta: authMeta,
             allowBadCertificates: allowBadCertificates,
             autoProbe: false,
             silent: true,
@@ -27628,6 +27937,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         name: resolvedName,
         token: probeDiag.extractedToken ?? token,
         cookie: probeDiag.capturedCookie ?? cookie,
+        kernelId: resolvedKernelId,
+        authMode: authMode,
+        authUsername: authUsername,
+        activeProfile: activeProfile,
+        refreshToken: refreshToken,
+        loginId: loginId,
+        authMeta: authMeta,
         allowBadCertificates: allowBadCertificates,
         autoProbe: false,
         silent: true,
@@ -27636,9 +27952,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         onStageChanged?.call(PairingStage.failed, computerName: resolvedName);
         return RemoteConnectOutcome(diagnosis: probeDiag, connected: false);
       }
-      stagingClient.transport.clearPairCode();
-      stagingClient.transport.setOnCookieUpdated((c) => _persistHostCookie(saved.id, c));
-      final activeCookie = stagingClient.transport.cookieHeader;
+      stagingClient.clearPairCode();
+      stagingClient.setOnCookieUpdated((c) => _persistHostCookie(saved.id, c));
+      final activeCookie = stagingClient.cookieHeader;
       if (activeCookie != null && activeCookie.isNotEmpty) {
         _persistHostCookie(saved.id, activeCookie);
       }
@@ -27772,7 +28088,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   /// whose WebSocket handshake AND sessions list have already succeeded.
   Future<void> _commitVerifiedRemoteHost(
     ManagedHost target,
-    GbridgeClient stagingClient,
+    AgentKernelClient stagingClient,
     Capabilities caps, {
     required bool isDirect,
     required String latencyLabel,
@@ -27857,6 +28173,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                     ? state.activePermissionId
                     : 'workspace-write'));
     state = state.copyWith(
+      kernel: resolveKernelForHost(target),
       activeHostId: hostId,
       clearActiveSession: true,
       clearParentSession: true,
@@ -28013,7 +28330,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         !mounted ||
         _hostProbeGen[host.id] != probeGen ||
         (state.activeHostId == host.id && _liveClient != null);
-    GbridgeClient? client;
+    AgentKernelClient? client;
     try {
       final addr = _normalizeHttpAddress(host);
       final uri = Uri.tryParse(addr);
@@ -28021,14 +28338,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final token = host.token ?? uri.queryParameters['token'];
       final cleanUri = _stripUriQuery(uri);
       final sw = Stopwatch()..start();
-      client = GbridgeClient(
+      client = _createClientForHost(
+        host,
         HostEndpoint.http(
           baseUri: cleanUri,
           token: token,
           cookie: host.sessionCookie,
         ),
         timeout: const Duration(seconds: 12),
-        allowBadCertificates: host.allowBadCertificates,
         autoReconnect: false,
         onCookieUpdated: (c) => _persistHostCookie(host.id, c),
       );
@@ -28047,7 +28364,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           token != null &&
           token.isNotEmpty) {
         if (isStaleProbe()) return;
-        client.transport.evictDshAuthCookies();
+        client.evictAuthCookies();
         try {
           await client.exchangeAuthToken(token);
         } catch (_) {}
@@ -28200,7 +28517,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     bool restoreLastSession = true,
   }) async {
     final targetGen = gen ?? _hostConnectGen;
-    GbridgeClient? client;
+    AgentKernelClient? client;
     var handedOff = false;
     try {
       if (!mounted || targetGen != _hostConnectGen) return;
@@ -28229,14 +28546,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final token = host.token ?? uri.queryParameters['token'];
       final cleanUri = _stripUriQuery(uri);
       final sw = Stopwatch()..start();
-      client = GbridgeClient(
+      client = _createClientForHost(
+        host,
         HostEndpoint.http(
           baseUri: cleanUri,
           token: token,
           cookie: host.sessionCookie,
         ),
         timeout: const Duration(seconds: 15),
-        allowBadCertificates: host.allowBadCertificates,
         onCookieUpdated: (c) => _persistHostCookie(host.id, c),
       );
       // Single-RTT remote boot: hit `/gbridge/v1/bootstrap` directly with Bearer / saved cookie!
@@ -28247,7 +28564,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           token != null &&
           token.isNotEmpty) {
         if (!mounted || targetGen != _hostConnectGen) return;
-        client.transport.evictDshAuthCookies();
+        client.evictAuthCookies();
         try {
           await client.exchangeAuthToken(token);
         } catch (_) {}
@@ -28390,7 +28707,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   Future<void> _bindFullLiveClient(
-    GbridgeClient client,
+    AgentKernelClient client,
     String hostId,
     Capabilities caps, {
     int? gen,
@@ -28415,7 +28732,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
     }
     _liveClient = client;
-    // A native UDS reconnect may replace the whole GbridgeClient. Its first
+    // A native UDS reconnect may replace the whole AgentKernelClient. Its first
     // welcome has no previous boot ID to compare against. Rebind only to
     // the same live owner before hydrating the local session.
     final temporaryId = state.activeSessionId;
@@ -28455,7 +28772,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 _ => '${caps.host.platform} · ${caps.host.arch}',
               });
 
+    final boundHost = state.hosts.firstWhere(
+      (h) => h.id == hostId,
+      orElse: () => state.activeHost,
+    );
     state = state.copyWith(
+      kernel: resolveKernelForHost(boundHost),
       activeHostId: hostId,
       liveCapabilities: caps,
       connectionPhase:
@@ -28807,7 +29129,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   /// 1) 3s -> refresh native status (picks up rotated token, socket path, or process exit)
   /// 2) 6s -> probe native health (no restart) + force-rebind UDS/TCP transport failover
   /// 3) 14s -> ask native RuntimeController to heal/restart if unhealthy (subject to its 3/5min budget)
-  void _armLocalReconnectEscalation(GbridgeClient client) {
+  void _armLocalReconnectEscalation(AgentKernelClient client) {
     if (_localEscalationTimer != null || !GrassBagNativeBridge.instance.supportsMobileContainer) {
       return;
     }
@@ -29034,7 +29356,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   Future<void> _hydrateLiveDomains(
-    GbridgeClient client, {
+    AgentKernelClient client, {
     int attempt = 0,
     bool skipAutoDefaultSync = false,
     bool restoreLastSession = false,
@@ -30136,7 +30458,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   /// (`GET /models`, avoiding a 19-request full hydration storm during WebView teardown)
   /// and defers non-urgent full account profile/balance fetch until the route settles.
   Future<void> _syncPostSignInLite(
-    GbridgeClient client, {
+    AgentKernelClient client, {
     bool fetchFullAccountAfterDelay = false,
   }) async {
     if (!mounted || !identical(_liveClient, client) || _postSignInSyncInFlight) return;
@@ -30168,7 +30490,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   Future<void> _runDeferredPostSignInRefresh(
-    GbridgeClient client, {
+    AgentKernelClient client, {
     required bool fetchFullAccount,
   }) async {
     if (!mounted || !identical(_liveClient, client)) return;
@@ -30244,7 +30566,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return null;
   }
 
-  void _startAccountSignInPolling(GbridgeClient client) {
+  void _startAccountSignInPolling(AgentKernelClient client) {
     _accountPollTimer?.cancel();
     _accountPollInFlight = false;
     state = state.copyWith(accountSigningIn: true);
@@ -30589,7 +30911,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
   }
 
-  void _flushCoalescedStreamFrame({bool isTurnDone = false, GbridgeClient? ownerClient}) {
+  void _flushCoalescedStreamFrame({bool isTurnDone = false, AgentKernelClient? ownerClient}) {
     _streamCoalesceTimer?.cancel();
     _streamCoalesceTimer = null;
     final expectedClient = ownerClient ?? _coalescedClient;
@@ -30852,9 +31174,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   // Never rehydrate it as an ordinary background session. If DSH has since
   // listed a new ordinary chat with that ID, fetch only its current inbox;
   // the old channel payload is still not evidence for the replacement.
-  final _checkingReusedInboxes = <(GbridgeClient, String, int), bool>{};
+  final _checkingReusedInboxes = <(AgentKernelClient, String, int), bool>{};
 
-  Future<void> _refreshReusedInbox(GbridgeClient client, String sid) async {
+  Future<void> _refreshReusedInbox(AgentKernelClient client, String sid) async {
     final inboxGen = inboxGeneration(state.activeHostId, sid);
     final key = (client, sid, inboxGen);
     final generation = _hostConnectGen;
@@ -30909,7 +31231,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     state = state.copyWith(backgroundQueueRevision: state.backgroundQueueRevision + 1);
   }
 
-  void _handleLiveStreamFrame(GbridgeClient client, StreamFrame frame) {
+  void _handleLiveStreamFrame(AgentKernelClient client, StreamFrame frame) {
     if (!mounted || !identical(_liveClient, client)) return;
     _coalescedClient = client;
     final ch = frame.channel ?? '';
@@ -31849,7 +32171,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (hostId.isNotEmpty && hostId != state.activeHostId) {
       final targetHost = state.hosts.where((h) => h.id == hostId).firstOrNull;
       if (targetHost != null) {
-        GbridgeClient? oneShot;
+        AgentKernelClient? oneShot;
         try {
           if (targetHost.isLocal && GrassBagNativeBridge.instance.supportsMobileContainer) {
             final rt = await GrassBagNativeBridge.instance.getRuntimeStatus();
@@ -31857,13 +32179,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             final httpAddr = rt?.bridgeHttpUrl.trim() ?? '';
             final tok = rt?.bridgeToken.trim() ?? '';
             if (sock.isNotEmpty && tok.isNotEmpty) {
-              oneShot = GbridgeClient(
+              oneShot = _createClientForHost(
+                targetHost,
                 HostEndpoint.unix(socketPath: sock, token: tok),
                 autoReconnect: false,
                 timeout: const Duration(seconds: 6),
               );
             } else if (httpAddr.startsWith('http') && tok.isNotEmpty) {
-              oneShot = GbridgeClient(
+              oneShot = _createClientForHost(
+                targetHost,
                 HostEndpoint.http(baseUri: Uri.parse(httpAddr), token: tok),
                 autoReconnect: false,
                 timeout: const Duration(seconds: 6),
@@ -31872,13 +32196,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           } else {
             final uri = Uri.tryParse(_normalizeHttpAddress(targetHost));
             if (uri != null && uri.host.isNotEmpty) {
-              oneShot = GbridgeClient(
+              oneShot = _createClientForHost(
+                targetHost,
                 HostEndpoint.http(
                   baseUri: uri,
                   token: targetHost.token,
                   cookie: targetHost.sessionCookie,
                 ),
-                allowBadCertificates: targetHost.allowBadCertificates,
                 autoReconnect: false,
                 timeout: const Duration(seconds: 6),
               );
@@ -32092,14 +32416,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (uri != null && uri.hasScheme) {
         final cleanUri = _stripUriQuery(uri);
         final tok = host.token ?? uri.queryParameters['token'];
-        final tempClient = GbridgeClient(
+        final tempClient = _createClientForHost(
+          host,
           HostEndpoint.http(
             baseUri: cleanUri,
             token: tok,
             cookie: host.sessionCookie,
           ),
           timeout: const Duration(seconds: 12),
-          allowBadCertificates: host.allowBadCertificates,
         );
         try {
           if (!host.hasSavedCookie && tok != null && tok.isNotEmpty) {
@@ -32273,14 +32597,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
     final cleanUri = _stripUriQuery(uri);
     final token = host.token ?? uri.queryParameters['token'];
-    final client = GbridgeClient(
+    final client = _createClientForHost(
+      host,
       HostEndpoint.http(
         baseUri: cleanUri,
         token: token,
         cookie: host.sessionCookie,
       ),
       timeout: const Duration(seconds: 90),
-      allowBadCertificates: host.allowBadCertificates,
       onCookieUpdated: (c) => _persistHostCookie(host.id, c),
     );
     try {
@@ -32291,31 +32615,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
       const pinnedGbridgeSha = String.fromEnvironment('GRASSBAG_GBRIDGE_SHA256');
       const pinnedGbridgeTag = String.fromEnvironment('GRASSBAG_GBRIDGE_RELEASE_TAG');
-      final result = await client.bootstrap.installHelperBundleDetailed(
+      final result = await client.installHelperBundle(
         packageSpec: packageSpec.trim().isEmpty ? kOfficialGbridgeAcceleratedUrl : packageSpec.trim(),
         registryUrl: registryUrl,
         expectedSha256: pinnedGbridgeSha.isEmpty ? null : pinnedGbridgeSha,
         officialReleaseTag: pinnedGbridgeTag,
-        fetchRemoteBytes: (remoteUri) async {
-          final origin = Uri(
-            scheme: remoteUri.scheme,
-            host: remoteUri.host,
-            port: remoteUri.hasPort ? remoteUri.port : null,
-          );
-          final t = GbridgeHttpTransport(
-            HostEndpoint.http(baseUri: origin),
-            timeout: const Duration(seconds: 25),
-          );
-          try {
-            return await t.requestBytes(
-              'GET',
-              remoteUri.path,
-              query: remoteUri.queryParameters.isEmpty ? null : remoteUri.queryParameters,
-            );
-          } finally {
-            t.close();
-          }
-        },
         pollTimeout: const Duration(seconds: 35),
         onProgress: (stage) {
           if (mounted) showToast(stage, tone: ToastTone.info);
@@ -32396,10 +32700,29 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     String? name,
     String? token,
     String? cookie,
+    String kernelId = ManagedHost.defaultKernelId,
+    String authMode = ManagedHost.defaultAuthMode,
+    String? authUsername,
+    String? activeProfile,
+    String? refreshToken,
+    String? loginId,
+    String? authMeta,
     bool allowBadCertificates = false,
     bool autoProbe = true,
     bool silent = false,
   }) {
+    final normalizedKernelId = KernelRegistry.normalizeKernelId(kernelId);
+    final normalizedAuthMode = ManagedHost.normalizeAuthMode(authMode);
+    final cleanAuthUsername =
+        (authUsername != null && authUsername.trim().isNotEmpty) ? authUsername.trim() : null;
+    final cleanActiveProfile =
+        (activeProfile != null && activeProfile.trim().isNotEmpty) ? activeProfile.trim() : null;
+    final cleanRefreshToken =
+        (refreshToken != null && refreshToken.trim().isNotEmpty) ? refreshToken.trim() : null;
+    final cleanLoginId =
+        (loginId != null && loginId.trim().isNotEmpty) ? loginId.trim() : null;
+    final cleanAuthMeta =
+        (authMeta != null && authMeta.trim().isNotEmpty) ? authMeta.trim() : null;
     final parsed = parseRemoteHostInput(address, explicitToken: token);
     if (parsed == null) {
       if (!silent) {
@@ -32427,11 +32750,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           parsed.token != null && parsed.token!.isNotEmpty && parsed.token != existing.token;
       final dropStaleCookie = cleanCookie == null && hasNewToken;
       final merged = existing.copyWith(
+        kernelId: normalizedKernelId,
+        authMode: authMode != ManagedHost.defaultAuthMode ? normalizedAuthMode : existing.authMode,
+        authUsername: cleanAuthUsername ?? existing.authUsername,
+        activeProfile: cleanActiveProfile ?? existing.activeProfile,
         name: (name != null && name.trim().isNotEmpty) ? name.trim() : existing.name,
         allowBadCertificates: allowBadCertificates || existing.allowBadCertificates,
         token: (parsed.token != null && parsed.token!.isNotEmpty) ? parsed.token : existing.token,
         sessionCookie: cleanCookie ?? (dropStaleCookie ? null : existing.sessionCookie),
         clearSessionCookie: dropStaleCookie,
+        refreshToken: cleanRefreshToken ?? existing.refreshToken,
+        loginId: cleanLoginId ?? existing.loginId,
+        authMeta: cleanAuthMeta ?? existing.authMeta,
         clearLastError: true,
       );
       state = state.copyWith(
@@ -32439,12 +32769,21 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       );
       _persistHosts();
       if (parsed.token != null && parsed.token!.isNotEmpty) {
-        unawaited(GrassBagNativeBridge.instance.putSecret('host_token_${existing.id}', parsed.token!));
+        unawaited(GrassBagNativeBridge.instance.putSecret(hostTokenVaultKey(existing.id), parsed.token!));
       }
       if (cleanCookie != null) {
-        unawaited(GrassBagNativeBridge.instance.putSecret('host_cookie_${existing.id}', cleanCookie));
+        unawaited(GrassBagNativeBridge.instance.putSecret(hostCookieVaultKey(existing.id), cleanCookie));
       } else if (dropStaleCookie) {
-        unawaited(GrassBagNativeBridge.instance.deleteSecret('host_cookie_${existing.id}'));
+        unawaited(GrassBagNativeBridge.instance.deleteSecret(hostCookieVaultKey(existing.id)));
+      }
+      if (cleanRefreshToken != null) {
+        unawaited(GrassBagNativeBridge.instance.putSecret(hostRefreshVaultKey(existing.id), cleanRefreshToken));
+      }
+      if (cleanLoginId != null) {
+        unawaited(GrassBagNativeBridge.instance.putSecret(hostLoginIdVaultKey(existing.id), cleanLoginId));
+      }
+      if (cleanAuthMeta != null) {
+        unawaited(GrassBagNativeBridge.instance.putSecret(hostAuthMetaVaultKey(existing.id), cleanAuthMeta));
       }
       if (!silent) {
         showToast('已更新已有远程主机「${merged.name}」', tone: ToastTone.info);
@@ -32458,6 +32797,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final created = ManagedHost(
       id: id,
       isLocal: false,
+      kernelId: normalizedKernelId,
+      authMode: normalizedAuthMode,
+      authUsername: cleanAuthUsername,
+      activeProfile: cleanActiveProfile,
       name: (name == null || name.trim().isEmpty)
           ? (parsed.suggestedName ?? parsed.address)
           : name.trim(),
@@ -32469,14 +32812,26 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       allowBadCertificates: allowBadCertificates,
       token: parsed.token,
       sessionCookie: cleanCookie,
+      refreshToken: cleanRefreshToken,
+      loginId: cleanLoginId,
+      authMeta: cleanAuthMeta,
     );
     state = state.copyWith(hosts: [...state.hosts, created]);
     _persistHosts();
     if (parsed.token != null && parsed.token!.isNotEmpty) {
-      unawaited(GrassBagNativeBridge.instance.putSecret('host_token_$id', parsed.token!));
+      unawaited(GrassBagNativeBridge.instance.putSecret(hostTokenVaultKey(id), parsed.token!));
     }
     if (cleanCookie != null) {
-      unawaited(GrassBagNativeBridge.instance.putSecret('host_cookie_$id', cleanCookie));
+      unawaited(GrassBagNativeBridge.instance.putSecret(hostCookieVaultKey(id), cleanCookie));
+    }
+    if (cleanRefreshToken != null) {
+      unawaited(GrassBagNativeBridge.instance.putSecret(hostRefreshVaultKey(id), cleanRefreshToken));
+    }
+    if (cleanLoginId != null) {
+      unawaited(GrassBagNativeBridge.instance.putSecret(hostLoginIdVaultKey(id), cleanLoginId));
+    }
+    if (cleanAuthMeta != null) {
+      unawaited(GrassBagNativeBridge.instance.putSecret(hostAuthMetaVaultKey(id), cleanAuthMeta));
     }
     if (!silent) {
       showToast(
@@ -32555,10 +32910,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     } else if (shouldClearToken) {
       unawaited(GrassBagNativeBridge.instance.deleteSecret('host_token_$hostId'));
     }
+    if (originChanged) {
+      unawaited(GrassBagNativeBridge.instance.deleteSecret(hostRefreshVaultKey(hostId)));
+      unawaited(GrassBagNativeBridge.instance.deleteSecret(hostLoginIdVaultKey(hostId)));
+      unawaited(GrassBagNativeBridge.instance.deleteSecret(hostAuthMetaVaultKey(hostId)));
+    }
     if (shouldClearCookie) {
       unawaited(GrassBagNativeBridge.instance.deleteSecret('host_cookie_$hostId'));
       if (state.activeHostId == hostId) {
-        _liveClient?.transport.setCookieHeader(null);
+        _liveClient?.setCookieHeader(null);
       }
     }
     showToast('已更新主机「${updated.name}」配置');
@@ -32647,7 +33007,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     if (state.activeHostId == hostId) {
       if (shouldClearCookie) {
-        _liveClient?.transport.setCookieHeader(null);
+        _liveClient?.setCookieHeader(null);
       }
       showToast('已更新访问令牌，正在重新连接 ${updated.name}…', tone: ToastTone.info);
       await switchHost(
@@ -32713,7 +33073,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     unawaited(GrassBagNativeBridge.instance.deleteSecret('host_cookie_$hostId'));
     unawaited(GrassBagNativeBridge.instance.clearWebViewCookies());
     if (state.activeHostId == hostId) {
-      _liveClient?.transport.setCookieHeader(null);
+      _liveClient?.setCookieHeader(null);
       if (!hasFallbackToken) {
         unawaited(switchHost(hostId));
       }
@@ -32763,8 +33123,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       _userEditedHomeDefaultHost = true;
       _persistPrefs(immediate: true);
     }
-    unawaited(GrassBagNativeBridge.instance.deleteSecret('host_token_$hostId'));
-    unawaited(GrassBagNativeBridge.instance.deleteSecret('host_cookie_$hostId'));
+    _deleteHostVaultSecrets(hostId);
     showToast('已移除远程主机', tone: ToastTone.info);
     if (wasActive) {
       unawaited(switchHost('local', savePreviousContext: false));
@@ -32795,7 +33154,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         // The latter may be stopped or its container DNS path unavailable.
         final status = await native.getRuntimeStatus().timeout(const Duration(seconds: 3));
         if (!current()) return;
-        parsed = await const DshRegistryUpdate().check(
+        parsed = await DshRegistryUpdate(kernel: state.kernel).check(
           status?.slotExtracted == true ? status!.dshVersion : '',
         );
       } else {
@@ -33707,7 +34066,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Map<String, String>? buildActiveHostImageHeaders(String rawUrl) {
     final client = _liveClient;
     if (client == null || !isSameOriginAsActiveHost(rawUrl)) return null;
-    final hdrs = client.transport.buildAuthHeaders();
+    final hdrs = client.buildAuthHeaders();
     return hdrs.isEmpty ? null : hdrs;
   }
 
@@ -33719,7 +34078,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (parsed.hasScheme && !isSameOriginAsActiveHost(rawUrl)) return null;
     try {
       final path = parsed.path.isEmpty ? '/' : parsed.path;
-      return await client.transport.requestBytes(
+      return await client.requestAuthenticatedBytes(
         'GET',
         path,
         query: parsed.queryParameters.isEmpty ? null : parsed.queryParameters,
@@ -33764,7 +34123,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   Future<void> _runBoundedModelWarmupRetries(
-    GbridgeClient client,
+    AgentKernelClient client,
     int hydrateGen, {
     bool forceFirstRefresh = false,
   }) async {
@@ -33798,7 +34157,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   /// Targeted model catalog refresh (`GET /models` ONLY) that NEVER bumps `_hydrationGen`
   /// or triggers a 19-request full `_hydrateLiveDomains()` storm!
-  Future<void> _refreshModelsOnly(GbridgeClient client) async {
+  Future<void> _refreshModelsOnly(AgentKernelClient client) async {
     if (!mounted || !identical(_liveClient, client)) return;
     final startModelGen = _modelSelectionGen;
     try {

@@ -5,6 +5,7 @@ import 'dart:js_interop_unsafe';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'agent_kernel_client.dart';
 import 'models.dart';
 import 'raw_ws.dart';
 import 'reconnect_backoff.dart';
@@ -1270,7 +1271,7 @@ class _WebRawWebSocket implements GbridgeRawWebSocket {
   }
 }
 
-class GbridgeStreamClient {
+class GbridgeStreamClient implements AgentKernelStream {
   GbridgeStreamClient(
     this._transport, {
     this.wsPath = '/gbridge/v1/stream',

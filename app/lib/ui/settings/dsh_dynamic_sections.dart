@@ -1441,7 +1441,7 @@ class _DshPluginsSettingsViewState extends ConsumerState<DshPluginsSettingsView>
           ),
           const SizedBox(height: 16),
         ],
-        if (state.plugins.where((p) => !p.isHiddenCore && p.installed).isEmpty)
+        if (state.plugins.where((p) => !p.isHiddenCoreFor(state.kernel) && p.installed).isEmpty)
           GrassBagEmptyStateCard(
             icon: CupertinoIcons.square_stack_3d_up,
             title: '暂未安装第三方插件包',
@@ -1455,9 +1455,9 @@ class _DshPluginsSettingsViewState extends ConsumerState<DshPluginsSettingsView>
           )
         else
           GrassBagGroupedSection(
-            header: '已安装插件 (${state.plugins.where((p) => !p.isHiddenCore && p.installed).length})',
+            header: '已安装插件 (${state.plugins.where((p) => !p.isHiddenCoreFor(state.kernel) && p.installed).length})',
             children: [
-              for (final plugin in state.plugins.where((p) => !p.isHiddenCore && p.installed))
+              for (final plugin in state.plugins.where((p) => !p.isHiddenCoreFor(state.kernel) && p.installed))
                 () {
                   final busy = _busyPluginIds.contains(plugin.id);
                   final isCore = plugin.isManagementRequired;

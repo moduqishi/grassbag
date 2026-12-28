@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'agent_kernel_client.dart';
 import 'models.dart';
 import 'raw_ws.dart';
 import 'vanilla_mux.dart';
@@ -142,7 +143,7 @@ class GbridgeHttpTransport {
   void close({bool force = false}) {}
 }
 
-class GbridgeStreamClient {
+class GbridgeStreamClient implements AgentKernelStream {
   GbridgeStreamClient(
     this.transport, {
     this.wsPath = '/gbridge/v1/stream',

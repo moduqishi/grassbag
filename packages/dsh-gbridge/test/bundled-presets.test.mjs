@@ -121,7 +121,7 @@ test('ships the xiaomajiang preset bundle with the plugin package', async () => 
   assert.ok(lcs.definition, 'bundled preset should ship preset.definition.json');
   assert.equal(lcs.definition.id, 'lcs');
   assert.equal(lcs.definition.name, '小码酱');
-  assert.equal(lcs.definition.plugins.length, 27);
+  assert.equal(lcs.definition.plugins.length, 28);
   const sidecar = JSON.parse(readFileSync(join(getBundledPresetsDir(), 'xiaomajiang', 'preset.definition.json'), 'utf8'));
   assert.equal(sidecar.sourceSha256, lcs.contentHash);
   const pwsh = JSON.stringify(lcs.definition.plugins).match(/tool-pwsh/);
@@ -254,7 +254,7 @@ test('a newer bundled revision upgrades an untouched seeded preset', async () =>
   await ensureBundledPresetsSeeded({ ctx, gateway, peer: null });
   const originalPatch = readFileSync(join(root, 'lcs', 'cordis.patch.yml'), 'utf8');
 
-  // Publish a rev 2 bundle in a private bundled-presets dir.
+  // Publish a rev 3 bundle in a private bundled-presets dir.
   const presetDir = join(bundledRoot, 'xiaomajiang');
   mkdirSync(presetDir, { recursive: true });
   writeFileSync(
@@ -263,16 +263,16 @@ test('a newer bundled revision upgrades an untouched seeded preset', async () =>
       name: 'grassbag-preset-lcs',
       version: '1.1.0',
       dsh: { bundle: { patch: './cordis.patch.yml' } },
-      grassbagPreset: { id: 'lcs', name: '小码酱', bundled: true, bundledRev: 2 },
+      grassbagPreset: { id: 'lcs', name: '小码酱', bundled: true, bundledRev: 3 },
     }),
   );
-  writeFileSync(join(presetDir, 'cordis.patch.yml'), `${originalPatch}\n# rev 2\n`);
+  writeFileSync(join(presetDir, 'cordis.patch.yml'), `${originalPatch}\n# rev 3\n`);
   process.env.GB_BUNDLED_PRESETS_DIR = bundledRoot;
 
   await disposeAllLiveLocalPresets();
   const summary = await ensureBundledPresetsSeeded({ ctx, gateway, peer: null });
   assert.deepEqual(summary.upgraded, ['lcs']);
-  assert.match(readFileSync(join(root, 'lcs', 'cordis.patch.yml'), 'utf8'), /# rev 2/);
+  assert.match(readFileSync(join(root, 'lcs', 'cordis.patch.yml'), 'utf8'), /# rev 3/);
 });
 
 test('a legacy pre-0.4 broken bundled preset is upgraded to the 0.4-compatible revision', async () => {
@@ -341,13 +341,13 @@ test('bundled preset live-registers from the precompiled definition even without
 
   const def = registered.get('lcs');
   assert.equal(def.id, 'lcs');
-  assert.equal(def.plugins.length, 27);
+  assert.equal(def.plugins.length, 28);
   const persona = def.plugins.find((p) => p.id === 'persona');
   assert.ok(persona.config.prefix.includes('Little Code Sauce'));
 
-  // `!!js` expressions are evaluated for the current platform at load time.
-  const flat = JSON.stringify(def.plugins);
-  assert.ok(!flat.includes('__jsExpr'), 'js sentinels must be resolved before registration');
+  // Platform switches are resolved locally. Only the host package check needs Cordis's baseUrl.
+  assert.deepEqual(def.plugins.filter((row) => JSON.stringify(row).includes('__jsExpr')).map((row) => row.id),
+    ['progress-updates']);
   const pwsh = def.plugins.find((p) => p.id === 'tool-pwsh');
   const bash = def.plugins.find((p) => p.id === 'tool-bash');
   assert.equal(bash.disabled, process.platform === 'win32');

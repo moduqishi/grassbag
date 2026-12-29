@@ -399,11 +399,21 @@ export function buildZipBuffer(entries) {
   return Buffer.concat([...localChunks, centralBuf, eocd]);
 }
 
-// ---------------- Standard DSH 0.2.2 Plugin Template ----------------
+// ---------------- Standard DSH 0.4 Plugin Template ----------------
 
-// DSH 0.4-compatible default plugin tail (also mountable on DSH 0.3.0-rc.2; intentionally
-// omits `@deepseek-ai/dsh-progress-updates`, which only exists in 0.4+).
-export const DEFAULT_STANDARD_PLUGINS_TAIL = `          - id: time-context
+// Both supported Cordis loaders evaluate disabled before importing a row. Check the
+// profile's package resolver first (desktop), then Node resolution (standalone slots).
+export const DSH_PROGRESS_UPDATES_PACKAGE = '@deepseek-ai/dsh-progress-updates';
+const PROGRESS_DISABLED = `(() => { try { return !(ctx.get('pluginPackages')?.packageOf?.('${DSH_PROGRESS_UPDATES_PACKAGE}', baseUrl) || process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('${DSH_PROGRESS_UPDATES_PACKAGE}')) } catch { return true } })()`;
+
+export const DEFAULT_STANDARD_PLUGINS_TAIL = `          - id: progress-updates
+            name: '@deepseek-ai/dsh-progress-updates'
+            disabled: !!js "${PROGRESS_DISABLED}"
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
             name: '@deepseek-ai/dsh-time-context'
           - id: tool-bash
             name: '@deepseek-ai/dsh-tool-bash'
@@ -470,8 +480,6 @@ export const DEFAULT_STANDARD_PLUGINS_TAIL = `          - id: time-context
             config:
               provider: fork
               toolName: subagent_fork
-          - id: tool-registry-ptc
-            name: '@deepseek-ai/dsh-tool-registry-ptc'
           - id: tool-ask-user
             name: '@deepseek-ai/dsh-tool-ask-user'
           - id: tool-todo
@@ -483,6 +491,8 @@ export const DEFAULT_STANDARD_PLUGINS_TAIL = `          - id: time-context
             config:
               fetch: true
               searchTimeoutMs: 60000
+          - id: tool-registry-ptc
+            name: '@deepseek-ai/dsh-tool-registry-ptc'
           - id: tool-cordis
             name: '@deepseek-ai/dsh-tool-cordis'
           - id: present
@@ -519,7 +529,6 @@ const PTC_CAPABLE_WORKFLOW_PLUGIN_NAMES = new Set([
   '@deepseek-ai/dsh-tool-workflow',
 ]);
 export const DSH_TOOL_REGISTRY_PTC_PACKAGE = '@deepseek-ai/dsh-tool-registry-ptc';
-export const DSH_PROGRESS_UPDATES_PACKAGE = '@deepseek-ai/dsh-progress-updates';
 export const DSH_TOOL_SUBAGENT_PACKAGE = '@deepseek-ai/dsh-tool-subagent';
 
 function normalizedPluginName(name) {
@@ -536,6 +545,9 @@ function isRemovedWorkflowPluginName(name) {
 
 function normalizeToolSubagentConfigEntry(entry) {
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+  if (entry.name === '@deepseek-ai/dsh-tool-subagent-control' && entry.config == null) {
+    return { ...entry, config: { interrupt: false } };
+  }
   if (normalizedPluginName(entry.name) !== DSH_TOOL_SUBAGENT_PACKAGE) return entry;
   const cfg = entry.config;
   if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return entry;
@@ -550,13 +562,40 @@ function normalizeToolSubagentConfigEntry(entry) {
   return { ...entry, config: nextCfg };
 }
 
+// Share the insertion policy between parsed definitions and lossless YAML blocks.
+// Only restore the full tool set for the legacy GrassBag standard template. A
+// hand-written preset containing a workflow row alone should only regain PTC.
+function completeMigratedRows(rows, state) {
+  if (!state.hadPtcCapability) return rows;
+  const insert = (id, after) => {
+    const name = '@deepseek-ai/dsh-' + id;
+    if (state.names.has(name) || rows.some((row) => row?.id === id)) return;
+    const index = rows.findIndex((row) => row?.id === after);
+    rows.splice(index < 0 ? rows.length : index + 1, 0, { id, name });
+  };
+  insert('tool-registry-ptc', 'tool-web');
+  if (state.names.has(DSH_TOOL_SUBAGENT_PACKAGE) && state.names.has('@deepseek-ai/dsh-persona')) {
+    insert('progress-updates', 'persona');
+    if (state.names.has('@deepseek-ai/dsh-tool-web') && state.names.has('@deepseek-ai/dsh-tool-present')) {
+      insert('tool-cordis', 'tool-registry-ptc');
+      insert('tool-document', 'present');
+    }
+  }
+  return rows;
+}
+
+function guardProgressRow(entry) {
+  if (entry?.name !== DSH_PROGRESS_UPDATES_PACKAGE || entry.disabled) return entry;
+  return { ...entry, disabled: { __jsExpr: PROGRESS_DISABLED } };
+}
+
 /**
  * Normalize a parsed `plugins` definition tree (live-registration / sidecar shape) for
  * DSH 0.4 compatibility. Pure, idempotent, and preserves unknown plugins/config.
  */
 export function normalizePresetPluginsForCompatibility(plugins) {
   if (!Array.isArray(plugins)) return plugins;
-  const state = { hadPtcCapability: false };
+  const state = { hadPtcCapability: false, names: new Set() };
   const normalizeList = (list) => {
     const out = [];
     for (const rawEntry of list) {
@@ -565,8 +604,9 @@ export function normalizePresetPluginsForCompatibility(plugins) {
         continue;
       }
       const entryName = normalizedPluginName(rawEntry.name);
+      state.names.add(entryName);
       if (isRemovedWorkflowPluginName(entryName)) {
-        if (isWorkflowPtcCapablePlugin(entryName)) state.hadPtcCapability = true;
+        if (!rawEntry.disabled && isWorkflowPtcCapablePlugin(entryName)) state.hadPtcCapability = true;
         continue;
       }
       let entry = normalizeToolSubagentConfigEntry(rawEntry);
@@ -589,11 +629,10 @@ export function normalizePresetPluginsForCompatibility(plugins) {
           delete entry.isolate;
         }
       }
-      if (isGroup) {
-        const rawChildren = Array.isArray(entry.config) ? entry.config : [];
-        const normalizedChildren = normalizeList(rawChildren);
+      if (isGroup && Array.isArray(entry.config)) {
+        const normalizedChildren = normalizeList(entry.config);
         const isDelegationGroup = entry.id === 'delegation' || hadWorkflowEngineIsolate;
-        if (isDelegationGroup && !entry.isolate) {
+        if (isDelegationGroup && !entry.isolate && !entry.disabled) {
           // Flatten the legacy `delegation` group (0.4 lifts subagent tools to top level).
           out.push(...normalizedChildren);
           continue;
@@ -602,20 +641,12 @@ export function normalizePresetPluginsForCompatibility(plugins) {
         out.push({ ...entry, config: normalizedChildren });
         continue;
       }
-      out.push(entry);
+      out.push(guardProgressRow(entry));
     }
     return out;
   };
   const normalized = normalizeList(plugins);
-  if (state.hadPtcCapability) {
-    const hasRegistryPtc = normalized.some(
-      (entry) => entry && typeof entry === 'object' && normalizedPluginName(entry.name) === DSH_TOOL_REGISTRY_PTC_PACKAGE,
-    );
-    if (!hasRegistryPtc) {
-      normalized.push({ id: 'tool-registry-ptc', name: DSH_TOOL_REGISTRY_PTC_PACKAGE });
-    }
-  }
-  return normalized;
+  return completeMigratedRows(normalized, state).map(guardProgressRow);
 }
 
 /** Normalize a live-registration definition object (`{ id, name, plugins, ... }`). */
@@ -647,45 +678,30 @@ function splitPluginEntryBlocks(lines, itemIndent) {
 }
 
 function parsePluginEntryBlockInfo(blockLines, itemIndent) {
-  let id = '';
-  let name = '';
-  let groupFlag = false;
-  const first = blockLines[0] || '';
-  const firstMatch = /^\s*-\s+([a-zA-Z0-9_-]+):\s*(.*)$/.exec(first);
-  if (firstMatch) {
-    if (firstMatch[1] === 'id') id = unquoteYamlScalar(firstMatch[2]);
-    else if (firstMatch[1] === 'name') name = unquoteYamlScalar(firstMatch[2]);
-    else if (firstMatch[1] === 'group') groupFlag = unquoteYamlScalar(firstMatch[2]) === 'true';
+  const fieldIndent = itemIndent + 2;
+  const info = { id: '', name: '', fieldIndent, disabledIndex: -1 };
+  for (const [i, line] of blockLines.entries()) {
+    if (i && countLeadingSpaces(line) !== fieldIndent) continue;
+    const field = i ? line.trim() : line.trim().replace(/^-\s+/, '');
+    const match = /^(id|name|group|disabled):\s*(.*)$/.exec(field);
+    if (!match) continue;
+    const key = match[1];
+    const value = unquoteYamlScalar(match[2].replace(/\s+#.*$/, ''));
+    if (key === 'disabled') info.disabledIndex = i;
+    info[key] = value;
   }
-  let fieldIndent = -1;
-  for (let i = 1; i < blockLines.length; i += 1) {
-    const line = blockLines[i];
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    const ind = countLeadingSpaces(line);
-    if (ind > itemIndent) {
-      fieldIndent = ind;
-      break;
-    }
-  }
-  if (fieldIndent < 0) fieldIndent = itemIndent + 2;
-  for (let i = 1; i < blockLines.length; i += 1) {
-    const line = blockLines[i];
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    if (countLeadingSpaces(line) !== fieldIndent) continue;
-    const m = /^([a-zA-Z0-9_-]+):\s*(.*)$/.exec(trimmed);
-    if (!m) continue;
-    if (m[1] === 'id' && !id) id = unquoteYamlScalar(m[2]);
-    else if (m[1] === 'name' && !name) name = unquoteYamlScalar(m[2]);
-    else if (m[1] === 'group' && unquoteYamlScalar(m[2]) === 'true') groupFlag = true;
-  }
-  return {
-    id,
-    name,
-    isGroup: name === 'cordis:group' || groupFlag,
-    fieldIndent,
-  };
+  info.isGroup = info.name === 'cordis:group' || info.group === 'true';
+  return info;
+}
+
+function guardProgressBlock(block, info) {
+  const { disabledIndex, disabled, fieldIndent } = info;
+  if (disabledIndex !== -1 && disabled !== 'false') return block;
+  const out = [...block];
+  const field = 'disabled: !!js ' + JSON.stringify(PROGRESS_DISABLED);
+  if (disabledIndex === -1) out.splice(1, 0, ' '.repeat(fieldIndent) + field);
+  else out[disabledIndex] = block[disabledIndex].split('disabled:')[0] + field;
+  return out;
 }
 
 function stripWorkflowEngineFromIsolateLines(blockLines, fieldIndent) {
@@ -759,13 +775,19 @@ function normalizeToolSubagentYamlBlock(blockLines) {
 
 function normalizePluginEntryBlockLines(blockLines, itemIndent, state) {
   const info = parsePluginEntryBlockInfo(blockLines, itemIndent);
+  state.names.add(info.name);
   if (isRemovedWorkflowPluginName(info.name)) {
-    if (isWorkflowPtcCapablePlugin(info.name)) state.capabilityRemoved = true;
+    if ((!info.disabled || info.disabled === 'false') && isWorkflowPtcCapablePlugin(info.name)) state.hadPtcCapability = true;
     return [];
   }
-  if (info.name === DSH_TOOL_REGISTRY_PTC_PACKAGE) state.hasRegistryPtc = true;
+  if (info.name === DSH_PROGRESS_UPDATES_PACKAGE) return guardProgressBlock(blockLines, info);
   if (!info.isGroup) {
-    if (info.name === DSH_TOOL_SUBAGENT_PACKAGE || info.id === 'tool-subagent') {
+    if (info.name === '@deepseek-ai/dsh-tool-subagent-control' &&
+        !blockLines.some((line) => /^\s*(?:-\s+)?config:/.test(line))) {
+      const pad = ' '.repeat(info.fieldIndent);
+      return [blockLines[0], pad + 'config:', pad + '  interrupt: false', ...blockLines.slice(1)];
+    }
+    if (info.name === DSH_TOOL_SUBAGENT_PACKAGE) {
       return normalizeToolSubagentYamlBlock(blockLines);
     }
     return blockLines;
@@ -825,8 +847,8 @@ function normalizePluginEntryBlockLines(blockLines, itemIndent, state) {
     } else {
       normalizedChildren = childLines;
     }
-    if (isDelegationGroup && !isolateResult.hasRemainingIsolate) {
-      const pad = ' '.repeat(itemIndent);
+    if (isDelegationGroup && !isolateResult.hasRemainingIsolate && (!info.disabled || info.disabled === 'false') &&
+        !footerLines.some((line) => line.trim() && !line.trim().startsWith('#'))) {
       const shift = itemIndent - childItemIndent;
       const flattened = [];
       for (const line of normalizedChildren) {
@@ -838,7 +860,7 @@ function normalizePluginEntryBlockLines(blockLines, itemIndent, state) {
         const nextIndent = Math.max(0, ind + (childItemIndent >= 0 ? shift : 0));
         flattened.push(`${' '.repeat(nextIndent)}${line.slice(ind)}`);
       }
-      // Preserve any non-blank footer lines (unusual for groups) at the group's indentation.
+      // A trailing comment belongs to the surrounding list.
       for (const line of footerLines) {
         if (!line.trim()) continue;
         const ind = countLeadingSpaces(line);
@@ -873,76 +895,43 @@ export function normalizePresetPatchYamlForCompatibility(patchYaml) {
   if (!original.trim()) return original;
   const hadCrlf = original.includes('\r\n');
   const input = original.replace(/\r\n/g, '\n');
-  const state = { capabilityRemoved: false, hasRegistryPtc: false };
-  if (/name:\s*['"]?@deepseek-ai\/dsh-tool-registry-ptc['"]?\s*$/m.test(input)) {
-    state.hasRegistryPtc = true;
-  }
-  const appendRegistryEntry = (lines, itemIndent) => {
-    if (!state.capabilityRemoved || state.hasRegistryPtc) return lines;
-    const pad = ' '.repeat(Math.max(0, itemIndent));
-    let insertAt = lines.length;
-    while (insertAt > 0 && !lines[insertAt - 1].trim()) insertAt -= 1;
-    const next = [...lines];
-    next.splice(
-      insertAt,
-      0,
-      `${pad}- id: tool-registry-ptc`,
-      `${pad}  name: '${DSH_TOOL_REGISTRY_PTC_PACKAGE}'`,
-    );
-    state.hasRegistryPtc = true;
-    return next;
-  };
+  const state = { hadPtcCapability: false, names: new Set() };
   const lines = input.split('\n');
-  let resultLines = lines;
-
-  if (!isRawPluginEntryListYaml(input)) {
-    const pluginsIdx = lines.findIndex((line) => /^\s*plugins:\s*$/.test(line));
-    if (pluginsIdx >= 0) {
-      const pluginsIndent = countLeadingSpaces(lines[pluginsIdx]);
-      let end = lines.length;
-      for (let i = pluginsIdx + 1; i < lines.length; i += 1) {
-        const trimmed = lines[i].trim();
-        if (!trimmed || trimmed.startsWith('#')) continue;
-        if (countLeadingSpaces(lines[i]) <= pluginsIndent) {
-          end = i;
-          break;
-        }
-      }
-      const region = lines.slice(pluginsIdx + 1, end);
-      const firstContentIdx = region.findIndex((line) => {
-        const trimmed = line.trim();
-        return trimmed && !trimmed.startsWith('#');
-      });
-      if (firstContentIdx >= 0 && /^\s*-\s+/.test(region[firstContentIdx])) {
-        const itemIndent = countLeadingSpaces(region[firstContentIdx]);
-        const leading = region.slice(0, firstContentIdx);
-        const split = splitPluginEntryBlocks(region.slice(firstContentIdx), itemIndent);
-        let processed = [...leading, ...split.header];
-        for (const block of split.blocks) {
-          processed.push(...normalizePluginEntryBlockLines(block, itemIndent, state));
-        }
-        processed = appendRegistryEntry(processed, itemIndent);
-        resultLines = [...lines.slice(0, pluginsIdx + 1), ...processed, ...lines.slice(end)];
-      }
-    }
-  } else {
-    const firstContentIdx = lines.findIndex((line) => {
-      const trimmed = line.trim();
-      return trimmed && !trimmed.startsWith('#');
-    });
-    if (firstContentIdx >= 0 && /^\s*-\s+/.test(lines[firstContentIdx])) {
-      const itemIndent = countLeadingSpaces(lines[firstContentIdx]);
-      const leading = lines.slice(0, firstContentIdx);
-      const split = splitPluginEntryBlocks(lines.slice(firstContentIdx), itemIndent);
-      let processed = [...leading, ...split.header];
-      for (const block of split.blocks) {
-        processed.push(...normalizePluginEntryBlockLines(block, itemIndent, state));
-      }
-      processed = appendRegistryEntry(processed, itemIndent);
-      resultLines = processed;
+  const raw = isRawPluginEntryListYaml(input);
+  const key = raw ? -1 : lines.findIndex((line) => /^\s*plugins:\s*(?:#.*)?$/.test(line));
+  if (!raw && key < 0) return original;
+  const start = key + 1;
+  const keyIndent = raw ? -1 : countLeadingSpaces(lines[key]);
+  let end = start;
+  let itemIndent = -1;
+  for (; end < lines.length; end++) {
+    const line = lines[end];
+    if (!line.trim() || line.trim().startsWith('#')) continue;
+    const indent = countLeadingSpaces(line);
+    if (indent < keyIndent || (indent === keyIndent && !line.trim().startsWith('- '))) break;
+    if (itemIndent === -1) {
+      if (!line.trim().startsWith('- ')) return original;
+      itemIndent = indent;
     }
   }
-
+  if (itemIndent === -1) return original;
+  // Keep trailing line breaks outside the final block, even when that block is removed.
+  while (end > start && !lines[end - 1].trim()) end--;
+  const region = splitPluginEntryBlocks(lines.slice(start, end), itemIndent);
+  const normalized = region.blocks.flatMap((block) => normalizePluginEntryBlockLines(block, itemIndent, state));
+  const split = splitPluginEntryBlocks(normalized, itemIndent);
+  const rows = split.blocks.map((block) => ({ ...parsePluginEntryBlockInfo(block, itemIndent), block }));
+  const pad = ' '.repeat(itemIndent);
+  const rendered = completeMigratedRows(rows, state).flatMap((row) => {
+    if (row.block) return row.block;
+    const block = [pad + '- id: ' + row.id, pad + "  name: '" + row.name + "'"];
+    return row.name === DSH_PROGRESS_UPDATES_PACKAGE
+      ? guardProgressBlock(block, parsePluginEntryBlockInfo(block, itemIndent))
+      : block;
+  });
+  const resultLines = [
+    ...lines.slice(0, start), ...region.header, ...split.header, ...rendered, ...lines.slice(end),
+  ];
   let out = resultLines.join('\n');
   if (out === input) return original;
   if (hadCrlf) out = out.replace(/\n/g, '\r\n');
@@ -2069,13 +2058,12 @@ export async function registerLocalPresetLive(ctx, presetId, patchYaml, logger =
   if (!agentPresets || typeof agentPresets.register !== 'function') {
     return { registered: false, reason: 'service-unavailable' };
   }
-  const rawDefinition = precomputedDefinition
-    ? structuredClone(precomputedDefinition)
+  const definition = precomputedDefinition
+    ? normalizePresetDefinitionForCompatibility(structuredClone(precomputedDefinition))
     : parsePresetDefinitionForLiveRegister(patchYaml, ctx);
-  if (!rawDefinition) {
+  if (!definition) {
     return { registered: false, reason: 'parse-unavailable' };
   }
-  const definition = normalizePresetDefinitionForCompatibility(rawDefinition);
   definition.id = presetId;
 
   // Dispose any prior GrassBag-owned live handle for this preset before re-registering
@@ -2487,7 +2475,7 @@ export function parsePresetYamlMeta(yamlText) {
 
 /**
  * Extract the indented `plugins:` list (excluding persona, which we synthesize cleanly) from a base preset YAML
- * returned by `agentPresets/read` (e.g. `standard`), or fall back to DSH 0.2.2 standard plugin tail.
+ * returned by `agentPresets/read` (e.g. `standard`), or fall back to the shared standard plugin tail.
  */
 function extractNonPersonaPluginsFromBaseYaml(baseYaml) {
   if (typeof baseYaml !== 'string' || !baseYaml.trim()) return DEFAULT_STANDARD_PLUGINS_TAIL;
@@ -2526,16 +2514,9 @@ function extractNonPersonaPluginsFromBaseYaml(baseYaml) {
   }
   if (curBlock) blocks.push(curBlock);
 
-  const kept = blocks.filter((blk) => {
-    const joined = blk.join('\n');
-    if (/name:\s*['"]?@deepseek-ai\/dsh-persona['"]?/.test(joined) || /^\s*-\s+id:\s*['"]?persona['"]?\s*$/m.test(joined)) {
-      return false;
-    }
-    // DSH 0.4-only module: never propagate it into shared templates that must also mount on 0.3.0-rc.2.
-    if (/name:\s*['"]?@deepseek-ai\/dsh-progress-updates['"]?/.test(joined) || /^\s*-\s+id:\s*['"]?progress-updates['"]?\s*$/m.test(joined)) {
-      return false;
-    }
-    return true;
+  const kept = blocks.filter((block) => {
+    const { id, name } = parsePluginEntryBlockInfo(block, itemIndent);
+    return id !== 'persona' && name !== '@deepseek-ai/dsh-persona';
   });
   if (kept.length === 0) return DEFAULT_STANDARD_PLUGINS_TAIL;
 
@@ -4091,7 +4072,7 @@ export async function deleteLocalPreset({ ctx, gateway, hub, peer, presetId }) {
 function buildSinglePresetExportEntries(detail) {
   const safeId = sanitizePresetId(detail.id);
   const patchYaml = detail.rawPatchYaml
-    ? detail.rawPatchYaml
+    ? normalizePresetPatchYamlForCompatibility(detail.rawPatchYaml)
     : normalizeToCordisPatchYaml(detail.content || '', {
         id: safeId,
         name: detail.name,

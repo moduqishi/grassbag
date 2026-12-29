@@ -2,10 +2,16 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 import {
   DEFAULT_STANDARD_PLUGINS_TAIL,
+  DSH_PROGRESS_UPDATES_PACKAGE,
+  buildCordisPresetPatchYaml,
+  registerLocalPresetLive,
+  unregisterLocalPresetLive,
+  normalizeToCordisPatchYaml,
   DSH_REMOVED_WORKFLOW_PLUGINS,
   DSH_TOOL_REGISTRY_PTC_PACKAGE,
   DSH_TOOL_SUBAGENT_PACKAGE,
@@ -260,11 +266,8 @@ test('0.4 compat: YAML normalization handles raw child plugin entry-list YAML', 
   assert.ok(out.includes(DSH_TOOL_REGISTRY_PTC_PACKAGE));
 });
 
-test('0.4 contract: default standard plugin tail matches the real 0.4 preset table minus progress-updates', () => {
-  // `@deepseek-ai/dsh-progress-updates` is 0.4-only and is intentionally absent so the shared
-  // template still mounts on the 0.3.0-rc.2 embedded runtime.
-  assert.ok(!DEFAULT_STANDARD_PLUGINS_TAIL.includes('@deepseek-ai/dsh-progress-updates'));
-  assert.ok(!DEFAULT_STANDARD_PLUGINS_TAIL.includes('- id: progress-updates'));
+test('0.4 contract: default standard plugin tail includes guarded progress updates', () => {
+  assert.ok(DEFAULT_STANDARD_PLUGINS_TAIL.includes(DSH_PROGRESS_UPDATES_PACKAGE));
   for (const removed of DSH_REMOVED_WORKFLOW_PLUGINS) {
     assert.ok(!DEFAULT_STANDARD_PLUGINS_TAIL.includes(removed), `${removed} must be absent`);
   }
@@ -285,7 +288,7 @@ test('0.4 contract: bundled 小码酱 preset ships the migrated 0.4 plugin table
   const sidecar = JSON.parse(readFileSync(defPath, 'utf8'));
 
   const ids = sidecar.definition.plugins.map((p) => p.id);
-  assert.equal(ids.length, 27);
+  assert.equal(ids.length, 28);
   for (const removed of DSH_REMOVED_WORKFLOW_PLUGINS) {
     assert.ok(!patch.includes(removed), `${removed} must be absent from bundled patch`);
   }
@@ -295,9 +298,8 @@ test('0.4 contract: bundled 小码酱 preset ships the migrated 0.4 plugin table
   assert.ok(ids.includes('tool-registry-ptc'));
   assert.ok(ids.includes('tool-cordis'));
   assert.ok(ids.includes('tool-document'));
-  // 0.3.0-rc.2 embedded runtime compatibility: no 0.4-only progress-updates plugin row.
-  assert.ok(!ids.includes('progress-updates'));
-  assert.ok(!/^\s+name:\s*['"]@deepseek-ai\/dsh-progress-updates['"]\s*$/m.test(patch));
+  assert.ok(ids.includes('progress-updates'));
+  assert.ok(patch.includes(DSH_PROGRESS_UPDATES_PACKAGE));
 
   const sub = sidecar.definition.plugins.find((p) => p.id === 'tool-subagent');
   assert.deepEqual(sub.config, {
@@ -306,4 +308,99 @@ test('0.4 contract: bundled 小码酱 preset ships the migrated 0.4 plugin table
     modelSelection: true,
     modelDiscovery: true,
   });
+});
+
+// @deepseek-ai/dsh-web-app@0.4.0-rc.1 presets/standard.patch.yml, plus
+// the tool-registry-ptc row from presets/ptc.patch.yml after tool-web.
+const STANDARD_WITH_PTC = [
+  'persona', 'progress-updates', 'agent-instructions', 'time-context', 'tool-bash', 'tool-pwsh',
+  'tool-fs', 'tool-fs-search', 'tool-jobs', 'tool-schedule', 'skill-filesystem', 'tool-skill',
+  'command-goal', 'tool-goal', 'planning', 'compaction', 'tool-subagent-control', 'tool-subagent',
+  'tool-subagent-fork', 'tool-ask-user', 'tool-todo', 'tool-web', 'tool-registry-ptc', 'tool-cordis',
+  'present', 'tool-document', 'tool-plugin-manager', 'tool-plugin-market',
+];
+const bundled = JSON.parse(readFileSync(join(__dirname, '../presets/xiaomajiang/preset.definition.json'), 'utf8'));
+const progress = findById(bundled.definition.plugins, 'progress-updates');
+
+test('0.4 contract: the sidecar and both YAML templates agree with the upstream preset rows', () => {
+  assert.deepEqual(bundled.definition.plugins.map(({ id }) => id), STANDARD_WITH_PTC);
+  for (const yaml of [
+    readFileSync(join(__dirname, '../presets/xiaomajiang/cordis.patch.yml'), 'utf8'),
+    buildCordisPresetPatchYaml({ id: 'test' }),
+  ]) {
+    assert.deepEqual([...yaml.matchAll(/^          - id: (\S+)$/gm)].map((m) => m[1]), STANDARD_WITH_PTC);
+    assert.ok(yaml.includes('disabled: !!js ' + JSON.stringify(progress.disabled.__jsExpr)));
+    assert.equal(normalizePresetPatchYamlForCompatibility(yaml), yaml);
+  }
+});
+
+test('0.3 contract: all enabled modules exist in the pinned slot, and Cordis skips progress before import', () => {
+  const { packages } = JSON.parse(readFileSync(join(__dirname, '../../../runtime/pins/dsh-0.3.0-rc.2.package-lock.json'), 'utf8'));
+  const slotHas = (name) => !!packages['node_modules/' + name.split('/').slice(0, 2).join('/')];
+  assert.equal(slotHas(DSH_PROGRESS_UPDATES_PACKAGE), false);
+  const check = (rows) => {
+    for (const row of rows) {
+      if (row.group) check(row.config);
+      else if (row.id !== 'progress-updates') assert.ok(slotHas(row.name), row.name);
+    }
+  };
+  check(bundled.definition.plugins);
+  // Evaluate only the repository-owned guard with inert resolver stubs. No imported YAML is executed.
+  const disabled = (profileHas, nodeHas) => runInNewContext(progress.disabled.__jsExpr, {
+    baseUrl: 'file:///host/package.json',
+    ctx: { get: (key) => key === 'pluginPackages' && profileHas
+      ? { packageOf: (name) => name === DSH_PROGRESS_UPDATES_PACKAGE ? {} : undefined }
+      : undefined },
+    process: { getBuiltinModule: () => ({ createRequire: () => ({ resolve(name) {
+      if (nodeHas && name === DSH_PROGRESS_UPDATES_PACKAGE) return '/host/progress.js';
+      throw new Error('MODULE_NOT_FOUND');
+    } }) }) },
+  });
+  assert.equal(disabled(false, false), true);
+  assert.equal(disabled(true, false), false);
+  assert.equal(disabled(false, true), false);
+});
+
+test('0.4 live registration upgrades a legacy adopted standard definition without mutating the source', async (t) => {
+  const original = { id: 'old', plugins: [
+    { id: 'persona', name: '@deepseek-ai/dsh-persona', config: { prefix: 'custom' } },
+    LEGACY_DELEGATION_GROUP,
+    { id: 'tool-web', name: '@deepseek-ai/dsh-tool-web' },
+    { id: 'present', name: '@deepseek-ai/dsh-tool-present' },
+  ] };
+  let live;
+  const ctx = { agentPresets: { register(def) { live = def; return () => {}; } } };
+  t.after(() => unregisterLocalPresetLive('adopted'));
+  assert.deepEqual(await registerLocalPresetLive(ctx, 'adopted', '', null, original), { registered: true });
+  assert.equal(live.id, 'adopted');
+  assert.equal(original.plugins[1].id, 'delegation');
+  assert.deepEqual(live.plugins[0], original.plugins[0]);
+  assert.deepEqual(findById(live.plugins, 'progress-updates'), progress);
+  for (const id of ['tool-subagent-control', 'tool-subagent', 'tool-registry-ptc', 'tool-cordis', 'tool-document']) {
+    assert.deepEqual(findById(live.plugins, id), findById(bundled.definition.plugins, id));
+  }
+  assert.deepEqual(normalizePresetDefinitionForCompatibility(live), live);
+});
+
+test('legacy imports, overrides and upstream clones preserve capability guards and user configuration', () => {
+  const legacy = LEGACY_YAML.replace("name: '@deepseek-ai/dsh-tool-workflow'", "name: '@deepseek-ai/dsh-tool-workflow' # legacy");
+  for (const yaml of [
+    normalizeToCordisPatchYaml(legacy),
+    normalizeToCordisPatchYaml(legacy, { id: 'renamed' }),
+    buildCordisPresetPatchYaml({ id: 'clone', basePresetYaml: legacy }),
+  ]) {
+    assert.doesNotMatch(yaml, /dsh-tool-workflow|workflowEngine|modelSelectionSettings/);
+    assert.match(yaml, /interrupt: false/);
+    assert.match(yaml, /modelDiscovery: true/);
+    assert.ok(yaml.includes('disabled: !!js ' + JSON.stringify(progress.disabled.__jsExpr)));
+    assert.equal(normalizePresetPatchYamlForCompatibility(yaml), yaml);
+  }
+  const upstream = "- id: progress-updates\n  name: '@deepseek-ai/dsh-progress-updates'\n  config:\n    interval: 3\n";
+  const clone = buildCordisPresetPatchYaml({ id: 'clone', basePresetYaml: upstream });
+  assert.equal(clone.match(/- id: progress-updates/g).length, 1);
+  assert.match(clone, /interval: 3/);
+  assert.ok(clone.includes('disabled: !!js ' + JSON.stringify(progress.disabled.__jsExpr)));
+  const off = upstream + '  disabled: true\n';
+  assert.equal(normalizePresetPatchYamlForCompatibility(off), off);
+  assert.deepEqual(normalizePresetPluginsForCompatibility([{ ...progress, disabled: true }]), [{ ...progress, disabled: true }]);
 });

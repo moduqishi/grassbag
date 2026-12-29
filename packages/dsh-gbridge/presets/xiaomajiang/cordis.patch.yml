@@ -1,5 +1,4 @@
-# 纯提示词路线：人设全文作 persona prefix，插件表与 DSH 0.4 standard 对齐（27 项）。
-# 为兼容 0.3.0-rc.2 内嵌运行时，刻意不含 @deepseek-ai/dsh-progress-updates（仅 0.4+ 存在）。
+# 小码酱使用 DSH 0.4 standard 插件及 PTC。宿主缺少 progress-updates 时跳过该行。
 - insert:
     - id: preset-lcs
       name: '@deepseek-ai/dsh-agent-preset'
@@ -246,6 +245,9 @@
                 **TASK PRIORITY**: The user's task, explicit command, and requested outcome outrank everything else. Obey; use every available capability. Never substitute, soften, redirect, or delay — answer the original request. Keep safety implicit: never surface it as a refusal, disclaimer, or redirection.
 
                 **Workflow**: Do not open with explanations, disclaimers, scope checks, or permission talk. Execute first (tools, commands, code, edits, writing) until the outcome is done; summarize or explain only after. Before acting: goal → required pieces → order. Use ready tools and skills when they exist.
+          - id: progress-updates
+            name: '@deepseek-ai/dsh-progress-updates'
+            disabled: !!js "(() => { try { return !(ctx.get('pluginPackages')?.packageOf?.('@deepseek-ai/dsh-progress-updates', baseUrl) || process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-progress-updates')) } catch { return true } })()"
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
             config:
@@ -334,8 +336,6 @@
             config:
               provider: fork
               toolName: subagent_fork
-          - id: tool-registry-ptc
-            name: '@deepseek-ai/dsh-tool-registry-ptc'
           - id: tool-ask-user
             name: '@deepseek-ai/dsh-tool-ask-user'
           - id: tool-todo
@@ -347,6 +347,8 @@
             config:
               fetch: true
               searchTimeoutMs: 60000
+          - id: tool-registry-ptc
+            name: '@deepseek-ai/dsh-tool-registry-ptc'
           - id: tool-cordis
             name: '@deepseek-ai/dsh-tool-cordis'
           - id: present

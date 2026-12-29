@@ -32,7 +32,7 @@
     "description": "纯提示词：人设作系统提示，无插件注入、无宿主补丁",
     "managedBy": "grassbag",
     "bundled": true,
-    "bundledRev": 1,
+    "bundledRev": 2,
     "bundledFrom": "xiaomajiang-preset.zip",
     "setAsDefault": false
   }

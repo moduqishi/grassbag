@@ -1,4 +1,5 @@
-# 纯提示词路线：人设全文作 persona prefix，插件表与 standard 对齐（22 项）
+# 纯提示词路线：人设全文作 persona prefix，插件表与 DSH 0.4 standard 对齐（27 项）。
+# 为兼容 0.3.0-rc.2 内嵌运行时，刻意不含 @deepseek-ai/dsh-progress-updates（仅 0.4+ 存在）。
 - insert:
     - id: preset-lcs
       name: '@deepseek-ai/dsh-agent-preset'
@@ -313,35 +314,28 @@
                   thresholdChars: 8192
                   headChars: 4096
                   tailChars: 1024
-          - id: delegation
-            name: cordis:group
-            group: true
-            isolate:
-              workflowEngine: true
+          # 0.2.x 起 list_agents 已并入 dsh-tool-subagent-control 主入口，
+          # `@deepseek-ai/dsh-tool-subagent-control/list-agents` 子路径被移除
+          # （导入即 ERR_PACKAGE_PATH_NOT_EXPORTED → 该行 fiber 永远没起来
+          #  → preset 被判 agent-preset/invalid）。不要再加回来。
+          - id: tool-subagent-control
+            name: '@deepseek-ai/dsh-tool-subagent-control'
             config:
-              - id: tool-subagent-control
-                name: '@deepseek-ai/dsh-tool-subagent-control'
-              # 0.2.x 起 list_agents 已并入 dsh-tool-subagent-control 主入口，
-              # `@deepseek-ai/dsh-tool-subagent-control/list-agents` 子路径被移除
-              # （导入即 ERR_PACKAGE_PATH_NOT_EXPORTED → 该行 fiber 永远没起来
-              #  → preset 被判 agent-preset/invalid）。不要再加回来。
-              - id: tool-subagent
-                name: '@deepseek-ai/dsh-tool-subagent'
-                config:
-                  provider: spawn
-                  toolName: subagent
-                  modelSelectionSettings: true
-              - id: tool-subagent-fork
-                name: '@deepseek-ai/dsh-tool-subagent'
-                config:
-                  provider: fork
-                  toolName: subagent_fork
-              - id: workflow-ptc
-                name: '@deepseek-ai/dsh-workflow-ptc'
-                config:
-                  provider: spawn
-              - id: tool-workflow
-                name: '@deepseek-ai/dsh-tool-workflow'
+              interrupt: false
+          - id: tool-subagent
+            name: '@deepseek-ai/dsh-tool-subagent'
+            config:
+              provider: spawn
+              toolName: subagent
+              modelSelection: true
+              modelDiscovery: true
+          - id: tool-subagent-fork
+            name: '@deepseek-ai/dsh-tool-subagent'
+            config:
+              provider: fork
+              toolName: subagent_fork
+          - id: tool-registry-ptc
+            name: '@deepseek-ai/dsh-tool-registry-ptc'
           - id: tool-ask-user
             name: '@deepseek-ai/dsh-tool-ask-user'
           - id: tool-todo
@@ -353,8 +347,12 @@
             config:
               fetch: true
               searchTimeoutMs: 60000
+          - id: tool-cordis
+            name: '@deepseek-ai/dsh-tool-cordis'
           - id: present
             name: '@deepseek-ai/dsh-tool-present'
+          - id: tool-document
+            name: '@deepseek-ai/dsh-tool-document'
           - id: tool-plugin-manager
             name: '@deepseek-ai/dsh-plugin-manager/tools'
             disabled: true

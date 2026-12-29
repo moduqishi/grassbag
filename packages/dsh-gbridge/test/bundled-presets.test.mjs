@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -109,7 +110,7 @@ test('ships the xiaomajiang preset bundle with the plugin package', async () => 
   const lcs = bundled[0];
   assert.equal(lcs.id, 'lcs');
   assert.equal(lcs.name, '小码酱');
-  assert.equal(lcs.revision, 1);
+  assert.equal(lcs.revision, 2);
   assert.equal(lcs.contentHash.length, 64);
   assert.ok(getBundledPresetsDir().endsWith('/presets/'));
   const patch = readFileSync(join(getBundledPresetsDir(), 'xiaomajiang', 'cordis.patch.yml'), 'utf8');
@@ -120,7 +121,7 @@ test('ships the xiaomajiang preset bundle with the plugin package', async () => 
   assert.ok(lcs.definition, 'bundled preset should ship preset.definition.json');
   assert.equal(lcs.definition.id, 'lcs');
   assert.equal(lcs.definition.name, '小码酱');
-  assert.equal(lcs.definition.plugins.length, 22);
+  assert.equal(lcs.definition.plugins.length, 27);
   const sidecar = JSON.parse(readFileSync(join(getBundledPresetsDir(), 'xiaomajiang', 'preset.definition.json'), 'utf8'));
   assert.equal(sidecar.sourceSha256, lcs.contentHash);
   const pwsh = JSON.stringify(lcs.definition.plugins).match(/tool-pwsh/);
@@ -142,7 +143,7 @@ test('fresh install seeds, live-registers and exposes the bundled preset', async
   assert.ok(existsSync(join(dir, 'prompt-inject.md')));
   const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
   assert.equal(pkg.grassbagPreset.bundled, true);
-  assert.equal(pkg.grassbagPreset.bundledRev, 1);
+  assert.equal(pkg.grassbagPreset.bundledRev, 2);
   assert.equal(pkg.grassbagPreset.contentHash.length, 64);
 
   assert.ok(registered.has('lcs'), 'preset should be live-registered immediately');
@@ -274,6 +275,59 @@ test('a newer bundled revision upgrades an untouched seeded preset', async () =>
   assert.match(readFileSync(join(root, 'lcs', 'cordis.patch.yml'), 'utf8'), /# rev 2/);
 });
 
+test('a legacy pre-0.4 broken bundled preset is upgraded to the 0.4-compatible revision', async () => {
+  const root = makeRoot();
+  const { ctx, gateway, registered } = makeFakeHost();
+  ctx.gbridgePresetsRoot = root;
+
+  // Simulate a device that seeded the rev-1 (pre-0.4) preset: the on-disk patch still has the
+  // legacy `delegation` group carrying `workflow-ptc`, which 0.4 refuses to start.
+  const legacyPatch = [
+    '- insert:',
+    '    - id: preset-lcs',
+    "      name: '@deepseek-ai/dsh-agent-preset'",
+    '      config:',
+    '        id: lcs',
+    '        plugins:',
+    '          - id: persona',
+    "            name: '@deepseek-ai/dsh-persona'",
+    '          - id: delegation',
+    '            name: cordis:group',
+    '            group: true',
+    '            isolate:',
+    '              workflowEngine: true',
+    '            config:',
+    '              - id: workflow-ptc',
+    "                name: '@deepseek-ai/dsh-workflow-ptc'",
+    '              - id: tool-workflow',
+    "                name: '@deepseek-ai/dsh-tool-workflow'",
+    '          - id: tool-bash',
+    "            name: '@deepseek-ai/dsh-tool-bash'",
+    '',
+  ].join('\n');
+  const legacyHash = createHash('sha256').update(legacyPatch, 'utf8').digest('hex');
+  mkdirSync(join(root, 'lcs'), { recursive: true });
+  writeFileSync(
+    join(root, 'lcs', 'package.json'),
+    JSON.stringify({
+      name: 'grassbag-preset-lcs',
+      version: '1.0.0',
+      dsh: { bundle: { patch: './cordis.patch.yml' } },
+      grassbagPreset: { id: 'lcs', name: '小码酱', bundled: true, bundledRev: 1, contentHash: legacyHash },
+    }),
+  );
+  writeFileSync(join(root, 'lcs', 'cordis.patch.yml'), legacyPatch);
+
+  const summary = await ensureBundledPresetsSeeded({ ctx, gateway, peer: null });
+  assert.deepEqual(summary.upgraded, ['lcs']);
+  assert.deepEqual(summary.kept, []);
+
+  const onDisk = readFileSync(join(root, 'lcs', 'cordis.patch.yml'), 'utf8');
+  assert.ok(!onDisk.includes('dsh-workflow-ptc'), 'legacy workflow-ptc must be gone after upgrade');
+  assert.ok(!onDisk.includes('- id: delegation'), 'legacy delegation group must be gone after upgrade');
+  assert.ok(registered.has('lcs'), 'upgraded preset must be live-registered');
+});
+
 test('bundled preset live-registers from the precompiled definition even without js-yaml', async () => {
   process.env.GB_JS_YAML_DISABLED = '1';
   const root = makeRoot();
@@ -287,7 +341,7 @@ test('bundled preset live-registers from the precompiled definition even without
 
   const def = registered.get('lcs');
   assert.equal(def.id, 'lcs');
-  assert.equal(def.plugins.length, 22);
+  assert.equal(def.plugins.length, 27);
   const persona = def.plugins.find((p) => p.id === 'persona');
   assert.ok(persona.config.prefix.includes('Little Code Sauce'));
 

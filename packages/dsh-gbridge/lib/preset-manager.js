@@ -401,7 +401,9 @@ export function buildZipBuffer(entries) {
 
 // ---------------- Standard DSH 0.2.2 Plugin Template ----------------
 
-const DEFAULT_STANDARD_PLUGINS_TAIL = `          - id: time-context
+// DSH 0.4-compatible default plugin tail (also mountable on DSH 0.3.0-rc.2; intentionally
+// omits `@deepseek-ai/dsh-progress-updates`, which only exists in 0.4+).
+export const DEFAULT_STANDARD_PLUGINS_TAIL = `          - id: time-context
             name: '@deepseek-ai/dsh-time-context'
           - id: tool-bash
             name: '@deepseek-ai/dsh-tool-bash'
@@ -452,31 +454,24 @@ const DEFAULT_STANDARD_PLUGINS_TAIL = `          - id: time-context
                   thresholdChars: 8192
                   headChars: 4096
                   tailChars: 1024
-          - id: delegation
-            name: cordis:group
-            group: true
-            isolate:
-              workflowEngine: true
+          - id: tool-subagent-control
+            name: '@deepseek-ai/dsh-tool-subagent-control'
             config:
-              - id: tool-subagent-control
-                name: '@deepseek-ai/dsh-tool-subagent-control'
-              - id: tool-subagent
-                name: '@deepseek-ai/dsh-tool-subagent'
-                config:
-                  provider: spawn
-                  toolName: subagent
-                  modelSelectionSettings: true
-              - id: tool-subagent-fork
-                name: '@deepseek-ai/dsh-tool-subagent'
-                config:
-                  provider: fork
-                  toolName: subagent_fork
-              - id: workflow-ptc
-                name: '@deepseek-ai/dsh-workflow-ptc'
-                config:
-                  provider: spawn
-              - id: tool-workflow
-                name: '@deepseek-ai/dsh-tool-workflow'
+              interrupt: false
+          - id: tool-subagent
+            name: '@deepseek-ai/dsh-tool-subagent'
+            config:
+              provider: spawn
+              toolName: subagent
+              modelSelection: true
+              modelDiscovery: true
+          - id: tool-subagent-fork
+            name: '@deepseek-ai/dsh-tool-subagent'
+            config:
+              provider: fork
+              toolName: subagent_fork
+          - id: tool-registry-ptc
+            name: '@deepseek-ai/dsh-tool-registry-ptc'
           - id: tool-ask-user
             name: '@deepseek-ai/dsh-tool-ask-user'
           - id: tool-todo
@@ -488,14 +483,471 @@ const DEFAULT_STANDARD_PLUGINS_TAIL = `          - id: time-context
             config:
               fetch: true
               searchTimeoutMs: 60000
+          - id: tool-cordis
+            name: '@deepseek-ai/dsh-tool-cordis'
           - id: present
             name: '@deepseek-ai/dsh-tool-present'
+          - id: tool-document
+            name: '@deepseek-ai/dsh-tool-document'
           - id: tool-plugin-manager
             name: '@deepseek-ai/dsh-plugin-manager/tools'
             disabled: true
           - id: tool-plugin-market
             name: '@deepseek-ai/dsh-plugin-market/tools'
             disabled: true`;
+
+// ---------------- DSH 0.4 Preset Compatibility Normalization ----------------
+//
+// DSH 0.4 removed the legacy workflow plugin family (`@deepseek-ai/dsh-workflow`,
+// `@deepseek-ai/dsh-workflow-ptc`, `@deepseek-ai/dsh-tool-workflow`,
+// `@deepseek-ai/dsh-client-ui-workflow-run`) and flattened subagent tools out of the
+// `delegation` group. PTC is now provided by `@deepseek-ai/dsh-tool-registry-ptc`
+// (which also exists on DSH 0.3.0-rc.2). Old presets that still reference the removed
+// modules fail with `agent-preset/invalid: workflow-ptc ... never started`; normalize
+// them idempotently while preserving unknown plugins and user configuration.
+
+export const DSH_REMOVED_WORKFLOW_PLUGINS = Object.freeze([
+  '@deepseek-ai/dsh-workflow',
+  '@deepseek-ai/dsh-workflow-ptc',
+  '@deepseek-ai/dsh-tool-workflow',
+  '@deepseek-ai/dsh-client-ui-workflow-run',
+]);
+const REMOVED_WORKFLOW_PLUGIN_NAMES = new Set(DSH_REMOVED_WORKFLOW_PLUGINS);
+const PTC_CAPABLE_WORKFLOW_PLUGIN_NAMES = new Set([
+  '@deepseek-ai/dsh-workflow',
+  '@deepseek-ai/dsh-workflow-ptc',
+  '@deepseek-ai/dsh-tool-workflow',
+]);
+export const DSH_TOOL_REGISTRY_PTC_PACKAGE = '@deepseek-ai/dsh-tool-registry-ptc';
+export const DSH_PROGRESS_UPDATES_PACKAGE = '@deepseek-ai/dsh-progress-updates';
+export const DSH_TOOL_SUBAGENT_PACKAGE = '@deepseek-ai/dsh-tool-subagent';
+
+function normalizedPluginName(name) {
+  return typeof name === 'string' ? name.trim() : '';
+}
+
+function isWorkflowPtcCapablePlugin(name) {
+  return PTC_CAPABLE_WORKFLOW_PLUGIN_NAMES.has(normalizedPluginName(name));
+}
+
+function isRemovedWorkflowPluginName(name) {
+  return REMOVED_WORKFLOW_PLUGIN_NAMES.has(normalizedPluginName(name));
+}
+
+function normalizeToolSubagentConfigEntry(entry) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+  if (normalizedPluginName(entry.name) !== DSH_TOOL_SUBAGENT_PACKAGE) return entry;
+  const cfg = entry.config;
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return entry;
+  if (!Object.prototype.hasOwnProperty.call(cfg, 'modelSelectionSettings')) return entry;
+  const nextCfg = { ...cfg };
+  const enabled = nextCfg.modelSelectionSettings === true;
+  delete nextCfg.modelSelectionSettings;
+  if (enabled) {
+    if (nextCfg.modelSelection === undefined) nextCfg.modelSelection = true;
+    if (nextCfg.modelDiscovery === undefined) nextCfg.modelDiscovery = true;
+  }
+  return { ...entry, config: nextCfg };
+}
+
+/**
+ * Normalize a parsed `plugins` definition tree (live-registration / sidecar shape) for
+ * DSH 0.4 compatibility. Pure, idempotent, and preserves unknown plugins/config.
+ */
+export function normalizePresetPluginsForCompatibility(plugins) {
+  if (!Array.isArray(plugins)) return plugins;
+  const state = { hadPtcCapability: false };
+  const normalizeList = (list) => {
+    const out = [];
+    for (const rawEntry of list) {
+      if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
+        out.push(rawEntry);
+        continue;
+      }
+      const entryName = normalizedPluginName(rawEntry.name);
+      if (isRemovedWorkflowPluginName(entryName)) {
+        if (isWorkflowPtcCapablePlugin(entryName)) state.hadPtcCapability = true;
+        continue;
+      }
+      let entry = normalizeToolSubagentConfigEntry(rawEntry);
+      const isGroup = entryName === 'cordis:group' || entry.group === true;
+      const hadWorkflowEngineIsolate = Boolean(
+        entry.isolate &&
+        typeof entry.isolate === 'object' &&
+        !Array.isArray(entry.isolate) &&
+        Object.prototype.hasOwnProperty.call(entry.isolate, 'workflowEngine'),
+      );
+      if (entry.isolate && typeof entry.isolate === 'object' && !Array.isArray(entry.isolate)) {
+        const nextIsolate = { ...entry.isolate };
+        if (Object.prototype.hasOwnProperty.call(nextIsolate, 'workflowEngine')) {
+          delete nextIsolate.workflowEngine;
+        }
+        if (Object.keys(nextIsolate).length > 0) {
+          entry = { ...entry, isolate: nextIsolate };
+        } else {
+          entry = { ...entry };
+          delete entry.isolate;
+        }
+      }
+      if (isGroup) {
+        const rawChildren = Array.isArray(entry.config) ? entry.config : [];
+        const normalizedChildren = normalizeList(rawChildren);
+        const isDelegationGroup = entry.id === 'delegation' || hadWorkflowEngineIsolate;
+        if (isDelegationGroup && !entry.isolate) {
+          // Flatten the legacy `delegation` group (0.4 lifts subagent tools to top level).
+          out.push(...normalizedChildren);
+          continue;
+        }
+        if (normalizedChildren.length === 0) continue;
+        out.push({ ...entry, config: normalizedChildren });
+        continue;
+      }
+      out.push(entry);
+    }
+    return out;
+  };
+  const normalized = normalizeList(plugins);
+  if (state.hadPtcCapability) {
+    const hasRegistryPtc = normalized.some(
+      (entry) => entry && typeof entry === 'object' && normalizedPluginName(entry.name) === DSH_TOOL_REGISTRY_PTC_PACKAGE,
+    );
+    if (!hasRegistryPtc) {
+      normalized.push({ id: 'tool-registry-ptc', name: DSH_TOOL_REGISTRY_PTC_PACKAGE });
+    }
+  }
+  return normalized;
+}
+
+/** Normalize a live-registration definition object (`{ id, name, plugins, ... }`). */
+export function normalizePresetDefinitionForCompatibility(definition) {
+  if (!definition || typeof definition !== 'object' || Array.isArray(definition) || !Array.isArray(definition.plugins)) {
+    return definition;
+  }
+  return { ...definition, plugins: normalizePresetPluginsForCompatibility(definition.plugins) };
+}
+
+function splitPluginEntryBlocks(lines, itemIndent) {
+  const header = [];
+  const blocks = [];
+  let current = null;
+  for (const line of lines) {
+    const indent = countLeadingSpaces(line);
+    const isItem = indent === itemIndent && /^\s*-\s+/.test(line) && !line.trim().startsWith('#');
+    if (isItem) {
+      if (current) blocks.push(current);
+      current = [line];
+    } else if (current) {
+      current.push(line);
+    } else {
+      header.push(line);
+    }
+  }
+  if (current) blocks.push(current);
+  return { header, blocks };
+}
+
+function parsePluginEntryBlockInfo(blockLines, itemIndent) {
+  let id = '';
+  let name = '';
+  let groupFlag = false;
+  const first = blockLines[0] || '';
+  const firstMatch = /^\s*-\s+([a-zA-Z0-9_-]+):\s*(.*)$/.exec(first);
+  if (firstMatch) {
+    if (firstMatch[1] === 'id') id = unquoteYamlScalar(firstMatch[2]);
+    else if (firstMatch[1] === 'name') name = unquoteYamlScalar(firstMatch[2]);
+    else if (firstMatch[1] === 'group') groupFlag = unquoteYamlScalar(firstMatch[2]) === 'true';
+  }
+  let fieldIndent = -1;
+  for (let i = 1; i < blockLines.length; i += 1) {
+    const line = blockLines[i];
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const ind = countLeadingSpaces(line);
+    if (ind > itemIndent) {
+      fieldIndent = ind;
+      break;
+    }
+  }
+  if (fieldIndent < 0) fieldIndent = itemIndent + 2;
+  for (let i = 1; i < blockLines.length; i += 1) {
+    const line = blockLines[i];
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (countLeadingSpaces(line) !== fieldIndent) continue;
+    const m = /^([a-zA-Z0-9_-]+):\s*(.*)$/.exec(trimmed);
+    if (!m) continue;
+    if (m[1] === 'id' && !id) id = unquoteYamlScalar(m[2]);
+    else if (m[1] === 'name' && !name) name = unquoteYamlScalar(m[2]);
+    else if (m[1] === 'group' && unquoteYamlScalar(m[2]) === 'true') groupFlag = true;
+  }
+  return {
+    id,
+    name,
+    isGroup: name === 'cordis:group' || groupFlag,
+    fieldIndent,
+  };
+}
+
+function stripWorkflowEngineFromIsolateLines(blockLines, fieldIndent) {
+  let isolateIdx = -1;
+  for (let i = 1; i < blockLines.length; i += 1) {
+    const line = blockLines[i];
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (countLeadingSpaces(line) === fieldIndent && /^isolate:\s*$/.test(trimmed)) {
+      isolateIdx = i;
+      break;
+    }
+  }
+  if (isolateIdx < 0) return { lines: blockLines, hadWorkflowEngine: false, hasRemainingIsolate: false };
+  let isolateEnd = blockLines.length;
+  for (let i = isolateIdx + 1; i < blockLines.length; i += 1) {
+    const line = blockLines[i];
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (countLeadingSpaces(line) <= fieldIndent) {
+      isolateEnd = i;
+      break;
+    }
+  }
+  const isolateBody = blockLines.slice(isolateIdx + 1, isolateEnd);
+  const hadWorkflowEngine = isolateBody.some((line) => /^\s*workflowEngine:\s*/.test(line));
+  if (!hadWorkflowEngine) return { lines: blockLines, hadWorkflowEngine: false, hasRemainingIsolate: true };
+  const remainingBody = isolateBody.filter((line) => !/^\s*workflowEngine:\s*/.test(line));
+  const hasRemainingKeys = remainingBody.some((line) => {
+    const trimmed = line.trim();
+    return trimmed && !trimmed.startsWith('#');
+  });
+  const nextLines = [
+    ...blockLines.slice(0, isolateIdx),
+    ...(hasRemainingKeys ? [blockLines[isolateIdx], ...remainingBody] : []),
+    ...blockLines.slice(isolateEnd),
+  ];
+  return {
+    lines: nextLines,
+    hadWorkflowEngine: true,
+    hasRemainingIsolate: hasRemainingKeys,
+  };
+}
+
+function normalizeToolSubagentYamlBlock(blockLines) {
+  const hasExistingModelSelection = blockLines.some((line) => /^\s*modelSelection:\s*/.test(line));
+  const hasExistingModelDiscovery = blockLines.some((line) => /^\s*modelDiscovery:\s*/.test(line));
+  let insertedModelSelection = hasExistingModelSelection;
+  let insertedModelDiscovery = hasExistingModelDiscovery;
+  const out = [];
+  for (const line of blockLines) {
+    const match = /^(\s*)modelSelectionSettings:\s*(.*)$/.exec(line);
+    if (!match) {
+      out.push(line);
+      continue;
+    }
+    const indent = match[1];
+    const enabled = unquoteYamlScalar(match[2]).toLowerCase() === 'true';
+    if (!enabled) continue;
+    if (!insertedModelSelection) {
+      out.push(`${indent}modelSelection: true`);
+      insertedModelSelection = true;
+    }
+    if (!insertedModelDiscovery) {
+      out.push(`${indent}modelDiscovery: true`);
+      insertedModelDiscovery = true;
+    }
+  }
+  return out;
+}
+
+function normalizePluginEntryBlockLines(blockLines, itemIndent, state) {
+  const info = parsePluginEntryBlockInfo(blockLines, itemIndent);
+  if (isRemovedWorkflowPluginName(info.name)) {
+    if (isWorkflowPtcCapablePlugin(info.name)) state.capabilityRemoved = true;
+    return [];
+  }
+  if (info.name === DSH_TOOL_REGISTRY_PTC_PACKAGE) state.hasRegistryPtc = true;
+  if (!info.isGroup) {
+    if (info.name === DSH_TOOL_SUBAGENT_PACKAGE || info.id === 'tool-subagent') {
+      return normalizeToolSubagentYamlBlock(blockLines);
+    }
+    return blockLines;
+  }
+
+  const isolateResult = stripWorkflowEngineFromIsolateLines(blockLines, info.fieldIndent);
+  const groupLines = isolateResult.lines;
+  const isDelegationGroup = info.id === 'delegation' || isolateResult.hadWorkflowEngine;
+
+  // Locate the group's child `config:` list.
+  let configIdx = -1;
+  for (let i = 0; i < groupLines.length; i += 1) {
+    const line = groupLines[i];
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (countLeadingSpaces(line) === info.fieldIndent && /^config:\s*$/.test(trimmed)) {
+      configIdx = i;
+      break;
+    }
+  }
+  let headerLines = [];
+  let childLines = [];
+  let footerLines = [];
+  if (configIdx >= 0) {
+    let childEnd = configIdx + 1;
+    let childItemIndent = -1;
+    for (let i = configIdx + 1; i < groupLines.length; i += 1) {
+      const line = groupLines[i];
+      const trimmed = line.trim();
+      if (!trimmed) {
+        childEnd = i + 1;
+        continue;
+      }
+      const ind = countLeadingSpaces(line);
+      if (ind <= info.fieldIndent) break;
+      if (!trimmed.startsWith('#') && childItemIndent < 0 && /^\s*-\s+/.test(line)) {
+        childItemIndent = ind;
+      }
+      childEnd = i + 1;
+    }
+    headerLines = groupLines.slice(0, configIdx + 1);
+    childLines = groupLines.slice(configIdx + 1, childEnd);
+    footerLines = groupLines.slice(childEnd);
+    let normalizedChildren = [];
+    if (childItemIndent >= 0) {
+      const firstChildIdx = childLines.findIndex((line) => {
+        const trimmed = line.trim();
+        return trimmed && !trimmed.startsWith('#');
+      });
+      const leadingHeader = firstChildIdx > 0 ? childLines.slice(0, firstChildIdx) : [];
+      const blocks = splitPluginEntryBlocks(childLines.slice(firstChildIdx), childItemIndent);
+      const out = [...leadingHeader, ...blocks.header];
+      for (const block of blocks.blocks) {
+        out.push(...normalizePluginEntryBlockLines(block, childItemIndent, state));
+      }
+      normalizedChildren = out;
+    } else {
+      normalizedChildren = childLines;
+    }
+    if (isDelegationGroup && !isolateResult.hasRemainingIsolate) {
+      const pad = ' '.repeat(itemIndent);
+      const shift = itemIndent - childItemIndent;
+      const flattened = [];
+      for (const line of normalizedChildren) {
+        if (!line.trim()) {
+          flattened.push('');
+          continue;
+        }
+        const ind = countLeadingSpaces(line);
+        const nextIndent = Math.max(0, ind + (childItemIndent >= 0 ? shift : 0));
+        flattened.push(`${' '.repeat(nextIndent)}${line.slice(ind)}`);
+      }
+      // Preserve any non-blank footer lines (unusual for groups) at the group's indentation.
+      for (const line of footerLines) {
+        if (!line.trim()) continue;
+        const ind = countLeadingSpaces(line);
+        flattened.push(`${' '.repeat(Math.max(0, Math.min(ind, itemIndent)))}${line.slice(ind)}`);
+      }
+      if (flattened.length === 0) return [];
+      // Drop stray header comments only if there are no children; otherwise keep pad consistent.
+      return flattened.map((line) => (line.trim() ? line : '')).filter((line, idx, arr) => !(line === '' && (idx === 0 || idx === arr.length - 1)));
+    }
+    const hasChildren = normalizedChildren.some((line) => line.trim() && !line.trim().startsWith('#'));
+    if (!hasChildren) return [];
+    return [...headerLines, ...normalizedChildren, ...footerLines];
+  }
+
+  // No config list at all: drop empty groups (legacy delegation/empty cordis:group).
+  const remainingContent = groupLines.slice(1).some((line) => {
+    const trimmed = line.trim();
+    return trimmed && !trimmed.startsWith('#');
+  });
+  if (!remainingContent || isDelegationGroup) return [];
+  return groupLines;
+}
+
+/**
+ * Surgically normalize a Cordis preset patch YAML string: remove legacy workflow plugin
+ * entries, flatten the old `delegation` group, strip `workflowEngine` isolation, migrate
+ * `modelSelectionSettings`, and add `@deepseek-ai/dsh-tool-registry-ptc` when legacy PTC
+ * capability was removed. Idempotent; unrelated lines/comments stay byte-identical.
+ */
+export function normalizePresetPatchYamlForCompatibility(patchYaml) {
+  const original = String(patchYaml ?? '');
+  if (!original.trim()) return original;
+  const hadCrlf = original.includes('\r\n');
+  const input = original.replace(/\r\n/g, '\n');
+  const state = { capabilityRemoved: false, hasRegistryPtc: false };
+  if (/name:\s*['"]?@deepseek-ai\/dsh-tool-registry-ptc['"]?\s*$/m.test(input)) {
+    state.hasRegistryPtc = true;
+  }
+  const appendRegistryEntry = (lines, itemIndent) => {
+    if (!state.capabilityRemoved || state.hasRegistryPtc) return lines;
+    const pad = ' '.repeat(Math.max(0, itemIndent));
+    let insertAt = lines.length;
+    while (insertAt > 0 && !lines[insertAt - 1].trim()) insertAt -= 1;
+    const next = [...lines];
+    next.splice(
+      insertAt,
+      0,
+      `${pad}- id: tool-registry-ptc`,
+      `${pad}  name: '${DSH_TOOL_REGISTRY_PTC_PACKAGE}'`,
+    );
+    state.hasRegistryPtc = true;
+    return next;
+  };
+  const lines = input.split('\n');
+  let resultLines = lines;
+
+  if (!isRawPluginEntryListYaml(input)) {
+    const pluginsIdx = lines.findIndex((line) => /^\s*plugins:\s*$/.test(line));
+    if (pluginsIdx >= 0) {
+      const pluginsIndent = countLeadingSpaces(lines[pluginsIdx]);
+      let end = lines.length;
+      for (let i = pluginsIdx + 1; i < lines.length; i += 1) {
+        const trimmed = lines[i].trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        if (countLeadingSpaces(lines[i]) <= pluginsIndent) {
+          end = i;
+          break;
+        }
+      }
+      const region = lines.slice(pluginsIdx + 1, end);
+      const firstContentIdx = region.findIndex((line) => {
+        const trimmed = line.trim();
+        return trimmed && !trimmed.startsWith('#');
+      });
+      if (firstContentIdx >= 0 && /^\s*-\s+/.test(region[firstContentIdx])) {
+        const itemIndent = countLeadingSpaces(region[firstContentIdx]);
+        const leading = region.slice(0, firstContentIdx);
+        const split = splitPluginEntryBlocks(region.slice(firstContentIdx), itemIndent);
+        let processed = [...leading, ...split.header];
+        for (const block of split.blocks) {
+          processed.push(...normalizePluginEntryBlockLines(block, itemIndent, state));
+        }
+        processed = appendRegistryEntry(processed, itemIndent);
+        resultLines = [...lines.slice(0, pluginsIdx + 1), ...processed, ...lines.slice(end)];
+      }
+    }
+  } else {
+    const firstContentIdx = lines.findIndex((line) => {
+      const trimmed = line.trim();
+      return trimmed && !trimmed.startsWith('#');
+    });
+    if (firstContentIdx >= 0 && /^\s*-\s+/.test(lines[firstContentIdx])) {
+      const itemIndent = countLeadingSpaces(lines[firstContentIdx]);
+      const leading = lines.slice(0, firstContentIdx);
+      const split = splitPluginEntryBlocks(lines.slice(firstContentIdx), itemIndent);
+      let processed = [...leading, ...split.header];
+      for (const block of split.blocks) {
+        processed.push(...normalizePluginEntryBlockLines(block, itemIndent, state));
+      }
+      processed = appendRegistryEntry(processed, itemIndent);
+      resultLines = processed;
+    }
+  }
+
+  let out = resultLines.join('\n');
+  if (out === input) return original;
+  if (hadCrlf) out = out.replace(/\n/g, '\r\n');
+  return out;
+}
 
 // ---------------- Path & ID Helpers ----------------
 
@@ -888,7 +1340,7 @@ async function readBundledPresetDefinition(dir, contentHash, logger = null) {
     }
     const definition = resolvePresetJsExprSentinels(payload.definition);
     if (!definition || typeof definition.id !== 'string' || !Array.isArray(definition.plugins)) return null;
-    return definition;
+    return normalizePresetDefinitionForCompatibility(definition);
   } catch (err) {
     if (err?.code === 'ENOENT') return null;
     logSuppressed(logger, 'preset-manager', err, { level: 'debug', detail: `failed to read ${defPath}` });
@@ -1506,13 +1958,13 @@ export function parsePresetDefinitionForLiveRegister(patchYaml, ctx = null) {
     if (!cfg || typeof cfg.id !== 'string' || !cfg.id.trim() || !Array.isArray(cfg.plugins)) {
       return null;
     }
-    return {
+    return normalizePresetDefinitionForCompatibility({
       id: cfg.id.trim(),
       name: typeof cfg.name === 'string' && cfg.name.trim() ? cfg.name.trim() : cfg.id.trim(),
       description: typeof cfg.description === 'string' ? cfg.description : '',
       order: Number.isFinite(Number(cfg.order)) ? Number(cfg.order) : 50,
       plugins: cfg.plugins,
-    };
+    });
   } catch (err) {
     logSuppressed(ctx?.logger, 'preset-manager', err, { level: 'debug', detail: 'preset definition extraction failed' });
     return null;
@@ -1617,12 +2069,13 @@ export async function registerLocalPresetLive(ctx, presetId, patchYaml, logger =
   if (!agentPresets || typeof agentPresets.register !== 'function') {
     return { registered: false, reason: 'service-unavailable' };
   }
-  const definition = precomputedDefinition
+  const rawDefinition = precomputedDefinition
     ? structuredClone(precomputedDefinition)
     : parsePresetDefinitionForLiveRegister(patchYaml, ctx);
-  if (!definition) {
+  if (!rawDefinition) {
     return { registered: false, reason: 'parse-unavailable' };
   }
+  const definition = normalizePresetDefinitionForCompatibility(rawDefinition);
   definition.id = presetId;
 
   // Dispose any prior GrassBag-owned live handle for this preset before re-registering
@@ -2075,7 +2528,14 @@ function extractNonPersonaPluginsFromBaseYaml(baseYaml) {
 
   const kept = blocks.filter((blk) => {
     const joined = blk.join('\n');
-    return !/name:\s*['"]?@deepseek-ai\/dsh-persona['"]?/.test(joined) && !/^\s*-\s+id:\s*['"]?persona['"]?\s*$/m.test(joined);
+    if (/name:\s*['"]?@deepseek-ai\/dsh-persona['"]?/.test(joined) || /^\s*-\s+id:\s*['"]?persona['"]?\s*$/m.test(joined)) {
+      return false;
+    }
+    // DSH 0.4-only module: never propagate it into shared templates that must also mount on 0.3.0-rc.2.
+    if (/name:\s*['"]?@deepseek-ai\/dsh-progress-updates['"]?/.test(joined) || /^\s*-\s+id:\s*['"]?progress-updates['"]?\s*$/m.test(joined)) {
+      return false;
+    }
+    return true;
   });
   if (kept.length === 0) return DEFAULT_STANDARD_PLUGINS_TAIL;
 
@@ -2143,7 +2603,7 @@ export function buildCordisPresetPatchYaml({
   if (tail) {
     lines.push(tail);
   }
-  return `${lines.join('\n')}\n`;
+  return normalizePresetPatchYamlForCompatibility(`${lines.join('\n')}\n`);
 }
 
 /**
@@ -2226,7 +2686,7 @@ export function normalizeToCordisPatchYaml(rawYaml, overrides = {}) {
         ...(overrides.personaSuffix !== undefined ? { personaSuffix: overrides.personaSuffix } : {}),
       });
     }
-    return wrapped;
+    return normalizePresetPatchYamlForCompatibility(wrapped);
   }
 
   // Simplified YAML containing only metadata + prompt/prefix -> wrap with standard plugin template
@@ -2254,7 +2714,8 @@ export function applyMetadataOverridesToPatchYaml(patchYaml, overrides = {}) {
     overrides.personaPrefix !== undefined ||
     overrides.personaSuffix !== undefined;
   if (!hasAny) {
-    return String(patchYaml || '').endsWith('\n') ? String(patchYaml) : `${patchYaml}\n`;
+    const withNewline = String(patchYaml || '').endsWith('\n') ? String(patchYaml) : `${patchYaml}\n`;
+    return normalizePresetPatchYamlForCompatibility(withNewline);
   }
 
   const lines = String(patchYaml || '').replace(/\r\n/g, '\n').split('\n');
@@ -2292,7 +2753,7 @@ export function applyMetadataOverridesToPatchYaml(patchYaml, overrides = {}) {
   }
 
   if (presetRowIdx < 0 || presetConfigIdx < 0) {
-    return `${lines.join('\n')}\n`;
+    return normalizePresetPatchYamlForCompatibility(`${lines.join('\n')}\n`);
   }
 
   // Locate config scalar field span (before `plugins:`)
@@ -2428,7 +2889,7 @@ export function applyMetadataOverridesToPatchYaml(patchYaml, overrides = {}) {
     }
   }
 
-  return `${lines.join('\n').replace(/\n+$/, '')}\n`;
+  return normalizePresetPatchYamlForCompatibility(`${lines.join('\n').replace(/\n+$/, '')}\n`);
 }
 
 // ---------------- Local Bundle Disk & Live Sync ----------------
@@ -2493,6 +2954,9 @@ export async function scanLocalPresetBundles(rootDir, logger = null, { fresh = f
         if (!isStrictlyInsideRoot(dirReal, patchPath)) return null;
         let patchYaml = '';
         try {
+          // Read the on-disk patch verbatim: the raw content hash must stay stable for the
+          // bundled-preset upgrade detector. 0.4 compatibility normalization happens at
+          // registration time (`registerLocalPresetLive`) and at write time, never here.
           patchYaml = await readFileContainedNoFollow(dirReal, patchPath, { maxBytes: MAX_LOCAL_PRESET_FILE_BYTES });
         } catch (patchErr) {
           if (patchErr?.code !== 'ENOENT') throw patchErr;
